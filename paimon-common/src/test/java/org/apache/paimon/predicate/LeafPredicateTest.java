@@ -172,6 +172,20 @@ class LeafPredicateTest {
     }
 
     @Test
+    public void testVectorNullCountsWithoutBounds() {
+        PredicateBuilder builder =
+                new PredicateBuilder(RowType.of(DataTypes.VECTOR(2, DataTypes.FLOAT())));
+        GenericRow bounds = new GenericRow(1);
+        for (Long count : Arrays.asList(0L, 1L, 2L, null, -1L, 3L)) {
+            GenericArray counts = new GenericArray(new Long[] {count});
+            assertThat(builder.isNull(0).test(2, bounds, bounds, counts))
+                    .isEqualTo(!Long.valueOf(0).equals(count));
+            assertThat(builder.isNotNull(0).test(2, bounds, bounds, counts))
+                    .isEqualTo(!Long.valueOf(2).equals(count));
+        }
+    }
+
+    @Test
     public void testEmptyNullCountsWithCompleteBounds() {
         RowType type = RowType.of(DataTypes.STRING(), DataTypes.STRING());
         PredicateBuilder builder = new PredicateBuilder(type);

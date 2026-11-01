@@ -113,7 +113,7 @@ class DataEvolutionVectorReadPlanner {
                     fieldFiles.add(candidate.file);
                 }
             }
-            if (!readsSequentially(fieldFiles, logicalRange, rowRanges)) {
+            if (selectWholeFiles(fieldFiles, logicalRange, rowRanges) == null) {
                 partialVector = true;
                 break;
             }
@@ -183,13 +183,11 @@ class DataEvolutionVectorReadPlanner {
     }
 
     /**
-     * Whether a VectorFileBunch built from {@code files} yields exactly the rows of {@code target},
-     * each from its latest file. The bunch takes files in first-row-id order, newest first, and
-     * skips a file older than the one kept just before it, without comparing it to later kept
-     * files. With row ranges pushed down, the bunch accepts gaps and every reader reads only the
-     * selected rows, so a gap matters only if it contains a selected row.
+     * Returns the latest whole files covering the selected rows, or null when the column needs
+     * range-based reading. With row ranges pushed down, gaps outside the selection are allowed.
      */
-    private static boolean readsSequentially(
+    @Nullable
+    static List<DataFileMeta> selectWholeFiles(
             List<DataFileMeta> files, Range target, @Nullable List<Range> rowRanges) {
         files.sort(
                 Comparator.comparingLong(DataFileMeta::nonNullFirstRowId)
@@ -207,17 +205,17 @@ class DataEvolutionVectorReadPlanner {
                     skipped.add(file);
                     continue;
                 }
-                return false;
+                return null;
             }
             if (range.from > cursor && selects(cursor, range.from - 1, rowRanges)) {
-                return false;
+                return null;
             }
             kept.add(file);
             cursor = range.to + 1;
             latestSequence = file.maxSequenceNumber();
         }
         if (cursor > target.to + 1 || selects(cursor, target.to, rowRanges)) {
-            return false;
+            return null;
         }
         for (DataFileMeta older : skipped) {
             Range olderRange = older.nonNullRowIdRange();
@@ -225,11 +223,11 @@ class DataEvolutionVectorReadPlanner {
                 Range range = file.nonNullRowIdRange();
                 if (Range.intersect(olderRange.from, olderRange.to, range.from, range.to)
                         && file.maxSequenceNumber() <= older.maxSequenceNumber()) {
-                    return false;
+                    return null;
                 }
             }
         }
-        return true;
+        return kept;
     }
 
     private static boolean selects(long from, long to, @Nullable List<Range> rowRanges) {

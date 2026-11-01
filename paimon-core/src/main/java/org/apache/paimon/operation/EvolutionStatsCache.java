@@ -20,6 +20,7 @@ package org.apache.paimon.operation;
 
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
@@ -32,6 +33,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.function.Function;
 
+import static org.apache.paimon.stats.SimpleStatsEvolution.hasAmbiguousVectorStats;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
 /**
@@ -68,7 +70,10 @@ class EvolutionStatsCache {
         List<DataField> statsFields = dataFileSchemaWithStats.fields();
         for (int i = 0; i < statsFields.size(); i++) {
             DataField statsField = statsFields.get(i);
-            fieldStats.put(statsField.id(), FileFieldStats.withStats(i, statsField.type()));
+            fieldStats.put(
+                    statsField.id(),
+                    new FileFieldStats(
+                            i, statsField.type(), hasAmbiguousVectorStats(statsField, fields)));
         }
         return new ProjectedFileSchema(dataFileSchema, fieldStats);
     }
@@ -96,35 +101,33 @@ class EvolutionStatsCache {
 
     static class FileFieldStats {
 
-        private static final FileFieldStats WITHOUT_STATS = new FileFieldStats(0, null);
+        private static final FileFieldStats WITHOUT_STATS = new FileFieldStats(0, null, false);
 
         private final int index;
         @Nullable private final DataType type;
+        private final boolean ambiguousVectorStats;
 
-        private FileFieldStats(int index, @Nullable DataType type) {
+        private FileFieldStats(int index, @Nullable DataType type, boolean ambiguousVectorStats) {
             this.index = index;
             this.type = type;
+            this.ambiguousVectorStats = ambiguousVectorStats;
         }
 
         static FileFieldStats withoutStats() {
             return WITHOUT_STATS;
         }
 
-        static FileFieldStats withStats(int index, DataType type) {
-            return new FileFieldStats(index, type);
-        }
-
-        boolean hasStats() {
-            return type != null;
+        boolean hasUsableStats(DataType targetType, String fileName) {
+            if (ambiguousVectorStats
+                    && "parquet".equalsIgnoreCase(DataFilePathFactory.formatIdentifier(fileName))) {
+                return false;
+            }
+            return type != null && type.equalsIgnoreFieldId(targetType);
         }
 
         int index() {
             checkNotNull(type, "Stats index is unavailable for a field without stats.");
             return index;
-        }
-
-        DataType type() {
-            return checkNotNull(type, "Stats type is unavailable for a field without stats.");
         }
     }
 
