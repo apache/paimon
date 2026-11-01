@@ -26,12 +26,15 @@ import org.apache.paimon.format.SimpleStatsExtractor;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.statistics.NoneSimpleColStatsCollector;
 import org.apache.paimon.statistics.SimpleColStatsCollector;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.TimestampType;
+import org.apache.paimon.types.VectorType;
+import org.apache.paimon.utils.LazyField;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Preconditions;
 
@@ -41,18 +44,25 @@ import org.apache.parquet.column.statistics.DoubleStatistics;
 import org.apache.parquet.column.statistics.FloatStatistics;
 import org.apache.parquet.column.statistics.IntStatistics;
 import org.apache.parquet.column.statistics.LongStatistics;
+import org.apache.parquet.column.statistics.SizeStatistics;
 import org.apache.parquet.column.statistics.Statistics;
+import org.apache.parquet.hadoop.ParquetFileReader;
+import org.apache.parquet.hadoop.metadata.BlockMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
+import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
+import org.apache.parquet.schema.Type;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.List;
 import java.util.Map;
-import java.util.stream.IntStream;
 
 import static org.apache.paimon.format.parquet.ParquetUtil.assertStatsClass;
 
@@ -86,17 +96,7 @@ public class ParquetSimpleStatsExtractor implements SimpleStatsExtractor {
             // Use in-memory metadata directly, avoiding re-reading the file.
             // This is critical for object stores (OSS/S3) where the file may not be
             // immediately visible after close.
-            Map<String, Statistics<?>> columnStats =
-                    ParquetUtil.extractColumnStats((ParquetMetadata) writerMetadata);
-            SimpleColStatsCollector[] collectors = SimpleColStatsCollector.create(statsCollectors);
-            return IntStream.range(0, rowType.getFieldCount())
-                    .mapToObj(
-                            i -> {
-                                DataField field = rowType.getFields().get(i);
-                                return toFieldStats(
-                                        field, columnStats.get(field.name()), collectors[i]);
-                            })
-                    .toArray(SimpleColStats[]::new);
+            return extract((ParquetMetadata) writerMetadata);
         }
         return extract(fileIO, path, length);
     }
@@ -104,21 +104,91 @@ public class ParquetSimpleStatsExtractor implements SimpleStatsExtractor {
     @Override
     public Pair<SimpleColStats[], FileInfo> extractWithFileInfo(
             FileIO fileIO, Path path, long length) throws IOException {
-        Pair<Map<String, Statistics<?>>, FileInfo> statsPair =
-                ParquetUtil.extractColumnStats(fileIO, path, length, options);
+        try (ParquetFileReader reader =
+                ParquetUtil.getParquetReader(fileIO, path, length, options)) {
+            return Pair.of(extract(reader.getFooter()), new FileInfo(reader.getRecordCount()));
+        }
+    }
+
+    private SimpleColStats[] extract(ParquetMetadata metadata) {
+        Map<String, Statistics<?>> columnStats = ParquetUtil.extractColumnStats(metadata);
         SimpleColStatsCollector[] collectors = SimpleColStatsCollector.create(statsCollectors);
-        return Pair.of(
-                IntStream.range(0, rowType.getFieldCount())
-                        .mapToObj(
-                                i -> {
-                                    DataField field = rowType.getFields().get(i);
-                                    return toFieldStats(
-                                            field,
-                                            statsPair.getLeft().get(field.name()),
-                                            collectors[i]);
-                                })
-                        .toArray(SimpleColStats[]::new),
-                statsPair.getRight());
+        SimpleColStats[] result = new SimpleColStats[collectors.length];
+        LazyField<List<String[]>> columnPaths =
+                new LazyField<>(metadata.getFileMetaData().getSchema()::getPaths);
+        for (int i = 0; i < result.length; i++) {
+            DataField field = rowType.getFields().get(i);
+            SimpleColStatsCollector collector = collectors[i];
+            if (!(field.type() instanceof VectorType)) {
+                result[i] = toFieldStats(field, columnStats.get(field.name()), collector);
+            } else if (collector instanceof NoneSimpleColStatsCollector) {
+                result[i] = SimpleColStats.NONE;
+            } else {
+                Long nullCount = vectorNullCount(metadata, field.name(), columnPaths);
+                result[i] = collector.convert(new SimpleColStats(null, null, nullCount));
+            }
+        }
+        return result;
+    }
+
+    @Nullable
+    private static Long vectorNullCount(
+            ParquetMetadata metadata, String fieldName, LazyField<List<String[]>> columnPaths) {
+        MessageType schema = metadata.getFileMetaData().getSchema();
+        if (!schema.containsField(fieldName)) {
+            return null;
+        }
+        Type field = schema.getType(fieldName);
+        if (!LogicalTypeAnnotation.listType().equals(field.getLogicalTypeAnnotation())) {
+            return null;
+        }
+        if (field.isRepetition(Type.Repetition.REQUIRED)) {
+            return 0L;
+        }
+        if (!field.isRepetition(Type.Repetition.OPTIONAL)) {
+            return null;
+        }
+
+        List<String[]> paths = columnPaths.get();
+        int columnIndex = -1;
+        for (int i = 0; i < paths.size(); i++) {
+            if (fieldName.equals(paths.get(i)[0])) {
+                if (columnIndex >= 0) {
+                    return null;
+                }
+                columnIndex = i;
+            }
+        }
+        if (columnIndex < 0) {
+            return null;
+        }
+
+        String[] path = paths.get(columnIndex);
+        ColumnPath columnPath = ColumnPath.get(path);
+        int levels = schema.getMaxDefinitionLevel(path) + 1;
+        long count = 0;
+        for (BlockMetaData block : metadata.getBlocks()) {
+            if (columnIndex >= block.getColumns().size()) {
+                return null;
+            }
+            ColumnChunkMetaData column = block.getColumns().get(columnIndex);
+            SizeStatistics stats = column.getSizeStatistics();
+            if (!columnPath.equals(column.getPath()) || stats == null || !stats.isValid()) {
+                return null;
+            }
+            List<Long> histogram = stats.getDefinitionLevelHistogram();
+            if (histogram.size() != levels) {
+                return null;
+            }
+            // Level zero counts null top-level lists, independently of empty lists or null
+            // elements.
+            Long nulls = histogram.get(0);
+            if (nulls == null || nulls < 0 || nulls > block.getRowCount()) {
+                return null;
+            }
+            count += nulls;
+        }
+        return count;
     }
 
     private SimpleColStats toFieldStats(
