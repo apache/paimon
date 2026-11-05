@@ -97,3 +97,16 @@ class RenamingSnapshotCommit(SnapshotCommit):
                 self.file_io.write_file(latest_file, str(snapshot_id), overwrite=True)
         except Exception as e:
             logger.warning("Failed to update LATEST hint: %s", e)
+
+
+class ConditionalSnapshotCommit(RenamingSnapshotCommit):
+    """Publish a recoverable batch only if its snapshot path is still unclaimed."""
+
+    def commit(self, base_snapshot_uuid, snapshot, statistics):
+        # Generic rename can overwrite a winner in another process.
+        success = self.file_io.create_file_if_absent(
+            self.snapshot_manager.get_snapshot_path(snapshot.id),
+            JSON.to_json(snapshot))
+        if success:
+            self._commit_latest_hint(snapshot.id)
+        return success
