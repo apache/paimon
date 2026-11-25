@@ -25,6 +25,16 @@ import static org.apache.paimon.options.ConfigOptions.key;
 /** Options for spark connector. */
 public class SparkConnectorOptions {
 
+    public static final ConfigOption<Integer> SCAN_PARALLELISM =
+            key("scan.parallelism")
+                    .intType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "For regular batch scans, a positive value sets the target number of input partitions. "
+                                    + "If the option is unset, Paimon uses size-based split packing. "
+                                    + "Zero and negative values are invalid. The actual partition count cannot exceed the "
+                                    + "number of independently readable files or whole splits.");
+
     public static final ConfigOption<Boolean> SCAN_PRESERVE_DATA_GROUPING =
             key("scan.preserve-data-grouping")
                     .booleanType()

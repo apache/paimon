@@ -123,6 +123,12 @@ under the License.
             <td>Whether to verify SparkSession is initialized with required configurations.</td>
         </tr>
         <tr>
+            <td><h5>scan.parallelism</h5></td>
+            <td style="word-wrap: break-word;">(none)</td>
+            <td>Integer</td>
+            <td>For regular batch scans, a positive value sets the target number of input partitions. If the option is unset, Paimon uses size-based split packing. Zero and negative values are invalid. The actual partition count cannot exceed the number of independently readable files or whole splits.</td>
+        </tr>
+        <tr>
             <td><h5>scan.preserve-data-grouping</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
