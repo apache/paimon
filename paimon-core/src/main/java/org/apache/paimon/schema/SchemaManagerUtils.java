@@ -648,6 +648,18 @@ final class SchemaManagerUtils {
             newOptions.put(SEQUENCE_FIELD.key(), String.join(",", newSequenceFields));
         }
 
+        // clustering columns rename, the value may be stored under the fallback key
+        for (String key : Arrays.asList(CLUSTERING_COLUMNS.key(), "sink.clustering.by-columns")) {
+            String clusteringColumnsStr = options.get(key);
+            if (!StringUtils.isNullOrWhitespaceOnly(clusteringColumnsStr)) {
+                List<String> newClusteringColumns =
+                        applyNotNestedColumnRename(
+                                CoreOptions.clusteringColumns(clusteringColumnsStr),
+                                renameMappings);
+                newOptions.put(key, String.join(",", newClusteringColumns));
+            }
+        }
+
         // case 2: the option key is composed of certain fixed prefixes, suffixes, and the field
         // name, while the option value doesn't contain field names.
         List<Function<String, String>> fieldNameToOptionKeys =
@@ -770,6 +782,12 @@ final class SchemaManagerUtils {
                     String.format("Cannot drop partition key or primary key: [%s]", columnToDrop));
         }
         assertNotUpdatingPrimaryKeyIndexColumn(schema, change.fieldNames(), "drop");
+        if (new CoreOptions(schema.options()).clusteringColumns().contains(columnToDrop)) {
+            throw new UnsupportedOperationException(
+                    String.format(
+                            "Cannot drop column [%s] referenced by '%s'.",
+                            columnToDrop, CLUSTERING_COLUMNS.key()));
+        }
     }
 
     static void assertNotUpdatingPartitionKeys(

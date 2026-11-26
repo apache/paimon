@@ -1962,4 +1962,56 @@ public class SchemaManagerTest {
                     .doesNotThrowAnyException();
         }
     }
+
+    private Schema clusteringSchema(String clusteringKey) {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET.key(), "1");
+        options.put(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true");
+        options.put(CoreOptions.PK_CLUSTERING_OVERRIDE.key(), "true");
+        options.put(clusteringKey, "f1");
+        return new Schema(
+                rowType.getFields(),
+                Collections.emptyList(),
+                Collections.singletonList("f0"),
+                options,
+                "");
+    }
+
+    @Test
+    public void testDropClusteringColumn() throws Exception {
+        retryArtificialException(
+                () -> manager.createTable(clusteringSchema(CoreOptions.CLUSTERING_COLUMNS.key())));
+
+        assertThatThrownBy(
+                        () ->
+                                retryArtificialException(
+                                        () -> manager.commitChanges(SchemaChange.dropColumn("f1"))))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Cannot drop column [f1] referenced by 'clustering.columns'.");
+
+        // a column that is not a clustering column can still be dropped
+        retryArtificialException(() -> manager.commitChanges(SchemaChange.dropColumn("f2")));
+    }
+
+    @Test
+    public void testRenameClusteringColumn() throws Exception {
+        retryArtificialException(
+                () -> manager.createTable(clusteringSchema(CoreOptions.CLUSTERING_COLUMNS.key())));
+        retryArtificialException(
+                () -> manager.commitChanges(SchemaChange.renameColumn("f1", "f1_new")));
+
+        TableSchema latest = retryArtificialException(() -> manager.latest()).get();
+        assertThat(new CoreOptions(latest.options()).clusteringColumns()).containsExactly("f1_new");
+    }
+
+    @Test
+    public void testRenameClusteringColumnWithFallbackKey() throws Exception {
+        retryArtificialException(
+                () -> manager.createTable(clusteringSchema("sink.clustering.by-columns")));
+        retryArtificialException(
+                () -> manager.commitChanges(SchemaChange.renameColumn("f1", "f1_new")));
+
+        TableSchema latest = retryArtificialException(() -> manager.latest()).get();
+        assertThat(new CoreOptions(latest.options()).clusteringColumns()).containsExactly("f1_new");
+    }
 }
