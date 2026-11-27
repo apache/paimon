@@ -128,6 +128,24 @@ file, and `sorted-index.build.max-parallelism` to cap Flink or Spark build
 parallelism. The legacy `btree-index.records-per-range` and
 `btree-index.build.max-parallelism` keys are still recognized as fallback keys.
 
+Spark can also build bitmap files by row ID shard:
+
+```sql
+CALL sys.create_global_index(
+    table => 'db.my_table',
+    index_column => 'tag',
+    index_type => 'bitmap',
+    options => 'bitmap-index.row-id-sharding.enabled=true,global-index.row-count-per-shard=100000'
+);
+```
+
+In this mode Spark groups rows by `_ROW_ID DIV global-index.row-count-per-shard`
+and sorts the values within each shard. Each file covers one contiguous part of a
+shard. An incremental build that starts halfway through a shard can add another
+file for that shard. Queries by value consider all relevant shards and can read
+files from either layout in the same snapshot. Changing the build option affects
+subsequent builds of new or refreshed ranges.
+
 PyPaimon bitmap index build currently supports `bitmap-index.compression` set to
 `none`, which is also the default. Use SQL if you need to build bitmap index files
 with compressed dictionary blocks.
@@ -179,6 +197,8 @@ query unions multiple bitmap index files.
 
 | Option | Default | Description |
 |---|---|---|
+| `bitmap-index.row-id-sharding.enabled` | `false` | Enable row ID sharding for Spark bitmap builds. When disabled, Spark uses the sorted layout controlled by `sorted-index.records-per-file`. |
+| `global-index.row-count-per-shard` | `100000` | Width of a globally aligned row ID shard when Spark bitmap sharding is enabled. Must be positive. |
 | `sorted-index.records-per-file` | `25000000` | Expected number of records per sorted global index file for BTree, Bitmap, and Multivalue builds. |
 | `sorted-index.build.max-parallelism` | `4096` | Maximum Flink or Spark parallelism for building sorted global indexes. |
 | `bitmap-index.dictionary-block-size` | `16 kb` | Target size of dictionary blocks in bitmap global index files. Smaller blocks reduce dictionary read amplification for high-cardinality columns; larger blocks reduce dictionary block index size. |

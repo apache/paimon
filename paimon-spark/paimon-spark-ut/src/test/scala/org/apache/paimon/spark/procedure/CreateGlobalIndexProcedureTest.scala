@@ -246,6 +246,57 @@ class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest
     }
   }
 
+  test("bitmap row id shards cover incremental fragments and coexist with sorted files") {
+    withTable("T") {
+      spark.sql("""
+                  |CREATE TABLE T (id INT, name STRING)
+                  |TBLPROPERTIES (
+                  |  'bucket' = '-1',
+                  |  'global-index.enabled' = 'true',
+                  |  'row-tracking.enabled' = 'true',
+                  |  'data-evolution.enabled' = 'true',
+                  |  'bitmap-index.row-id-sharding.enabled' = 'true',
+                  |  'global-index.row-count-per-shard' = '4',
+                  |  'sorted-index.records-per-range' = '1',
+                  |  'sorted-index.build.max-parallelism' = '1')
+                  |""".stripMargin)
+
+      def build(extraOptions: String = ""): Unit = {
+        spark
+          .sql("CALL sys.create_global_index(table => 'test.T', index_column => 'name', " +
+            s"index_type => 'bitmap'$extraOptions)")
+          .collect()
+      }
+
+      def fileRanges: Seq[(Long, Long)] =
+        loadTable("T")
+          .store()
+          .newIndexFileHandler()
+          .scan("bitmap")
+          .asScala
+          .map {
+            entry =>
+              val meta = entry.indexFile().globalIndexMeta()
+              (meta.rowRangeStart(), meta.rowRangeEnd())
+          }
+          .toList
+          .sorted
+
+      spark.sql("INSERT INTO T VALUES (0, 'B'), (1, 'A')")
+      build(", options => 'bitmap-index.row-id-sharding.enabled=false'")
+      assert(fileRanges == Seq((0L, 1L), (0L, 1L)))
+
+      spark.sql("INSERT INTO T VALUES (2, 'B'), (3, NULL), (4, 'A'), (5, 'B')")
+      build()
+      spark.sql("INSERT INTO T VALUES (6, NULL), (7, 'B'), (8, 'B')")
+      build()
+      build()
+      assert(fileRanges == Seq((0L, 1L), (0L, 1L), (2L, 3L), (4L, 5L), (6L, 7L), (8L, 8L)))
+      checkAnswer(spark.sql("SELECT id FROM T WHERE name = 'B'"), Seq(0, 2, 5, 7, 8).map(Row(_)))
+      checkAnswer(spark.sql("SELECT id FROM T WHERE name IS NULL"), Seq(Row(3), Row(6)))
+    }
+  }
+
   test("create multivalue global index") {
     withTable("T") {
       spark.sql("""
