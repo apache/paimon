@@ -20,11 +20,11 @@ from typing import List, Optional, Set
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.options.core_options import CoreOptions, MergeEngine
 from pypaimon.common.options.options import Options
 from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.read.stream_read_builder import StreamReadBuilder
-from pypaimon.schema.schema_manager import SchemaManager
+from pypaimon.schema.schema_manager import SchemaManager, historical_partial_update_options
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.table.table import Table
@@ -453,15 +453,13 @@ class FileStoreTable(Table):
         )
 
     def copy(self, options: dict) -> 'FileStoreTable':
-        table = self._copy(options, resolve_time_travel=True)
-        if table.identifier == self.identifier:
-            return table
+        return self._copy(options, resolve_time_travel=True)
 
-        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-        if any(key in table.table_schema.options for key in SCAN_KEYS):
-            return table
+    def _is_partial_update(self) -> bool:
+        return self.is_primary_key_table and self.options.merge_engine() == MergeEngine.PARTIAL_UPDATE
 
-        env = table.catalog_environment
+    def _load_branch_schema(self) -> Optional[TableSchema]:
+        env = self.catalog_environment
         if env.rest_table_response is not None:
             from pypaimon.api.api_response import ErrorResponse
             from pypaimon.catalog.catalog_exception import TableNotExistException
@@ -471,28 +469,22 @@ class FileStoreTable(Table):
                 from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
                 loader = RESTCatalogLoader(env.catalog_context())
             try:
-                schema = loader.load().load_table_metadata(table.identifier).schema
+                schema = loader.load().load_table_metadata(self.identifier).schema
             except TableNotExistException as exc:
                 if getattr(exc.__cause__, 'resource_type', None) != ErrorResponse.RESOURCE_TYPE_BRANCH:
                     raise
                 # The copy can carry a branch identifier before that branch exists.
-                return table
+                return None
             location = schema.options.get(CoreOptions.PATH.key())
-            if location != table.table_path:
+            if location != self.table_path:
                 from pypaimon.common.file_io import _is_local_path
                 from pypaimon.filesystem.local_file_io import LocalFileIO
 
-                if not (location and _is_local_path(location) and _is_local_path(table.table_path)
-                        and LocalFileIO._to_file(location) == LocalFileIO._to_file(table.table_path)):
+                if not (location and _is_local_path(location) and _is_local_path(self.table_path)
+                        and LocalFileIO._to_file(location) == LocalFileIO._to_file(self.table_path)):
                     raise ValueError("REST resolved a different table location. Reopen the table.")
-        else:
-            schema = table.schema_manager.latest()
-            if schema is None:
-                return table
-
-        # Refresh the schema while retaining the copy's FileIO and catalog binding.
-        target = FileStoreTable(table.file_io, table.identifier, table.table_path, schema, env)
-        return target._copy(table._applied_dynamic_options, resolve_time_travel=True)
+            return schema
+        return self.schema_manager.latest()
 
     def copy_without_time_travel(self, options: dict) -> 'FileStoreTable':
         """Copy this table while preserving its already resolved schema."""
@@ -534,14 +526,6 @@ class FileStoreTable(Table):
                 self.table_schema.options.get(remove_key)):
             raise ValueError(
                 f"Option '{remove_key}' cannot be changed by dynamic options, please use ALTER TABLE instead.")
-        new_options = CoreOptions.copy(self.options).options.to_map()
-        for k, v in options.items():
-            if v is None:
-                new_options.pop(k, None)
-            else:
-                new_options[k] = v
-
-        new_table_schema = self.table_schema.copy(new_options=new_options)
 
         # Cumulative copy() overrides (removals kept as None) vs the on-disk schema.
         applied_options = {**getattr(self, '_applied_dynamic_options', {}), **options}
@@ -550,6 +534,23 @@ class FileStoreTable(Table):
         preserve_snapshot = hasattr(self, "_read_snapshot") and not any(
             key in options for key in SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + [
                 CoreOptions.SCAN_MODE.key(), CoreOptions.BRANCH.key()])
+        resolve_time_travel = resolve_time_travel and not preserve_snapshot
+
+        # Resolve each snapshot against the original schema. Aggregates restored
+        # for a previous snapshot are not user overrides for the next one.
+        source_schema = getattr(self, '_time_travel_source_schema', None)
+        if source_schema is not None and resolve_time_travel:
+            schema, overrides = source_schema, applied_options
+            new_options = dict(source_schema.options)
+        else:
+            schema, overrides = self.table_schema, options
+            new_options = CoreOptions.copy(self.options).options.to_map()
+        for k, v in overrides.items():
+            if v is None:
+                new_options.pop(k, None)
+            else:
+                new_options[k] = v
+        new_table_schema = schema.copy(new_options=new_options)
 
         # Re-encode the branch into the identifier when the option changes, so
         # current_branch() and any catalog-routed snapshot commit see the
@@ -568,13 +569,26 @@ class FileStoreTable(Table):
 
         new_table = FileStoreTable(self.file_io, new_identifier, self.table_path,
                                    new_table_schema, catalog_env)
-        if resolve_time_travel and not preserve_snapshot:
+        if resolve_time_travel:
+            # Partial updates restore the source schema when a selector is cleared.
+            # Capture the target branch's defaults before resolving its snapshot.
+            if new_identifier != self.identifier and (
+                    not any(key in new_options for key in SCAN_KEYS) or new_table._is_partial_update()):
+                branch_schema = new_table._load_branch_schema()
+                if branch_schema is not None:
+                    target = FileStoreTable(self.file_io, new_identifier, self.table_path, branch_schema, catalog_env)
+                    return target._copy(applied_options, resolve_time_travel=True)
+
             # Resolve snapshots, tags and schemas in the target branch.
             time_travel_schema = new_table._try_time_travel(Options(new_options), set(applied_options))
             if time_travel_schema is not None:
                 new_table = FileStoreTable(self.file_io, new_identifier, self.table_path,
                                            time_travel_schema, catalog_env)
+                if new_table._is_partial_update():
+                    source_schema = schema
 
+        if source_schema is not None:
+            new_table._time_travel_source_schema = source_schema
         new_table._applied_dynamic_options = applied_options
         if preserve_snapshot:
             new_table._read_snapshot = self._read_snapshot
@@ -608,11 +622,11 @@ class FileStoreTable(Table):
         except Exception:
             return None
 
-    @staticmethod
     def _exclude_current_schema_field_options(
-            historical_schema: TableSchema, options: Options, dynamic_option_keys: Set[str]) -> dict:
+            self, historical_schema: TableSchema, options: Options, dynamic_option_keys: Set[str]) -> dict:
         # Keep scan and runtime options, but restore column declarations to match historical fields.
         historical_options = dict(options.to_map())
+        restore = historical_partial_update_options(historical_schema, self.table_schema, dynamic_option_keys)
         for keys in (
                 (CoreOptions.VECTOR_FIELD.key(),),
                 (CoreOptions.BLOB_FIELD.key(),),
@@ -622,11 +636,12 @@ class FileStoreTable(Table):
             if any(key in dynamic_option_keys for key in keys):
                 # Preserve explicit overrides and removals, including those from earlier copies.
                 continue
-            for key in keys:
-                if key in historical_schema.options:
-                    historical_options[key] = historical_schema.options[key]
-                else:
-                    historical_options.pop(key, None)
+            restore.update((key, historical_schema.options.get(key)) for key in keys)
+        for key, value in restore.items():
+            if value is not None:
+                historical_options[key] = value
+            else:
+                historical_options.pop(key, None)
         return historical_options
 
     def _create_external_paths(self) -> List[str]:
