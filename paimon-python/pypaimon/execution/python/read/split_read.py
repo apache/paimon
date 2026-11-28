@@ -1399,6 +1399,33 @@ class DataEvolutionSplitRead(SplitRead):
             nested_name_paths=nested_name_paths,
             limit=limit,
         )
+
+        # Rebind top-level physical predicate fields for Data Evolution reads.
+        def has_only_top_level_fields(predicate):
+            if predicate is None:
+                return False
+            if predicate.method in ('and', 'or'):
+                return all(
+                    has_only_top_level_fields(child)
+                    for child in predicate.literals or []
+                )
+            return not predicate.field_path or len(predicate.field_path) == 1
+
+        physical_predicate = None
+        if has_only_top_level_fields(self.predicate):
+            physical_predicate = predicate_for_physical_fields(
+                self.predicate, self.table.fields
+            )
+
+        read_type_names = {field.name for field in read_type}
+        if (
+                physical_predicate is not None
+                and predicate_field_names(physical_predicate).issubset(read_type_names)
+        ):
+            self.predicate_for_reader = rewrite_predicate_indices(
+                physical_predicate, read_type
+            )
+
         self.outer_extract_name_paths = outer_extract_name_paths
         self.outer_flat_read_type = outer_flat_read_type
         self._post_merge_filter = post_merge_filter
@@ -1481,6 +1508,7 @@ class DataEvolutionSplitRead(SplitRead):
             descriptor_field_indices=descriptor_field_indices_for_table(
                 self.table, self.read_fields),
             vector_field_indices=vector_field_indices(self.read_fields))
+
         if self.predicate_for_reader is not None:
             reader = FilterRecordBatchReader(
                 merge_reader,
