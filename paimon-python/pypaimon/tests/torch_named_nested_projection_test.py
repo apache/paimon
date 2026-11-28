@@ -160,14 +160,7 @@ def test_data_evolution_partial_row_keeps_arrow_boundary(tmp_path, read_backend)
             'user_id': 'id', 'city': 'profile.city', 'source': "attributes['source']",
         })
         read, splits = builder.new_read(), builder.new_scan().plan().splits()
-        if read_backend == 'python':
-            message = 'ROW nested-field projection on data-evolution tables is not yet supported'
-            with pytest.raises(NotImplementedError, match=message):
-                read.to_arrow(splits)
-            with pytest.raises(NotImplementedError, match=message):
-                read.to_torch(splits, streaming=False)
-        else:
-            _assert_materialized_indexing(read, splits)
+        _assert_materialized_indexing(read, splits)
 
 
 @pytest.mark.parametrize('limit', [None, 0, 1, 3])
