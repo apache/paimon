@@ -198,6 +198,7 @@ def test_named_map_keeps_authorization_boundary(projected_table):
         with pytest.raises(NotImplementedError, match='with query authorization'):
             read.to_torch(splits, streaming=False)
 
+
 @pytest.mark.parametrize('filter_first', [True, False])
 @pytest.mark.parametrize('read_backend', ['python'], indirect=True)
 def test_data_evolution_named_whole_row_and_nested_field_with_filter(
