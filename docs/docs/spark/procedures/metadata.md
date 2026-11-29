@@ -174,9 +174,8 @@ Repeat the same call after upstream commits. Changing the definition with `ALTER
 TBLPROPERTIES` causes the next call to rebuild the target. Keep the source checkpoint and its
 following snapshots available to continue refreshing incrementally.
 
-On catalogs that publish snapshots by filesystem rename, pause refresh and other writers
-during destructive rollback or branch replacement. When multiple JVMs share a local warehouse,
-serialize writers or use a catalog with commit locking or atomic compare-and-set.
+See [Incremental Materialized Tables](../../multimodal-table/data-evolution-materialized-tables)
+for change planning, checkpoint recovery, and concurrent-write behavior.
 
 ## create_function
 

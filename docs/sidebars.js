@@ -191,7 +191,8 @@ const sidebars = {
         },
         "items": [
           "multimodal-table/data-evolution-file-layout",
-          "multimodal-table/data-evolution-maintenance"
+          "multimodal-table/data-evolution-maintenance",
+          "multimodal-table/data-evolution-materialized-tables"
         ]
       },
       {
