@@ -38,6 +38,7 @@ import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.DateType;
 import org.apache.paimon.types.DoubleType;
 import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.MapType;
@@ -45,6 +46,7 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarCharType;
 import org.apache.paimon.types.VariantType;
 import org.apache.paimon.utils.ChangelogManager;
+import org.apache.paimon.utils.DateTimeUtils;
 import org.apache.paimon.utils.FailingFileIO;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.TagManager;
@@ -62,6 +64,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -1288,6 +1291,157 @@ public class SchemaManagerTest {
                 .doesNotThrowAnyException();
         assertThatCode(() -> table.copy(Collections.singletonMap("type", "table")))
                 .doesNotThrowAnyException();
+    }
+
+    @Test
+    public void testRejectPartitionNameChangesAfterData() throws Exception {
+        // These options are part of the partition directory name. An empty table can still change
+        // them; once a snapshot exists the change is rejected and the written files stay readable.
+        SchemaManager stringManager =
+                createPartitionedTable(
+                        "string-part",
+                        RowType.of(new IntType(), new VarCharType()),
+                        Collections.emptyMap());
+        stringManager.commitChanges(
+                SchemaChange.setOption("partition.default-name", "null_part"),
+                SchemaChange.setOption("partition.legacy-name", "false"));
+        assertThat(stringManager.latest().get().options())
+                .containsEntry("partition.default-name", "null_part")
+                .containsEntry("partition.legacy-name", "false");
+        stringManager.commitChanges(
+                SchemaChange.removeOption("partition.default-name"),
+                SchemaChange.removeOption("partition.legacy-name"));
+        assertThat(stringManager.latest().get().options())
+                .doesNotContainKey("partition.default-name")
+                .doesNotContainKey("partition.legacy-name");
+
+        FileStoreTable stringTable = fileStoreTable(stringManager);
+        writeRows(
+                stringTable,
+                tempDir + "/io-string",
+                GenericRow.of(1, null),
+                GenericRow.of(2, BinaryString.fromString("a")));
+
+        assertPartitionOptionRejected(
+                stringManager, SchemaChange.setOption("partition.default-name", "null_part"));
+        assertPartitionOptionRejected(
+                stringManager, SchemaChange.removeOption("partition.default-name"));
+        assertPartitionOptionRejected(
+                stringManager, SchemaChange.setOption("partition.legacy-name", "false"));
+        assertPartitionOptionRejected(
+                stringManager, SchemaChange.removeOption("partition.legacy-name"));
+        assertThat(readRows(stringTable, false)).containsExactlyInAnyOrder("+I 1 null", "+I 2 a");
+
+        // Issue #11459: a DATE partition written with the legacy directory name.
+        SchemaManager dateManager =
+                createPartitionedTable(
+                        "date-part",
+                        RowType.of(new IntType(), new DateType()),
+                        Collections.emptyMap());
+        FileStoreTable dateTable = fileStoreTable(dateManager);
+        int epochDay = DateTimeUtils.toInternal(LocalDate.of(2024, 1, 1));
+        writeRows(dateTable, tempDir + "/io-date", GenericRow.of(1, epochDay));
+        assertPartitionOptionRejected(
+                dateManager, SchemaChange.setOption("partition.legacy-name", "false"));
+        assertPartitionOptionRejected(
+                dateManager, SchemaChange.removeOption("partition.legacy-name"));
+        assertThat(readRows(dateTable, true)).containsExactly("+I 1 " + epochDay);
+
+        // Restating the stored value is not a change. Resetting or replacing it is.
+        Map<String, String> namedOptions = new HashMap<>();
+        namedOptions.put("partition.default-name", "null_part");
+        namedOptions.put("partition.legacy-name", "false");
+        SchemaManager namedManager =
+                createPartitionedTable(
+                        "named-part", RowType.of(new IntType(), new VarCharType()), namedOptions);
+        FileStoreTable namedTable = fileStoreTable(namedManager);
+        writeRows(namedTable, tempDir + "/io-named", GenericRow.of(1, null));
+        assertThatCode(
+                        () ->
+                                namedManager.commitChanges(
+                                        SchemaChange.setOption(
+                                                "partition.default-name", "null_part"),
+                                        SchemaChange.setOption("partition.legacy-name", "false")))
+                .doesNotThrowAnyException();
+        assertPartitionOptionRejected(
+                namedManager, SchemaChange.setOption("partition.default-name", "other"));
+        assertPartitionOptionRejected(
+                namedManager, SchemaChange.removeOption("partition.default-name"));
+        assertPartitionOptionRejected(
+                namedManager, SchemaChange.setOption("partition.legacy-name", "true"));
+        assertPartitionOptionRejected(
+                namedManager, SchemaChange.removeOption("partition.legacy-name"));
+        assertThat(namedManager.latest().get().options())
+                .containsEntry("partition.default-name", "null_part")
+                .containsEntry("partition.legacy-name", "false");
+        assertThat(readRows(namedTable, false)).containsExactly("+I 1 null");
+    }
+
+    private SchemaManager createPartitionedTable(
+            String name, RowType rowType, Map<String, String> options) throws Exception {
+        Path tableRoot = new Path(tempDir.toString(), name);
+        SchemaManager schemaManager = new FileSystemSchemaManager(LocalFileIO.create(), tableRoot);
+        schemaManager.createTable(
+                new Schema(
+                        rowType.getFields(),
+                        Collections.singletonList("f1"),
+                        Collections.emptyList(),
+                        options,
+                        ""));
+        return schemaManager;
+    }
+
+    private static FileStoreTable fileStoreTable(SchemaManager schemaManager) {
+        return FileStoreTableFactory.create(
+                LocalFileIO.create(), schemaManager.schemaDirectory().getParent());
+    }
+
+    private static void writeRows(FileStoreTable table, String ioDir, InternalRow... rows)
+            throws Exception {
+        String commitUser = UUID.randomUUID().toString();
+        TableWriteImpl<?> write = table.newWrite(commitUser).withIOManager(IOManager.create(ioDir));
+        TableCommitImpl commit = table.newCommit(commitUser);
+        for (InternalRow row : rows) {
+            write.write(row);
+        }
+        commit.commit(1, write.prepareCommit(false, 1));
+        write.close();
+        commit.close();
+    }
+
+    private static List<String> readRows(FileStoreTable table, boolean datePartition)
+            throws Exception {
+        List<String> actual = new ArrayList<>();
+        try (RecordReaderIterator<InternalRow> iterator =
+                new RecordReaderIterator<>(
+                        table.newRead().createReader(table.newSnapshotReader().read()))) {
+            while (iterator.hasNext()) {
+                InternalRow row = iterator.next();
+                String value;
+                if (row.isNullAt(1)) {
+                    value = "null";
+                } else if (datePartition) {
+                    value = String.valueOf(row.getInt(1));
+                } else {
+                    value = row.getString(1).toString();
+                }
+                actual.add(
+                        String.format(
+                                "%s %d %s", row.getRowKind().shortString(), row.getInt(0), value));
+            }
+        }
+        return actual;
+    }
+
+    private static void assertPartitionOptionRejected(
+            SchemaManager schemaManager, SchemaChange change) {
+        String key =
+                change instanceof SchemaChange.SetOption
+                        ? ((SchemaChange.SetOption) change).key()
+                        : ((SchemaChange.RemoveOption) change).key();
+        assertThatThrownBy(() -> schemaManager.commitChanges(change))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Change '" + key + "' is not supported yet.");
     }
 
     @Test
