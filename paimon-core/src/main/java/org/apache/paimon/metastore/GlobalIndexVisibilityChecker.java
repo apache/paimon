@@ -55,6 +55,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
+import static org.apache.paimon.utils.ExceptionUtils.findThrowable;
 
 /** Checks whether newly added data files are covered by existing global indexes. */
 class GlobalIndexVisibilityChecker {
@@ -111,7 +112,11 @@ class GlobalIndexVisibilityChecker {
             visible = visibleIn(snapshot, snapshot.id() > appendSnapshotId);
             checkedSnapshot = snapshot;
             return visible;
-        } catch (UncheckedIOException e) {
+        } catch (RuntimeException e) {
+            // Parallel manifest planning can wrap I/O failures more than once.
+            if (!findThrowable(e, IOException.class).isPresent()) {
+                throw e;
+            }
             LOG.warn(
                     "Cannot verify unindexed rows in snapshot {} for {}",
                     snapshot.id(),
