@@ -23,7 +23,7 @@ under the License.
 
 # Consumers, Views, and Functions
 
-Manage consumer positions, partition completion, view dialects, and stored functions.
+Manage consumer positions, partition completion, view dialects, ROW materializations, and stored functions.
 See [Streaming Recovery](../streaming-recovery), [SQL Functions](../sql-functions), and
 [Views](../../concepts/views) for the corresponding feature guides.
 
@@ -123,6 +123,60 @@ CALL sys.alter_view_dialect('view_identifier', 'drop', 'spark');
 
 CALL sys.alter_view_dialect(`view` => 'view_identifier', `action` => 'drop');
 ```
+
+## refresh_materialized_table
+
+Refresh a ROW materialization of a single Paimon Data Evolution table. The first call populates the
+target. Later calls use the target's snapshot checkpoint to refresh source appends, partial-column
+updates, overwrites, and deletion-vector changes. The procedure returns the applied
+`source_snapshot_id` as a `BIGINT` or `0` when the source has no snapshots.
+
+The procedure evaluates the bound projection on the Spark driver and uses Paimon's snapshot
+refresher to publish the target data and checkpoint together.
+
+Pass the target identifier as the required `table` argument. Create the target as a dedicated Data
+Evolution table with deletion vectors, `file.format=row`, and a `source_row_id BIGINT` column. The
+procedure fills `source_row_id`. Match the remaining target columns to the names, types, and order
+of the stored `SELECT` output. Target columns must have no defaults or generation expressions.
+The definition supports deterministic Spark built-in expressions that can run on a single row
+and an optional `WHERE`. Unqualified source names resolve in the target database. The procedure
+rejects session variables, SQL variable substitution, catalog functions, and expressions that
+require Spark plan execution. Projections can read native BLOB data. BLOB descriptors and BLOB
+views cannot participate in the definition or the target schema.
+
+Use single-branch source and target tables with full batch scans and no per-user query policies.
+Refresh requires scans to fail on lost or corrupt files. Each refresh pins the source data to the
+branch head and applies the current source schema.
+
+This Spark 4.1 example assumes `paimon.default.events` is a Data Evolution table with columns
+`id INT`, `payload VARIANT`, and `enabled BOOLEAN`.
+
+```sql
+CREATE TABLE paimon.default.pose_mv (
+  source_row_id BIGINT,
+  id INT,
+  pose_200 ARRAY<FLOAT>
+) TBLPROPERTIES (
+  'bucket' = '-1',
+  'row-tracking.enabled' = 'true',
+  'data-evolution.enabled' = 'true',
+  'deletion-vectors.enabled' = 'true',
+  'file.format' = 'row',
+  'materialized-table.definition-query' =
+    'SELECT id, try_variant_get(payload, \'$.pose\', \'array<float>\') AS pose_200
+     FROM paimon.default.events WHERE enabled'
+);
+
+CALL paimon.sys.refresh_materialized_table(table => 'default.pose_mv');
+```
+
+Repeat the same call after upstream commits. Changing the definition with `ALTER TABLE SET
+TBLPROPERTIES` causes the next call to rebuild the target. Keep the source checkpoint and its
+following snapshots available to continue refreshing incrementally.
+
+On catalogs that publish snapshots by filesystem rename, pause refresh and other writers
+during destructive rollback or branch replacement. When multiple JVMs share a local warehouse,
+serialize writers or use a catalog with commit locking or atomic compare-and-set.
 
 ## create_function
 

@@ -47,6 +47,10 @@ public class Snapshot implements Serializable {
 
     public static final long FIRST_SNAPSHOT_ID = 1;
 
+    /** Snapshot property for the source position applied to a materialized table. */
+    public static final String MATERIALIZED_TABLE_REFRESH_CHECKPOINT =
+            "materialized-table.refresh-checkpoint";
+
     protected static final int CURRENT_VERSION = 3;
 
     protected static final String FIELD_VERSION = "version";

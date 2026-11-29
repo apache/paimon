@@ -37,10 +37,14 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+
+import static org.apache.paimon.Snapshot.MATERIALIZED_TABLE_REFRESH_CHECKPOINT;
 
 /**
  * Remove unexisting manifest files from the latest snapshot's manifest list.
@@ -110,8 +114,17 @@ public class RemoveUnexistingManifests {
         Pair<String, Long> baseManifestList = manifestList.write(existingManifestFiles);
         Pair<String, Long> deltaManifestList = manifestList.write(Collections.emptyList());
 
+        Map<String, String> properties =
+                latest.properties() == null ? new HashMap<>() : new HashMap<>(latest.properties());
+        properties.remove(MATERIALIZED_TABLE_REFRESH_CHECKPOINT);
         if (!commit.replaceManifestList(
-                latest, totalRecordCount, baseManifestList, deltaManifestList)) {
+                latest,
+                totalRecordCount,
+                baseManifestList,
+                deltaManifestList,
+                latest.indexManifest(),
+                latest.nextRowId(),
+                properties)) {
             throw new RuntimeException(
                     "Failed, snapshot conflict, maybe multiple jobs is running to commit snapshots.");
         }

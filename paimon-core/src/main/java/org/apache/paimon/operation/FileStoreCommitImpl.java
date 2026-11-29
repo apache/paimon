@@ -106,6 +106,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -124,6 +125,7 @@ import java.util.stream.Collectors;
 
 import static java.util.Collections.emptyList;
 import static java.util.Collections.emptyMap;
+import static org.apache.paimon.Snapshot.MATERIALIZED_TABLE_REFRESH_CHECKPOINT;
 import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.manifest.ManifestEntry.nullableRecordCount;
@@ -198,6 +200,9 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     @Nullable private RuntimeException rangeSortConflict;
     private long lastCommittedSnapshotId = -1L;
     @Nullable private Snapshot.Operation operation;
+    @Nullable private Snapshot expectedSnapshot;
+    @Nullable private TableSchema expectedSchema;
+    private boolean snapshotPublicationAttempted;
     @Nullable private IOManager ioManager;
 
     public FileStoreCommitImpl(
@@ -324,6 +329,19 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         return this;
     }
 
+    @Override
+    public FileStoreCommit withExpectedSnapshot(
+            @Nullable Snapshot expectedSnapshot, TableSchema expectedSchema) {
+        this.expectedSnapshot = expectedSnapshot;
+        this.expectedSchema = checkNotNull(expectedSchema);
+        return this;
+    }
+
+    @Override
+    public boolean snapshotPublicationAttempted() {
+        return snapshotPublicationAttempted;
+    }
+
     @Nullable
     @Override
     public Snapshot.Operation operation() {
@@ -390,6 +408,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         Map<Pair<BinaryRow, Integer>, Long> compactionBaselines =
                 prepareConflictChecks(commitMessages);
         ManifestEntryChanges changes = collectChanges(commitMessages);
+        checkSingleSnapshotCommit(changes);
         List<ManifestEntry> committedCompactFiles = changes.compactTableFiles;
         Set<Pair<BinaryRow, Integer>> materializedBuckets = materializedBuckets(commitMessages);
         try {
@@ -524,6 +543,15 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         return false;
     }
 
+    private void checkSingleSnapshotCommit(ManifestEntryChanges changes) {
+        checkArgument(
+                expectedSchema == null
+                        || (changes.compactTableFiles.isEmpty()
+                                && changes.compactChangelog.isEmpty()
+                                && changes.compactIndexFiles.isEmpty()),
+                "A commit with an expected snapshot cannot include compaction.");
+    }
+
     @Override
     public int overwritePartition(Map<String, String> partition, ManifestCommittable committable) {
         if (LOG.isDebugEnabled()) {
@@ -571,6 +599,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         Map<Pair<BinaryRow, Integer>, Long> compactionBaselines =
                 prepareConflictChecks(committable.fileCommittables());
         ManifestEntryChanges changes = collectChanges(committable.fileCommittables());
+        checkSingleSnapshotCommit(changes);
         if (!changes.appendChangelog.isEmpty() || !changes.compactChangelog.isEmpty()) {
             StringBuilder warnMessage =
                     new StringBuilder(
@@ -1139,6 +1168,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         int retryCount = 0;
         RetryCommitResult retryResult = null;
         long startMillis = System.currentTimeMillis();
+        SnapshotManager snapshots =
+                expectedSchema == null ? snapshotManager : snapshotManager.withoutCache();
         while (true) {
             Exception failure;
             try {
@@ -1152,7 +1183,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 properties,
                                 commitKind,
                                 allowRollback,
-                                snapshotManager::latestSnapshot,
+                                snapshots::latestSnapshot,
                                 detectConflicts,
                                 statsFileName);
                 notifyCommitSuccess(result);
@@ -1358,6 +1389,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         boolean hasOverwriteSinceLastAttempt = false;
         if (retryResult instanceof CommitFailRetryResult && latestSnapshot != null) {
             CommitFailRetryResult commitFailRetry = (CommitFailRetryResult) retryResult;
+            SnapshotManager snapshots =
+                    expectedSchema == null ? snapshotManager : snapshotManager.withoutCache();
             Map<Long, Snapshot> snapshotCache = new HashMap<>();
             snapshotCache.put(latestSnapshot.id(), latestSnapshot);
             long startCheckSnapshot = Snapshot.FIRST_SNAPSHOT_ID;
@@ -1367,7 +1400,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 startCheckSnapshot = commitFailRetry.latestSnapshot.id() + 1;
             }
             for (long i = startCheckSnapshot; i <= latestSnapshot.id(); i++) {
-                Snapshot snapshot = snapshotCache.computeIfAbsent(i, snapshotManager::snapshot);
+                Snapshot snapshot = snapshotCache.computeIfAbsent(i, snapshots::snapshot);
                 hasOverwriteSinceLastAttempt |= snapshot.commitKind() == CommitKind.OVERWRITE;
                 if (snapshot.commitUser().equals(commitUser)
                         && snapshot.commitIdentifier() == identifier
@@ -1375,6 +1408,19 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     lastCommittedSnapshotId = snapshot.id();
                     return new SuccessCommitResult();
                 }
+            }
+        }
+
+        if (expectedSchema != null && !Objects.equals(expectedSnapshot, latestSnapshot)) {
+            throw new ConcurrentModificationException(
+                    "The snapshot of " + tableName + " changed since the write was planned.");
+        }
+        if (expectedSchema != null) {
+            TableSchema latestSchema =
+                    schemaManager.latestOrThrow("Cannot get latest schema for table " + tableName);
+            if (expectedSchema.id() != latestSchema.id() || !expectedSchema.equals(latestSchema)) {
+                throw new ConcurrentModificationException(
+                        "The schema of " + tableName + " changed since the write was planned.");
             }
         }
 
@@ -1512,7 +1558,10 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         }
 
         TableSchema latestSchema =
-                schemaManager.latestOrThrow("Cannot get latest schema for table " + tableName);
+                expectedSchema != null
+                        ? expectedSchema
+                        : schemaManager.latestOrThrow(
+                                "Cannot get latest schema for table " + tableName);
         Long currentWatermark = latestSnapshot == null ? null : latestSnapshot.watermark();
         if (watermark != null && (currentWatermark == null || watermark > currentWatermark)) {
             TagPeriodHandler.validateWatermark(options, watermark);
@@ -1639,6 +1688,24 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 properties =
                         SequenceSnapshotProperties.mergeMaxSequenceNumber(
                                 properties, latestMaxSequenceNumber, deltaFiles);
+            }
+
+            if (latestSnapshot != null
+                    && latestSnapshot.properties() != null
+                    && latestSnapshot
+                            .properties()
+                            .containsKey(MATERIALIZED_TABLE_REFRESH_CHECKPOINT)
+                    && !properties.containsKey(MATERIALIZED_TABLE_REFRESH_CHECKPOINT)
+                    && (commitKind == CommitKind.COMPACT
+                            || commitKind == CommitKind.ANALYZE
+                            || (commitKind == CommitKind.APPEND
+                                    && deltaFiles.isEmpty()
+                                    && !containsFileDeletionOrDeletionVectors(
+                                            deltaFiles, indexFiles)))) {
+                properties = new HashMap<>(properties);
+                properties.put(
+                        MATERIALIZED_TABLE_REFRESH_CHECKPOINT,
+                        latestSnapshot.properties().get(MATERIALIZED_TABLE_REFRESH_CHECKPOINT));
             }
 
             // prepare snapshot file
@@ -2155,6 +2222,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             for (PartitionEntry entry : deltaPartitionEntries) {
                 statistics.add(entry.toPartitionStatistics(partitionComputer));
             }
+            snapshotPublicationAttempted = true;
             return snapshotCommit.commit(
                     baseSnapshot == null ? null : baseSnapshot.uuid(),
                     newSnapshot,

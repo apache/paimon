@@ -25,6 +25,7 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.operation.metrics.CommitMetrics;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.utils.FileStorePathFactory;
@@ -57,6 +58,16 @@ public interface FileStoreCommit extends AutoCloseable {
     boolean isRangeSortConflict(RuntimeException failure);
 
     FileStoreCommit withOperation(Snapshot.Operation operation);
+
+    /**
+     * Requires the expected head and schema for a single append or overwrite snapshot. A null
+     * snapshot expects an empty table. The committable must not contain compaction changes.
+     */
+    FileStoreCommit withExpectedSnapshot(
+            @Nullable Snapshot expectedSnapshot, TableSchema expectedSchema);
+
+    /** Whether this committer has attempted to publish any snapshot. */
+    boolean snapshotPublicationAttempted();
 
     /** Operation recorded on snapshots committed by this instance, or null when unset. */
     @Nullable

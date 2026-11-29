@@ -2995,8 +2995,10 @@ public class FileStoreCommitTest {
         assertThat(store.readKvsFromSnapshot(2)).hasSize(1);
     }
 
-    @Test
-    public void testCommitRetryAfterFalseSuccessDoesNotCleanManifest() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testCommitRetryAfterFalseSuccessDoesNotCleanManifest(boolean guarded)
+            throws Exception {
         TestFileStore store = createStore(false);
         KeyValue kv = gen.next();
         AtomicReference<ManifestCommittable> committableRef = new AtomicReference<>();
@@ -3020,7 +3022,14 @@ public class FileStoreCommitTest {
                         new FalseSuccessSnapshotCommit(
                                 new RenamingSnapshotCommit(
                                         store.snapshotManager(), Lock.empty())))) {
+            if (guarded) {
+                commit.withExpectedSnapshot(
+                        null,
+                        new FileSystemSchemaManager(store.fileIO(), store.options().path())
+                                .latestOrThrow("Expected a schema"));
+            }
             commit.commit(committable, false);
+            assertThat(commit.snapshotPublicationAttempted()).isTrue();
         }
 
         Snapshot latestSnapshot = checkNotNull(store.snapshotManager().latestSnapshot());

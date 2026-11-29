@@ -1,0 +1,621 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.paimon.spark.sql
+
+import org.apache.paimon.Snapshot
+import org.apache.paimon.catalog.Identifier
+import org.apache.paimon.format.blob.BlobFileFormat.isBlobFile
+import org.apache.paimon.io.DataFileMeta
+import org.apache.paimon.spark.PaimonSparkTestBase
+import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.table.source.DataSplit
+import org.apache.paimon.types.VectorType.isVectorStoreFile
+import org.apache.paimon.utils.DataEvolutionUtils
+
+import org.apache.spark.sql.Row
+
+import scala.collection.JavaConverters._
+
+class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
+
+  test("refresh a ROW materialized table after partial updates and a DV-only delete") {
+    withTable("events", "pose_mv") {
+      sql(s"""
+             |CREATE TABLE events (id INT, payload VARIANT, enabled BOOLEAN)
+             |TBLPROPERTIES ($dataEvolutionOptions)
+             |""".stripMargin)
+      val select =
+        """SELECT e.id, try_variant_get(e.payload, '$.pose', 'array<float>') AS pose_200
+          |FROM events AS e WHERE e.enabled""".stripMargin
+      val definition = select.replace("'", "\\'")
+      sql(s"""
+             |CREATE TABLE pose_mv (source_row_id BIGINT, id INT, pose_200 ARRAY<FLOAT>)
+             |TBLPROPERTIES (
+             |  $dataEvolutionOptions,
+             |  'file.format' = 'row',
+             |  'materialized-table.definition-query' = '$definition')
+             |""".stripMargin)
+      sql("""INSERT INTO events VALUES (10, parse_json('{"pose":[10.5,null]}'), true)""")
+      sql("""
+            |INSERT INTO events SELECT /*+ COALESCE(1) */ * FROM VALUES
+            |  (11, parse_json('{"pose":[20.5,null]}'), true),
+            |  (12, parse_json('{"pose":[30.5,null]}'), true),
+            |  (13, parse_json('{"pose":[40.5,null]}'), false)
+            |""".stripMargin)
+
+      val source = table("events")
+      val target = table("pose_mv")
+      val first = source.snapshotManager().latestSnapshot()
+      val call = s"CALL paimon.sys.refresh_materialized_table(table => '$dbName0.pose_mv')"
+      sql("USE paimon.default")
+      try {
+        checkAnswer(sql(call), Row(first.id()))
+      } finally {
+        sql(s"USE paimon.$dbName0")
+      }
+      val bootstrap = target.snapshotManager().latestSnapshot()
+      checkAnswer(
+        sql("SELECT source_row_id, id, pose_200 FROM pose_mv"),
+        Seq(
+          Row(0L, 10, Seq(10.5f, null)),
+          Row(1L, 11, Seq(20.5f, null)),
+          Row(2L, 12, Seq(30.5f, null))))
+      assert(
+        target
+          .newReadBuilder()
+          .newScan()
+          .plan()
+          .splits()
+          .asScala
+          .flatMap(_.asInstanceOf[DataSplit].dataFiles().asScala)
+          .forall(_.fileName().endsWith(".row")))
+      val untouchedRowId = sql("SELECT _ROW_ID FROM pose_mv WHERE id = 12").head().getLong(0)
+
+      sql("""UPDATE events SET payload = parse_json('{"pose":[11.5,null]}') WHERE id = 10""")
+      val payloadUpdate = source.snapshotManager().latestSnapshot()
+      assert(
+        writtenColumns(source, payloadUpdate) == Set(source.rowType().getField("payload").id()))
+      sql("UPDATE events SET enabled = true WHERE id = 13")
+      val updated = source.snapshotManager().latestSnapshot()
+      assert(writtenColumns(source, updated) == Set(source.rowType().getField("enabled").id()))
+      assert(updated.nextRowId() == first.nextRowId())
+      sql("DELETE FROM events WHERE id = 11")
+      val deleted = source.snapshotManager().latestSnapshot()
+      assert(source.store().manifestListFactory().create().readDeltaManifests(deleted).isEmpty)
+      assert(deleted.indexManifest() != updated.indexManifest())
+
+      checkAnswer(sql(call), Row(deleted.id()))
+      checkAnswer(
+        sql("SELECT source_row_id, id, pose_200 FROM pose_mv"),
+        Seq(
+          Row(0L, 10, Seq(11.5f, null)),
+          Row(2L, 12, Seq(30.5f, null)),
+          Row(3L, 13, Seq(40.5f, null))))
+      checkAnswer(sql("SELECT _ROW_ID FROM pose_mv WHERE id = 12"), Row(untouchedRowId))
+      val refreshed = target.snapshotManager().latestSnapshot()
+      assert(refreshed.id() == bootstrap.id() + 1)
+      assert(refreshed.nextRowId() == bootstrap.nextRowId().longValue() + 2)
+
+      checkAnswer(sql(call), Row(deleted.id()))
+      assert(target.snapshotManager().latestSnapshot() == refreshed)
+
+      sql(s"""
+             |ALTER TABLE pose_mv SET TBLPROPERTIES (
+             |  'materialized-table.definition-query' = '$definition AND e.id = 12')
+             |""".stripMargin)
+      checkAnswer(sql(call), Row(deleted.id()))
+      checkAnswer(
+        sql("SELECT source_row_id, id, pose_200 FROM pose_mv"),
+        Row(2L, 12, Seq(30.5f, null)))
+    }
+  }
+
+  test("reject a nondeterministic SELECT before publishing target data") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      sql(s"""
+             |CREATE TABLE pose_mv (source_row_id BIGINT, value DOUBLE)
+             |TBLPROPERTIES (
+             |  $dataEvolutionOptions,
+             |  'file.format' = 'row',
+             |  'materialized-table.definition-query' = 'SELECT rand() AS value FROM events')
+             |""".stripMargin)
+
+      assertRefreshRejected("requires deterministic built-in expressions")
+    }
+  }
+
+  test("reject session variables and SQL substitution in a stored definition") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      sql("INSERT INTO events VALUES (1)")
+      sql("DECLARE VARIABLE mv_bias INT DEFAULT 10")
+      try {
+        createRowTarget("value INT", "id + session.mv_bias AS value", "true")
+        assertRefreshRejected("requires deterministic built-in expressions")
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS session.mv_bias")
+      }
+
+      val definition = "SELECT id + ${mv.bias} AS value FROM events"
+      withSQLConf("spark.sql.variable.substitute" -> "false") {
+        sql(s"""
+               |ALTER TABLE pose_mv SET TBLPROPERTIES (
+               |  'materialized-table.definition-query' = '$definition')
+               |""".stripMargin)
+      }
+      withSQLConf("spark.sql.variable.substitute" -> "true", "mv.bias" -> "10") {
+        assertRefreshRejected("cannot use SQL variable substitution")
+      }
+    }
+  }
+
+  test("refresh deterministic Spark runtime replacements") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT, x INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      val projection = "id, try_add(x, 5) AS value"
+      val predicate = "nvl(try_add(x, 1), 0) >= 0"
+      createRowTarget("id INT, value INT", projection, predicate)
+      insertEvents("(1, 1), (2, 2147483647), (3, NULL)")
+      refreshAndCheck(projection, predicate)
+
+      sql("UPDATE events SET x = -5 WHERE id = 1")
+      sql("UPDATE events SET x = 4 WHERE id = 2")
+      insertEvents("(4, 5)")
+      refreshAndCheck(projection, predicate)
+    }
+  }
+
+  test("refresh Spark read-side CHAR expressions") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT, code CHAR(4)) TBLPROPERTIES ($dataEvolutionOptions)")
+      val projection = "id, length(code) AS code_length"
+      val predicate = "length(code) = 4"
+      createRowTarget("id INT, code_length INT", projection, predicate)
+      sql("INSERT INTO events VALUES (1, 'a')")
+      refreshAndCheck(projection, predicate)
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(0L, 1, 4))
+
+      sql("INSERT INTO events VALUES (2, 'ab')")
+      refreshAndCheck(projection, predicate)
+    }
+  }
+
+  test("reject catalog functions that are folded during analysis") {
+    withTable("events", "pose_mv") {
+      sql(s"""
+             |CREATE TABLE events (id INT, ds STRING) PARTITIONED BY (ds)
+             |TBLPROPERTIES ($dataEvolutionOptions)
+             |""".stripMargin)
+      sql("INSERT INTO events VALUES (1, 'a')")
+      createRowTarget("id INT", "id", s"ds = sys.max_pt('$dbName0.events')")
+      assertRefreshRejected("requires Spark built-in functions")
+    }
+  }
+
+  test("reject sources using an incremental batch scan mode") {
+    withTable("events", "pose_mv") {
+      sql(s"""
+             |CREATE TABLE events (id INT)
+             |TBLPROPERTIES ($dataEvolutionOptions, 'scan.mode' = 'latest-delta')
+             |""".stripMargin)
+      sql("INSERT INTO events VALUES (1)")
+      sql("INSERT INTO events VALUES (2)")
+      checkAnswer(sql("SELECT id FROM events"), Row(2))
+      createRowTarget("id INT", "id", "true")
+      assertRefreshRejected("must read the current branch head")
+    }
+  }
+
+  test("refresh with the latest source schema after DDL alone") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      createRowTarget("id INT", "id", "true")
+      sql("INSERT INTO events VALUES (1)")
+      val bootstrap = refreshAndCheck("id", "true")
+      val head = table("events").snapshotManager().latestSnapshot()
+
+      sql("ALTER TABLE events ALTER COLUMN id COMMENT 'event identifier'")
+      sql("ALTER TABLE events ADD COLUMNS (extra INT)")
+      sql("ALTER TABLE pose_mv ADD COLUMNS (extra INT)")
+      sql("""
+            |ALTER TABLE pose_mv SET TBLPROPERTIES (
+            |  'materialized-table.definition-query' = 'SELECT id, extra FROM events')
+            |""".stripMargin)
+      assert(table("events").snapshotManager().latestSnapshot() == head)
+
+      val call = s"CALL paimon.sys.refresh_materialized_table(table => '$dbName0.pose_mv')"
+      checkAnswer(sql(call), Row(head.id()))
+      checkAnswer(
+        sql("SELECT * FROM pose_mv"),
+        sql("SELECT _ROW_ID, id, extra FROM events").collect().toSeq)
+      val rebuilt = table("pose_mv").snapshotManager().latestSnapshot()
+      assert(rebuilt.id() == bootstrap.id() + 1L)
+      checkCheckpoint(rebuilt, head)
+      checkAnswer(sql(call), Row(head.id()))
+      assert(table("pose_mv").snapshotManager().latestSnapshot() == rebuilt)
+    }
+  }
+
+  test("reject materialization into a target column with a default") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      sql("INSERT INTO events VALUES (1)")
+      createRowTarget("value INT DEFAULT 7", "CAST(NULL AS INT) AS value", "true")
+      assertRefreshRejected("cannot use column defaults or generated columns")
+    }
+  }
+
+  test("reject projections over BLOB descriptors") {
+    withTable("events", "pose_mv") {
+      sql(s"""
+             |CREATE TABLE events (id INT, picture BINARY)
+             |TBLPROPERTIES ($dataEvolutionOptions, 'blob-field' = 'picture',
+             |  'blob-as-descriptor' = 'true')
+             |""".stripMargin)
+      sql("INSERT INTO events VALUES (1, X'CAFE')")
+      createRowTarget("id INT, value INT", "id, length(picture) AS value", "true")
+      assertRefreshRejected("cannot read BLOB descriptors")
+      sql("""
+            |ALTER TABLE pose_mv SET TBLPROPERTIES (
+            |  'materialized-table.definition-query' = 'SELECT id, id AS value FROM events')
+            |""".stripMargin)
+      refreshAndCheck("id, id AS value", "true")
+    }
+  }
+
+  test("reject definitions that read a BLOB view referencing a different table") {
+    withTable("raw", "events", "pose_mv") {
+      sql(s"""
+             |CREATE TABLE raw (id INT, picture BINARY)
+             |TBLPROPERTIES ($dataEvolutionOptions, 'blob-field' = 'picture')
+             |""".stripMargin)
+      sql("INSERT INTO raw VALUES (1, X'CAFE')")
+      sql(s"""
+             |CREATE TABLE events (id INT, picture BINARY)
+             |TBLPROPERTIES ($dataEvolutionOptions, 'blob-field' = 'picture',
+             |  'blob-view-field' = 'picture')
+             |""".stripMargin)
+      sql(s"""
+             |INSERT INTO events
+             |SELECT id, sys.blob_view('$dbName0.raw', 'picture', _ROW_ID) FROM raw
+             |""".stripMargin)
+      createRowTarget("value INT", "length(picture) AS value", "true")
+      assertRefreshRejected("BLOB views")
+    }
+  }
+
+  test("refresh sparse DV deletes with bounded target lookup predicates") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      createRowTarget("id INT", "id", "true")
+      sql("INSERT INTO events SELECT /*+ COALESCE(1) */ CAST(id AS INT) FROM range(384)")
+      val initial = refreshAndCheck("id", "true")
+      val targetIds = rowIds("pose_mv")
+      sql("DELETE FROM events WHERE id % 2 = 0")
+      val refreshed = refreshAndCheck("id", "true")
+      assert(refreshed.nextRowId() == initial.nextRowId())
+      assert(rowIds("pose_mv") == targetIds.filter { case (id, _) => id % 2 == 1 })
+    }
+  }
+
+  test("refresh rows restored by rollback to latest for a constant projection") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      createRowTarget("value INT", "1 AS value", "true")
+      sql("INSERT INTO events VALUES (10)")
+      val first = table("events").snapshotManager().latestSnapshot()
+      refreshAndCheck("1 AS value", "true")
+
+      sql("TRUNCATE TABLE events")
+      refreshAndCheck("1 AS value", "true")
+      sql(s"""
+             |CALL paimon.sys.rollback_to_as_latest(
+             |  table => '$dbName0.events', snapshot_id => ${first.id()})
+             |""".stripMargin)
+      refreshAndCheck("1 AS value", "true")
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(0L, 1))
+    }
+  }
+
+  test("refresh after MERGE, partition overwrite, partition drop, and truncate") {
+    withTable("events", "changes", "pose_mv") {
+      createScalarMaterialization(partitioned = true)
+      insertEvents("(1, 10, 'a'), (2, 20, 'a')")
+      insertEvents("(3, 30, 'b'), (4, 40, 'b')")
+      val initial = refreshScalars()
+      val initialIds = rowIds("pose_mv")
+
+      sql("CREATE TABLE changes (id INT, x INT, ds STRING, op STRING)")
+      sql("INSERT INTO changes VALUES (1, 11, 'a', 'u'), (3, 0, 'b', 'd'), (5, 50, 'b', 'i')")
+      sql("""
+            |MERGE INTO events AS t
+            |USING changes AS s
+            |ON t.id = s.id AND t.ds = s.ds
+            |WHEN MATCHED AND s.op = 'd' THEN DELETE
+            |WHEN MATCHED THEN UPDATE SET t.x = s.x
+            |WHEN NOT MATCHED THEN INSERT (id, x, ds) VALUES (s.id, s.x, s.ds)
+            |""".stripMargin)
+      val merged = refreshScalars()
+      val mergedIds = rowIds("pose_mv")
+      assert(mergedIds.keySet == Set(1, 2, 4, 5))
+      assert(mergedIds(2) == initialIds(2) && mergedIds(4) == initialIds(4))
+      assert(merged.nextRowId() == initial.nextRowId().longValue() + 2L)
+      checkAnswer(sql("SELECT score FROM pose_mv WHERE id = 1"), Row(22))
+
+      sql("INSERT OVERWRITE events PARTITION (ds = 'a') VALUES (6, 60), (7, 70)")
+      val overwritten = refreshScalars()
+      val overwrittenIds = rowIds("pose_mv")
+      assert(overwrittenIds.keySet == Set(4, 5, 6, 7))
+      assert(overwrittenIds(4) == mergedIds(4) && overwrittenIds(5) == mergedIds(5))
+      assert(overwritten.nextRowId() == merged.nextRowId().longValue() + 2L)
+
+      sql("ALTER TABLE events DROP PARTITION (ds = 'b')")
+      val dropped = refreshScalars()
+      assert(rowIds("pose_mv") == Map(6 -> overwrittenIds(6), 7 -> overwrittenIds(7)))
+      assert(dropped.nextRowId() == overwritten.nextRowId())
+
+      sql("TRUNCATE TABLE events")
+      val truncated = refreshScalars()
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq.empty[Row])
+      assert(truncated.nextRowId() == dropped.nextRowId())
+    }
+  }
+
+  test("rebuild after DV materialization and range sorting allocate new source row IDs") {
+    withTable("events", "pose_mv") {
+      createScalarMaterialization(partitioned = false)
+      insertEvents("(1, 30, 'a'), (2, 20, 'a'), (3, 10, 'a')")
+      insertEvents("(4, 40, 'a'), (5, 50, 'a')")
+      refreshScalars()
+
+      sql("DELETE FROM events WHERE id = 2")
+      val deleted = refreshScalars()
+      val sourceIdsBeforeRewrite = rowIds("events")
+
+      sql(s"CALL paimon.sys.materialize_deletion_vectors(table => '$dbName0.events')")
+      val materialized = refreshScalars()
+      val sourceIdsAfterRewrite = rowIds("events")
+      assert(sourceIdsAfterRewrite(1) != sourceIdsBeforeRewrite(1))
+      assert(sourceIdsAfterRewrite(4) == sourceIdsBeforeRewrite(4))
+      assert(rowIds("pose_mv")(4) >= deleted.nextRowId().longValue())
+
+      val range = sql("SELECT min(_ROW_ID), max(_ROW_ID) FROM events WHERE id IN (1, 3)").head()
+      sql(s"""
+             |CALL paimon.sys.sort_data_evolution(
+             |  table => '$dbName0.events',
+             |  range => '[${range.getLong(0)},${range.getLong(1)}]',
+             |  order_by => 'x')
+             |""".stripMargin)
+      refreshScalars()
+      val sourceIdsAfterSort = rowIds("events")
+      assert(sourceIdsAfterSort(1) > sourceIdsAfterSort(3))
+      assert(sourceIdsAfterSort(1) > sourceIdsAfterRewrite(1))
+      assert(sourceIdsAfterSort(4) == sourceIdsAfterRewrite(4))
+      assert(rowIds("pose_mv")(4) >= materialized.nextRowId().longValue())
+    }
+  }
+
+  test("rebuild when reassign_row_id changes row IDs without a data delta") {
+    withTable("events", "pose_mv") {
+      createScalarMaterialization(partitioned = true)
+      insertEvents("(1, 10, 'a')")
+      insertEvents("(2, 20, 'b')")
+      insertEvents("(3, 30, 'a')")
+      val initial = refreshScalars()
+      val originalIds = rowIds("events")
+
+      sql(s"CALL paimon.sys.reassign_row_id(table => '$dbName0.events')")
+      val source = table("events")
+      assert(deltaFiles(source, source.snapshotManager().latestSnapshot()).isEmpty)
+      val reassignedIds = rowIds("events")
+      assert(reassignedIds.keySet == originalIds.keySet && reassignedIds != originalIds)
+
+      refreshScalars()
+      assert(rowIds("pose_mv").values.forall(_ >= initial.nextRowId().longValue()))
+    }
+  }
+
+  test("refresh nested subfields and dedicated BLOB and vector files across source snapshots") {
+    withTable("events", "pose_mv") {
+      sql(s"""
+             |CREATE TABLE events (
+             |  id INT,
+             |  detail STRUCT<label:STRING, weight:INT>,
+             |  picture BINARY,
+             |  embedding ARRAY<FLOAT>
+             |) TBLPROPERTIES (
+             |  $dataEvolutionOptions,
+             |  'data-evolution.nested-field.enabled' = 'true',
+             |  'blob-field' = 'picture',
+             |  'blob.target-file-size' = '1 b',
+             |  'vector.file.format' = 'parquet',
+             |  'vector-field' = 'embedding',
+             |  'field.embedding.vector-dim' = '2')
+             |""".stripMargin)
+      val projection =
+        "id, detail.label AS label, detail.weight AS weight, hex(picture) AS picture_hex, embedding"
+      val predicate = "detail.weight >= 0"
+      createRowTarget(
+        "id INT, label STRING, weight INT, picture_hex STRING, embedding ARRAY<FLOAT>",
+        projection,
+        predicate)
+
+      // Keep the four changes in different row-ID ranges so none can hide a missed delta.
+      Seq(1, 3, 5, 7).foreach {
+        first =>
+          val rows = Seq(first, first + 1).map {
+            id =>
+              s"($id, named_struct('label','v$id','weight',${id * 10}), X'0$id', " +
+                s"array($id.0f,${id * 10}.0f))"
+          }
+          insertEvents(rows.mkString(", "))
+      }
+      val initial = refreshAndCheck(projection, predicate)
+      val initialIds = rowIds("pose_mv")
+      val source = table("events")
+      val before = source.snapshotManager().latestSnapshot()
+
+      sql("""
+            |MERGE INTO events AS t
+            |USING (SELECT 1 AS id, 'new' AS label) AS s
+            |ON t.id = s.id
+            |WHEN MATCHED THEN UPDATE SET t.detail.label = s.label
+            |""".stripMargin)
+      val nested = deltaFiles(source, source.snapshotManager().latestSnapshot())
+      assert(nested.flatMap(_.writeCols().asScala).toSet == Set("detail.label"))
+
+      sql("UPDATE events SET picture = X'CAFE' WHERE id = 3")
+      val blobs = deltaFiles(source, source.snapshotManager().latestSnapshot())
+      assert(blobs.nonEmpty && blobs.forall(file => isBlobFile(file.fileName())))
+
+      sql("UPDATE events SET embedding = array(501.0f, 502.0f) WHERE id = 5")
+      val vectors = deltaFiles(source, source.snapshotManager().latestSnapshot())
+      assert(vectors.nonEmpty && vectors.forall(file => isVectorStoreFile(file.fileName())))
+
+      val beforeDelete = source.snapshotManager().latestSnapshot()
+      sql("DELETE FROM events WHERE id = 7")
+      val head = source.snapshotManager().latestSnapshot()
+      assert(head.id() == before.id() + 4L)
+      assert(head.nextRowId() == before.nextRowId())
+      assert(
+        deltaFiles(source, head).isEmpty && head.indexManifest() != beforeDelete.indexManifest())
+      checkCheckpoint(initial, before)
+
+      val refreshed = refreshAndCheck(projection, predicate)
+      val updatedIds = rowIds("pose_mv")
+      Seq(2, 4, 6, 8).foreach(id => assert(updatedIds(id) == initialIds(id)))
+      assert(refreshed.nextRowId() == initial.nextRowId().longValue() + 3L)
+      checkAnswer(sql("SELECT label, weight FROM pose_mv WHERE id = 1"), Row("new", 10))
+      checkAnswer(sql("SELECT picture_hex FROM pose_mv WHERE id = 3"), Row("CAFE"))
+      checkAnswer(sql("SELECT embedding FROM pose_mv WHERE id = 5"), Row(Seq(501.0f, 502.0f)))
+      checkAnswer(sql("SELECT id FROM pose_mv WHERE id = 7"), Seq.empty[Row])
+    }
+  }
+
+  private val scalarProjection = "id, x * 2 AS score, ds"
+  private val scalarPredicate = "x >= 0"
+
+  private def createScalarMaterialization(partitioned: Boolean): Unit = {
+    val partitions = if (partitioned) "PARTITIONED BY (ds)" else ""
+    sql(s"""
+           |CREATE TABLE events (id INT, x INT, ds STRING)
+           |$partitions TBLPROPERTIES ($dataEvolutionOptions)
+           |""".stripMargin)
+    createRowTarget("id INT, score INT, ds STRING", scalarProjection, scalarPredicate)
+  }
+
+  private def createRowTarget(columns: String, projection: String, predicate: String): Unit = {
+    val definition = s"SELECT $projection FROM events WHERE $predicate".replace("'", "\\'")
+    sql(s"""
+           |CREATE TABLE pose_mv (source_row_id BIGINT, $columns)
+           |TBLPROPERTIES (
+           |  $dataEvolutionOptions,
+           |  'file.format' = 'row',
+           |  'materialized-table.definition-query' = '$definition')
+           |""".stripMargin)
+  }
+
+  private def insertEvents(rows: String): Unit = {
+    sql(s"INSERT INTO events SELECT /*+ COALESCE(1) */ * FROM VALUES $rows")
+  }
+
+  private def refreshScalars(): Snapshot = refreshAndCheck(scalarProjection, scalarPredicate)
+
+  private def assertRefreshRejected(message: String): Unit = {
+    val failure = intercept[Exception] {
+      sql(s"CALL paimon.sys.refresh_materialized_table(table => '$dbName0.pose_mv')").collect()
+    }
+    assert(
+      Iterator
+        .iterate[Throwable](failure)(_.getCause)
+        .takeWhile(_ != null)
+        .exists(error => Option(error.getMessage).exists(_.contains(message))))
+    assert(table("pose_mv").snapshotManager().latestSnapshot() == null)
+  }
+
+  private def refreshAndCheck(projection: String, predicate: String): Snapshot = {
+    val head = table("events").snapshotManager().latestSnapshot()
+    val target = table("pose_mv")
+    val previous = Option(target.snapshotManager().latestSnapshot())
+    checkAnswer(
+      sql(s"CALL paimon.sys.refresh_materialized_table(table => '$dbName0.pose_mv')"),
+      Row(head.id()))
+    val expected = sql(
+      s"SELECT _ROW_ID, $projection FROM events VERSION AS OF ${head.id()} WHERE $predicate")
+    checkAnswer(sql("SELECT * FROM pose_mv"), expected.collect().toSeq)
+
+    val refreshed = target.snapshotManager().latestSnapshot()
+    previous.foreach(snapshot => assert(refreshed.id() == snapshot.id() + 1L))
+    checkCheckpoint(refreshed, head)
+    refreshed
+  }
+
+  private def checkCheckpoint(target: Snapshot, source: Snapshot): Unit = {
+    val checkpoint = s"properties['${Snapshot.MATERIALIZED_TABLE_REFRESH_CHECKPOINT}']"
+    checkAnswer(
+      sql(s"""
+             |SELECT snapshot_id,
+             |  CAST(get_json_object($checkpoint, '$$.snapshot-id') AS BIGINT),
+             |  get_json_object($checkpoint, '$$.snapshot-identity')
+             |FROM `pose_mv$$snapshots` ORDER BY snapshot_id DESC LIMIT 1
+             |""".stripMargin),
+      Row(target.id(), source.id(), source.uuid())
+    )
+  }
+
+  private def rowIds(name: String): Map[Int, Long] =
+    sql(s"SELECT id, _ROW_ID FROM $name")
+      .collect()
+      .map(row => row.getInt(0) -> row.getLong(1))
+      .toMap
+
+  private val dataEvolutionOptions = """
+                                       |'bucket' = '-1',
+                                       |'row-tracking.enabled' = 'true',
+                                       |'data-evolution.enabled' = 'true',
+                                       |'deletion-vectors.enabled' = 'true',
+                                       |'write-only' = 'true'
+                                       |""".stripMargin
+
+  private def table(name: String): FileStoreTable =
+    paimonCatalog.getTable(Identifier.create(dbName0, name)).asInstanceOf[FileStoreTable]
+
+  private def writtenColumns(table: FileStoreTable, snapshot: Snapshot): Set[Int] = {
+    deltaFiles(table, snapshot)
+      .flatMap(
+        file => DataEvolutionUtils.fileFieldIds(table.schema(), file).asScala.map(_.intValue()))
+      .toSet
+  }
+
+  private def deltaFiles(table: FileStoreTable, snapshot: Snapshot): Seq[DataFileMeta] = {
+    val manifest = table.store().manifestFileFactory().create()
+    table
+      .store()
+      .manifestListFactory()
+      .create()
+      .readDeltaManifests(snapshot)
+      .asScala
+      .flatMap(
+        meta =>
+          manifest.read(meta.fileName(), meta.fileSize(), null, null, _ => true, _ => true).asScala)
+      .map(_.file())
+      .toList
+  }
+}
