@@ -34,6 +34,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.Pair;
@@ -59,7 +60,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiFunction;
-import java.util.function.Supplier;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
@@ -370,21 +371,43 @@ public class GlobalIndexBuilderUtils {
         RangeHelper<DataFileMeta> rangeHelper = new RangeHelper<>(DataFileMeta::nonNullRowIdRange);
         List<List<DataFileMeta>> ranges = rangeHelper.mergeOverlappingRanges(input);
 
-        Supplier<DataSplit.Builder> builderSupplier =
-                () ->
-                        DataSplit.builder()
-                                .withSnapshot(split.snapshotId())
-                                .withPartition(split.partition())
-                                .withBucket(split.bucket())
-                                .withBucketPath(split.bucketPath())
-                                .withTotalBuckets(split.totalBuckets())
-                                .isStreaming(split.isStreaming())
-                                .rawConvertible(split.rawConvertible());
-        return packByContiguousRanges(builderSupplier, ranges);
+        List<DeletionFile> deletionFiles = split.deletionFiles().orElse(null);
+        Map<String, DeletionFile> deletionByFile =
+                deletionFiles == null ? Collections.emptyMap() : new HashMap<>();
+        if (deletionFiles != null) {
+            for (int i = 0; i < input.size(); i++) {
+                DeletionFile deletion = deletionFiles.get(i);
+                if (deletion != null) {
+                    deletionByFile.put(input.get(i).fileName(), deletion);
+                }
+            }
+        }
+
+        Function<List<DataFileMeta>, DataSplit> splitFactory =
+                files -> {
+                    DataSplit.Builder builder =
+                            DataSplit.builder()
+                                    .withSnapshot(split.snapshotId())
+                                    .withPartition(split.partition())
+                                    .withBucket(split.bucket())
+                                    .withBucketPath(split.bucketPath())
+                                    .withTotalBuckets(split.totalBuckets())
+                                    .withDataFiles(files)
+                                    .isStreaming(split.isStreaming())
+                                    .rawConvertible(split.rawConvertible());
+                    if (!deletionByFile.isEmpty()) {
+                        builder.withDataDeletionFiles(
+                                files.stream()
+                                        .map(file -> deletionByFile.get(file.fileName()))
+                                        .collect(Collectors.toList()));
+                    }
+                    return builder.build();
+                };
+        return packByContiguousRanges(splitFactory, ranges);
     }
 
     private static List<DataSplit> packByContiguousRanges(
-            Supplier<DataSplit.Builder> builderFactory, List<List<DataFileMeta>> ranges) {
+            Function<List<DataFileMeta>, DataSplit> splitFactory, List<List<DataFileMeta>> ranges) {
         if (ranges.isEmpty()) {
             return new ArrayList<>();
         }
@@ -400,17 +423,13 @@ public class GlobalIndexBuilderUtils {
                 currentSegment.addAll(rangeFiles);
                 currentMaxRowId = maxRowId;
             } else {
-                DataSplit.Builder builder = builderFactory.get();
-                builder.withDataFiles(currentSegment);
-                result.add(builder.build());
+                result.add(splitFactory.apply(currentSegment));
                 currentSegment = new ArrayList<>(rangeFiles);
                 currentMaxRowId = maxRowId;
             }
         }
 
-        DataSplit.Builder builder = builderFactory.get();
-        builder.withDataFiles(currentSegment);
-        result.add(builder.build());
+        result.add(splitFactory.apply(currentSegment));
         return result;
     }
 
