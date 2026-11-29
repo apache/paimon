@@ -101,4 +101,46 @@ class NullBitmapGlobalIndexTest extends PaimonSparkTestBase {
       }
     }
   }
+
+  Seq("btree", "bitmap").foreach {
+    indexType =>
+      test(s"$indexType build excludes deleted rows across disjoint ranges of one partition") {
+        withTable("T") {
+          sql("""
+                |CREATE TABLE T (id INT, idx STRING, p INT) PARTITIONED BY (p)
+                |TBLPROPERTIES (
+                |  'bucket' = '-1', 'row-tracking.enabled' = 'true',
+                |  'data-evolution.enabled' = 'true', 'deletion-vectors.enabled' = 'true',
+                |  'scalar-index.search-mode' = 'fast')
+                |""".stripMargin)
+          sql("INSERT INTO T VALUES (1, 'deleted', 0), (2, 'kept-a', 0)")
+          sql("INSERT INTO T VALUES (3, 'other-a', 1), (4, 'other-b', 1)")
+          sql("INSERT INTO T VALUES (5, 'kept-b', 0), (6, 'deleted', 0)")
+          sql("DELETE FROM T WHERE id IN (1, 6)")
+          checkAnswer(sql("SELECT id FROM T WHERE p = 0"), Seq(Row(2), Row(5)))
+
+          sql(
+            "CALL sys.create_global_index(table => 'test.T', index_column => 'idx', " +
+              s"index_type => '$indexType', partitions => 'p=0')")
+          checkAnswer(sql("SELECT id FROM T WHERE p = 0 AND idx = 'deleted'"), Seq.empty[Row])
+          checkAnswer(
+            sql("SELECT id FROM T WHERE p = 0 AND idx IN ('kept-a', 'kept-b')"),
+            Seq(Row(2), Row(5)))
+
+          val files = loadTable("T").store().newIndexFileHandler().scan(indexType).asScala
+          assert(files.map(_.indexFile().globalIndexMeta().rowRangeStart()).toSet == Set(0L, 4L))
+          assert(files.map(_.indexFile().rowCount()).sum == 2L)
+          val snapshot = loadTable("T").snapshotManager().latestSnapshot().id()
+          sql(
+            "CALL sys.create_global_index(table => 'test.T', index_column => 'idx', " +
+              s"index_type => '$indexType', partitions => 'p=0')")
+          assert(loadTable("T").snapshotManager().latestSnapshot().id() == snapshot)
+          sql("ALTER TABLE T SET TBLPROPERTIES ('global-index.query-in-reader.enabled' = 'true')")
+          checkAnswer(sql("SELECT id FROM T WHERE p = 0 AND idx = 'deleted'"), Seq.empty[Row])
+          checkAnswer(
+            sql("SELECT id FROM T WHERE p = 0 AND idx IN ('kept-a', 'kept-b')"),
+            Seq(Row(2), Row(5)))
+        }
+      }
+  }
 }
