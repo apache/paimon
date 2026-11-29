@@ -1206,17 +1206,45 @@ case class MergeIntoPaimonDataEvolutionTable(
     }
   }
 
+  private def sourceLiteralEquality(
+      expression: Expression): Option[(AttributeReference, Literal)] = {
+    expression match {
+      case EqualTo(attribute: AttributeReference, literal: Literal)
+          if sourceTable.outputSet.contains(attribute) && literal.value != null &&
+            attribute.dataType == literal.dataType =>
+        Some((attribute, literal))
+      case EqualTo(literal: Literal, attribute: AttributeReference) =>
+        sourceLiteralEquality(EqualTo(attribute, literal))
+      case _ => None
+    }
+  }
+
+  private def disjointInsertCondition: Option[Expression] = {
+    notMatchedActions match {
+      case Seq(InsertAction(Some(condition), _))
+          if matchedActions.nonEmpty && matchedActions.forall(_.isInstanceOf[DeleteAction]) &&
+            notMatchedBySourceActions.isEmpty && matchedCondition.deterministic &&
+            !SubqueryExpression.hasSubquery(matchedCondition) =>
+        sourceLiteralEquality(condition).collect {
+          case (attribute, insertValue) if splitConjunctivePredicates(matchedCondition).exists {
+                conjunct =>
+                  sourceLiteralEquality(conjunct).exists {
+                    case (matchAttribute, matchValue) =>
+                      attribute.exprId == matchAttribute.exprId &&
+                      EqualTo(insertValue, matchValue).eval() == false
+                  }
+              } =>
+            condition
+        }
+      case _ => None
+    }
+  }
+
   private def insertActionInvoke(
       sparkSession: SparkSession,
       touchedFileTargetRelation: DataSourceV2Relation,
       persistSourceDss: Option[Dataset[Row]],
       sharedMatches: Option[SharedMergeJoin]): Seq[CommitMessage] = {
-    val mergeFields = extractFields(matchedCondition)
-    val allReadFieldsOnTarget =
-      mergeFields.filter(field => targetTable.output.exists(attr => attr.equals(field)))
-
-    val targetReadPlan =
-      touchedFileTargetRelation.copy(output = allReadFieldsOnTarget.toSeq)
     val sourceReadPlan = persistSourceDss.map(_.queryExecution.logical).getOrElse(sourceTable)
 
     val joinPlan = sharedMatches match {
@@ -1227,7 +1255,16 @@ case class MergeIntoPaimonDataEvolutionTable(
           plan.output.filter(attr => sourceIds.contains(attr.exprId)),
           Filter(IsNull(shared.targetMarker(plan)), plan))
       case None =>
-        Join(sourceReadPlan, targetReadPlan, LeftAnti, Some(matchedCondition), JoinHint.NONE)
+        disjointInsertCondition match {
+          case Some(condition) =>
+            // Rows passing this INSERT condition cannot satisfy ON for any target row.
+            Filter(condition, sourceReadPlan)
+          case None =>
+            val targetFields =
+              extractFields(matchedCondition).filter(targetTable.output.contains)
+            val targetReadPlan = touchedFileTargetRelation.copy(output = targetFields)
+            Join(sourceReadPlan, targetReadPlan, LeftAnti, Some(matchedCondition), JoinHint.NONE)
+        }
     }
 
     // merge rows as there are multiple not matched actions
