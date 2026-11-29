@@ -92,7 +92,7 @@ public final class FileEntryMergeBuffer implements AutoCloseable {
 
     public FileEntryMergeBuffer(CoreOptions options, @Nullable IOManager ioManager)
             throws Exception {
-        maxEncodedSize = options.dataEvolutionMetadataMaxDiskSize();
+        maxEncodedSize = options.dataEvolutionMetadataCommitMaxEncodedSize();
         ExternalSortConfig configured = ExternalSortConfig.from(options, ioManager);
         long pages = configured.bufferSize / configured.pageSize;
         checkArgument(
@@ -165,7 +165,12 @@ public final class FileEntryMergeBuffer implements AutoCloseable {
     private void writeEncoded(BinaryRowSorter sorter, BinaryRow row) throws IOException {
         long bytes = row.getSizeInBytes();
         if (bytes > maxEncodedSize - encodedSize) {
-            throw new IOException("Metadata merge encoded limit exceeded: " + maxEncodedSize);
+            throw new IOException(
+                    "Metadata merge encoded limit exceeded: "
+                            + maxEncodedSize
+                            + " bytes ("
+                            + CoreOptions.DATA_EVOLUTION_METADATA_COMMIT_MAX_ENCODED_SIZE.key()
+                            + ").");
         }
         sorter.write(row);
         encodedSize += bytes;

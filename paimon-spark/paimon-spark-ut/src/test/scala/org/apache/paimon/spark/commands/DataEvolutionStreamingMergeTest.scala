@@ -168,6 +168,41 @@ class DataEvolutionStreamingMergeTest extends PaimonSparkTestBase {
     }
   }
 
+  test("streaming MERGE keeps replay and commit budgets independent") {
+    withTable("t") {
+      sql("""
+            |CREATE TABLE t (id INT, p INT, b INT, c INT) PARTITIONED BY (p)
+            |TBLPROPERTIES ('bucket'='-1', 'row-tracking.enabled'='true',
+            | 'data-evolution.enabled'='true', 'write-only'='true',
+            | 'file.format'='parquet', 'deletion-vectors.enabled'='false',
+            | 'sort-spill-buffer-size'='16 mb',
+            | 'data-evolution.metadata-memory-optimization.mode'='streaming',
+            | 'data-evolution.metadata-memory-optimization.max-disk-size'='64 kb')
+            |""".stripMargin)
+      sql("INSERT INTO t SELECT id, id, id, -id FROM range(128)")
+      val before = loadTable("t").latestSnapshot().get().id()
+      val original = (0 until 128).map(id => Row(id, id, id, -id))
+      val originalRows = sql("SELECT id, p, b, c, _ROW_ID FROM t").collect().toSeq
+      checkAnswer(sql("SELECT id, p, b, c FROM t"), original)
+      sql("""
+            |MERGE INTO t USING (SELECT CAST(id AS INT) AS id FROM range(128)) s
+            |ON t.p = s.id AND t.id = s.id
+            |WHEN MATCHED THEN UPDATE SET b = t.b + 1000
+            |""".stripMargin)
+      assert(loadTable("t").latestSnapshot().get().id() == before + 1)
+      // The updated snapshot contains both the base files and the new partial-column files.
+      val updated = spark.read
+        .option("data-evolution.metadata-memory-optimization.max-disk-size", "1 mb")
+        .table("t")
+        .select("id", "p", "b", "c", "_ROW_ID")
+      checkAnswer(
+        updated,
+        originalRows.map(
+          row =>
+            Row(row.getInt(0), row.getInt(1), row.getInt(2) + 1000, row.getInt(3), row.getLong(4))))
+    }
+  }
+
   test("streaming MERGE enforces its initial planning disk budget before publication") {
     withTable("t") {
       sql("""

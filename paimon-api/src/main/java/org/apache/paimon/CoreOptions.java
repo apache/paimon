@@ -2708,6 +2708,16 @@ public class CoreOptions implements Serializable {
                                     + "in streaming mode. Excludes external-sort spill files, "
                                     + "filesystem allocation overhead and other concurrent plans.");
 
+    public static final ConfigOption<MemorySize> DATA_EVOLUTION_METADATA_COMMIT_MAX_ENCODED_SIZE =
+            key("data-evolution.metadata-memory-optimization.commit-max-encoded-size")
+                    .memoryType()
+                    .defaultValue(MemorySize.ofMebiBytes(1024))
+                    .withDescription(
+                            "Maximum cumulative encoded bytes of input and survivor rows across "
+                                    + "both sorters in a streaming commit conflict check. Counts "
+                                    + "in-memory and spilled rows before compression; does not limit "
+                                    + "replay-store size or physical spill disk usage.");
+
     public static final ConfigOption<Boolean> DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED =
             key("data-evolution.write-cols-optimization.enabled")
                     .booleanType()
@@ -4917,6 +4927,15 @@ public class CoreOptions implements Serializable {
                 "%s must be at least %s bytes.",
                 DATA_EVOLUTION_METADATA_MEMORY_MAX_DISK_SIZE.key(),
                 Long.BYTES);
+        return bytes;
+    }
+
+    public long dataEvolutionMetadataCommitMaxEncodedSize() {
+        long bytes = options.get(DATA_EVOLUTION_METADATA_COMMIT_MAX_ENCODED_SIZE).getBytes();
+        checkArgument(
+                bytes > 0,
+                "%s must be positive.",
+                DATA_EVOLUTION_METADATA_COMMIT_MAX_ENCODED_SIZE.key());
         return bytes;
     }
 

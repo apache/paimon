@@ -101,7 +101,7 @@ public class DataEvolutionTableTest extends DataEvolutionTestBase {
         Map<String, String> options = new HashMap<>();
         options.put(
                 CoreOptions.DATA_EVOLUTION_METADATA_MEMORY_OPTIMIZATION_MODE.key(), "streaming");
-        options.put(CoreOptions.DATA_EVOLUTION_METADATA_MEMORY_MAX_DISK_SIZE.key(), "8 b");
+        options.put(CoreOptions.DATA_EVOLUTION_METADATA_COMMIT_MAX_ENCODED_SIZE.key(), "8 b");
         FileStoreTable streaming = table.copy(options);
         BatchWriteBuilder builder = streaming.newBatchWriteBuilder();
         try (BatchTableWrite write =

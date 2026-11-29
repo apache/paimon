@@ -108,6 +108,24 @@ class DataEvolutionMetadataMemoryOptionsTest {
         }
     }
 
+    @Test
+    void testCommitEncodedBudgetIsIndependentOfReplayDiskBudget() {
+        Options options = deOptions();
+        options.setString(CoreOptions.DATA_EVOLUTION_METADATA_MEMORY_MAX_DISK_SIZE.key(), "8 b");
+        CoreOptions core = new CoreOptions(options);
+        assertThat(core.dataEvolutionMetadataCommitMaxEncodedSize()).isEqualTo(1024L * 1024 * 1024);
+
+        String key = "data-evolution.metadata-memory-optimization.commit-max-encoded-size";
+        options.setString(key, "32 kb");
+        assertThat(core.dataEvolutionMetadataCommitMaxEncodedSize()).isEqualTo(32L * 1024);
+        assertThat(core.dataEvolutionMetadataMaxDiskSize()).isEqualTo(8L);
+
+        options.setString(key, "0 b");
+        assertThatThrownBy(core::dataEvolutionMetadataCommitMaxEncodedSize)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(key);
+    }
+
     private static Options deOptions() {
         Options options = new Options();
         options.set(CoreOptions.DATA_EVOLUTION_ENABLED, true);

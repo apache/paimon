@@ -431,7 +431,7 @@ class FileEntryMergeBufferTest {
     @Test
     void testEncodedMetadataBudgetFailureCleansFiles() throws Exception {
         Options limited = options().toConfiguration();
-        limited.set(CoreOptions.DATA_EVOLUTION_METADATA_MEMORY_MAX_DISK_SIZE, new MemorySize(8));
+        limited.set(CoreOptions.DATA_EVOLUTION_METADATA_COMMIT_MAX_ENCODED_SIZE, new MemorySize(8));
         try (IOManager io = IOManager.create(temporary.toString())) {
             try (FileEntryMergeBuffer buffer =
                     new FileEntryMergeBuffer(new CoreOptions(limited), io)) {
