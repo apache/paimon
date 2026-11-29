@@ -212,6 +212,40 @@ def test_export_v2_creates_one_exact_video_per_episode(tmp_path, version):
     assert pq.read_table(output / "data/chunk-000/episode_000001.parquet").num_rows == 3
 
 
+def _export_v21_partial_episode_stats(tmp_path):
+    original = Path(source(tmp_path / "input")[7:])
+    episode_path = original / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(episode_path)
+    quantiles = [[0.5, -0.5], [3.0, -3.0]]
+    episodes = episodes.append_column("stats/action/q50", pa.array(quantiles))
+    pq.write_table(episodes, episode_path)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", original.as_uri())
+    output = _export_to_disk(conn, "robot", tmp_path / "v2.1", version="v2.1")
+    return output, quantiles
+
+
+def test_export_v21_completes_partial_episode_stats(tmp_path):
+    output, quantiles = _export_v21_partial_episode_stats(tmp_path)
+    rows = [json.loads(line)["stats"] for line in
+            (output / "meta/episodes_stats.jsonl").read_text().splitlines()]
+    required = {"min", "max", "mean", "std", "count"}
+    for row, q50 in zip(rows, quantiles):
+        assert required.issubset(row["action"])
+        assert row["action"]["q50"] == q50
+
+
+def test_export_v21_partial_stats_read_by_legacy_reader(tmp_path):
+    lerobot = pytest.importorskip("lerobot")
+    if not lerobot.__version__.startswith("0.3."):
+        pytest.skip("This LeRobot version does not read v2.1 metadata.")
+    from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
+
+    output, _ = _export_v21_partial_episode_stats(tmp_path)
+    metadata = LeRobotDatasetMetadata(repo_id="pypaimon/export-stats", root=output)
+    assert metadata.stats["action"]["count"].item() == 5
+
+
 def _export_v21_video_stats(tmp_path):
     original = Path(source(tmp_path / "input", video=True, value=40)[7:])
     stats_path = original / "meta/stats.json"

@@ -382,19 +382,21 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
             episode_index = episode["episode_index"]
             begin, end = episode["dataset_from_index"], episode["dataset_to_index"]
             existing_stats = _episode_stats(episode) if version == "v2.1" else {}
+            stats_names = set(source_stats) | set(existing_stats)
             missing_stats = {
-                name: _RunningStats() for name in source_stats
-                if name not in existing_stats and name in frame_schema.names
+                name: _RunningStats() for name in stats_names
+                if _needs_episode_stats(existing_stats, name)
+                and name in frame_schema.names and name in info["features"]
                 and info["features"][name]["dtype"].startswith(
                     ("float", "int", "uint", "bool"))
             } if version == "v2.1" else {}
             missing_image_stats = {
-                name: _RunningImageStats() for name in source_stats
-                if name not in existing_stats and name in image_keys
+                name: _RunningImageStats() for name in stats_names
+                if _needs_episode_stats(existing_stats, name) and name in image_keys
             } if version == "v2.1" else {}
             missing_video_stats = {
-                name: _RunningImageStats() for name in source_stats
-                if name not in existing_stats and name in video_keys
+                name: _RunningImageStats() for name in stats_names
+                if _needs_episode_stats(existing_stats, name) and name in video_keys
             } if version == "v2.1" else {}
             media_samples = set(np.round(np.linspace(
                 0, end - begin - 1, _image_sample_count(end - begin)
@@ -501,12 +503,13 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                     episode[prefix + "from_timestamp"] = start
                     episode[prefix + "to_timestamp"] = start + len(descriptors) / info["fps"]
             if version.startswith("v2."):
-                existing_stats.update({name: stats.result()
-                                       for name, stats in missing_stats.items()})
-                existing_stats.update({name: stats.result()
-                                       for name, stats in missing_image_stats.items()})
-                existing_stats.update({name: stats.result()
-                                       for name, stats in missing_video_stats.items()})
+                for group in (missing_stats, missing_image_stats,
+                              missing_video_stats):
+                    for name, computed in group.items():
+                        current = existing_stats.setdefault(name, {})
+                        for key, value in computed.result().items():
+                            if current.get(key) is None:
+                                current[key] = value
                 episode_stats.append({"episode_index": episode_index,
                                       "stats": existing_stats})
         if parquet_writer is not None:
@@ -656,6 +659,12 @@ def _episode_stats(episode):
             feature, name = key[6:].rsplit("/", 1)
             stats.setdefault(feature, {})[name] = value
     return stats
+
+
+def _needs_episode_stats(existing, feature):
+    statistics = existing.get(feature) or {}
+    return any(statistics.get(key) is None
+               for key in ("min", "max", "mean", "std", "count"))
 
 
 class _RunningStats:
