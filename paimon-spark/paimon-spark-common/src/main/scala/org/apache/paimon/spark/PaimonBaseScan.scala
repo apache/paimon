@@ -80,6 +80,9 @@ abstract class PaimonBaseScan(table: InnerTable)
       throw new UnsupportedOperationException(
         "Cannot push down vector search, hybrid search and full-text search simultaneously.")
     }
+    if (globalSearchCount > 0) {
+      requireSingleSnapshotForIndexSearch(CoreOptions.fromMap(table.options()))
+    }
     pushedVectorSearch
       .map(
         search =>

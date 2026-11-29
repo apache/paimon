@@ -48,6 +48,9 @@ import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.metrics.Gauge;
+import org.apache.paimon.metrics.MetricGroupImpl;
+import org.apache.paimon.operation.metrics.ScanMetrics;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.FileRecordIterator;
 import org.apache.paimon.reader.RecordReader;
@@ -567,6 +570,91 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         deleteRows(table, 0);
         assertThat(collect(diff(table, "1,2"))).isEmpty();
         assertThat(collect(diff(table, "2,2"))).isEmpty();
+    }
+
+    @Test
+    void testDiffPrunesPartitionedFilesWithFullStatistics() throws Exception {
+        catalog.createTable(
+                identifier("partitioned_stats"),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("p", DataTypes.INT())
+                        .partitionKeys("p")
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.WRITE_ONLY.key(), "true")
+                        .option(CoreOptions.FILE_FORMAT.key(), "parquet")
+                        .option(CoreOptions.METADATA_STATS_MODE.key(), "full")
+                        .build(),
+                false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier("partitioned_stats"));
+        write(table, GenericRow.of(1, 1), GenericRow.of(2, 2));
+        write(table, GenericRow.of(3, 1), GenericRow.of(4, 2));
+
+        PredicateBuilder predicates = new PredicateBuilder(table.rowType());
+        assertThat(
+                        diff(table, "1,2")
+                                .withFilter(predicates.equal(0, 999))
+                                .dropStats()
+                                .newScan()
+                                .plan()
+                                .splits())
+                .isEmpty();
+        ReadBuilder matching = diff(table, "1,2").withFilter(predicates.equal(0, 3)).dropStats();
+        List<Split> splits = matching.newScan().plan().splits();
+        assertThat(splits).hasSize(1);
+        assertThat(((IndexedSplit) splits.get(0)).dataSplit().dataFiles().get(0).valueStatsCols())
+                .isEmpty();
+        assertThat(collect(matching, splits)).containsExactly(GenericRow.of(3, 1));
+    }
+
+    @Test
+    void testDiffStatisticsUseLatestAndSharedColumnsWithDeletionVectors() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "shared", "old"), row(1, "shared", "old"));
+        update(
+                table,
+                new String[] {"f2"},
+                0,
+                GenericRow.of((Object) null),
+                GenericRow.of((Object) null));
+        deleteRows(table, 0);
+
+        PredicateBuilder predicates = new PredicateBuilder(table.rowType());
+        assertThat(
+                        diff(table, "1,3")
+                                .withFilter(predicates.isNotNull(2))
+                                .dropStats()
+                                .newScan()
+                                .plan()
+                                .splits())
+                .isEmpty();
+        ReadBuilder matching =
+                diff(table, "1,3")
+                        .withFilter(
+                                PredicateBuilder.and(
+                                        predicates.isNull(2), predicates.equal(1, text("shared"))))
+                        .withProjection(new int[] {0})
+                        .dropStats();
+        assertThat(collect(matching)).containsExactly(GenericRow.of(1));
+
+        MetricGroupImpl metrics = new MetricGroupImpl(ScanMetrics.GROUP_NAME);
+        List<Split> projectedSplits =
+                diff(table, "1,3")
+                        .withProjection(new int[] {0})
+                        .newScan()
+                        .withMetricRegistry((name, variables) -> metrics)
+                        .plan()
+                        .splits();
+        assertThat(projectedSplits).hasSize(1);
+        assertThat(((IndexedSplit) projectedSplits.get(0)).dataSplit().dataFiles()).hasSize(1);
+        assertThat(
+                        ((Gauge<?>)
+                                        metrics.getMetrics()
+                                                .get(ScanMetrics.LAST_SCAN_SKIPPED_TABLE_FILES))
+                                .getValue())
+                .isEqualTo(0L);
     }
 
     @Test

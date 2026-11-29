@@ -130,6 +130,8 @@ case class PaimonStrategy(spark: SparkSession)
       PaimonCallExec(c.output, procedure, input) :: Nil
 
     case lvs: LateralVectorSearch =>
+      PaimonBaseScan.requireSingleSnapshotForIndexSearch(
+        CoreOptions.fromMap(lvs.innerTable.options()))
       LateralVectorSearchExec(
         lvs.innerTable,
         lvs.columnName,
@@ -451,11 +453,6 @@ case class LateralVectorSearchExec(
       readerTracker: LateralVectorSearchReaderTracker): LateralVectorSearchContext = {
     val metaColumnsOnly =
       VectorSearchResultUtils.isVectorSearchMetaOnly(vectorSearchOutput.map(_.name))
-    val coreOptions = CoreOptions.fromMap(innerTable.options())
-    // Metadata-only results return directly, without the row scan's snapshot validation.
-    if (metaColumnsOnly) {
-      PaimonBaseScan.requireSingleSnapshotForIndexSearch(coreOptions)
-    }
     val rowType = innerTable.rowType()
     val readFieldNames = vectorSearchOutput
       .filterNot(
@@ -496,6 +493,7 @@ case class LateralVectorSearchExec(
     pushSearchFilters(Seq(readBuilder, physicalReadBuilder), vectorSearchBuilder)
 
     val vectorPlan = vectorSearchBuilder.newVectorScan().scan()
+    val coreOptions = CoreOptions.fromMap(innerTable.options())
     val batchSize = Math.max(1, coreOptions.vectorSearchLateralJoinBatchSize())
 
     LateralVectorSearchContext(

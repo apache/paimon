@@ -655,12 +655,12 @@ public class SnapshotReaderImpl implements SnapshotReader {
     @Override
     public Plan readIncrementalDiff(Snapshot before) {
         withMode(ScanMode.ALL);
-        FileStoreScan.Plan plan = planForIncrementalDiff();
+        FileStoreScan.Plan plan = planForIncrementalDiff(true);
         Map<BinaryRow, Map<Integer, List<ManifestEntry>>> afterFiles =
                 groupByPartFiles(plan.files(FileKind.ADD));
         scan.withSnapshot(before);
         Map<BinaryRow, Map<Integer, List<ManifestEntry>>> beforeFiles =
-                groupByPartFiles(planForIncrementalDiff().files(FileKind.ADD));
+                groupByPartFiles(planForIncrementalDiff(false).files(FileKind.ADD));
         TimeTravelUtil.checkRescaleBucketForIncrementalDiffQuery(
                 tableSchema, before, beforeFiles, plan.snapshot(), afterFiles);
         if (options.dataEvolutionEnabled()) {
@@ -675,9 +675,9 @@ public class SnapshotReaderImpl implements SnapshotReader {
                 afterFiles);
     }
 
-    private FileStoreScan.Plan planForIncrementalDiff() {
+    private FileStoreScan.Plan planForIncrementalDiff(boolean reportMetrics) {
         return options.dataEvolutionEnabled()
-                ? ((DataEvolutionFileStoreScan) scan).planForIncrementalDiff()
+                ? ((DataEvolutionFileStoreScan) scan).planForIncrementalDiff(reportMetrics)
                 : scan.plan();
     }
 
@@ -688,6 +688,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
         DataEvolutionFileStoreScan evolutionScan = (DataEvolutionFileStoreScan) scan;
         Map<BinaryRow, Map<Integer, List<ManifestEntry>>> selected = new HashMap<>();
         Map<Pair<BinaryRow, Integer>, RowRangeIndex> changedRanges = new HashMap<>();
+        long skippedFiles = 0;
         RangeHelper<ManifestEntry> ranges =
                 new RangeHelper<>(entry -> entry.file().nonNullRowIdRange());
         for (Map.Entry<BinaryRow, Map<Integer, List<ManifestEntry>>> part : afterFiles.entrySet()) {
@@ -700,21 +701,33 @@ public class SnapshotReaderImpl implements SnapshotReader {
                 List<Range> addedRanges = new ArrayList<>();
                 List<ManifestEntry> dependencies = new ArrayList<>();
                 for (List<ManifestEntry> group : ranges.mergeOverlappingRanges(bucket.getValue())) {
+                    int firstAddedRange = addedRanges.size();
                     boolean changed = false;
                     for (ManifestEntry entry : group) {
                         if (!oldFiles.contains(entry)
                                 && evolutionScan.matchesIncrementalDiffFile(entry)) {
-                            addedRanges.add(entry.file().nonNullRowIdRange());
                             changed = true;
+                            Range range = entry.file().nonNullRowIdRange();
+                            if (rowRangeIndex == null) {
+                                addedRanges.add(range);
+                            } else {
+                                addedRanges.addAll(
+                                        rowRangeIndex.intersectedRanges(range.from, range.to));
+                            }
                         }
                     }
-                    if (changed) {
-                        // Keep changed RowIDs from the full group, even when a changed file
-                        // supplies neither projected columns nor filter columns.
+                    if (!changed) {
+                        continue;
+                    }
+                    if (firstAddedRange == addedRanges.size()
+                            || !evolutionScan.matchesIncrementalDiffStats(group)) {
+                        skippedFiles += group.size();
+                        addedRanges.subList(firstAddedRange, addedRanges.size()).clear();
+                    } else {
                         dependencies.addAll(evolutionScan.pruneIncrementalDiffDependencies(group));
                     }
                 }
-                if (!addedRanges.isEmpty()) {
+                if (!dependencies.isEmpty()) {
                     selected.computeIfAbsent(part.getKey(), ignored -> new HashMap<>())
                             .put(bucket.getKey(), dependencies);
                     changedRanges.put(
@@ -724,6 +737,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
             }
         }
         List<Split> splits = new ArrayList<>();
+        long resultedFiles = 0;
         for (DataSplit split :
                 generateSplits(afterPlan.snapshot(), false, splitGenerator, selected)) {
             List<Range> splitRanges =
@@ -734,19 +748,14 @@ public class SnapshotReaderImpl implements SnapshotReader {
             RowRangeIndex changed = changedRanges.get(Pair.of(split.partition(), split.bucket()));
             List<Range> selectedRanges = new ArrayList<>();
             for (Range splitRange : splitRanges) {
-                for (Range range : changed.intersectedRanges(splitRange.from, splitRange.to)) {
-                    if (rowRangeIndex == null) {
-                        selectedRanges.add(range);
-                    } else {
-                        selectedRanges.addAll(
-                                rowRangeIndex.intersectedRanges(range.from, range.to));
-                    }
-                }
+                selectedRanges.addAll(changed.intersectedRanges(splitRange.from, splitRange.to));
             }
             if (!selectedRanges.isEmpty()) {
                 splits.add(new IndexedSplit(split, selectedRanges, null));
+                resultedFiles += split.dataFiles().size();
             }
         }
+        evolutionScan.reportIncrementalDiffFileCounts(skippedFiles, resultedFiles);
         return new PlanImpl(
                 afterPlan.watermark(), afterPlan.snapshot().id(), afterPlan.snapshot(), splits);
     }

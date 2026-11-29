@@ -70,6 +70,56 @@ class DataEvolutionIncrementalDiffTest extends PaimonSparkTestBase {
     }
   }
 
+  test("DE incremental ranked search is rejected before launching Spark jobs") {
+    withTable("t_vector_incremental") {
+      sql("""CREATE TABLE t_vector_incremental (id INT, v ARRAY<FLOAT>) TBLPROPERTIES (
+            |'bucket'='-1','row-tracking.enabled'='true',
+            |'data-evolution.enabled'='true','write-only'='true',
+            |'global-index.row-count-per-shard'='1',
+            |'global-index.thread-num'='1',
+            |'vector-search.distribute.enabled'='true')""".stripMargin)
+      sql("INSERT INTO t_vector_incremental VALUES (10, array(1f, 0f)), (20, array(0f, 1f))")
+      val start = loadTable("t_vector_incremental").snapshotManager().latestSnapshot().id()
+      sql("INSERT INTO t_vector_incremental VALUES (30, array(-1f, 0f)), (40, array(0f, -1f))")
+      val end = loadTable("t_vector_incremental").snapshotManager().latestSnapshot().id()
+      sql(
+        "CALL sys.create_global_index(table => 'test.t_vector_incremental', index_column => 'v', " +
+          "index_type => 'ivf-flat', options => 'ivf-flat.dimension=2,ivf-flat.nlist=1,ivf-flat.metric=cosine')")
+      sql(
+        s"ALTER TABLE t_vector_incremental SET TBLPROPERTIES ('incremental-between'='$start,$end', " +
+          "'incremental-between-scan-mode'='diff')")
+
+      val queries = Seq("id", "__paimon_search_score").flatMap {
+        column =>
+          Seq(
+            s"SELECT $column FROM vector_search('t_vector_incremental', 'v', array(1f, 0f), 1)",
+            s"""SELECT r.* FROM VALUES (array(1f, 0f)) AS q(v), LATERAL (
+               |  SELECT $column FROM vector_search('t_vector_incremental', 'v', q.v, 1)) AS r""".stripMargin
+          )
+      }
+      val sc = spark.sparkContext
+      val outcomes = queries.zipWithIndex.map {
+        case (query, index) =>
+          val group = s"incremental-vector-$index"
+          sc.setJobGroup(group, group)
+          try {
+            val outcome = scala.util.Try(sql(query).collect().toList)
+            (outcome, sc.statusTracker.getJobIdsForGroup(group).length)
+          } finally {
+            sc.clearJobGroup()
+          }
+      }
+      assert(
+        outcomes.forall {
+          case (outcome, jobs) =>
+            outcome.failed.toOption.exists(_.toString.contains("requires a single snapshot")) &&
+            jobs == 0
+        },
+        s"Expected each query to be rejected before launching Spark jobs, got $outcomes"
+      )
+    }
+  }
+
   test("DE diff preserves file path and physical row index through deletion and filtering") {
     withTable("t") {
       sql("""CREATE TABLE t (id INT) TBLPROPERTIES (

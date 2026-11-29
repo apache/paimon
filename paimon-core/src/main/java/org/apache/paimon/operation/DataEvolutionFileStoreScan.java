@@ -41,6 +41,7 @@ import org.apache.paimon.utils.Filter;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RangeHelper;
+import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SnapshotManager;
 
 import javax.annotation.Nullable;
@@ -145,23 +146,25 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
     }
 
     /** Reads complete file identities and dependencies before computing a snapshot difference. */
-    public Plan planForIncrementalDiff() {
+    public Plan planForIncrementalDiff(boolean reportMetrics) {
         Predicate savedFilter = inputFilter;
         RowType savedReadType = readType;
         Long savedLimit = limit;
         Filter<ManifestEntry> savedManifestEntryFilter = manifestEntryFilter;
         Filter<String> savedFileNameFilter = fileNameFilter;
         boolean savedDropStats = dropStats;
+        RowRangeIndex savedRowRangeIndex = rowRangeIndex;
         try {
             withFilter(null);
             readType = null;
             limit = null;
             manifestEntryFilter = null;
             fileNameFilter = null;
-            if (savedManifestEntryFilter != null) {
+            withRowRangeIndex(null);
+            if (savedFilter != null || savedManifestEntryFilter != null) {
                 dropStats = false;
             }
-            return plan();
+            return plan(reportMetrics);
         } finally {
             withFilter(savedFilter);
             readType = savedReadType;
@@ -169,6 +172,13 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
             manifestEntryFilter = savedManifestEntryFilter;
             fileNameFilter = savedFileNameFilter;
             dropStats = savedDropStats;
+            withRowRangeIndex(savedRowRangeIndex);
+        }
+    }
+
+    public void reportIncrementalDiffFileCounts(long skippedFiles, long resultedFiles) {
+        if (scanMetrics != null) {
+            scanMetrics.reportDiffFileCounts(skippedFiles, resultedFiles);
         }
     }
 
@@ -252,6 +262,11 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
                 stats.rowCount(), stats.minValues(), stats.maxValues(), stats.nullCounts());
     }
 
+    /** Tests the complete end-snapshot group before projecting away any providers. */
+    public boolean matchesIncrementalDiffStats(List<ManifestEntry> group) {
+        return inputFilter == null || filterByStats(group);
+    }
+
     /** Prunes a complete dependency group after identifying the changed RowIDs. */
     public List<ManifestEntry> pruneIncrementalDiffDependencies(List<ManifestEntry> group) {
         List<ManifestEntry> dependencies =
@@ -259,7 +274,7 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
                         // The newest file can supply the sequence number without projected columns.
                         ? group
                         : pruneByReadType(group);
-        return dropStats && manifestEntryFilter != null
+        return dropStats && (inputFilter != null || manifestEntryFilter != null)
                 ? dependencies.stream().map(this::dropStats).collect(Collectors.toList())
                 : dependencies;
     }
