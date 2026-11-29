@@ -27,12 +27,15 @@ import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonIgn
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonProperty;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonSubTypes;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonTypeInfo;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.JsonNode;
 
 import javax.annotation.Nullable;
 
 import java.io.Serializable;
 import java.util.Arrays;
 import java.util.Objects;
+
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /**
  * Schema change to table.
@@ -188,9 +191,17 @@ public interface SchemaChange extends Serializable {
         @JsonProperty(FIELD_SCHEMA_ID)
         private final long schemaId;
 
-        @JsonCreator
-        private CheckSchemaVersion(@JsonProperty(FIELD_SCHEMA_ID) long schemaId) {
+        private CheckSchemaVersion(long schemaId) {
             this.schemaId = schemaId;
+        }
+
+        @JsonCreator
+        private static CheckSchemaVersion fromJson(
+                @JsonProperty(FIELD_SCHEMA_ID) JsonNode schemaId) {
+            checkArgument(
+                    schemaId != null && schemaId.isIntegralNumber() && schemaId.canConvertToLong(),
+                    "schemaId must be a 64-bit integer");
+            return new CheckSchemaVersion(schemaId.longValue());
         }
 
         @JsonGetter(FIELD_SCHEMA_ID)
