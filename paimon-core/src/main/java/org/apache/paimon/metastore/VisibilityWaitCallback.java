@@ -104,20 +104,36 @@ public class VisibilityWaitCallback implements CommitCallback {
             GlobalIndexVisibilityChecker globalIndexVisibilityChecker)
             throws InterruptedException, TimeoutException {
         long startTime = System.currentTimeMillis();
-        boolean compactionDone = namesToTrack.isEmpty();
-        boolean globalIndexDone = globalIndexVisibilityChecker.noNeedToWait();
+        boolean waitForCompaction = !namesToTrack.isEmpty();
+        boolean waitForGlobalIndex = !globalIndexVisibilityChecker.noNeedToWait();
+        boolean checkTogether =
+                waitForCompaction
+                        && waitForGlobalIndex
+                        && table.coreOptions().dataEvolutionEnabled();
+        boolean compactionDone = !waitForCompaction;
+        boolean globalIndexDone = !waitForGlobalIndex;
         Snapshot checkedSnapshot = fromSnapshot;
         while (System.currentTimeMillis() - startTime < timeout.toMillis()) {
             Snapshot latest = table.snapshotManager().latestSnapshot();
             checkNotNull(latest, "No latest snapshot");
 
-            if (!compactionDone
-                    && latest.id() > checkedSnapshot.id()
-                    && !stillInLatest(latest, namesToTrack, partitionsToTrack)) {
-                compactionDone = true;
-            }
-            if (!globalIndexDone && globalIndexVisibilityChecker.visibleIn(latest)) {
-                globalIndexDone = true;
+            if (checkTogether) {
+                // A rollback can invalidate either result while we wait for the other.
+                if (!latest.equals(checkedSnapshot)) {
+                    compactionDone =
+                            latest.id() > fromSnapshot.id()
+                                    && !stillInLatest(latest, namesToTrack, partitionsToTrack);
+                }
+                globalIndexDone = globalIndexVisibilityChecker.visibleIn(latest);
+            } else {
+                if (!compactionDone
+                        && latest.id() > checkedSnapshot.id()
+                        && !stillInLatest(latest, namesToTrack, partitionsToTrack)) {
+                    compactionDone = true;
+                }
+                if (!globalIndexDone && globalIndexVisibilityChecker.visibleIn(latest)) {
+                    globalIndexDone = true;
+                }
             }
             if (compactionDone && globalIndexDone) {
                 return;

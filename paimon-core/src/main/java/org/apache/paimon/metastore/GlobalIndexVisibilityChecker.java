@@ -18,18 +18,32 @@
 
 package org.apache.paimon.metastore;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
+import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.SpecialFields;
+import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.InnerTableRead;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RowRangeIndex;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -45,15 +59,25 @@ import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 /** Checks whether newly added data files are covered by existing global indexes. */
 class GlobalIndexVisibilityChecker {
 
+    private static final Logger LOG = LoggerFactory.getLogger(GlobalIndexVisibilityChecker.class);
+
     private final FileStoreTable table;
+    private final long appendSnapshotId;
+    private final boolean dataEvolutionEnabled;
     private final Map<BinaryRow, List<Range>> rowIdRangesByPartition;
     private final Map<BinaryRow, Set<GlobalIndexIdentifier>> globalIndexesByPartition;
 
+    private Snapshot checkedSnapshot;
+    private boolean visible;
+
     private GlobalIndexVisibilityChecker(
             FileStoreTable table,
+            long appendSnapshotId,
             Map<BinaryRow, List<Range>> rowIdRangesByPartition,
             Map<BinaryRow, Set<GlobalIndexIdentifier>> globalIndexesByPartition) {
         this.table = table;
+        this.appendSnapshotId = appendSnapshotId;
+        this.dataEvolutionEnabled = table.coreOptions().dataEvolutionEnabled();
         this.rowIdRangesByPartition = rowIdRangesByPartition;
         this.globalIndexesByPartition = globalIndexesByPartition;
     }
@@ -68,7 +92,7 @@ class GlobalIndexVisibilityChecker {
                         : collectGlobalIndexesByPartition(
                                 table, snapshot, rowIdRangesByPartition.keySet());
         return new GlobalIndexVisibilityChecker(
-                table, rowIdRangesByPartition, globalIndexesByPartition);
+                table, snapshot.id(), rowIdRangesByPartition, globalIndexesByPartition);
     }
 
     boolean noNeedToWait() {
@@ -76,6 +100,28 @@ class GlobalIndexVisibilityChecker {
     }
 
     boolean visibleIn(Snapshot snapshot) {
+        if (!dataEvolutionEnabled) {
+            return visibleIn(snapshot, false);
+        }
+        if (snapshot.equals(checkedSnapshot)) {
+            return visible;
+        }
+        try {
+            // Only a snapshot after the append can prove that its unindexed rows were deleted.
+            visible = visibleIn(snapshot, snapshot.id() > appendSnapshotId);
+            checkedSnapshot = snapshot;
+            return visible;
+        } catch (UncheckedIOException e) {
+            LOG.warn(
+                    "Cannot verify unindexed rows in snapshot {} for {}",
+                    snapshot.id(),
+                    table.fullName(),
+                    e);
+            return false;
+        }
+    }
+
+    private boolean visibleIn(Snapshot snapshot, boolean checkLiveRows) {
         Map<BinaryRow, Map<GlobalIndexIdentifier, List<Range>>> indexedRangesByPartition =
                 new HashMap<>();
         for (IndexManifestEntry entry : scanGlobalIndexes(table, snapshot)) {
@@ -106,6 +152,7 @@ class GlobalIndexVisibilityChecker {
             }
         }
 
+        Map<BinaryRow, List<Range>> uncoveredByPartition = new HashMap<>();
         for (Map.Entry<BinaryRow, Set<GlobalIndexIdentifier>> partitionIndexes :
                 globalIndexesByPartition.entrySet()) {
             BinaryRow partition = partitionIndexes.getKey();
@@ -117,14 +164,95 @@ class GlobalIndexVisibilityChecker {
                         Range.sortAndMergeOverlap(
                                 indexedRanges == null ? null : indexedRanges.get(identifier), true);
                 for (Range rowIdRange : rowIdRanges) {
-                    if (!rowIdRange.exclude(ranges).isEmpty()) {
+                    List<Range> missing = rowIdRange.exclude(ranges);
+                    if (missing.isEmpty()) {
+                        continue;
+                    }
+                    if (!checkLiveRows) {
                         return false;
                     }
+                    uncoveredByPartition
+                            .computeIfAbsent(partition, ignored -> new ArrayList<>())
+                            .addAll(missing);
                 }
             }
         }
 
-        return true;
+        return uncoveredByPartition.isEmpty() || !hasLiveRows(snapshot, uncoveredByPartition);
+    }
+
+    private boolean hasLiveRows(Snapshot snapshot, Map<BinaryRow, List<Range>> uncovered) {
+        Map<BinaryRow, RowRangeIndex> rangeIndexes = new HashMap<>();
+        List<Range> allRanges = new ArrayList<>();
+        uncovered.forEach(
+                (partition, missing) -> {
+                    List<Range> merged = Range.sortAndMergeOverlap(missing, true);
+                    rangeIndexes.put(partition, RowRangeIndex.create(merged));
+                    allRanges.addAll(merged);
+                });
+        List<DataSplit> splits =
+                table.newSnapshotReader()
+                        .withSnapshot(snapshot)
+                        .withPartitionFilter(new ArrayList<>(uncovered.keySet()))
+                        .withRowRanges(Range.sortAndMergeOverlap(allRanges, true))
+                        .read()
+                        .dataSplits();
+        InnerTableRead read = null;
+        for (DataSplit split : splits) {
+            RowRangeIndex rangeIndex = rangeIndexes.get(split.partition());
+            if (rangeIndex == null) {
+                continue;
+            }
+            boolean hasDeletionFiles =
+                    split.deletionFiles().isPresent()
+                            && split.deletionFiles().get().stream().anyMatch(Objects::nonNull);
+            List<Range> selected = new ArrayList<>();
+            for (DataFileMeta file : split.dataFiles()) {
+                if (file.firstRowId() != null) {
+                    Range range = file.nonNullRowIdRange();
+                    if (hasDeletionFiles) {
+                        selected.addAll(rangeIndex.intersectedRanges(range.from, range.to));
+                    } else if (rangeIndex.intersects(range.from, range.to)) {
+                        return true;
+                    }
+                }
+            }
+            if (selected.isEmpty()) {
+                continue;
+            }
+            if (read == null) {
+                read = strictRowIdRead();
+            }
+            try (RecordReader<InternalRow> reader =
+                    read.createReader(
+                            new IndexedSplit(split, Range.sortAndMergeOverlap(selected), null))) {
+                RecordReader.RecordIterator<InternalRow> batch;
+                while ((batch = reader.readBatch()) != null) {
+                    try {
+                        if (batch.next() != null) {
+                            return true;
+                        }
+                    } finally {
+                        batch.releaseBatch();
+                    }
+                }
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+        return false;
+    }
+
+    private InnerTableRead strictRowIdRead() {
+        CoreOptions coreOptions = table.coreOptions();
+        if (!coreOptions.scanIgnoreCorruptFile() && !coreOptions.scanIgnoreLostFile()) {
+            return table.newRead().withReadType(RowType.of(SpecialFields.ROW_ID));
+        }
+        // A query may skip damaged files. Their rows are still unknown to the visibility check.
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.SCAN_IGNORE_CORRUPT_FILE.key(), "false");
+        options.put(CoreOptions.SCAN_IGNORE_LOST_FILE.key(), "false");
+        return table.copy(options).newRead().withReadType(RowType.of(SpecialFields.ROW_ID));
     }
 
     private static Map<BinaryRow, List<Range>> collectRowIdRangesByPartition(

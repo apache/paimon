@@ -19,28 +19,46 @@
 package org.apache.paimon.metastore;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.deletionvectors.BitmapDeletionVector;
+import org.apache.paimon.deletionvectors.DeletionVector;
+import org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer;
 import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexTestUtils;
+import org.apache.paimon.index.IndexFileMeta;
+import org.apache.paimon.io.CompactIncrement;
+import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataIncrement;
+import org.apache.paimon.manifest.FileKind;
+import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
@@ -103,6 +121,137 @@ public class VisibilityWaitCallbackTest extends TableTestBase {
             assertThat(builder.incrementalScan()).isNotPresent();
         } finally {
             executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testStopWaitingWhenUnindexedRowsAreRemoved() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        writeRows(table, 0, 3);
+        buildIndex(table, false);
+
+        long indexedSnapshotId = table.snapshotManager().latestSnapshot().id();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        CompletableFuture<Void> writeFuture =
+                CompletableFuture.runAsync(
+                        () -> {
+                            try {
+                                writeRows(getTableDefault(), 3, 2);
+                            } catch (Exception e) {
+                                throw new CompletionException(e);
+                            }
+                        },
+                        executor);
+
+        try {
+            waitUntil(() -> table.snapshotManager().latestSnapshot().id() > indexedSnapshotId);
+            assertThat(writeFuture).isNotCompleted();
+            List<DataFileMeta> files = new ArrayList<>();
+            table.newSnapshotReader()
+                    .withSnapshot(table.snapshotManager().latestSnapshot())
+                    .withMode(ScanMode.DELTA)
+                    .read()
+                    .dataSplits()
+                    .forEach(split -> files.addAll(split.dataFiles()));
+            assertThat(files).isNotEmpty();
+
+            CommitMessage remove =
+                    new CommitMessageImpl(
+                            BinaryRow.EMPTY_ROW,
+                            0,
+                            null,
+                            new DataIncrement(
+                                    Collections.emptyList(), files, Collections.emptyList()),
+                            CompactIncrement.emptyIncrement());
+            try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+                commit.commit(Collections.singletonList(remove));
+            }
+            writeFuture.get(10, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testWaitOnlyForLiveRowsWithDeletionVectors() throws Exception {
+        createTableDefault();
+        catalog.alterTable(
+                identifier(),
+                Arrays.asList(
+                        SchemaChange.setOption(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true"),
+                        SchemaChange.setOption(
+                                CoreOptions.VISIBILITY_CALLBACK_ENABLED.key(), "false")),
+                false);
+        FileStoreTable table = getTableDefault();
+        writeRows(table, 0, 3);
+        buildIndex(table, false);
+        writeRows(table, 3, 2);
+
+        Snapshot append = table.snapshotManager().latestSnapshot();
+        FileStoreScan.Plan delta =
+                table.store().newScan().withSnapshot(append).withKind(ScanMode.DELTA).plan();
+        assertThat(delta.files()).hasSize(1);
+        DataFileMeta anchor = delta.files().get(0).file();
+        GlobalIndexVisibilityChecker checker =
+                GlobalIndexVisibilityChecker.create(table, append, delta.files());
+        assertThat(checker.visibleIn(append)).isFalse();
+
+        commitDeletionVector(table, anchor, 0);
+        assertThat(checker.visibleIn(table.snapshotManager().latestSnapshot())).isFalse();
+
+        commitDeletionVector(table, anchor, 0, 1);
+        Snapshot deleted = table.snapshotManager().latestSnapshot();
+        assertThat(table.newSnapshotReader().withSnapshot(deleted).read().dataSplits())
+                .anyMatch(split -> split.dataFiles().contains(anchor));
+        assertThat(checker.visibleIn(deleted)).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testCommitWithoutRowTracking(boolean primaryKey) throws Exception {
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column("f0", DataTypes.INT())
+                        .column("f1", DataTypes.STRING())
+                        .option(CoreOptions.VISIBILITY_CALLBACK_ENABLED.key(), "true");
+        if (primaryKey) {
+            schema.primaryKey("f0").option(CoreOptions.BUCKET.key(), "1");
+        }
+        catalog.createTable(identifier(), schema.build(), false);
+        FileStoreTable table = getTableDefault();
+        // The shared write helper supplies an IO manager for the primary-key writer.
+        write(table, ioManager, GenericRow.of(1, BinaryString.fromString("a1")));
+        assertThat(table.snapshotManager().latestSnapshot().totalRecordCount()).isEqualTo(1L);
+    }
+
+    private void commitDeletionVector(FileStoreTable table, DataFileMeta anchor, long... offsets)
+            throws Exception {
+        BaseAppendDeleteFileMaintainer maintainer =
+                BaseAppendDeleteFileMaintainer.forUnawareAppend(
+                        table.store().newIndexFileHandler(),
+                        table.snapshotManager().latestSnapshot(),
+                        BinaryRow.EMPTY_ROW);
+        DeletionVector vector = new BitmapDeletionVector();
+        for (long offset : offsets) {
+            vector.delete(offset);
+        }
+        maintainer.notifyNewDeletionVector(anchor.fileName(), vector);
+        List<IndexFileMeta> added = new ArrayList<>();
+        List<IndexFileMeta> removed = new ArrayList<>();
+        for (IndexManifestEntry entry : maintainer.persist()) {
+            (entry.kind() == FileKind.ADD ? added : removed).add(entry.indexFile());
+        }
+        List<DataFileMeta> empty = Collections.emptyList();
+        CommitMessage message =
+                new CommitMessageImpl(
+                        BinaryRow.EMPTY_ROW,
+                        0,
+                        null,
+                        new DataIncrement(empty, empty, empty, added, removed),
+                        CompactIncrement.emptyIncrement());
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(Collections.singletonList(message));
         }
     }
 
