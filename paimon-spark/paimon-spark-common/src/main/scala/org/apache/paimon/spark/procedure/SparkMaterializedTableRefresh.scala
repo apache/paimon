@@ -26,7 +26,6 @@ import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.{Projection, SOURCE_ROW_ID}
 import org.apache.paimon.types.{DataType, DataTypeChecks, DataTypeRoot, RowType}
-import org.apache.paimon.utils.JsonSerdeUtil
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
@@ -40,10 +39,6 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
 import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{StructField, StructType}
-
-import java.nio.charset.StandardCharsets.UTF_8
-import java.security.MessageDigest
-import java.util.{Base64, TreeMap}
 
 import scala.collection.JavaConverters._
 
@@ -137,12 +132,8 @@ object SparkMaterializedTableRefresh {
       if (predicate.forall(_.eval(input))) outputRow.replace(projection.apply(input)) else null
     }
 
-    new DataEvolutionMaterializedTableRefresh(
-      source,
-      targetTable,
-      columns,
-      definitionVersion(spark, definition),
-      boundProjection).refresh()
+    new DataEvolutionMaterializedTableRefresh(source, targetTable, columns, boundProjection)
+      .refresh()
   }
 
   private def isBuiltin(parts: Seq[String]): Boolean = parts match {
@@ -205,20 +196,5 @@ object SparkMaterializedTableRefresh {
       case table: FileStoreTable => table
       case _ => throw new IllegalArgumentException(s"Expected a Paimon file store $role table.")
     }
-  }
-
-  private def definitionVersion(spark: SparkSession, definition: String): String = {
-    val conf = spark.sessionState.conf
-    val settings = new TreeMap[String, String]()
-    conf.getAllConfs.foreach {
-      case (key, value) if key.startsWith("spark.sql.") || key.startsWith("spark.paimon.") =>
-        settings.put(key, value)
-      case _ =>
-    }
-    val definitionContext =
-      JsonSerdeUtil.toJson(
-        List("spark", spark.version, definition, conf.sessionLocalTimeZone, settings).asJava)
-    Base64.getEncoder.encodeToString(
-      MessageDigest.getInstance("SHA-256").digest(definitionContext.getBytes(UTF_8)))
   }
 }

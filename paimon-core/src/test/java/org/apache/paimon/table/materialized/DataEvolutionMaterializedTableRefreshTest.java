@@ -359,7 +359,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
                         .copy(new Options().set(CoreOptions.COMMIT_MAX_RETRIES, 0).toMap());
         DataEvolutionMaterializedTableRefresh blocked =
                 new DataEvolutionMaterializedTableRefresh(
-                        source, noLock, INPUT_COLUMNS, "version-1", this::project);
+                        source, noLock, INPUT_COLUMNS, this::project);
 
         assertThatThrownBy(blocked::refresh).hasRootCauseMessage("Commit lock unavailable");
         assertThat(latest(target)).isEqualTo(base);
@@ -430,17 +430,6 @@ public class DataEvolutionMaterializedTableRefreshTest {
         assertThat(refresh.refresh()).isEqualTo(head.id());
         assertCheckpoint(head);
         assertThat(readTarget(target)).isEmpty();
-
-        FileStoreTable dvDisabled =
-                source.copy(new Options().set(CoreOptions.DELETION_VECTORS_ENABLED, false).toMap());
-        DataEvolutionMaterializedTableRefresh withOverride =
-                new DataEvolutionMaterializedTableRefresh(
-                        dvDisabled, target, INPUT_COLUMNS, "version-1", this::project);
-        assertThat(withOverride.refresh()).isEqualTo(head.id());
-        assertThat(readTarget(target)).containsOnly(entry(0L, 100F));
-        assertThat(refresh.refresh()).isEqualTo(head.id());
-        assertCheckpoint(head);
-        assertThat(readTarget(target)).isEmpty();
     }
 
     @Test
@@ -457,7 +446,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
 
         DataEvolutionMaterializedTableRefresh refresh =
                 new DataEvolutionMaterializedTableRefresh(
-                        sourceBranch, targetBranch, INPUT_COLUMNS, "version-1", this::project);
+                        sourceBranch, targetBranch, INPUT_COLUMNS, this::project);
         assertThat(refresh.refresh()).isEqualTo(staged.id());
         assertCheckpoint(targetBranch, staged);
         assertThat(readTarget(targetBranch)).containsOnly(entry(0L, 200F));
@@ -475,11 +464,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
             assertThatThrownBy(
                             () ->
                                     new DataEvolutionMaterializedTableRefresh(
-                                            alternate,
-                                            target,
-                                            Collections.emptyList(),
-                                            "v1",
-                                            row -> row))
+                                            alternate, target, Collections.emptyList(), row -> row))
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessage("Source and target must differ.");
         }
@@ -498,7 +483,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
         assertThatThrownBy(
                         () ->
                                 new DataEvolutionMaterializedTableRefresh(
-                                        multiBranch, target, INPUT_COLUMNS, "v1", this::project))
+                                        multiBranch, target, INPUT_COLUMNS, this::project))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("must read a single branch");
         DataEvolutionMaterializedTableRefresh preAlter = refresh(this::project);
@@ -515,7 +500,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
         assertThatThrownBy(
                         () ->
                                 new DataEvolutionMaterializedTableRefresh(
-                                        authorized, target, INPUT_COLUMNS, "v1", this::project))
+                                        authorized, target, INPUT_COLUMNS, this::project))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("cannot use per-user query policies");
     }
@@ -527,7 +512,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
         assertThatThrownBy(
                         () ->
                                 new DataEvolutionMaterializedTableRefresh(
-                                        skipFiles, target, INPUT_COLUMNS, "v1", this::project))
+                                        skipFiles, target, INPUT_COLUMNS, this::project))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("cannot skip lost or corrupt data files");
     }
@@ -545,11 +530,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
                                 .option(option, "picture"));
         DataEvolutionMaterializedTableRefresh refresh =
                 new DataEvolutionMaterializedTableRefresh(
-                        references,
-                        target,
-                        Collections.singletonList("picture"),
-                        "v1",
-                        row -> null);
+                        references, target, Collections.singletonList("picture"), row -> null);
         assertThatThrownBy(refresh::refresh)
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("cannot read BLOB descriptors or BLOB views");
@@ -665,14 +646,17 @@ public class DataEvolutionMaterializedTableRefreshTest {
                                 .partitionKeys("id")
                                 .option(CoreOptions.FILE_FORMAT.key(), "row")
                                 .option(CoreOptions.DYNAMIC_PARTITION_OVERWRITE.key(), "true"));
-        Snapshot head = append(source, event(10, 100, true), event(11, 110, true));
-        refresh(this::project).refresh();
+        append(source, event(10, 100, true), event(11, 110, true));
+        DataEvolutionMaterializedTableRefresh refresh = refresh(this::project);
+        refresh.refresh();
         assertThat(readTarget(target)).containsOnly(entry(0L, 100F), entry(1L, 110F));
 
-        DataEvolutionMaterializedTableRefresh rebuilt =
-                new DataEvolutionMaterializedTableRefresh(
-                        source, target, INPUT_COLUMNS, "version-2", row -> null);
-        assertThat(rebuilt.refresh()).isEqualTo(head.id());
+        Snapshot intermediate = append(source, event(12, 120, false));
+        Snapshot head = update(0, "enabled", GenericRow.of(false), GenericRow.of(false));
+        source.snapshotManager().deleteSnapshot(intermediate.id());
+
+        assertThat(refresh.refresh()).isEqualTo(head.id());
+        assertThat(latest(target).commitKind()).isEqualTo(Snapshot.CommitKind.OVERWRITE);
         assertCheckpoint(head);
         assertThat(readTarget(target)).isEmpty();
     }
@@ -725,8 +709,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
 
     private DataEvolutionMaterializedTableRefresh refresh(
             DataEvolutionMaterializedTableRefresh.Projection projection) {
-        return new DataEvolutionMaterializedTableRefresh(
-                source, target, INPUT_COLUMNS, "version-1", projection);
+        return new DataEvolutionMaterializedTableRefresh(source, target, INPUT_COLUMNS, projection);
     }
 
     private InternalRow project(InternalRow row) {
@@ -875,7 +858,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
     private static void assertCheckpoint(FileStoreTable target, Snapshot head) {
         String json = latest(target).properties().get(MATERIALIZED_TABLE_REFRESH_CHECKPOINT);
         assertThat(JsonSerdeUtil.fromJson(json, new TypeReference<Map<String, String>>() {}))
-                .containsEntry("snapshot-id", Long.toString(head.id()));
+                .containsOnly(entry("snapshot-id", Long.toString(head.id())));
     }
 
     private static class UnavailableLockFactory implements CatalogLockFactory {

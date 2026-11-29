@@ -67,15 +67,12 @@ import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.StringUtils;
 
-import org.apache.paimon.shade.guava30.com.google.common.hash.Hashing;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.core.type.TypeReference;
 
 import javax.annotation.Nullable;
 
 import java.io.FileNotFoundException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.ConcurrentModificationException;
 import java.util.HashMap;
@@ -106,25 +103,23 @@ public final class DataEvolutionMaterializedTableRefresh {
 
     public static final String SOURCE_ROW_ID = "source_row_id";
 
+    private static final String SNAPSHOT_ID = "snapshot-id";
     private static final int MAX_TARGET_LOOKUP_RANGES = 128;
 
     private final FileStoreTable source;
     private final FileStoreTable target;
     private final List<String> inputColumns;
-    private final String definitionVersion;
     private final Projection projection;
 
     /**
      * The projection receives the named source columns in the supplied order. The dedicated target
-     * stores a BIGINT source_row_id in addition to the projected columns. Change the definition
-     * version when the predicate, projection, or UDF semantics change. Reload the table handles
-     * when their schemas change.
+     * stores a BIGINT source_row_id in addition to the projected columns. Use a dedicated target
+     * for each source and projection. Reload the table handles when their schemas change.
      */
     public DataEvolutionMaterializedTableRefresh(
             FileStoreTable source,
             FileStoreTable target,
             List<String> inputColumns,
-            String definitionVersion,
             Projection projection) {
         checkArgument(
                 source.coreOptions().dataEvolutionEnabled(), "Expected a Data Evolution source.");
@@ -142,7 +137,6 @@ public final class DataEvolutionMaterializedTableRefresh {
         this.source = source;
         this.target = target;
         this.inputColumns = new ArrayList<>(inputColumns);
-        this.definitionVersion = Objects.requireNonNull(definitionVersion);
         this.projection = Objects.requireNonNull(projection);
     }
 
@@ -155,7 +149,7 @@ public final class DataEvolutionMaterializedTableRefresh {
         Snapshot base = target.snapshotManager().latestSnapshot();
         SnapshotManager sourceSnapshots = source.snapshotManager();
         Snapshot head = sourceSnapshots.latestSnapshot();
-        TableSchema sourceSchema = currentSchema(source, "source");
+        currentSchema(source, "source");
         FileStoreTable input = head == null ? source : atSnapshot(source, head);
         RowType outputType = target.rowType();
         validateBlobFields(input, inputColumns, "source");
@@ -172,27 +166,14 @@ public final class DataEvolutionMaterializedTableRefresh {
                 "The target must contain a BIGINT %s field.",
                 SOURCE_ROW_ID);
 
-        String definition =
-                JsonSerdeUtil.toJson(
-                        Arrays.asList(
-                                source.uuid(),
-                                sourceSnapshots.branch(),
-                                sourceSchema.id(),
-                                optionsFingerprint(source),
-                                targetSchema.id(),
-                                optionsFingerprint(target),
-                                definitionVersion,
-                                inputColumns));
         long headId = head == null ? 0 : head.id();
-        Map<String, String> checkpoint = new HashMap<>();
-        checkpoint.put("definition", definition);
-        checkpoint.put("snapshot-id", Long.toString(headId));
-        Map<String, String> previous = checkpoint(base);
-        if (checkpoint.equals(previous)) {
+        String snapshotId = Long.toString(headId);
+        String previousId = checkpoint(base);
+        if (snapshotId.equals(previousId)) {
             return headId;
         }
 
-        Snapshot start = startSnapshot(sourceSnapshots, previous, definition);
+        Snapshot start = startSnapshot(sourceSnapshots, previousId);
         Optional<List<Range>> changes = Optional.empty();
         if (start != null && head != null) {
             Set<Integer> dependencies =
@@ -225,7 +206,8 @@ public final class DataEvolutionMaterializedTableRefresh {
                         new Options().set(CoreOptions.WRITE_ONLY, true).toMap());
         ManifestCommittable committable = new ManifestCommittable(COMMIT_IDENTIFIER);
         committable.addProperty(
-                MATERIALIZED_TABLE_REFRESH_CHECKPOINT, JsonSerdeUtil.toJson(checkpoint));
+                MATERIALIZED_TABLE_REFRESH_CHECKPOINT,
+                JsonSerdeUtil.toJson(Collections.singletonMap(SNAPSHOT_ID, snapshotId)));
         Map<BinaryRow, Map<String, DeletionVector>> deletes = new HashMap<>();
         try (TableWriteImpl<?> write = writeTable.newWrite(commitUser);
                 TableCommitImpl commit =
@@ -523,40 +505,28 @@ public final class DataEvolutionMaterializedTableRefresh {
                         .toMap());
     }
 
-    private static String optionsFingerprint(FileStoreTable table) {
-        // Runtime overrides can change visibility even when the schema and snapshot IDs match.
-        return Hashing.sha256()
-                .hashString(
-                        JsonSerdeUtil.toJson(new TreeMap<>(table.options())),
-                        StandardCharsets.UTF_8)
-                .toString();
-    }
-
     @Nullable
-    private static Snapshot startSnapshot(
-            SnapshotManager snapshots, Map<String, String> checkpoint, String definition) {
-        if (!definition.equals(checkpoint.get("definition"))) {
-            return null;
-        }
-        long id = Long.parseLong(checkpoint.get("snapshot-id"));
-        if (id == 0) {
+    private static Snapshot startSnapshot(SnapshotManager snapshots, @Nullable String snapshotId) {
+        if (snapshotId == null || snapshotId.equals("0")) {
             return null;
         }
         try {
-            return snapshots.tryGetSnapshot(id);
+            return snapshots.tryGetSnapshot(Long.parseLong(snapshotId));
         } catch (FileNotFoundException e) {
             return null;
         }
     }
 
-    private static Map<String, String> checkpoint(@Nullable Snapshot snapshot) {
+    @Nullable
+    private static String checkpoint(@Nullable Snapshot snapshot) {
         String json =
                 snapshot == null || snapshot.properties() == null
                         ? null
                         : snapshot.properties().get(MATERIALIZED_TABLE_REFRESH_CHECKPOINT);
         return json == null
-                ? Collections.emptyMap()
-                : JsonSerdeUtil.fromJson(json, new TypeReference<Map<String, String>>() {});
+                ? null
+                : JsonSerdeUtil.fromJson(json, new TypeReference<Map<String, String>>() {})
+                        .get(SNAPSHOT_ID);
     }
 
     /**

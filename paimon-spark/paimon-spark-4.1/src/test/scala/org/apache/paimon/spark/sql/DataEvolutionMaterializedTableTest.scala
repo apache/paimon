@@ -112,17 +112,9 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
       assert(refreshed.id() == bootstrap.id() + 1)
       assert(refreshed.nextRowId() == bootstrap.nextRowId().longValue() + 2)
 
+      checkCheckpoint(refreshed, deleted)
       checkAnswer(sql(call), Row(deleted.id()))
       assert(target.snapshotManager().latestSnapshot() == refreshed)
-
-      sql(s"""
-             |ALTER TABLE pose_mv SET TBLPROPERTIES (
-             |  'materialized-table.definition-query' = '$definition AND e.id = 12')
-             |""".stripMargin)
-      checkAnswer(sql(call), Row(deleted.id()))
-      checkAnswer(
-        sql("SELECT source_row_id, id, pose_200 FROM pose_mv"),
-        Row(2L, 12, Seq(30.5f, null)))
     }
   }
 
@@ -223,21 +215,15 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
     }
   }
 
-  test("refresh with the latest source schema after DDL alone") {
+  test("bootstrap with the latest source schema after DDL alone") {
     withTable("events", "pose_mv") {
       sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
-      createRowTarget("id INT", "id", "true")
       sql("INSERT INTO events VALUES (1)")
-      val bootstrap = refreshAndCheck("id", "true")
       val head = table("events").snapshotManager().latestSnapshot()
 
       sql("ALTER TABLE events ALTER COLUMN id COMMENT 'event identifier'")
       sql("ALTER TABLE events ADD COLUMNS (extra INT)")
-      sql("ALTER TABLE pose_mv ADD COLUMNS (extra INT)")
-      sql("""
-            |ALTER TABLE pose_mv SET TBLPROPERTIES (
-            |  'materialized-table.definition-query' = 'SELECT id, extra FROM events')
-            |""".stripMargin)
+      createRowTarget("id INT, extra INT", "id, extra", "true")
       assert(table("events").snapshotManager().latestSnapshot() == head)
 
       val call = s"CALL paimon.sys.refresh_materialized_table(table => '$dbName0.pose_mv')"
@@ -245,11 +231,10 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
       checkAnswer(
         sql("SELECT * FROM pose_mv"),
         sql("SELECT _ROW_ID, id, extra FROM events").collect().toSeq)
-      val rebuilt = table("pose_mv").snapshotManager().latestSnapshot()
-      assert(rebuilt.id() == bootstrap.id() + 1L)
-      checkCheckpoint(rebuilt, head)
+      val bootstrap = table("pose_mv").snapshotManager().latestSnapshot()
+      checkCheckpoint(bootstrap, head)
       checkAnswer(sql(call), Row(head.id()))
-      assert(table("pose_mv").snapshotManager().latestSnapshot() == rebuilt)
+      assert(table("pose_mv").snapshotManager().latestSnapshot() == bootstrap)
     }
   }
 

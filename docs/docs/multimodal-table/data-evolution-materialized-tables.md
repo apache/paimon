@@ -100,10 +100,11 @@ An optional BTree index on `source_row_id` can accelerate target lookups. Refres
 
 ## Publishing and Recovery
 
-The target snapshot stores the source table and branch, source snapshot ID, and a signature of
-the definition, schemas, and options in the `materialized-table.refresh-checkpoint` property.
-Each refresh uses that checkpoint as `L`. Refresh expects the source and target snapshot
-histories to advance monotonically.
+The target snapshot records the applied source snapshot ID in its
+`materialized-table.refresh-checkpoint` property, for example `{"snapshot-id":"42"}`.
+Each refresh uses that checkpoint as `L`. Use a fixed source, projection, and read options for
+each target. Create a new target for a different source or query. Refresh expects the source and
+target snapshot histories to advance monotonically.
 
 The target submits new ROW files and deletion-vector index changes as `DataIncrement` messages.
 `BaseAppendDeleteFileMaintainer` prepares the deletion vectors, and
@@ -122,7 +123,7 @@ files remain available so a retry can determine whether the snapshot already com
 Refresh returns the applied source snapshot ID when the target already has that checkpoint.
 
 Keep `L` and the intervening source snapshots available for incremental refresh. Missing
-history, an incompatible schema or option change, or a new definition version triggers a rebuild
+history, row-ID reassignment, or a source schema change between snapshots triggers a rebuild
 from `H`. Java callers managing source retention with `ConsumerManager` can advance their
 consumer after publishing the target snapshot.
 
@@ -132,15 +133,14 @@ locking or atomic compare-and-set.
 ## Java API
 
 `DataEvolutionMaterializedTableRefresh` takes the source and target tables, the referenced
-top-level input columns in order, a definition version, and a projection function. The function
-returns fields in target schema order with `source_row_id` omitted, since refresh fills it.
-Return `null` to filter a source row. Change the definition version when the filter or projection
-changes. After a schema change, reload the affected table from its catalog before refreshing.
+top-level input columns in order, and a projection function. The function returns fields in
+target schema order with `source_row_id` omitted, since refresh fills it. Return `null` to filter
+a source row. After a schema change, reload the affected table from its catalog before refreshing.
 
 ```java
 DataEvolutionMaterializedTableRefresh refresh =
         new DataEvolutionMaterializedTableRefresh(
-                source, target, Arrays.asList("payload", "clip_id"), "poses-v1", projection);
+                source, target, Arrays.asList("payload", "clip_id"), projection);
 long sourceSnapshotId = refresh.refresh();
 ```
 

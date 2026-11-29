@@ -170,9 +170,9 @@ CREATE TABLE paimon.default.pose_mv (
 CALL paimon.sys.refresh_materialized_table(table => 'default.pose_mv');
 ```
 
-Repeat the same call after upstream commits. Changing the definition with `ALTER TABLE SET
-TBLPROPERTIES` causes the next call to rebuild the target. Keep the source checkpoint and its
-following snapshots available to continue refreshing incrementally. After an external schema
+Repeat the same call after upstream commits. Keep the source and SELECT fixed for a target.
+Create a new target for a different definition. Retain the source snapshot saved in the checkpoint
+and the following snapshots to continue refreshing incrementally. After an external schema
 change, run `REFRESH TABLE` on an affected table if Spark still holds its previous schema.
 
 See [Incremental Materialized Tables](../../multimodal-table/data-evolution-materialized-tables)
