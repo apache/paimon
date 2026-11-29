@@ -196,6 +196,10 @@ public class OrcWriterFactory implements FormatWriterFactory, SupportsShreddingW
         OrcFile.WriterOptions writerOptions =
                 OrcFile.writerOptions(writerProperties, configuration());
         writerOptions.setSchema(this.vectorizer.getSchema());
+        // TIMESTAMP without time zone is a proleptic wall clock (see OrcTimestampUtil). Writing
+        // the stripe in UTC keeps that value stable across JVM default zones. TIMESTAMP_LTZ is an
+        // ORC instant and already uses UTC, so this does not change its encoding.
+        writerOptions.useUTCTimestamp(true);
         return writerOptions;
     }
 

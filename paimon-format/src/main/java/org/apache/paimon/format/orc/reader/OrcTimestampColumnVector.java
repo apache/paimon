@@ -51,10 +51,12 @@ public class OrcTimestampColumnVector extends AbstractOrcColumnVector
     @Override
     public Timestamp getTimestamp(int i, int precision) {
         i = rowMapper(i);
-        if (dataType instanceof TimestampType || legacyTimestampLtzType) {
-            return DateTimeUtils.toInternal(vector.time[i], vector.nanos[i] % 1_000_000);
-        } else {
-            return Timestamp.fromEpochMillis(vector.time[i], vector.nanos[i] % 1_000_000);
+        int nanos = vector.nanos[i] % 1_000_000;
+        // Legacy TIMESTAMP_LTZ is still the historical local-zone encoding. TIMESTAMP without
+        // time zone, and non-legacy TIMESTAMP_LTZ, are proleptic epoch millis.
+        if (!(dataType instanceof TimestampType) && legacyTimestampLtzType) {
+            return DateTimeUtils.toInternal(vector.time[i], nanos);
         }
+        return Timestamp.fromEpochMillis(vector.time[i], nanos);
     }
 }

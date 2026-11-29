@@ -29,14 +29,26 @@ import org.apache.paimon.format.FormatReadWriteTest;
 import org.apache.paimon.format.FormatReaderContext;
 import org.apache.paimon.format.FormatWriter;
 import org.apache.paimon.format.OrcOptions;
+import org.apache.paimon.format.SimpleColStats;
 import org.apache.paimon.format.SupportsFieldMetadata;
 import org.apache.paimon.format.SupportsWriterMetadata;
+import org.apache.paimon.format.orc.filter.OrcSimpleStatsExtractor;
+import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.statistics.SimpleColStatsCollector;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.hive.ql.exec.vector.TimestampColumnVector;
+import org.apache.hadoop.hive.ql.exec.vector.VectorizedRowBatch;
+import org.apache.orc.OrcFile;
+import org.apache.orc.TypeDescription;
+import org.apache.orc.Writer;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -51,6 +63,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TimeZone;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -313,6 +326,206 @@ public class OrcFormatReadWriteTest extends FormatReadWriteTest {
                         localTimestamp.getNanoOfMillisecond());
 
         assertThat(result).containsExactly(GenericRow.of(shiftedTimestamp));
+    }
+
+    /**
+     * TIMESTAMP without time zone is a wall clock. A value inside a DST gap of the JVM zone, and
+     * any value before the Gregorian cutover, must come back unchanged when the file is written and
+     * read under different default zones.
+     */
+    @Test
+    public void testTimestampWithoutZoneRoundTripIgnoresDefaultZoneAndCutover() throws Exception {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            List<Timestamp> values = wallClockTimestamps();
+            TimeZone newYork = TimeZone.getTimeZone("America/New_York");
+            TimeZone lisbon = TimeZone.getTimeZone("Europe/Lisbon");
+
+            TimeZone.setDefault(newYork);
+            writeTimestamps(file, values);
+            assertTimestamps(file, values);
+            assertTimestampStats(file, values);
+            assertGapValueSurvivesEqualityFilter(file);
+
+            TimeZone.setDefault(lisbon);
+            assertTimestamps(file, values);
+            assertTimestampStats(file, values);
+
+            Path lisbonFile = new Path(parent, UUID.randomUUID() + ".orc");
+            writeTimestamps(lisbonFile, values);
+            assertTimestamps(lisbonFile, values);
+            assertTimestampStats(lisbonFile, values);
+            assertGapValueSurvivesEqualityFilter(lisbonFile);
+
+            TimeZone.setDefault(newYork);
+            assertTimestamps(lisbonFile, values);
+            assertTimestampStats(lisbonFile, values);
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    /**
+     * Files written before this change stored {@code java.sql.Timestamp.valueOf} in the JVM zone. A
+     * normal wall clock still reads back. A DST-gap value was already stored an hour later, and a
+     * pre-1582 value was already stored on the hybrid calendar; those bytes stay as they were.
+     */
+    @Test
+    public void testHistoricalLocalTimestampEncodingStillReads() throws Exception {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"));
+            TypeDescription schema =
+                    TypeDescription.createStruct()
+                            .addField("f0", TypeDescription.createTimestamp());
+            Writer writer =
+                    OrcFile.createWriter(
+                            new org.apache.hadoop.fs.Path(file.toUri()),
+                            OrcFile.writerOptions(new Configuration(false)).setSchema(schema));
+            VectorizedRowBatch batch = schema.createRowBatch();
+            TimestampColumnVector column = (TimestampColumnVector) batch.cols[0];
+            LocalDateTime[] written = {
+                LocalDateTime.of(2024, 6, 15, 12, 34, 56, 789_000_000),
+                LocalDateTime.of(2020, 3, 8, 2, 30, 0, 123_456_000),
+                LocalDateTime.of(1, 1, 1, 0, 0)
+            };
+            for (LocalDateTime value : written) {
+                column.set(batch.size, java.sql.Timestamp.valueOf(value));
+                batch.size++;
+            }
+            writer.addRowBatch(batch);
+            writer.close();
+
+            RowType rowType = timestampRowType();
+            InternalRowSerializer serializer = new InternalRowSerializer(rowType);
+            RecordReader<InternalRow> reader =
+                    fileFormat()
+                            .createReaderFactory(rowType, rowType, new ArrayList<>())
+                            .createReader(
+                                    new FormatReaderContext(
+                                            fileIO, file, fileIO.getFileSize(file), null, null));
+            List<Timestamp> actual = new ArrayList<>();
+            reader.forEachRemaining(row -> actual.add(serializer.copy(row).getTimestamp(0, 6)));
+            reader.close();
+            assertThat(actual)
+                    .containsExactly(
+                            Timestamp.fromLocalDateTime(written[0]),
+                            Timestamp.fromLocalDateTime(
+                                    LocalDateTime.of(2020, 3, 8, 3, 30, 0, 123_456_000)),
+                            Timestamp.fromLocalDateTime(LocalDateTime.of(0, 12, 30, 0, 0)));
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    private static List<Timestamp> wallClockTimestamps() {
+        return Arrays.asList(
+                Timestamp.fromLocalDateTime(LocalDateTime.of(2024, 6, 15, 12, 34, 56, 789_000_000)),
+                // 2020-03-08 02:30 does not exist in America/New_York (spring forward).
+                Timestamp.fromLocalDateTime(LocalDateTime.of(2020, 3, 8, 2, 30, 0, 123_456_000)),
+                // 2020-03-29 01:30 does not exist in Europe/Lisbon (spring forward).
+                Timestamp.fromLocalDateTime(LocalDateTime.of(2020, 3, 29, 1, 30)),
+                Timestamp.fromLocalDateTime(LocalDateTime.of(1, 1, 1, 0, 0)),
+                Timestamp.fromLocalDateTime(LocalDateTime.of(1582, 10, 4, 0, 0)),
+                Timestamp.fromLocalDateTime(LocalDateTime.of(1582, 10, 10, 0, 0, 0, 123_000)),
+                Timestamp.fromLocalDateTime(LocalDateTime.of(1582, 10, 15, 0, 0)),
+                null);
+    }
+
+    private void writeTimestamps(Path path, List<Timestamp> values) throws IOException {
+        RowType rowType = timestampRowType();
+        PositionOutputStream out = fileIO.newOutputStream(path, false);
+        FormatWriter writer = fileFormat().createWriterFactory(rowType).create(out, "zstd");
+        for (Timestamp value : values) {
+            writer.addElement(GenericRow.of(value));
+        }
+        writer.close();
+        out.close();
+    }
+
+    private void assertTimestamps(Path path, List<Timestamp> values) throws IOException {
+        RowType rowType = timestampRowType();
+        InternalRowSerializer serializer = new InternalRowSerializer(rowType);
+        RecordReader<InternalRow> reader =
+                fileFormat()
+                        .createReaderFactory(rowType, rowType, new ArrayList<>())
+                        .createReader(
+                                new FormatReaderContext(
+                                        fileIO, path, fileIO.getFileSize(path), null, null));
+        List<InternalRow> result = new ArrayList<>();
+        reader.forEachRemaining(row -> result.add(serializer.copy(row)));
+        reader.close();
+
+        List<GenericRow> expected = new ArrayList<>();
+        for (Timestamp value : values) {
+            expected.add(GenericRow.of(value));
+        }
+        assertThat(result).containsExactlyElementsOf(expected);
+    }
+
+    private void assertTimestampStats(Path path, List<Timestamp> values) throws IOException {
+        RowType rowType = timestampRowType();
+        OrcSimpleStatsExtractor extractor =
+                new OrcSimpleStatsExtractor(
+                        rowType, SimpleColStatsCollector.createFullStatsFactories(1), false);
+        SimpleColStats stats = extractor.extract(fileIO, path, fileIO.getFileSize(path))[0];
+        Timestamp min = null;
+        Timestamp max = null;
+        long nulls = 0;
+        for (Timestamp value : values) {
+            if (value == null) {
+                nulls++;
+                continue;
+            }
+            if (min == null || value.compareTo(min) < 0) {
+                min = value;
+            }
+            if (max == null || value.compareTo(max) > 0) {
+                max = value;
+            }
+        }
+        assertThat(stats.min()).isEqualTo(min);
+        assertThat(stats.max()).isEqualTo(max);
+        assertThat(stats.nullCount()).isEqualTo(nulls);
+    }
+
+    private void assertGapValueSurvivesEqualityFilter(Path path) throws IOException {
+        RowType rowType = timestampRowType();
+        Timestamp gap =
+                Timestamp.fromLocalDateTime(LocalDateTime.of(2020, 3, 8, 2, 30, 0, 123_456_000));
+        Path gapFile = new Path(parent, UUID.randomUUID() + "-gap.orc");
+        writeTimestamps(gapFile, Collections.singletonList(gap));
+        Predicate predicate = new PredicateBuilder(rowType).equal(0, gap);
+        List<Predicate> filters = new ArrayList<>();
+        filters.add(predicate);
+        InternalRowSerializer serializer = new InternalRowSerializer(rowType);
+        RecordReader<InternalRow> reader =
+                fileFormat()
+                        .createReaderFactory(rowType, rowType, filters)
+                        .createReader(
+                                new FormatReaderContext(
+                                        fileIO, gapFile, fileIO.getFileSize(gapFile), null, null));
+        List<InternalRow> result = new ArrayList<>();
+        reader.forEachRemaining(row -> result.add(serializer.copy(row)));
+        reader.close();
+        assertThat(result).containsExactly(GenericRow.of(gap));
+
+        // The multi-value file must still yield the gap row when the same predicate is pushed
+        // down. A wrong min/max or bloom entry drops the stripe.
+        RecordReader<InternalRow> fileReader =
+                fileFormat()
+                        .createReaderFactory(rowType, rowType, filters)
+                        .createReader(
+                                new FormatReaderContext(
+                                        fileIO, path, fileIO.getFileSize(path), null, null));
+        List<InternalRow> filtered = new ArrayList<>();
+        fileReader.forEachRemaining(row -> filtered.add(serializer.copy(row)));
+        fileReader.close();
+        assertThat(filtered).contains(GenericRow.of(gap));
+    }
+
+    private static RowType timestampRowType() {
+        return DataTypes.ROW(DataTypes.TIMESTAMP(6));
     }
 
     @Override

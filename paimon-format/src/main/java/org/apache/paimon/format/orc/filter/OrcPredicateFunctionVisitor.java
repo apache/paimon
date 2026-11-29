@@ -20,10 +20,12 @@ package org.apache.paimon.format.orc.filter;
 
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.format.orc.OrcTimestampUtil;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.FunctionVisitor;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeRoot;
 
 import org.apache.hadoop.hive.ql.io.sarg.PredicateLeaf;
 
@@ -199,7 +201,7 @@ public class OrcPredicateFunctionVisitor
 
         Object[] orcLiterals = new Object[literals.size()];
         for (int i = 0; i < literals.size(); i++) {
-            Object orcLiteral = toOrcObject(colType, literals.get(i));
+            Object orcLiteral = toOrcObject(fieldRef.type(), colType, literals.get(i));
             if (orcLiteral == null && literals.get(i) != null) {
                 // If conversion fails for non-null value, skip this predicate
                 return Optional.empty();
@@ -253,7 +255,7 @@ public class OrcPredicateFunctionVisitor
             return Optional.empty();
         }
         // fetch literal and ensure it is serializable
-        Object orcObj = toOrcObject(litType, literal);
+        Object orcObj = toOrcObject(fieldRef.type(), litType, literal);
         // validate that literal is serializable
         return orcObj instanceof Serializable
                 ? Optional.of(func.apply(fieldRef.name(), litType, (Serializable) orcObj))
@@ -282,7 +284,8 @@ public class OrcPredicateFunctionVisitor
     }
 
     @Nullable
-    private static Object toOrcObject(PredicateLeaf.Type litType, Object literalObj) {
+    private static Object toOrcObject(
+            DataType dataType, PredicateLeaf.Type litType, Object literalObj) {
         if (literalObj == null) {
             return null;
         }
@@ -295,7 +298,11 @@ public class OrcPredicateFunctionVisitor
             case DATE:
                 return Date.valueOf(LocalDate.ofEpochDay(((Number) literalObj).longValue()));
             case TIMESTAMP:
-                return ((Timestamp) literalObj).toSQLTimestamp();
+                Timestamp timestamp = (Timestamp) literalObj;
+                if (dataType.getTypeRoot() == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE) {
+                    return OrcTimestampUtil.toSqlTimestamp(timestamp);
+                }
+                return timestamp.toSQLTimestamp();
             default:
                 return literalObj;
         }

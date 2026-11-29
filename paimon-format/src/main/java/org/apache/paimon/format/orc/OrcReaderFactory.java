@@ -550,6 +550,10 @@ public class OrcReaderFactory implements FormatReaderFactory {
         org.apache.hadoop.fs.Path hPath = new org.apache.hadoop.fs.Path(path.toUri());
 
         OrcFile.ReaderOptions readerOptions = OrcFile.readerOptions(conf);
+        // Match OrcWriterFactory: TIMESTAMP without time zone is stored as proleptic UTC
+        // wall-clock millis. Reading in UTC returns those millis instead of shifting them into
+        // the JVM default zone. ORC instants (TIMESTAMP_LTZ) already ignore this zone.
+        readerOptions.useUTCTimestamp(true);
 
         // configure filesystem from Paimon FileIO
         readerOptions.filesystem(new HadoopReadOnlyFileSystem(fileIO));

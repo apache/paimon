@@ -24,6 +24,7 @@ import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.format.SimpleColStats;
 import org.apache.paimon.format.SimpleStatsExtractor;
 import org.apache.paimon.format.orc.OrcReaderFactory;
+import org.apache.paimon.format.orc.OrcTimestampUtil;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.statistics.SimpleColStatsCollector;
@@ -226,8 +227,8 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
                 assertStatsClass(field, stats, TimestampColumnStatistics.class);
                 TimestampColumnStatistics timestampStats = (TimestampColumnStatistics) stats;
                 return new SimpleColStats(
-                        Timestamp.fromSQLTimestamp(timestampStats.getMinimum()),
-                        Timestamp.fromSQLTimestamp(timestampStats.getMaximum()),
+                        wallClockTimestamp(timestampStats.getMinimumUTC()),
+                        wallClockTimestamp(timestampStats.getMaximumUTC()),
                         nullCount);
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
                 assertStatsClass(field, stats, TimestampColumnStatistics.class);
@@ -244,6 +245,18 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
             default:
                 return new SimpleColStats(null, null, nullCount);
         }
+    }
+
+    /**
+     * Column statistics for TIMESTAMP without time zone are the proleptic UTC wall clock (see
+     * {@link OrcTimestampUtil}). {@link java.sql.Timestamp#toLocalDateTime()} would interpret those
+     * millis in the JVM zone.
+     */
+    private static Timestamp wallClockTimestamp(java.sql.Timestamp timestamp) {
+        if (timestamp == null) {
+            return null;
+        }
+        return OrcTimestampUtil.fromEpochMillis(timestamp.getTime(), timestamp.getNanos());
     }
 
     /**
