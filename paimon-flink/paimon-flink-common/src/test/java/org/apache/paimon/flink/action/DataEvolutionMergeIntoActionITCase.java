@@ -33,6 +33,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -1545,6 +1546,145 @@ public class DataEvolutionMergeIntoActionITCase extends ActionITCaseBase {
                                         .run());
         assertTrue(thrown.getMessage().contains("video-frame field"));
         assertTrue(thrown.getMessage().contains("frame"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    public void testDirectRowIdMergeAfterDroppingPartition(int droppedPartition) throws Exception {
+        sEnv.executeSql(
+                "CREATE TABLE gap_target (id INT, v INT, p INT) PARTITIONED BY (p) "
+                        + "WITH ('bucket' = '-1', 'row-tracking.enabled' = 'true', "
+                        + "'data-evolution.enabled' = 'true')");
+        insertInto("gap_target", "(10, 1, 0)");
+        insertInto("gap_target", "(20, 2, 1)");
+        insertInto("gap_target", "(30, 3, 2)", "(31, 4, 2)");
+        sEnv.executeSql("CREATE TABLE gap_source (rid BIGINT, v INT)");
+        bEnv.executeSql(
+                        "INSERT INTO gap_source SELECT _ROW_ID, v + 10 "
+                                + "FROM `gap_target$row_tracking` WHERE id <> 31")
+                .await();
+        sEnv.executeSql("ALTER TABLE gap_target DROP PARTITION (p = " + droppedPartition + ")");
+        long sequenceBeforeMerge = maxSequence("gap_target");
+
+        builder(warehouse, database, "gap_target")
+                .withMergeCondition("gap_target._ROW_ID = gap_source.rid")
+                .withMatchedUpdateSet("gap_target.v = gap_source.v")
+                .withSourceTable("gap_source")
+                .withSinkParallelism(1)
+                .build()
+                .run();
+
+        testBatchRead(
+                "SELECT id, v, p FROM gap_target ORDER BY id",
+                Arrays.asList(
+                        droppedPartition == 0
+                                ? changelogRow("+I", 20, 12, 1)
+                                : changelogRow("+I", 10, 11, 0),
+                        changelogRow("+I", 30, 13, 2),
+                        changelogRow("+I", 31, 4, 2)));
+        assertEquals(
+                2L,
+                collect(
+                                "SELECT COUNT(*) FROM `gap_target$files` WHERE max_sequence_number > "
+                                        + sequenceBeforeMerge)
+                        .get(0)
+                        .getField(0));
+    }
+
+    @Test
+    public void testDirectRowIdMergeWithNullSourceRowId() throws Exception {
+        sEnv.executeSql("CREATE TABLE null_source (rid BIGINT, name STRING)");
+        bEnv.executeSql(
+                        "INSERT INTO null_source SELECT _ROW_ID, 'updated' "
+                                + "FROM `T$row_tracking` WHERE id = 2 "
+                                + "UNION ALL SELECT CAST(NULL AS BIGINT), 'unmatched'")
+                .await();
+
+        builder(warehouse, database, "T")
+                .withMergeCondition("T._ROW_ID = null_source.rid")
+                .withMatchedUpdateSet("T.name = null_source.name")
+                .withSourceTable("null_source")
+                .withSinkParallelism(1)
+                .build()
+                .run();
+
+        testBatchRead(
+                "SELECT id, name FROM T WHERE id IN (1, 2, 3) ORDER BY id",
+                Arrays.asList(
+                        changelogRow("+I", 1, "name1"),
+                        changelogRow("+I", 2, "updated"),
+                        changelogRow("+I", 3, "name3")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testDirectRowIdMergeSkipsDeletionVectorRows(boolean includeLiveRows)
+            throws Exception {
+        sEnv.executeSql(
+                "CREATE TABLE dv_target (id INT, v INT) "
+                        + "WITH ('bucket' = '-1', 'row-tracking.enabled' = 'true', "
+                        + "'data-evolution.enabled' = 'true', 'deletion-vectors.enabled' = 'true')");
+        insertInto("dv_target", "(1, 1)", "(2, 2)", "(3, 3)", "(4, 4)");
+        String filesQuery = "SELECT file_path, first_row_id, record_count FROM `dv_target$files`";
+        List<Row> originalFiles = collect(filesQuery);
+        assertEquals(1, originalFiles.size());
+        assertEquals(4L, originalFiles.get(0).getField(2));
+
+        sEnv.executeSql("CREATE TABLE dv_source (rid BIGINT, v INT)");
+        bEnv.executeSql(
+                        "INSERT INTO dv_source SELECT _ROW_ID, v + 10 "
+                                + "FROM `dv_target$row_tracking` WHERE id IN "
+                                + (includeLiveRows ? "(1, 2, 4)" : "(2)"))
+                .await();
+        if (includeLiveRows) {
+            insertInto("dv_source", "(CAST(-1 AS BIGINT), 99)", "(CAST(4 AS BIGINT), 99)");
+        }
+        createAction(
+                        DeleteAction.class,
+                        "delete",
+                        "--warehouse",
+                        warehouse,
+                        "--database",
+                        database,
+                        "--table",
+                        "dv_target",
+                        "--where",
+                        "id = 2",
+                        "--sink_parallelism",
+                        "1")
+                .run();
+
+        assertEquals(originalFiles, collect(filesQuery));
+        testBatchRead(
+                "SELECT id, v FROM dv_target",
+                Arrays.asList(
+                        changelogRow("+I", 1, 1),
+                        changelogRow("+I", 3, 3),
+                        changelogRow("+I", 4, 4)));
+
+        builder(warehouse, database, "dv_target")
+                .withMergeCondition("dv_target._ROW_ID = dv_source.rid")
+                .withMatchedUpdateSet("dv_target.v = dv_source.v")
+                .withSourceTable("dv_source")
+                .withSinkParallelism(1)
+                .build()
+                .run();
+
+        testBatchRead(
+                "SELECT id, v FROM dv_target",
+                Arrays.asList(
+                        changelogRow("+I", 1, includeLiveRows ? 11 : 1),
+                        changelogRow("+I", 3, 3),
+                        changelogRow("+I", 4, includeLiveRows ? 14 : 4)));
+        List<Row> mergedFiles = collect(filesQuery);
+        assertTrue(mergedFiles.containsAll(originalFiles));
+        assertEquals(includeLiveRows ? 2 : 1, mergedFiles.size());
+        if (includeLiveRows) {
+            for (Row file : mergedFiles) {
+                assertEquals(originalFiles.get(0).getField(1), file.getField(1));
+                assertEquals(4L, file.getField(2));
+            }
+        }
     }
 
     private List<Row> collect(String query) throws Exception {

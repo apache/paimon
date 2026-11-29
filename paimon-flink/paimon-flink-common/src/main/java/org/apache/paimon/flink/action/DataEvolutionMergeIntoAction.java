@@ -34,7 +34,9 @@ import org.apache.paimon.flink.sink.StoreCommitter;
 import org.apache.paimon.flink.sorter.SortOperator;
 import org.apache.paimon.flink.utils.FlinkCalciteClasses;
 import org.apache.paimon.flink.utils.InternalTypeInfo;
+import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.ManifestCommittable;
+import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.table.BlobDescriptorReaderFactory;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
@@ -82,12 +84,13 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
-import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.utils.ParameterUtils.parseCommaSeparatedKeyValues;
 
 /**
@@ -141,6 +144,8 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
 
     // the snapshot id this action based on
     private long baseSnapshotId;
+
+    private boolean directRowIdSource;
 
     // columns written by this merge, as (possibly nested) dotted paths, e.g. ["id", "nest.a"];
     // derived in buildSource() and consumed by writePartialColumns().
@@ -290,7 +295,8 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
         }
 
         // if source table already contains _ROW_ID field, we could avoid join
-        if (sourceRowIdField.isPresent()) {
+        directRowIdSource = sourceRowIdField.isPresent();
+        if (directRowIdSource) {
             query =
                     String.format(
                             // cast _ROW_ID to BIGINT
@@ -643,30 +649,29 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
     public DataStream<Tuple2<Long, RowData>> shuffleByFirstRowId(
             DataStream<RowData> source, RowType sourceType) {
         Transformation<RowData> sourceTransformation = source.getTransformation();
-        List<Long> firstRowIds =
+        NavigableMap<Long, Long> lastRowIdByFirst =
                 ((FileStoreTable) table)
                         .store().newScan().withSnapshot(baseSnapshotId)
                                 .withManifestEntryFilter(
-                                        entry ->
-                                                entry.file().firstRowId() != null
-                                                        && !isBlobFile(entry.file().fileName()))
+                                        DataEvolutionPartialWriteOperator::isRowIdRoutingFile)
                                 .plan().files().stream()
-                                .map(entry -> entry.file().nonNullFirstRowId())
-                                .sorted()
-                                .collect(Collectors.toList());
+                                .map(ManifestEntry::file)
+                                .map(DataFileMeta::nonNullRowIdRange)
+                                .collect(
+                                        Collectors.toMap(
+                                                range -> range.from,
+                                                range -> range.to,
+                                                (first, ignored) -> first,
+                                                TreeMap::new));
 
         Preconditions.checkState(
-                !firstRowIds.isEmpty(), "Should not MERGE INTO an empty target table.");
-
-        // if firstRowIds is not empty, there must be a valid nextRowId
-        long maxRowId = table.latestSnapshot().get().nextRowId() - 1;
+                !lastRowIdByFirst.isEmpty(), "Should not MERGE INTO an empty target table.");
 
         OneInputTransformation<RowData, Tuple2<Long, RowData>> assignedFirstRowId =
                 new OneInputTransformation<>(
                         sourceTransformation,
                         "ASSIGN FIRST_ROW_ID",
-                        new StreamFlatMap<>(
-                                new FirstRowIdAssigner(firstRowIds, maxRowId, sourceType)),
+                        new StreamFlatMap<>(new FirstRowIdAssigner(lastRowIdByFirst, sourceType)),
                         new TupleTypeInfo<>(
                                 BasicTypeInfo.LONG_TYPE_INFO, sourceTransformation.getOutputType()),
                         sourceTransformation.getParallelism(),
@@ -732,7 +737,8 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
                                 rowType,
                                 writePaths,
                                 baseSnapshotId,
-                                blobDescriptorReaderFactory))
+                                blobDescriptorReaderFactory,
+                                directRowIdSource))
                 .setParallelism(sinkParallelism);
     }
 
