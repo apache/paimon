@@ -123,6 +123,37 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
           .map(file => ByteBuffer.wrap(file.globalIndexMeta().indexMeta()).getInt(10))
           .toSet == Set(0, 2))
 
+      val indexesTable = s"`$bitmapTable$$table_indexes`"
+      val indexedFields = runSql(s"SELECT DISTINCT index_field_name FROM $indexesTable")
+      assert(indexedFields.size == 1)
+      assert(indexedFields.head.getString(0).split(",").toSet == Set("v", "id", "status"))
+      assert(
+        runSql(
+          s"""SELECT index_file_role, bitmap_field_name, COUNT(*)
+             |FROM $indexesTable GROUP BY index_file_role, bitmap_field_name""".stripMargin).toSet == Set(
+          Row("router", null, 2L),
+          Row("shard", null, 1L),
+          Row("bitmap", "id", 1L),
+          Row("bitmap", "status", 1L)))
+
+      val statusBitmap = files.find {
+        file =>
+          CentroidIndexMeta.isScalarIndex(file) &&
+          CentroidIndexMeta.file(file, paths).asInstanceOf[CentroidIndexFile].fieldId() ==
+            table.rowType().getField("status").id()
+      }.get
+      def statusBitmaps(partition: Int): String =
+        s"""FROM $indexesTable
+           |WHERE `partition` = '{$partition}' AND index_file_role = 'bitmap'
+           |AND bitmap_field_name = 'status'""".stripMargin
+      val bitmapSize = table.fileIO().getFileSize(paths.toPath(statusBitmap))
+      assert(bitmapSize > 0)
+      assert(
+        runSql(s"SELECT file_name, file_size ${statusBitmaps(0)}") ==
+          Seq(Row(statusBitmap.fileName(), bitmapSize)))
+      assert(runSql(s"SELECT SUM(file_size) ${statusBitmaps(0)}") == Seq(Row(bitmapSize)))
+      assert(runSql(s"SELECT file_name ${statusBitmaps(1)}").isEmpty)
+
       sys.env.get("PAIMON_JAVA_CENTROID_FIXTURE").foreach {
         directory =>
           Seq(bitmapTable, metricsTable).foreach {
@@ -577,6 +608,10 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
 
       val table = loadTable("T")
       assert(!table.rowType().containsField(tenantId))
+      assert(
+        runSql("""SELECT index_field_name, bitmap_field_name FROM `T$table_indexes`
+                 |WHERE index_file_role = 'bitmap'""".stripMargin).toSet ==
+          Set(Row(null, null), Row(null, "region")))
       val snapshots = table.snapshotManager()
       val before = snapshots.latestSnapshot().id()
       val failure = intercept[Exception] {
@@ -1074,6 +1109,10 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
         .map(_.indexFile().globalIndexMeta().rowRange())
         .toSet
       assert(btreeRanges == indexes.map(_.globalIndexMeta().rowRange()).toSet)
+      assert(
+        runSql("""SELECT DISTINCT index_field_name, index_file_role, bitmap_field_name
+                 |FROM `T$table_indexes` WHERE index_type = 'btree'""".stripMargin) ==
+          Seq(Row("id", null, null)))
       assert(filteredIds() == Seq(300))
       spark.sql("DELETE FROM T WHERE p = 0 AND id = 300")
       assert(nearest(300) != 300)

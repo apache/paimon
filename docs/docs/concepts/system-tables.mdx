@@ -544,7 +544,9 @@ Additional metadata depends on the index type:
 | --- | --- |
 | `dv_ranges` | Per-data-file deletion-vector metadata. |
 | `row_range_start`, `row_range_end` | Row range covered by a global index. |
-| `index_field_id`, `index_field_name` | Indexed field for a global index. |
+| `index_field_id`, `index_field_name` | Primary field ID and comma-separated field names from the global index definition. |
+| `index_file_role` | Centroid file role in the Java system table: `router`, `shard`, or `bitmap`. |
+| `bitmap_field_name` | Scalar field covered by a per-field Centroid Bitmap file in the Java system table. |
 
 Fields that do not apply to an index can be `NULL`. See [Table Index](./spec/tableindex) for the
 index-file layout and deletion-vector encoding.

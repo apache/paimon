@@ -26,10 +26,14 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.globalindex.CentroidIndexFile;
+import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileHandler;
+import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexFileMetaSerializer;
+import org.apache.paimon.index.IndexPathFactory;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.RecordReader;
@@ -89,7 +93,9 @@ public class TableIndexesTable implements ReadonlyTable {
                             new DataField(7, "row_range_start", new BigIntType(true)),
                             new DataField(8, "row_range_end", new BigIntType(true)),
                             new DataField(9, "index_field_id", new IntType(true)),
-                            new DataField(10, "index_field_name", newStringType(true))));
+                            new DataField(10, "index_field_name", newStringType(true)),
+                            new DataField(11, "index_file_role", newStringType(true)),
+                            new DataField(12, "bitmap_field_name", newStringType(true))));
 
     private final FileStoreTable dataTable;
 
@@ -205,6 +211,7 @@ public class TableIndexesTable implements ReadonlyTable {
                                     dataTable.schema().logicalPartitionType());
 
             RowType logicalRowType = dataTable.schema().logicalRowType();
+            IndexPathFactory indexPaths = dataTable.store().pathFactory().globalIndexFileFactory();
 
             Iterator<InternalRow> rows =
                     Iterators.transform(
@@ -213,7 +220,8 @@ public class TableIndexesTable implements ReadonlyTable {
                                     toRow(
                                             indexManifestEntry,
                                             partitionCastExecutor,
-                                            logicalRowType));
+                                            logicalRowType,
+                                            indexPaths));
             if (readType != null) {
                 rows =
                         Iterators.transform(
@@ -228,11 +236,14 @@ public class TableIndexesTable implements ReadonlyTable {
         private InternalRow toRow(
                 IndexManifestEntry indexManifestEntry,
                 CastExecutor<InternalRow, BinaryString> partitionCastExecutor,
-                RowType logicalRowType) {
-            LinkedHashMap<String, DeletionVectorMeta> dvMetas =
-                    indexManifestEntry.indexFile().dvRanges();
-            GlobalIndexMeta globalMeta = indexManifestEntry.indexFile().globalIndexMeta();
+                RowType logicalRowType,
+                IndexPathFactory indexPaths) {
+            IndexFileMeta indexFile = indexManifestEntry.indexFile();
+            LinkedHashMap<String, DeletionVectorMeta> dvMetas = indexFile.dvRanges();
+            GlobalIndexMeta globalMeta = indexFile.globalIndexMeta();
             String indexFieldName = null;
+            String indexFileRole = null;
+            String bitmapFieldName = null;
             if (globalMeta != null) {
                 try {
                     indexFieldName =
@@ -242,25 +253,51 @@ public class TableIndexesTable implements ReadonlyTable {
                     // ALTER TABLE); leave the name empty instead of failing the listing.
                     LOG.debug(
                             "Failed to resolve indexed field names for index file {} (primary field {}).",
-                            indexManifestEntry.indexFile().fileName(),
+                            indexFile.fileName(),
                             globalMeta.indexFieldId(),
                             e);
+                }
+                if (CentroidIndexMeta.isWrapped(globalMeta.indexMeta())) {
+                    try {
+                        CentroidIndexFile centroidFile =
+                                (CentroidIndexFile) CentroidIndexMeta.file(indexFile, indexPaths);
+                        if (centroidFile.routingModel()) {
+                            indexFileRole = "router";
+                        } else if (centroidFile.scalarIndex()) {
+                            indexFileRole = "bitmap";
+                            // Legacy per-centroid Bitmap files store a centroid ID in this slot.
+                            if (!indexFile.fileName().startsWith("centroid-bitmap-global-index-")
+                                    && logicalRowType.containsField(centroidFile.fieldId())) {
+                                bitmapFieldName =
+                                        logicalRowType.getField(centroidFile.fieldId()).name();
+                            }
+                        } else {
+                            indexFileRole = "shard";
+                        }
+                    } catch (IllegalArgumentException e) {
+                        LOG.debug(
+                                "Failed to decode centroid metadata for index file {}.",
+                                indexFile.fileName(),
+                                e);
+                    }
                 }
             }
             return GenericRow.of(
                     partitionCastExecutor.cast(indexManifestEntry.partition()),
                     indexManifestEntry.bucket(),
-                    BinaryString.fromString(indexManifestEntry.indexFile().indexType()),
-                    BinaryString.fromString(indexManifestEntry.indexFile().fileName()),
-                    indexManifestEntry.indexFile().fileSize(),
-                    indexManifestEntry.indexFile().rowCount(),
+                    BinaryString.fromString(indexFile.indexType()),
+                    BinaryString.fromString(indexFile.fileName()),
+                    indexFile.fileSize(),
+                    indexFile.rowCount(),
                     dvMetas == null
                             ? null
                             : IndexFileMetaSerializer.dvMetasToRowArrayData(dvMetas.values()),
                     globalMeta != null ? globalMeta.rowRangeStart() : null,
                     globalMeta != null ? globalMeta.rowRangeEnd() : null,
                     globalMeta != null ? globalMeta.indexFieldId() : null,
-                    indexFieldName != null ? BinaryString.fromString(indexFieldName) : null);
+                    BinaryString.fromString(indexFieldName),
+                    BinaryString.fromString(indexFileRole),
+                    BinaryString.fromString(bitmapFieldName));
         }
     }
 
