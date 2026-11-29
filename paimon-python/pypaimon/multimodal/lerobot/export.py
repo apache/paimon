@@ -808,6 +808,9 @@ def _encode_episode_video(source_path, output_path, descriptors, fps,
     position = 0
     with av.open(str(source_path)) as source, \
             av.open(str(output_path), mode="w", format="mp4") as target:
+        if len(source.streams.audio):
+            raise ValueError(
+                "LeRobot v2 export does not support audio tracks in the source MP4.")
         video = source.streams.video[0]
         stream = target.add_stream("libx264", rate=fps)
         stream.width, stream.height = video.width, video.height

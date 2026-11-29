@@ -913,6 +913,45 @@ def test_export_v2_rejects_depth_and_audio_metadata(tmp_path, container, marker)
     assert not (tmp_path / "v2").exists()
 
 
+@pytest.mark.parametrize("version", ["v2.0", "v2.1"])
+def test_export_v2_rejects_unmarked_audio_track(tmp_path, version):
+    av = pytest.importorskip("av")
+    original = Path(source(tmp_path / "input", video=True)[7:])
+    video_path = original / "videos/camera/chunk-000/file-000.mp4"
+    with av.open(str(video_path), mode="w") as container:
+        video = container.add_stream("mpeg4", rate=10)
+        video.width = video.height = 16
+        video.pix_fmt = "yuv420p"
+        audio = container.add_stream("aac", rate=48000)
+        audio.layout = "mono"
+        for index in range(5):
+            frame = av.VideoFrame.from_ndarray(
+                np.full((16, 16, 3), index * 3, dtype=np.uint8),
+                format="rgb24")
+            for packet in video.encode(frame):
+                container.mux(packet)
+        for _ in range(10):
+            frame = av.AudioFrame.from_ndarray(
+                np.zeros((1, 1024), dtype=np.float32),
+                format="fltp", layout="mono")
+            frame.sample_rate = 48000
+            for packet in audio.encode(frame):
+                container.mux(packet)
+        for stream in (video, audio):
+            for packet in stream.encode():
+                container.mux(packet)
+    with av.open(str(video_path)) as container:
+        assert len(container.streams.audio) == 1
+    info = json.loads((original / "meta/info.json").read_text())
+    assert not info["features"]["camera"]["info"].get("has_audio")
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", original.as_uri())
+    with pytest.raises(ValueError, match="audio track"):
+        _export_to_disk(conn, "robot", tmp_path / version, version=version)
+    assert not (tmp_path / version).exists()
+
+
 def test_export_to_object_table_rejects_existing_name(tmp_path):
     original = source(tmp_path / "input")
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
