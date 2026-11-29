@@ -315,25 +315,6 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
     }
   }
 
-  test("refresh rows restored by rollback to latest for a constant projection") {
-    withTable("events", "pose_mv") {
-      sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
-      createRowTarget("value INT", "1 AS value", "true")
-      sql("INSERT INTO events VALUES (10)")
-      val first = table("events").snapshotManager().latestSnapshot()
-      refreshAndCheck("1 AS value", "true")
-
-      sql("TRUNCATE TABLE events")
-      refreshAndCheck("1 AS value", "true")
-      sql(s"""
-             |CALL paimon.sys.rollback_to_as_latest(
-             |  table => '$dbName0.events', snapshot_id => ${first.id()})
-             |""".stripMargin)
-      refreshAndCheck("1 AS value", "true")
-      checkAnswer(sql("SELECT * FROM pose_mv"), Row(0L, 1))
-    }
-  }
-
   test("refresh after MERGE, partition overwrite, partition drop, and truncate") {
     withTable("events", "changes", "pose_mv") {
       createScalarMaterialization(partitioned = true)
@@ -572,11 +553,10 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
     checkAnswer(
       sql(s"""
              |SELECT snapshot_id,
-             |  CAST(get_json_object($checkpoint, '$$.snapshot-id') AS BIGINT),
-             |  get_json_object($checkpoint, '$$.snapshot-identity')
+             |  CAST(get_json_object($checkpoint, '$$.snapshot-id') AS BIGINT)
              |FROM `pose_mv$$snapshots` ORDER BY snapshot_id DESC LIMIT 1
              |""".stripMargin),
-      Row(target.id(), source.id(), source.uuid())
+      Row(target.id(), source.id())
     )
   }
 

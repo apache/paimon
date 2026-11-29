@@ -70,7 +70,7 @@ final class DataEvolutionChangePlanner {
 
     DataEvolutionChangePlanner(FileStoreTable table) {
         this.table = table;
-        this.snapshots = table.snapshotManager().withoutCache();
+        this.snapshots = table.snapshotManager();
         this.manifestList = table.store().manifestListFactory().create();
         this.manifestFile = table.store().manifestFileFactory().create();
         this.indexFileHandler = table.store().newIndexFileHandler();
@@ -79,7 +79,7 @@ final class DataEvolutionChangePlanner {
     /** An absent result requires a full refresh. A present empty list advances only the cursor. */
     Optional<List<Range>> plan(Snapshot start, Snapshot end, Set<Integer> dependencies)
             throws IOException {
-        if (start.id() > end.id() || (start.id() == end.id() && !start.equals(end))) {
+        if (start.id() > end.id()) {
             return Optional.empty();
         }
         List<Range> changes = new ArrayList<>();
@@ -153,9 +153,6 @@ final class DataEvolutionChangePlanner {
                 if (!isBlobFile(file.fileName()) && !isVectorStoreFile(file.fileName())) {
                     newRanges.add(range);
                 }
-            } else if (after.commitKind() == Snapshot.CommitKind.OVERWRITE) {
-                // Rollback-as-latest can restore old rows even when the file has no dependencies.
-                changes.add(range);
             } else {
                 TableSchema schema =
                         schemas.computeIfAbsent(file.schemaId(), table.schemaManager()::schema);

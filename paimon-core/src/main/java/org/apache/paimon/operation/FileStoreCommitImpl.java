@@ -1168,8 +1168,6 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         int retryCount = 0;
         RetryCommitResult retryResult = null;
         long startMillis = System.currentTimeMillis();
-        SnapshotManager snapshots =
-                expectedSchema == null ? snapshotManager : snapshotManager.withoutCache();
         while (true) {
             Exception failure;
             try {
@@ -1183,7 +1181,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 properties,
                                 commitKind,
                                 allowRollback,
-                                snapshots::latestSnapshot,
+                                snapshotManager::latestSnapshot,
                                 detectConflicts,
                                 statsFileName);
                 notifyCommitSuccess(result);
@@ -1389,8 +1387,6 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         boolean hasOverwriteSinceLastAttempt = false;
         if (retryResult instanceof CommitFailRetryResult && latestSnapshot != null) {
             CommitFailRetryResult commitFailRetry = (CommitFailRetryResult) retryResult;
-            SnapshotManager snapshots =
-                    expectedSchema == null ? snapshotManager : snapshotManager.withoutCache();
             Map<Long, Snapshot> snapshotCache = new HashMap<>();
             snapshotCache.put(latestSnapshot.id(), latestSnapshot);
             long startCheckSnapshot = Snapshot.FIRST_SNAPSHOT_ID;
@@ -1400,7 +1396,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 startCheckSnapshot = commitFailRetry.latestSnapshot.id() + 1;
             }
             for (long i = startCheckSnapshot; i <= latestSnapshot.id(); i++) {
-                Snapshot snapshot = snapshotCache.computeIfAbsent(i, snapshots::snapshot);
+                Snapshot snapshot = snapshotCache.computeIfAbsent(i, snapshotManager::snapshot);
                 hasOverwriteSinceLastAttempt |= snapshot.commitKind() == CommitKind.OVERWRITE;
                 if (snapshot.commitUser().equals(commitUser)
                         && snapshot.commitIdentifier() == identifier

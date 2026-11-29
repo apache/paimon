@@ -501,25 +501,6 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         }
     }
 
-    /** Applies this handle's dynamic options to a newly loaded table schema. */
-    public FileStoreTable copyWithSchemaPreservingDynamicOptions(TableSchema schema) {
-        Options options = Options.fromMap(schema.options());
-        if (appliedDynamicOptionKeys != null) {
-            for (String key : appliedDynamicOptionKeys) {
-                String value = tableSchema.options().get(key);
-                if (value == null) {
-                    options.remove(key);
-                } else {
-                    options.set(key, value);
-                }
-            }
-        }
-        options.set(PATH, path.toString());
-        options.set(CoreOptions.BRANCH, currentBranch());
-        CoreOptions.setDefaultValues(options);
-        return copy(schema.copy(options.toMap()));
-    }
-
     /** Tables the mirror cannot publish must still load; every commit still checks them. */
     private static TableSchema withoutIcebergMirror(TableSchema schema) {
         Map<String, String> options = new HashMap<>(schema.options());

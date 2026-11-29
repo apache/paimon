@@ -45,7 +45,6 @@ import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestCommittable;
-import org.apache.paimon.operation.FileStoreCommit;
 import org.apache.paimon.operation.Lock;
 import org.apache.paimon.operation.RemoveUnexistingManifests;
 import org.apache.paimon.options.Options;
@@ -224,17 +223,6 @@ public class DataEvolutionMaterializedTableRefreshTest {
         assertCheckpoint(twoDeleted);
         assertThat(readTarget(target)).containsOnly(entry(0L, 100F));
 
-        try (FileStoreCommit commit = source.store().newCommit("restore", source)) {
-            assertThat(commit.rollbackToAsLatest(oneDeleted)).isTrue();
-        }
-        Snapshot restored = latest(source);
-        assertThat(planned(twoDeleted, restored))
-                .hasValue(Collections.singletonList(new Range(2, 2)));
-        assertThat(refresh.refresh()).isEqualTo(restored.id());
-        assertThat(projections.get()).isEqualTo(1);
-        assertCheckpoint(restored);
-        assertThat(readTarget(target)).containsOnly(entry(0L, 100F), entry(2L, 120F));
-
         FileStoreTable earlier =
                 target.copy(
                         new Options()
@@ -305,76 +293,8 @@ public class DataEvolutionMaterializedTableRefreshTest {
         assertThat(latest(target)).isEqualTo(published);
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testRebuildsAfterSourceSnapshotIdIsReused(boolean appendAfterReuse) throws Exception {
-        Snapshot first = append(source, event(10, 100, true));
-        Snapshot original = update(0, "payload", GenericRow.of(payload(150)));
-        DataEvolutionMaterializedTableRefresh refresh = refresh(this::project);
-        assertThat(refresh.refresh()).isEqualTo(original.id());
-        assertThat(latest(source)).isEqualTo(original);
-        assertThat(readTarget(target)).containsOnly(entry(0L, 150F));
-
-        Snapshot head;
-        try (Catalog other = openCatalog()) {
-            FileStoreTable changed =
-                    (FileStoreTable) other.getTable(new Identifier("db", "events"));
-            changed.rollbackTo(first.id());
-            try (TableCommitImpl commit = changed.newCommit("metadata")) {
-                commit.ignoreEmptyCommit(false).commit(new ManifestCommittable(1L));
-            }
-            Snapshot replacement = latest(changed);
-            assertThat(replacement.id()).isEqualTo(original.id());
-            assertThat(replacement.uuid()).isNotEqualTo(original.uuid());
-            head = appendAfterReuse ? append(changed, event(11, 110, true)) : replacement;
-        }
-
-        assertThat(refresh.refresh()).isEqualTo(head.id());
-        assertThat(latest(target).commitKind()).isEqualTo(Snapshot.CommitKind.OVERWRITE);
-        assertCheckpoint(head);
-        if (appendAfterReuse) {
-            assertThat(readTarget(target)).containsOnly(entry(0L, 100F), entry(1L, 110F));
-        } else {
-            assertThat(readTarget(target)).containsOnly(entry(0L, 100F));
-        }
-    }
-
     @Test
-    void testRebuildsAfterTargetSnapshotIdIsReused() throws Exception {
-        append(source, event(10, 100, true));
-        DataEvolutionMaterializedTableRefresh refresh = refresh(this::project);
-        refresh.refresh();
-        Snapshot first = latest(target);
-        Snapshot head = append(source, event(11, 110, true));
-        refresh.refresh();
-        Snapshot original = latest(target);
-
-        try (Catalog other = openCatalog()) {
-            FileStoreTable changed = (FileStoreTable) other.getTable(new Identifier("db", "poses"));
-            changed.rollbackTo(first.id());
-            Snapshot replacement =
-                    append(changed, GenericRow.of(99, 99L, new GenericArray(new Float[] {999F})));
-            assertThat(replacement.id()).isEqualTo(original.id());
-            assertThat(replacement.uuid()).isNotEqualTo(original.uuid());
-
-            try (TableCommitImpl commit = target.newCommit("stale")) {
-                commit.withExpectedSnapshot(
-                                original, target.schemaManager().schema(target.schema().id()))
-                        .ignoreEmptyCommit(false);
-                assertThatThrownBy(() -> commit.commit(new ManifestCommittable(1L)))
-                        .isInstanceOf(ConcurrentModificationException.class);
-                assertThat(commit.snapshotPublicationAttempted()).isFalse();
-            }
-            assertThat(refresh.refresh()).isEqualTo(head.id());
-            assertThat(latest(changed).commitKind()).isEqualTo(Snapshot.CommitKind.OVERWRITE);
-            assertCheckpoint(head);
-            assertThat(readTarget(changed)).containsOnly(entry(0L, 100F), entry(1L, 110F));
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testRejectsTargetSchemaChangeDuringRefresh(boolean reuseSchemaId) throws Exception {
+    void testRejectsTargetSchemaChangeDuringRefresh() throws Exception {
         append(source, event(10, 100, true));
         DataEvolutionMaterializedTableRefresh refresh = refresh(this::project);
         refresh.refresh();
@@ -383,18 +303,11 @@ public class DataEvolutionMaterializedTableRefreshTest {
         Snapshot head = update(0, "payload", GenericRow.of(payload(101)));
         Identifier targetId = new Identifier("db", "poses");
         String definition = CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY.key();
-        if (reuseSchemaId) {
-            catalog.alterTable(
-                    targetId, SchemaChange.setOption(definition, "SELECT id FROM events"), false);
-        }
 
         DataEvolutionMaterializedTableRefresh stale =
                 refresh(
                         row -> {
                             try {
-                                if (reuseSchemaId) {
-                                    target.rollbackSchema(base.schemaId());
-                                }
                                 catalog.alterTable(
                                         targetId,
                                         SchemaChange.setOption(
@@ -413,7 +326,11 @@ public class DataEvolutionMaterializedTableRefreshTest {
         assertThat(targetFiles().stream().filter(file -> !files.contains(file)))
                 .allMatch(file -> file.contains("/schema/"));
         assertThat(readTarget(target)).containsOnly(entry(0L, 100F));
-        assertThat(refresh.refresh()).isEqualTo(head.id());
+        assertThatThrownBy(refresh::refresh)
+                .isInstanceOf(ConcurrentModificationException.class)
+                .hasMessageContaining("Reload the table");
+        target = (FileStoreTable) catalog.getTable(targetId);
+        assertThat(refresh(this::project).refresh()).isEqualTo(head.id());
         assertCheckpoint(head);
         assertThat(readTarget(target)).containsOnly(entry(0L, 101F));
     }
@@ -481,7 +398,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
     }
 
     @Test
-    void testUsesLatestSourceOptionsWithAnExistingHandle() throws Exception {
+    void testUsesLatestSourceOptionsAfterReload() throws Exception {
         source =
                 createTable(
                         "modifiable_events",
@@ -493,8 +410,8 @@ public class DataEvolutionMaterializedTableRefreshTest {
                                 .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "false")
                                 .option(CoreOptions.DELETION_VECTORS_MODIFIABLE.key(), "true"));
         append(source, event(10, 100, true));
-        DataEvolutionMaterializedTableRefresh refresh = refresh(this::project);
-        refresh.refresh();
+        DataEvolutionMaterializedTableRefresh stale = refresh(this::project);
+        stale.refresh();
         assertThat(readTarget(target)).containsOnly(entry(0L, 100F));
 
         Identifier sourceId = new Identifier("db", "modifiable_events");
@@ -505,6 +422,11 @@ public class DataEvolutionMaterializedTableRefreshTest {
         source = (FileStoreTable) catalog.getTable(sourceId);
         assertThat(source.coreOptions().deletionVectorsEnabled()).isTrue();
         Snapshot head = deleteFromSource(0);
+        assertThatThrownBy(stale::refresh)
+                .isInstanceOf(ConcurrentModificationException.class)
+                .hasMessageContaining("Reload the table");
+        assertThat(readTarget(target)).containsOnly(entry(0L, 100F));
+        DataEvolutionMaterializedTableRefresh refresh = refresh(this::project);
         assertThat(refresh.refresh()).isEqualTo(head.id());
         assertCheckpoint(head);
         assertThat(readTarget(target)).isEmpty();
@@ -585,8 +507,8 @@ public class DataEvolutionMaterializedTableRefreshTest {
                 SchemaChange.setOption(CoreOptions.SCAN_FALLBACK_BRANCH.key(), "backup"),
                 false);
         assertThatThrownBy(preAlter::refresh)
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("must read a single branch");
+                .isInstanceOf(ConcurrentModificationException.class)
+                .hasMessageContaining("Reload the table");
 
         FileStoreTable authorized =
                 source.copy(new Options().set(CoreOptions.QUERY_AUTH_ENABLED, true).toMap());
@@ -953,8 +875,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
     private static void assertCheckpoint(FileStoreTable target, Snapshot head) {
         String json = latest(target).properties().get(MATERIALIZED_TABLE_REFRESH_CHECKPOINT);
         assertThat(JsonSerdeUtil.fromJson(json, new TypeReference<Map<String, String>>() {}))
-                .containsEntry("snapshot-id", Long.toString(head.id()))
-                .containsEntry("snapshot-identity", head.uuid());
+                .containsEntry("snapshot-id", Long.toString(head.id()));
     }
 
     private static class UnavailableLockFactory implements CatalogLockFactory {

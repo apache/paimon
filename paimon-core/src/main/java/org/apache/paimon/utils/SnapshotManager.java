@@ -97,13 +97,6 @@ public class SnapshotManager implements Serializable {
         return new SnapshotManager(fileIO, tablePath, branchName, newSnapshotLoader, cache);
     }
 
-    /** Reads snapshot identities from storage, including after a rollback reuses an ID. */
-    public SnapshotManager withoutCache() {
-        return cache == null
-                ? this
-                : new SnapshotManager(fileIO, tablePath, branch, snapshotLoader, null);
-    }
-
     public FileIO fileIO() {
         return fileIO;
     }

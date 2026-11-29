@@ -50,7 +50,7 @@ data file's range comes from `firstRowId` and `rowCount`.
 | --- | --- |
 | Append with newly allocated row IDs | Include the new range. A row can match the filter through a default or NULL even if the file omits a referenced column. |
 | Partial-column update | Include the file range when its written fields intersect the fields used by the projection or filter. |
-| Overwrite, partition drop, truncate, or rollback as latest | Include the added and removed ranges. Restored rows can keep old IDs and can contribute even to constant projections. |
+| Overwrite, partition drop, or truncate | Include the added and removed ranges. |
 | Deletion-vector change | Compare adjacent snapshots. For a shared anchor file, translate changed positions to source row IDs. When anchors or ranges change, include the affected old and new ranges. |
 | Ordinary Data Evolution compaction, manifest compaction, statistics, and index maintenance | Advance the checkpoint when row identity, visible values, and deletions are preserved. Read affected ranges for file rewrites that may change results. |
 | Row-ID reassignment, range sort that assigns new IDs, or missing or incompatible source history | Rebuild the target from `H`. |
@@ -100,11 +100,10 @@ An optional BTree index on `source_row_id` can accelerate target lookups. Refres
 
 ## Publishing and Recovery
 
-The target snapshot stores the source table and branch, source snapshot ID and UUID, and a
-signature of the definition, schemas, and options in the
-`materialized-table.refresh-checkpoint` property. Each refresh uses that checkpoint as `L`.
-It verifies source snapshot identity against storage because a rollback can reuse a numeric
-snapshot ID.
+The target snapshot stores the source table and branch, source snapshot ID, and a signature of
+the definition, schemas, and options in the `materialized-table.refresh-checkpoint` property.
+Each refresh uses that checkpoint as `L`. Refresh expects the source and target snapshot
+histories to advance monotonically.
 
 The target submits new ROW files and deletion-vector index changes as `DataIncrement` messages.
 `BaseAppendDeleteFileMaintainer` prepares the deletion vectors, and
@@ -127,9 +126,8 @@ history, an incompatible schema or option change, or a new definition version tr
 from `H`. Java callers managing source retention with `ConsumerManager` can advance their
 consumer after publishing the target snapshot.
 
-On catalogs that publish snapshots by filesystem rename, pause refresh and concurrent writers
-during destructive rollback or branch replacement. When multiple JVMs share a local warehouse,
-serialize writers or use a catalog with commit locking or atomic compare-and-set.
+When multiple JVMs share a local warehouse, serialize writers or use a catalog with commit
+locking or atomic compare-and-set.
 
 ## Java API
 
@@ -137,7 +135,7 @@ serialize writers or use a catalog with commit locking or atomic compare-and-set
 top-level input columns in order, a definition version, and a projection function. The function
 returns fields in target schema order with `source_row_id` omitted, since refresh fills it.
 Return `null` to filter a source row. Change the definition version when the filter or projection
-changes.
+changes. After a schema change, reload the affected table from its catalog before refreshing.
 
 ```java
 DataEvolutionMaterializedTableRefresh refresh =

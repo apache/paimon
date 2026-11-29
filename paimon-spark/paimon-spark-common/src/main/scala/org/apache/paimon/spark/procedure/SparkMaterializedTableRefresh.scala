@@ -123,6 +123,8 @@ object SparkMaterializedTableRefresh {
       s"SELECT output schema ${output.toDDL} must match ${expected.toDDL} in the target table.")
 
     val inputType = source.rowType().project(columns)
+    requireBlobData(source, inputType, "source")
+    requireBlobData(targetTable, targetTable.rowType(), "target")
     val inputRow = SparkInternalRow.create(inputType)
     val predicate = filter.map(Predicate.create(_, inputs))
     predicate.foreach(_.initialize(0))
@@ -130,30 +132,9 @@ object SparkMaterializedTableRefresh {
     projection.initialize(0)
     val outputRow = new SparkInternalRowWrapper(output, output.length)
 
-    val boundProjection = new Projection {
-      override def validateSchema(
-          pinnedSource: FileStoreTable,
-          currentTarget: FileStoreTable): Unit = {
-        val pinnedType = pinnedSource.rowType()
-        requireBlobData(pinnedSource, inputType, "source")
-        requireBlobData(currentTarget, currentTarget.rowType(), "target")
-        require(
-          pinnedType.getFieldNames.containsAll(columns) && pinnedType.project(columns) == inputType,
-          "The source snapshot schema changed while binding the materialized table definition."
-        )
-        require(
-          currentTarget.schema().id() == targetTable.schema().id() &&
-            currentTarget.schema().timeMillis() == targetTable.schema().timeMillis() &&
-            currentTarget.rowType() == targetTable.rowType() &&
-            currentTarget.options().get(property) == definition,
-          "The target schema changed while binding the materialized table definition."
-        )
-      }
-
-      override def project(row: InternalRow): InternalRow = {
-        val input = inputRow.replace(row)
-        if (predicate.forall(_.eval(input))) outputRow.replace(projection.apply(input)) else null
-      }
+    val boundProjection: Projection = (row: InternalRow) => {
+      val input = inputRow.replace(row)
+      if (predicate.forall(_.eval(input))) outputRow.replace(projection.apply(input)) else null
     }
 
     new DataEvolutionMaterializedTableRefresh(
