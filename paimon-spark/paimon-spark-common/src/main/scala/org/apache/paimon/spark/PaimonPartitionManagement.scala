@@ -138,8 +138,10 @@ trait PaimonPartitionManagement extends SupportsAtomicPartitionManagement with L
   }
 
   /**
-   * The Paimon values of the partition columns each row holds, the first ones of the table, with
-   * timestamps at the column's precision.
+   * The Paimon values of the partition columns each row holds, the first ones of the table. A
+   * timestamp is kept only when it is already equal at the column's precision: extra digits do not
+   * select a truncated partition. Spark stores microseconds, so a millisecond column still matches
+   * a spec whose extra digits are zeros.
    */
   private def toPaimonPartitionValues(rows: Seq[InternalRow]): Seq[Array[AnyRef]] = {
     val converters = rows
@@ -159,26 +161,31 @@ trait PaimonPartitionManagement extends SupportsAtomicPartitionManagement with L
           numFields -> {
             (row: InternalRow) =>
               val paimonRow = new SparkRow(rowType, toScala(row).asInstanceOf[Row])
-              getters.map {
+              val converted = getters.flatMap {
                 case (dataType, getter) =>
                   getter.getFieldOrNull(paimonRow) match {
                     case timestamp: Timestamp =>
-                      DateTimeUtils.truncate(timestamp, DataTypeChecks.getPrecision(dataType))
-                    case other => other
+                      val truncated =
+                        DateTimeUtils.truncate(timestamp, DataTypeChecks.getPrecision(dataType))
+                      if (timestamp.equals(truncated)) Some(truncated) else None
+                    case other => Some(other)
                   }
-              }.toArray
+              }
+              if (converted.size == getters.size) Some(converted.toArray[AnyRef]) else None
           }
       }
       .toMap
-    rows.map(row => converters(row.numFields)(row))
+    rows.flatMap(row => converters(row.numFields)(row))
   }
 
   /**
    * The partitions `values` address, compared by value: full values address their own partition, a
-   * prefix every partition under it.
+   * prefix every partition under it. An empty list names no partition.
    */
   private def toPartitionPredicate(values: Seq[Array[AnyRef]]): PartitionPredicate = {
-    if (values.forall(_.length == partitionRowType.getFieldCount)) {
+    if (values.isEmpty) {
+      PartitionPredicate.fromPredicate(partitionRowType, PredicateBuilder.alwaysFalse())
+    } else if (values.forall(_.length == partitionRowType.getFieldCount)) {
       val serializer = new InternalRowSerializer(partitionRowType)
       PartitionPredicate.fromMultiple(
         partitionRowType,
@@ -243,6 +250,9 @@ trait PaimonPartitionManagement extends SupportsAtomicPartitionManagement with L
         }
     }
     val values = toPaimonPartitionValues(rows.toSeq)
+    if (values.isEmpty) {
+      return
+    }
     logInfo(
       s"Try to truncate the partitions of table ${table.name()} matching " +
         values.map(v => Arrays.deepToString(v)).mkString(", "))
