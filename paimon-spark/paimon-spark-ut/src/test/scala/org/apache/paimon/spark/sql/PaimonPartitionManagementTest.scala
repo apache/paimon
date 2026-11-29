@@ -28,6 +28,7 @@ import org.apache.paimon.types.DataTypes
 
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.analysis.NoSuchPartitionsException
 import org.apache.spark.unsafe.types.UTF8String
 
 import java.time.LocalDateTime
@@ -387,6 +388,60 @@ class PaimonPartitionManagementTest extends PaimonSparkTestBase {
             "(2, CAST('2024-06-01 17:30:01' AS TIMESTAMP))")
         spark.sql("ALTER TABLE T DROP PARTITION (p = '2024-06-01 10:30:01')")
         checkAnswer(spark.sql("SELECT a FROM T"), Row(2) :: Nil)
+      }
+    }
+  }
+
+  Seq(
+    ("TIMESTAMP(3)", DataTypes.TIMESTAMP(3)),
+    ("TIMESTAMP_LTZ(3)", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3))).foreach {
+    case (label, tsType) =>
+      test(s"Paimon Partition Management: extra timestamp digits do not match a $label partition") {
+        withTimeZone("UTC") {
+          withTable("T") {
+            val schema = Schema
+              .newBuilder()
+              .column("id", DataTypes.INT())
+              .column("ts", tsType)
+              .partitionKeys("ts")
+              .build()
+            paimonCatalog.createTable(Identifier.create(dbName0, "T"), schema, false)
+            spark.sql(
+              "INSERT INTO T VALUES (1, TIMESTAMP'2026-01-01 10:00:00.123'), " +
+                "(2, TIMESTAMP'2026-01-02 00:00:00')")
+            // A millisecond timestamp column cannot store .123999, so the spec names no partition.
+            spark.sql("TRUNCATE TABLE T PARTITION (ts = '2026-01-01 10:00:00.123999')")
+            checkAnswer(spark.sql("SELECT id FROM T ORDER BY id"), Row(1) :: Row(2) :: Nil)
+            spark.sql("TRUNCATE TABLE T PARTITION (ts = '2026-01-01 10:00:00.123')")
+            checkAnswer(spark.sql("SELECT id FROM T"), Row(2) :: Nil)
+          }
+        }
+      }
+  }
+
+  test("Paimon Partition Management: extra timestamp digits do not match a partial DROP PARTITION") {
+    withTimeZone("UTC") {
+      withTable("T") {
+        val schema = Schema
+          .newBuilder()
+          .column("id", DataTypes.INT())
+          .column("ts", DataTypes.TIMESTAMP(3))
+          .column("p", DataTypes.STRING())
+          .partitionKeys("ts", "p")
+          .build()
+        paimonCatalog.createTable(Identifier.create(dbName0, "T"), schema, false)
+        spark.sql(
+          "INSERT INTO T VALUES (1, TIMESTAMP'2026-01-01 10:00:00.123', 'a'), " +
+            "(2, TIMESTAMP'2026-01-01 10:00:00.123', 'b'), " +
+            "(3, TIMESTAMP'2026-01-02 00:00:00', 'a')")
+        spark.sql("ALTER TABLE T DROP PARTITION (ts = '2026-01-01 10:00:00.123999')")
+        checkAnswer(spark.sql("SELECT id FROM T ORDER BY id"), Row(1) :: Row(2) :: Row(3) :: Nil)
+        intercept[NoSuchPartitionsException] {
+          spark.sql("ALTER TABLE T DROP PARTITION (ts = '2026-01-01 10:00:00.123999', p = 'a')")
+        }
+        checkAnswer(spark.sql("SELECT id FROM T ORDER BY id"), Row(1) :: Row(2) :: Row(3) :: Nil)
+        spark.sql("ALTER TABLE T DROP PARTITION (ts = '2026-01-01 10:00:00.123')")
+        checkAnswer(spark.sql("SELECT id FROM T"), Row(3) :: Nil)
       }
     }
   }
