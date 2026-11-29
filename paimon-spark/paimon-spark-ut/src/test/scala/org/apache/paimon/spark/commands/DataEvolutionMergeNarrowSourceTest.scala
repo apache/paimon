@@ -32,10 +32,12 @@ import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.Utils
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.storage.RDDBlockId
 
 import java.io.FileNotFoundException
+import java.util.Collections
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -410,6 +412,39 @@ class DataEvolutionMergeNarrowSourceTest extends PaimonSparkTestBase with Adapti
         val plan = sql("SELECT * FROM source").queryExecution.analyzed
         assert(fileTable(plan).options().get("scan.mode") == "compacted-full")
         assert(MergeIntoPaimonDataEvolutionTable.pinNarrowSource(plan, target).isEmpty)
+      }
+    }
+  }
+
+  test("MERGE preserves latest-delta reader options with narrow source enabled") {
+    for (narrow <- Seq(false, true)) {
+      withTables() {
+        sql(
+          s"""ALTER TABLE target SET TBLPROPERTIES (
+             |'data-evolution.merge-into.join-reuse.narrow-source.enabled'='$narrow')""".stripMargin)
+        sql("INSERT INTO target VALUES (1,10,'old1'),(2,20,'old2')")
+        sql("INSERT INTO source VALUES (1,100,'previous')")
+        sql("INSERT INTO source VALUES (2,200,'latest'),(3,300,'inserted')")
+        val merge = spark.sessionState.sqlParser.parsePlan(
+          """MERGE INTO target t USING source s ON t.id=s.id
+            |WHEN MATCHED THEN UPDATE SET value=s.value
+            |WHEN NOT MATCHED THEN INSERT (id,value,payload)
+            |VALUES (s.id,s.value,s.insert_payload)""".stripMargin)
+        val command = spark.sessionState.analyzer
+          .execute(merge)
+          .asInstanceOf[MergeIntoPaimonDataEvolutionTable]
+        // Attach reader options directly so the regression covers both Spark 3 and Spark 4.
+        val options =
+          new CaseInsensitiveStringMap(Collections.singletonMap("scan.mode", "latest-delta"))
+        val source = command.sourceTable.transform {
+          case relation: DataSourceV2Relation => relation.copy(options = options)
+        }
+        withNarrowPlan(expectNarrow = false) {
+          createDataset(spark, command.copy(sourceTable = source)).collect()
+          checkAnswer(
+            sql("SELECT * FROM target"),
+            Seq(Row(1, 10, "old1"), Row(2, 200, "old2"), Row(3, 300, "inserted")))
+        }
       }
     }
   }

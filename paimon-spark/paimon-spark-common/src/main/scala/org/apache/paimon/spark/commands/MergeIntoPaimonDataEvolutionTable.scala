@@ -1527,7 +1527,9 @@ object MergeIntoPaimonDataEvolutionTable {
             case _ => false
           } =>
         pin(project.child).map(child => project.copy(child = child))
-      case relation: DataSourceV2Relation =>
+      // Spark applies relation options when building the scan, after replacing the table.
+      // Keep such sources on the wide path so reader overrides cannot change the pinned scan.
+      case relation: DataSourceV2Relation if relation.options.isEmpty =>
         relation.table match {
           case sparkTable: SparkTable =>
             sparkTable.getTable match {
