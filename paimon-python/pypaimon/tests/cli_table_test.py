@@ -372,42 +372,42 @@ class CliTableTest(unittest.TestCase):
                 self.assertEqual(len(expected), plan['file_count'])
 
     def test_cli_table_read_explain_snapshot_partition_paths(self):
-        from contextlib import closing
-
-        from pypaimon.schema.schema_change import SchemaChange
-
-        for suffix, pt, option, value, names in (
-                ('null', pa.scalar(None, pa.string()), 'partition.default-name', 'EMPTY',
-                 ('__DEFAULT_PARTITION__', 'EMPTY')),
-                ('date', pa.scalar(date(1970, 1, 2), pa.date32()), 'partition.legacy-name', 'false',
-                 ('1', '1970-01-02'))):
+        # These options name existing partition directories, so each layout is fixed at create
+        # time. Reading a snapshot must use that layout, and a catalog override cannot move the
+        # files onto a different directory name.
+        for suffix, pt, options, name, option, override in (
+                ('null-default', pa.scalar(None, pa.string()), None, '__DEFAULT_PARTITION__',
+                 'partition.default-name', 'EMPTY'),
+                ('null-named', pa.scalar(None, pa.string()), {'partition.default-name': 'EMPTY'},
+                 'EMPTY', 'partition.default-name', None),
+                ('date-legacy', pa.scalar(date(1970, 1, 2), pa.date32()), None, '1',
+                 'partition.legacy-name', 'false'),
+                ('date-cast', pa.scalar(date(1970, 1, 2), pa.date32()),
+                 {'partition.legacy-name': 'false'}, '1970-01-02', 'partition.legacy-name', None)):
             identifier = 'test_db.snapshot_partition_' + suffix
             schema = pa.schema([('id', pa.int64()), ('pt', pt.type)])
-            self.catalog.create_table(identifier, Schema.from_pyarrow_schema(schema, partition_keys=['pt']), False)
+            self.catalog.create_table(
+                identifier,
+                Schema.from_pyarrow_schema(schema, partition_keys=['pt'], options=options),
+                False)
             self._append_table_row(identifier, id=1, pt=pt)
-            self.catalog.alter_table(identifier, [SchemaChange.set_option(option, value)])
             table = self.catalog.get_table(identifier)
-            # Replace the old data so each snapshot uses a single partition layout.
-            with closing(table.new_batch_write_builder().new_commit()) as commit:
-                commit.truncate_table()
-            self._append_table_row(identifier, id=2, pt=pt)
 
-            for snapshot_id, row_id, name, override in ((1, 1, names[0], value), (3, 2, names[1], None)):
-                with self.subTest(option=option, snapshot=snapshot_id):
-                    args = (identifier, '--snapshot-id', str(snapshot_id))
-                    plan = self._run_table_command_success('explain', *args, '--verbose')
-                    planned = [Path(line.split('file: ', 1)[1]) for line in plan.splitlines()
-                               if line.lstrip().startswith('file: ')]
-                    path = next((Path(table.table_path) / ('pt=' + name)).rglob('*.parquet'))
-                    self.assertEqual([path], planned)
-                    read_args = ('read', *args, '-s', 'id', '-f', 'json')
-                    rows = json.loads(self._run_table_command_success(*read_args))
-                    self.assertEqual([{'id': row_id}], rows)
+            with self.subTest(option=option, name=name):
+                args = (identifier, '--snapshot-id', '1')
+                plan = self._run_table_command_success('explain', *args, '--verbose')
+                planned = [Path(line.split('file: ', 1)[1]) for line in plan.splitlines()
+                           if line.lstrip().startswith('file: ')]
+                path = next((Path(table.table_path) / ('pt=' + name)).rglob('*.parquet'))
+                self.assertEqual([path], planned)
+                read_args = ('read', *args, '-s', 'id', '-f', 'json')
+                rows = json.loads(self._run_table_command_success(*read_args))
+                self.assertEqual([{'id': 1}], rows)
 
-                    # A catalog override cannot move files already written with the old layout.
-                    view = table.copy_without_time_travel({option: override})
-                    with patch.object(type(self.catalog), 'get_table', return_value=view):
-                        self.assertEqual(rows, json.loads(self._run_table_command_success(*read_args)))
+                # A catalog override cannot move files already written with this layout.
+                view = table.copy_without_time_travel({option: override})
+                with patch.object(type(self.catalog), 'get_table', return_value=view):
+                    self.assertEqual(rows, json.loads(self._run_table_command_success(*read_args)))
 
     def test_cli_table_read_explain_snapshot_branch_and_selectors(self):
         from pypaimon.schema.schema_change import SchemaChange
