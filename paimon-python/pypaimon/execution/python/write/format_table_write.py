@@ -321,9 +321,16 @@ class PythonFormatTableWrite:
 
     def _write_raw(self, raw: bytes, dir_path: str) -> str:
         path = f"{dir_path}/{self._data_file_prefix}{uuid.uuid4().hex}{self._suffix}"
-        with self.table.file_io.new_output_stream(path) as out:
-            out.write(raw)
-
+        try:
+            with self.table.file_io.new_output_stream(path) as out:
+                out.write(raw)
+        except BaseException:
+            # A file that failed to write or close may hold part of its rows, which a read would fail to parse.
+            try:
+                self.table.file_io.delete(path, False)
+            except Exception:
+                pass
+            raise
         self._written_paths.append(path)
         return path
 
