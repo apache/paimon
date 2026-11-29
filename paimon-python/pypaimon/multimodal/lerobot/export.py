@@ -178,8 +178,6 @@ def _upload_to_object_table(stage, prefix, file_io):
     try:
         if not file_io.try_to_write_atomic(
                 info_uri, info.read_text(encoding="utf-8")):
-            if file_io.exists(info_uri):
-                raise FileExistsError(info_uri)
             raise OSError("LeRobot export could not publish info.json: %s" % info_uri)
     except BaseException as error:
         if isinstance(error, FileExistsError):
@@ -394,9 +392,13 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                 name: _RunningImageStats() for name in source_stats
                 if name not in existing_stats and name in image_keys
             } if version == "v2.1" else {}
-            image_samples = set(np.round(np.linspace(
+            missing_video_stats = {
+                name: _RunningImageStats() for name in source_stats
+                if name not in existing_stats and name in video_keys
+            } if version == "v2.1" else {}
+            media_samples = set(np.round(np.linspace(
                 0, end - begin - 1, _image_sample_count(end - begin)
-            )).astype(int)) if missing_image_stats else set()
+            )).astype(int)) if missing_image_stats or missing_video_stats else set()
             if version.startswith("v2."):
                 data_path = stage / _V2_DATA_PATH.format(
                     episode_chunk=episode_index // 1000,
@@ -441,7 +443,7 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                         row[key] = {"bytes": _blob_bytes(reader.file_io, row[key]),
                                     "path": None}
                         if key in missing_image_stats \
-                                and row["index"] - begin in image_samples:
+                                and row["index"] - begin in media_samples:
                             missing_image_stats[key].update(row[key]["bytes"])
                 batch = pa.Table.from_pylist(rows, schema=frame_schema)
                 if parquet_writer is None:
@@ -465,7 +467,8 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                     if not cached.exists():
                         _copy_video(reader.file_io, payload, cached)
                     pixel_format = _encode_episode_video(
-                        cached, video_path, descriptors, info["fps"])
+                        cached, video_path, descriptors, info["fps"],
+                        missing_video_stats.get(key), media_samples)
                     if key in encoded_video_formats \
                             and encoded_video_formats[key] != pixel_format:
                         raise ValueError(
@@ -502,6 +505,8 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                                        for name, stats in missing_stats.items()})
                 existing_stats.update({name: stats.result()
                                        for name, stats in missing_image_stats.items()})
+                existing_stats.update({name: stats.result()
+                                       for name, stats in missing_video_stats.items()})
                 episode_stats.append({"episode_index": episode_index,
                                       "stats": existing_stats})
         if parquet_writer is not None:
@@ -709,6 +714,9 @@ class _RunningImageStats:
             raise ImportError("LeRobot image statistics require Pillow.") from error
         with Image.open(io.BytesIO(payload)) as image:
             pixels = np.asarray(image.convert("RGB"), dtype=np.uint8)
+        self.update_pixels(pixels)
+
+    def update_pixels(self, pixels):
         height, width = pixels.shape[:2]
         if max(height, width) >= 300:
             step = int(max(height, width) / 150)
@@ -786,7 +794,8 @@ def _video_episode_offset(times, descriptors, timestamps, original, timestamp_ty
     return candidate
 
 
-def _encode_episode_video(source_path, output_path, descriptors, fps):
+def _encode_episode_video(source_path, output_path, descriptors, fps,
+                          statistics=None, sample_indices=()):
     try:
         import av
     except ImportError as error:
@@ -808,8 +817,11 @@ def _encode_episode_video(source_path, output_path, descriptors, fps):
         stream.options = {"crf": "18", "threads": "4"}
         for ordinal, frame in enumerate(source.decode(video=0)):
             while position < len(wanted) and wanted[position] == ordinal:
+                pixels = frame.to_ndarray(format="rgb24")
+                if statistics is not None and position in sample_indices:
+                    statistics.update_pixels(pixels)
                 encoded = av.VideoFrame.from_ndarray(
-                    frame.to_ndarray(format="rgb24"), format="rgb24")
+                    pixels, format="rgb24")
                 encoded.pts = position
                 for packet in stream.encode(encoded):
                     target.mux(packet)

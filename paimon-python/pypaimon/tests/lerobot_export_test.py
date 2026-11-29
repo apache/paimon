@@ -212,6 +212,46 @@ def test_export_v2_creates_one_exact_video_per_episode(tmp_path, version):
     assert pq.read_table(output / "data/chunk-000/episode_000001.parquet").num_rows == 3
 
 
+def _export_v21_video_stats(tmp_path):
+    original = Path(source(tmp_path / "input", video=True, value=40)[7:])
+    stats_path = original / "meta/stats.json"
+    stats = json.loads(stats_path.read_text())
+    values = np.arange(40, 55, 3, dtype=np.float64) / 255
+
+    def channels(value):
+        return np.full((3, 1, 1), value).tolist()
+
+    stats["camera"] = {
+        "min": channels(values.min()), "max": channels(values.max()),
+        "mean": channels(values.mean()), "std": channels(values.std()),
+        "count": [5]}
+    stats_path.write_text(json.dumps(stats))
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", original.as_uri())
+    return _export_to_disk(conn, "robot", tmp_path / "v2.1", version="v2.1")
+
+
+def test_export_v21_computes_missing_video_episode_stats(tmp_path):
+    output = _export_v21_video_stats(tmp_path)
+    rows = [json.loads(line)["stats"] for line in
+            (output / "meta/episodes_stats.jsonl").read_text().splitlines()]
+    assert [row["camera"]["count"] for row in rows] == [[2], [3]]
+    means = [np.asarray(row["camera"]["mean"]) for row in rows]
+    assert all(mean.shape == (3, 1, 1) for mean in means)
+    assert np.all(means[0] < means[1])
+
+
+def test_export_v21_video_stats_read_by_legacy_reader(tmp_path):
+    lerobot = pytest.importorskip("lerobot")
+    if not lerobot.__version__.startswith("0.3."):
+        pytest.skip("This LeRobot version does not read v2.1 metadata.")
+    from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
+
+    output = _export_v21_video_stats(tmp_path)
+    metadata = LeRobotDatasetMetadata(repo_id="pypaimon/export-video", root=output)
+    assert metadata.stats["camera"]["count"].item() == 5
+
+
 @pytest.mark.parametrize("version", ["v2.0", "v2.1"])
 def test_export_v2_preserves_odd_rgb_video_dimensions(tmp_path, version):
     av = pytest.importorskip("av")
@@ -447,7 +487,7 @@ def test_export_image_feature_roundtrip(tmp_path, version):
         assert conn.get_table("roundtrip_frames").scan().to_arrow().num_rows == 5
 
 
-def test_export_v21_preserves_image_normalization_stats(tmp_path):
+def _export_v21_image_stats(tmp_path):
     image = pytest.importorskip("PIL.Image")
     original = Path(source(tmp_path / "input")[7:])
     colors = [(10, 20, 30), (40, 50, 60)]
@@ -485,16 +525,26 @@ def test_export_v21_preserves_image_normalization_stats(tmp_path):
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("robot", original.as_uri())
     output = _export_to_disk(conn, "robot", tmp_path / "v2.1", version="v2.1")
+    return output, stats, colors
+
+
+def test_export_v21_preserves_image_normalization_stats(tmp_path):
+    output, _, colors = _export_v21_image_stats(tmp_path)
     rows = [json.loads(line)["stats"] for line in
             (output / "meta/episodes_stats.jsonl").read_text().splitlines()]
     assert [row["camera.image"]["count"] for row in rows] == [[2], [3]]
     for row, color in zip(rows, colors):
         assert np.allclose(row["camera.image"]["mean"],
-                           shaped(np.array(color) / 255))
-    import lerobot
+                           (np.array(color) / 255).reshape(3, 1, 1))
+
+
+def test_export_v21_image_stats_read_by_legacy_reader(tmp_path):
+    lerobot = pytest.importorskip("lerobot")
     if not lerobot.__version__.startswith("0.3."):
         pytest.skip("This LeRobot version does not read v2.1 metadata.")
     from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
+
+    output, stats, _ = _export_v21_image_stats(tmp_path)
     metadata = LeRobotDatasetMetadata(repo_id="pypaimon/export-image", root=output)
     assert np.allclose(metadata.stats["camera.image"]["mean"],
                        stats["camera.image"]["mean"])
@@ -709,6 +759,31 @@ def test_export_to_fuse_retries_after_info_rename_error(tmp_path):
         assert not (fuse_root / dataset_id).exists()
         conn.export_to_lerobot("robot", output_table="exports")
     assert (fuse_root / dataset_id / "meta/info.json").exists()
+
+
+def test_export_to_fuse_accepts_published_info_after_false_rename(tmp_path):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "input"))
+    fuse_root = tmp_path / "fuse"
+    fuse_root.mkdir()
+    fuse = FuseLocalFileIO("oss://test-bucket/lerobot", str(fuse_root))
+    original_rename = fuse.rename
+    published = [False]
+
+    def published_but_false(src, dst):
+        result = original_rename(src, dst)
+        if dst.endswith("/meta/info.json"):
+            published[0] = result
+            return False
+        return result
+
+    with _target_object_table(conn, fuse), \
+            mock.patch.object(fuse, "rename", side_effect=published_but_false):
+        prefix = conn.export_to_lerobot("robot", output_table="exports")
+    assert published[0]
+    dataset_id = prefix.rsplit("/", 1)[1]
+    assert (fuse_root / dataset_id / "meta/info.json").exists()
+    assert list((fuse_root / dataset_id / "data").glob("**/*.parquet"))
 
 
 def test_failed_fuse_export_does_not_delete_another_publication(tmp_path):
