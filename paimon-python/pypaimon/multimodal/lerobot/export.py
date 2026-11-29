@@ -18,6 +18,7 @@
 
 import copy
 import hashlib
+import io
 import json
 import math
 import re
@@ -177,7 +178,9 @@ def _upload_to_object_table(stage, prefix, file_io):
     try:
         if not file_io.try_to_write_atomic(
                 info_uri, info.read_text(encoding="utf-8")):
-            raise FileExistsError(info_uri)
+            if file_io.exists(info_uri):
+                raise FileExistsError(info_uri)
+            raise OSError("LeRobot export could not publish info.json: %s" % info_uri)
     except BaseException as error:
         if isinstance(error, FileExistsError):
             raise
@@ -337,13 +340,15 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
             video_path=_V2_VIDEO_PATH if video_keys else None)
         for key in video_keys:
             feature = output_info["features"][key]
+            if not any(isinstance(feature.get(name), dict)
+                       for name in ("info", "video_info")):
+                feature["info"] = {}
             for name in ("info", "video_info"):
                 details = feature.get(name)
                 if not isinstance(details, dict):
                     continue
                 details.update({"video.codec": "h264",
                                 "video.fps": info["fps"],
-                                "video.pix_fmt": "yuv420p",
                                 "has_audio": False})
                 for stale in ("video.gop_size", "video.bit_rate",
                               "video.extra_options", "video.video_backend"):
@@ -372,6 +377,7 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
     v3_video_times = {}
     episode_stats = []
     source_stats = json.loads(source["stats"]) if source["stats"] else {}
+    encoded_video_formats = {}
     source_video_cache = stage / ".source-videos"
     try:
         for episode in episodes:
@@ -384,6 +390,13 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                 and info["features"][name]["dtype"].startswith(
                     ("float", "int", "uint", "bool"))
             } if version == "v2.1" else {}
+            missing_image_stats = {
+                name: _RunningImageStats() for name in source_stats
+                if name not in existing_stats and name in image_keys
+            } if version == "v2.1" else {}
+            image_samples = set(np.round(np.linspace(
+                0, end - begin - 1, _image_sample_count(end - begin)
+            )).astype(int)) if missing_image_stats else set()
             if version.startswith("v2."):
                 data_path = stage / _V2_DATA_PATH.format(
                     episode_chunk=episode_index // 1000,
@@ -427,6 +440,9 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                     for key in image_keys:
                         row[key] = {"bytes": _blob_bytes(reader.file_io, row[key]),
                                     "path": None}
+                        if key in missing_image_stats \
+                                and row["index"] - begin in image_samples:
+                            missing_image_stats[key].update(row[key]["bytes"])
                 batch = pa.Table.from_pylist(rows, schema=frame_schema)
                 if parquet_writer is None:
                     parquet_writer = pq.ParquetWriter(data_path, batch.schema)
@@ -448,8 +464,14 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                          str(payload.length)).encode("utf-8")).hexdigest()
                     if not cached.exists():
                         _copy_video(reader.file_io, payload, cached)
-                    _encode_episode_video(cached, video_path, descriptors,
-                                          info["fps"])
+                    pixel_format = _encode_episode_video(
+                        cached, video_path, descriptors, info["fps"])
+                    if key in encoded_video_formats \
+                            and encoded_video_formats[key] != pixel_format:
+                        raise ValueError(
+                            "LeRobot video pixel format changes between Episodes: %s"
+                            % key)
+                    encoded_video_formats[key] = pixel_format
                 else:
                     payload = descriptors[0].payload_descriptor
                     identity = (payload.uri, payload.offset, payload.length)
@@ -478,6 +500,8 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
             if version.startswith("v2."):
                 existing_stats.update({name: stats.result()
                                        for name, stats in missing_stats.items()})
+                existing_stats.update({name: stats.result()
+                                       for name, stats in missing_image_stats.items()})
                 episode_stats.append({"episode_index": episode_index,
                                       "stats": existing_stats})
         if parquet_writer is not None:
@@ -489,6 +513,12 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                 output_info["total_videos"] = sum(
                     len(files) for files in v3_video_files.values())
         else:
+            for key, pixel_format in encoded_video_formats.items():
+                feature = output_info["features"][key]
+                for name in ("info", "video_info"):
+                    details = feature.get(name)
+                    if isinstance(details, dict):
+                        details["video.pix_fmt"] = pixel_format
             _write_jsonl(stage / "meta/episodes.jsonl", [
                 {key: episode[key] for key in ("episode_index", "tasks", "length")}
                 for episode in episodes])
@@ -659,6 +689,51 @@ class _RunningStats:
                 "count": [self.count]}
 
 
+def _image_sample_count(length):
+    return min(length, max(100, min(int(length ** 0.75), 10000)))
+
+
+class _RunningImageStats:
+    def __init__(self):
+        self.count = 0
+        self.pixels = 0
+        self.minimum = np.full(3, np.inf)
+        self.maximum = np.full(3, -np.inf)
+        self.total = np.zeros(3)
+        self.squares = np.zeros(3)
+
+    def update(self, payload):
+        try:
+            from PIL import Image
+        except ImportError as error:
+            raise ImportError("LeRobot image statistics require Pillow.") from error
+        with Image.open(io.BytesIO(payload)) as image:
+            pixels = np.asarray(image.convert("RGB"), dtype=np.uint8)
+        height, width = pixels.shape[:2]
+        if max(height, width) >= 300:
+            step = int(max(height, width) / 150)
+            pixels = pixels[::step, ::step]
+        channels = pixels.reshape(-1, 3).astype(np.float64)
+        self.minimum = np.minimum(self.minimum, channels.min(axis=0))
+        self.maximum = np.maximum(self.maximum, channels.max(axis=0))
+        self.total += channels.sum(axis=0)
+        self.squares += (channels ** 2).sum(axis=0)
+        self.pixels += len(channels)
+        self.count += 1
+
+    def result(self):
+        mean = self.total / self.pixels
+        variance = np.maximum(self.squares / self.pixels - mean ** 2, 0)
+
+        def channel_values(values):
+            return values.reshape(3, 1, 1).tolist()
+        return {"min": channel_values(self.minimum / 255),
+                "max": channel_values(self.maximum / 255),
+                "mean": channel_values(mean / 255),
+                "std": channel_values(np.sqrt(variance) / 255),
+                "count": [self.count]}
+
+
 def _write_jsonl(path, rows):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as stream:
@@ -727,7 +802,9 @@ def _encode_episode_video(source_path, output_path, descriptors, fps):
         video = source.streams.video[0]
         stream = target.add_stream("libx264", rate=fps)
         stream.width, stream.height = video.width, video.height
-        stream.pix_fmt = "yuv420p"
+        pixel_format = "yuv420p" if video.width % 2 == 0 \
+            and video.height % 2 == 0 else "yuv444p"
+        stream.pix_fmt = pixel_format
         stream.options = {"crf": "18", "threads": "4"}
         for ordinal, frame in enumerate(source.decode(video=0)):
             while position < len(wanted) and wanted[position] == ordinal:
@@ -743,3 +820,4 @@ def _encode_episode_video(source_path, output_path, descriptors, fps):
             raise ValueError("LeRobot video descriptor points beyond the MP4 frames.")
         for packet in stream.encode():
             target.mux(packet)
+    return pixel_format
