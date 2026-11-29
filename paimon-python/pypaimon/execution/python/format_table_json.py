@@ -29,7 +29,9 @@ import pyarrow
 from pypaimon.execution.python.format_table_text import (_decode_java_base64, _iter_lines, _parse_java_floating,
                                                          _parse_java_integer, _rows_to_table, _SUPPORTED_ATOMIC_TYPES,
                                                          _type_name)
-from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, MapType, RowType, VectorType
+from pypaimon.schema.arrow_schema import _check_write_nullability, arrow_schemas_compatible
+from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField, MapType, PyarrowFieldParser, RowType,
+                                        VectorType)
 from pypaimon.utils.file_store_path_factory import _decode_java_utf8, _format_partition_value
 from pypaimon.utils.numeric_utils import java_floating_string
 
@@ -140,12 +142,37 @@ class JsonWriter:
                 fields.append(field)
             elif not field.type.nullable:
                 raise ValueError(f"The input data has no value for NOT NULL column '{field.name}'")
-        columns = [data.column(field.name).to_pylist() for field in fields]
+        # As the input of other tables, so that the values of a misspelled column are not left out as a missing one.
+        names = {field.name for field in self._fields}
+        unknown = [name for name in data.column_names if name not in names]
+        if unknown:
+            raise ValueError(f"The input data has columns {unknown} that the table does not have")
+        columns = [self._column(data, field) for field in fields]
+        delimiter = self._options.line_delimiter
         lines = []
         for row in range(data.num_rows):
             record = {field.name: self._convert(columns[i][row], field.type) for i, field in enumerate(fields)}
-            lines.append(json.dumps(record, ensure_ascii=False, separators=(',', ':')))
-        return ''.join(line + self._options.line_delimiter for line in lines).encode('utf-8')
+            line = json.dumps(record, ensure_ascii=False, separators=(',', ':'))
+            if (line + delimiter).find(delimiter) != len(line):
+                # The reader would split the line at the delimiter in a value.
+                raise ValueError(f"JSON line {line} contains the line delimiter {delimiter!r}")
+            lines.append(line)
+        return ''.join(line + delimiter for line in lines).encode('utf-8')
+
+    @staticmethod
+    def _column(data: pyarrow.Table, field: DataField) -> list:
+        """The column's values, which must have the table's type, as the input of other tables must."""
+        column = data.column(field.name)
+        expected = PyarrowFieldParser.from_paimon_field(field)
+        if not arrow_schemas_compatible(pyarrow.schema([pyarrow.field(field.name, column.type)]),
+                                        pyarrow.schema([expected]), check_top_level_nullability=False,
+                                        allow_binary_compatibility=True, check_nested_nullability=False):
+            # Values of another type would read back as errors, nulls or other values.
+            raise ValueError(f"Column '{field.name}' of type {column.type} cannot be written as {field.type}")
+        for chunk in column.chunks:
+            # Nor does a NOT NULL column or field hold nulls.
+            _check_write_nullability(chunk, expected, field.name)
+        return column.to_pylist()
 
     def _convert(self, value, data_type):
         if value is None:
@@ -199,8 +226,9 @@ class JsonReader:
         names = set(read_names) if read_names else None
         # As Java, which reads with the projected row type, other columns are not parsed.
         self._projected = [names is None or field.name in names for field in fields]
-        self._decimal = any(_contains_decimal(field.type)
-                            for field, projected in zip(fields, self._projected) if projected)
+        decimal = any(_contains_decimal(field.type) for field, projected in zip(fields, self._projected) if projected)
+        # NaN and Infinity, which Jackson refuses, are read as earlier PyPaimon versions wrote them.
+        self._decoder = json.JSONDecoder(parse_float=Decimal if decimal else float)
 
     def read(self, data: bytes) -> pyarrow.Table:
         present = set()
@@ -218,9 +246,7 @@ class JsonReader:
     def _parse_line(self, line: str, present: set):
         try:
             start = len(line) - len(line.lstrip(' \t\r\n'))
-            node, _ = json.JSONDecoder(
-                parse_float=Decimal if self._decimal else float,
-                parse_constant=_reject_constant).raw_decode(line, start)
+            node, _ = self._decoder.raw_decode(line, start)
         except (ValueError, ArithmeticError, RecursionError) as e:
             # Such as a DECIMAL exponent past Decimal's range, or nesting past Python's depth, which Jackson also
             # refuses as a malformed line.
@@ -319,7 +345,3 @@ def _as_text(node, decimal_type: bool) -> str:
     if isinstance(node, float):
         return java_floating_string(node)
     return ''
-
-
-def _reject_constant(name):
-    raise ValueError(f'Non-standard token {name}')

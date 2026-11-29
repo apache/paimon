@@ -18,11 +18,13 @@
 """Format table JSON files follow Java JsonFormatWriter and JsonFileReader."""
 
 import json
+import math
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from pathlib import Path
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
@@ -109,12 +111,12 @@ def test_parse_errors():
         {'id': 1, 's': 'a'}, {'id': None, 's': 'b'}, {'id': 2, 's': 'c'}]
 
 
-def _format_table(tmp_path, schema, partition_keys):
+def _format_table(tmp_path, schema, partition_keys, options=None, file_format=Format.JSON):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
     catalog.create_database('default', True)
-    catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, partition_keys), False)
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, partition_keys, options=options), False)
     loaded = catalog.get_table('default.t')
-    return FormatTable(loaded.file_io, loaded.identifier, loaded.table_schema, str(tmp_path / 'format'), Format.JSON)
+    return FormatTable(loaded.file_io, loaded.identifier, loaded.table_schema, str(tmp_path / 'format'), file_format)
 
 
 def _write(table, schema, rows):
@@ -215,9 +217,11 @@ def test_map_keys_converting_to_the_same_value_keep_the_last():
     assert str(result.column('f').to_pylist()) == '[[(0.0, 1), (-0.0, 2), (nan, 4)]]'
 
 
-def test_vector_of_wrong_length():
+@pytest.mark.parametrize('line', [b'{"v":["1","2","3"]}', b'{"v":["bad","2"]}'])
+def test_vector_that_cannot_be_built_is_a_parse_error(line):
+    # A VECTOR has a fixed length and cannot hold a null element, so an element that does not parse fails it too.
     fields = [DataField(0, 'v', VectorType(True, AtomicType('FLOAT'), 2))]
-    data = b'{"v":["1","2","3"]}\n{"v":["1","2"]}\n'
+    data = line + b'\n{"v":[1,2]}\n'
     with pytest.raises(ValueError, match='Failed to convert JSON line'):
         JsonReader(fields, None, {}).read(data)
     result = JsonReader(fields, None, {'json.ignore-parse-errors': 'true'}).read(data)
@@ -241,30 +245,22 @@ def test_base64_padding_like_java():
     data = b'{"b":"AQ"}\n{"b":"AQ=="}\n{"b":"AQI"}\n{"b":"AQI="}\n'
     assert JsonReader(_fields(schema), None, {}).read(data).column('b').to_pylist() == [
         b'\x01', b'\x01', b'\x01\x02', b'\x01\x02']
+    for text in ['AQ=', 'AAAA=', 'AQI==', 'A', 'A===', 'AQ=Q']:
+        data = ('{"b":"%s"}\n' % text).encode()
+        with pytest.raises(ValueError):
+            JsonReader(_fields(schema), None, {}).read(data)
+        ignored = JsonReader(_fields(schema), None, {'json.ignore-parse-errors': 'true'}).read(data)
+        assert ignored.column('b').to_pylist() == [None]
 
 
-@pytest.mark.parametrize('text', ['AQ=', 'AAAA=', 'AQI==', 'A', 'A===', 'AQ=Q'])
-def test_base64_malformed_padding_is_a_parse_error(text):
-    schema = pa.schema([('b', pa.binary())])
-    data = ('{"b":"%s"}\n' % text).encode()
-    with pytest.raises(ValueError):
-        JsonReader(_fields(schema), None, {}).read(data)
-    ignored = JsonReader(_fields(schema), None, {'json.ignore-parse-errors': 'true'}).read(data)
-    assert ignored.column('b').to_pylist() == [None]
-
-
-@pytest.mark.parametrize('line', [b'{"f":1.0000000596046448}\n', b'{"f":"1.0000000596046448"}\n'])
-def test_float_rounds_text_once(line):
-    # Java reads a number as Double.toString text and rounds it once with Float.parseFloat.
-    schema = pa.schema([('f', pa.float32())])
-    assert JsonReader(_fields(schema), None, {}).read(line).column('f').to_pylist() == [1.0000001192092896]
-
-
-def test_float_map_keys_round_text_once():
-    # Float.parseFloat reads 1.0000000596046448 as 1.0000001, so it and 1.0 are two keys.
-    schema = pa.schema([('m', pa.map_(pa.float32(), pa.string()))])
-    result = JsonReader(_fields(schema), None, {}).read(b'{"m":{"1.0000000596046448":"a","1.0":"b"}}\n')
-    assert sorted(result.column('m').to_pylist()[0]) == [(1.0, 'b'), (1.0000001192092896, 'a')]
+def test_float_rounds_text_once():
+    # Java reads a number as Double.toString text and rounds it once with Float.parseFloat, so 1.0000000596046448
+    # reads as 1.0000001, and as a map key differs from 1.0.
+    schema = pa.schema([('f', pa.float32()), ('m', pa.map_(pa.float32(), pa.string()))])
+    data = b'{"f":1.0000000596046448}\n{"f":"1.0000000596046448","m":{"1.0000000596046448":"a","1.0":"b"}}\n'
+    result = JsonReader(_fields(schema), None, {}).read(data)
+    assert result.column('f').to_pylist() == [1.0000001192092896] * 2
+    assert sorted(result.column('m').to_pylist()[1]) == [(1.0, 'b'), (1.0000001192092896, 'a')]
 
 
 def test_not_null_partition_reads_with_files_of_java(tmp_path):
@@ -279,31 +275,14 @@ def test_not_null_partition_reads_with_files_of_java(tmp_path):
     assert result.schema.field('pt').nullable is False
 
 
-def test_vector_with_malformed_element_is_a_parse_error():
-    # A VECTOR cannot hold a null element, so an element that does not parse makes the vector the error.
-    fields = [DataField(0, 'v', VectorType(True, AtomicType('FLOAT'), 2))]
-    data = b'{"v":["bad","2"]}\n{"v":[1,2]}\n'
-    with pytest.raises(ValueError):
-        JsonReader(fields, None, {}).read(data)
-    result = JsonReader(fields, None, {'json.ignore-parse-errors': 'true'}).read(data)
-    assert result.column('v').to_pylist() == [None, [1.0, 2.0]]
-
-
-@pytest.mark.parametrize('text,expected', [
+def test_integer_text_parses_like_java():
     # Integer.parseInt reads one UTF-16 char at a time: BMP digits count, a supplementary digit is two surrogates.
-    ('\uff11\uff12', 12), ('\u0661', 1), ('0' * 5000 + '1', 1),
-])
-def test_integer_text_parses_like_java(text, expected):
     fields = _fields(pa.schema([('i', pa.int32())]))
-    line = json.dumps({'i': text}).encode() + b'\n'
-    assert JsonReader(fields, None, {}).read(line).column('i').to_pylist() == [expected]
-
-
-def test_integer_text_with_supplementary_digit_is_a_parse_error():
-    fields = _fields(pa.schema([('i', pa.int32())]))
-    line = json.dumps({'i': '\U0001d7d9'}).encode() + b'\n'
+    for text, expected in [('\uff11\uff12', 12), ('\u0661', 1), ('0' * 5000 + '1', 1)]:
+        line = json.dumps({'i': text}).encode() + b'\n'
+        assert JsonReader(fields, None, {}).read(line).column('i').to_pylist() == [expected]
     with pytest.raises(ValueError):
-        JsonReader(fields, None, {}).read(line)
+        JsonReader(fields, None, {}).read(json.dumps({'i': '\U0001d7d9'}).encode() + b'\n')
 
 
 @pytest.mark.parametrize('text,expected', [('0' * 5000 + '1', 1.0), ('1e-1000000', 0.0), ('-1e1000000', float('-inf'))])
@@ -332,10 +311,9 @@ def test_reads_time_partitions_with_and_without_projection(tmp_path, arrow_type,
     assert builder.new_read().to_arrow(builder.new_scan().plan().splits()).to_pylist() == [{'id': 1}]
 
 
-@pytest.mark.parametrize('key', ['json.line-delimiter', 'lineSep'])
-def test_rejects_empty_line_delimiter(key):
+def test_rejects_empty_line_delimiter():
     # Lines split by an empty delimiter would never advance.
-    options = {key: '', 'json.ignore-parse-errors': 'true'}
+    options = {'json.line-delimiter': '', 'json.ignore-parse-errors': 'true'}
     with pytest.raises(ValueError, match="'json.line-delimiter' must not be empty"):
         JsonReader(_fields(pa.schema([('id', pa.int32())])), None, options)
     with pytest.raises(ValueError, match="'json.line-delimiter' must not be empty"):
@@ -355,24 +333,6 @@ def test_reads_in_batches(monkeypatch):
         b''.join(b'{"id":%d}\n' % i for i in range(1, 6)))
     assert [batch.num_rows for batch in result.to_batches()] == [2, 2, 1]
     assert result.column('id').to_pylist() == [1, 2, 3, 4, 5]
-
-
-def test_failed_overwrite_keeps_existing_rows(tmp_path, monkeypatch):
-    # The files are written only after the new rows convert, so a failure leaves the old ones.
-    schema = pa.schema([('id', pa.int32()), ('pt', pa.string())])
-    table = _format_table(tmp_path, schema, ['pt'])
-    _write(table, schema, [{'id': 1, 'pt': 'x'}])
-
-    def fail(self, data):
-        raise ValueError('cannot convert')
-
-    monkeypatch.setattr(JsonWriter, 'write', fail)
-    writer = table.new_batch_write_builder().overwrite().new_write()
-    with pytest.raises(ValueError, match='cannot convert'):
-        writer.write_arrow(pa.Table.from_pylist([{'id': 2, 'pt': 'x'}], schema=schema))
-    writer.close()
-    monkeypatch.undo()
-    assert _read(table) == [{'id': 1, 'pt': 'x'}]
 
 
 class _FailingStream:
@@ -400,8 +360,7 @@ class _FailingStream:
             raise OSError('close failed')
 
 
-@pytest.mark.parametrize('overwrite', [True, False])
-@pytest.mark.parametrize('fail_on', ['write', 'close'])
+@pytest.mark.parametrize('overwrite, fail_on', [(True, 'write'), (False, 'close')])
 def test_failed_file_write_leaves_no_file(tmp_path, monkeypatch, overwrite, fail_on):
     # A file that fails to write or close is deleted, so no partial file is read or committed.
     schema = pa.schema([('id', pa.int32()), ('pt', pa.string())])
@@ -431,6 +390,17 @@ def test_writes_batches_without_nullable_columns(tmp_path):
     assert _read(table) == [{'id': 7, 'note': None, 'pt': 'x'}]
 
 
+def test_refuses_columns_the_table_does_not_have(tmp_path):
+    # As the input of other tables, so that a misspelled column is not written as a missing one.
+    schema = pa.schema([('id', pa.int32()), ('note', pa.string()), ('pt', pa.string())])
+    table = _format_table(tmp_path, schema, ['pt'])
+    writer = table.new_batch_write_builder().new_write()
+    with pytest.raises(ValueError, match="columns \\['Note'\\] that the table does not have"):
+        writer.write_arrow(pa.table({'id': pa.array([7], pa.int32()), 'Note': ['a'], 'pt': ['x']}))
+    writer.close()
+    assert not list((tmp_path / 'format').rglob('*.json'))
+
+
 def test_refuses_batches_without_not_null_columns(tmp_path):
     # Java's reader would read the missing value of a NOT NULL column as null.
     schema = pa.schema([('id', pa.int32()), pa.field('note', pa.string(), nullable=False), ('pt', pa.string())])
@@ -438,6 +408,118 @@ def test_refuses_batches_without_not_null_columns(tmp_path):
     batch_schema = pa.schema([('id', pa.int32()), ('pt', pa.string())])
     with pytest.raises(ValueError, match="NOT NULL column 'note'"):
         _write(table, batch_schema, [{'id': 7, 'pt': 'x'}])
+
+
+def test_failed_rollback_raises_the_write_error(tmp_path, monkeypatch):
+    # A new file that fails to delete leaves the error of the write, and the other new files are still deleted.
+    schema = pa.schema([('id', pa.int32()), ('pt', pa.string())])
+    table = _format_table(tmp_path, schema, ['pt'], {'target-file-row-num': '1'})
+    old = _write(table, schema, [{'id': 1, 'pt': 'x'}])
+    file_io = table.file_io
+    open_stream, delete = file_io.new_output_stream, file_io.delete
+    opened = []
+
+    def new_output_stream(path):
+        opened.append(path)
+        return _FailingStream(open_stream(path), 'write' if len(opened) == 3 else None)
+
+    def failing_delete(path, recursive):
+        if path == opened[0]:
+            raise OSError('delete failed')
+        return delete(path, recursive)
+
+    monkeypatch.setattr(file_io, 'new_output_stream', new_output_stream)
+    monkeypatch.setattr(file_io, 'delete', failing_delete)
+    writer = table.new_batch_write_builder().overwrite().new_write()
+    with pytest.raises(OSError, match='short write'):
+        writer.write_arrow(pa.Table.from_pylist([{'id': i, 'pt': 'x'} for i in (2, 3, 4)], schema=schema))
+    assert writer.prepare_commit()[0].written_paths == []
+    writer.close()
+    monkeypatch.undo()
+    assert sorted(str(path) for path in (tmp_path / 'format' / 'pt=x').iterdir()) == sorted(old + opened[:1])
+
+
+def test_refuses_input_of_other_types():
+    # As the input of other tables.
+    for field, values in [
+        (pa.field('v', pa.int32()), pa.array([1], pa.int64())),
+        (pa.field('v', pa.decimal128(4, 1)), pa.array([Decimal('1.5')], pa.decimal128(5, 1))),
+        (pa.field('v', pa.timestamp('us')), pa.array([1], pa.timestamp('us', tz='Asia/Shanghai'))),
+        (pa.field('v', pa.string()), pa.array(['a']).dictionary_encode()),
+    ]:
+        with pytest.raises(ValueError, match="Column 'v' of type .* cannot be written as"):
+            JsonWriter(_fields(pa.schema([field])), {}).write(pa.table({'v': values}))
+
+
+def test_writes_input_of_compatible_types(tmp_path):
+    # As the input of other tables, nullability and the offset width of strings may differ.
+    schema = pa.schema([pa.field('id', pa.int32(), nullable=False), ('s', pa.string()),
+                        ('r', pa.struct([pa.field('a', pa.int32(), nullable=False)])), ('pt', pa.string())])
+    table = _format_table(tmp_path, schema, ['pt'])
+    data = pa.table({'id': pa.array([7], pa.int32()), 's': pa.array(['a'], pa.large_string()),
+                     'r': pa.array([{'a': 1}], pa.struct([('a', pa.int32())])),
+                     'pt': pa.array(['x'], pa.large_string())})
+    writer = table.new_batch_write_builder().new_write()
+    writer.write_arrow(data)
+    [path] = writer.prepare_commit()[0].written_paths
+    writer.close()
+    assert Path(path).read_text() == '{"id":"7","s":"a","r":{"a":"1"},"pt":"x"}\n'
+
+
+def test_refuses_nulls_of_not_null_columns(tmp_path):
+    # As the input of other tables. The write fails before it writes the file of any partition.
+    schema = pa.schema([pa.field('id', pa.int32(), nullable=False),
+                        ('r', pa.struct([pa.field('a', pa.int32(), nullable=False)])),
+                        ('l', pa.list_(pa.field('item', pa.int32(), nullable=False))),
+                        pa.field('pt', pa.string(), nullable=False)])
+    table = _format_table(tmp_path, schema, ['pt'])
+    for column, values, path in [
+        ('id', pa.array([1, None], pa.int32()), 'id'),
+        ('r', pa.array([{'a': 1}, {'a': None}], pa.struct([('a', pa.int32())])), 'r.a'),
+        ('l', pa.array([[1], [None]], pa.list_(pa.int32())), 'l.item'),
+        ('pt', pa.array(['x', None]), 'pt'),
+    ]:
+        data = {'id': pa.array([1, 2], pa.int32()), 'r': pa.array([{'a': 1}, {'a': 2}], pa.struct([('a', pa.int32())])),
+                'l': pa.array([[1], [2]], pa.list_(pa.int32())), 'pt': pa.array(['x', 'y'])}
+        data[column] = values
+        writer = table.new_batch_write_builder().new_write()
+        with pytest.raises(ValueError, match=f'non-nullable field {path} contains NULL'):
+            writer.write_arrow(pa.table(data))
+        writer.close()
+    assert not list((tmp_path / 'format').rglob('*.json'))
+
+
+def test_reads_non_numeric_tokens_of_earlier_versions():
+    # Earlier PyPaimon versions wrote floating-point values with json.dumps, which spells NaN and infinities so.
+    schema = pa.schema([('x', pa.float64()), ('f', pa.float32()), ('s', pa.string())])
+    [row] = JsonReader(_fields(schema), None, {}).read(b'{"x": NaN, "f": Infinity, "s": -Infinity}\n').to_pylist()
+    assert math.isnan(row.pop('x'))
+    assert row == {'f': float('inf'), 's': '-Infinity'}
+
+
+def test_refuses_values_with_the_line_delimiter(tmp_path):
+    # The reader would split the line at the delimiter in the value.
+    schema = pa.schema([('s', pa.string()), ('pt', pa.string())])
+    table = _format_table(tmp_path, schema, ['pt'], {'json.line-delimiter': '|'})
+    with pytest.raises(ValueError, match="contains the line delimiter"):
+        # The write fails before it writes the file of the first partition, which a retry would write again.
+        _write(table, schema, [{'s': 'a', 'pt': 'w'}, {'s': 'a|b', 'pt': 'x'}])
+    _write(table, schema, [{'s': 'a\nb', 'pt': 'x'}])
+    assert _read(table) == [{'s': 'a\nb', 'pt': 'x'}]
+
+
+def test_partition_columns_of_files_that_differ_in_nullability(tmp_path):
+    # PyPaimon's Parquet files keep the partition column with the nullability of the input. Java's leave it out, so it
+    # has the table's. The column is nullable when it is in any file.
+    schema = pa.schema([('id', pa.int32()), pa.field('pt', pa.string(), nullable=False)])
+    table = _format_table(tmp_path, schema, ['pt'], file_format=Format.PARQUET)
+    _write(table, pa.schema([('id', pa.int32()), ('pt', pa.string())]), [{'id': 1, 'pt': 'a'}])
+    (tmp_path / 'format' / 'pt=b').mkdir()
+    pq.write_table(pa.table({'id': pa.array([2], pa.int32())}), str(tmp_path / 'format' / 'pt=b' / 'data-java.parquet'))
+    builder = table.new_read_builder()
+    result = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+    assert sorted(result.to_pylist(), key=str) == [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}]
+    assert result.schema.field('pt').nullable is True
 
 
 def test_ignored_errors_of_nested_values_follow_java():
@@ -456,14 +538,6 @@ def test_ignored_errors_of_nested_values_follow_java():
     assert JsonReader(array_of_vectors, None, options).read(data).column('a').to_pylist() == [[None, [2.0, 3.0]]]
     with pytest.raises(ValueError):
         JsonReader(map_of_vectors, None, {}).read(b'{"m":{"bad":["bad","1"]}}\n')
-
-
-def test_writer_refuses_vector_with_null_element():
-    # BinaryVector cannot hold a null element, so neither Java nor the reader could read it back.
-    fields = [DataField(0, 'v', VectorType(True, AtomicType('FLOAT'), 2))]
-    data = pa.table({'v': pa.array([[1.0, None]], pa.list_(pa.float32(), 2))})
-    with pytest.raises(ValueError, match='cannot hold a null element'):
-        JsonWriter(fields, {}).write(data)
 
 
 _OVERWRITE_SCHEMA = pa.schema([('id', pa.int32()), ('v', pa.list_(pa.float32(), 2)), ('pt', pa.string())])

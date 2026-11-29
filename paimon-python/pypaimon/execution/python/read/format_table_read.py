@@ -174,6 +174,20 @@ def _partition_key_types(
     return result if result else None
 
 
+def _concat_tables(tables: List[pyarrow.Table]) -> pyarrow.Table:
+    """A column is nullable when it is in any file.
+
+    Files that keep a partition column hold it with the nullability of their writer's input, while the column of
+    files that leave it out, such as Java's, has the table's.
+    """
+    nullable = {field.name for t in tables for field in t.schema if field.nullable}
+    cast = []
+    for t in tables:
+        fields = [field.with_nullable(field.name in nullable) for field in t.schema]
+        cast.append(t if fields == list(t.schema) else t.cast(pyarrow.schema(fields, t.schema.metadata)))
+    return pyarrow.concat_tables(cast)
+
+
 def to_arrow(
     self,
     splits: List[FormatDataSplit],
@@ -228,7 +242,7 @@ def to_arrow(
             {n: [] for n in schema.names},
             schema=schema,
         )
-    out = pyarrow.concat_tables(tables)
+    out = _concat_tables(tables)
     if self.limit is not None and out.num_rows > self.limit:
         out = out.slice(0, self.limit)
     return out

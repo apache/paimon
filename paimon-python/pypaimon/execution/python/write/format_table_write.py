@@ -101,8 +101,9 @@ def _data_files_in_path(file_io, path: str) -> List[str]:
 
 def _write_arrow(writer, data: pyarrow.Table, execution: 'PythonFormatTableWrite') -> None:
     """Fan out through the public batch hook, including caller overrides."""
-    # A value the writer refuses in a later batch must fail the write before an earlier batch deletes any file.
-    execution._check_before_overwrite(data)
+    # A value the writer refuses in a later batch must fail the write before an earlier batch writes or deletes any
+    # file.
+    execution._check_before_write(data)
     execution._checked = True
     try:
         for batch in data.to_batches():
@@ -172,14 +173,14 @@ class PythonFormatTableWrite:
     def write_arrow(self, data: pyarrow.Table) -> None:
         return _write_arrow(self, data, self)
 
-    def _check_before_overwrite(self, data) -> None:
-        """Convert the input once before an overwrite deletes anything.
+    def _check_before_write(self, data) -> None:
+        """Convert the input once before the write writes or deletes anything.
 
         The text formats refuse some values, such as a CSV value with the row separator or a VECTOR with a null
-        element. An overwrite deletes a partition's files when it first writes to it, so such a value in a later
-        batch or partition would otherwise fail the write after earlier files are gone.
+        element. Such a value in a later batch or partition would otherwise fail the write after the files of earlier
+        ones are written, which a retry would write again, or after an overwrite has deleted their old files.
         """
-        if not self._overwrite or self._text_writer is None or self._checked:
+        if self._text_writer is None or self._checked:
             return
         batches = data.to_batches() if isinstance(data, pyarrow.Table) else [data]
         for batch in batches:
@@ -188,7 +189,7 @@ class PythonFormatTableWrite:
                 self._text_writer.write(pyarrow.Table.from_batches([chunk]))
 
     def write_arrow_batch(self, data: pyarrow.RecordBatch) -> None:
-        self._check_before_overwrite(data)
+        self._check_before_write(data)
         partition_keys = self.table.partition_keys
         if not partition_keys:
             part_spec = {}
@@ -252,7 +253,11 @@ class PythonFormatTableWrite:
                 except BaseException:
                     for path in written:
                         self._written_paths.remove(path)
-                        file_io.delete(path, False)
+                        try:
+                            file_io.delete(path, False)
+                        except Exception:
+                            # The error of the write is raised, and the other new files are still deleted.
+                            pass
                     raise
                 for path in old_files:
                     try:
