@@ -375,6 +375,71 @@ def test_failed_overwrite_keeps_existing_rows(tmp_path, monkeypatch):
     assert _read(table) == [{'id': 1, 'pt': 'x'}]
 
 
+class _FailingStream:
+    """Writes the first bytes of a file, then fails on write or on close, as a short write to storage does."""
+
+    def __init__(self, stream, fail_on):
+        self._stream = stream
+        self._fail_on = fail_on
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def write(self, data):
+        if self._fail_on == 'write':
+            self._stream.write(data[:5])
+            raise OSError('short write')
+        self._stream.write(data)
+
+    def close(self):
+        self._stream.close()
+        if self._fail_on == 'close':
+            raise OSError('close failed')
+
+
+@pytest.mark.parametrize('overwrite', [True, False])
+@pytest.mark.parametrize('fail_on', ['write', 'close'])
+def test_failed_file_write_leaves_no_file(tmp_path, monkeypatch, overwrite, fail_on):
+    # A file that fails to write or close is deleted, so no partial file is read or committed.
+    schema = pa.schema([('id', pa.int32()), ('pt', pa.string())])
+    table = _format_table(tmp_path, schema, ['pt'])
+    old = _write(table, schema, [{'id': 1, 'pt': 'x'}])
+    file_io = table.file_io
+    open_stream = file_io.new_output_stream
+    monkeypatch.setattr(file_io, 'new_output_stream', lambda path: _FailingStream(open_stream(path), fail_on))
+    builder = table.new_batch_write_builder()
+    writer = (builder.overwrite() if overwrite else builder).new_write()
+    with pytest.raises(OSError):
+        writer.write_arrow(pa.Table.from_pylist([{'id': 2, 'pt': 'x'}], schema=schema))
+    assert writer.prepare_commit()[0].written_paths == []
+    writer.close()
+    monkeypatch.undo()
+    assert sorted(str(path) for path in (tmp_path / 'format' / 'pt=x').iterdir()) == old
+    assert _read(table) == [{'id': 1, 'pt': 'x'}]
+
+
+def test_writes_batches_without_nullable_columns(tmp_path):
+    # A batch may leave out a nullable column, such as one added to the table after its producer was written.
+    schema = pa.schema([('id', pa.int32()), ('note', pa.string()), ('pt', pa.string())])
+    table = _format_table(tmp_path, schema, ['pt'])
+    batch_schema = pa.schema([('id', pa.int32()), ('pt', pa.string())])
+    paths = _write(table, batch_schema, [{'id': 7, 'pt': 'x'}])
+    assert [Path(path).read_text() for path in paths] == ['{"id":"7","pt":"x"}\n']
+    assert _read(table) == [{'id': 7, 'note': None, 'pt': 'x'}]
+
+
+def test_refuses_batches_without_not_null_columns(tmp_path):
+    # Java's reader would read the missing value of a NOT NULL column as null.
+    schema = pa.schema([('id', pa.int32()), pa.field('note', pa.string(), nullable=False), ('pt', pa.string())])
+    table = _format_table(tmp_path, schema, ['pt'])
+    batch_schema = pa.schema([('id', pa.int32()), ('pt', pa.string())])
+    with pytest.raises(ValueError, match="NOT NULL column 'note'"):
+        _write(table, batch_schema, [{'id': 7, 'pt': 'x'}])
+
+
 def test_ignored_errors_of_nested_values_follow_java():
     # As JsonFileReader: a VECTOR that cannot be built drops its map entry and nulls its element or field, while a
     # value that does not convert keeps its map entry as null.

@@ -132,10 +132,18 @@ class JsonWriter:
         self._options = JsonOptions(options)
 
     def write(self, data: pyarrow.Table) -> bytes:
-        columns = [data.column(field.name).to_pylist() for field in self._fields]
+        # A batch may leave out a nullable column, whose key is left out of the lines, as Java reads a missing key as
+        # null.
+        fields = []
+        for field in self._fields:
+            if field.name in data.column_names:
+                fields.append(field)
+            elif not field.type.nullable:
+                raise ValueError(f"The input data has no value for NOT NULL column '{field.name}'")
+        columns = [data.column(field.name).to_pylist() for field in fields]
         lines = []
         for row in range(data.num_rows):
-            record = {field.name: self._convert(columns[i][row], field.type) for i, field in enumerate(self._fields)}
+            record = {field.name: self._convert(columns[i][row], field.type) for i, field in enumerate(fields)}
             lines.append(json.dumps(record, ensure_ascii=False, separators=(',', ':')))
         return ''.join(line + self._options.line_delimiter for line in lines).encode('utf-8')
 
