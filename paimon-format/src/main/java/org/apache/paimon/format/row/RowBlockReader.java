@@ -35,7 +35,7 @@ import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VectorType;
 
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 import static org.apache.paimon.types.DataTypeChecks.getPrecision;
@@ -184,7 +184,8 @@ class RowBlockReader {
     private InternalMap readMap(FieldReader keyReader, FieldReader valueReader) {
         Object[] keys = readElements(keyReader);
         Object[] values = readElements(valueReader);
-        Map<Object, Object> map = new HashMap<>(keys.length);
+        // Preserve the on-disk order when the row is serialized again for value matching.
+        Map<Object, Object> map = new LinkedHashMap<>(keys.length);
         for (int i = 0; i < keys.length; i++) {
             map.put(keys[i], values[i]);
         }

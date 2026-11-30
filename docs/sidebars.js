@@ -210,6 +210,7 @@ const sidebars = {
           "multimodal-table/global-index/fm",
           "multimodal-table/global-index/rtree",
           "multimodal-table/global-index/vector",
+          "multimodal-table/global-index/centroid-vector",
           "multimodal-table/global-index/full-text",
           "multimodal-table/global-index/hybrid-search"
         ]
@@ -313,6 +314,7 @@ const sidebars = {
         "label": "Tables and Schemas",
         "items": [
           "spark/sql-ddl",
+          "spark/materialized-views",
           "spark/sql-alter",
           "spark/format-table",
           "spark/data-types",

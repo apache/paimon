@@ -58,6 +58,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.predicate.PredicateVisitor.collectFieldIds;
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
 /** Data-evolution implementation for {@link VectorScan}. */
@@ -99,6 +100,9 @@ public class DataEvolutionVectorScan implements VectorScan {
 
     @Override
     public Plan scan() {
+        checkArgument(
+                table.coreOptions().startupMode() != CoreOptions.StartupMode.LATEST_DELTA,
+                "Data Evolution vector search does not support scan.mode 'latest-delta'.");
         Objects.requireNonNull(vectorColumn, "Vector column must be set");
 
         Set<Integer> filterFieldIds = collectFieldIds(table.rowType(), filter);
@@ -162,12 +166,11 @@ public class DataEvolutionVectorScan implements VectorScan {
         for (Map.Entry<Pair<Range, String>, List<IndexFileMeta>> entry : rangeGroups.entrySet()) {
             List<IndexFileMeta> files = entry.getValue();
             GlobalIndexMeta meta = checkNotNull(files.get(0).globalIndexMeta());
-            if (!hasExtraFields(meta) || CentroidIndexMeta.hasScalarIndexes(meta.indexMeta())) {
+            if (!hasExtraFields(meta) || CentroidIndexMeta.hasBitmapFields(meta)) {
                 vectorCoverage.add(meta.rowRange());
             }
             // An all-null range still supplies coverage, but has no vectors to search or score.
-            if (files.stream().allMatch(file -> file.rowCount() == 0)
-                    && files.stream().anyMatch(CentroidIndexMeta::isRoutingModel)) {
+            if (files.size() == 1 && CentroidIndexMeta.isEmptyRouter(files.get(0))) {
                 continue;
             }
             String type = entry.getKey().getRight();
@@ -352,7 +355,7 @@ public class DataEvolutionVectorScan implements VectorScan {
     }
 
     private boolean canServeScalarFilter(GlobalIndexMeta meta) {
-        return !CentroidIndexMeta.hasScalarIndexes(meta.indexMeta())
+        return !CentroidIndexMeta.hasBitmapFields(meta)
                 && (!isPrimaryColumn(meta, vectorColumn.id()) || hasExtraFields(meta));
     }
 
