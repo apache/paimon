@@ -128,7 +128,8 @@ public class SnapshotManager implements Serializable {
         Path path = snapshotPath(snapshotId);
         Snapshot snapshot = cache == null ? null : cache.getIfPresent(path);
         if (snapshot == null) {
-            snapshot = fromPath(fileIO, path);
+            Snapshot fromCatalog = tryLoadFromLoader(snapshotId);
+            snapshot = fromCatalog != null ? fromCatalog : fromPath(fileIO, path);
             if (cache != null) {
                 cache.put(path, snapshot);
             }
@@ -137,6 +138,75 @@ public class SnapshotManager implements Serializable {
     }
 
     public Snapshot tryGetSnapshot(long snapshotId) throws FileNotFoundException {
+        Path path = snapshotPath(snapshotId);
+        Snapshot snapshot = cache == null ? null : cache.getIfPresent(path);
+        if (snapshot == null) {
+            snapshot = getSnapshot(snapshotId, path);
+            if (cache != null) {
+                cache.put(path, snapshot);
+            }
+        }
+        return snapshot;
+    }
+
+    /**
+     * Reads a snapshot by id from the catalog when it manages snapshot versions, and from the file
+     * system otherwise; a file system miss re-checks the catalog before failing.
+     */
+    private Snapshot getSnapshot(long snapshotId, Path path) throws FileNotFoundException {
+        Snapshot snapshot = tryLoadFromLoader(snapshotId);
+        if (snapshot != null) {
+            return snapshot;
+        }
+        try {
+            return tryFromPath(fileIO, path);
+        } catch (FileNotFoundException e) {
+            snapshot = tryLoadFromLoader(snapshotId);
+            if (snapshot != null) {
+                return snapshot;
+            }
+            throw e;
+        }
+    }
+
+    /** Loads the snapshot by id from the catalog, or null when unavailable or mismatched. */
+    @Nullable
+    private Snapshot tryLoadFromLoader(long snapshotId) {
+        if (snapshotLoader == null) {
+            return null;
+        }
+        try {
+            Snapshot snapshot = snapshotLoader.load(String.valueOf(snapshotId)).orElse(null);
+            if (snapshot == null) {
+                return null;
+            }
+            if (snapshot.id() != snapshotId) {
+                LOG.warn(
+                        "Catalog returned snapshot {} for requested id {}, reading the file system.",
+                        snapshot.id(),
+                        snapshotId);
+                return null;
+            }
+            return snapshot;
+        } catch (UnsupportedOperationException e) {
+            LOG.debug(
+                    "Catalog cannot load snapshot {} by version, reading the file system.",
+                    snapshotId);
+            return null;
+        } catch (IOException e) {
+            LOG.warn(
+                    "Failed to load snapshot {} from the catalog, reading the file system.",
+                    snapshotId,
+                    e);
+            return null;
+        }
+    }
+
+    /**
+     * Reads a snapshot by id from the file system only, for callers that need file system truth,
+     * such as writers restoring state and snapshot expiration.
+     */
+    private Snapshot tryGetSnapshotFromFileSystem(long snapshotId) throws FileNotFoundException {
         Path path = snapshotPath(snapshotId);
         Snapshot snapshot = cache == null ? null : cache.getIfPresent(path);
         if (snapshot == null) {
@@ -221,7 +291,7 @@ public class SnapshotManager implements Serializable {
         Long snapshotId = latestSnapshotIdFromFileSystem();
         while (snapshotId != null) {
             try {
-                return tryGetSnapshot(snapshotId);
+                return tryGetSnapshotFromFileSystem(snapshotId);
             } catch (FileNotFoundException e) {
                 Long newSnapshotId = latestSnapshotIdFromFileSystem();
                 if (snapshotId.equals(newSnapshotId)) {
@@ -279,7 +349,8 @@ public class SnapshotManager implements Serializable {
             return null;
         }
 
-        return retryEarliestSnapshot(snapshotId, stopSnapshotId, this::tryGetSnapshot);
+        return retryEarliestSnapshot(
+                snapshotId, stopSnapshotId, this::tryGetSnapshotFromFileSystem);
     }
 
     public static Snapshot retryEarliestSnapshot(
@@ -603,7 +674,7 @@ public class SnapshotManager implements Serializable {
         List<Snapshot> snapshots = new ArrayList<>();
         for (long snapshotId : snapshotIds) {
             try {
-                snapshots.add(tryGetSnapshot(snapshotId));
+                snapshots.add(tryGetSnapshotFromFileSystem(snapshotId));
             } catch (FileNotFoundException ignored) {
             }
         }

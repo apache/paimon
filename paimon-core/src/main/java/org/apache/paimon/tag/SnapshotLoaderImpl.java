@@ -57,6 +57,17 @@ public class SnapshotLoaderImpl implements SnapshotLoader {
     }
 
     @Override
+    public Optional<Snapshot> load(String version) throws IOException {
+        try (Catalog catalog = catalogLoader.load()) {
+            return catalog.loadSnapshot(identifier, version);
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
     public void rollback(Instant instant) throws IOException {
         try (Catalog catalog = catalogLoader.load()) {
             catalog.rollbackTo(identifier, uuid, instant, null);

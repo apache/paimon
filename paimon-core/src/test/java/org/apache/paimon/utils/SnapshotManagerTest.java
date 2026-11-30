@@ -44,6 +44,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicReference;
@@ -150,6 +151,80 @@ public class SnapshotManagerTest {
             assertThat(snapshotManager.snapshotPath(i))
                     .isEqualTo(new Path(tempDir.toString() + "/snapshot/snapshot-" + i));
         }
+    }
+
+    @Test
+    public void testSnapshotLoadsByIdFromCatalog() throws IOException {
+        SnapshotLoader loader = Mockito.mock(SnapshotLoader.class);
+        Mockito.when(loader.load("1")).thenReturn(Optional.of(createSnapshotWithMillis(1, 1000)));
+        SnapshotManager snapshotManager = newSnapshotManagerWithLoader(loader);
+
+        // no snapshot file on disk: only the catalog can answer
+        assertThat(snapshotManager.snapshot(1).id()).isEqualTo(1);
+        assertThat(snapshotManager.tryGetSnapshot(1).id()).isEqualTo(1);
+    }
+
+    @Test
+    public void testTryGetSnapshotRechecksCatalogAfterFileMiss() throws IOException {
+        SnapshotLoader loader = Mockito.mock(SnapshotLoader.class);
+        Mockito.when(loader.load("2"))
+                .thenReturn(Optional.empty())
+                .thenReturn(Optional.of(createSnapshotWithMillis(2, 2000)));
+        SnapshotManager snapshotManager = newSnapshotManagerWithLoader(loader);
+
+        assertThat(snapshotManager.tryGetSnapshot(2).id()).isEqualTo(2);
+    }
+
+    @Test
+    public void testSnapshotFallsBackToFileSystemWhenCatalogMisses() throws IOException {
+        SnapshotLoader loader = Mockito.mock(SnapshotLoader.class);
+        Mockito.when(loader.load("1")).thenReturn(Optional.empty());
+        SnapshotManager snapshotManager = newSnapshotManagerWithLoader(loader);
+        snapshotManager
+                .fileIO()
+                .tryToWriteAtomic(
+                        snapshotManager.snapshotPath(1),
+                        createSnapshotWithMillis(1, 1000).toJson());
+
+        assertThat(snapshotManager.snapshot(1).id()).isEqualTo(1);
+        assertThat(snapshotManager.tryGetSnapshot(1).id()).isEqualTo(1);
+    }
+
+    @Test
+    public void testSnapshotFallsBackToFileSystemOnCatalogError() throws IOException {
+        SnapshotLoader loader = Mockito.mock(SnapshotLoader.class);
+        Mockito.when(loader.load("1")).thenThrow(new IOException("catalog unavailable"));
+        SnapshotManager snapshotManager = newSnapshotManagerWithLoader(loader);
+        snapshotManager
+                .fileIO()
+                .tryToWriteAtomic(
+                        snapshotManager.snapshotPath(1),
+                        createSnapshotWithMillis(1, 1000).toJson());
+
+        assertThat(snapshotManager.snapshot(1).id()).isEqualTo(1);
+    }
+
+    @Test
+    public void testSnapshotRejectsCatalogSnapshotWithWrongId() throws IOException {
+        SnapshotLoader loader = Mockito.mock(SnapshotLoader.class);
+        Mockito.when(loader.load("1")).thenReturn(Optional.of(createSnapshotWithMillis(2, 2000)));
+        SnapshotManager snapshotManager = newSnapshotManagerWithLoader(loader);
+        snapshotManager
+                .fileIO()
+                .tryToWriteAtomic(
+                        snapshotManager.snapshotPath(1),
+                        createSnapshotWithMillis(1, 1000).toJson());
+
+        assertThat(snapshotManager.snapshot(1).id()).isEqualTo(1);
+    }
+
+    private SnapshotManager newSnapshotManagerWithLoader(SnapshotLoader loader) {
+        return new SnapshotManager(
+                LocalFileIO.create(),
+                new Path(tempDir.toString()),
+                DEFAULT_MAIN_BRANCH,
+                loader,
+                null);
     }
 
     @Test
