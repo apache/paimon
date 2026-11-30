@@ -22,17 +22,20 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexRefreshPlanner;
 import org.apache.paimon.globalindex.ScanResult;
+import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RangeHelper;
 import org.apache.paimon.utils.RowRangeIndex;
 
 import javax.annotation.Nullable;
@@ -40,15 +43,18 @@ import javax.annotation.Nullable;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.currentIndexEntries;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.indexesWithIncompatibleSchema;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.rowRangesToBuild;
 import static org.apache.paimon.types.VectorType.isVectorStoreFile;
+import static org.apache.paimon.utils.DataEvolutionUtils.retrieveAnchorFile;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Scanner for sorted global indexes. */
@@ -154,13 +160,49 @@ public class SortedGlobalIndexScanner implements Serializable {
         if (rangesToBuild.isEmpty()) {
             return Optional.empty();
         }
-        snapshotReader = snapshotReader.withRowRanges(rangesToBuild);
+        List<DataSplit> splits = snapshotReader.withRowRanges(rangesToBuild).read().dataSplits();
+        // Skip empty gaps only when there are no existing index entries to replace.
+        if (deletedIndexEntries.isEmpty()
+                && !splits.isEmpty()
+                && splits.stream().noneMatch(SortedGlobalIndexScanner::hasPotentiallyLiveRows)) {
+            return Optional.empty();
+        }
         return Optional.of(
                 new ScanResult<>(
                         snapshot.id(),
                         RowRangeIndex.create(rangesToBuild),
-                        snapshotReader.read().dataSplits(),
+                        splits,
                         new ArrayList<>(deletedIndexEntries)));
+    }
+
+    private static boolean hasPotentiallyLiveRows(DataSplit split) {
+        List<DeletionFile> deletionFiles = split.deletionFiles().orElse(null);
+        if (deletionFiles == null) {
+            return true;
+        }
+
+        List<DataFileMeta> files = split.dataFiles();
+        Set<String> fullyDeletedFiles = new HashSet<>();
+        for (int i = 0; i < files.size(); i++) {
+            DataFileMeta file = files.get(i);
+            DeletionFile deletion = deletionFiles.get(i);
+            if (deletion != null && Long.valueOf(file.rowCount()).equals(deletion.cardinality())) {
+                fullyDeletedFiles.add(file.fileName());
+            }
+        }
+        if (fullyDeletedFiles.isEmpty()) {
+            return true;
+        }
+
+        // Partial-column files share the deletion vector of their row-ID group's anchor.
+        RangeHelper<DataFileMeta> ranges = new RangeHelper<>(DataFileMeta::nonNullRowIdRange);
+        for (List<DataFileMeta> group : ranges.mergeOverlappingRanges(files)) {
+            DataFileMeta anchor = retrieveAnchorFile(group, Function.identity());
+            if (!fullyDeletedFiles.contains(anchor.fileName()) || !ranges.areAllRangesSame(group)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean detectDataFileChange() {
