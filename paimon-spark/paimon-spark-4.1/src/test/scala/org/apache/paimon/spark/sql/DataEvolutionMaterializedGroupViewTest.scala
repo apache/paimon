@@ -124,7 +124,7 @@ class DataEvolutionMaterializedGroupViewTest extends PaimonSparkTestBase {
         .fileName()
 
       sql("UPDATE events SET g = NULL WHERE id = 3")
-      val moved = withUnavailableFile(source, unrelated) {
+      val moved = withUnreadableFile(source, unrelated) {
         sql("REFRESH MATERIALIZED VIEW group_mv")
         checkProgress()
       }
@@ -134,7 +134,7 @@ class DataEvolutionMaterializedGroupViewTest extends PaimonSparkTestBase {
       checkResult(query)
 
       sql("UPDATE events SET marker = 0 WHERE id = 3")
-      withUnavailableFile(source, unrelated) {
+      withUnreadableFile(source, unrelated) {
         sql("REFRESH MATERIALIZED VIEW group_mv")
       }
       val filtered = checkProgress()
@@ -171,6 +171,23 @@ class DataEvolutionMaterializedGroupViewTest extends PaimonSparkTestBase {
     }
   }
 
+  test("track the physical column behind Spark's read-side CHAR projection") {
+    withTable("events", "group_mv") {
+      createEvents("CHAR(4)")
+      sql("""INSERT INTO events VALUES (1, 7, 'a', true, 1, 0), (2, 7, 'a', true, 1, 0),
+            |(3, 9, 'z', true, 1, 0)""".stripMargin)
+      val query = "SELECT g, COUNT(DISTINCT v) AS n, MIN(v) AS smallest FROM events GROUP BY g"
+      val initial = createAndCheck(query)
+      checkAnswer(sql("SELECT * FROM group_mv"), Seq(Row(7, 1L, "a   "), Row(9, 1L, "z   ")))
+      val stableId = groupRowIds(9)
+
+      sql("UPDATE events SET v = 'bc' WHERE id = 2")
+      refreshAndCheck(query, initial, 1)
+      checkAnswer(sql("SELECT * FROM group_mv"), Seq(Row(7, 2L, "a   "), Row(9, 1L, "z   ")))
+      assert(groupRowIds(9) == stableId)
+    }
+  }
+
   test("rebuild when floating-point aggregates cannot reproduce previous results exactly") {
     withTable("events", "group_mv") {
       createEvents("DOUBLE")
@@ -178,10 +195,19 @@ class DataEvolutionMaterializedGroupViewTest extends PaimonSparkTestBase {
       val query = "SELECT g, SUM(v) AS total, AVG(v) AS mean FROM events GROUP BY g"
       val initial = createAndCheck(query)
       val stableId = groupRowIds(9)
-      sql("INSERT INTO events VALUES (3, 7, 2.5, true, 1, 0)")
-      sql("REFRESH MATERIALIZED VIEW group_mv")
+      sql("UPDATE events SET unrelated = 12 WHERE id = 1")
+      val progressOnly = refreshAndCheck(query, initial, 0)
+      assert(groupRowIds(9) == stableId)
+
+      val source = table("events")
+      val oldDataFile = source.store().newScan().plan().files().get(0).file().fileName()
+      sql("""INSERT OVERWRITE TABLE events VALUES (1, 7, 1.25, true, 1, 0),
+            |(2, 9, 9.5, true, 1, 0), (3, 7, 2.5, true, 1, 0)""".stripMargin)
+      withUnreadableFile(source, oldDataFile, corrupt = true) {
+        sql("REFRESH MATERIALIZED VIEW group_mv")
+      }
       checkResult(query)
-      assert(checkProgress().id() == initial.id() + 1)
+      assert(checkProgress().id() == progressOnly.id() + 1)
       assert(groupRowIds(9) != stableId)
     }
   }
@@ -259,12 +285,18 @@ class DataEvolutionMaterializedGroupViewTest extends PaimonSparkTestBase {
     finally rows.close()
   }
 
-  private def withUnavailableFile[T](table: FileStoreTable, name: String)(read: => T): T = {
+  private def withUnreadableFile[T](table: FileStoreTable, name: String, corrupt: Boolean = false)(
+      read: => T): T = {
     val io = table.fileIO()
     val original = io.listFiles(table.location(), true).find(_.getPath.getName == name).get.getPath
     val saved = new Path(table.location(), "unrelated-data-backup")
     assert(io.rename(original, saved))
-    try read
-    finally assert(io.rename(saved, original))
+    try {
+      if (corrupt) io.newOutputStream(original, false).close()
+      read
+    } finally {
+      if (corrupt) io.deleteQuietly(original)
+      assert(io.rename(saved, original))
+    }
   }
 }

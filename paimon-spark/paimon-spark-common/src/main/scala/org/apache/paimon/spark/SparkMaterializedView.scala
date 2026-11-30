@@ -214,11 +214,11 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       case Seq(key: AttributeReference) if supportsNativeComparison(key.dataType) => key
       case _ => throw new IllegalArgumentException(GroupRequirement)
     }
-    val (filters, relation, table) = aggregate.child match {
-      case PhysicalOperation(_, predicates, source: DataSourceV2Relation)
+    val (projects, filters, relation, table) = aggregate.child match {
+      case PhysicalOperation(projects, predicates, source: DataSourceV2Relation)
           if matchesSource(source, sourceName, resolver) && source.outputSet.contains(key) =>
         source.table match {
-          case SparkTable(table: FileStoreTable) => (predicates, source, table)
+          case SparkTable(table: FileStoreTable) => (projects, predicates, source, table)
           case _ => throw new IllegalArgumentException(GroupRequirement)
         }
       case _ => throw new IllegalArgumentException(GroupRequirement)
@@ -236,13 +236,19 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     )
     val maxReplayRows =
       aggregates.map(expression => groupReplayRows(expression.aggregateFunction)).min
-    val references = (aggregate.aggregateExpressions ++ filters :+ key)
+    val aggregateReferences = (aggregate.aggregateExpressions :+ key)
+      .flatMap(_.references.iterator.map(_.exprId))
+      .toSet
+    // Spark can project read-side expressions, such as CHAR padding, above the physical scan.
+    val requiredProjects = projects.filter(project => aggregateReferences.contains(project.exprId))
+    val references = (requiredProjects ++ filters)
       .flatMap(_.references.iterator.map(_.exprId))
       .toSet
     val inputs = relation.output.filter(attribute => references.contains(attribute.exprId))
     val columns = inputs.map(_.name).asJava
     require(
-      inputs.size == references.size && table.rowType().getFieldNames.containsAll(columns),
+      requiredProjects.size == aggregateReferences.size &&
+        inputs.size == references.size && table.rowType().getFieldNames.containsAll(columns),
       "The materialized table definition can use only physical source columns."
     )
     requireBlobData(table, table.rowType().project(columns), "source")

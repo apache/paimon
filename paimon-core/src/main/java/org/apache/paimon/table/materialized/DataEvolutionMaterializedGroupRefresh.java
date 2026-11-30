@@ -116,19 +116,21 @@ public final class DataEvolutionMaterializedGroupRefresh {
             GroupQuery query, MaterializedSource version, @Nullable FileStoreTable after)
             throws Exception {
         try {
+            // A planned delta cannot decrease the next row ID, so the head bounds both scans.
+            Long nextRowId = version.head == null ? null : version.head.nextRowId();
+            if (maxReplayRows != Long.MAX_VALUE
+                    && (maxReplayRows == 0 || nextRowId == null || nextRowId > maxReplayRows)) {
+                // Metadata is enough to advance past changes that cannot affect the query.
+                return version.changes()
+                        .filter(List::isEmpty)
+                        .map(ignored -> Collections.emptyMap());
+            }
             Set<BinaryRow> keys = new HashSet<>();
             if (!version.collectChangedKeys(key, scanPredicate, keys, true).isPresent()) {
                 return Optional.empty();
             }
             if (keys.isEmpty()) {
                 return Optional.of(Collections.emptyMap());
-            }
-            if (maxReplayRows != Long.MAX_VALUE) {
-                // A planned delta cannot decrease the next row ID, so the head bounds both scans.
-                Long nextRowId = version.head == null ? null : version.head.nextRowId();
-                if (maxReplayRows == 0 || nextRowId == null || nextRowId > maxReplayRows) {
-                    return Optional.empty();
-                }
             }
             return query.delta(target.rowType(), version.before(), after, keys);
         } catch (Exception e) {
