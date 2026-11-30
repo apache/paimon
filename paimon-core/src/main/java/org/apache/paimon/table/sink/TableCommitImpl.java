@@ -234,6 +234,11 @@ public class TableCommitImpl implements InnerTableCommit {
         commit(identifier, commitMessages);
     }
 
+    /** Returns the last snapshot published by this committer, or {@code -1} if none is known. */
+    public long lastCommittedSnapshotId() {
+        return commit.lastCommittedSnapshotId();
+    }
+
     @Override
     public void truncateTable() {
         checkCommitted();

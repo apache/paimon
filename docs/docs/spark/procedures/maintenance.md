@@ -47,28 +47,27 @@ Compact files.
 - `options_map` (`MAP<STRING, STRING>`, optional): additional dynamic table options, including values containing commas. Options are applied in the order `options`, then `options_map`, so map entries override matching keys in `options`. Both apply only to this invocation and do not modify stored table properties. This argument is appended after `buckets` for positional calls.
 
 For ordinary bucket-unaware append tables without sorting or incremental clustering,
-`compaction.file-num-limit` limits the number of candidate files scanned per batch (default:
-100,000); it does not limit the number of files committed in one commit. Candidate files can
-accumulate across batches before they form a compaction task, and only batches that produce tasks
-are committed. `compaction.multi-batch.enabled` defaults to `false`, so a call scans only one batch.
-Set it to `true` to continue scanning the selected starting snapshot through all batches,
-including batches that produce no compaction tasks. Each batch with tasks is committed separately,
-so completed batches remain committed if a later batch fails.
+`compaction.file-num-limit` caps the number of candidate files scanned per batch at 100,000 by
+default. Candidates can accumulate across scan batches, so a commit can compact more input files
+than this limit. `compaction.multi-batch.enabled` defaults to `false`, so a call scans one batch.
+Set it to `true` to continue scanning the starting snapshot through all batches. Each batch that
+produces compaction tasks is committed separately.
+
+Multi-batch compaction is supported only for tables with filesystem-managed snapshots. For a
+version-managed catalog, a multi-batch call logs a warning and falls back to single-batch
+compaction, which keeps the same behavior as before this option existed.
 
 Appends committed after the starting snapshot are left for a later call. If another operation
 replaces a candidate file, or changes its deletion vector after a task reads it, commit conflict
-detection rejects the stale result. The call fails while keeping earlier committed batches;
-rerun the call to plan from the latest snapshot.
+detection rejects the stale result. Rerun the call to plan from the latest snapshot.
 
-When multiple batches are enabled, automatic snapshot, partition, consumer, and tag time expiration
-triggered by this call is deferred until scanning and rewriting end, including exceptional exits
-after a batch has been committed. The call triggers deferred expiration only if it can confirm at
-least one committed compaction batch, including a batch whose post-commit callback failed.
-The final expiration check follows the table's expiration policies and check intervals. A failure
-during this final cleanup may make the call report an error even when all batches succeeded;
-batches committed before the failure are not rolled back. Automatic tag creation still runs after
-each commit. Other writers or separate expiration jobs may still clean up input files or manifests
-and cause the call to fail.
+Multi-batch compaction defers its automatic snapshot, partition, consumer, and tag time expiration
+until scanning and rewriting end. The call runs deferred expiration after at least one batch
+publishes a snapshot, even if a later batch or a post-commit callback fails. Snapshot expiration
+uses the latest snapshot and the table's retention settings. If a batch or final cleanup fails,
+the call reports the error and keeps previously committed batches. Automatic tag creation runs
+after each commit. Other writers or separate expiration jobs may still clean up input files or
+manifests and cause the call to fail.
 
 ```sql
 SET spark.sql.shuffle.partitions=10; --set the compact parallelism
