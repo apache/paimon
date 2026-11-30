@@ -73,6 +73,7 @@ public class Snapshot implements Serializable {
     protected static final String FIELD_PROPERTIES = "properties";
     protected static final String FIELD_NEXT_ROW_ID = "nextRowId";
     protected static final String FIELD_OPERATION = "operation";
+    protected static final String FIELD_REFRESH_STATE = "refreshState";
 
     // version of snapshot
     @JsonProperty(FIELD_VERSION)
@@ -203,6 +204,11 @@ public class Snapshot implements Serializable {
     @Nullable
     protected final Operation operation;
 
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonProperty(FIELD_REFRESH_STATE)
+    @Nullable
+    protected final RefreshState refreshState;
+
     public Snapshot(
             long id,
             long schemaId,
@@ -250,7 +256,8 @@ public class Snapshot implements Serializable {
                 statistics,
                 properties,
                 nextRowId,
-                operation);
+                operation,
+                null);
     }
 
     @JsonCreator
@@ -279,7 +286,8 @@ public class Snapshot implements Serializable {
             @JsonProperty(FIELD_STATISTICS) @Nullable String statistics,
             @JsonProperty(FIELD_PROPERTIES) @Nullable Map<String, String> properties,
             @JsonProperty(FIELD_NEXT_ROW_ID) @Nullable Long nextRowId,
-            @JsonProperty(FIELD_OPERATION) @Nullable Operation operation) {
+            @JsonProperty(FIELD_OPERATION) @Nullable Operation operation,
+            @JsonProperty(FIELD_REFRESH_STATE) @Nullable RefreshState refreshState) {
         this.version = version;
         this.uuid = uuid;
         this.id = id;
@@ -304,6 +312,7 @@ public class Snapshot implements Serializable {
         this.properties = properties;
         this.nextRowId = nextRowId;
         this.operation = operation;
+        this.refreshState = refreshState;
     }
 
     @JsonGetter(FIELD_VERSION)
@@ -439,6 +448,44 @@ public class Snapshot implements Serializable {
         return operation;
     }
 
+    @JsonGetter(FIELD_REFRESH_STATE)
+    @Nullable
+    public RefreshState refreshState() {
+        return refreshState;
+    }
+
+    public Snapshot withRefreshState(@Nullable RefreshState state) {
+        if (Objects.equals(refreshState, state)) {
+            return this;
+        }
+        return new Snapshot(
+                version,
+                uuid,
+                id,
+                schemaId,
+                baseManifestList,
+                baseManifestListSize,
+                deltaManifestList,
+                deltaManifestListSize,
+                changelogManifestList,
+                changelogManifestListSize,
+                indexManifest,
+                commitUser,
+                writerVersion,
+                commitIdentifier,
+                commitKind,
+                timeMillis,
+                totalRecordCount,
+                deltaRecordCount,
+                changelogRecordCount,
+                watermark,
+                statistics,
+                properties,
+                nextRowId,
+                operation,
+                state);
+    }
+
     public String toJson() {
         return JsonSerdeUtil.toJson(this);
     }
@@ -469,7 +516,8 @@ public class Snapshot implements Serializable {
                 statistics,
                 properties,
                 nextRowId,
-                operation);
+                operation,
+                refreshState);
     }
 
     @Override
@@ -504,7 +552,8 @@ public class Snapshot implements Serializable {
                 && Objects.equals(statistics, that.statistics)
                 && Objects.equals(properties, that.properties)
                 && Objects.equals(nextRowId, that.nextRowId)
-                && operation == that.operation;
+                && operation == that.operation
+                && Objects.equals(refreshState, that.refreshState);
     }
 
     /** Type of changes in this snapshot. */
