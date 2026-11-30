@@ -44,7 +44,7 @@ public class BlobFormatWriter implements FileAwareFormatWriter {
     public static final byte[] MAGIC_NUMBER_BYTES = intToLittleEndian(MAGIC_NUMBER);
     public static final long NULL_LENGTH = -1L;
     public static final long PLACE_HOLDER_LENGTH = -2L;
-    public static final int DEFAULT_COPY_BUFFER_SIZE = 4 * 1024;
+    public static final int DEFAULT_COPY_BUFFER_SIZE = 256 * 1024;
 
     private final PositionOutputStream out;
     private final boolean deleteFileUponAbort;

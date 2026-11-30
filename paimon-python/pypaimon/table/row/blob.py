@@ -590,6 +590,18 @@ class OffsetInputStream(io.RawIOBase):
             return self._wrapped.read()
         return self._wrapped.read(size)
 
+    def _read_chunks(self, chunk_size):
+        """Read sequential chunks within the remaining range."""
+        remaining = None if self._length == -1 else self._length - self.tell()
+        while remaining is None or remaining > 0:
+            requested = chunk_size if remaining is None else min(chunk_size, remaining)
+            chunk = self._wrapped.read(requested)
+            if not chunk:
+                return
+            if remaining is not None:
+                remaining -= len(chunk)
+            yield chunk
+
     def seek(self, pos, whence=io.SEEK_SET):
         if whence == io.SEEK_SET:
             if pos < 0:

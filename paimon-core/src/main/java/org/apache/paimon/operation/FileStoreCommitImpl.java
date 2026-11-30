@@ -19,6 +19,7 @@
 package org.apache.paimon.operation;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.Snapshot.CommitKind;
 import org.apache.paimon.annotation.VisibleForTesting;
@@ -74,6 +75,7 @@ import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.stats.StatsFileHandler;
 import org.apache.paimon.table.BucketMode;
@@ -81,6 +83,7 @@ import org.apache.paimon.table.sink.CommitCallback;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.CommitPreCallback;
+import org.apache.paimon.tag.TagPeriodHandler;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.DataFilePathFactories;
 import org.apache.paimon.utils.ExceptionUtils;
@@ -124,7 +127,6 @@ import java.util.stream.Collectors;
 
 import static java.util.Collections.emptyList;
 import static java.util.Collections.emptyMap;
-import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
 import static org.apache.paimon.errors.ErrorMessages.DATA_EVOLUTION_ROW_ID_CONFLICT_MESSAGE;
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.manifest.ManifestEntry.nullableRecordCount;
@@ -316,6 +318,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     }
 
     @Override
+    public void setMaterializedTableRefresh(boolean enabled) {
+        conflictDetection.setMaterializedTableRefresh(enabled);
+    }
+
+    @Override
     public boolean isRangeSortConflict(RuntimeException failure) {
         return rangeSortConflict != null && rangeSortConflict == failure;
     }
@@ -332,6 +339,12 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     public FileStoreCommit withOperation(Snapshot.Operation operation) {
         this.operation = operation;
         return this;
+    }
+
+    @Nullable
+    @Override
+    public Snapshot.Operation operation() {
+        return operation;
     }
 
     @Override
@@ -377,7 +390,10 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     }
 
     @Override
-    public int commit(ManifestCommittable committable, boolean checkAppendFiles) {
+    public int commit(
+            ManifestCommittable committable,
+            boolean checkAppendFiles,
+            @Nullable RefreshState refreshState) {
         LOG.info(
                 "Ready to commit to table {}, number of commit messages: {}",
                 tableName,
@@ -399,12 +415,14 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         try {
             List<SimpleFileEntry> appendSimpleEntries =
                     SimpleFileEntry.from(changes.appendTableFiles);
-            if (!ignoreEmptyCommit
+            if (refreshState != null
+                    || !ignoreEmptyCommit
                     || !changes.appendTableFiles.isEmpty()
                     || !changes.appendChangelog.isEmpty()
                     || !changes.appendIndexFiles.isEmpty()) {
                 CommitKind commitKind = CommitKind.APPEND;
-                if (appendCommitCheckConflict) {
+                if (appendCommitCheckConflict
+                        || conflictDetection.shouldCheckAppendFiles(appendSimpleEntries)) {
                     checkAppendFiles = true;
                 }
 
@@ -440,6 +458,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 committable.identifier(),
                                 committable.watermark(),
                                 committable.properties(),
+                                refreshState,
                                 commitKind,
                                 allowRollback,
                                 checkAppendFiles,
@@ -459,6 +478,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 committable.identifier(),
                                 committable.watermark(),
                                 committable.properties(),
+                                null,
                                 CommitKind.COMPACT,
                                 false,
                                 true,
@@ -513,23 +533,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         commitMetrics.reportCommit(commitStats);
     }
 
-    private <T extends FileEntry> boolean containsFileDeletionOrDeletionVectors(
-            List<T> appendFileEntries, List<IndexManifestEntry> appendIndexFiles) {
-        for (T appendFileEntry : appendFileEntries) {
-            if (appendFileEntry.kind().equals(FileKind.DELETE)) {
-                return true;
-            }
-        }
-        for (IndexManifestEntry appendIndexFile : appendIndexFiles) {
-            if (appendIndexFile.indexFile().indexType().equals(DELETION_VECTORS_INDEX)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     @Override
-    public int overwritePartition(Map<String, String> partition, ManifestCommittable committable) {
+    public int overwritePartition(
+            Map<String, String> partition,
+            ManifestCommittable committable,
+            @Nullable RefreshState refreshState) {
         if (LOG.isDebugEnabled()) {
             LOG.debug(
                     "Ready to overwrite partition {}\nManifestCommittable: {}",
@@ -543,12 +551,15 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                     partition, partitionType, options.partitionDefaultName());
                     return PartitionPredicate.fromPredicate(partitionType, partitionPredicate);
                 },
-                committable);
+                committable,
+                refreshState);
     }
 
     @Override
     public int overwriteStaticPartitions(
-            List<BinaryRow> staticPartitions, ManifestCommittable committable) {
+            List<BinaryRow> staticPartitions,
+            ManifestCommittable committable,
+            @Nullable RefreshState refreshState) {
         checkArgument(!staticPartitions.isEmpty(), "Partitions list cannot be empty.");
         if (LOG.isDebugEnabled()) {
             LOG.debug(
@@ -558,11 +569,14 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         }
         return overwritePartition(
                 () -> PartitionPredicate.fromMultiple(partitionType, staticPartitions),
-                committable);
+                committable,
+                refreshState);
     }
 
     private int overwritePartition(
-            Supplier<PartitionPredicate> staticPartitionFilter, ManifestCommittable committable) {
+            Supplier<PartitionPredicate> staticPartitionFilter,
+            ManifestCommittable committable,
+            @Nullable RefreshState refreshState) {
         LOG.info(
                 "Ready to overwrite to table {}, number of commit messages: {}",
                 tableName,
@@ -575,6 +589,12 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         Map<Pair<BinaryRow, Integer>, Long> compactionBaselines =
                 prepareConflictChecks(committable.fileCommittables());
         ManifestEntryChanges changes = collectChanges(committable.fileCommittables());
+        boolean dynamicOverwrite =
+                partitionType.getFieldCount() > 0 && options.dynamicPartitionOverwrite();
+        if (refreshState != null && dynamicOverwrite && changes.appendTableFiles.isEmpty()) {
+            // No partitions are selected for overwrite. Publish progress through the append path.
+            return commit(committable, false, refreshState);
+        }
         if (!changes.appendChangelog.isEmpty() || !changes.compactChangelog.isEmpty()) {
             StringBuilder warnMessage =
                     new StringBuilder(
@@ -595,7 +615,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             boolean skipOverwrite = false;
             // partition filter is built from static or dynamic partitions
             PartitionPredicate partitionFilter = null;
-            if (partitionType.getFieldCount() > 0 && options.dynamicPartitionOverwrite()) {
+            if (dynamicOverwrite) {
                 if (changes.appendTableFiles.isEmpty()) {
                     // in dynamic mode, if there is no changes to commit, no data will be deleted
                     skipOverwrite = true;
@@ -638,7 +658,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 changes.appendIndexFiles,
                                 committable.identifier(),
                                 committable.watermark(),
-                                committable.properties());
+                                committable.properties(),
+                                refreshState);
                 generatedSnapshot += 1;
             }
 
@@ -656,6 +677,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 committable.identifier(),
                                 committable.watermark(),
                                 committable.properties(),
+                                null,
                                 CommitKind.COMPACT,
                                 false,
                                 true,
@@ -767,13 +789,19 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     @Override
     public void dropPartitions(PartitionPredicate partitionFilter, long commitIdentifier) {
         tryOverwritePartition(
-                partitionFilter, emptyList(), emptyList(), commitIdentifier, null, new HashMap<>());
+                partitionFilter,
+                emptyList(),
+                emptyList(),
+                commitIdentifier,
+                null,
+                new HashMap<>(),
+                null);
     }
 
     @Override
     public void truncateTable(long commitIdentifier) {
         tryOverwritePartition(
-                null, emptyList(), emptyList(), commitIdentifier, null, new HashMap<>());
+                null, emptyList(), emptyList(), commitIdentifier, null, new HashMap<>(), null);
     }
 
     @Override
@@ -898,6 +926,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 commitIdentifier,
                 null,
                 Collections.emptyMap(),
+                null,
                 CommitKind.ANALYZE,
                 false,
                 false,
@@ -1165,6 +1194,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             long identifier,
             @Nullable Long watermark,
             Map<String, String> properties,
+            @Nullable RefreshState refreshState,
             CommitKind commitKind,
             boolean allowRollback,
             boolean detectConflicts,
@@ -1183,6 +1213,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 identifier,
                                 watermark,
                                 properties,
+                                refreshState,
                                 commitKind,
                                 allowRollback,
                                 snapshotManager::latestSnapshot,
@@ -1209,6 +1240,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         String.format(
                                 "Commit failed for table %s after %s millis with %s retries, there maybe exist commit conflicts between multiple jobs.",
                                 tableName, options.commitTimeout(), retryCount);
+                if (refreshState != null
+                        && retryResult == null
+                        && failure instanceof Lock.AcquisitionException) {
+                    throw new CommitLockAcquisitionException(message, failure, commitUser);
+                }
                 throw new RuntimeException(message, failure);
             }
 
@@ -1280,7 +1316,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             List<IndexManifestEntry> indexFiles,
             long identifier,
             @Nullable Long watermark,
-            Map<String, String> properties) {
+            Map<String, String> properties,
+            @Nullable RefreshState refreshState) {
         return tryCommit(
                 scanner.overwriteChangesProvider(
                         options.bucket(), changes, indexFiles, partitionFilter),
@@ -1288,6 +1325,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 identifier,
                 watermark,
                 properties,
+                refreshState,
                 CommitKind.OVERWRITE,
                 false,
                 true,
@@ -1327,6 +1365,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         identifier,
                         watermark,
                         properties,
+                        null,
                         commitKind,
                         allowRollback,
                         () -> latestSnapshot,
@@ -1343,6 +1382,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             long identifier,
             @Nullable Long watermark,
             Map<String, String> properties,
+            @Nullable RefreshState refreshState,
             CommitKind commitKind,
             boolean allowRollback,
             Supplier<Snapshot> latestSnapshotSupplier,
@@ -1359,6 +1399,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                     identifier,
                                     watermark,
                                     properties,
+                                    refreshState,
                                     commitKind,
                                     allowRollback,
                                     latestSnapshotSupplier.get(),
@@ -1381,6 +1422,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             long identifier,
             @Nullable Long watermark,
             Map<String, String> properties,
+            @Nullable RefreshState refreshState,
             CommitKind commitKind,
             boolean allowRollback,
             @Nullable Snapshot latestSnapshot,
@@ -1562,6 +1604,19 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     latestSnapshot, deltaFiles, indexFiles, commitKind);
         }
 
+        TableSchema latestSchema =
+                schemaManager.latestOrThrow("Cannot get latest schema for table " + tableName);
+        Long currentWatermark = latestSnapshot == null ? null : latestSnapshot.watermark();
+        if (watermark != null && (currentWatermark == null || watermark > currentWatermark)) {
+            TagPeriodHandler.validateWatermark(options, watermark);
+            // A separate tag maintainer uses the persisted options, even with writer overrides.
+            if (latestSchema.options().containsKey(CoreOptions.TAG_AUTOMATIC_CREATION.key())) {
+                TagPeriodHandler.validateWatermark(
+                        CoreOptions.fromMap(latestSchema.options()), watermark);
+            }
+            currentWatermark = watermark;
+        }
+
         Snapshot newSnapshot;
         Pair<String, Long> baseManifestList = null;
         Pair<String, Long> deltaManifestList = null;
@@ -1575,18 +1630,10 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         long nextRowIdStart = firstRowIdStart;
         try {
             long previousTotalRecordCount = 0L;
-            Long currentWatermark = watermark;
             if (latestSnapshot != null) {
                 previousTotalRecordCount = latestSnapshot.totalRecordCount();
                 // read all previous manifest files
                 mergeBeforeManifests = manifestList.readDataManifests(latestSnapshot);
-                Long latestWatermark = latestSnapshot.watermark();
-                if (latestWatermark != null) {
-                    currentWatermark =
-                            currentWatermark == null
-                                    ? latestWatermark
-                                    : Math.max(currentWatermark, latestWatermark);
-                }
                 oldIndexManifest = latestSnapshot.indexManifest();
             }
 
@@ -1658,10 +1705,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             indexManifest =
                     indexManifestFile.writeIndexFiles(oldIndexManifest, indexFiles, bucketMode);
 
-            long latestSchemaId =
-                    schemaManager
-                            .latestOrThrow("Cannot get latest schema for table " + tableName)
-                            .id();
+            long latestSchemaId = latestSchema.id();
 
             // write new stats or inherit from the previous snapshot
             String statsFileName = null;
@@ -1690,6 +1734,15 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 properties, latestMaxSequenceNumber, deltaFiles);
             }
 
+            // An overwrite can change the rows through deletion vectors alone.
+            if (refreshState == null
+                    && latestSnapshot != null
+                    && !resetSnapshotStateForRtas
+                    && commitKind != CommitKind.OVERWRITE
+                    && (commitKind == CommitKind.COMPACT || deltaFiles.isEmpty())) {
+                refreshState = latestSnapshot.refreshState();
+            }
+
             // prepare snapshot file
             newSnapshot =
                     new Snapshot(
@@ -1715,7 +1768,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                             // if empty properties, just set to null
                             properties.isEmpty() ? null : properties,
                             nextRowIdStart,
-                            operation);
+                            operation,
+                            refreshState);
         } catch (Throwable e) {
             // fails when preparing for commit, we should clean up
             commitCleaner.cleanUpReuseTmpManifests(
@@ -1877,6 +1931,26 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             @Nullable String indexManifest,
             @Nullable Long nextRowId,
             @Nullable Map<String, String> properties) {
+        return replaceManifestList(
+                latest,
+                totalRecordCount,
+                baseManifestList,
+                deltaManifestList,
+                indexManifest,
+                nextRowId,
+                properties,
+                latest.refreshState());
+    }
+
+    boolean replaceManifestList(
+            Snapshot latest,
+            long totalRecordCount,
+            Pair<String, Long> baseManifestList,
+            Pair<String, Long> deltaManifestList,
+            @Nullable String indexManifest,
+            @Nullable Long nextRowId,
+            @Nullable Map<String, String> properties,
+            @Nullable RefreshState refreshState) {
         return runWithLock(
                 () ->
                         replaceManifestListOnceWithoutLock(
@@ -1886,7 +1960,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 deltaManifestList,
                                 indexManifest,
                                 nextRowId,
-                                properties),
+                                properties,
+                                refreshState),
                 AcquireMode.REQUIRED);
     }
 
@@ -1897,7 +1972,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             Pair<String, Long> deltaManifestList,
             @Nullable String indexManifest,
             @Nullable Long nextRowId,
-            @Nullable Map<String, String> properties) {
+            @Nullable Map<String, String> properties,
+            @Nullable RefreshState refreshState) {
         Snapshot head = snapshotManager.latestSnapshot();
         if (head == null || !head.equals(latest)) {
             return false;
@@ -1926,7 +2002,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         // if empty properties, just set to null
                         properties == null || properties.isEmpty() ? null : properties,
                         nextRowId,
-                        null);
+                        null,
+                        refreshState);
 
         return commitSnapshotImpl(latest, newSnapshot, emptyList());
     }
@@ -2026,6 +2103,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         targetSnapshot.statistics(),
                         targetSnapshot.properties(),
                         nextRowId,
+                        null,
                         null);
 
         // The rollback is an overwrite from the previous latest to the target, so the base files,
@@ -2184,7 +2262,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         latestSnapshot.statistics(),
                         latestSnapshot.properties(),
                         latestSnapshot.nextRowId(),
-                        null);
+                        null,
+                        latestSnapshot.refreshState());
 
         return commitSnapshotImpl(latestSnapshot, newSnapshot, emptyList());
     }

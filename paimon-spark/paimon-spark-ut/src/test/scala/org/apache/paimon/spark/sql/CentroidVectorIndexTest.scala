@@ -18,13 +18,15 @@
 
 package org.apache.paimon.spark.sql
 
+import org.apache.paimon.Snapshot
 import org.apache.paimon.append.dataevolution.DataEvolutionRowIdReassigner
 import org.apache.paimon.globalindex.{CentroidIndexFile, CentroidIndexMeta}
-import org.apache.paimon.index.IndexFileMeta
+import org.apache.paimon.index.{DataEvolutionIndexSourceMeta, IndexFileMeta}
 import org.apache.paimon.manifest.ManifestCommittable
 import org.apache.paimon.predicate.PredicateBuilder
 import org.apache.paimon.spark.PaimonSparkTestBase
-import org.apache.paimon.spark.globalindex.CentroidBitmapFieldAppender
+import org.apache.paimon.spark.globalindex.{CentroidBitmapFieldAppender, CentroidBitmapFields}
+import org.apache.paimon.spark.utils.SparkProcedureUtils
 import org.apache.paimon.table.sink.CommitCallback
 import org.apache.paimon.table.source.{RawVectorSearchSplit, VectorSearchBuilderImpl}
 import org.apache.paimon.vector.index.VectorTrainingModelIO
@@ -402,6 +404,194 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
     }
   }
 
+  test("drop_global_index_fields removes only the selected centroid Bitmaps") {
+    withTable("T") {
+      runSql(
+        """CREATE TABLE T (id INT, v ARRAY<FLOAT>, tenant STRING, region STRING, p INT)
+          |PARTITIONED BY (p) TBLPROPERTIES (
+          |'bucket'='-1', 'row-tracking.enabled'='true', 'data-evolution.enabled'='true',
+          |'write-only'='true', 'vector-index.post-filter.candidates-factor'='1')""".stripMargin)
+      runSql("""INSERT INTO T VALUES
+               |(10, array(0.0f, 0.0f), 'bulk', 'us', 1),
+               |(11, array(10.0f, 0.0f), 'rare', 'apac', 1)""".stripMargin)
+      runSql("INSERT INTO T VALUES (1, array(0.0f, 0.0f), 'rare', 'apac', 0)")
+      runSql("INSERT INTO T VALUES (12, NULL, 'rare', 'apac', 1)")
+      runSql(
+        """CALL sys.create_global_index(table=>'test.T', index_column=>'v',
+          |index_type=>'ivf-flat', extra_fields=>'{"tenant":"bitmap","region":"bitmap"}',
+          |options=>'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=l2,ivf-flat.centroid.nlist=1,ivf-flat.nlist=1')""".stripMargin)
+      runSql("ALTER TABLE T ADD COLUMNS (note STRING)")
+      runSql("INSERT INTO T VALUES (2, NULL, 'rare', 'apac', 0, NULL)")
+      runSql("CALL sys.expire_snapshots(table=>'test.T', retain_min=>1, retain_max=>1)")
+
+      val table = loadTable("T")
+      val snapshots = table.snapshotManager()
+      val handler = table.store().newIndexFileHandler()
+      val paths = table.store().pathFactory().globalIndexFileFactory()
+      val tenantId = table.rowType().getField("tenant").id()
+      val regionId = table.rowType().getField("region").id()
+      def filesByPartition(snapshot: Snapshot): Map[Int, Set[IndexFileMeta]] =
+        handler.scan(snapshot, "ivf-flat").asScala.groupBy(_.partition().getInt(0)).map {
+          case (partition, entries) => partition -> entries.map(_.indexFile()).toSet
+        }
+
+      def dryRunDrop(column: String): Long =
+        runSql(s"""CALL sys.drop_global_index(table=>'test.T', index_column=>'$column',
+                  |index_type=>'ivf-flat', partitions=>'p=1', dry_run=>true)""".stripMargin).head
+          .getLong(1)
+
+      def nearest(predicate: String): Seq[Int] =
+        runSql(s"""SELECT id FROM vector_search('T','v',array(0.0f,0.0f),1,
+                  |map('centroid.nprobe','1','ivf.nprobe','1'))
+                  |WHERE p = 1 AND $predicate""".stripMargin).map(_.getInt(0))
+
+      val beforeSnapshot = snapshots.latestSnapshot()
+      val before = filesByPartition(beforeSnapshot)
+      val removed = before(1).filter {
+        file =>
+          CentroidIndexMeta.isScalarIndex(file) &&
+          CentroidIndexMeta.file(file, paths).asInstanceOf[CentroidIndexFile].fieldId() == regionId
+      }
+      assert(removed.size == 1)
+      assert(before(1).exists(CentroidIndexMeta.isEmptyRouter))
+      val originalSource = DataEvolutionIndexSourceMeta.fromIndexFile(removed.head)
+      assert(!snapshots.snapshotExists(originalSource.scanSnapshotId() + 1))
+      assert(originalSource.sourceSchemaId() != table.schema().id())
+      assert(dryRunDrop("v") == before(1).size)
+      assert(dryRunDrop("region") == 0)
+      assert(nearest("region = 'apac'") == Seq(11))
+
+      val drop =
+        """CALL sys.drop_global_index_fields(table=>'test.T', index_column=>'v',
+          |index_type=>'ivf-flat', extra_fields=>'{"region":"bitmap"}', partitions=>'p=1')""".stripMargin
+      assert(runSql(drop).head.getBoolean(0))
+      val afterSnapshot = snapshots.latestSnapshot()
+      val after = filesByPartition(afterSnapshot)
+      assert(afterSnapshot.id() == beforeSnapshot.id() + 1)
+      assert(after(0) == before(0))
+      assert(after(1).map(paths.toPath) == (before(1) -- removed).map(paths.toPath))
+      assert(after(1).forall(_.globalIndexMeta().extraFieldIds().toSeq == Seq(tenantId)))
+      assert(after(1).exists(CentroidIndexMeta.isEmptyRouter))
+      assert(after(1).forall {
+        file =>
+          val source = DataEvolutionIndexSourceMeta.fromIndexFile(file)
+          source.scanSnapshotId() == beforeSnapshot.id() &&
+          source.sourceSchemaId() == originalSource.sourceSchemaId()
+      })
+      assert(filesByPartition(beforeSnapshot) == before)
+      assert(removed.forall(file => table.fileIO().exists(paths.toPath(file))))
+      assert(nearest("region = 'apac'").isEmpty)
+      assert(nearest("tenant = 'rare' AND region = 'apac'").isEmpty)
+      assert(nearest("tenant = 'rare'") == Seq(11))
+      assert(runSql(drop).head.getBoolean(0))
+      assert(snapshots.latestSnapshot().id() == afterSnapshot.id())
+
+      runSql("UPDATE T SET region = 'emea' WHERE p = 1 AND id = 11")
+      assert(filesByPartition(snapshots.latestSnapshot()) == after)
+      runSql(
+        """CALL sys.add_global_index_fields(table=>'test.T', index_column=>'v',
+          |index_type=>'ivf-flat', extra_fields=>'{"region":"bitmap"}', partitions=>'p=1')""".stripMargin)
+      assert(nearest("region = 'emea'") == Seq(11))
+    }
+  }
+
+  test("drop_global_index_fields rejects a last field or a stale generation") {
+    withTable("T") {
+      runSql(
+        """CREATE TABLE T (v ARRAY<FLOAT>, tenant STRING, region STRING, tier INT, p INT)
+          |PARTITIONED BY (p) TBLPROPERTIES (
+          |'bucket'='-1', 'row-tracking.enabled'='true', 'data-evolution.enabled'='true')""".stripMargin)
+      runSql("""INSERT INTO T VALUES
+               |(array(0.0f, 0.0f), 'a', 'us', 1, 0),
+               |(array(1.0f, 0.0f), 'b', 'us', 2, 1)""".stripMargin)
+      def build(partition: Int, fields: String): Unit = {
+        runSql(
+          s"""CALL sys.create_global_index(table=>'test.T', index_column=>'v',
+             |index_type=>'ivf-flat', partitions=>'p=$partition', extra_fields=>'$fields',
+             |options=>'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.centroid.nlist=1,ivf-flat.nlist=1')""".stripMargin)
+      }
+      build(0, """{"tenant":"bitmap","region":"bitmap"}""")
+      build(1, """{"region":"bitmap"}""")
+
+      val table = loadTable("T")
+      val snapshots = table.snapshotManager()
+      val handler = table.store().newIndexFileHandler()
+      val before = snapshots.latestSnapshot()
+      val drop = """CALL sys.drop_global_index_fields(table=>'test.T', index_column=>'v',
+                   |index_type=>'ivf-flat', extra_fields=>'{"region":"bitmap"}'""".stripMargin
+      val last = intercept[Exception](runSql(s"$drop)"))
+      assert(Iterator.iterate[Throwable](last)(_.getCause).takeWhile(_ != null).exists {
+        e => Option(e.getMessage).exists(_.contains("At least one Bitmap field must remain"))
+      })
+      assert(snapshots.latestSnapshot().id() == before.id())
+
+      val partition = SparkProcedureUtils.convertPartitionsToPartitionPredicate("p=0", table, spark)
+      val rowType = table.rowType()
+      val stale = CentroidBitmapFields.drop(
+        table,
+        "ivf-flat",
+        rowType.getField("v"),
+        Seq(rowType.getField("region")).asJava,
+        partition)
+      runSql(
+        """CALL sys.add_global_index_fields(table=>'test.T', index_column=>'v',
+          |index_type=>'ivf-flat', extra_fields=>'{"tier":"bitmap"}', partitions=>'p=0')""".stripMargin)
+      val added = snapshots.latestSnapshot()
+      val files = handler.scan(added, "ivf-flat").asScala.map(_.indexFile()).toSet
+      val commit = table.newCommit("stale-bitmap-drop")
+      try {
+        val conflict = intercept[Exception](commit.commit(stale))
+        assert(Iterator.iterate[Throwable](conflict)(_.getCause).takeWhile(_ != null).exists {
+          e => Option(e.getMessage).exists(_.contains("metadata does not match the current entry"))
+        })
+      } finally {
+        commit.close()
+      }
+      assert(snapshots.latestSnapshot().id() == added.id())
+      val paths = table.store().pathFactory().globalIndexFileFactory()
+      assert(files.forall(file => table.fileIO().exists(paths.toPath(file))))
+      assert(runSql(s"$drop, partitions=>'p=0')").head.getBoolean(0))
+      val remainingIds = Seq("tenant", "tier").map(rowType.getField(_).id())
+      val remaining = handler
+        .scan(snapshots.latestSnapshot(), "ivf-flat")
+        .asScala
+        .filter(_.partition().getInt(0) == 0)
+      assert(remaining.nonEmpty)
+      assert(
+        remaining.forall(_.indexFile().globalIndexMeta().extraFieldIds().toSeq == remainingIds))
+    }
+  }
+
+  test("drop_global_index_fields rejects a retained Bitmap for a dropped column") {
+    withTable("T") {
+      runSql(
+        """CREATE TABLE T (v ARRAY<FLOAT>, tenant STRING, region STRING) TBLPROPERTIES (
+          |'bucket'='-1', 'row-tracking.enabled'='true', 'data-evolution.enabled'='true')""".stripMargin)
+      runSql("INSERT INTO T VALUES (array(0.0f, 0.0f), 'tenant', 'us')")
+      runSql(
+        """CALL sys.create_global_index(table=>'test.T', index_column=>'v', index_type=>'ivf-flat',
+          |extra_fields=>'{"tenant":"bitmap","region":"bitmap"}',
+          |options=>'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.centroid.nlist=1')""".stripMargin)
+      val tenantId = loadTable("T").rowType().getField("tenant").id()
+      runSql("ALTER TABLE T DROP COLUMN tenant")
+
+      val table = loadTable("T")
+      assert(!table.rowType().containsField(tenantId))
+      val snapshots = table.snapshotManager()
+      val before = snapshots.latestSnapshot().id()
+      val failure = intercept[Exception] {
+        runSql("""CALL sys.drop_global_index_fields(table=>'test.T', index_column=>'v',
+                 |index_type=>'ivf-flat', extra_fields=>'{"region":"bitmap"}')""".stripMargin)
+      }
+      val message =
+        s"Retained Bitmap field ID $tenantId is missing from the table schema. Rebuild the centroid index."
+      assert(Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).exists {
+        e => Option(e.getMessage).contains(message)
+      })
+      assert(snapshots.latestSnapshot().id() == before)
+    }
+  }
+
   test("add_global_index_fields rejects an existing Bitmap whose field type changed") {
     withTable("T") {
       spark.sql(
@@ -576,6 +766,134 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
           assert(nearest("status LIKE 'priv%' OR tenant_id = 42") == Seq(0))
         }
       }
+    }
+  }
+
+  test("centroid shard bitmaps apply negated predicates before top K") {
+    withTable("T") {
+      spark.sql("""CREATE TABLE T (id INT, v ARRAY<FLOAT>, status STRING, p INT)
+                  |PARTITIONED BY (p) TBLPROPERTIES (
+                  |'bucket'='-1', 'row-tracking.enabled'='true', 'data-evolution.enabled'='true',
+                  |'global-index.thread-num'='1')""".stripMargin)
+
+      // In each shard, the deleted rows fill the default post-filter window for top K = 1.
+      val deletedRows = for (p <- 0 to 1; i <- 0 until 12) yield {
+        s"(${p * 100 + i}, array($i.0f, 0.0f), 'deleted', $p)"
+      }
+      val otherRows = Seq(
+        "(12, array(12.0f, 0.0f), NULL, 0)",
+        "(13, array(13.0f, 0.0f), 'archived', 0)",
+        "(14, array(14.0f, 0.0f), 'active', 0)",
+        "(112, array(15.0f, 0.0f), NULL, 1)",
+        "(113, array(16.0f, 0.0f), 'archived', 1)",
+        "(114, array(17.0f, 0.0f), 'active', 1)"
+      )
+      spark.sql(s"INSERT INTO T VALUES ${(deletedRows ++ otherRows).mkString(", ")}")
+      spark
+        .sql("""CALL sys.create_global_index(
+               |table => 'test.T', index_column => 'v', index_type => 'ivf-flat',
+               |options => 'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=l2,ivf-flat.centroid.nlist=1,ivf-flat.nlist=1',
+               |extra_fields => '{"status":"bitmap"}')""".stripMargin)
+        .collect()
+
+      def nearest(predicate: String): Seq[Int] =
+        spark
+          .sql(s"""SELECT id FROM vector_search('T','v',array(0.0f,0.0f),1,
+                  |map('centroid.nprobe','1','ivf.nprobe','1')) WHERE $predicate""".stripMargin)
+          .collect()
+          .map(_.getInt(0))
+          .toSeq
+
+      val excluded = "'deleted', 'archived'"
+      // Lists longer than 20 produce a NotIn leaf instead of a conjunction of NotEqual leaves.
+      val longExcluded = (excluded +: (1 to 19).map(i => s"'unused-$i'")).mkString(", ")
+      for (distributed <- Seq(false, true)) {
+        withSparkSQLConf("spark.paimon.vector-search.distribute.enabled" -> distributed.toString) {
+          assert(nearest("status <> 'deleted'") == Seq(13))
+          assert(nearest(s"status NOT IN ($excluded)") == Seq(14))
+          assert(nearest(s"status NOT IN ($longExcluded)") == Seq(14))
+          assert(nearest(s"status NOT IN ($longExcluded, NULL)").isEmpty)
+          assert(nearest("status <> 'deleted' OR status IS NULL") == Seq(12))
+          assert(nearest("status <> 'deleted' OR id = 0") == Seq(0))
+        }
+      }
+    }
+  }
+
+  test("centroid vector search preserves Spark signed-zero comparisons before top K") {
+    withTable("T") {
+      spark.sql("""CREATE TABLE T (id INT, v ARRAY<FLOAT>, f FLOAT, d DOUBLE, p INT)
+                  |PARTITIONED BY (p) TBLPROPERTIES (
+                  |'bucket'='-1', 'row-tracking.enabled'='true', 'data-evolution.enabled'='true',
+                  |'global-index.thread-num'='1')""".stripMargin)
+      spark.sql("""INSERT INTO T VALUES
+                  |(1, array(0.0f, 0.0f), CAST('-0.0' AS FLOAT), CAST('-0.0' AS DOUBLE), 0),
+                  |(2, array(1.0f, 0.0f), 0.0f, 0.0d, 0),
+                  |(3, array(2.0f, 0.0f), 1.0f, 1.0d, 0),
+                  |(4, array(3.0f, 0.0f), 0.0f, 0.0d, 1)""".stripMargin)
+      val zeros = spark.sql("SELECT f, d FROM T WHERE id IN (1, 2) ORDER BY id").collect()
+      assert(
+        zeros.map(row => java.lang.Float.floatToRawIntBits(row.getFloat(0))).toSeq ==
+          Seq(Int.MinValue, 0))
+      assert(
+        zeros.map(row => java.lang.Double.doubleToRawLongBits(row.getDouble(1))).toSeq ==
+          Seq(Long.MinValue, 0L))
+
+      spark
+        .sql("""CALL sys.create_global_index(
+               |table => 'test.T', index_column => 'v', index_type => 'ivf-flat',
+               |options => 'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=l2,ivf-flat.centroid.nlist=1,ivf-flat.nlist=1',
+               |extra_fields => '{"f":"bitmap","d":"bitmap"}')""".stripMargin)
+        .collect()
+
+      val options = "map('centroid.nprobe','1','ivf.nprobe','1')"
+      def ids(sql: String): Seq[Int] = spark.sql(sql).collect().map(_.getInt(0)).toSeq
+      def nearest(predicate: String): Seq[Int] =
+        ids(s"SELECT id FROM vector_search('T','v',array(0.0f,0.0f),1,$options) WHERE $predicate")
+
+      val notZero = "d <> 0.0d"
+      val mixedEquality = "d = 0.0d OR f <> 0.0f"
+      val mixedRange = "d >= 0.0d OR f <> 0.0f"
+      val includesZero =
+        Seq(mixedEquality, mixedRange, "d = 0.0d", "d IN (0.0d, 99.0d)", "d BETWEEN 0.0d AND 1.0d")
+      for (distributed <- Seq(false, true)) {
+        withSparkSQLConf("spark.paimon.vector-search.distribute.enabled" -> distributed.toString) {
+          includesZero.foreach {
+            predicate =>
+              withClue(s"distributed=$distributed, $predicate: ") {
+                assert(nearest(predicate) == Seq(1))
+              }
+          }
+          assert(nearest("d > 0.0d OR f < 0.0f") == Seq(3))
+
+          for ((field, dataType) <- Seq("f" -> "FLOAT", "d" -> "DOUBLE")) {
+            val extra = (99 to 118).map(n => s"CAST($n AS $dataType)")
+            for (sign <- Seq("0.0", "-0.0")) {
+              val zero = s"CAST('$sign' AS $dataType)"
+              val predicates = Seq(
+                s"$field <> $zero",
+                s"$field NOT IN ($zero, ${extra.head})",
+                s"$field NOT IN ($zero, ${extra.mkString(", ")})")
+              predicates.foreach {
+                predicate =>
+                  withClue(s"distributed=$distributed, $predicate: ") {
+                    assert(nearest(predicate) == Seq(3))
+                  }
+              }
+            }
+          }
+          assert(nearest(s"$notZero AND id >= 0") == Seq(3))
+        }
+      }
+
+      assert(ids(s"""SELECT r.id FROM (SELECT v FROM T WHERE id = 1) AS q, LATERAL (
+                    |  SELECT id FROM vector_search('T','v',q.v,1,$options) WHERE $mixedRange
+                    |) AS r""".stripMargin) == Seq(1))
+      assert(
+        ids(s"""SELECT id FROM hybrid_search('T',
+               |array(named_struct('field','v','query_vector',array(0.0f,0.0f),
+               |'limit',1,'options',$options)), array(), 1) WHERE $mixedEquality""".stripMargin) ==
+          Seq(1))
     }
   }
 

@@ -20,13 +20,13 @@ package org.apache.spark.sql.catalyst.parser.extensions
 
 import org.apache.paimon.spark.catalyst.plans.logical
 import org.apache.paimon.spark.catalyst.plans.logical._
+import org.apache.paimon.spark.commands.{CreatePaimonMaterializedViewCommand, RefreshPaimonMaterializedViewCommand}
 import org.apache.paimon.utils.TimeUtils
 
 import org.antlr.v4.runtime._
 import org.antlr.v4.runtime.misc.Interval
 import org.antlr.v4.runtime.tree.{ParseTree, TerminalNode}
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.parser.extensions.PaimonParserUtils.withOrigin
@@ -105,10 +105,28 @@ class PaimonSqlExtensionsAstBuilder(delegate: ParserInterface)
 
   /** Create a CREATE TABLE LIKE logical command. */
   override def visitCreateTableLike(ctx: CreateTableLikeContext): LogicalPlan = withOrigin(ctx) {
-    sparkCreateTableLikeCommand(ctx).copy(
-      targetTable = toTableIdentifier(typedVisit[Seq[String]](ctx.target)),
-      sourceTable = toTableIdentifier(typedVisit[Seq[String]](ctx.source)))
+    PaimonCreateTableLikeStatement(
+      typedVisit[Seq[String]](ctx.target),
+      typedVisit[Seq[String]](ctx.source),
+      sparkCreateTableLikeCommand(ctx))
   }
+
+  override def visitCreateMaterializedView(ctx: CreateMaterializedViewContext): LogicalPlan =
+    withOrigin(ctx) {
+      val query = ctx.query
+      val definition =
+        query.start.getInputStream.getText(
+          Interval.of(query.start.getStartIndex, query.stop.getStopIndex))
+      CreatePaimonMaterializedViewCommand(
+        typedVisit[Seq[String]](ctx.multipartIdentifier),
+        definition,
+        ctx.EXISTS() != null)
+    }
+
+  override def visitRefreshMaterializedView(ctx: RefreshMaterializedViewContext): LogicalPlan =
+    withOrigin(ctx) {
+      RefreshPaimonMaterializedViewCommand(typedVisit[Seq[String]](ctx.multipartIdentifier))
+    }
 
   /** Create a CREATE OR REPLACE TAG logical command. */
   override def visitCreateOrReplaceTag(ctx: CreateOrReplaceTagContext): CreateOrReplaceTagCommand =
@@ -310,20 +328,6 @@ class PaimonSqlExtensionsAstBuilder(delegate: ParserInterface)
   private def toBuffer[T](list: java.util.List[T]) = list.asScala
 
   private def toSeq[T](list: java.util.List[T]) = toBuffer(list)
-
-  private def toTableIdentifier(identifier: Seq[String]): TableIdentifier = {
-    identifier match {
-      case Seq(table) =>
-        TableIdentifier(table)
-      case Seq(database, table) =>
-        TableIdentifier(table, Some(database))
-      case parts =>
-        TableIdentifier(
-          parts.last,
-          Some(parts.slice(1, parts.length - 1).mkString(".")),
-          Some(parts.head))
-    }
-  }
 
   private def sparkCreateTableLikeCommand(
       ctx: CreateTableLikeContext): SparkCreateTableLikeCommand = {

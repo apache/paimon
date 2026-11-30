@@ -141,6 +141,7 @@ public class SparkDataEvolutionVectorReadTest {
                 null,
                 null,
                 null,
+                null,
                 null);
     }
 

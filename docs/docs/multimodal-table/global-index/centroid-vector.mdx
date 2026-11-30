@@ -221,15 +221,19 @@ CALL sys.create_global_index(
 );
 ```
 
-A vector search can use these Bitmaps for equality, `IN`, `IS NULL`, `IS NOT NULL`, and
-combinations of these predicates with `AND` or `OR`, including across columns. It applies the
-exact matches before ranking and skips opening the ANN file when no visible vector matches.
+Spark and Java vector searches can use these Bitmaps for `=`, `<>`, `IN`, `NOT IN`,
+`IS NULL`, `IS NOT NULL`, and combinations of these predicates with `AND` or `OR`,
+including across columns. They apply the exact matches before ranking and skip opening
+the ANN file when no visible vector matches.
 If any branch cannot be evaluated exactly by the field Bitmaps, the filter uses the existing
 scalar-filter path.
 
 Use Spark's [`sys.add_global_index_fields`](../../spark/procedures/indexes#add_global_index_fields)
 to add scalar columns to existing centroid ranges with Bitmap fields. The procedure writes the
-new fields' Bitmap files and reuses the existing Bitmap, router, and vector shard files. To set
+new fields' Bitmap files and reuses the existing Bitmap, router, and vector shard files. Use
+[`sys.drop_global_index_fields`](../../spark/procedures/indexes#drop_global_index_fields)
+to remove selected Bitmap fields while keeping at least one per affected range. Predicates that
+depend on a removed field use the existing scalar-filter path. To set
 the full list of scalar columns, including the first Bitmap on a vector-only index, run the
 centroid build with `extra_fields`. For the selected partitions, the build replaces the indexes
 of the same type on the vector column. Pass the vector column as `index_column` to
