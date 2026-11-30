@@ -95,7 +95,7 @@ is unavailable, or filtered changes exceed the in-memory budget.
 
 Run refreshes for a given view one at a time and use the same SQL session settings, such as
 the session time zone, for creation and refresh. Use `DROP TABLE` to remove the
-materialization.
+materialization. Recreate the view to change its query definition.
 
 ## Join two Data Evolution tables
 
@@ -118,8 +118,10 @@ REFRESH MATERIALIZED VIEW paimon.default.annotated_events;
 
 Paimon reads join keys from affected row-ID ranges in the previous and current snapshots of
 both sources and evaluates the old and new join results for those keys. For outer joins
-and left anti joins, this includes changes to unmatched rows with NULL keys. A source
-without a snapshot is treated as empty.
+and left anti joins, Paimon reads unmatched NULL-key rows within the affected row-ID ranges
+of each input that contributes unmatched rows. A source without a snapshot is treated as empty.
+After a saved empty position, the source's current live rows contribute affected keys when its
+first snapshot becomes available.
 
 Eligible single-source WHERE predicates prune inputs whose columns retain their values in
 the join output. Paimon also prunes files by affected keys when file comparisons match Spark
