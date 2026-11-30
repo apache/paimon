@@ -20,6 +20,8 @@ package org.apache.paimon.metastore;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.append.dataevolution.DataEvolutionCompactionCommitPreparation;
+import org.apache.paimon.append.dataevolution.DataEvolutionNormalCompactTask;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
@@ -27,6 +29,7 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.deletionvectors.BitmapDeletionVector;
 import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer;
+import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexTestUtils;
@@ -42,21 +45,25 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.CommitCallback;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.SnapshotManager;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -70,6 +77,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 /** Tests for {@link VisibilityWaitCallback}. */
 public class VisibilityWaitCallbackTest extends TableTestBase {
@@ -205,6 +218,78 @@ public class VisibilityWaitCallbackTest extends TableTestBase {
         assertThat(table.newSnapshotReader().withSnapshot(deleted).read().dataSplits())
                 .anyMatch(split -> split.dataFiles().contains(anchor));
         assertThat(checker.visibleIn(deleted)).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testJointVisibilityWithTransientManifestRead(boolean failRead) throws Exception {
+        createTableDefault();
+        catalog.alterTable(
+                identifier(),
+                Arrays.asList(
+                        SchemaChange.setOption(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true"),
+                        SchemaChange.setOption(
+                                CoreOptions.VISIBILITY_CALLBACK_ENABLED.key(), "false")),
+                false);
+        FileStoreTable table = getTableDefault();
+        writeRows(table, 0, 3);
+        buildIndex(table, false);
+        writeRows(table, 3, 2);
+        Snapshot append = table.snapshotManager().latestSnapshot();
+        FileStoreScan.Plan delta =
+                table.store().newScan().withSnapshot(append).withKind(ScanMode.DELTA).plan();
+        assertThat(delta.files()).hasSize(1).allMatch(entry -> entry.level() == 0);
+
+        DataEvolutionNormalCompactTask task =
+                new DataEvolutionNormalCompactTask(
+                        BinaryRow.EMPTY_ROW,
+                        Collections.singletonList(delta.files().get(0).file()),
+                        Collections.emptyList(),
+                        false);
+        List<CommitMessage> messages = new ArrayList<>();
+        messages.add(task.doCompact(table, "visibility-compact"));
+        messages.addAll(
+                new DataEvolutionCompactionCommitPreparation(table, append).prepare(messages));
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(messages);
+        }
+        Snapshot compacted = table.snapshotManager().latestSnapshot();
+        assertThat(compacted.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
+        assertThat(
+                        GlobalIndexVisibilityChecker.create(table, append, delta.files())
+                                .visibleIn(compacted))
+                .isFalse();
+        buildIndex(table, true);
+        Snapshot indexed = table.snapshotManager().latestSnapshot();
+
+        FileIO fileIO = spy(table.fileIO());
+        if (failRead) {
+            doThrow(new IOException("Transient data manifest list read"))
+                    .doCallRealMethod()
+                    .when(fileIO)
+                    .newInputStream(
+                            argThat(path -> path.getName().equals(indexed.baseManifestList())));
+        }
+        FileStoreTable pollingTable =
+                spy(FileStoreTableFactory.create(fileIO, table.location(), table.schema()));
+        // Replay the compacted snapshot, followed by the same indexed snapshot on every retry.
+        SnapshotManager snapshots = spy(pollingTable.snapshotManager().withoutCache());
+        doReturn(snapshots).when(pollingTable).snapshotManager();
+        doReturn(snapshots).when(snapshots).withoutCache();
+        doReturn(compacted, indexed).when(snapshots).latestSnapshot();
+
+        new VisibilityWaitCallback(pollingTable)
+                .call(
+                        new CommitCallback.Context(
+                                Collections.emptyList(),
+                                delta.files(),
+                                Collections.emptyList(),
+                                append,
+                                BatchWriteBuilder.COMMIT_IDENTIFIER));
+
+        verify(snapshots, times(failRead ? 3 : 2)).latestSnapshot();
+        verify(fileIO, times(failRead ? 2 : 1))
+                .newInputStream(argThat(path -> path.getName().equals(indexed.baseManifestList())));
     }
 
     @ParameterizedTest

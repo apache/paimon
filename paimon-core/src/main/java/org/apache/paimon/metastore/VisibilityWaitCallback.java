@@ -33,6 +33,7 @@ import org.apache.paimon.utils.SnapshotManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -40,6 +41,7 @@ import java.util.Iterator;
 import java.util.Set;
 import java.util.concurrent.TimeoutException;
 
+import static org.apache.paimon.utils.ExceptionUtils.findThrowable;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
 /** A {@link CommitCallback} to wait for compaction and global indexes for visibility. */
@@ -124,12 +126,27 @@ public class VisibilityWaitCallback implements CommitCallback {
 
             if (checkTogether) {
                 // A rollback can invalidate either result while we wait for the other.
-                if (!latest.equals(checkedSnapshot)) {
-                    compactionDone =
-                            latest.id() > fromSnapshot.id()
-                                    && !stillInLatest(latest, namesToTrack, partitionsToTrack);
+                try {
+                    if (!latest.equals(checkedSnapshot)) {
+                        compactionDone =
+                                latest.id() > fromSnapshot.id()
+                                        && !stillInLatest(latest, namesToTrack, partitionsToTrack);
+                    }
+                    globalIndexDone = globalIndexVisibilityChecker.visibleIn(latest);
+                    checkedSnapshot = latest;
+                } catch (RuntimeException e) {
+                    if (!findThrowable(e, IOException.class).isPresent()) {
+                        throw e;
+                    }
+                    LOG.warn(
+                            "Cannot verify visibility in snapshot {} for {}",
+                            latest.id(),
+                            table.fullName(),
+                            e);
+                    checkedSnapshot = null;
+                    compactionDone = false;
+                    globalIndexDone = false;
                 }
-                globalIndexDone = globalIndexVisibilityChecker.visibleIn(latest);
             } else {
                 if (!compactionDone
                         && latest.id() > checkedSnapshot.id()
@@ -139,11 +156,11 @@ public class VisibilityWaitCallback implements CommitCallback {
                 if (!globalIndexDone && globalIndexVisibilityChecker.visibleIn(latest)) {
                     globalIndexDone = true;
                 }
+                checkedSnapshot = latest;
             }
             if (compactionDone && globalIndexDone) {
                 return;
             }
-            checkedSnapshot = latest;
 
             LOG.info(
                     "Waiting for visibility of table {}. Compaction done: {}, global index done: {}.",
