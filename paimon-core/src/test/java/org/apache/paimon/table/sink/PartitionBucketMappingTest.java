@@ -185,7 +185,7 @@ public class PartitionBucketMappingTest {
     public void testGetOrLoadCachesMappingByKey() {
         PartitionBucketMapping.clearCache();
         PartitionBucketMapping.CacheKey key =
-                new PartitionBucketMapping.CacheKey("table", 1, 0, 32);
+                new PartitionBucketMapping.CacheKey("table", "main", 1, 0, 32);
         AtomicInteger loadCount = new AtomicInteger();
 
         PartitionBucketMapping first =
@@ -215,9 +215,9 @@ public class PartitionBucketMappingTest {
     public void testGetOrLoadInvalidatesOlderSnapshotsForSameTable() {
         PartitionBucketMapping.clearCache();
         PartitionBucketMapping.CacheKey oldSnapshot =
-                new PartitionBucketMapping.CacheKey("table", 1, 0, 32);
+                new PartitionBucketMapping.CacheKey("table", "main", 1, 0, 32);
         PartitionBucketMapping.CacheKey newSnapshot =
-                new PartitionBucketMapping.CacheKey("table", 2, 0, 32);
+                new PartitionBucketMapping.CacheKey("table", "main", 2, 0, 32);
 
         PartitionBucketMapping oldMapping =
                 PartitionBucketMapping.getOrLoad(
@@ -233,10 +233,33 @@ public class PartitionBucketMappingTest {
     }
 
     @Test
+    public void testGetOrLoadSeparatesBranches() {
+        PartitionBucketMapping.clearCache();
+        PartitionBucketMapping.CacheKey mainSnapshot =
+                new PartitionBucketMapping.CacheKey("table", "main", 1, 0, 32);
+        PartitionBucketMapping.CacheKey devSnapshot =
+                new PartitionBucketMapping.CacheKey("table", "dev", 1, 0, 32);
+
+        PartitionBucketMapping mainMapping =
+                PartitionBucketMapping.getOrLoad(
+                        mainSnapshot, 128, () -> new PartitionBucketMapping(32));
+        PartitionBucketMapping devMapping =
+                PartitionBucketMapping.getOrLoad(
+                        devSnapshot, 128, () -> new PartitionBucketMapping(64));
+
+        assertThat(devMapping).isNotSameAs(mainMapping);
+        assertThat(mainMapping.resolveNumBuckets(partition(1))).isEqualTo(32);
+        assertThat(devMapping.resolveNumBuckets(partition(1))).isEqualTo(64);
+        assertThat(PartitionBucketMapping.getCachedMapping(mainSnapshot)).isSameAs(mainMapping);
+        assertThat(PartitionBucketMapping.getCachedMapping(devSnapshot)).isSameAs(devMapping);
+        PartitionBucketMapping.clearCache();
+    }
+
+    @Test
     public void testGetOrLoadSingleFlightForConcurrentWriters() throws Exception {
         PartitionBucketMapping.clearCache();
         PartitionBucketMapping.CacheKey key =
-                new PartitionBucketMapping.CacheKey("table", 1, 0, 32);
+                new PartitionBucketMapping.CacheKey("table", "main", 1, 0, 32);
         AtomicInteger loadCount = new AtomicInteger();
         CountDownLatch loaderStarted = new CountDownLatch(1);
         CountDownLatch releaseLoader = new CountDownLatch(1);

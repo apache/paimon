@@ -196,12 +196,19 @@ public class PartitionBucketMapping implements Serializable {
 
     static class CacheKey {
         private final String tablePath;
+        private final String branch;
         private final long latestSnapshotId;
         private final long schemaId;
         private final int defaultBucketCount;
 
-        CacheKey(String tablePath, long latestSnapshotId, long schemaId, int defaultBucketCount) {
+        CacheKey(
+                String tablePath,
+                String branch,
+                long latestSnapshotId,
+                long schemaId,
+                int defaultBucketCount) {
             this.tablePath = tablePath;
+            this.branch = branch;
             this.latestSnapshotId = latestSnapshotId;
             this.schemaId = schemaId;
             this.defaultBucketCount = defaultBucketCount;
@@ -211,6 +218,7 @@ public class PartitionBucketMapping implements Serializable {
             Long latestSnapshotId = table.snapshotManager().latestSnapshotId();
             return new CacheKey(
                     table.location().toString(),
+                    table.snapshotManager().branch(),
                     latestSnapshotId == null ? -1L : latestSnapshotId,
                     table.schema().id(),
                     table.schema().numBuckets());
@@ -219,7 +227,8 @@ public class PartitionBucketMapping implements Serializable {
         private boolean isSameTable(CacheKey other) {
             return schemaId == other.schemaId
                     && defaultBucketCount == other.defaultBucketCount
-                    && Objects.equals(tablePath, other.tablePath);
+                    && Objects.equals(tablePath, other.tablePath)
+                    && Objects.equals(branch, other.branch);
         }
 
         @Override
@@ -234,12 +243,13 @@ public class PartitionBucketMapping implements Serializable {
             return latestSnapshotId == cacheKey.latestSnapshotId
                     && schemaId == cacheKey.schemaId
                     && defaultBucketCount == cacheKey.defaultBucketCount
-                    && Objects.equals(tablePath, cacheKey.tablePath);
+                    && Objects.equals(tablePath, cacheKey.tablePath)
+                    && Objects.equals(branch, cacheKey.branch);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(tablePath, latestSnapshotId, schemaId, defaultBucketCount);
+            return Objects.hash(tablePath, branch, latestSnapshotId, schemaId, defaultBucketCount);
         }
     }
 }
