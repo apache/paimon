@@ -48,6 +48,17 @@ public interface MergeFunction<T> {
     /** Get current merged value. */
     T getResult();
 
+    /**
+     * Checks that this merge function accepts the given retraction, without merging it with other
+     * records. Throws if the retraction is not supported. The state is reset afterwards.
+     */
+    default void validateRetract(KeyValue kv) {
+        reset();
+        add(kv);
+        getResult();
+        reset();
+    }
+
     /** Require copy input kv, this may cache kv in memory. */
     boolean requireCopy();
 }

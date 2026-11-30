@@ -152,6 +152,9 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
      */
     private boolean meetInsert;
 
+    /** Set while {@link #validateRetract} runs, so the check starts from the retracted value. */
+    private boolean validatingRetract;
+
     protected PartialUpdateMergeFunction(
             InternalRow.FieldGetter[] getters,
             boolean ignoreDelete,
@@ -197,7 +200,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         if (kv.valueKind().isRetract()) {
 
             if (!notNullColumnFilled) {
-                if (fieldSequenceEnabled && !ignoreDelete) {
+                if (fieldSequenceEnabled && !ignoreDelete && !validatingRetract) {
                     initRetractRow(row, kv.value());
                 } else {
                     initRow(row, kv.value());
@@ -488,6 +491,21 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
             }
         }
         return reused.replace(currentKey, latestSequenceNumber, rowKind, result);
+    }
+
+    @Override
+    public void validateRetract(KeyValue kv) {
+        // Only the support is checked, so start from the retracted value as the merge did before
+        // the first-retract fix. Starting empty would compute 0 - MIN for a checked sum.
+        validatingRetract = true;
+        try {
+            reset();
+            add(kv);
+            getResult();
+        } finally {
+            validatingRetract = false;
+            reset();
+        }
     }
 
     @Override

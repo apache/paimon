@@ -134,9 +134,7 @@ public class PostponeBucketWriter implements RecordWriter<KeyValue>, MemoryOwner
             if (retractValidated) {
                 return;
             }
-            mergeFunction.reset();
-            mergeFunction.add(kv);
-            mergeFunction.getResult();
+            mergeFunction.validateRetract(kv);
             retractValidated = true;
         }
     }

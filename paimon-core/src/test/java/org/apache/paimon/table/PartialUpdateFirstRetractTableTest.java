@@ -32,6 +32,9 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.StreamTableCommit;
+import org.apache.paimon.table.sink.StreamTableWrite;
+import org.apache.paimon.table.sink.StreamWriteBuilder;
 import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
@@ -132,6 +135,44 @@ class PartialUpdateFirstRetractTableTest {
         assertThat(readRows(table, ScanMode.ALL)).containsExactly("+I|7|5|+I");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"none", "lookup"})
+    void testPostponeWriterAcceptsRetractionOfCheckedSumMinimum(String producer) throws Exception {
+        Options options = new Options();
+        options.set("bucket", "-2");
+        options.set("fields.amount.sum.fail-on-overflow", "true");
+        FileStoreTable table = createTable(producer, "sum", DataTypes.BIGINT().notNull(), options);
+        writeStream(table, 0, minRow(1L, "+I"));
+        // a new writer validates its first retraction again
+        writeStream(table, 1, minRow(2L, "-U"));
+
+        List<Long> amounts = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                table.newRead()
+                        .createReader(
+                                new ArrayList<>(table.newSnapshotReader().read().dataSplits()))) {
+            reader.forEachRemaining(row -> amounts.add(row.getLong(1)));
+        }
+        // postpone files are not merged until they are assigned to buckets
+        assertThat(amounts).containsExactlyInAnyOrder(Long.MIN_VALUE, Long.MIN_VALUE);
+    }
+
+    private void writeStream(FileStoreTable table, long commitId, InternalRow row)
+            throws Exception {
+        StreamWriteBuilder builder = table.newStreamWriteBuilder();
+        try (IOManager ioManager = IOManager.create(tempDir.toString());
+                StreamTableWrite write = builder.newWrite();
+                StreamTableCommit commit = builder.newCommit()) {
+            write.withIOManager(ioManager);
+            write.write(row);
+            commit.commit(commitId, write.prepareCommit(false, commitId));
+        }
+    }
+
+    private GenericRow minRow(long sequence, String op) {
+        return GenericRow.of(1L, Long.MIN_VALUE, sequence, BinaryString.fromString(op));
+    }
+
     private FileStoreTable createTable(String producer) throws Exception {
         Options options = new Options();
         options.set("sequence.field", "seq");
@@ -150,7 +191,9 @@ class PartialUpdateFirstRetractTableTest {
                             DataTypes.STRING()
                         },
                         new String[] {"id", "amount", "seq", "op"});
-        options.set("bucket", "1");
+        if (!options.containsKey("bucket")) {
+            options.set("bucket", "1");
+        }
         options.set("merge-engine", "partial-update");
         options.set("fields.seq.sequence-group", "amount");
         options.set("fields.amount.aggregate-function", aggregate);
