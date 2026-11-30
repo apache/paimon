@@ -61,18 +61,20 @@ class FormatReadBuilder:
         self, partition_spec: Optional[dict]
     ) -> "FormatReadBuilder":
         from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.execution.python.write.partition_spec import _partition_spec_value
+        from pypaimon.execution.python.write.partition_spec import (
+            _UNREPRESENTABLE_PARTITION_VALUE, _typed_partition_value)
 
         types = {f.name: f.type for f in self.table.fields if f.name in self.table.partition_keys}
         default_name = CoreOptions.from_dict(self.table.options()).options.get(CoreOptions.PARTITION_DEFAULT_NAME)
 
         def filter_value(key, value):
-            if value == default_name:
+            if value is None or isinstance(value, str) and value == default_name:
                 return None
-            parsed = _partition_spec_value(value, types[key])
-            # Only None and the default partition name select the null partition, not a failed conversion.
-            if value is not None and parsed is None:
-                raise ValueError(f"Partition value '{value}' cannot be represented as {types[key]}")
+            # A value converts as a static partition's does. Only None and the default partition name select the
+            # null partition, not a failed conversion nor a missing value of pandas or NumPy, such as NaT.
+            parsed = _typed_partition_value(value, types[key])
+            if parsed is None or parsed is _UNREPRESENTABLE_PARTITION_VALUE:
+                raise ValueError(f"Partition value {value!r} cannot be represented as {types[key]}")
             return parsed
 
         self._partition_filter = None if partition_spec is None else {

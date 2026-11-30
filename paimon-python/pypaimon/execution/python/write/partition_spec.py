@@ -28,6 +28,64 @@ _UNREPRESENTABLE_PARTITION_VALUE = object()
 _JAVA_WHITESPACE = ''.join(chr(value) for value in range(33))
 
 
+def _python_scalar(value):
+    """A NumPy scalar, such as an element of a pandas Series or array, as the Python value it holds.
+
+    A missing value of pandas or NumPy, such as pandas.NA or NaT, is None.
+    """
+    try:
+        import numpy
+    except ImportError:
+        return value
+    if isinstance(value, (numpy.bool_, numpy.number)):
+        return value.item()
+    if isinstance(value, numpy.datetime64):
+        # item() of nanoseconds is an int; a pandas Timestamp keeps any unit.
+        if numpy.isnat(value):
+            return None
+        import pandas
+        return pandas.Timestamp(value)
+    try:
+        import pandas
+    except ImportError:
+        return value
+    if value is pandas.NaT or value is getattr(pandas, 'NA', None):
+        return None
+    return value
+
+
+def _typed_partition_value(value, data_type, legacy_ltz=False, directory=False):
+    """A value that selects partitions, of a static partition or a filter, in the partition type.
+
+    Text converts as a directory name does, as Java casts a static partition. A Python value converts only to the
+    same value of the type: 1.5 is no INT, and a datetime with microseconds no TIMESTAMP(3), which rounding would
+    turn into another partition's value. As Python has no single-precision literal, a float is also the FLOAT that
+    it spells, such as 0.1 of 0.1f, but 0.1000000001 is none. None for null, and _UNREPRESENTABLE_PARTITION_VALUE
+    for a value that the type does not hold.
+    """
+    import pyarrow as pa
+    from pypaimon.schema.data_types import PyarrowFieldParser
+    from pypaimon.utils.numeric_utils import java_floating_string
+
+    value = _python_scalar(value)
+    parsed = _partition_spec_value(value, data_type, legacy_ltz=legacy_ltz, directory=directory)
+    if parsed is None or parsed is _UNREPRESENTABLE_PARTITION_VALUE:
+        return parsed
+    target = PyarrowFieldParser.from_paimon_type(data_type)
+    if isinstance(parsed, bool) != pa.types.is_boolean(target):
+        return _UNREPRESENTABLE_PARTITION_VALUE
+    try:
+        converted = pa.scalar(parsed, type=target).as_py()
+    except (pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError, OverflowError, TypeError, ValueError):
+        return _UNREPRESENTABLE_PARTITION_VALUE
+    if converted == parsed or isinstance(parsed, float) and math.isnan(parsed) and math.isnan(converted):
+        return converted
+    if (pa.types.is_float32(target) and isinstance(parsed, float) and math.isfinite(converted)
+            and float(java_floating_string(converted, True)) == parsed):
+        return converted
+    return _UNREPRESENTABLE_PARTITION_VALUE
+
+
 def _partition_value_to_string(value, data_type, legacy):
     from pypaimon.schema.data_types import AtomicType
     from pypaimon.utils.file_store_path_factory import _format_partition_value

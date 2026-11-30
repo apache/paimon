@@ -19,7 +19,7 @@ import math
 import re
 import struct
 from dataclasses import replace
-from typing import Dict, List, Optional
+from typing import Dict, Iterator, List, Optional
 from unicodedata import normalize
 
 import pyarrow
@@ -27,12 +27,16 @@ import pyarrow.fs as pafs
 
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.execution.python.write.partition_spec import _partition_spec_value, _UNREPRESENTABLE_PARTITION_VALUE
+from pypaimon.execution.python.write.partition_spec import _typed_partition_value, _UNREPRESENTABLE_PARTITION_VALUE
 from pypaimon.read.plan import Plan
 from pypaimon.read.push_down_utils import _NULL_PARTITION_LITERAL
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.format.format_data_split import FormatDataSplit
 from pypaimon.utils.file_store_path_factory import _escape_partition_component
+
+
+# A directory that names no partition key, such as y of a=x/y, where earlier versions wrote the value 'x/y'.
+_UNNAMED_DIRECTORY = object()
 
 
 def _unescape_path_name(path: str) -> str:
@@ -66,7 +70,7 @@ def _is_reserved_dir_name(name: str) -> bool:
     return False
 
 
-def _list_data_files_recursive(
+def _iter_data_files(
     file_io: FileIO,
     path: str,
     partition_keys: List[str],
@@ -75,17 +79,17 @@ def _list_data_files_recursive(
     rel_path_parts: Optional[List[str]] = None,
     raw_path_parts: Optional[List[str]] = None,
     legacy_directory: bool = False,
-) -> List[FormatDataSplit]:
-    splits: List[FormatDataSplit] = []
+) -> Iterator[FormatDataSplit]:
+    """The data files below a directory, one at a time, so that a caller need not hold them all."""
     rel_path_parts = rel_path_parts or []
     raw_path_parts = raw_path_parts or []
     try:
         infos = file_io.list_status(path)
     except FileNotFoundError:
         # The directory vanished after its parent listed it.
-        return splits
+        return
     if not infos:
-        return splits
+        return
     path_rstrip = path.rstrip("/")
     for info in infos:
         name = info.path.split("/")[-1] if "/" in info.path else info.path
@@ -101,21 +105,24 @@ def _list_data_files_recursive(
             raw_value = name
             legacy = legacy_directory
             if not partition_only_value:
-                if '=' not in name:
-                    continue
-                key, raw_value = name.rsplit('=', 1)
                 partition_key = partition_keys[len(rel_path_parts)]
-                if _unescape_path_name(key) != partition_key or not raw_value:
-                    # Earlier versions did not escape values, so pt=a=b holds the value 'a=b', and pt= the
-                    # value ''. Java skips such a directory, and this version never writes one.
-                    if not name.startswith(partition_key + '='):
+                key, _, raw_value = name.rpartition('=')
+                if not key or _unescape_path_name(key) != partition_key or not raw_value:
+                    # Earlier versions did not escape values: pt=a=b holds the value 'a=b', pt= the value '', and
+                    # a=x/y the value 'x/y' in y, which names no key. Java skips such a directory, and this version
+                    # never writes one. The files of y are read where they keep their partition columns. A
+                    # directory at the table root that names no key, such as schema, holds no partition.
+                    if name.startswith(partition_key + '='):
+                        raw_value = name[len(partition_key) + 1:]
+                    elif rel_path_parts:
+                        raw_value = _UNNAMED_DIRECTORY
+                    else:
                         continue
-                    raw_value = name[len(partition_key) + 1:]
                     legacy = True
             part_value = raw_value if legacy else _unescape_path_name(raw_value)
             if not legacy and part_value == default_part_value:
                 part_value = None
-            splits.extend(_list_data_files_recursive(
+            yield from _iter_data_files(
                 file_io,
                 full_path,
                 partition_keys,
@@ -124,37 +131,49 @@ def _list_data_files_recursive(
                 rel_path_parts + [part_value],
                 raw_path_parts + [raw_value],
                 legacy,
-            ))
+            )
         elif info.type == pafs.FileType.File and _is_data_file_name(name):
             size = getattr(info, "size", None) or 0
             part_spec: Optional[Dict[str, str]] = None
             legacy_spec: Optional[Dict[str, str]] = None
-            if partition_keys and len(rel_path_parts) >= len(partition_keys):
-                part_spec = dict(zip(partition_keys, rel_path_parts))
-                if legacy_directory or raw_path_parts != rel_path_parts:
-                    legacy_spec = dict(zip(partition_keys, raw_path_parts))
-            splits.append(
+            # Earlier versions stopped the path at the first null value, so the keys past the file's depth are
+            # null, and the keys before keep their values.
+            missing = len(partition_keys) - len(rel_path_parts)
+            if partition_keys:
+                part_spec = dict(zip(partition_keys, rel_path_parts + [None] * missing))
+                if legacy_directory or missing or raw_path_parts != rel_path_parts:
+                    legacy_spec = dict(zip(partition_keys, raw_path_parts + [None] * missing))
+            yield (
                 FormatDataSplit(
                     file_path=full_path,
                     file_size=size,
                     partition=part_spec,
                     legacy_partition=legacy_spec,
-                    legacy_directory=legacy_directory,
+                    legacy_directory=legacy_directory or missing > 0,
                 )
             )
-    return splits
+
+
+def _list_data_files_recursive(
+    file_io: FileIO,
+    path: str,
+    partition_keys: List[str],
+    partition_only_value: bool,
+    default_part_value: str,
+) -> List[FormatDataSplit]:
+    return list(_iter_data_files(file_io, path, partition_keys, partition_only_value, default_part_value))
 
 
 def _partition_filter_value(value, data_type, legacy_ltz=False, directory=False):
-    parsed = _partition_spec_value(value, data_type, legacy_ltz=legacy_ltz, directory=directory)
-    if (parsed is _UNREPRESENTABLE_PARTITION_VALUE or parsed is _NULL_PARTITION_LITERAL
-            or value is not None and parsed is None):
-        raise ValueError(f"Partition value '{value}' cannot be represented as {data_type} in Python")
+    """A filter's or a directory's value, compared as the partitions are, as static partitions convert it."""
+    if value is _NULL_PARTITION_LITERAL:
+        raise ValueError("A null literal selects no partition by equality")
+    parsed = _typed_partition_value(value, data_type, legacy_ltz=legacy_ltz, directory=directory)
+    if parsed is _UNREPRESENTABLE_PARTITION_VALUE or value is not None and parsed is None:
+        raise ValueError(f"Partition value {value!r} cannot be represented as {data_type}")
     scalar = pyarrow.scalar(parsed, type=PyarrowFieldParser.from_paimon_type(data_type))
     converted = scalar.as_py()
     floating = scalar.is_valid and pyarrow.types.is_floating(scalar.type)
-    if converted != parsed and not (floating and math.isnan(converted) and math.isnan(parsed)):
-        raise ValueError(f"Partition value '{value}' cannot be represented exactly as {data_type}")
     if floating:
         # Java Float/Double.compare distinguishes signed zero and equates NaNs.
         return (b'NaN' if math.isnan(converted)
@@ -164,8 +183,10 @@ def _partition_filter_value(value, data_type, legacy_ltz=False, directory=False)
 
 def _earlier_partition_text(value, data_type):
     """The name that earlier versions gave the directory of a value: str() of it, None for null."""
-    parsed = _partition_spec_value(value, data_type)
-    if parsed is None or parsed is _UNREPRESENTABLE_PARTITION_VALUE or parsed is _NULL_PARTITION_LITERAL:
+    if value is _NULL_PARTITION_LITERAL:
+        return None
+    parsed = _typed_partition_value(value, data_type)
+    if parsed is None or parsed is _UNREPRESENTABLE_PARTITION_VALUE:
         return None
     return str(pyarrow.scalar(parsed, type=PyarrowFieldParser.from_paimon_type(data_type)).as_py())
 
@@ -219,7 +240,9 @@ def plan(self) -> Plan:
             earlier = not s.partition or all(
                 text is not None and raw.get(k) == text for k, text in earlier_texts.items()) or (
                 s.legacy_partition is not None and match(s.legacy_partition))
-            if directory_matches or earlier:
+            # Where only earlier versions write a file, such as above the partition depth, its rows are matched by
+            # the values that a read takes for them: their own, where the file keeps its partition columns.
+            if directory_matches or earlier or s.legacy_directory:
                 filtered.append(replace(s, row_filter=self.partition_filter, directory_matches=directory_matches))
         splits = filtered
     return Plan(_splits=splits)
