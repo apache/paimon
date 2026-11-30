@@ -975,11 +975,11 @@ public class CoreOptions implements Serializable {
                                             "Whether to consider blob file size as a factor when performing scan splitting.")
                                     .build());
 
-    // Keep this default in sync with BlobFormatWriter.DEFAULT_COPY_BUFFER_SIZE (= 4 * 1024).
+    // Keep this default in sync with BlobFormatWriter.DEFAULT_COPY_BUFFER_SIZE.
     public static final ConfigOption<MemorySize> BLOB_COPY_BUFFER_SIZE =
             key("blob.copy-buffer-size")
                     .memoryType()
-                    .defaultValue(MemorySize.parse("4 kb"))
+                    .defaultValue(MemorySize.parse("256 kb"))
                     .withDescription(
                             "Buffer size used when copying BLOB payloads into BLOB files.");
 

@@ -220,12 +220,11 @@ class BlobTest(unittest.TestCase):
                 BlobFormatWriter(io.BytesIO(), copy_buffer_size=bad)
         BlobFormatWriter(io.BytesIO(), copy_buffer_size=8).close()
 
-        # CoreOptions defaults to 4 KiB, accepts values above the old 256 MiB ceiling,
-        # and retains only the Java int technical limit for cross-language consistency.
-        self.assertEqual(CoreOptions(Options({})).blob_copy_buffer_size(), 4096)
+        self.assertEqual(CoreOptions(Options({})).blob_copy_buffer_size(), 256 * 1024)
+        self.assertEqual(BlobFormatWriter.BUFFER_SIZE, 256 * 1024)
         self.assertEqual(
-            CoreOptions(Options({'blob.copy-buffer-size': '256 kb'})).blob_copy_buffer_size(),
-            256 * 1024)
+            CoreOptions(Options({'blob.copy-buffer-size': '4 kb'})).blob_copy_buffer_size(),
+            4 * 1024)
         self.assertEqual(
             CoreOptions(Options({'blob.copy-buffer-size': '512 mb'})).blob_copy_buffer_size(),
             512 * 1024 * 1024)

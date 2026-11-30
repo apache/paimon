@@ -531,19 +531,19 @@ public class BlobFormatWriterTest {
 
     @Test
     public void testDefaultCopyBufferSize(@TempDir java.nio.file.Path tempDir) throws Exception {
-        // The configured default preserves the historical 4 KiB copy buffer.
-        assertThat(BlobFormatWriter.DEFAULT_COPY_BUFFER_SIZE).isEqualTo(4 * 1024);
+        assertThat(BlobFormatWriter.DEFAULT_COPY_BUFFER_SIZE).isEqualTo(256 * 1024);
 
         String uri = "mem://file";
-        byte[] source = sequentialBytes(5000);
+        byte[] source = sequentialBytes(256 * 1024 + 1);
         RecordingUriReader reader = new RecordingUriReader(singleFile(uri, source));
         java.nio.file.Path outputFile = tempDir.resolve("blob.out");
 
         BlobFormatWriter writer = newWriter(outputFile, RowType.of(DataTypes.BLOB()));
-        writer.addElement(GenericRow.of(new BlobRef(reader, new BlobDescriptor(uri, 0, 5000))));
+        writer.addElement(
+                GenericRow.of(new BlobRef(reader, new BlobDescriptor(uri, 0, source.length))));
         writer.close();
 
-        assertThat(reader.opened.get(0).maxReadRequest).isEqualTo(4 * 1024);
+        assertThat(reader.opened.get(0).maxReadRequest).isEqualTo(256 * 1024);
         assertThat(readBackBlobs(outputFile, 1)).containsExactly(source);
     }
 
