@@ -177,7 +177,20 @@ public class AppendOnlyFileStoreTable extends AbstractFileStoreTable {
 
     @Override
     public TableWriteImpl<InternalRow> newWrite(String commitUser, @Nullable Integer writeId) {
-        return newWrite(commitUser, writeId, createRowKeyExtractor());
+        BaseAppendFileStoreWrite writer = store().newWrite(commitUser, writeId);
+        return new TableWriteImpl<>(
+                rowType(),
+                writer,
+                this::createRowKeyExtractor,
+                (record, rowKind) -> {
+                    Preconditions.checkState(
+                            rowKind.isAdd(),
+                            "Append only writer can not accept row with RowKind %s",
+                            rowKind);
+                    return record.row();
+                },
+                rowKindGenerator(),
+                RowKindFilter.of(coreOptions()));
     }
 
     @Override

@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.KeyValue;
 import org.apache.paimon.KeyValueFileStore;
 import org.apache.paimon.annotation.VisibleForTesting;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.mergetree.compact.LookupMergeFunction;
@@ -33,6 +34,7 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.schema.KeyValueFieldsExtractor;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.query.LocalTableQuery;
+import org.apache.paimon.table.sink.KeyAndBucketExtractor;
 import org.apache.paimon.table.sink.RowKeyExtractor;
 import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.table.source.DataTableScan;
@@ -50,6 +52,7 @@ import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.predicate.PredicateBuilder.and;
@@ -193,29 +196,34 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
 
     @Override
     public TableWriteImpl<KeyValue> newWrite(String commitUser, @Nullable Integer writeId) {
-        return newWrite(store().newWrite(commitUser, writeId), createRowKeyExtractor());
+        return newWrite(store().newWrite(commitUser, writeId));
     }
 
     @Override
     public TableWriteImpl<KeyValue> newWrite(
             String commitUser, @Nullable Integer writeId, RowKeyExtractor rowKeyExtractor) {
-        return newWrite(store().newWrite(commitUser, writeId), rowKeyExtractor);
+        return newWrite(store().newWrite(commitUser, writeId), writeType -> rowKeyExtractor);
     }
 
     @Override
     public TableWriteImpl<KeyValue> newPostponeFixedBucketWrite(
             String commitUser, @Nullable Integer writeId) {
-        return newWrite(store().newPostponeFixedBucketWrite(commitUser), createRowKeyExtractor());
+        return newWrite(store().newPostponeFixedBucketWrite(commitUser));
+    }
+
+    private TableWriteImpl<KeyValue> newWrite(AbstractFileStoreWrite<KeyValue> storeWrite) {
+        return newWrite(storeWrite, this::createRowKeyExtractor);
     }
 
     private TableWriteImpl<KeyValue> newWrite(
-            AbstractFileStoreWrite<KeyValue> storeWrite, RowKeyExtractor rowKeyExtractor) {
+            AbstractFileStoreWrite<KeyValue> storeWrite,
+            Function<RowType, KeyAndBucketExtractor<InternalRow>> rowKeyExtractorFactory) {
         KeyValue kv = new KeyValue();
         List<String> deleteNotNullFields = deleteNotNullFields(coreOptions());
         return new TableWriteImpl<>(
                 rowType(),
                 storeWrite,
-                writeType -> rowKeyExtractor,
+                rowKeyExtractorFactory,
                 (record, rowKind) ->
                         kv.replace(
                                 record.primaryKey(),
