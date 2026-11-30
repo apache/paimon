@@ -152,14 +152,78 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
           |FROM events e JOIN annotations a ON e.k = a.k WHERE e.p = 1 AND a.p = 1""".stripMargin
       val initial = createAndCheck(query)
 
+      sql(
+        "INSERT INTO events SELECT CAST(id AS INT), CAST(id AS INT), 100, 2 FROM range(1000, 1129)")
+      val excluded = refreshAndCheck(query)
+      assert(excluded.nextRowId() == initial.nextRowId())
+
       sql("UPDATE events SET value = 30 WHERE id = 2")
       val progressOnly = refreshAndCheck(query)
-      assert(progressOnly.nextRowId() == initial.nextRowId())
+      assert(progressOnly.nextRowId() == excluded.nextRowId())
 
       sql("UPDATE annotations SET value = 3 WHERE id = 11")
       val updated = refreshAndCheck(query)
       assert(updated.nextRowId() == progressOnly.nextRowId().longValue() + 1L)
       checkAnswer(sql("SELECT * FROM pose_mv"), Row(1, 11, 13))
+    }
+  }
+
+  test("prune files using a source WHERE predicate together with the join key") {
+    withTable("events", "annotations", "pose_mv") {
+      createSources("INT")
+      sql("INSERT INTO events VALUES (1, 7, 10)")
+      sql("INSERT INTO events VALUES (2, 7, -10)")
+      sql("INSERT INTO annotations VALUES (11, 7, 1)")
+      val events = table("events")
+      val excludedFile = events
+        .store()
+        .newScan()
+        .withRowRanges(Collections.singletonList(new Range(1L, 1L)))
+        .plan()
+        .files()
+        .get(0)
+        .file()
+        .fileName()
+      val query =
+        """SELECT e.id, e.value + a.value AS score FROM events e JOIN annotations a ON e.k = a.k
+          |WHERE e.value > 0 AND e.value + a.value < 25""".stripMargin
+      withUnavailableFile(events, excludedFile) {
+        val initial = createAndCheck(query)
+        sql("UPDATE annotations SET value = 3 WHERE id = 11")
+        val updated = refreshAndCheck(query)
+        assert(updated.nextRowId() == initial.nextRowId().longValue() + 1L)
+        checkAnswer(sql("SELECT * FROM pose_mv"), Row(1, 13))
+
+        sql("UPDATE annotations SET value = 30 WHERE id = 11")
+        val deleted = refreshAndCheck(query)
+        assert(deleted.nextRowId() == updated.nextRowId())
+        checkAnswer(sql("SELECT * FROM pose_mv"), Seq.empty[Row])
+      }
+    }
+  }
+
+  test("keep signed-zero matches when Spark evaluates the WHERE condition") {
+    // Keep the WHERE above the join to exercise the refresher's own file pruning.
+    val rules = Seq(
+      "org.apache.spark.sql.catalyst.optimizer.PushDownPredicates",
+      "org.apache.spark.sql.catalyst.optimizer.InferFiltersFromConstraints").mkString(",")
+    withSparkSQLConf("spark.sql.optimizer.excludedRules" -> rules) {
+      withTable("events", "annotations", "pose_mv") {
+        createSources("INT")
+        sql("ALTER TABLE events ADD COLUMNS (measure DOUBLE)")
+        sql("INSERT INTO events VALUES (1, 7, 10, -0.0D)")
+        sql("INSERT INTO events VALUES (2, 7, 20, 0.0D)")
+        sql("INSERT INTO annotations VALUES (11, 7, 1)")
+        val query =
+          """SELECT e.id, e.value + a.value AS score FROM events e JOIN annotations a ON e.k = a.k
+            |WHERE e.measure = 0.0D""".stripMargin
+        createAndCheck(query)
+        checkAnswer(sql("SELECT id FROM pose_mv"), Seq(Row(1), Row(2)))
+
+        sql("UPDATE annotations SET value = 2 WHERE id = 11")
+        refreshAndCheck(query)
+        checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 12), Row(2, 22)))
+      }
     }
   }
 

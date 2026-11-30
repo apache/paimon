@@ -36,7 +36,7 @@ import scala.collection.JavaConverters._
 
 class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
 
-  test("create and refresh a ROW materialized view after partial updates and a DV-only delete") {
+  test("create and refresh a Parquet materialized view after partial updates and a DV-only delete") {
     withTable("events", "pose_mv") {
       sql(s"""
              |CREATE TABLE events (id INT, payload VARIANT, enabled BOOLEAN)
@@ -58,7 +58,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       try {
         sql(s"""
                |/* Initial population */
-               |CREATE /* ROW backing table */ MATERIALIZED VIEW $view AS
+               |CREATE /* Parquet backing table */ MATERIALIZED VIEW $view AS
                |SELECT e.id, try_variant_get(e.payload, '$$.pose', 'array<float>') AS pose_200,
                |       ';' AS separator
                |FROM events AS e WHERE e.enabled;
@@ -89,7 +89,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
           .splits()
           .asScala
           .flatMap(_.asInstanceOf[DataSplit].dataFiles().asScala)
-          .forall(_.fileName().endsWith(".row")))
+          .forall(_.fileName().endsWith(".parquet")))
       val initialIds = rowIds("pose_mv")
       assert(initialIds(14) != rowIds("events")(14))
       sql("CACHE TABLE pose_mv")
@@ -391,13 +391,15 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
   test("preserve row IDs after sparse DV deletes") {
     withTable("events", "pose_mv") {
       sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
-      createMaterializedView("id")
+      val projection = "id, named_struct('constant', 1) AS details"
+      createMaterializedView(projection)
+      assert(!sql("SELECT details FROM pose_mv").schema("details").nullable)
       sql("INSERT INTO events SELECT /*+ COALESCE(1) */ CAST(id AS INT) FROM range(384)")
-      val initial = refreshAndCheck("id")
+      val initial = refreshAndCheck(projection)
       val targetIds = rowIds("pose_mv")
       assert(targetIds == rowIds("events"))
       sql("DELETE FROM events WHERE id % 2 = 0")
-      val refreshed = refreshAndCheck("id")
+      val refreshed = refreshAndCheck(projection)
       assert(refreshed.nextRowId() == initial.nextRowId())
       assert(rowIds("pose_mv") == targetIds.filter { case (id, _) => id % 2 == 1 })
     }

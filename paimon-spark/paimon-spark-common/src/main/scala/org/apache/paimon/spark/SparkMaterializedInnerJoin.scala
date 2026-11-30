@@ -22,11 +22,11 @@ import org.apache.paimon.CoreOptions.WRITE_ONLY
 import org.apache.paimon.data.BinaryRow
 import org.apache.paimon.data.serializer.InternalRowSerializer
 import org.apache.paimon.memory.{MemorySegment, MemorySegmentUtils}
-import org.apache.paimon.predicate.PredicateBuilder
+import org.apache.paimon.predicate.{Predicate, PredicateBuilder}
 import org.apache.paimon.spark.data.SparkInternalRow
 import org.apache.paimon.spark.write.{PaimonV2DataWriter, WriteTaskResult}
 import org.apache.paimon.table.{BlobDescriptorReaderFactory, FileStoreTable, KnownSplitsTable}
-import org.apache.paimon.table.materialized.DataEvolutionMaterializedJoinRefresh.JoinQuery
+import org.apache.paimon.table.materialized.DataEvolutionMaterializedJoinRefresh.{JoinQuery, Source}
 import org.apache.paimon.table.sink.CommitMessage
 import org.apache.paimon.types.RowType
 import org.apache.paimon.utils.InternalRowUtils
@@ -48,7 +48,7 @@ import scala.collection.JavaConverters._
 final private[spark] class SparkMaterializedInnerJoin(
     spark: SparkSession,
     plan: LogicalPlan,
-    sides: Seq[(DataSourceV2Relation, AttributeReference)],
+    sides: Seq[(DataSourceV2Relation, AttributeReference, Source)],
     output: StructType)
   extends JoinQuery {
 
@@ -135,7 +135,10 @@ final private[spark] class SparkMaterializedInnerJoin(
   private def result(inputs: JList[FileStoreTable], keys: Option[JSet[BinaryRow]]): DataFrame = {
     val scans = sides
       .zip(inputs.asScala)
-      .map { case ((relation, key), table) => relation -> scan(relation, key, table, keys) }
+      .map {
+        case ((relation, key, source), table) =>
+          relation -> scan(relation, key, table, Option(source.scanPredicate()), keys)
+      }
       .toMap
     val pinned = plan.transformUp { case relation: DataSourceV2Relation => scans(relation) }
     PaimonUtils.createDataset(spark, pinned)
@@ -145,11 +148,13 @@ final private[spark] class SparkMaterializedInnerJoin(
       relation: DataSourceV2Relation,
       key: AttributeReference,
       table: FileStoreTable,
+      predicate: Option[Predicate],
       keys: Option[JSet[BinaryRow]]): LogicalPlan = {
     if (table == null) {
       return LocalRelation(relation.output)
     }
     val reader = table.newReadBuilder()
+    predicate.foreach(reader.withFilter(_))
     val keyType = table.rowType().project(key.name)
     keys.foreach {
       values =>

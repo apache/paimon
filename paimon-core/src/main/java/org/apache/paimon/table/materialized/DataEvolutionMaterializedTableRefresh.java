@@ -96,7 +96,7 @@ import static org.apache.paimon.utils.InternalRowUtils.createNullCheckingFieldGe
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkState;
 
-/** Refreshes a ROW materialization of a deterministic single-table projection and filter. */
+/** Refreshes a Data Evolution materialization of a deterministic single-table projection. */
 @Experimental
 public final class DataEvolutionMaterializedTableRefresh {
 
@@ -626,11 +626,13 @@ public final class DataEvolutionMaterializedTableRefresh {
 
     static void validateTarget(FileStoreTable table) {
         CoreOptions options = table.coreOptions();
+        String format = options.fileFormatString();
         checkArgument(
                 options.dataEvolutionEnabled()
                         && options.deletionVectorsEnabled()
-                        && RowFileFormatFactory.IDENTIFIER.equals(options.fileFormatString()),
-                "Expected a ROW Data Evolution target with deletion vectors.");
+                        && (CoreOptions.FILE_FORMAT_PARQUET.equals(format)
+                                || RowFileFormatFactory.IDENTIFIER.equals(format)),
+                "Expected a Parquet or ROW Data Evolution target with deletion vectors.");
         checkArgument(
                 table.rowType().getFields().stream()
                         .noneMatch(

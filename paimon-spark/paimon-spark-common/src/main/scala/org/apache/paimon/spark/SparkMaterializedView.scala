@@ -18,12 +18,12 @@
 
 package org.apache.paimon.spark
 
-import org.apache.paimon.CoreOptions.{BUCKET, DATA_EVOLUTION_ENABLED, DELETION_VECTORS_ENABLED, FILE_FORMAT, MATERIALIZED_TABLE_DEFINITION_QUERY, ROW_TRACKING_ENABLED, TYPE}
+import org.apache.paimon.CoreOptions.{BUCKET, DATA_EVOLUTION_ENABLED, DELETION_VECTORS_ENABLED, MATERIALIZED_TABLE_DEFINITION_QUERY, ROW_TRACKING_ENABLED, TYPE}
 import org.apache.paimon.TableType
 import org.apache.paimon.catalog.Catalog.ViewNotExistException
 import org.apache.paimon.data.InternalRow
-import org.apache.paimon.format.row.RowFileFormatFactory
 import org.apache.paimon.spark.catalog.SupportView
+import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.data.SparkInternalRow
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.materialized.{DataEvolutionMaterializedJoinRefresh, DataEvolutionMaterializedTableRefresh}
@@ -33,7 +33,7 @@ import org.apache.paimon.types.{DataType, DataTypeChecks, DataTypeRoot, RowType}
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, FunctionRegistry, Resolver, TableAlreadyExistsException, UnresolvedFunction, UnresolvedRelation}
-import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, EqualTo, Expression, NamedExpression, Predicate, SubqueryExpression, Unevaluable, UnsafeProjection, UserDefinedExpression}
+import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BinaryComparison, EqualTo, Expression, In, IsNotNull, IsNull, Literal, NamedExpression, Not, Or, Predicate, SubqueryExpression, Unevaluable, UnsafeProjection, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.Inner
@@ -44,12 +44,13 @@ import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, 
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
-import org.apache.spark.sql.types.{BooleanType, ByteType, DateType, DecimalType, IntegerType, LongType, ShortType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{BooleanType, ByteType, DataType => SparkDataType, DateType, DecimalType, IntegerType, LongType, ShortType, StringType, StructField, StructType}
+import org.apache.spark.unsafe.types.UTF8String
 
 import scala.collection.JavaConverters._
 
-/** Creates and refreshes a ROW materialized view using a row-local SQL definition. */
-private[spark] object SparkMaterializedView {
+/** Creates and refreshes a Data Evolution materialized view from its SQL definition. */
+private[spark] object SparkMaterializedView extends ExpressionHelper {
 
   private val SelectRequirement =
     "The materialized table definition must be a SELECT with an optional WHERE over one " +
@@ -80,7 +81,6 @@ private[spark] object SparkMaterializedView {
       ROW_TRACKING_ENABLED.key() -> "true",
       DATA_EVOLUTION_ENABLED.key() -> "true",
       DELETION_VECTORS_ENABLED.key() -> "true",
-      FILE_FORMAT.key() -> RowFileFormatFactory.IDENTIFIER,
       MATERIALIZED_TABLE_DEFINITION_QUERY.key() -> definition
     )
     val staged =
@@ -249,7 +249,7 @@ private[spark] object SparkMaterializedView {
     val (leftKey, rightKey) = if (left.outputSet.contains(a)) (a, b) else (b, a)
     require(
       left.outputSet.contains(leftKey) && right.outputSet.contains(rightKey) &&
-        leftKey.dataType == rightKey.dataType && supportedJoinKey(leftKey),
+        leftKey.dataType == rightKey.dataType && supportsNativeComparison(leftKey.dataType),
       "A materialized INNER JOIN requires equality between two same-type physical scalar keys."
     )
 
@@ -271,24 +271,52 @@ private[spark] object SparkMaterializedView {
             table.rowType().getFieldNames.containsAll(columns),
             "The materialized table definition can use only physical source columns.")
           requireBlobData(table, table.rowType().project(columns), "source")
-          new DataEvolutionMaterializedJoinRefresh.Source(table, columns, key.name)
+          val scanPredicate = filters
+            .flatMap(splitConjunctivePredicates)
+            .filter(f => f.references.nonEmpty && f.references.subsetOf(relation.outputSet))
+            .filter(canPruneWith)
+            .reduceOption(And)
+            .flatMap(
+              convertConditionToPaimonPredicate(
+                _,
+                relation.output,
+                table.rowType(),
+                ignorePartialFailure = true))
+          new DataEvolutionMaterializedJoinRefresh.Source(
+            table,
+            columns,
+            key.name,
+            scanPredicate.orNull)
         case _ => throw new IllegalArgumentException(SelectRequirement)
       }
 
     val lhs = source(left, leftKey)
     val rhs = source(right, rightKey)
     val output = outputSchema(projects)
-    val query =
-      new SparkMaterializedInnerJoin(spark, plan, Seq(left -> leftKey, right -> rightKey), output)
+    val query = new SparkMaterializedInnerJoin(
+      spark,
+      plan,
+      Seq((left, leftKey, lhs), (right, rightKey, rhs)),
+      output)
     BoundDefinition(
       output,
       target => new DataEvolutionMaterializedJoinRefresh(target, lhs, rhs).refresh(query))
   }
 
-  private def supportedJoinKey(key: AttributeReference): Boolean = key.dataType match {
+  private def supportsNativeComparison(dataType: SparkDataType): Boolean = dataType match {
     case BooleanType | ByteType | ShortType | IntegerType | LongType | DateType | StringType => true
     case _: DecimalType => true
     case _ => false
+  }
+
+  // Restrict pruning to direct scalar predicates with Spark-compatible comparison semantics.
+  private def canPruneWith(filter: Expression): Boolean = !filter.exists {
+    case attribute: AttributeReference => !supportsNativeComparison(attribute.dataType)
+    case Literal(value: UTF8String, _) => UTF8String.fromString(value.toString) != value
+    case _: BinaryComparison | _: In | _: IsNull | _: IsNotNull | _: And | _: Or | _: Not |
+        _: Literal =>
+      false
+    case _ => true
   }
 
   private def outputSchema(projects: Seq[NamedExpression]): StructType =

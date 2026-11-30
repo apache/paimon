@@ -24,6 +24,8 @@ import org.apache.paimon.annotation.Experimental;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
+import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
@@ -31,6 +33,8 @@ import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
+
+import javax.annotation.Nullable;
 
 import java.io.FileNotFoundException;
 import java.util.ArrayList;
@@ -111,8 +115,7 @@ public final class DataEvolutionMaterializedJoinRefresh {
             throws Exception {
         try {
             Set<BinaryRow> keys = new HashSet<>();
-            if (!collectKeys(leftHead, left.key, keys)
-                    || !collectKeys(rightHead, right.key, keys)) {
+            if (!collectKeys(leftHead, left, keys) || !collectKeys(rightHead, right, keys)) {
                 return Optional.empty();
             }
             if (keys.isEmpty()) {
@@ -128,8 +131,8 @@ public final class DataEvolutionMaterializedJoinRefresh {
         }
     }
 
-    private static boolean collectKeys(MaterializedSource source, String key, Set<BinaryRow> keys)
-            throws Exception {
+    private static boolean collectKeys(
+            MaterializedSource source, Source definition, Set<BinaryRow> keys) throws Exception {
         Optional<List<Range>> changes = source.changes();
         if (!changes.isPresent()) {
             return false;
@@ -137,7 +140,7 @@ public final class DataEvolutionMaterializedJoinRefresh {
         if (changes.get().isEmpty()) {
             return true;
         }
-        RowType keyType = source.inputType.project(key);
+        RowType keyType = source.inputType.project(definition.key);
         InternalRowSerializer serializer = new InternalRowSerializer(keyType);
         long keyBytes = keys.stream().mapToLong(BinaryRow::getSizeInBytes).sum();
         for (FileStoreTable table : Arrays.asList(source.before(), source.after())) {
@@ -145,7 +148,10 @@ public final class DataEvolutionMaterializedJoinRefresh {
                 continue;
             }
             ReadBuilder read =
-                    table.newReadBuilder().withReadType(keyType).withRowRanges(changes.get());
+                    table.newReadBuilder()
+                            .withReadType(keyType)
+                            .withRowRanges(changes.get())
+                            .withPartitionFilter(definition.partitionFilter);
             try (RecordReaderIterator<InternalRow> rows =
                     new RecordReaderIterator<>(
                             read.newRead().createReader(read.newScan().plan()))) {
@@ -169,17 +175,35 @@ public final class DataEvolutionMaterializedJoinRefresh {
         return true;
     }
 
-    /** The physical input columns include the equality key, even if omitted by SELECT. */
+    /** A source with the columns needed by the query and a necessary predicate for pruning. */
     public static final class Source {
         private final FileStoreTable table;
         private final List<String> columns;
         private final String key;
+        @Nullable private final Predicate scanPredicate;
+        @Nullable private final PartitionPredicate partitionFilter;
 
-        public Source(FileStoreTable table, List<String> columns, String key) {
+        public Source(
+                FileStoreTable table,
+                List<String> columns,
+                String key,
+                @Nullable Predicate scanPredicate) {
             checkArgument(columns.contains(key), "Expected the join key in the input columns.");
             this.table = table;
             this.columns = new ArrayList<>(columns);
             this.key = key;
+            this.scanPredicate = scanPredicate;
+            this.partitionFilter =
+                    scanPredicate == null
+                            ? null
+                            : PartitionPredicate.splitPartitionPredicate(
+                                            scanPredicate, table.rowType(), table.partitionKeys())
+                                    .orElse(null);
+        }
+
+        @Nullable
+        public Predicate scanPredicate() {
+            return scanPredicate;
         }
     }
 

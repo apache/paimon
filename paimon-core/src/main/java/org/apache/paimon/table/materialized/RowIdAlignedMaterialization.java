@@ -262,10 +262,21 @@ final class RowIdAlignedMaterialization {
                         .set(CoreOptions.TARGET_FILE_ROW_NUM, Long.MAX_VALUE);
         FileStoreTable writeTarget = target.copyWithoutTimeTravel(writeOptions.toMap());
         int rowIdIndex = inputType.getFieldCount();
-        GenericRow filler = new GenericRow(target.rowType().getFieldCount());
+        RowType outputType = target.rowType();
+        GenericRow filler = new GenericRow(outputType.getFieldCount());
         ProjectedRow input = ProjectedRow.from(inputType, readType);
         AppendFileStoreWrite storeWrite = (AppendFileStoreWrite) writeTarget.store().newWrite(user);
         try (AutoCloseable closeStore = storeWrite::close) {
+            if (CoreOptions.FILE_FORMAT_PARQUET.equals(writeTarget.coreOptions().fileFormatString())
+                    && outputType.getFields().stream()
+                            .anyMatch(field -> !field.type().isNullable())) {
+                // Null placeholders keep the source row IDs and are masked by deletion vectors.
+                storeWrite.withWriteType(
+                        outputType.copy(
+                                outputType.getFields().stream()
+                                        .map(field -> field.copy(true))
+                                        .collect(Collectors.toList())));
+            }
             RecordWriter<InternalRow> writer = storeWrite.createWriter(EMPTY_ROW, UNAWARE_BUCKET);
             try (AutoCloseable closeWriter = writer::close;
                     RecordReaderIterator<InternalRow> rows =
@@ -305,7 +316,7 @@ final class RowIdAlignedMaterialization {
                                 new DataIncrement(
                                         files, Collections.emptyList(), Collections.emptyList()));
                         throw new IllegalStateException(
-                                "Expected one ROW file for row ID range " + range);
+                                "Expected one data file for row ID range " + range);
                     }
                     DataFileMeta file = files.get(0).assignFirstRowId(range.from);
                     addMessage(

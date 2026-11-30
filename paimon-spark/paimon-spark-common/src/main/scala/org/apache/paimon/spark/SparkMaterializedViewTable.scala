@@ -28,7 +28,7 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 import java.util.{Collections, HashMap => JHashMap, Map => JMap, Set => JSet}
 
-/** The Spark relation for a ROW materialization created by CREATE MATERIALIZED VIEW. */
+/** The Spark relation for a materialization created by CREATE MATERIALIZED VIEW. */
 final case class SparkMaterializedViewTable(table: FileStoreTable) extends Table with SupportsRead {
 
   override def name: String = table.fullName()
