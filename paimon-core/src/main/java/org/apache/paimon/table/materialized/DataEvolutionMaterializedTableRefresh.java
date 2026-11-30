@@ -59,23 +59,18 @@ import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.types.BigIntType;
-import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
-import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.ProjectedRow;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RangeHelper;
 import org.apache.paimon.utils.RowRangeIndex;
-import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.StringUtils;
-
-import org.apache.paimon.shade.guava30.com.google.common.hash.Hashing;
+import org.apache.paimon.utils.ThrowingConsumer;
 
 import javax.annotation.Nullable;
 
 import java.io.FileNotFoundException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.ConcurrentModificationException;
@@ -153,61 +148,29 @@ public final class DataEvolutionMaterializedTableRefresh {
 
     private long refresh(boolean alignRowIds) throws Exception {
         checkCurrentSchema(target, "target");
-        checkCurrentSchema(source, "source");
         Snapshot base = target.snapshotManager().latestSnapshot();
-        SnapshotManager sourceSnapshots = source.snapshotManager();
-        // A rollback through another table handle can replace a cached snapshot ID.
-        sourceSnapshots.invalidateCache();
-        Snapshot head = sourceSnapshots.latestSnapshot();
-        FileStoreTable input = head == null ? source : atSnapshot(source, head);
+        MaterializedSource version =
+                new MaterializedSource(
+                        source, inputColumns, base == null ? null : base.refreshState());
+        Snapshot head = version.head;
+        FileStoreTable input = version.input;
         RowType outputType = target.rowType();
-        validateBlobFields(input, inputColumns, "source");
-        RowType inputType = input.rowType().project(inputColumns);
+        RowType inputType = version.inputType;
         int sourceIdIndex = outputType.getFieldIndex(SOURCE_ROW_ID);
         checkArgument(
                 sourceIdIndex < 0 || outputType.getTypeAt(sourceIdIndex) instanceof BigIntType,
                 "The target %s field must be a BIGINT.",
                 SOURCE_ROW_ID);
 
-        long headId = head == null ? 0 : head.id();
-        String headUuid = head == null ? null : head.uuid();
-        // Rolling back an unused schema also makes its numeric ID reusable.
-        String schemaVersion =
-                input.schema().id()
-                        + ":"
-                        + Hashing.sha256()
-                                .hashString(
-                                        JsonSerdeUtil.toJson(inputType), StandardCharsets.UTF_8);
-        String sourceId = source.uuid() + "@" + sourceSnapshots.branch();
-        RefreshState previous = base == null ? null : base.refreshState();
-        Long previousId = previous == null ? null : previous.sourceSnapshots().get(sourceId);
-        String previousUuid =
-                previous == null ? null : previous.sourceSnapshotUuids().get(sourceId);
-        boolean sameSchema =
-                previous != null
-                        && schemaVersion.equals(previous.sourceSchemaVersions().get(sourceId));
-        if (sameSchema
-                && Objects.equals(headId, previousId)
-                && (head == null || (headUuid != null && headUuid.equals(previousUuid)))) {
+        long headId = version.headId();
+        if (version.unchanged) {
             return headId;
         }
 
-        Snapshot start =
-                sameSchema && previousUuid != null
-                        ? startSnapshot(sourceSnapshots, previousId)
-                        : null;
-        Optional<List<Range>> changes = Optional.empty();
-        if (start != null && head != null && previousUuid.equals(start.uuid())) {
-            Set<Integer> dependencies =
-                    inputType.getFields().stream().map(DataField::id).collect(Collectors.toSet());
-            changes = new DataEvolutionChangePlanner(input).plan(start, head, dependencies);
-        }
+        Snapshot start = version.start;
+        Optional<List<Range>> changes = version.changes();
         String commitUser = "materialized-table-" + UUID.randomUUID();
-        RefreshState state =
-                new RefreshState(
-                        Collections.singletonMap(sourceId, headId),
-                        headUuid == null ? null : Collections.singletonMap(sourceId, headUuid),
-                        Collections.singletonMap(sourceId, schemaVersion));
+        RefreshState state = MaterializedSource.progress(version);
         if (sourceIdIndex < 0 && !alignRowIds) {
             refreshProjected(
                     input, inputType, head, start, base, changes.orElse(null), commitUser, state);
@@ -220,7 +183,7 @@ public final class DataEvolutionMaterializedTableRefresh {
             RowIdAlignedMaterialization aligned =
                     RowIdAlignedMaterialization.plan(
                             input, inputType, head, target, base, changes.orElse(null));
-            try (TableCommitImpl commit = newCommit(commitUser, aligned.overwrite)) {
+            try (TableCommitImpl commit = newCommit(target, commitUser, aligned.overwrite)) {
                 List<CommitMessage> messages = new ArrayList<>();
                 try {
                     aligned.prepare(target, base, commitUser, projection, messages);
@@ -259,7 +222,7 @@ public final class DataEvolutionMaterializedTableRefresh {
         FileStoreTable writeTarget =
                 target.copyWithoutTimeTravel(
                         new Options().set(CoreOptions.WRITE_ONLY, true).toMap());
-        try (TableCommitImpl commit = newCommit(commitUser, overwrite);
+        try (TableCommitImpl commit = newCommit(target, commitUser, overwrite);
                 TableWriteImpl<?> write = writeTarget.newWrite(commitUser)) {
             List<CommitMessage> messages = new ArrayList<>();
             try {
@@ -277,7 +240,7 @@ public final class DataEvolutionMaterializedTableRefresh {
                 }
                 messages.addAll(write.prepareCommit(false, COMMIT_IDENTIFIER));
                 if (!deletes.files.isEmpty()) {
-                    prepareDeletions(base, deletes.files, messages);
+                    prepareDeletions(target, base, deletes.files, messages);
                 }
             } catch (Exception | Error failure) {
                 abort(commit, messages, failure);
@@ -298,12 +261,9 @@ public final class DataEvolutionMaterializedTableRefresh {
             String user,
             RefreshState state)
             throws Exception {
-        boolean overwrite = ranges == null;
         boolean appendOnly =
-                !overwrite && (ranges.isEmpty() || ranges.get(0).from >= start.nextRowId());
-        Map<BinaryRow, Long> delta = Collections.emptyMap();
-        TargetDeletes deletes = new TargetDeletes(target.coreOptions().deletionVectorBitmap64());
-        if (!overwrite && !appendOnly) {
+                ranges != null && (ranges.isEmpty() || ranges.get(0).from >= start.nextRowId());
+        if (ranges != null && !appendOnly) {
             Optional<Map<BinaryRow, Long>> projected;
             try {
                 projected =
@@ -321,19 +281,24 @@ public final class DataEvolutionMaterializedTableRefresh {
                 }
                 projected = Optional.empty();
             }
-            overwrite =
-                    !projected.isPresent() || !findProjectedDeletes(base, projected.get(), deletes);
-            delta = projected.orElse(Collections.emptyMap());
+            if (projected.isPresent()
+                    && commitProjectedDelta(target, base, user, state, projected.get())) {
+                return;
+            }
         }
 
-        FileStoreTable writeTarget =
-                target.copyWithoutTimeTravel(
-                        new Options().set(CoreOptions.WRITE_ONLY, true).toMap());
-        try (TableCommitImpl commit = newCommit(user, overwrite);
-                TableWriteImpl<?> write = writeTarget.newWrite(user)) {
-            List<CommitMessage> messages = new ArrayList<>();
-            try {
-                if (head != null && (overwrite || (appendOnly && !ranges.isEmpty()))) {
+        boolean overwrite = !appendOnly;
+        commitProjectedRows(
+                target,
+                base,
+                user,
+                state,
+                overwrite,
+                Collections.emptyMap(),
+                write -> {
+                    if (head == null || (!overwrite && ranges.isEmpty())) {
+                        return;
+                    }
                     ReadBuilder reader = input.newReadBuilder().withReadType(inputType);
                     if (!overwrite) {
                         reader.withRowRanges(ranges);
@@ -349,16 +314,57 @@ public final class DataEvolutionMaterializedTableRefresh {
                             }
                         }
                     }
-                } else {
+                });
+    }
+
+    static boolean commitProjectedDelta(
+            FileStoreTable target,
+            Snapshot base,
+            String user,
+            RefreshState state,
+            Map<BinaryRow, Long> delta)
+            throws Exception {
+        TargetDeletes deletes = new TargetDeletes(target.coreOptions().deletionVectorBitmap64());
+        if (!findProjectedDeletes(target, base, delta, deletes)) {
+            return false;
+        }
+        commitProjectedRows(
+                target,
+                base,
+                user,
+                state,
+                false,
+                deletes.files,
+                write -> {
                     for (Map.Entry<BinaryRow, Long> entry : delta.entrySet()) {
                         for (long remaining = entry.getValue(); remaining > 0; remaining--) {
                             write.write(entry.getKey());
                         }
                     }
-                }
+                });
+        return true;
+    }
+
+    private static void commitProjectedRows(
+            FileStoreTable target,
+            @Nullable Snapshot base,
+            String user,
+            RefreshState state,
+            boolean overwrite,
+            Map<BinaryRow, Map<String, DeletionVector>> deletes,
+            ThrowingConsumer<TableWriteImpl<?>, Exception> writeRows)
+            throws Exception {
+        FileStoreTable writeTarget =
+                target.copyWithoutTimeTravel(
+                        new Options().set(CoreOptions.WRITE_ONLY, true).toMap());
+        try (TableCommitImpl commit = newCommit(target, user, overwrite);
+                TableWriteImpl<?> write = writeTarget.newWrite(user)) {
+            List<CommitMessage> messages = new ArrayList<>();
+            try {
+                writeRows.accept(write);
                 messages.addAll(write.prepareCommit(false, COMMIT_IDENTIFIER));
-                if (!overwrite && !deletes.files.isEmpty()) {
-                    prepareDeletions(base, deletes.files, messages);
+                if (!deletes.isEmpty()) {
+                    prepareDeletions(target, base, deletes, messages);
                 }
             } catch (Exception | Error failure) {
                 abort(commit, messages, failure);
@@ -368,8 +374,9 @@ public final class DataEvolutionMaterializedTableRefresh {
         }
     }
 
-    private boolean findProjectedDeletes(
-            Snapshot base, Map<BinaryRow, Long> delta, TargetDeletes deletes) throws Exception {
+    private static boolean findProjectedDeletes(
+            FileStoreTable target, Snapshot base, Map<BinaryRow, Long> delta, TargetDeletes deletes)
+            throws Exception {
         Map<BinaryRow, Long> remaining = new HashMap<>();
         delta.forEach(
                 (value, count) -> {
@@ -527,7 +534,8 @@ public final class DataEvolutionMaterializedTableRefresh {
         return (DataSplit) split;
     }
 
-    private void prepareDeletions(
+    private static void prepareDeletions(
+            FileStoreTable target,
             Snapshot base,
             Map<BinaryRow, Map<String, DeletionVector>> deletes,
             List<CommitMessage> messages) {
@@ -567,7 +575,7 @@ public final class DataEvolutionMaterializedTableRefresh {
         }
     }
 
-    private TableCommitImpl newCommit(String user, boolean overwrite) {
+    static TableCommitImpl newCommit(FileStoreTable target, String user, boolean overwrite) {
         if (!overwrite) {
             return target.newCommit(user);
         }
@@ -586,7 +594,7 @@ public final class DataEvolutionMaterializedTableRefresh {
         }
     }
 
-    private static void publish(
+    static void publish(
             TableCommitImpl commit, List<CommitMessage> messages, RefreshState state, String user) {
         try {
             commit.commitRefresh(messages, state);
@@ -598,7 +606,7 @@ public final class DataEvolutionMaterializedTableRefresh {
         }
     }
 
-    private static void validateReadScope(FileStoreTable table, String role) {
+    static void validateReadScope(FileStoreTable table, String role) {
         checkArgument(
                 table instanceof AppendOnlyFileStoreTable,
                 "The materialized table %s must read a single branch.",
@@ -606,7 +614,7 @@ public final class DataEvolutionMaterializedTableRefresh {
         validateReadOptions(table.coreOptions(), role);
     }
 
-    private static void validateSource(FileStoreTable source, FileStoreTable target) {
+    static void validateSource(FileStoreTable source, FileStoreTable target) {
         checkArgument(
                 source.coreOptions().dataEvolutionEnabled(), "Expected a Data Evolution source.");
         checkArgument(
@@ -616,7 +624,7 @@ public final class DataEvolutionMaterializedTableRefresh {
         validateReadScope(source, "source");
     }
 
-    private static void validateTarget(FileStoreTable table) {
+    static void validateTarget(FileStoreTable table) {
         CoreOptions options = table.coreOptions();
         checkArgument(
                 options.dataEvolutionEnabled()
@@ -631,7 +639,7 @@ public final class DataEvolutionMaterializedTableRefresh {
         validateBlobFields(table, table.rowType().getFieldNames(), "target");
     }
 
-    private static void validateBlobFields(FileStoreTable table, List<String> fields, String role) {
+    static void validateBlobFields(FileStoreTable table, List<String> fields, String role) {
         checkArgument(
                 Collections.disjoint(fields, table.coreOptions().blobInlineField()),
                 "The materialized table %s cannot read BLOB descriptors or BLOB views.",
@@ -664,7 +672,7 @@ public final class DataEvolutionMaterializedTableRefresh {
                 role);
     }
 
-    private static void checkCurrentSchema(FileStoreTable table, String role) {
+    static void checkCurrentSchema(FileStoreTable table, String role) {
         TableSchema schema =
                 table.schemaManager().latestOrThrow("The " + role + " schema is missing.");
         if (schema.id() != table.schema().id()
@@ -675,7 +683,7 @@ public final class DataEvolutionMaterializedTableRefresh {
         validateReadOptions(CoreOptions.fromMap(schema.options()), role);
     }
 
-    private static FileStoreTable atSnapshot(FileStoreTable table, Snapshot snapshot) {
+    static FileStoreTable atSnapshot(FileStoreTable table, Snapshot snapshot) {
         // Pin the data, keeping the schema that the current table exposes to its readers.
         return table.copyWithoutTimeTravel(
                 new Options()
@@ -685,18 +693,6 @@ public final class DataEvolutionMaterializedTableRefresh {
                                 CoreOptions.SCALAR_INDEX_SEARCH_MODE,
                                 CoreOptions.GlobalIndexSearchMode.FULL)
                         .toMap());
-    }
-
-    @Nullable
-    private static Snapshot startSnapshot(SnapshotManager snapshots, @Nullable Long snapshotId) {
-        if (snapshotId == null || snapshotId == 0) {
-            return null;
-        }
-        try {
-            return snapshots.tryGetSnapshot(snapshotId);
-        } catch (FileNotFoundException e) {
-            return null;
-        }
     }
 
     /**
