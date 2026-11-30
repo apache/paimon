@@ -31,6 +31,8 @@ import org.apache.paimon.data.columnar.BooleanColumnVector;
 import org.apache.paimon.data.columnar.ByteColumnVector;
 import org.apache.paimon.data.columnar.BytesColumnVector;
 import org.apache.paimon.data.columnar.ColumnVector;
+import org.apache.paimon.data.columnar.ColumnarArray;
+import org.apache.paimon.data.columnar.ColumnarMap;
 import org.apache.paimon.data.columnar.DecimalColumnVector;
 import org.apache.paimon.data.columnar.DoubleColumnVector;
 import org.apache.paimon.data.columnar.FloatColumnVector;
@@ -52,6 +54,8 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.IntArrayList;
 
+import org.apache.arrow.memory.ArrowBuf;
+import org.apache.arrow.vector.BaseVariableWidthVector;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.BitVector;
 import org.apache.arrow.vector.DateDayVector;
@@ -123,12 +127,12 @@ public class ArrowFieldWriters {
             if (segments.length == 1) {
                 byte[] heapMemory = segments[0].getHeapMemory();
                 if (heapMemory != null) {
-                    ((VarCharVector) fieldVector)
-                            .setSafe(
-                                    rowIndex,
-                                    heapMemory,
-                                    binaryString.getOffset(),
-                                    binaryString.getSizeInBytes());
+                    setBytes(
+                            (VarCharVector) fieldVector,
+                            rowIndex,
+                            heapMemory,
+                            binaryString.getOffset(),
+                            binaryString.getSizeInBytes());
                     return;
                 }
             }
@@ -136,6 +140,30 @@ public class ArrowFieldWriters {
             // Else copy new byte array
             ((VarCharVector) fieldVector).setSafe(rowIndex, binaryString.toBytes());
         }
+    }
+
+    /**
+     * Writes a value at {@code index}. When the value is the next one in sequence and fits in the
+     * current buffers, this skips the capacity loops and hole filling of {@code setSafe}, which
+     * cost more than the copy for short values.
+     */
+    private static void setBytes(
+            BaseVariableWidthVector vector, int index, byte[] value, int start, int length) {
+        int lastSet = vector.getLastSet();
+        if (index == lastSet + 1) {
+            ArrowBuf offsets = vector.getOffsetBuffer();
+            long nextOffsetPosition = (long) (index + 1) * BaseVariableWidthVector.OFFSET_WIDTH;
+            if (nextOffsetPosition + BaseVariableWidthVector.OFFSET_WIDTH <= offsets.capacity()
+                    && (index >> 3) < vector.getValidityBuffer().capacity()) {
+                long startOffset =
+                        offsets.getInt((long) index * BaseVariableWidthVector.OFFSET_WIDTH);
+                if (startOffset + length <= vector.getDataBuffer().capacity()) {
+                    vector.set(index, value, start, length);
+                    return;
+                }
+            }
+        }
+        vector.setSafe(index, value, start, length);
     }
 
     /** Writer for BOOLEAN. */
@@ -196,7 +224,8 @@ public class ArrowFieldWriters {
 
         @Override
         protected void doWrite(int rowIndex, DataGetters getters, int pos) {
-            ((VarBinaryVector) fieldVector).setSafe(rowIndex, getters.getBinary(pos));
+            byte[] value = getters.getBinary(pos);
+            setBytes((VarBinaryVector) fieldVector, rowIndex, value, 0, value.length);
         }
     }
 
@@ -666,6 +695,8 @@ public class ArrowFieldWriters {
 
         private int[] reusableLengths;
 
+        private int[] reusableOffsets;
+
         public ArrayWriter(
                 FieldVector fieldVector, ArrowFieldWriter elementWriter, boolean isNullable) {
             super(fieldVector, isNullable);
@@ -691,33 +722,54 @@ public class ArrowFieldWriters {
             if (pickedInColumn == null) {
                 lenSize = startIndex + batchRows;
             } else {
-                lenSize = pickedInColumn[startIndex + batchRows - 1] + 1;
+                // The picked indexes are indexed by output position and may be descending or
+                // duplicated (e.g. when generated for the children of a nested collection), so
+                // size the buffers by the largest picked index rather than the last one.
+                int maxPicked = 0;
+                for (int i = startIndex; i < startIndex + batchRows; i++) {
+                    maxPicked = Math.max(maxPicked, pickedInColumn[i]);
+                }
+                lenSize = maxPicked + 1;
             }
 
-            // length for arrays in [0, startIndex + batchRows)
-            int[] lengths;
+            // length and child offset for arrays in [0, startIndex + batchRows)
             if (reusableLengths == null || reusableLengths.length < lenSize) {
                 reusableLengths = new int[lenSize];
+                reusableOffsets = new int[lenSize];
             }
-            lengths = reusableLengths;
+            int[] lengths = reusableLengths;
+            int[] offsets = reusableOffsets;
             // Only use the first lenSize elements, reset if needed
             for (int i = 0; i < lenSize; i++) {
                 if (arrayColumnVector.isNullAt(i)) {
                     // null values don't occupy space
                     lengths[i] = 0;
                 } else {
-                    int size = arrayColumnVector.getArray(i).size();
-                    lengths[i] = size;
+                    InternalArray array = arrayColumnVector.getArray(i);
+                    lengths[i] = array.size();
+                    // the child elements of an array are not necessarily placed right after the
+                    // elements of the previous array, some readers (e.g. parquet) insert a
+                    // placeholder slot for null / empty arrays
+                    offsets[i] =
+                            array instanceof ColumnarArray
+                                    ? ((ColumnarArray) array).getOffset()
+                                    : -1;
                 }
             }
 
             ArrayChildWriteInfo arrayChildWriteInfo =
-                    getArrayChildWriteInfo(pickedInColumn, startIndex, lengths, lenSize);
-            elementWriter.write(
-                    arrayColumnVector.getColumnVector(),
-                    arrayChildWriteInfo.pickedInColumn,
-                    arrayChildWriteInfo.startIndex,
-                    arrayChildWriteInfo.batchRows);
+                    getArrayChildWriteInfo(pickedInColumn, startIndex, batchRows, lengths, offsets);
+            if (arrayChildWriteInfo.rowByRow) {
+                writeChildrenByRow(arrayColumnVector, pickedInColumn, startIndex, batchRows);
+            } else if (arrayChildWriteInfo.batchRows > 0) {
+                // Skip the child vector lookup when there is no child element. Some column
+                // vectors (e.g. the fixed partition vectors) don't expose their child vector.
+                elementWriter.write(
+                        arrayColumnVector.getColumnVector(),
+                        arrayChildWriteInfo.pickedInColumn,
+                        arrayChildWriteInfo.startIndex,
+                        arrayChildWriteInfo.batchRows);
+            }
 
             // set ListVector
             ListVector listVector = (ListVector) fieldVector;
@@ -729,6 +781,30 @@ public class ArrowFieldWriters {
                     listVector.startNewValue(i);
                     listVector.endValue(i, lengths[row]);
                 }
+            }
+        }
+
+        /**
+         * Writes the elements one by one through {@link InternalArray}, which is used when the
+         * physical child offsets are unknown. Reading through the array always addresses the child
+         * elements correctly.
+         */
+        private void writeChildrenByRow(
+                ArrayColumnVector arrayColumnVector,
+                @Nullable int[] pickedInColumn,
+                int startIndex,
+                int batchRows) {
+            int childIndex = 0;
+            for (int i = 0; i < batchRows; i++) {
+                int row = getRowNumber(startIndex, i, pickedInColumn);
+                if (arrayColumnVector.isNullAt(row)) {
+                    continue;
+                }
+                InternalArray array = arrayColumnVector.getArray(row);
+                for (int j = 0; j < array.size(); j++) {
+                    elementWriter.write(childIndex + j, array, j);
+                }
+                childIndex += array.size();
             }
         }
 
@@ -843,6 +919,8 @@ public class ArrowFieldWriters {
 
         private int[] reusableLengths;
 
+        private int[] reusableOffsets;
+
         public MapWriter(
                 FieldVector fieldVector,
                 ArrowFieldWriter keyWriter,
@@ -873,36 +951,55 @@ public class ArrowFieldWriters {
             if (pickedInColumn == null) {
                 lenSize = startIndex + batchRows;
             } else {
-                lenSize = pickedInColumn[startIndex + batchRows - 1] + 1;
+                // The picked indexes are indexed by output position and may be descending or
+                // duplicated (e.g. when generated for the children of a nested collection), so
+                // size the buffers by the largest picked index rather than the last one.
+                int maxPicked = 0;
+                for (int i = startIndex; i < startIndex + batchRows; i++) {
+                    maxPicked = Math.max(maxPicked, pickedInColumn[i]);
+                }
+                lenSize = maxPicked + 1;
             }
 
-            // length for arrays in [0, startIndex + batchRows)
+            // length and child offset for maps in [0, startIndex + batchRows)
             if (reusableLengths == null || reusableLengths.length < lenSize) {
                 reusableLengths = new int[lenSize];
+                reusableOffsets = new int[lenSize];
             }
             int[] lengths = reusableLengths;
+            int[] offsets = reusableOffsets;
             for (int i = 0; i < lenSize; i++) {
                 if (mapColumnVector.isNullAt(i)) {
                     // null values don't occupy space
                     lengths[i] = 0;
                 } else {
-                    int size = mapColumnVector.getMap(i).size();
-                    lengths[i] = size;
+                    InternalMap map = mapColumnVector.getMap(i);
+                    lengths[i] = map.size();
+                    // the entries of a map are not necessarily placed right after the entries of
+                    // the previous map, some readers (e.g. parquet) insert a placeholder slot for
+                    // null / empty maps
+                    offsets[i] = map instanceof ColumnarMap ? ((ColumnarMap) map).getOffset() : -1;
                 }
             }
 
             ArrayChildWriteInfo arrayChildWriteInfo =
-                    getArrayChildWriteInfo(pickedInColumn, startIndex, lengths, lenSize);
-            keyWriter.write(
-                    mapColumnVector.getChildren()[0],
-                    arrayChildWriteInfo.pickedInColumn,
-                    arrayChildWriteInfo.startIndex,
-                    arrayChildWriteInfo.batchRows);
-            valueWriter.write(
-                    mapColumnVector.getChildren()[1],
-                    arrayChildWriteInfo.pickedInColumn,
-                    arrayChildWriteInfo.startIndex,
-                    arrayChildWriteInfo.batchRows);
+                    getArrayChildWriteInfo(pickedInColumn, startIndex, batchRows, lengths, offsets);
+            if (arrayChildWriteInfo.rowByRow) {
+                writeChildrenByRow(mapColumnVector, pickedInColumn, startIndex, batchRows);
+            } else if (arrayChildWriteInfo.batchRows > 0) {
+                // Skip the child vector lookup when there is no child entry. Some column vectors
+                // (e.g. the fixed partition vectors) don't expose their children.
+                keyWriter.write(
+                        mapColumnVector.getChildren()[0],
+                        arrayChildWriteInfo.pickedInColumn,
+                        arrayChildWriteInfo.startIndex,
+                        arrayChildWriteInfo.batchRows);
+                valueWriter.write(
+                        mapColumnVector.getChildren()[1],
+                        arrayChildWriteInfo.pickedInColumn,
+                        arrayChildWriteInfo.startIndex,
+                        arrayChildWriteInfo.batchRows);
+            }
 
             // set inner struct and map
             MapVector mapVector = (MapVector) fieldVector;
@@ -920,6 +1017,33 @@ public class ArrowFieldWriters {
                     listVector.startNewValue(i);
                     listVector.endValue(i, lengths[row]);
                 }
+            }
+        }
+
+        /**
+         * Writes the entries one by one through {@link InternalMap}, which is used when the
+         * physical child offsets are unknown. Reading through the map always addresses the child
+         * entries correctly.
+         */
+        private void writeChildrenByRow(
+                MapColumnVector mapColumnVector,
+                @Nullable int[] pickedInColumn,
+                int startIndex,
+                int batchRows) {
+            int childIndex = 0;
+            for (int i = 0; i < batchRows; i++) {
+                int row = getRowNumber(startIndex, i, pickedInColumn);
+                if (mapColumnVector.isNullAt(row)) {
+                    continue;
+                }
+                InternalMap map = mapColumnVector.getMap(row);
+                InternalArray keyArray = map.keyArray();
+                InternalArray valueArray = map.valueArray();
+                for (int j = 0; j < map.size(); j++) {
+                    keyWriter.write(childIndex + j, keyArray, j);
+                    valueWriter.write(childIndex + j, valueArray, j);
+                }
+                childIndex += map.size();
             }
         }
 
@@ -947,61 +1071,134 @@ public class ArrowFieldWriters {
         @Nullable final int[] pickedInColumn;
         final int startIndex;
         final int batchRows;
+        // whether the child elements must be written one by one because their physical offsets are
+        // unknown
+        final boolean rowByRow;
 
-        ArrayChildWriteInfo(@Nullable int[] pickedInColumn, int startIndex, int batchRows) {
+        private ArrayChildWriteInfo(@Nullable int[] pickedInColumn, int startIndex, int batchRows) {
+            this(pickedInColumn, startIndex, batchRows, false);
+        }
+
+        private ArrayChildWriteInfo(
+                @Nullable int[] pickedInColumn, int startIndex, int batchRows, boolean rowByRow) {
             this.pickedInColumn = pickedInColumn;
             this.startIndex = startIndex;
             this.batchRows = batchRows;
+            this.rowByRow = rowByRow;
+        }
+
+        static ArrayChildWriteInfo rowByRow(int batchRows) {
+            return new ArrayChildWriteInfo(null, 0, batchRows, true);
         }
     }
 
+    /**
+     * Computes how the child column vector should be written.
+     *
+     * @param parentOffsets the physical offset of each parent's children in the child column
+     *     vector, or a negative value if it is unknown
+     */
     private static ArrayChildWriteInfo getArrayChildWriteInfo(
             @Nullable int[] pickedInParentColumn,
             int parentStartIndex,
+            int parentBatchRows,
             int[] parentLengths,
-            int lenSize) {
+            int[] parentOffsets) {
         return pickedInParentColumn == null
-                ? getArrayChildWriteInfoWithoutDelete(parentStartIndex, parentLengths, lenSize)
+                ? getArrayChildWriteInfoWithoutDelete(
+                        parentStartIndex, parentBatchRows, parentLengths, parentOffsets)
                 : getArrayChildWriteInfoWithDelete(
-                        pickedInParentColumn, parentStartIndex, parentLengths, lenSize);
+                        pickedInParentColumn,
+                        parentStartIndex,
+                        parentBatchRows,
+                        parentLengths,
+                        parentOffsets);
     }
 
     private static ArrayChildWriteInfo getArrayChildWriteInfoWithoutDelete(
-            int parentStartIndex, int[] parentLengths, int lenSize) {
-        // the first element index which is to be written
-        int firstElementIndex = 0;
-        // batchRows of child column vector
+            int parentStartIndex, int parentBatchRows, int[] parentLengths, int[] parentOffsets) {
+        int parentEnd = parentStartIndex + parentBatchRows;
         int childBatchRows = 0;
-        for (int i = 0; i < lenSize; i++) {
-            if (i < parentStartIndex) {
-                firstElementIndex += parentLengths[i];
-            } else {
-                childBatchRows += parentLengths[i];
+        for (int i = parentStartIndex; i < parentEnd; i++) {
+            childBatchRows += parentLengths[i];
+        }
+        if (childBatchRows == 0) {
+            return new ArrayChildWriteInfo(null, 0, 0);
+        }
+
+        // The first element index which is to be written, and whether the children of the written
+        // parents are placed contiguously in the child column vector. Null / empty parents take a
+        // placeholder slot in some readers, so the physical offsets are only reliable when all
+        // offsets can be read and are contiguous.
+        int firstElementIndex = -1;
+        int expectedOffset = -1;
+        boolean contiguous = true;
+        for (int i = parentStartIndex; i < parentEnd; i++) {
+            int length = parentLengths[i];
+            if (length == 0) {
+                continue;
+            }
+            int offset = parentOffsets[i];
+            if (offset < 0) {
+                return ArrayChildWriteInfo.rowByRow(childBatchRows);
+            }
+            if (firstElementIndex < 0) {
+                firstElementIndex = offset;
+                expectedOffset = offset;
+            } else if (offset != expectedOffset) {
+                contiguous = false;
+            }
+            expectedOffset += length;
+        }
+
+        if (contiguous) {
+            return new ArrayChildWriteInfo(null, firstElementIndex, childBatchRows);
+        }
+
+        // The children are not contiguous, collect the physical indexes to be written in output
+        // order. The physical offsets may be descending or duplicated for nested collections.
+        int[] childPicked = new int[childBatchRows];
+        int childIndex = 0;
+        for (int i = parentStartIndex; i < parentEnd; i++) {
+            int length = parentLengths[i];
+            int offset = parentOffsets[i];
+            for (int j = 0; j < length; j++) {
+                childPicked[childIndex++] = offset + j;
             }
         }
-        return new ArrayChildWriteInfo(null, firstElementIndex, childBatchRows);
+        return new ArrayChildWriteInfo(childPicked, 0, childBatchRows);
     }
 
     private static ArrayChildWriteInfo getArrayChildWriteInfoWithDelete(
-            int[] pickedInParentColumn, int parentStartIndex, int[] parentLengths, int lenSize) {
-        // the first element index which is to be written
-        int firstElementIndex = 0;
-        // objects to calculate child pickedInColumn
+            int[] pickedInParentColumn,
+            int parentStartIndex,
+            int parentBatchRows,
+            int[] parentLengths,
+            int[] parentOffsets) {
+        // count the children of the picked parents first. The picked indexes are indexed by output
+        // position, so they may be descending or duplicated and must be visited in output order.
+        int parentEnd = parentStartIndex + parentBatchRows;
+        int childBatchRows = 0;
+        boolean offsetsKnown = true;
+        for (int i = parentStartIndex; i < parentEnd; i++) {
+            int row = pickedInParentColumn[i];
+            int length = parentLengths[row];
+            if (length > 0 && parentOffsets[row] < 0) {
+                offsetsKnown = false;
+            }
+            childBatchRows += length;
+        }
+        if (!offsetsKnown) {
+            return ArrayChildWriteInfo.rowByRow(childBatchRows);
+        }
+
+        // objects to calculate child pickedInColumn, preserving the output order of the parents
         IntArrayList childPicked = new IntArrayList(1024);
-        int offset = 0;
-        int currentParentPickedIndex = parentStartIndex;
-        for (int i = 0; i < lenSize; i++) {
-            if (i < pickedInParentColumn[parentStartIndex]) {
-                firstElementIndex += parentLengths[i];
-                offset = firstElementIndex;
-            } else {
-                if (i == pickedInParentColumn[currentParentPickedIndex]) {
-                    for (int pick = 0; pick < parentLengths[i]; pick++) {
-                        childPicked.add(pick + offset);
-                    }
-                    currentParentPickedIndex += 1;
-                }
-                offset += parentLengths[i];
+        for (int i = parentStartIndex; i < parentEnd; i++) {
+            int row = pickedInParentColumn[i];
+            int offset = parentOffsets[row];
+            for (int pick = 0; pick < parentLengths[row]; pick++) {
+                childPicked.add(pick + offset);
             }
         }
         return new ArrayChildWriteInfo(childPicked.toArray(), 0, childPicked.size());

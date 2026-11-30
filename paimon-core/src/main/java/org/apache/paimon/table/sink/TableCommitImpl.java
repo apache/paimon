@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.sink;
 
+import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.consumer.ConsumerManager;
@@ -32,6 +33,7 @@ import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.operation.FileStoreCommit;
 import org.apache.paimon.operation.PartitionExpire;
 import org.apache.paimon.operation.metrics.CommitMetrics;
+import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.tag.Tag;
 import org.apache.paimon.tag.TagAutoCreation;
@@ -70,6 +72,7 @@ import static java.util.Collections.emptyList;
 import static java.util.Collections.singletonList;
 import static org.apache.paimon.CoreOptions.ExpireExecutionMode;
 import static org.apache.paimon.table.sink.BatchWriteBuilder.COMMIT_IDENTIFIER;
+import static org.apache.paimon.utils.Preconditions.checkNotNull;
 import static org.apache.paimon.utils.Preconditions.checkState;
 import static org.apache.paimon.utils.ThreadPoolUtils.randomlyExecuteSequentialReturn;
 
@@ -217,17 +220,49 @@ public class TableCommitImpl implements InnerTableCommit {
         commit(COMMIT_IDENTIFIER, commitMessages);
     }
 
+    /** Publishes refreshed target data and its progress in the same snapshot. */
+    public void commitRefresh(List<CommitMessage> commitMessages, RefreshState refreshState) {
+        checkCommitted();
+        commitMultipleAndCount(
+                singletonList(createManifestCommittable(COMMIT_IDENTIFIER, commitMessages)),
+                false,
+                refreshState);
+    }
+
     @Override
     public void truncateTable() {
         checkCommitted();
-        commit.withOperation(Snapshot.Operation.TRUNCATE);
-        commit.truncateTable(COMMIT_IDENTIFIER);
+        withTemporaryOperation(
+                Snapshot.Operation.TRUNCATE, () -> commit.truncateTable(COMMIT_IDENTIFIER));
     }
 
     @Override
     public void truncatePartitions(List<Map<String, String>> partitionSpecs) {
-        commit.withOperation(Snapshot.Operation.TRUNCATE);
-        commit.dropPartitions(partitionSpecs, COMMIT_IDENTIFIER);
+        withTemporaryOperation(
+                Snapshot.Operation.TRUNCATE,
+                () -> commit.dropPartitions(partitionSpecs, COMMIT_IDENTIFIER));
+    }
+
+    @Override
+    public void truncatePartitions(PartitionPredicate partitionFilter) {
+        checkNotNull(partitionFilter, "Partition filter cannot be null.");
+        withTemporaryOperation(
+                Snapshot.Operation.TRUNCATE,
+                () -> commit.dropPartitions(partitionFilter, COMMIT_IDENTIFIER));
+    }
+
+    /**
+     * Records {@code operation} only on snapshots produced by {@code action}. A reused committer
+     * otherwise keeps the marker and later commits, including overwrite, inherit it.
+     */
+    private void withTemporaryOperation(Snapshot.Operation operation, Runnable action) {
+        Snapshot.Operation previous = commit.operation();
+        commit.withOperation(operation);
+        try {
+            action.run();
+        } finally {
+            commit.withOperation(previous);
+        }
     }
 
     @Override
@@ -287,17 +322,19 @@ public class TableCommitImpl implements InnerTableCommit {
     }
 
     public void commitMultiple(List<ManifestCommittable> committables, boolean checkAppendFiles) {
-        commitMultipleAndCount(committables, checkAppendFiles);
+        commitMultipleAndCount(committables, checkAppendFiles, null);
     }
 
     /** Commits the committables and returns how many of them published at least one snapshot. */
     private int commitMultipleAndCount(
-            List<ManifestCommittable> committables, boolean checkAppendFiles) {
+            List<ManifestCommittable> committables,
+            boolean checkAppendFiles,
+            @Nullable RefreshState refreshState) {
         if (overwritePartitionSpec == null && overwriteStaticPartitions == null) {
             int newSnapshots = 0;
             int publishedCommittables = 0;
             for (ManifestCommittable committable : committables) {
-                int snapshots = commit.commit(committable, checkAppendFiles);
+                int snapshots = commit.commit(committable, checkAppendFiles, refreshState);
                 newSnapshots += snapshots;
                 if (snapshots > 0) {
                     publishedCommittables++;
@@ -326,9 +363,10 @@ public class TableCommitImpl implements InnerTableCommit {
             }
             int newSnapshots =
                     overwriteStaticPartitions == null
-                            ? commit.overwritePartition(overwritePartitionSpec, committable)
+                            ? commit.overwritePartition(
+                                    overwritePartitionSpec, committable, refreshState)
                             : commit.overwriteStaticPartitions(
-                                    overwriteStaticPartitions, committable);
+                                    overwriteStaticPartitions, committable, refreshState);
             maintain(
                     committable.identifier(),
                     maintainExecutor,
@@ -356,7 +394,7 @@ public class TableCommitImpl implements InnerTableCommit {
         checkFilesExistence(retryCommittables);
         // Only count identifiers that published a snapshot. A dropped compaction recovery
         // publishes nothing, so callers that restart after recovery must not restart again.
-        return commitMultipleAndCount(retryCommittables, checkAppendFiles);
+        return commitMultipleAndCount(retryCommittables, checkAppendFiles, null);
     }
 
     private void checkFilesExistence(List<ManifestCommittable> committables) {
@@ -377,6 +415,7 @@ public class TableCommitImpl implements InnerTableCommit {
                         .map(indexFileFactory::toPath)
                         .forEach(files::add);
                 msg.compactIncrement().compactAfter().forEach(collector);
+                msg.compactIncrement().changelogFiles().forEach(collector);
                 msg.compactIncrement().newIndexFiles().stream()
                         .map(indexFileFactory::toPath)
                         .forEach(files::add);

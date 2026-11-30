@@ -18,15 +18,19 @@
 
 package org.apache.paimon.operation;
 
+import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.operation.metrics.CommitMetrics;
+import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.utils.FileStorePathFactory;
+
+import javax.annotation.Nullable;
 
 import java.util.List;
 import java.util.Map;
@@ -55,11 +59,23 @@ public interface FileStoreCommit extends AutoCloseable {
 
     FileStoreCommit withOperation(Snapshot.Operation operation);
 
+    /** Operation recorded on snapshots committed by this instance, or null when unset. */
+    @Nullable
+    Snapshot.Operation operation();
+
     /** Find out which committables need to be retried when recovering from the failure. */
     List<ManifestCommittable> filterCommitted(List<ManifestCommittable> committables);
 
     /** Commit from manifest committable with checkAppendFiles. */
-    int commit(ManifestCommittable committable, boolean checkAppendFiles);
+    default int commit(ManifestCommittable committable, boolean checkAppendFiles) {
+        return commit(committable, checkAppendFiles, null);
+    }
+
+    /** Publish refresh progress in the snapshot contributed by the append changes. */
+    int commit(
+            ManifestCommittable committable,
+            boolean checkAppendFiles,
+            @Nullable RefreshState refreshState);
 
     /**
      * Overwrite from manifest committable and partition.
@@ -69,10 +85,27 @@ public interface FileStoreCommit extends AutoCloseable {
      *     note that this partition does not necessarily equal to the partitions of the newly added
      *     key-values. This is just the partition to be cleaned up.
      */
-    int overwritePartition(Map<String, String> partition, ManifestCommittable committable);
+    default int overwritePartition(Map<String, String> partition, ManifestCommittable committable) {
+        return overwritePartition(partition, committable, null);
+    }
+
+    /** Publish refresh progress together with the overwrite changes. */
+    int overwritePartition(
+            Map<String, String> partition,
+            ManifestCommittable committable,
+            @Nullable RefreshState refreshState);
 
     /** Overwrite from manifest committable and specified partitions. */
-    int overwriteStaticPartitions(List<BinaryRow> partitions, ManifestCommittable committable);
+    default int overwriteStaticPartitions(
+            List<BinaryRow> partitions, ManifestCommittable committable) {
+        return overwriteStaticPartitions(partitions, committable, null);
+    }
+
+    /** Publish refresh progress together with the specified partition overwrite. */
+    int overwriteStaticPartitions(
+            List<BinaryRow> partitions,
+            ManifestCommittable committable,
+            @Nullable RefreshState refreshState);
 
     /**
      * Drop multiple partitions. The {@link Snapshot.CommitKind} of generated snapshot is {@link
@@ -81,6 +114,13 @@ public interface FileStoreCommit extends AutoCloseable {
      * @param partitions A list of partition {@link Map}s. NOTE: cannot be empty!
      */
     void dropPartitions(List<Map<String, String>> partitions, long commitIdentifier);
+
+    /**
+     * Drop the partitions {@code partitionFilter} matches in the latest snapshot of each commit
+     * attempt; a null filter matches every partition. The {@link Snapshot.CommitKind} of generated
+     * snapshot is {@link Snapshot.CommitKind#OVERWRITE}.
+     */
+    void dropPartitions(PartitionPredicate partitionFilter, long commitIdentifier);
 
     void truncateTable(long commitIdentifier);
 
@@ -111,4 +151,19 @@ public interface FileStoreCommit extends AutoCloseable {
 
     @Override
     void close();
+
+    /** A refresh couldn't acquire the lock for any commit attempt. */
+    final class CommitLockAcquisitionException extends RuntimeException {
+
+        private final String commitUser;
+
+        CommitLockAcquisitionException(String message, Throwable cause, String commitUser) {
+            super(message, cause);
+            this.commitUser = commitUser;
+        }
+
+        public String commitUser() {
+            return commitUser;
+        }
+    }
 }
