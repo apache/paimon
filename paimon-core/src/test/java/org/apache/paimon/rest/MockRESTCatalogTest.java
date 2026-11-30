@@ -222,36 +222,6 @@ class MockRESTCatalogTest extends RESTCatalogTest {
     }
 
     @Test
-    void testAlterTableRejectsMissingSchemaVersion() throws Exception {
-        Identifier identifier = Identifier.create("schema_version_validation", "orders");
-        createTable(identifier, Collections.emptyMap(), Collections.emptyList());
-        catalog.alterTable(identifier, SchemaChange.setOption("test.option", "value"), false);
-        FileStoreTable before = (FileStoreTable) catalog.getTable(identifier);
-        assertThat(before.schema().id()).isEqualTo(1L);
-
-        RESTRequest versionCheck =
-                new RESTRequest() {
-                    @JsonGetter("changes")
-                    public List<Map<String, String>> changes() {
-                        return Collections.singletonList(
-                                Collections.singletonMap("action", "checkSchemaVersion"));
-                    }
-                };
-        String resource =
-                ResourcePaths.forCatalogProperties(restCatalog.api().options())
-                        .table(identifier.getDatabaseName(), identifier.getObjectName());
-        HttpClient client = new HttpClient(restCatalogServer.getUrl());
-        assertThatThrownBy(
-                        () -> client.post(resource, versionCheck, restCatalog.api().authFunction()))
-                .isInstanceOf(BadRequestException.class)
-                .hasMessageContaining("schemaId");
-
-        FileStoreTable after = (FileStoreTable) catalog.getTable(identifier);
-        assertThat(after.schema().id()).isEqualTo(before.schema().id());
-        assertThat(after.schema().fields()).isEqualTo(before.schema().fields());
-    }
-
-    @Test
     void testCompatibilityWithServerWithoutSchemaEndpoints() throws Exception {
         restCatalogServer.setSchemaEndpointsSupported(false);
         Identifier identifier = Identifier.create("schema_compatibility", "table");

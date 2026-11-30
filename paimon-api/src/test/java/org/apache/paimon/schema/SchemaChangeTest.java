@@ -19,16 +19,10 @@
 package org.apache.paimon.schema;
 
 import org.apache.paimon.types.DataTypes;
-import org.apache.paimon.utils.JsonSerdeUtil;
 
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
-
-import java.io.UncheckedIOException;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link SchemaChange}. */
 public class SchemaChangeTest {
@@ -40,45 +34,6 @@ public class SchemaChangeTest {
     private static void assertEqualHashCode(SchemaChange a, SchemaChange b) {
         assertThat(a).isEqualTo(b);
         assertThat(a.hashCode()).isEqualTo(b.hashCode());
-    }
-
-    @ParameterizedTest
-    @ValueSource(longs = {0L, 42L, Long.MAX_VALUE})
-    void testCheckSchemaVersionJsonRoundTrip(long schemaId) {
-        SchemaChange change = SchemaChange.checkSchemaVersion(schemaId);
-
-        SchemaChange.CheckSchemaVersion restored =
-                (SchemaChange.CheckSchemaVersion)
-                        JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(change), SchemaChange.class);
-
-        assertEqualHashCode(change, restored);
-        assertThat(restored.schemaId()).isEqualTo(schemaId);
-        assertThat(JsonSerdeUtil.toFlatJson(change)).contains("\"action\":\"checkSchemaVersion\"");
-    }
-
-    @ParameterizedTest
-    @ValueSource(
-            strings = {
-                "",
-                ",\"schemaId\":null",
-                ",\"schemaId\":0.5",
-                ",\"schemaId\":\"0\"",
-                ",\"schemaId\":9223372036854775808"
-            })
-    void testCheckSchemaVersionRejectsInvalidSchemaId(String schemaIdProperty) {
-        String json = "{\"action\":\"checkSchemaVersion\"" + schemaIdProperty + "}";
-
-        assertThatThrownBy(() -> JsonSerdeUtil.fromJson(json, SchemaChange.class))
-                .isInstanceOf(UncheckedIOException.class)
-                .hasMessageContaining("schemaId");
-    }
-
-    @Test
-    void testCheckSchemaVersionEquality() {
-        assertEqualHashCode(
-                SchemaChange.checkSchemaVersion(42L), SchemaChange.checkSchemaVersion(42L));
-        assertThat(SchemaChange.checkSchemaVersion(42L))
-                .isNotEqualTo(SchemaChange.checkSchemaVersion(43L));
     }
 
     @Test

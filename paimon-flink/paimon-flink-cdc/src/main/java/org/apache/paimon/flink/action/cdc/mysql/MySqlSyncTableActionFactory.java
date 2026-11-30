@@ -102,8 +102,8 @@ public class MySqlSyncTableActionFactory extends SyncTableActionFactoryBase {
 
         System.out.println(
                 "--add_missing_columns_on_startup is false by default. Set it to true to append "
-                        + "missing MySQL columns as nullable fields and widen compatible existing "
-                        + "source column types before checking schema compatibility.");
+                        + "missing ordinary MySQL columns as nullable fields before checking schema "
+                        + "compatibility.");
         System.out.println();
 
         System.out.println("MySQL CDC source conf syntax:");

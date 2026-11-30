@@ -51,7 +51,6 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.flink.action.MultiTablesSinkMode.DIVIDED;
-import static org.apache.paimon.flink.action.cdc.CdcActionCommonUtils.listCaseConvert;
 import static org.apache.paimon.flink.action.cdc.CdcActionCommonUtils.schemaCompatible;
 import static org.apache.paimon.flink.action.cdc.CdcActionCommonUtils.tableList;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
@@ -121,6 +120,19 @@ public class MySqlSyncDatabaseAction extends SyncDatabaseActionBase {
 
     @Override
     protected void beforeBuildingSourceSink() throws Exception {
+        if (addMissingColumnsOnStartup) {
+            // Validate user-supplied source options before any table changes.
+            validateRuntimeExecutionMode();
+            recordParse();
+            String sourcePattern =
+                    String.format(
+                            "(%s)\\.(%s)",
+                            cdcSourceConfig.get(MySqlSourceOptions.DATABASE_NAME), includingTables);
+            MySqlActionUtils.buildMySqlSource(cdcSourceConfig, sourcePattern, typeMapping)
+                    .getConfigFactory()
+                    .createConfig(Math.max(0, env.getParallelism() - 1));
+        }
+
         Pattern includingPattern = Pattern.compile(includingTables);
         Pattern excludingPattern =
                 excludingTables == null ? null : Pattern.compile(excludingTables);
@@ -169,14 +181,7 @@ public class MySqlSyncDatabaseAction extends SyncDatabaseActionBase {
                 table = (FileStoreTable) catalog.getTable(identifier);
                 Supplier<String> errMsg =
                         incompatibleMessage(table.schema(), tableInfo, identifier);
-                if (addMissingColumnsOnStartup
-                        && (primaryKeys.isEmpty()
-                                || fromMySql
-                                        .primaryKeys()
-                                        .equals(listCaseConvert(primaryKeys, caseSensitive)))
-                        && fromMySql
-                                .partitionKeys()
-                                .equals(listCaseConvert(partitionKeys, caseSensitive))) {
+                if (addMissingColumnsOnStartup) {
                     try {
                         table =
                                 MySqlStartupSchemaEvolution.addMissingColumns(
@@ -186,8 +191,7 @@ public class MySqlSyncDatabaseAction extends SyncDatabaseActionBase {
                                         fromMySql,
                                         tableInfo.schema(),
                                         caseSensitive,
-                                        targetOptions,
-                                        typeMapping);
+                                        targetOptions);
                     } catch (MySqlStartupSchemaEvolution.IncompatibleSchemaException e) {
                         if (!ignoreIncompatible) {
                             throw new IllegalArgumentException(errMsg.get() + e.getMessage(), e);

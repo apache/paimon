@@ -39,7 +39,6 @@ import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
-import static org.apache.paimon.flink.action.cdc.CdcActionCommonUtils.assertSchemaCompatible;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /**
@@ -92,6 +91,16 @@ public class MySqlSyncTableAction extends SyncTableActionBase {
     }
 
     @Override
+    protected void beforeBuildingSourceSink() throws Exception {
+        if (addMissingColumnsOnStartup) {
+            // Validate parser and connector options before adding columns.
+            recordParse();
+            buildSource().getConfigFactory().createConfig(Math.max(0, env.getParallelism() - 1));
+        }
+        super.beforeBuildingSourceSink();
+    }
+
+    @Override
     protected FileStoreTable validateExistingTableSchema(
             Identifier identifier, FileStoreTable table, Schema expected, Schema source)
             throws Exception {
@@ -99,18 +108,8 @@ public class MySqlSyncTableAction extends SyncTableActionBase {
             return super.validateExistingTableSchema(identifier, table, expected, source);
         }
         validateMetadataComputedColumns(table.primaryKeys(), source.fields());
-        FileStoreTable updated =
-                MySqlStartupSchemaEvolution.addMissingColumns(
-                        catalog,
-                        identifier,
-                        table,
-                        expected,
-                        source,
-                        caseSensitive,
-                        tableConfig,
-                        typeMapping);
-        assertSchemaCompatible(updated.schema(), expected.fields());
-        return updated;
+        return MySqlStartupSchemaEvolution.addMissingColumns(
+                catalog, identifier, table, expected, source, caseSensitive, tableConfig);
     }
 
     @Override
