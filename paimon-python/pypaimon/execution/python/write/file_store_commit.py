@@ -341,6 +341,23 @@ class FileStoreCommit:
             allow_empty_commit=True,
         )
 
+    def _resolve_schema_for_partition_layout(self, schema_id, latest_schema, schemas):
+        """Resolve the schema that wrote a file id. Fall back to main on branches."""
+        if schema_id == latest_schema.id:
+            return latest_schema
+        if schema_id in schemas:
+            return schemas[schema_id]
+        file_schema = self.table.schema_manager.get_schema(schema_id)
+        if file_schema is None:
+            from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH
+            branch = self.table.current_branch()
+            if branch != DEFAULT_MAIN_BRANCH:
+                file_schema = self.table.schema_manager.copy_with_branch(
+                    DEFAULT_MAIN_BRANCH).get_schema(schema_id)
+        if file_schema is not None:
+            schemas[schema_id] = file_schema
+        return file_schema
+
     def _reject_stale_partition_layout(self, latest_schema, entries) -> None:
         """ADD files record the writer's schema. Readers rebuild partition paths from the latest schema."""
         if latest_schema is None or not entries:
@@ -352,12 +369,10 @@ class FileStoreCommit:
             if entry.kind != 0 or entry.file.schema_id == latest_schema.id:
                 continue
             schema_id = entry.file.schema_id
-            file_schema = schemas.get(schema_id)
+            file_schema = self._resolve_schema_for_partition_layout(
+                schema_id, latest_schema, schemas)
             if file_schema is None:
-                file_schema = self.table.schema_manager.get_schema(schema_id)
-                if file_schema is None:
-                    raise RuntimeError(f"Schema {schema_id} not found")
-                schemas[schema_id] = file_schema
+                continue
             written = _partition_layout(file_schema.options)
             if written != latest:
                 raise RuntimeError(

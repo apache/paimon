@@ -83,6 +83,7 @@ import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.CommitPreCallback;
 import org.apache.paimon.tag.TagPeriodHandler;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.BranchManager;
 import org.apache.paimon.utils.DataFilePathFactories;
 import org.apache.paimon.utils.ExceptionUtils;
 import org.apache.paimon.utils.FileOperationThreadPool;
@@ -124,6 +125,7 @@ import java.util.stream.Collectors;
 
 import static java.util.Collections.emptyList;
 import static java.util.Collections.emptyMap;
+import static org.apache.paimon.catalog.Identifier.DEFAULT_MAIN_BRANCH;
 import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.manifest.ManifestEntry.nullableRecordCount;
@@ -2223,10 +2225,10 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             if (schemaId == latestSchema.id()) {
                 continue;
             }
-            TableSchema fileSchema = schemas.get(schemaId);
+            TableSchema fileSchema =
+                    resolveSchemaForPartitionLayout(schemaId, latestSchema, schemas);
             if (fileSchema == null) {
-                fileSchema = schemaManager.schema(schemaId);
-                schemas.put(schemaId, fileSchema);
+                continue;
             }
             CoreOptions writtenLayout = CoreOptions.fromMap(fileSchema.options());
             if (!writtenLayout.partitionDefaultName().equals(latestLayout.partitionDefaultName())
@@ -2240,6 +2242,38 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 latestLayout.legacyPartitionName()));
             }
         }
+    }
+
+    /**
+     * Branch tables may reuse schema ids published on main; commits and tests may stamp a schema id
+     * before its schema file is visible. The fence applies only when the file schema can be
+     * resolved.
+     */
+    @Nullable
+    private TableSchema resolveSchemaForPartitionLayout(
+            long schemaId, TableSchema latestSchema, Map<Long, TableSchema> schemas) {
+        if (schemaId == latestSchema.id()) {
+            return latestSchema;
+        }
+        TableSchema cached = schemas.get(schemaId);
+        if (cached != null) {
+            return cached;
+        }
+        if (schemaManager.schemaExists(schemaId)) {
+            TableSchema fileSchema = schemaManager.schema(schemaId);
+            schemas.put(schemaId, fileSchema);
+            return fileSchema;
+        }
+        String branch = options.branch();
+        if (!BranchManager.isMainBranch(branch)) {
+            SchemaManager main = schemaManager.copyWithBranch(DEFAULT_MAIN_BRANCH);
+            if (main.schemaExists(schemaId)) {
+                TableSchema fileSchema = main.schema(schemaId);
+                schemas.put(schemaId, fileSchema);
+                return fileSchema;
+            }
+        }
+        return null;
     }
 
     /**

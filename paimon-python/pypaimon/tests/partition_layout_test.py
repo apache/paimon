@@ -80,6 +80,25 @@ class PartitionLayoutTest(unittest.TestCase):
             identifier, [SchemaChange.set_option("partition.legacy-name", "true")])
         self.assertEqual([1], self._read_ids(identifier))
 
+    def test_commit_ignores_missing_schema_file_for_layout_fence(self):
+        # Evolution tests may stamp a schema id before schema-N exists on disk.
+        identifier = "test_db.missing_schema_file"
+        arrow_schema = pa.schema([("id", pa.int64()), ("pt", pa.string())])
+        self._create(identifier, arrow_schema)
+        table = self.catalog.get_table(identifier)
+        table.table_schema.id = 1
+        write_builder = table.new_batch_write_builder()
+        table_write = write_builder.new_write()
+        table_commit = write_builder.new_commit()
+        try:
+            table_write.write_arrow(pa.Table.from_pydict(
+                {"id": [1], "pt": [None]}, schema=arrow_schema))
+            table_commit.commit(table_write.prepare_commit())
+        finally:
+            table_write.close()
+            table_commit.close()
+        self.assertIsNotNone(table.snapshot_manager().get_latest_snapshot())
+
     def test_restating_effective_partition_defaults_is_not_a_change(self):
         identifier = "test_db.restate_defaults"
         schema = pa.schema([("id", pa.int64()), ("pt", pa.string())])
