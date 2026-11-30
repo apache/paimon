@@ -1177,12 +1177,13 @@ public class CoreOptions implements Serializable {
                     .defaultValue(false)
                     .withDescription(
                             "Whether Spark compact procedures scan all candidate files in multiple batches "
-                                    + "for ordinary bucket-unaware append tables. compaction.file-num-limit "
-                                    + "limits the number of candidate files scanned per batch, not the number "
-                                    + "of files committed at once; candidate files can accumulate across "
-                                    + "batches, and only batches that produce compaction tasks are "
-                                    + "committed. Does not apply to sort compaction or incremental "
-                                    + "clustering.");
+                                    + "for ordinary bucket-unaware append tables with filesystem-managed "
+                                    + "snapshots. compaction.file-num-limit limits the number of candidate "
+                                    + "files scanned per batch. Candidate files can accumulate across batches, "
+                                    + "and only batches that produce compaction tasks are committed. For a "
+                                    + "version-managed catalog, the procedure falls back to single-batch "
+                                    + "compaction. Applies to ordinary compaction without sorting or "
+                                    + "incremental clustering.");
 
     public static final ConfigOption<Double> COMPACTION_DELETE_RATIO_THRESHOLD =
             key("compaction.delete-ratio-threshold")
