@@ -281,8 +281,18 @@ public class ConfigOptionsDocGenerator {
                 String fileName = entry.getFileName().toString();
                 Matcher matcher = CLASS_NAME_PATTERN.matcher(fileName);
                 if (matcher.matches()) {
-                    classConsumer.accept(
-                            Class.forName(packageName + '.' + matcher.group(CLASS_NAME_GROUP)));
+                    String className = packageName + '.' + matcher.group(CLASS_NAME_GROUP);
+                    try {
+                        classConsumer.accept(Class.forName(className));
+                    } catch (NoClassDefFoundError e) {
+                        // Some options classes reference engine types that are not on the
+                        // docs classpath, such as Flink's materialized table enums.
+                        LOG.warn(
+                                "Skipped options class {}: its dependencies are not on the "
+                                        + "classpath.",
+                                className,
+                                e);
+                    }
                 }
             }
         }

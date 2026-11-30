@@ -22,6 +22,7 @@ import org.apache.paimon.annotation.ConfigGroup;
 import org.apache.paimon.annotation.ConfigGroups;
 import org.apache.paimon.annotation.Documentation;
 import org.apache.paimon.docs.configuration.data.TestCommonOptions;
+import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.ConfigOption;
 import org.apache.paimon.options.ConfigOptions;
 import org.apache.paimon.options.MemorySize;
@@ -38,6 +39,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -569,6 +571,27 @@ class ConfigOptionsDocGeneratorTest {
         assertThat(ConfigOptionsDocGenerator.toSnakeCase("RocksDBOptions"))
                 .isEqualTo("rocksdb_options");
         assertThat(ConfigOptionsDocGenerator.toSnakeCase("DBOptions")).isEqualTo("db_options");
+    }
+
+    @Test
+    void testProcessConfigOptionsSkipsClassesWithMissingDependencies() throws Exception {
+        List<Class<?>> consumed = new ArrayList<>();
+        ConfigOptionsDocGenerator.processConfigOptions(
+                getProjectRootDir(),
+                "paimon-api",
+                "org.apache.paimon.options",
+                ConfigOptionsDocGenerator.DEFAULT_PATH_PREFIX,
+                optionsClass -> {
+                    // simulate a class whose static initializer needs classes that are not
+                    // on the classpath, such as Flink's materialized table enums
+                    if (CatalogOptions.class.equals(optionsClass)) {
+                        throw new NoClassDefFoundError("simulated missing dependency");
+                    }
+                    consumed.add(optionsClass);
+                });
+
+        assertThat(consumed).isNotEmpty();
+        assertThat(consumed).doesNotContain(CatalogOptions.class);
     }
 
     static String getProjectRootDir() {
