@@ -18,7 +18,9 @@
 
 package org.apache.paimon.spark.commands
 
+import org.apache.paimon.catalog.Identifier
 import org.apache.paimon.data.BinaryString
+import org.apache.paimon.schema.FileSystemSchemaManager
 import org.apache.paimon.spark.{PaimonSparkTestBase, SparkTable}
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.table.{FallbackReadFileStoreTable, FileStoreTable}
@@ -37,7 +39,7 @@ import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.storage.RDDBlockId
 
 import java.io.FileNotFoundException
-import java.util.Collections
+import java.util.{Collections, HashMap => JHashMap}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -231,6 +233,51 @@ class DataEvolutionMergeNarrowSourceTest extends PaimonSparkTestBase with Adapti
       checkAnswer(createDataset(spark, pinned.get), Seq(Row(1, 10, "historical")))
       assert(fileTable(pinned.get).options().get("scan.snapshot-id") == historicalSnapshot.toString)
       assert(fileTable(plan).options().asScala.toMap == originalOptions)
+    }
+  }
+
+  test("MERGE pins the historical snapshot selected by a persisted legacy timestamp") {
+    withTables() {
+      sql("INSERT INTO target VALUES (1,1,'target')")
+      sql("INSERT INTO source VALUES (1,10,'historical'),(2,20,'inserted')")
+      val source = loadTable("source")
+      val historical = source.snapshotManager().latestSnapshot()
+      sql("INSERT INTO source VALUES (3,30,'latest')")
+      val latest = source.snapshotManager().latestSnapshot()
+      assert(historical.schemaId() == latest.schemaId())
+      assert(historical.timeMillis() < latest.timeMillis())
+
+      // Emulate a legacy catalog schema while keeping both snapshots on that schema ID.
+      val schemas = new FileSystemSchemaManager(source.fileIO(), source.location())
+      val schema = schemas.latest().get()
+      val options = new JHashMap[String, String](schema.options())
+      val legacyKey = "log.scan.timestamp-millis"
+      options.put(legacyKey, historical.timeMillis().toString)
+      source
+        .fileIO()
+        .overwriteFileUtf8(schemas.toSchemaPath(schema.id()), schema.copy(options).toString)
+      paimonCatalog.invalidateTable(Identifier.create(dbName0, "source"))
+
+      val expected = Seq(Row(1, 10, "historical"), Row(2, 20, "inserted"))
+      val query = sql("SELECT * FROM source")
+      val plan = query.queryExecution.analyzed
+      assert(fileTable(plan).options().get(legacyKey) == historical.timeMillis().toString)
+      assert(!fileTable(plan).options().containsKey("scan.timestamp-millis"))
+      checkAnswer(query, expected)
+
+      val pinned = MergeIntoPaimonDataEvolutionTable
+        .pinNarrowSource(plan, createRelationV2("target"))
+        .get
+      checkAnswer(createDataset(spark, pinned), expected)
+
+      withNarrowPlan() {
+        sql("""MERGE INTO target t USING source s ON t.id=s.id
+              |WHEN MATCHED THEN UPDATE SET value=s.value
+              |WHEN NOT MATCHED THEN INSERT (id,value,payload)
+              |VALUES (s.id,s.value,s.insert_payload)""".stripMargin)
+        checkAnswer(sql("SELECT * FROM target"), Seq(Row(1, 10, "target"), Row(2, 20, "inserted")))
+      }
+      assert(loadTable("source").options().get(legacyKey) == historical.timeMillis().toString)
     }
   }
 

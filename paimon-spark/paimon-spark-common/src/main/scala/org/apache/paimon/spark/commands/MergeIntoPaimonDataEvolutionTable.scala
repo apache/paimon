@@ -1549,6 +1549,13 @@ object MergeIntoPaimonDataEvolutionTable {
                       .contains(source.coreOptions().startupMode()) =>
                 // Resolving scan.version can mutate options; never resolve it on the input table.
                 val copied = source.copy(new JHashMap[String, String]())
+                val scanOptions = copied.coreOptions().toConfiguration()
+                val timestampMillis = CoreOptions.SCAN_TIMESTAMP_MILLIS
+                if (!scanOptions.containsKey(timestampMillis.key())) {
+                  // TimeTravelUtil resolves canonical keys, while a batch scan also accepts aliases.
+                  Option(copied.coreOptions().scanTimestampMills())
+                    .foreach(value => scanOptions.set(timestampMillis, value))
+                }
                 Option(TimeTravelUtil.tryTravelOrLatest(copied))
                   .filter(snapshot => copied.snapshotManager().snapshotExists(snapshot.id()))
                   .flatMap {
@@ -1619,13 +1626,13 @@ object MergeIntoPaimonDataEvolutionTable {
   }
 
   private def timeTravelOptionKeys: Seq[String] = Seq(
-    CoreOptions.SCAN_SNAPSHOT_ID.key(),
-    CoreOptions.SCAN_TAG_NAME.key(),
-    CoreOptions.SCAN_WATERMARK.key(),
-    CoreOptions.SCAN_TIMESTAMP.key(),
-    CoreOptions.SCAN_TIMESTAMP_MILLIS.key(),
-    CoreOptions.SCAN_VERSION.key()
-  )
+    CoreOptions.SCAN_SNAPSHOT_ID,
+    CoreOptions.SCAN_TAG_NAME,
+    CoreOptions.SCAN_WATERMARK,
+    CoreOptions.SCAN_TIMESTAMP,
+    CoreOptions.SCAN_TIMESTAMP_MILLIS,
+    CoreOptions.SCAN_VERSION
+  ).flatMap(option => option.key() +: option.fallbackKeys().asScala.map(_.getKey()).toSeq)
 
   private[commands] def isModifiedAssignment(assignment: Assignment): Boolean = {
     !sameAttributeReference(assignment.key, assignment.value)
