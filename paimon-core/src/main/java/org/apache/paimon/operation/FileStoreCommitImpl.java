@@ -1696,34 +1696,30 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             // prepare snapshot file
             newSnapshot =
                     new Snapshot(
-                                    newSnapshotId,
-                                    latestSchemaId,
-                                    baseManifestList.getLeft(),
-                                    baseManifestList.getRight(),
-                                    deltaManifestList.getKey(),
-                                    deltaManifestList.getRight(),
-                                    changelogManifestList == null
-                                            ? null
-                                            : changelogManifestList.getKey(),
-                                    changelogManifestList == null
-                                            ? null
-                                            : changelogManifestList.getRight(),
-                                    indexManifest,
-                                    commitUser,
-                                    CoreFullVersion.get(),
-                                    identifier,
-                                    commitKind,
-                                    System.currentTimeMillis(),
-                                    totalRecordCount,
-                                    deltaRecordCount,
-                                    nullableRecordCount(changelogFiles),
-                                    currentWatermark,
-                                    statsFileName,
-                                    // if empty properties, just set to null
-                                    properties.isEmpty() ? null : properties,
-                                    nextRowIdStart,
-                                    operation)
-                            .withRefreshState(refreshState);
+                            newSnapshotId,
+                            latestSchemaId,
+                            baseManifestList.getLeft(),
+                            baseManifestList.getRight(),
+                            deltaManifestList.getKey(),
+                            deltaManifestList.getRight(),
+                            changelogManifestList == null ? null : changelogManifestList.getKey(),
+                            changelogManifestList == null ? null : changelogManifestList.getRight(),
+                            indexManifest,
+                            commitUser,
+                            CoreFullVersion.get(),
+                            identifier,
+                            commitKind,
+                            System.currentTimeMillis(),
+                            totalRecordCount,
+                            deltaRecordCount,
+                            nullableRecordCount(changelogFiles),
+                            currentWatermark,
+                            statsFileName,
+                            // if empty properties, just set to null
+                            properties.isEmpty() ? null : properties,
+                            nextRowIdStart,
+                            operation,
+                            refreshState);
         } catch (Throwable e) {
             // fails when preparing for commit, we should clean up
             commitCleaner.cleanUpReuseTmpManifests(
@@ -1931,30 +1927,30 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         }
         Snapshot newSnapshot =
                 new Snapshot(
-                                latest.id() + 1,
-                                latest.schemaId(),
-                                baseManifestList.getLeft(),
-                                baseManifestList.getRight(),
-                                deltaManifestList.getKey(),
-                                deltaManifestList.getRight(),
-                                null,
-                                null,
-                                indexManifest,
-                                commitUser,
-                                CoreFullVersion.get(),
-                                Long.MAX_VALUE,
-                                CommitKind.OVERWRITE,
-                                System.currentTimeMillis(),
-                                totalRecordCount,
-                                0L,
-                                null,
-                                latest.watermark(),
-                                latest.statistics(),
-                                // if empty properties, just set to null
-                                properties == null || properties.isEmpty() ? null : properties,
-                                nextRowId,
-                                null)
-                        .withRefreshState(refreshState);
+                        latest.id() + 1,
+                        latest.schemaId(),
+                        baseManifestList.getLeft(),
+                        baseManifestList.getRight(),
+                        deltaManifestList.getKey(),
+                        deltaManifestList.getRight(),
+                        null,
+                        null,
+                        indexManifest,
+                        commitUser,
+                        CoreFullVersion.get(),
+                        Long.MAX_VALUE,
+                        CommitKind.OVERWRITE,
+                        System.currentTimeMillis(),
+                        totalRecordCount,
+                        0L,
+                        null,
+                        latest.watermark(),
+                        latest.statistics(),
+                        // if empty properties, just set to null
+                        properties == null || properties.isEmpty() ? null : properties,
+                        nextRowId,
+                        null,
+                        refreshState);
 
         return commitSnapshotImpl(latest, newSnapshot, emptyList());
     }
@@ -2191,29 +2187,29 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         // prepare snapshot file
         Snapshot newSnapshot =
                 new Snapshot(
-                                latestSnapshot.id() + 1,
-                                latestSnapshot.schemaId(),
-                                baseManifestList.getLeft(),
-                                baseManifestList.getRight(),
-                                deltaManifestList.getLeft(),
-                                deltaManifestList.getRight(),
-                                null,
-                                null,
-                                latestSnapshot.indexManifest(),
-                                commitUser,
-                                CoreFullVersion.get(),
-                                Long.MAX_VALUE,
-                                CommitKind.COMPACT,
-                                System.currentTimeMillis(),
-                                latestSnapshot.totalRecordCount(),
-                                0L,
-                                null,
-                                latestSnapshot.watermark(),
-                                latestSnapshot.statistics(),
-                                latestSnapshot.properties(),
-                                latestSnapshot.nextRowId(),
-                                null)
-                        .withRefreshState(latestSnapshot.refreshState());
+                        latestSnapshot.id() + 1,
+                        latestSnapshot.schemaId(),
+                        baseManifestList.getLeft(),
+                        baseManifestList.getRight(),
+                        deltaManifestList.getLeft(),
+                        deltaManifestList.getRight(),
+                        null,
+                        null,
+                        latestSnapshot.indexManifest(),
+                        commitUser,
+                        CoreFullVersion.get(),
+                        Long.MAX_VALUE,
+                        CommitKind.COMPACT,
+                        System.currentTimeMillis(),
+                        latestSnapshot.totalRecordCount(),
+                        0L,
+                        null,
+                        latestSnapshot.watermark(),
+                        latestSnapshot.statistics(),
+                        latestSnapshot.properties(),
+                        latestSnapshot.nextRowId(),
+                        null,
+                        latestSnapshot.refreshState());
 
         return commitSnapshotImpl(latestSnapshot, newSnapshot, emptyList());
     }

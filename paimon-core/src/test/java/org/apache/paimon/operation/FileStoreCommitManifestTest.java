@@ -267,12 +267,20 @@ public class FileStoreCommitManifestTest extends FileStoreCommitTestBase {
     @Test
     public void testManifestReplacementAcceptsLegacySnapshotWithoutUuid() throws Exception {
         TestFileStore store = createStore(false);
-        store.commitData(Collections.singletonList(gen.next()), gen::getPartition, value -> 0);
-        Snapshot snapshot = store.snapshotManager().latestSnapshot();
         RefreshState refreshState = new RefreshState(Collections.singletonMap("events@main", 7L));
-        ObjectNode legacyJson =
-                JsonSerdeUtil.fromJson(
-                        snapshot.withRefreshState(refreshState).toJson(), ObjectNode.class);
+        Snapshot snapshot =
+                store.commitDataImpl(
+                                Collections.singletonList(gen.next()),
+                                gen::getPartition,
+                                value -> 0,
+                                false,
+                                null,
+                                null,
+                                Collections.emptyList(),
+                                (commit, committable) ->
+                                        commit.commit(committable, false, refreshState))
+                        .get(0);
+        ObjectNode legacyJson = JsonSerdeUtil.fromJson(snapshot.toJson(), ObjectNode.class);
         legacyJson.remove("uuid");
         Snapshot legacy = Snapshot.fromJson(legacyJson.toString());
         store.fileIO()
