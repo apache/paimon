@@ -19,12 +19,17 @@
 package org.apache.paimon.table.materialized;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.append.dataevolution.DataEvolutionNormalCompactTask;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
+import org.apache.paimon.catalog.CatalogLockContext;
+import org.apache.paimon.catalog.CatalogLockFactory;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BlobData;
+import org.apache.paimon.data.BlobRef;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalArray;
@@ -34,6 +39,7 @@ import org.apache.paimon.data.variant.VariantCastArgs;
 import org.apache.paimon.deletionvectors.BitmapDeletionVector;
 import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer;
+import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
@@ -41,10 +47,15 @@ import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestCommittable;
+import org.apache.paimon.operation.Lock;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.table.AppendOnlyFileStoreTable;
+import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
@@ -57,11 +68,16 @@ import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 
+import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caffeine;
+
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -69,6 +85,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
@@ -217,6 +234,259 @@ public class DataEvolutionMaterializedTableRefreshTest {
                                 .toMap());
         assertThat(readTarget(earlier))
                 .containsOnly(entry(0L, 100F), entry(1L, 110F), entry(2L, 120F));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRebuildsAfterReusingSourceSnapshotId(boolean advanceHead) throws Exception {
+        Snapshot first = append(source, event(10, 100, true));
+        Snapshot original = append(source, event(11, 110, true));
+        source.setSnapshotCache(Caffeine.newBuilder().build());
+        DataEvolutionMaterializedTableRefresh refresh = refresh(this::project);
+        assertThat(refresh.refresh()).isEqualTo(original.id());
+        assertThat(readTarget(target)).containsOnly(entry(0L, 100F), entry(1L, 110F));
+
+        FileStoreTable writer = FileStoreTableFactory.create(source.fileIO(), source.location());
+        writer.rollbackTo(first.id());
+        Snapshot replacement = append(writer, event(11, 130, true));
+        assertThat(replacement.id()).isEqualTo(original.id());
+        assertThat(replacement.uuid()).isNotEqualTo(original.uuid());
+        Snapshot head = advanceHead ? append(writer, event(12, 140, true)) : replacement;
+
+        assertThat(refresh.refresh()).isEqualTo(head.id());
+        assertProgress(head);
+        assertThat(latest(target).commitKind()).isEqualTo(Snapshot.CommitKind.OVERWRITE);
+        Map<Long, Float> expected = new HashMap<>();
+        expected.put(0L, 100F);
+        expected.put(1L, 130F);
+        if (advanceHead) {
+            expected.put(2L, 140F);
+        }
+        assertThat(readTarget(target)).containsExactlyInAnyOrderEntriesOf(expected);
+    }
+
+    @Test
+    void testRebuildsAfterSchemaOnlyChange() throws Exception {
+        source =
+                createTable(
+                        "rename_source",
+                        dataEvolutionSchema()
+                                .column("a", DataTypes.INT())
+                                .column("b", DataTypes.INT())
+                                .column("c", DataTypes.INT()));
+        target =
+                createTable(
+                        "rename_target",
+                        dataEvolutionSchema()
+                                .column(SOURCE_ROW_ID, DataTypes.BIGINT().notNull())
+                                .column("value", DataTypes.INT())
+                                .option(CoreOptions.FILE_FORMAT.key(), "row"));
+        Snapshot head = append(source, GenericRow.of(10, 20, 30));
+        List<String> columns = Collections.singletonList("a");
+        DataEvolutionMaterializedTableRefresh.Projection project =
+                row -> GenericRow.of(row.getInt(0));
+        assertThat(
+                        new DataEvolutionMaterializedTableRefresh(source, target, columns, project)
+                                .refresh())
+                .isEqualTo(head.id());
+        assertThat(readIntValues(target)).containsExactly(10);
+
+        Identifier identifier = new Identifier("db", "rename_source");
+        catalog.alterTable(identifier, SchemaChange.renameColumn("a", "old_a"), false);
+        catalog.alterTable(identifier, SchemaChange.renameColumn("b", "a"), false);
+        source = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(latest(source)).isEqualTo(head);
+
+        assertThat(
+                        new DataEvolutionMaterializedTableRefresh(source, target, columns, project)
+                                .refresh())
+                .isEqualTo(head.id());
+        assertThat(readIntValues(target)).containsExactly(20);
+        assertProgress(head);
+
+        long renamedSchemaId = source.schema().id();
+        source.rollbackSchema(head.schemaId());
+        catalog.alterTable(identifier, SchemaChange.renameColumn("a", "old_a"), false);
+        catalog.alterTable(identifier, SchemaChange.renameColumn("c", "a"), false);
+        source = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(source.schema().id()).isEqualTo(renamedSchemaId);
+        assertThat(latest(source)).isEqualTo(head);
+
+        assertThat(
+                        new DataEvolutionMaterializedTableRefresh(source, target, columns, project)
+                                .refresh())
+                .isEqualTo(head.id());
+        assertThat(readIntValues(target)).containsExactly(30);
+        assertProgress(head);
+    }
+
+    @Test
+    void testRebuildsFromIdOnlyProgress() throws Exception {
+        Snapshot head = append(source, event(10, 100, true));
+        try (TableCommitImpl commit = target.newCommit("id-only")) {
+            commit.commitRefresh(
+                    Collections.emptyList(),
+                    new RefreshState(Collections.singletonMap(sourceId(), head.id())));
+        }
+        assertThat(readTarget(target)).isEmpty();
+
+        assertThat(refresh(this::project).refresh()).isEqualTo(head.id());
+        assertThat(readTarget(target)).containsOnly(entry(0L, 100F));
+        assertProgress(head);
+    }
+
+    @Test
+    void testRebuildsWhenTargetRowsExceedLookupBudget() throws Exception {
+        source =
+                createTable(
+                        "wide_source", dataEvolutionSchema().column("value", DataTypes.BYTES()));
+        target =
+                createTable(
+                        "wide_target",
+                        dataEvolutionSchema()
+                                .column(SOURCE_ROW_ID, DataTypes.BIGINT().notNull())
+                                .column("value", DataTypes.BYTES())
+                                .option(CoreOptions.FILE_FORMAT.key(), "row"));
+        int rowCount = 32_768;
+        byte[] value = new byte[4096];
+        BatchWriteBuilder writes = source.newBatchWriteBuilder();
+        try (BatchTableWrite write = writes.newWrite();
+                BatchTableCommit commit = writes.newCommit()) {
+            for (int i = 0; i < rowCount; i++) {
+                write.write(GenericRow.of(value));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        DataEvolutionMaterializedTableRefresh refresh =
+                new DataEvolutionMaterializedTableRefresh(
+                        source, target, Collections.singletonList("value"), row -> row);
+        assertThat(refresh.refresh()).isEqualTo(latest(source).id());
+        assertThat(latest(target).totalRecordCount()).isEqualTo(rowCount);
+        ReadBuilder read = target.newReadBuilder();
+        try (RecordReaderIterator<InternalRow> rows =
+                new RecordReaderIterator<>(read.newRead().createReader(read.newScan().plan()))) {
+            int count = 0;
+            while (rows.hasNext()) {
+                assertThat(rows.next().getBinary(1)).hasSize(value.length);
+                count++;
+            }
+            assertThat(count).isEqualTo(rowCount);
+        }
+
+        try (TableCommitImpl commit = source.newCommit("truncate")) {
+            commit.truncateTable();
+        }
+        Snapshot head = latest(source);
+        assertThat(refresh.refresh()).isEqualTo(head.id());
+        assertProgress(head);
+        Snapshot rebuilt = latest(target);
+        assertThat(rebuilt.totalRecordCount()).isZero();
+        assertThat(rebuilt.indexManifest()).isNull();
+        assertThat(target.store().manifestListFactory().create().readDeltaManifests(rebuilt))
+                .isNotEmpty();
+        assertThat(target.newReadBuilder().newScan().plan().splits()).isEmpty();
+    }
+
+    @Test
+    void testMergesTargetDvsAcrossBitmapChanges() throws Exception {
+        append(
+                source,
+                event(10, 100, true),
+                event(11, 110, true),
+                event(12, 120, true),
+                event(13, 130, true));
+        DataEvolutionMaterializedTableRefresh refresh = refresh(this::project);
+        refresh.refresh();
+        Snapshot deleted = deleteFromSource(1);
+        assertThat(refresh.refresh()).isEqualTo(deleted.id());
+        assertProgress(deleted);
+
+        target = target.copy(new Options().set(CoreOptions.DELETION_VECTOR_BITMAP64, true).toMap());
+        Snapshot next = deleteFromSource(2);
+        assertThat(refresh(this::project).refresh()).isEqualTo(next.id());
+        assertThat(readTarget(target)).containsOnly(entry(0L, 100F), entry(3L, 130F));
+        assertProgress(next);
+
+        target =
+                target.copy(new Options().set(CoreOptions.DELETION_VECTOR_BITMAP64, false).toMap());
+        Snapshot last = deleteFromSource(3);
+        assertThat(refresh(this::project).refresh()).isEqualTo(last.id());
+        assertThat(readTarget(target)).containsOnly(entry(0L, 100F));
+        assertProgress(last);
+    }
+
+    @Test
+    void testAbortsStagedFilesWhenCommitLockCannotBeAcquired() throws Exception {
+        append(source, event(10, 100, true));
+        DataEvolutionMaterializedTableRefresh refresh = refresh(this::project);
+        refresh.refresh();
+        Snapshot base = latest(target);
+        Set<String> files = targetFiles();
+        Snapshot head = update(0, "payload", GenericRow.of(payload(101)));
+        CatalogEnvironment unavailable =
+                new CatalogEnvironment(
+                        new Identifier("db", "poses"),
+                        null,
+                        null,
+                        new UnavailableLockFactory(),
+                        CatalogLockContext.fromOptions(new Options()),
+                        null,
+                        false,
+                        false);
+        FileStoreTable noLock =
+                new AppendOnlyFileStoreTable(
+                                target.fileIO(), target.location(), target.schema(), unavailable)
+                        .copy(new Options().set(CoreOptions.COMMIT_MAX_RETRIES, 0).toMap());
+        DataEvolutionMaterializedTableRefresh blocked =
+                new DataEvolutionMaterializedTableRefresh(
+                        source, noLock, INPUT_COLUMNS, this::project);
+
+        assertThatThrownBy(blocked::refresh).hasRootCauseMessage("Commit lock unavailable");
+        assertThat(latest(target)).isEqualTo(base);
+        assertThat(targetFiles()).isEqualTo(files);
+        assertThat(refresh.refresh()).isEqualTo(head.id());
+        assertProgress(head);
+        assertThat(readTarget(target)).containsOnly(entry(0L, 101F));
+    }
+
+    @Test
+    void testCopiesBlobReadAsDescriptor() throws Exception {
+        source =
+                createTable(
+                        "blob_source",
+                        dataEvolutionSchema()
+                                .column("id", DataTypes.INT())
+                                .column("value", DataTypes.BLOB()));
+        target =
+                createTable(
+                        "blob_target",
+                        dataEvolutionSchema()
+                                .column(SOURCE_ROW_ID, DataTypes.BIGINT().notNull())
+                                .column("value", DataTypes.BLOB())
+                                .option(CoreOptions.FILE_FORMAT.key(), "row"));
+        byte[] bytes = {5, 13, 27};
+        Snapshot head = append(source, GenericRow.of(1, new BlobData(bytes)));
+        FileStoreTable descriptorSource =
+                source.copy(new Options().set(CoreOptions.BLOB_AS_DESCRIPTOR, true).toMap());
+        DataEvolutionMaterializedTableRefresh refresh =
+                new DataEvolutionMaterializedTableRefresh(
+                        descriptorSource,
+                        target,
+                        Collections.singletonList("value"),
+                        row -> {
+                            assertThat(row.getBlob(0)).isInstanceOf(BlobRef.class);
+                            return row;
+                        });
+
+        assertThat(refresh.refresh()).isEqualTo(head.id());
+        assertProgress(head);
+        ReadBuilder read = target.newReadBuilder();
+        try (RecordReaderIterator<InternalRow> rows =
+                new RecordReaderIterator<>(read.newRead().createReader(read.newScan().plan()))) {
+            assertThat(rows.hasNext()).isTrue();
+            assertThat(rows.next().getBlob(1).toData()).containsExactly(bytes);
+            assertThat(rows.hasNext()).isFalse();
+        }
     }
 
     @Test
@@ -473,9 +743,62 @@ public class DataEvolutionMaterializedTableRefreshTest {
     }
 
     private void assertProgress(Snapshot head) {
-        String sourceId = source.uuid() + "@" + source.snapshotManager().branch();
-        assertThat(latest(target).refreshState().sourceSnapshots())
+        RefreshState progress = latest(target).refreshState();
+        String sourceId = sourceId();
+        assertThat(progress.sourceSnapshots())
                 .containsExactlyEntriesOf(Collections.singletonMap(sourceId, head.id()));
+        assertThat(progress.sourceSnapshotUuids())
+                .containsExactlyEntriesOf(Collections.singletonMap(sourceId, head.uuid()));
+        assertThat(progress.sourceSchemaVersions()).containsOnlyKeys(sourceId);
+        assertThat(progress.sourceSchemaVersions().get(sourceId))
+                .startsWith(source.schema().id() + ":");
+    }
+
+    private String sourceId() {
+        return source.uuid() + "@" + source.snapshotManager().branch();
+    }
+
+    private static List<Integer> readIntValues(FileStoreTable table) throws Exception {
+        ReadBuilder read = table.newReadBuilder();
+        List<Integer> values = new ArrayList<>();
+        try (RecordReaderIterator<InternalRow> rows =
+                new RecordReaderIterator<>(read.newRead().createReader(read.newScan().plan()))) {
+            rows.forEachRemaining(row -> values.add(row.getInt(1)));
+        }
+        return values;
+    }
+
+    private Set<String> targetFiles() throws IOException {
+        return Arrays.stream(target.fileIO().listFiles(target.location(), true))
+                .map(FileStatus::getPath)
+                .map(Object::toString)
+                .collect(Collectors.toSet());
+    }
+
+    private static class UnavailableLockFactory implements CatalogLockFactory {
+
+        @Override
+        public String identifier() {
+            return "unavailable";
+        }
+
+        @Override
+        public Lock createLock(
+                CatalogLockContext context,
+                Identifier identifier,
+                String tableUuid,
+                String commitUser,
+                Options tableOptions) {
+            return new Lock() {
+                @Override
+                public AutoCloseable acquire() throws IOException {
+                    throw new IOException("Commit lock unavailable");
+                }
+
+                @Override
+                public void close() {}
+            };
+        }
     }
 
     /** Simulates losing the acknowledgement after the target snapshot is already visible. */

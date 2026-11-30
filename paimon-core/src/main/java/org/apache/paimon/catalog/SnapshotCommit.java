@@ -33,6 +33,7 @@ import static org.apache.paimon.utils.Preconditions.checkNotNull;
 public abstract class SnapshotCommit implements Lock {
 
     private final Lock lock;
+    private volatile boolean publicationAttempted;
 
     protected SnapshotCommit(Lock lock) {
         this.lock =
@@ -46,7 +47,16 @@ public abstract class SnapshotCommit implements Lock {
             String branch,
             List<PartitionStatistics> statistics)
             throws Exception {
-        return runWithLock(() -> commitImpl(baseSnapshotUuid, snapshot, branch, statistics));
+        return runWithLock(
+                () -> {
+                    publicationAttempted = true;
+                    return commitImpl(baseSnapshotUuid, snapshot, branch, statistics);
+                });
+    }
+
+    /** Whether this publisher has entered the backend at least once, including retries. */
+    public final boolean publicationAttempted() {
+        return publicationAttempted;
     }
 
     @Override

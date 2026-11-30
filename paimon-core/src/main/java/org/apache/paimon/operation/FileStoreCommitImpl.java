@@ -493,6 +493,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         return generatedSnapshot;
     }
 
+    @Override
+    public boolean snapshotPublicationAttempted() {
+        return snapshotCommit.publicationAttempted();
+    }
+
     private void reportCommit(
             List<ManifestEntry> appendTableFiles,
             List<ManifestEntry> appendChangelogFiles,

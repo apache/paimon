@@ -77,6 +77,9 @@ public interface FileStoreCommit extends AutoCloseable {
             boolean checkAppendFiles,
             @Nullable RefreshState refreshState);
 
+    /** Whether this committer has attempted to publish a snapshot. */
+    boolean snapshotPublicationAttempted();
+
     /**
      * Overwrite from manifest committable and partition.
      *

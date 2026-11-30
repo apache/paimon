@@ -60,6 +60,7 @@ import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.ProjectedRow;
 import org.apache.paimon.utils.Range;
@@ -68,9 +69,12 @@ import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.StringUtils;
 
+import org.apache.paimon.shade.guava30.com.google.common.hash.Hashing;
+
 import javax.annotation.Nullable;
 
 import java.io.FileNotFoundException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.ConcurrentModificationException;
@@ -102,6 +106,8 @@ public final class DataEvolutionMaterializedTableRefresh {
     public static final String SOURCE_ROW_ID = "source_row_id";
 
     private static final int MAX_TARGET_LOOKUP_RANGES = 128;
+    private static final long MAX_TARGET_LOOKUP_BYTES = 16L * 1024 * 1024;
+    private static final int TARGET_ROW_OVERHEAD_BYTES = 128;
 
     private final FileStoreTable source;
     private final FileStoreTable target;
@@ -138,6 +144,8 @@ public final class DataEvolutionMaterializedTableRefresh {
         checkCurrentSchema(source, "source");
         Snapshot base = target.snapshotManager().latestSnapshot();
         SnapshotManager sourceSnapshots = source.snapshotManager();
+        // A rollback through another table handle can replace a cached snapshot ID.
+        sourceSnapshots.invalidateCache();
         Snapshot head = sourceSnapshots.latestSnapshot();
         FileStoreTable input = head == null ? source : atSnapshot(source, head);
         RowType outputType = target.rowType();
@@ -150,45 +158,70 @@ public final class DataEvolutionMaterializedTableRefresh {
                 SOURCE_ROW_ID);
 
         long headId = head == null ? 0 : head.id();
+        String headUuid = head == null ? null : head.uuid();
+        // Rolling back an unused schema also makes its numeric ID reusable.
+        String schemaVersion =
+                input.schema().id()
+                        + ":"
+                        + Hashing.sha256()
+                                .hashString(
+                                        JsonSerdeUtil.toJson(inputType), StandardCharsets.UTF_8);
         String sourceId = source.uuid() + "@" + sourceSnapshots.branch();
         RefreshState previous = base == null ? null : base.refreshState();
         Long previousId = previous == null ? null : previous.sourceSnapshots().get(sourceId);
-        if (Objects.equals(headId, previousId)) {
+        String previousUuid =
+                previous == null ? null : previous.sourceSnapshotUuids().get(sourceId);
+        boolean sameSchema =
+                previous != null
+                        && schemaVersion.equals(previous.sourceSchemaVersions().get(sourceId));
+        if (sameSchema
+                && Objects.equals(headId, previousId)
+                && (head == null || (headUuid != null && headUuid.equals(previousUuid)))) {
             return headId;
         }
 
-        Snapshot start = startSnapshot(sourceSnapshots, previousId);
+        Snapshot start =
+                sameSchema && previousUuid != null
+                        ? startSnapshot(sourceSnapshots, previousId)
+                        : null;
         Optional<List<Range>> changes = Optional.empty();
-        if (start != null && head != null) {
+        if (start != null && head != null && previousUuid.equals(start.uuid())) {
             Set<Integer> dependencies =
                     inputType.getFields().stream().map(DataField::id).collect(Collectors.toSet());
             changes = new DataEvolutionChangePlanner(input).plan(start, head, dependencies);
         }
-        boolean overwrite = !changes.isPresent();
         List<Range> ranges = changes.orElse(Collections.emptyList());
         Row materializedRow = new Row(outputType, sourceIdIndex);
         Map<Long, TargetRow> oldRows = new HashMap<>();
-        if (!overwrite && !ranges.isEmpty()) {
+        if (!ranges.isEmpty()) {
             // IDs first allocated after the starting snapshot cannot already exist in the target.
+            long nextRowId = start.nextRowId();
             List<Range> oldRanges =
                     ranges.stream()
-                            .filter(range -> range.from < start.nextRowId())
-                            .map(
-                                    range ->
-                                            new Range(
-                                                    range.from,
-                                                    Math.min(range.to, start.nextRowId() - 1)))
+                            .filter(range -> range.from < nextRowId)
+                            .map(range -> new Range(range.from, Math.min(range.to, nextRowId - 1)))
                             .collect(Collectors.toList());
             if (!oldRanges.isEmpty()) {
-                oldRows = readTargetRows(base, oldRanges, materializedRow);
+                Optional<Map<Long, TargetRow>> matched =
+                        readTargetRows(base, oldRanges, materializedRow);
+                if (matched.isPresent()) {
+                    oldRows = matched.get();
+                } else {
+                    changes = Optional.empty();
+                }
             }
         }
 
+        boolean overwrite = !changes.isPresent();
         String commitUser = "materialized-table-" + UUID.randomUUID();
         FileStoreTable writeTarget =
                 target.copyWithoutTimeTravel(
                         new Options().set(CoreOptions.WRITE_ONLY, true).toMap());
-        RefreshState state = new RefreshState(Collections.singletonMap(sourceId, headId));
+        RefreshState state =
+                new RefreshState(
+                        Collections.singletonMap(sourceId, headId),
+                        headUuid == null ? null : Collections.singletonMap(sourceId, headUuid),
+                        Collections.singletonMap(sourceId, schemaVersion));
         try (TableCommitImpl commit = newCommit(commitUser, overwrite);
                 TableWriteImpl<?> write = writeTarget.newWrite(commitUser)) {
             List<CommitMessage> messages = new ArrayList<>();
@@ -209,12 +242,13 @@ public final class DataEvolutionMaterializedTableRefresh {
                 if (!deletes.files.isEmpty()) {
                     prepareDeletions(base, deletes.files, messages);
                 }
+                commit.commitRefresh(messages, state);
             } catch (Exception | Error failure) {
-                abort(commit, messages, failure);
+                if (!commit.snapshotPublicationAttempted()) {
+                    abort(commit, messages, failure);
+                }
                 throw failure;
             }
-            // A commit can report failure after publishing the snapshot. Only abort staged files.
-            commit.commitRefresh(messages, state);
         }
         return headId;
     }
@@ -242,8 +276,10 @@ public final class DataEvolutionMaterializedTableRefresh {
                 long id = row.getLong(inputType.getFieldCount());
                 TargetRow old = oldRows.remove(id);
                 InternalRow value = projection.project(projectedInput.replaceRow(row));
-                BinaryRow result = value == null ? null : materializedRow.create(id, value);
-                if (old != null && Objects.equals(old.value, result)) {
+                GenericRow result = value == null ? null : materializedRow.create(id, value);
+                if (old != null
+                        && result != null
+                        && old.value.equals(materializedRow.serializer.toBinaryRow(result))) {
                     continue;
                 }
                 if (old != null) {
@@ -257,7 +293,7 @@ public final class DataEvolutionMaterializedTableRefresh {
         oldRows.values().forEach(delete);
     }
 
-    private Map<Long, TargetRow> readTargetRows(
+    private Optional<Map<Long, TargetRow>> readTargetRows(
             Snapshot base, List<Range> ranges, Row materializedRow) throws Exception {
         FileStoreTable pinned = atSnapshot(target, base);
         RowType type = rowTypeWithRowId(pinned.rowType());
@@ -274,6 +310,7 @@ public final class DataEvolutionMaterializedTableRefresh {
         ProjectedRow value = ProjectedRow.from(pinned.rowType(), type);
         int rowIdIndex = type.getFieldCount() - 1;
         TableRead reader = builder.newRead();
+        long remainingBytes = MAX_TARGET_LOOKUP_BYTES;
         for (Split split : builder.newScan().plan().splits()) {
             TargetRowLocations locations = new TargetRowLocations(split);
             try (RecordReaderIterator<InternalRow> iterator =
@@ -286,14 +323,18 @@ public final class DataEvolutionMaterializedTableRefresh {
                     if (!requested.intersects(id, id)) {
                         continue;
                     }
+                    BinaryRow serialized =
+                            materializedRow.serializer.toBinaryRow(value.replaceRow(row));
+                    remainingBytes -=
+                            (long) serialized.getSizeInBytes() + TARGET_ROW_OVERHEAD_BYTES;
+                    if (remainingBytes < 0) {
+                        return Optional.empty();
+                    }
                     long targetId = row.getLong(rowIdIndex);
                     Map.Entry<Long, DataFileMeta> anchor = locations.anchor(targetId);
                     TargetRow old =
                             new TargetRow(
-                                    materializedRow
-                                            .serializer
-                                            .toBinaryRow(value.replaceRow(row))
-                                            .copy(),
+                                    serialized.copy(),
                                     locations.partition,
                                     anchor.getValue().fileName(),
                                     targetId - anchor.getKey());
@@ -301,7 +342,7 @@ public final class DataEvolutionMaterializedTableRefresh {
                 }
             }
         }
-        return results;
+        return Optional.of(results);
     }
 
     private static DataSplit dataSplit(Split split) {
@@ -442,7 +483,8 @@ public final class DataEvolutionMaterializedTableRefresh {
     private static void checkCurrentSchema(FileStoreTable table, String role) {
         TableSchema schema =
                 table.schemaManager().latestOrThrow("The " + role + " schema is missing.");
-        if (schema.id() != table.schema().id()) {
+        if (schema.id() != table.schema().id()
+                || !schema.fields().equals(table.schema().fields())) {
             throw new ConcurrentModificationException(
                     "The " + role + " schema changed. Reload the table before refreshing.");
         }
@@ -499,14 +541,15 @@ public final class DataEvolutionMaterializedTableRefresh {
             }
         }
 
-        private BinaryRow create(long sourceId, InternalRow value) {
+        private GenericRow create(long sourceId, InternalRow value) {
             checkArgument(value.getFieldCount() == getters.length, "Invalid projected row arity.");
             GenericRow row = new GenericRow(getters.length + 1);
             row.setField(sourceIdIndex, sourceId);
             for (int i = 0; i < getters.length; i++) {
                 row.setField(i < sourceIdIndex ? i : i + 1, getters[i].getFieldOrNull(value));
             }
-            return serializer.toBinaryRow(row).copy();
+            // Keep original field objects, including BLOB references with their readers.
+            return row;
         }
     }
 
