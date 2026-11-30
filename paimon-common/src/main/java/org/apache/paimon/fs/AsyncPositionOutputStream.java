@@ -216,13 +216,19 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
     }
 
     private void sendEndEvent() {
-        putEvent(new EndEvent());
+        // Not interruptible: the worker owns the underlying stream and closes it only after the
+        // end event, so cancellation must not stop this event. The queue is unbounded.
+        eventQueue.add(new EndEvent());
     }
 
     private void putEvent(AsyncEvent event) {
-        // The queue is unbounded. In particular, cancellation must not prevent the end event
-        // from reaching the worker, which owns and closes the underlying stream.
-        eventQueue.add(event);
+        try {
+            eventQueue.put(event);
+        } catch (InterruptedException e) {
+            sendEndEvent();
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(e);
+        }
     }
 
     private void checkException() throws IOException {
