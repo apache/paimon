@@ -20,6 +20,7 @@ package org.apache.paimon.table.materialized;
 
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.append.dataevolution.SerializationAssignment;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.IndexFileHandler;
@@ -30,10 +31,12 @@ import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFile;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ManifestList;
+import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.utils.DataEvolutionUtils;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SnapshotManager;
@@ -199,8 +202,8 @@ final class DataEvolutionChangePlanner {
         if (Objects.equals(before.indexManifest(), after.indexManifest())) {
             return true;
         }
-        Map<String, DeletionFile> previous = deletionFiles(before);
-        Map<String, DeletionFile> current = deletionFiles(after);
+        Map<String, Pair<BinaryRow, DeletionFile>> previous = deletionFiles(before);
+        Map<String, Pair<BinaryRow, DeletionFile>> current = deletionFiles(after);
         Set<String> changedFiles = new HashSet<>(previous.keySet());
         changedFiles.addAll(current.keySet());
         changedFiles.removeIf(name -> Objects.equals(previous.get(name), current.get(name)));
@@ -208,8 +211,20 @@ final class DataEvolutionChangePlanner {
             return true;
         }
 
-        Map<String, DataFileMeta> previousAnchors = anchors(before, changedFiles);
-        Map<String, DataFileMeta> currentAnchors = anchors(after, changedFiles);
+        Set<BinaryRow> partitions = new HashSet<>();
+        if (!table.schema().partitionKeys().isEmpty()) {
+            for (String name : changedFiles) {
+                if (previous.containsKey(name)) {
+                    partitions.add(previous.get(name).getLeft());
+                }
+                if (current.containsKey(name)) {
+                    partitions.add(current.get(name).getLeft());
+                }
+            }
+        }
+        List<BinaryRow> partitionFilter = new ArrayList<>(partitions);
+        Map<String, DataFileMeta> previousAnchors = anchors(before, changedFiles, partitionFilter);
+        Map<String, DataFileMeta> currentAnchors = anchors(after, changedFiles, partitionFilter);
         for (String name : changedFiles) {
             DataFileMeta oldAnchor = previousAnchors.get(name);
             DataFileMeta newAnchor = currentAnchors.get(name);
@@ -238,36 +253,56 @@ final class DataEvolutionChangePlanner {
         return true;
     }
 
-    private Map<String, DeletionFile> deletionFiles(Snapshot snapshot) {
-        Map<String, DeletionFile> files = new HashMap<>();
+    private Map<String, Pair<BinaryRow, DeletionFile>> deletionFiles(Snapshot snapshot) {
+        Map<String, Pair<BinaryRow, DeletionFile>> files = new HashMap<>();
         for (IndexManifestEntry entry : indexFileHandler.scan(snapshot, DELETION_VECTORS_INDEX)) {
             String path = indexFileHandler.filePath(entry).toString();
             for (DeletionVectorMeta meta : entry.indexFile().dvRanges().values()) {
                 files.put(
                         meta.dataFileName(),
-                        new DeletionFile(path, meta.offset(), meta.length(), meta.cardinality()));
+                        Pair.of(
+                                entry.partition(),
+                                new DeletionFile(
+                                        path, meta.offset(), meta.length(), meta.cardinality())));
             }
         }
         return files;
     }
 
-    private Map<String, DataFileMeta> anchors(Snapshot snapshot, Set<String> names) {
-        Map<String, DataFileMeta> files = new HashMap<>();
-        for (ManifestEntry entry :
+    private Map<String, DataFileMeta> anchors(
+            Snapshot snapshot, Set<String> names, List<BinaryRow> partitions) {
+        Map<String, DataFileMeta> files = readAnchors(snapshot, names, partitions);
+        if (!partitions.isEmpty() && files.size() != names.size()) {
+            // A missing name may have been removed, or older metadata may point to another
+            // partition. Keep the original name-only lookup for the unresolved anchors.
+            Set<String> missing = new HashSet<>(names);
+            missing.removeAll(files.keySet());
+            files.putAll(readAnchors(snapshot, missing, Collections.emptyList()));
+        }
+        return files;
+    }
+
+    private Map<String, DataFileMeta> readAnchors(
+            Snapshot snapshot, Set<String> names, List<BinaryRow> partitions) {
+        FileStoreScan scan =
                 table.store()
                         .newScan()
                         .withSnapshot(snapshot)
-                        .withDataFileNameFilter(names::contains)
-                        .plan()
-                        .files()) {
+                        .withDataFileNameFilter(names::contains);
+        if (!partitions.isEmpty()) {
+            scan.withPartitionFilter(partitions);
+        }
+        Map<String, DataFileMeta> files = new HashMap<>();
+        for (ManifestEntry entry : scan.plan().files()) {
             files.put(entry.file().fileName(), entry.file());
         }
         return files;
     }
 
     @Nullable
-    private DeletionVector readDeletionVector(@Nullable DeletionFile file) throws IOException {
-        return file == null ? null : DeletionVector.read(table.fileIO(), file);
+    private DeletionVector readDeletionVector(@Nullable Pair<BinaryRow, DeletionFile> file)
+            throws IOException {
+        return file == null ? null : DeletionVector.read(table.fileIO(), file.getRight());
     }
 
     private static void collectChangedPositions(

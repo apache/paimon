@@ -90,6 +90,7 @@ import org.apache.paimon.utils.FileStorePathFactory;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.IndexFilePathFactories;
 import org.apache.paimon.utils.InternalRowPartitionComputer;
+import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.ListUtils;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
@@ -1686,18 +1687,32 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 properties, latestMaxSequenceNumber, deltaFiles);
             }
 
-            if (latestSnapshot != null
+            boolean inheritRefreshState =
+                    latestSnapshot != null
+                            && !resetSnapshotStateForRtas
+                            && (commitKind == CommitKind.COMPACT
+                                    || commitKind == CommitKind.ANALYZE
+                                    || (commitKind == CommitKind.APPEND
+                                            && deltaFiles.isEmpty()
+                                            && !containsFileDeletionOrDeletionVectors(
+                                                    deltaFiles, indexFiles)));
+            Snapshot.RefreshState refreshState = null;
+            if (properties.containsKey(ManifestCommittable.REFRESH_STATE)) {
+                properties = new HashMap<>(properties);
+                refreshState =
+                        JsonSerdeUtil.fromJson(
+                                properties.remove(ManifestCommittable.REFRESH_STATE),
+                                Snapshot.RefreshState.class);
+            } else if (inheritRefreshState) {
+                refreshState = latestSnapshot.refreshState();
+            }
+            if (inheritRefreshState
+                    && refreshState == null
                     && latestSnapshot.properties() != null
                     && latestSnapshot
                             .properties()
                             .containsKey(MATERIALIZED_TABLE_REFRESH_CHECKPOINT)
-                    && !properties.containsKey(MATERIALIZED_TABLE_REFRESH_CHECKPOINT)
-                    && (commitKind == CommitKind.COMPACT
-                            || commitKind == CommitKind.ANALYZE
-                            || (commitKind == CommitKind.APPEND
-                                    && deltaFiles.isEmpty()
-                                    && !containsFileDeletionOrDeletionVectors(
-                                            deltaFiles, indexFiles)))) {
+                    && !properties.containsKey(MATERIALIZED_TABLE_REFRESH_CHECKPOINT)) {
                 properties = new HashMap<>(properties);
                 properties.put(
                         MATERIALIZED_TABLE_REFRESH_CHECKPOINT,
@@ -1707,29 +1722,34 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             // prepare snapshot file
             newSnapshot =
                     new Snapshot(
-                            newSnapshotId,
-                            latestSchemaId,
-                            baseManifestList.getLeft(),
-                            baseManifestList.getRight(),
-                            deltaManifestList.getKey(),
-                            deltaManifestList.getRight(),
-                            changelogManifestList == null ? null : changelogManifestList.getKey(),
-                            changelogManifestList == null ? null : changelogManifestList.getRight(),
-                            indexManifest,
-                            commitUser,
-                            CoreFullVersion.get(),
-                            identifier,
-                            commitKind,
-                            System.currentTimeMillis(),
-                            totalRecordCount,
-                            deltaRecordCount,
-                            nullableRecordCount(changelogFiles),
-                            currentWatermark,
-                            statsFileName,
-                            // if empty properties, just set to null
-                            properties.isEmpty() ? null : properties,
-                            nextRowIdStart,
-                            operation);
+                                    newSnapshotId,
+                                    latestSchemaId,
+                                    baseManifestList.getLeft(),
+                                    baseManifestList.getRight(),
+                                    deltaManifestList.getKey(),
+                                    deltaManifestList.getRight(),
+                                    changelogManifestList == null
+                                            ? null
+                                            : changelogManifestList.getKey(),
+                                    changelogManifestList == null
+                                            ? null
+                                            : changelogManifestList.getRight(),
+                                    indexManifest,
+                                    commitUser,
+                                    CoreFullVersion.get(),
+                                    identifier,
+                                    commitKind,
+                                    System.currentTimeMillis(),
+                                    totalRecordCount,
+                                    deltaRecordCount,
+                                    nullableRecordCount(changelogFiles),
+                                    currentWatermark,
+                                    statsFileName,
+                                    // if empty properties, just set to null
+                                    properties.isEmpty() ? null : properties,
+                                    nextRowIdStart,
+                                    operation)
+                            .withRefreshState(refreshState);
         } catch (Throwable e) {
             // fails when preparing for commit, we should clean up
             commitCleaner.cleanUpReuseTmpManifests(
@@ -1888,6 +1908,26 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             @Nullable String indexManifest,
             @Nullable Long nextRowId,
             @Nullable Map<String, String> properties) {
+        return replaceManifestList(
+                latest,
+                totalRecordCount,
+                baseManifestList,
+                deltaManifestList,
+                indexManifest,
+                nextRowId,
+                properties,
+                latest.refreshState());
+    }
+
+    public boolean replaceManifestList(
+            Snapshot latest,
+            long totalRecordCount,
+            Pair<String, Long> baseManifestList,
+            Pair<String, Long> deltaManifestList,
+            @Nullable String indexManifest,
+            @Nullable Long nextRowId,
+            @Nullable Map<String, String> properties,
+            @Nullable Snapshot.RefreshState refreshState) {
         return runWithLock(
                 () ->
                         replaceManifestListOnceWithoutLock(
@@ -1897,7 +1937,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 deltaManifestList,
                                 indexManifest,
                                 nextRowId,
-                                properties),
+                                properties,
+                                refreshState),
                 AcquireMode.REQUIRED);
     }
 
@@ -1908,36 +1949,38 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             Pair<String, Long> deltaManifestList,
             @Nullable String indexManifest,
             @Nullable Long nextRowId,
-            @Nullable Map<String, String> properties) {
+            @Nullable Map<String, String> properties,
+            @Nullable Snapshot.RefreshState refreshState) {
         Snapshot head = snapshotManager.latestSnapshot();
         if (head == null || !head.equals(latest)) {
             return false;
         }
         Snapshot newSnapshot =
                 new Snapshot(
-                        latest.id() + 1,
-                        latest.schemaId(),
-                        baseManifestList.getLeft(),
-                        baseManifestList.getRight(),
-                        deltaManifestList.getKey(),
-                        deltaManifestList.getRight(),
-                        null,
-                        null,
-                        indexManifest,
-                        commitUser,
-                        CoreFullVersion.get(),
-                        Long.MAX_VALUE,
-                        CommitKind.OVERWRITE,
-                        System.currentTimeMillis(),
-                        totalRecordCount,
-                        0L,
-                        null,
-                        latest.watermark(),
-                        latest.statistics(),
-                        // if empty properties, just set to null
-                        properties == null || properties.isEmpty() ? null : properties,
-                        nextRowId,
-                        null);
+                                latest.id() + 1,
+                                latest.schemaId(),
+                                baseManifestList.getLeft(),
+                                baseManifestList.getRight(),
+                                deltaManifestList.getKey(),
+                                deltaManifestList.getRight(),
+                                null,
+                                null,
+                                indexManifest,
+                                commitUser,
+                                CoreFullVersion.get(),
+                                Long.MAX_VALUE,
+                                CommitKind.OVERWRITE,
+                                System.currentTimeMillis(),
+                                totalRecordCount,
+                                0L,
+                                null,
+                                latest.watermark(),
+                                latest.statistics(),
+                                // if empty properties, just set to null
+                                properties == null || properties.isEmpty() ? null : properties,
+                                nextRowId,
+                                null)
+                        .withRefreshState(refreshState);
 
         return commitSnapshotImpl(latest, newSnapshot, emptyList());
     }
@@ -2174,28 +2217,29 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         // prepare snapshot file
         Snapshot newSnapshot =
                 new Snapshot(
-                        latestSnapshot.id() + 1,
-                        latestSnapshot.schemaId(),
-                        baseManifestList.getLeft(),
-                        baseManifestList.getRight(),
-                        deltaManifestList.getLeft(),
-                        deltaManifestList.getRight(),
-                        null,
-                        null,
-                        latestSnapshot.indexManifest(),
-                        commitUser,
-                        CoreFullVersion.get(),
-                        Long.MAX_VALUE,
-                        CommitKind.COMPACT,
-                        System.currentTimeMillis(),
-                        latestSnapshot.totalRecordCount(),
-                        0L,
-                        null,
-                        latestSnapshot.watermark(),
-                        latestSnapshot.statistics(),
-                        latestSnapshot.properties(),
-                        latestSnapshot.nextRowId(),
-                        null);
+                                latestSnapshot.id() + 1,
+                                latestSnapshot.schemaId(),
+                                baseManifestList.getLeft(),
+                                baseManifestList.getRight(),
+                                deltaManifestList.getLeft(),
+                                deltaManifestList.getRight(),
+                                null,
+                                null,
+                                latestSnapshot.indexManifest(),
+                                commitUser,
+                                CoreFullVersion.get(),
+                                Long.MAX_VALUE,
+                                CommitKind.COMPACT,
+                                System.currentTimeMillis(),
+                                latestSnapshot.totalRecordCount(),
+                                0L,
+                                null,
+                                latestSnapshot.watermark(),
+                                latestSnapshot.statistics(),
+                                latestSnapshot.properties(),
+                                latestSnapshot.nextRowId(),
+                                null)
+                        .withRefreshState(latestSnapshot.refreshState());
 
         return commitSnapshotImpl(latestSnapshot, newSnapshot, emptyList());
     }

@@ -18,11 +18,14 @@
 
 package org.apache.spark.sql.paimon.shims
 
+import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{Column, DataFrame, Dataset, Row, SparkSession}
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.catalog.FunctionResourceLoader
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
 import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, LogicalPlan}
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.types.StructType
 
 trait ClassicApi {
 
@@ -33,6 +36,11 @@ trait ClassicApi {
   def createDataset(data: DataFrame): DataFrame
 
   def createDataset(sparkSession: SparkSession, logicalPlan: LogicalPlan): Dataset[Row]
+
+  def createDataset(
+      sparkSession: SparkSession,
+      rows: RDD[InternalRow],
+      schema: StructType): DataFrame
 
   def createDiskCachedDataset(
       sparkSession: SparkSession,

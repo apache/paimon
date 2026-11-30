@@ -124,7 +124,8 @@ public class RemoveUnexistingManifests {
                 deltaManifestList,
                 latest.indexManifest(),
                 latest.nextRowId(),
-                properties)) {
+                properties,
+                null)) {
             throw new RuntimeException(
                     "Failed, snapshot conflict, maybe multiple jobs is running to commit snapshots.");
         }

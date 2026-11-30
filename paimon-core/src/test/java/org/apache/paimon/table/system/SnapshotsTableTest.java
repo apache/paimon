@@ -294,6 +294,7 @@ public class SnapshotsTableTest extends TableTestBase {
                                     ? null
                                     : BinaryString.fromString(snapshot.operation().toString()),
                             BinaryString.fromString(snapshot.writerVersion()),
+                            null,
                             null));
         }
 

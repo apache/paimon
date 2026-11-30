@@ -27,17 +27,22 @@ import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.CatalogLockContext;
 import org.apache.paimon.catalog.CatalogLockFactory;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.data.variant.GenericVariant;
 import org.apache.paimon.data.variant.VariantCastArgs;
 import org.apache.paimon.deletionvectors.BitmapDeletionVector;
 import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer;
 import org.apache.paimon.fs.FileStatus;
+import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexTestUtils;
+import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
@@ -45,6 +50,8 @@ import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestCommittable;
+import org.apache.paimon.manifest.ManifestFileMeta;
+import org.apache.paimon.manifest.ManifestList;
 import org.apache.paimon.operation.Lock;
 import org.apache.paimon.operation.RemoveUnexistingManifests;
 import org.apache.paimon.options.Options;
@@ -61,15 +68,17 @@ import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitCallback;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.sink.RowPartitionKeyExtractor;
 import org.apache.paimon.table.sink.TableCommitImpl;
+import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
-import org.apache.paimon.utils.JsonSerdeUtil;
+import org.apache.paimon.utils.ByteArrayKey;
+import org.apache.paimon.utils.CloseableIterator;
 import org.apache.paimon.utils.Range;
-
-import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.core.type.TypeReference;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -90,13 +99,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.Snapshot.MATERIALIZED_TABLE_REFRESH_CHECKPOINT;
+import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.SOURCE_ROW_ID;
+import static org.apache.paimon.table.sink.BatchWriteBuilder.COMMIT_IDENTIFIER;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.entry;
@@ -141,6 +153,169 @@ public class DataEvolutionMaterializedTableRefreshTest {
     void tearDown() throws Exception {
         LostCommitResponse.FAIL_NEXT.set(false);
         catalog.close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testPrunesTargetFilesWhenDeletingProjectedCopies(boolean withStats) throws Exception {
+        FileStoreTable output =
+                createTable(
+                        "projected_rows",
+                        dataEvolutionSchema()
+                                .column("value", DataTypes.INT())
+                                .column("label", DataTypes.INT())
+                                .option(
+                                        CoreOptions.METADATA_STATS_MODE.key(),
+                                        withStats
+                                                ? CoreOptions.METADATA_STATS_MODE.defaultValue()
+                                                : "none")
+                                .option(CoreOptions.FILE_FORMAT.key(), "row"));
+        Set<String> opened = ConcurrentHashMap.newKeySet();
+        FileStoreTable observed =
+                FileStoreTableFactory.create(
+                        new LocalFileIO() {
+                            @Override
+                            public SeekableInputStream newInputStream(
+                                    org.apache.paimon.fs.Path path) throws IOException {
+                                opened.add(path.getName());
+                                return super.newInputStream(path);
+                            }
+                        },
+                        output.location());
+        DataEvolutionMaterializedQueryRefresh query =
+                new DataEvolutionMaterializedQueryRefresh(
+                        observed,
+                        Collections.singletonList(
+                                new DataEvolutionMaterializedQueryRefresh.Source(
+                                        source, Collections.singletonList("id"))));
+
+        GenericRow unrelated = GenericRow.of(999, 7);
+        GenericRow duplicate = GenericRow.of(null, 7);
+        GenericRow removed = GenericRow.of(20, 8);
+        GenericRow crossMatch = GenericRow.of(20, 7);
+        AtomicReference<String> unrelatedFile = new AtomicReference<>();
+        AtomicReference<String> matchingFile = new AtomicReference<>();
+        append(source, event(10, 100, true));
+        query.refresh(
+                true,
+                (inputs, full, sink) -> {
+                    assertThat(full).isTrue();
+                    unrelatedFile.set(stageProjectedRows(sink, unrelated));
+                    matchingFile.set(
+                            stageProjectedRows(sink, duplicate, duplicate, removed, crossMatch));
+                });
+
+        InternalRowSerializer serializer = new InternalRowSerializer(output.rowType());
+        Map<ByteArrayKey, Long> copies = new HashMap<>();
+        copies.put(new ByteArrayKey(serializer.toBinaryRow(duplicate).copy().toBytes()), 1L);
+        copies.put(new ByteArrayKey(serializer.toBinaryRow(removed).copy().toBytes()), 1L);
+        Snapshot head = append(source, event(11, 110, true));
+        opened.clear();
+        query.refresh(
+                true,
+                (inputs, full, sink) -> {
+                    assertThat(full).isFalse();
+                    sink.deleteCopies(copies);
+                });
+
+        assertThat(opened).contains(matchingFile.get());
+        if (withStats) {
+            assertThat(opened).doesNotContain(unrelatedFile.get());
+        } else {
+            assertThat(opened).contains(unrelatedFile.get());
+        }
+        assertThat(latest(observed).refreshState().sourceSnapshots().values())
+                .containsExactly(head.id());
+        ReadBuilder read = observed.newReadBuilder();
+        List<GenericRow> visible = new ArrayList<>();
+        try (RecordReaderIterator<InternalRow> rows =
+                new RecordReaderIterator<>(read.newRead().createReader(read.newScan().plan()))) {
+            rows.forEachRemaining(
+                    row ->
+                            visible.add(
+                                    GenericRow.of(
+                                            row.isNullAt(0) ? null : row.getInt(0),
+                                            row.getInt(1))));
+        }
+        assertThat(visible).containsExactlyInAnyOrder(unrelated, duplicate, crossMatch);
+    }
+
+    @Test
+    void testDistributedTargetScanPrunesExactPartitionTuples() throws Exception {
+        FileStoreTable output =
+                createTable(
+                        "partitioned_projected_rows",
+                        dataEvolutionSchema()
+                                .column("value", DataTypes.INT())
+                                .column("p", DataTypes.INT())
+                                .column("q", DataTypes.INT())
+                                .partitionKeys("q", "p")
+                                .option(CoreOptions.FILE_FORMAT.key(), "row"));
+        DataEvolutionMaterializedQueryRefresh query =
+                new DataEvolutionMaterializedQueryRefresh(
+                        output,
+                        Collections.singletonList(
+                                new DataEvolutionMaterializedQueryRefresh.Source(
+                                        source, Collections.singletonList("id"))));
+        GenericRow first = GenericRow.of(10, null, 7);
+        GenericRow second = GenericRow.of(20, 1, 8);
+        GenericRow firstCross = GenericRow.of(30, null, 8);
+        GenericRow secondCross = GenericRow.of(40, 1, 7);
+        append(source, event(10, 100, true));
+        query.refresh(
+                true,
+                (inputs, full, sink) ->
+                        stageProjectedRows(sink, first, second, firstCross, secondCross));
+
+        RowPartitionKeyExtractor extractor = new RowPartitionKeyExtractor(output.schema());
+        List<BinaryRow> requested =
+                Arrays.asList(
+                        extractor.partition(first).copy(), extractor.partition(second).copy());
+        append(source, event(11, 110, true));
+        query.refresh(
+                true,
+                (inputs, full, sink) -> {
+                    assertThat(full).isFalse();
+                    DataEvolutionMaterializedQueryRefresh.TargetDeletionScan scan =
+                            sink.deletionScan(requested);
+                    List<Split> splits = scan.splits();
+                    assertThat(splits)
+                            .extracting(split -> ((DataSplit) split).partition())
+                            .containsExactlyInAnyOrderElementsOf(requested);
+                    List<ByteArrayKey> values = new ArrayList<>();
+                    try (CloseableIterator<ByteArrayKey> rows =
+                            scan.read(
+                                    splits,
+                                    (value, rowId, partition, anchor, position) ->
+                                            new ByteArrayKey(value))) {
+                        rows.forEachRemaining(values::add);
+                    }
+                    InternalRowSerializer serializer = new InternalRowSerializer(output.rowType());
+                    assertThat(values)
+                            .containsExactlyInAnyOrder(
+                                    new ByteArrayKey(
+                                            serializer.toBinaryRow(first).copy().toBytes()),
+                                    new ByteArrayKey(
+                                            serializer.toBinaryRow(second).copy().toBytes()));
+                    assertThat(sink.deletionScan(Collections.emptyList()).splits()).hasSize(4);
+                });
+    }
+
+    private static String stageProjectedRows(
+            DataEvolutionMaterializedQueryRefresh.Target sink, InternalRow... rows)
+            throws Exception {
+        try (BatchTableWrite write = sink.writeTable().newBatchWriteBuilder().newWrite()) {
+            for (InternalRow row : rows) {
+                write.write(row);
+            }
+            List<CommitMessage> messages = write.prepareCommit();
+            sink.addFiles(messages);
+            return ((CommitMessageImpl) messages.get(0))
+                    .newFilesIncrement()
+                    .newFiles()
+                    .get(0)
+                    .fileName();
+        }
     }
 
     @Test
@@ -231,6 +406,122 @@ public class DataEvolutionMaterializedTableRefreshTest {
                                 .toMap());
         assertThat(readTarget(earlier))
                 .containsOnly(entry(0L, 100F), entry(1L, 110F), entry(2L, 120F));
+    }
+
+    @Test
+    void testDvAnchorLookupSkipsUnrelatedPartitionManifests() throws Exception {
+        source =
+                createTable(
+                        "partitioned_dv_source",
+                        dataEvolutionSchema()
+                                .column("p", DataTypes.INT())
+                                .column("value", DataTypes.INT())
+                                .partitionKeys("p")
+                                .option(CoreOptions.MANIFEST_MERGE_MIN_COUNT.key(), "1000"));
+        Snapshot affected = append(source, GenericRow.of(7, 10), GenericRow.of(7, 11));
+        Snapshot before = append(source, GenericRow.of(9, 20), GenericRow.of(9, 21));
+        ManifestList list = source.store().manifestListFactory().create();
+        Set<String> affectedManifests =
+                list.readDataManifests(affected).stream()
+                        .map(ManifestFileMeta::fileName)
+                        .collect(Collectors.toSet());
+        Set<String> unrelatedManifests =
+                list.readDataManifests(before).stream()
+                        .map(ManifestFileMeta::fileName)
+                        .filter(name -> !affectedManifests.contains(name))
+                        .collect(Collectors.toSet());
+        assertThat(unrelatedManifests).isNotEmpty();
+        DataSplit split =
+                source.newReadBuilder().newScan().plan().splits().stream()
+                        .map(data -> (DataSplit) data)
+                        .filter(data -> data.partition().getInt(0) == 7)
+                        .findFirst()
+                        .orElseThrow(AssertionError::new);
+        Snapshot after = deleteFromSource(split, 1);
+        Set<String> opened = ConcurrentHashMap.newKeySet();
+        FileStoreTable observed =
+                FileStoreTableFactory.create(
+                        new LocalFileIO() {
+                            @Override
+                            public SeekableInputStream newInputStream(
+                                    org.apache.paimon.fs.Path path) throws IOException {
+                                opened.add(path.getName());
+                                return super.newInputStream(path);
+                            }
+                        },
+                        source.location());
+
+        assertThat(
+                        new DataEvolutionChangePlanner(observed)
+                                .plan(before, after, Collections.emptySet()))
+                .hasValue(Collections.singletonList(new Range(1, 1)));
+        assertThat(opened).containsAnyElementsOf(affectedManifests);
+        assertThat(opened).doesNotContainAnyElementsOf(unrelatedManifests);
+    }
+
+    @Test
+    void testRefreshMergesPriorVectorsInOnlyTouchedTargetPartitions() throws Exception {
+        FileStoreTable output =
+                createTable(
+                        "partitioned_target_vectors",
+                        dataEvolutionSchema()
+                                .column("p", DataTypes.INT())
+                                .column("value", DataTypes.INT())
+                                .partitionKeys("p")
+                                .option(CoreOptions.FILE_FORMAT.key(), "row"));
+        DataEvolutionMaterializedQueryRefresh query =
+                new DataEvolutionMaterializedQueryRefresh(
+                        output,
+                        Collections.singletonList(
+                                new DataEvolutionMaterializedQueryRefresh.Source(
+                                        source, Collections.singletonList("id"))));
+        GenericRow first = GenericRow.of(1, 10);
+        GenericRow second = GenericRow.of(1, 11);
+        GenericRow third = GenericRow.of(2, 20);
+        append(source, event(10, 100, true));
+        query.refresh(
+                true,
+                (inputs, full, sink) ->
+                        stageProjectedRows(
+                                sink,
+                                first,
+                                second,
+                                GenericRow.of(1, 12),
+                                third,
+                                GenericRow.of(2, 21)));
+        InternalRowSerializer serializer = new InternalRowSerializer(output.rowType());
+        Map<ByteArrayKey, Long> copies = new HashMap<>();
+        copies.put(new ByteArrayKey(serializer.toBinaryRow(first).copy().toBytes()), 1L);
+        copies.put(new ByteArrayKey(serializer.toBinaryRow(third).copy().toBytes()), 1L);
+
+        append(source, event(11, 110, true));
+        query.refresh(true, (inputs, full, sink) -> sink.deleteCopies(copies));
+        IndexFileHandler indexes = output.store().newIndexFileHandler();
+        List<IndexManifestEntry> untouched =
+                indexes.scan(latest(output), DELETION_VECTORS_INDEX).stream()
+                        .filter(entry -> entry.partition().getInt(0) == 2)
+                        .collect(Collectors.toList());
+        assertThat(untouched).hasSize(1);
+
+        Snapshot head = append(source, event(12, 120, true));
+        query.refresh(
+                true,
+                (inputs, full, sink) ->
+                        sink.deleteCopies(
+                                Collections.singletonMap(
+                                        new ByteArrayKey(
+                                                serializer.toBinaryRow(second).copy().toBytes()),
+                                        1L)));
+        assertThat(indexes.scan(latest(output), DELETION_VECTORS_INDEX)).containsAll(untouched);
+        ReadBuilder read = output.newReadBuilder();
+        List<Integer> visible = new ArrayList<>();
+        try (RecordReaderIterator<InternalRow> rows =
+                new RecordReaderIterator<>(read.newRead().createReader(read.newScan().plan()))) {
+            rows.forEachRemaining(row -> visible.add(row.getInt(1)));
+        }
+        assertThat(visible).containsExactlyInAnyOrder(12, 21);
+        assertThat(latest(output).refreshState().sourceSnapshots().values())
+                .containsExactly(head.id());
     }
 
     @Test
@@ -558,6 +849,32 @@ public class DataEvolutionMaterializedTableRefreshTest {
         assertThat(latest(target)).isEqualTo(maintenance);
     }
 
+    @Test
+    void testResumesFromLegacyCheckpoint() throws Exception {
+        Snapshot applied = append(source, event(10, 100, true));
+        String writer = "legacy-refresh";
+        try (TableWriteImpl<?> write = target.newWrite(writer);
+                TableCommitImpl commit = target.newCommit(writer)) {
+            write.write(GenericRow.of(10, 0L, new GenericArray(new Float[] {100F, null})));
+            ManifestCommittable committable = new ManifestCommittable(COMMIT_IDENTIFIER);
+            write.prepareCommit(false, COMMIT_IDENTIFIER).forEach(committable::addFileCommittable);
+            committable.addProperty(
+                    MATERIALIZED_TABLE_REFRESH_CHECKPOINT,
+                    "{\"snapshot-id\":\"" + applied.id() + "\"}");
+            commit.commit(committable);
+        }
+        Snapshot base = latest(target);
+        assertThat(base.refreshState()).isNull();
+
+        Snapshot head = append(source, event(11, 110, true));
+        assertThat(refresh(this::project).refresh()).isEqualTo(head.id());
+        Snapshot refreshed = latest(target);
+        assertThat(refreshed.nextRowId()).isEqualTo(base.nextRowId() + 1);
+        assertCheckpoint(head);
+        assertThat(refreshed.properties()).isNullOrEmpty();
+        assertThat(readTarget(target)).containsOnly(entry(0L, 100F), entry(1L, 110F));
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testRefreshFindsOldRowsOutsideTargetIndexCoverage(boolean queryIndexInReader)
@@ -784,13 +1101,16 @@ public class DataEvolutionMaterializedTableRefreshTest {
     }
 
     private Snapshot deleteFromSource(long position) throws Exception {
-        Snapshot before = latest(source);
         List<DataSplit> splits =
                 source.newReadBuilder().newScan().plan().splits().stream()
                         .map(split -> (DataSplit) split)
                         .collect(Collectors.toList());
         assertThat(splits).hasSize(1);
-        DataSplit split = splits.get(0);
+        return deleteFromSource(splits.get(0), position);
+    }
+
+    private Snapshot deleteFromSource(DataSplit split, long position) throws Exception {
+        Snapshot before = latest(source);
         assertThat(split.dataFiles()).hasSize(1);
         BaseAppendDeleteFileMaintainer maintainer =
                 BaseAppendDeleteFileMaintainer.forUnawareAppend(
@@ -856,9 +1176,8 @@ public class DataEvolutionMaterializedTableRefreshTest {
     }
 
     private static void assertCheckpoint(FileStoreTable target, Snapshot head) {
-        String json = latest(target).properties().get(MATERIALIZED_TABLE_REFRESH_CHECKPOINT);
-        assertThat(JsonSerdeUtil.fromJson(json, new TypeReference<Map<String, String>>() {}))
-                .containsOnly(entry("snapshot-id", Long.toString(head.id())));
+        assertThat(latest(target).refreshState().sourceSnapshots().values())
+                .containsExactly(head.id());
     }
 
     private static class UnavailableLockFactory implements CatalogLockFactory {

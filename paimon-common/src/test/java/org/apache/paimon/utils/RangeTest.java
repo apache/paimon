@@ -29,6 +29,25 @@ import java.util.List;
 public class RangeTest {
 
     @Test
+    public void testCoalesceSortedPreservesLargestGap() {
+        List<Range> ranges =
+                Arrays.asList(
+                        new Range(0, 2), new Range(4, 4), new Range(100, 101), new Range(105, 105));
+        Assertions.assertThat(Range.coalesceSorted(ranges, 2))
+                .containsExactly(new Range(0, 4), new Range(100, 105));
+        Assertions.assertThat(Range.coalesceSorted(ranges, 4)).isEqualTo(ranges);
+        Assertions.assertThat(Range.coalesceSorted(ranges, 1)).containsExactly(new Range(0, 105));
+    }
+
+    @Test
+    public void testCoalesceSortedWithDistantSignedEndpoints() {
+        Range minimum = new Range(Long.MIN_VALUE, Long.MIN_VALUE);
+        List<Range> ranges = Arrays.asList(minimum, new Range(0, 10), new Range(20, 30));
+        Assertions.assertThat(Range.coalesceSorted(ranges, 2))
+                .containsExactly(minimum, new Range(0, 30));
+    }
+
+    @Test
     public void testExcludeBasic() {
         // [0, 10000] exclude [1000,2000],[3000,4000],[5000,6000]
         // Expected: [0, 999],[2001,2999],[4001,4999],[6001, 10000]

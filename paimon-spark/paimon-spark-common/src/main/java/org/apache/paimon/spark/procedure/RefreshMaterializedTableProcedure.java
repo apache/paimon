@@ -44,7 +44,7 @@ public class RefreshMaterializedTableProcedure extends BaseProcedure {
 
     @Override
     public StructType outputType() {
-        return new StructType().add("source_snapshot_id", LongType, false);
+        return new StructType().add("source_snapshot_id", LongType, true);
     }
 
     @Override
@@ -54,7 +54,7 @@ public class RefreshMaterializedTableProcedure extends BaseProcedure {
                 ident,
                 table -> {
                     try {
-                        long snapshotId =
+                        Long snapshotId =
                                 SparkMaterializedTableRefresh.refresh(
                                         spark(), tableCatalog().name(), ident, table);
                         return new InternalRow[] {newInternalRow(snapshotId)};

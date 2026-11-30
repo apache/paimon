@@ -264,6 +264,8 @@ trait SparkShim {
       u: UnresolvedWith,
       transform: SubqueryAlias => SubqueryAlias): UnresolvedWith
 
+  def isRecursiveCte(u: UnresolvedWith): Boolean = false
+
   /**
    * Returns true when the given set of paths points at a file-stream sink metadata location
    * (formerly `FileStreamSink.hasMetadata`). Spark 4.1 relocated `FileStreamSink` from
@@ -299,6 +301,8 @@ trait SparkShim {
   def toSparkVariant(variant: Variant): Object
 
   def isSparkVariantType(dataType: org.apache.spark.sql.types.DataType): Boolean
+
+  def isVariantExplode(expression: Expression): Boolean = false
 
   def SparkVariantType(): org.apache.spark.sql.types.DataType
 

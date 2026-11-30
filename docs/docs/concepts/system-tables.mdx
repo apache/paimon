@@ -74,9 +74,13 @@ ORDER BY snapshot_id DESC;
 ```
 
 Additional columns include manifest-list names, `changelog_record_count`, `watermark`,
-`next_row_id`, `operation`, `writer_version`, and `properties`. Optional metadata can be `NULL`,
+`next_row_id`, `operation`, `writer_version`, `properties`, and `refresh_state`. Optional metadata
+can be `NULL`,
 depending on the writer and enabled features. See the [Snapshot specification](./spec/snapshot)
 for the meaning of these fields.
+
+For materialized tables, `refresh_state.source_snapshots` maps the source table identities and
+branches to the snapshot IDs applied by that target snapshot.
 
 The `properties` column is a `MAP<STRING, STRING>` containing additional metadata recorded in each
 snapshot. It is `NULL` when the snapshot has no properties. For example, if a writer records a

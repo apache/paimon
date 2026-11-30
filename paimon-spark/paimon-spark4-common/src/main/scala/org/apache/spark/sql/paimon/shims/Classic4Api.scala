@@ -18,7 +18,9 @@
 
 package org.apache.spark.sql.paimon.shims
 
+import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{Column, DataFrame, Dataset, Row, SparkSession}
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.catalog.FunctionResourceLoader
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
 import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, LogicalPlan}
@@ -27,6 +29,7 @@ import org.apache.spark.sql.execution.{QueryExecution, SparkPlan}
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.command.CommandUtils
 import org.apache.spark.sql.internal.SessionResourceLoader
+import org.apache.spark.sql.types.StructType
 import org.apache.spark.storage.StorageLevel
 
 import scala.util.control.NonFatal
@@ -51,6 +54,12 @@ class Classic4Api extends ClassicApi with ClassicConversions {
   override def createDataset(spark: SparkSession, logicalPlan: LogicalPlan): Dataset[Row] = {
     ClassicDataset.ofRows(spark, logicalPlan)
   }
+
+  override def createDataset(
+      spark: SparkSession,
+      rows: RDD[InternalRow],
+      schema: StructType): DataFrame =
+    spark.sqlContext.internalCreateDataFrame(rows, schema)
 
   override def createDiskCachedDataset(
       spark: SparkSession,

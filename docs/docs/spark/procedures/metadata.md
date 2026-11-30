@@ -126,23 +126,102 @@ CALL sys.alter_view_dialect(`view` => 'view_identifier', `action` => 'drop');
 
 ## refresh_materialized_table
 
-Refresh a ROW materialization of a single Paimon Data Evolution table. The first call populates the
-target. Later calls use the target's snapshot checkpoint to refresh source appends, partial-column
-updates, overwrites, and deletion-vector changes. The procedure returns the applied
-`source_snapshot_id` as a `BIGINT` or `0` when the source has no snapshots.
+Refresh a ROW materialization of a Paimon Data Evolution query. The first call populates the
+target. Later calls use the target's snapshot state to refresh source appends, partial-column
+updates, overwrites, and deletion-vector changes. For a single source, the procedure returns the
+applied `source_snapshot_id` as a `BIGINT` or `0` when the source has no snapshots. With multiple sources,
+the column is `NULL` and the applied versions are in `refresh_state.source_snapshots` on the
+target's `$snapshots` system table.
 
-The procedure evaluates the bound projection on the Spark driver and uses Paimon's snapshot
-refresher to publish the target data and checkpoint together.
+The procedure uses Paimon's snapshot refresher to publish the target data and source versions
+together. Spark evaluates a single-source projection with a stored source row ID on the driver.
+Other projections, joins, aggregations, and windows run as Spark queries over the pinned versions.
 
 Pass the target identifier as the required `table` argument. Create the target as a dedicated Data
-Evolution table with deletion vectors, `file.format=row`, and a `source_row_id BIGINT` column. The
-procedure fills `source_row_id`. Match the remaining target columns to the names, types, and order
-of the stored `SELECT` output. Target columns must have no defaults or generation expressions.
-The definition supports deterministic Spark built-in expressions that can run on a single row
-and an optional `WHERE`. Unqualified source names resolve in the target database. The procedure
-rejects session variables, SQL variable substitution, catalog functions, and expressions that
-require Spark plan execution. Projections can read native BLOB data. BLOB descriptors and BLOB
-views cannot participate in the definition or the target schema.
+Evolution table with deletion vectors and `file.format=row`. For a projection directly over one
+source table, `source_row_id BIGINT` is optional. Include it for lookup by source row ID or omit
+it to apply changes by projected value and occurrence count. Match the projected target columns
+to the names, types, and order of the stored `SELECT` output. Target columns must have no defaults
+or generation expressions. The definition supports deterministic Spark built-in expressions and
+an optional `WHERE`. A projection with a stored source row ID must be evaluable on one row.
+Unqualified source names resolve in the target database. Use physical source columns and native
+BLOB data in the definition and target schema. Session variables, SQL variable substitution, and catalog functions
+are unsupported.
+
+Spark can incrementally evaluate `UNPIVOT` and row-local built-in generators such as `EXPLODE`
+on changed source rows. This includes `LATERAL VIEW` and row-local table functions in inner or
+cross `LATERAL` joins, such as `VARIANT_EXPLODE` and `VARIANT_EXPLODE_OUTER`.
+
+Spark 4.1 supports incremental refresh for inner joins and for left outer, right outer, full
+outer, left semi, and left anti joins with an eligible equality key. For composite keys, refresh
+can match affected tuples across eligible column equalities. To delete by a composite key, expose
+all its components in the target. A `source_join_key` column supplies the first component.
+Supported key types are boolean, integer, date, decimal, timestamp, and binary-collated string.
+Timestamp matching uses Spark microsecond precision. For two direct inner join inputs,
+small changes can refresh individual pairs even when the SELECT projects the keys. Each
+changed side looks up its own keys in the peer input. When the SELECT omits
+key components or the affected key set is large, refresh uses projected row values
+and occurrence counts. Small sets of removals can
+use output-value predicates to prune target partitions and row-ID groups. For larger sets,
+Spark matches projected values against the pinned target in parallel and returns deletion
+vectors for the affected files. Refresh can prune the parallel scan by complete target partition
+tuples. For target lookup by source row ID in a two-input inner join,
+create the target with both
+`source_left_row_id BIGINT` and `source_right_row_id BIGINT`. `UNION ALL`, nonrecursive CTEs,
+and supported predicate subqueries can participate in the same incremental plans. For
+uncorrelated, single-column `NOT IN` on an eligible key, changes to right-side NULL presence
+can require evaluating the newly visible left input. A top-level `NOT IN` can use an empty
+static overwrite when the first right NULL appears. With stable nonempty, NULL-free right
+membership, refresh can look up only the changed left keys. Right-side duplicates that
+retain a copy can leave the left input untouched for `NOT IN` and pure equality semi or anti joins.
+
+For `SELECT DISTINCT` and `UNION DISTINCT` over eligible inputs, refresh checks whether a
+changed output key still has a copy in the unchanged input. This includes output keys with
+`NULL` values. Distinct subqueries can also participate in eligible outer queries.
+For `INTERSECT` and `EXCEPT`, including `ALL`, refresh reevaluates complete
+tuples whose copy count changed in either input. Incremental set comparison supports boolean,
+integer, date, decimal, timestamp, and binary-collated string columns.
+
+For `GROUP BY` with optional `HAVING`, or a window with `PARTITION BY`, the procedure refreshes
+only the affected groups or partitions, including results over eligible multiway joins. Grouped
+aggregates and partitioned windows can also supply changed rows to eligible outer queries.
+`GROUPING SETS`, `ROLLUP`, and `CUBE` include the grouping ID in refresh keys. Grouped `PIVOT`
+with explicit values can use the same grouped refresh. For a top-level aggregation with one
+empty grouping set, supported grand totals reuse the scalar aggregate state. When
+the target SELECT omits a grouping or partition key, or the affected key set is large, the
+procedure compares the previous and current projected results and applies the change in copies
+of each output row.
+
+An eligible top-level `GROUP BY` that projects all grouping keys and an unfiltered `COUNT(*)`
+can apply signed counts to the previous target rows. A single-source query can also reuse
+projected sums and non-null counts for integral `SUM` or `AVG` within exact arithmetic bounds.
+Scalar `COUNT(*)` over a pure equality inner join can use per-key counts for both sides
+to avoid expanding matching pairs.
+
+Pure equality full outer joins over two direct inputs can refresh changed pairs and
+unmatched rows when a peer key gains its first match or loses its last match. For grouped
+`COUNT`, exact integral `SUM`, and supported `MIN` and `MAX`, append-only changes can reuse
+previous values with all grouping keys projected, even when the row count is omitted. A projected
+matching count can also recover an omitted integral sum from `AVG` within the rounding bound.
+Small updates with identical aggregate contributions can skip recomputing a group, including
+when the projection omits its key.
+
+Scalar `COUNT`, `COUNT(DISTINCT ...)`, `MIN`, and `MAX` support incremental refresh. `SUM`
+and `AVG` support it for non-distinct calls over integral or decimal inputs with exact
+incremental arithmetic. The procedure checks whether an affected distinct value or extremum
+still has a copy in the unaffected input. When the last copy of an extremum disappears, it
+can scan that input for a replacement. The procedure stores the aggregate state with the
+source snapshot IDs in the target snapshot. Without `PARTITION BY`, single-row `ROWS` frames
+can refresh affected rows, and `RANGE CURRENT ROW` can refresh affected peer tuples for
+`COUNT` and eligible `MIN` and `MAX`. Bounded `RANGE` frames ordered by one `INT` or `BIGINT`
+column can reevaluate the affected key ranges with their frame context. This also supports
+`SUM` over byte, short, and int inputs. Bounded `ROWS` frames on those sort columns look up
+nearby rows with unique non-null sort keys to find the affected output and its frame context.
+A global `ROW_NUMBER() <= K` can refresh its prefix if the target projects the rank and every
+supported sort key. Refresh uses the previous cutoff to limit the input and looks up a
+replacement cutoff if deletions or key moves make the prefix short.
+Other global rankings, unsupported window frames, and unsupported scalar aggregates use full refresh
+on the pinned snapshots.
 
 Use single-branch source and target tables with full batch scans and no per-user query policies.
 Refresh requires scans to fail on lost or corrupt files. Each refresh pins the source data to the
@@ -170,9 +249,34 @@ CREATE TABLE paimon.default.pose_mv (
 CALL paimon.sys.refresh_materialized_table(table => 'default.pose_mv');
 ```
 
-Repeat the same call after upstream commits. Keep the source and SELECT fixed for a target.
-Create a new target for a different definition. Retain the source snapshot saved in the checkpoint
-and the following snapshots to continue refreshing incrementally. After an external schema
+With a second Data Evolution table `paimon.default.annotations` containing `event_id INT` and
+`label STRING`, create a join target with the same ROW table options.
+
+```sql
+CREATE TABLE paimon.default.event_labels_mv (
+  source_join_key INT,
+  id INT,
+  label STRING
+) TBLPROPERTIES (
+  'bucket' = '-1',
+  'row-tracking.enabled' = 'true',
+  'data-evolution.enabled' = 'true',
+  'deletion-vectors.enabled' = 'true',
+  'file.format' = 'row',
+  'materialized-table.definition-query' =
+    'SELECT e.id, a.label FROM events e INNER JOIN annotations a ON e.id = a.event_id'
+);
+
+CALL paimon.sys.refresh_materialized_table(table => 'default.event_labels_mv');
+
+SELECT snapshot_id, refresh_state.source_snapshots
+FROM paimon.default.`event_labels_mv$snapshots`
+ORDER BY snapshot_id DESC LIMIT 1;
+```
+
+Repeat the same call after upstream commits. Keep the sources and SELECT fixed for a target.
+Create a new target for a different definition. Retain each applied source snapshot and the
+following snapshots to continue refreshing incrementally. After an external schema
 change, run `REFRESH TABLE` on an affected table if Spark still holds its previous schema.
 
 See [Incremental Materialized Tables](../../multimodal-table/data-evolution-materialized-tables)

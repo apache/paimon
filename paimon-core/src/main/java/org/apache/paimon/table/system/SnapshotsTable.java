@@ -122,7 +122,19 @@ public class SnapshotsTable implements ReadonlyTable {
                                     "properties",
                                     new MapType(
                                             SerializationUtils.newStringType(false),
-                                            SerializationUtils.newStringType(true)))));
+                                            SerializationUtils.newStringType(true))),
+                            new DataField(
+                                    17,
+                                    "refresh_state",
+                                    new RowType(
+                                            Collections.singletonList(
+                                                    new DataField(
+                                                            0,
+                                                            "source_snapshots",
+                                                            new MapType(
+                                                                    SerializationUtils
+                                                                            .newStringType(false),
+                                                                    new BigIntType(false))))))));
 
     private final FileIO fileIO;
     private final Path location;
@@ -353,6 +365,15 @@ public class SnapshotsTable implements ReadonlyTable {
                 properties = new GenericMap(map);
             }
 
+            GenericRow refreshState = null;
+            if (snapshot.refreshState() != null) {
+                Map<BinaryString, Long> sources = new HashMap<>();
+                snapshot.refreshState()
+                        .sourceSnapshots()
+                        .forEach((key, value) -> sources.put(BinaryString.fromString(key), value));
+                refreshState = GenericRow.of(new GenericMap(sources));
+            }
+
             return GenericRow.of(
                     snapshot.id(),
                     snapshot.schemaId(),
@@ -375,7 +396,8 @@ public class SnapshotsTable implements ReadonlyTable {
                             ? null
                             : BinaryString.fromString(snapshot.operation().toString()),
                     BinaryString.fromString(snapshot.writerVersion()),
-                    properties);
+                    properties,
+                    refreshState);
         }
     }
 }

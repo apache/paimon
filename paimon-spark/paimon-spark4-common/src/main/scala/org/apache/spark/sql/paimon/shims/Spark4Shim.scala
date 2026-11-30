@@ -37,6 +37,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.CTESubstitution
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, Literal, MetadataAttribute}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
+import org.apache.spark.sql.catalyst.expressions.variant.VariantExplode
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Assignment, ColumnDefinition, CTERelationRef, InsertAction, LogicalPlan, MergeAction, MergeIntoTable, MergeRows, SubqueryAlias, TableSpec, UnresolvedWith, UpdateAction}
 import org.apache.spark.sql.catalyst.plans.logical.MergeRows.{Copy, Insert, Keep, Update}
@@ -380,6 +381,8 @@ class Spark4Shim extends SparkShim {
     })
   }
 
+  override def isRecursiveCte(u: UnresolvedWith): Boolean = u.allowRecursion
+
   override def hasFileStreamSinkMetadata(
       paths: Seq[String],
       hadoopConf: Configuration,
@@ -421,6 +424,9 @@ class Spark4Shim extends SparkShim {
 
   override def isSparkVariantType(dataType: org.apache.spark.sql.types.DataType): Boolean =
     dataType.isInstanceOf[VariantType]
+
+  override def isVariantExplode(expression: Expression): Boolean =
+    expression.isInstanceOf[VariantExplode]
 
   override def SparkVariantType(): org.apache.spark.sql.types.DataType = DataTypes.VariantType
 

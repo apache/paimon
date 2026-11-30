@@ -31,6 +31,9 @@ import java.util.Objects;
 /** Manifest commit message. */
 public class ManifestCommittable {
 
+    /** Carries the refresh state through the committable properties format. */
+    public static final String REFRESH_STATE = "materialized-table.refresh-state";
+
     private final long identifier;
     @Nullable private final Long watermark;
     private final Map<String, String> properties;
