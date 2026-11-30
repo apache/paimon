@@ -25,6 +25,7 @@ import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.utils.Range
 
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.Row
 
 import java.math.{BigDecimal => JBigDecimal}
@@ -33,6 +34,9 @@ import java.util.Collections
 import scala.collection.JavaConverters._
 
 class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
+
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set("spark.driver.maxResultSize", "512k")
 
   test("bootstrap a snapshotless source and maintain SQL null semantics") {
     withTable("events", "scalar_mv") {
@@ -140,6 +144,76 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       assert(stateOnly.nextRowId() == changed.nextRowId())
       assert(
         stateOnly.refreshState().scalarAggregates() == changed.refreshState().scalarAggregates())
+    }
+  }
+
+  test("evaluate aggregate operands only when FILTER accepts their row") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("""INSERT INTO events VALUES (1, 0, false, 1, 0), (2, 2, true, 1, 0),
+            |(3, 4, true, 1, 0)""".stripMargin)
+      val query = "SELECT SUM(10 DIV v) FILTER (WHERE enabled) AS total FROM events"
+      val initial = createAndCheck(query)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(7L))
+      assert(!initial.refreshState().scalarAggregates().isEmpty)
+
+      sql("UPDATE events SET enabled = false WHERE id = 2")
+      val filtered = refreshAndCheck(query, initial)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(2L))
+      assert(!filtered.refreshState().scalarAggregates().isEmpty)
+    }
+  }
+
+  test("use Spark's original evaluation when HAVING rejects a failing projection") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("INSERT INTO events VALUES (1, 0, true, 1, 0)")
+      val query =
+        "SELECT SUM(v) / COUNT(NULL) AS ratio FROM events HAVING COUNT(NULL) > 0"
+      val initial = createAndCheck(query)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Seq.empty)
+
+      sql("INSERT INTO events VALUES (2, 1, true, 1, 0)")
+      refreshAndCheck(query, initial)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Seq.empty)
+    }
+  }
+
+  test("rebuild when an unused aggregate expression fails during state computation") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("INSERT INTO events VALUES (1, 2, true, 1, 0)")
+      val query =
+        """SELECT COUNT(*) AS n, CASE WHEN FALSE THEN
+          |  SUM(IF(v = 0, CAST(raise_error('unused') AS INT), v))
+          |  ELSE 0L END AS filler FROM events""".stripMargin
+      val initial = createAndCheck(query)
+      assert(!initial.refreshState().scalarAggregates().isEmpty)
+      sql("INSERT INTO events VALUES (2, 0, true, 1, 0)")
+      val rebuilt = refreshAndCheck(query, initial)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(2L, 0L))
+      assert(rebuilt.refreshState().scalarAggregates().isEmpty)
+    }
+  }
+
+  test("write a wide scalar projection within the Spark driver result limit") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("INSERT INTO events VALUES (1, 50000, true, 1, 0)")
+      val query =
+        """SELECT concat_ws('', transform(sequence(1, CAST(SUM(v) AS INT)),
+          |  x -> sha2(CAST(x AS STRING), 256))) AS payload FROM events""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW scalar_mv AS $query")
+      checkAnswer(sql("SELECT length(payload) FROM scalar_mv"), Row(3200000))
+      val initial = checkProgress()
+      assert(!initial.refreshState().scalarAggregates().isEmpty)
+
+      sql("UPDATE events SET v = 51000 WHERE id = 1")
+      sql("REFRESH MATERIALIZED VIEW scalar_mv")
+      checkAnswer(sql("SELECT length(payload) FROM scalar_mv"), Row(3264000))
+      val updated = checkProgress()
+      assert(updated.id() == initial.id() + 1L)
+      assert(!updated.refreshState().scalarAggregates().isEmpty)
     }
   }
 

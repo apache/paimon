@@ -25,12 +25,13 @@ import org.apache.paimon.predicate.Predicate
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedScalarRefresh.{Result, ScalarQuery}
 import org.apache.paimon.types.RowType
-import org.apache.paimon.utils.Range
+import org.apache.paimon.utils.{ExceptionUtils, Range}
 
-import org.apache.spark.sql.{PaimonUtils, SparkSession}
+import org.apache.spark.SparkThrowable
+import org.apache.spark.sql.{DataFrame, PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
-import org.apache.spark.sql.catalyst.expressions.{Abs, Alias, Cast, Expression, Literal, NamedExpression}
+import org.apache.spark.sql.catalyst.expressions.{Abs, Alias, Cast, Expression, ExprId, If, Literal, NamedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, Average, Count, Sum}
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LocalRelation, LogicalPlan, Project}
@@ -38,9 +39,10 @@ import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{ByteType, Decimal, DecimalType, DoubleType, IntegerType, LongType, ShortType, StructType}
 
 import java.math.{BigDecimal => JBigDecimal}
-import java.util.{Collections, List => JList, Objects, Optional}
+import java.util.{Collections, List => JList, Optional}
 
 import scala.collection.JavaConverters._
+import scala.util.control.NonFatal
 
 /** Evaluates scalar aggregates from exact additive measures on pinned source ranges. */
 final private[spark] class SparkMaterializedScalar(
@@ -57,10 +59,11 @@ final private[spark] class SparkMaterializedScalar(
   private val execution = new SparkMaterializedQuery(spark, output)
   private val serializer = new InternalRowSerializer(outputType)
   private val wrapper = new SparkInternalRowWrapper(output, output.length)
+  private val aggregateCalls = calls.distinct
 
   // The order persisted in the snapshot must be independent of Catalyst expression IDs.
   private val slots = {
-    val supported = calls.distinct.sortBy(_.sql).map {
+    val supported = aggregateCalls.sortBy(_.sql).map {
       call =>
         call.aggregateFunction match {
           case count: Count => Some(Slot(call, count.children, None))
@@ -74,40 +77,55 @@ final private[spark] class SparkMaterializedScalar(
   private val measures = slots.zipWithIndex.flatMap { case (slot, index) => slot.measures(index) }
   private val offsets = slots.scanLeft(0)((offset, slot) => offset + slot.width)
 
-  override def bootstrap(input: FileStoreTable): Result = {
-    if (slots.isEmpty) {
-      return new Result(collectRow(pin(plan, input, None)), Collections.emptyList(), true)
-    }
-    // Compute Spark's result and the auxiliary measures in the same source scan. The
-    // measures can be unavailable when their exact accumulator would overflow.
-    val measured = aggregate.copy(
-      aggregateExpressions = aggregate.aggregateExpressions ++ measures,
-      child = pin(aggregate.child, input, None))
-    val row = collect(ReplaceExpressions(measured)).head
-    val fields = aggregate.output
-    val values = fields.zipWithIndex.map { case (field, index) => row.get(index, field.dataType) }
-    val state = read(row, fields.size).filter(replay(_).isDefined).getOrElse(Nil)
-    val result = substitute(LocalRelation(fields, Seq(InternalRow.fromSeq(values))))
-    new Result(collectRow(result), state.asJava, true)
+  override def bootstrap(target: FileStoreTable, input: FileStoreTable): Result = {
+    val initialized =
+      if (slots.isEmpty) None
+      else
+        evaluateState {
+          val results = aggregateCalls.zipWithIndex.map {
+            case (call, index) => Alias(call, s"aggregate_result_$index")()
+          }
+          // Keep the collected values small. Spark writes the SELECT result on the executor.
+          val measured = aggregate.copy(
+            aggregateExpressions = results ++ measures,
+            child = pin(aggregate.child, input, None))
+          val row = collect(ReplaceExpressions(measured)).head
+          val literals = aggregateCalls.zipWithIndex.map {
+            case (call, index) =>
+              call.resultId -> Literal.create(row.get(index, call.dataType), call.dataType)
+          }.toMap
+          val state = read(row, results.size).filter(replay(_).isDefined).getOrElse(Nil)
+          Some(new Result(execution.write(target, dataset(project(literals))), state.asJava, true))
+        }
+    initialized.getOrElse(
+      new Result(
+        execution.write(target, dataset(pin(plan, input, None))),
+        Collections.emptyList(),
+        true))
   }
 
   override def advance(
+      target: FileStoreTable,
       aggregates: JList[ScalarAggregateState],
       before: FileStoreTable,
       after: FileStoreTable,
       ranges: JList[Range]): Optional[Result] = {
     val previous = aggregates.asScala.toSeq
-    val result = for {
-      oldPlan <- replay(previous)
-      removed <- readChanges(before, ranges)
-      added <- readChanges(after, ranges)
-      updated = slots.indices.map(i => slots(i).advance(previous(i), removed(i), added(i)))
-      newPlan <- replay(updated)
-    } yield {
-      val oldRow = collectRow(oldPlan)
-      val newRow = collectRow(newPlan)
-      val changed = !Objects.equals(oldRow, newRow)
-      new Result(if (changed) newRow else null, updated.asJava, changed)
+    val result = evaluateState {
+      for {
+        oldPlan <- replay(previous)
+        removed <- readChanges(before, ranges)
+        added <- readChanges(after, ranges)
+        updated = slots.indices.map(i => slots(i).advance(previous(i), removed(i), added(i)))
+        newPlan <- replay(updated)
+      } yield {
+        val newRows = dataset(newPlan)
+        if (sameResult(dataset(oldPlan), newRows)) {
+          new Result(Collections.emptyList(), updated.asJava, false)
+        } else {
+          new Result(execution.write(target, newRows), updated.asJava, true)
+        }
+      }
     }
     Optional.ofNullable(result.orNull)
   }
@@ -135,6 +153,10 @@ final private[spark] class SparkMaterializedScalar(
       return None
     }
     val literals = slots.map(_.call.resultId).zip(values.flatten).toMap
+    Some(project(literals))
+  }
+
+  private def project(literals: Map[ExprId, Literal]): LogicalPlan = {
     val projects = aggregate.aggregateExpressions.map {
       expression =>
         expression
@@ -142,11 +164,8 @@ final private[spark] class SparkMaterializedScalar(
           .asInstanceOf[NamedExpression]
     }
     val rows = LocalRelation(Nil, Seq(InternalRow.empty))
-    Some(substitute(Project(projects, rows)))
+    plan.transformDown { case node if node eq aggregate => Project(projects, rows) }
   }
-
-  private def substitute(replacement: LogicalPlan): LogicalPlan =
-    plan.transformDown { case node if node eq aggregate => replacement }
 
   private def pin(
       query: LogicalPlan,
@@ -160,13 +179,46 @@ final private[spark] class SparkMaterializedScalar(
     query.transformUp { case source: DataSourceV2Relation if source == relation => scan }
   }
 
-  private def collect(query: LogicalPlan): Array[InternalRow] =
-    PaimonUtils.createDataset(spark, query).queryExecution.executedPlan.executeCollect()
+  private def dataset(query: LogicalPlan): DataFrame = PaimonUtils.createDataset(spark, query)
 
-  private def collectRow(query: LogicalPlan): BinaryRow =
-    collect(query).headOption
-      .map(row => serializer.toBinaryRow(wrapper.replace(row)).copy())
-      .orNull
+  private def collect(query: LogicalPlan): Array[InternalRow] =
+    dataset(query).queryExecution.executedPlan.executeCollect()
+
+  private def localRows(result: DataFrame): Option[Seq[BinaryRow]] =
+    result.queryExecution.optimizedPlan match {
+      case local: LocalRelation =>
+        Some(local.data.map(row => serializer.toBinaryRow(wrapper.replace(row)).copy()))
+      case _ => None
+    }
+
+  private def sameResult(before: DataFrame, after: DataFrame): Boolean =
+    (localRows(before), localRows(after)) match {
+      case (Some(oldRows), Some(newRows)) => oldRows == newRows
+      case _ =>
+        val delta = execution.delta(outputType, before, after)
+        delta.isPresent && delta.get().isEmpty
+    }
+
+  private def evaluateState[T](evaluate: => Option[T]): Option[T] =
+    try {
+      evaluate
+    } catch {
+      case NonFatal(error)
+          if ExceptionUtils
+            .findThrowable(
+              error,
+              (cause: Throwable) =>
+                cause match {
+                  case sparkError: SparkThrowable =>
+                    Option(sparkError.getSqlState).exists(
+                      state => state.startsWith("22") || state == "P0001")
+                  case _ => false
+                }
+            )
+            .isPresent =>
+        // Replay may evaluate an expression that the original Spark plan would prune.
+        None
+    }
 
   private def numericSlot(
       call: AggregateExpression,
@@ -185,7 +237,10 @@ final private[spark] class SparkMaterializedScalar(
     def measures(index: Int): Seq[NamedExpression] = {
       def measure(function: AggregateFunction, name: String): NamedExpression =
         Alias(
-          call.copy(aggregateFunction = function, resultId = NamedExpression.newExprId),
+          call.copy(
+            aggregateFunction = function,
+            filter = None,
+            resultId = NamedExpression.newExprId),
           s"${name}_$index")()
 
       def trySum(child: Expression): AggregateFunction =
@@ -193,10 +248,15 @@ final private[spark] class SparkMaterializedScalar(
           .lookupFunction(FunctionIdentifier("try_sum"), Seq(child))
           .asInstanceOf[AggregateFunction]
 
-      val count = measure(Count(args), "count")
+      // Keep shared operands conditional so Spark cannot evaluate them before FILTER.
+      val inputs = if (args.isEmpty) Seq(Literal(1)) else args
+      val filtered = call.filter.fold(inputs) {
+        condition => inputs.map(value => If(condition, value, Literal.create(null, value.dataType)))
+      }
+      val count = measure(Count(filtered), "count")
       scale match {
         case Some(s) =>
-          val widened = Cast(args.head, DecimalType(38, s))
+          val widened = Cast(filtered.head, DecimalType(38, s))
           Seq(count, measure(trySum(widened), "sum"), measure(trySum(Abs(widened)), "absolute_sum"))
         case None => Seq(count)
       }

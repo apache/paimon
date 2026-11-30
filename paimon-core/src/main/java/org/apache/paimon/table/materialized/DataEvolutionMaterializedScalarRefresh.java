@@ -22,9 +22,10 @@ import org.apache.paimon.RefreshState;
 import org.apache.paimon.ScalarAggregateState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.annotation.Experimental;
-import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.utils.Range;
 
 import javax.annotation.Nullable;
@@ -37,7 +38,8 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.checkCurrentSchema;
-import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.commitProjectedRows;
+import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.newCommit;
+import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.publish;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.validateReadScope;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.validateSource;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.validateTarget;
@@ -79,21 +81,12 @@ public final class DataEvolutionMaterializedScalarRefresh {
         }
 
         Result planned = previous == null ? null : planResult(query, version, previous);
-        Result result = planned == null ? query.bootstrap(version.after()) : planned;
+        Result result = planned == null ? query.bootstrap(target, version.after()) : planned;
         RefreshState state = MaterializedSource.progress(result.aggregates, version);
         String user = "materialized-table-" + UUID.randomUUID();
-        commitProjectedRows(
-                target,
-                base,
-                user,
-                state,
-                result.overwrite,
-                Collections.emptyMap(),
-                writer -> {
-                    if (result.row != null) {
-                        writer.write(result.row);
-                    }
-                });
+        try (TableCommitImpl commit = newCommit(target, user, result.overwrite)) {
+            publish(commit, result.messages, state, user);
+        }
     }
 
     @Nullable
@@ -108,11 +101,16 @@ public final class DataEvolutionMaterializedScalarRefresh {
             if (ranges.get().isEmpty()
                     || (aggregates.isEmpty()
                             && !version.hasCandidateChanges(scanPredicate, ranges.get()))) {
-                return new Result(null, aggregates, false);
+                return new Result(Collections.emptyList(), aggregates, false);
             }
             return aggregates.isEmpty()
                     ? null
-                    : query.advance(aggregates, version.before(), version.after(), ranges.get())
+                    : query.advance(
+                                    target,
+                                    aggregates,
+                                    version.before(),
+                                    version.after(),
+                                    ranges.get())
                             .orElse(null);
         } catch (Exception e) {
             if (findThrowable(e, FileNotFoundException.class).isPresent()) {
@@ -126,10 +124,11 @@ public final class DataEvolutionMaterializedScalarRefresh {
     public interface ScalarQuery {
 
         /** Evaluates the complete result. A null input denotes an empty source. */
-        Result bootstrap(@Nullable FileStoreTable input) throws Exception;
+        Result bootstrap(FileStoreTable target, @Nullable FileStoreTable input) throws Exception;
 
         /** Advances the saved state using affected rows only, or requests a rebuild. */
         Optional<Result> advance(
+                FileStoreTable target,
                 List<ScalarAggregateState> aggregates,
                 @Nullable FileStoreTable before,
                 @Nullable FileStoreTable after,
@@ -140,17 +139,19 @@ public final class DataEvolutionMaterializedScalarRefresh {
     /** The resulting aggregate state and optional replacement of the single projected row. */
     public static final class Result {
 
-        @Nullable private final BinaryRow row;
+        private final List<CommitMessage> messages;
         private final List<ScalarAggregateState> aggregates;
         private final boolean overwrite;
 
         /**
-         * If overwrite is false the projected row is unchanged. Otherwise a null row clears the
-         * result, for example when HAVING filters out the aggregate.
+         * If overwrite is false only the refresh state changes. Otherwise the staged messages
+         * replace the result.
          */
         public Result(
-                @Nullable BinaryRow row, List<ScalarAggregateState> aggregates, boolean overwrite) {
-            this.row = row;
+                List<CommitMessage> messages,
+                List<ScalarAggregateState> aggregates,
+                boolean overwrite) {
+            this.messages = messages;
             this.aggregates = aggregates;
             this.overwrite = overwrite;
         }

@@ -349,7 +349,7 @@ public final class DataEvolutionMaterializedTableRefresh {
         return true;
     }
 
-    static void commitProjectedRows(
+    private static void commitProjectedRows(
             FileStoreTable target,
             @Nullable Snapshot base,
             String user,
