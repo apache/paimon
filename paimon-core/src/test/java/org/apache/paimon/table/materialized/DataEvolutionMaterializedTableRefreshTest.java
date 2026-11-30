@@ -268,13 +268,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
 
     @Test
     void testAlignedRefreshRestoresFilteredRowsAndHistoricalRanges() throws Exception {
-        target =
-                createTable(
-                        "aligned_poses",
-                        dataEvolutionSchema()
-                                .column("id", DataTypes.INT().notNull())
-                                .column("pose_200", DataTypes.ARRAY(DataTypes.FLOAT()))
-                                .option(CoreOptions.FILE_FORMAT.key(), "row"));
+        target = createAlignedTarget();
         Snapshot first = append(source, event(10, 100, true), event(11, 110, true));
         BatchWriteBuilder overwrite = source.newBatchWriteBuilder().withOverwrite();
         try (BatchTableWrite write = overwrite.newWrite();
@@ -529,8 +523,12 @@ public class DataEvolutionMaterializedTableRefreshTest {
         }
     }
 
-    @Test
-    void testRetriesAfterDataAndProgressHaveBeenPublished() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRetriesAfterDataAndProgressHaveBeenPublished(boolean aligned) throws Exception {
+        if (aligned) {
+            target = createAlignedTarget();
+        }
         append(source, event(10, 100, true), event(11, 110, true));
         DataEvolutionMaterializedTableRefresh refresh = refresh(this::project);
         refresh.refresh();
@@ -639,6 +637,18 @@ public class DataEvolutionMaterializedTableRefreshTest {
         Identifier id = new Identifier("db", name);
         catalog.createTable(id, schema.build(), false);
         return (FileStoreTable) catalog.getTable(id);
+    }
+
+    private FileStoreTable createAlignedTarget() throws Exception {
+        return createTable(
+                "aligned_poses",
+                dataEvolutionSchema()
+                        .column("id", DataTypes.INT().notNull())
+                        .column("pose_200", DataTypes.ARRAY(DataTypes.FLOAT()))
+                        .option(CoreOptions.FILE_FORMAT.key(), "row")
+                        .option(
+                                CoreOptions.COMMIT_CALLBACKS.key(),
+                                LostCommitResponse.class.getName()));
     }
 
     private DataEvolutionMaterializedTableRefresh refresh(

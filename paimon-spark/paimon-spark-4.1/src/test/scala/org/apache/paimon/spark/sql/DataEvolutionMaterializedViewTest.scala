@@ -393,7 +393,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
     }
   }
 
-  test("refresh sparse DV deletes with bounded target lookup predicates") {
+  test("preserve row IDs after sparse DV deletes") {
     withTable("events", "pose_mv") {
       sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
       createMaterializedView("id", "true")
