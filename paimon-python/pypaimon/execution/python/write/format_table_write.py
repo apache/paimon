@@ -15,11 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import ast
 import io
 import math
-import re
-import struct
 import uuid
 from collections import defaultdict
 from typing import Dict, List, Optional
@@ -30,7 +27,7 @@ import pyarrow.fs as pafs
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.read.format_table_scan import _is_data_file_name
 from pypaimon.execution.python.write.partition_spec import (
-    _UNREPRESENTABLE_PARTITION_VALUE, _partition_spec_value, _partition_value_to_string)
+    _UNREPRESENTABLE_PARTITION_VALUE, _partition_spec_value, _partition_value_to_string, _typed_partition_value)
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.format.format_data_split import FormatDataSplit
 from pypaimon.table.format.format_commit_message import (
@@ -80,11 +77,6 @@ def _same_partition_value(value, other) -> bool:
             return math.isnan(value) and math.isnan(other)
         return value == other and math.copysign(1.0, value) == math.copysign(1.0, other)
     return type(value) is type(other) and value == other
-
-
-def _floating_identity(value):
-    """A key that floats share when they name the same partition, as in _same_partition_value."""
-    return b'NaN' if math.isnan(value) else struct.pack('>d', value)
 
 
 def _distinct_values(column: pyarrow.Array) -> tuple:
@@ -161,9 +153,8 @@ class PythonFormatTableWrite:
         )
         self._written_paths: List[str] = []
         self._overwritten_dirs: set = set()
-        self._overwritten_partitions: set = set()
-        # The FLOAT and DOUBLE directories of a parent directory by their values, listed once per write.
-        self._floating_directories: Dict[tuple, Dict[bytes, List[str]]] = {}
+        self._layout_checked = False
+        self._checked_dirs: set = set()
         opt = table.options().get(
             "format-table.partition-path-only-value", "false"
         )
@@ -217,22 +208,17 @@ class PythonFormatTableWrite:
 
     def _static_partition_component(self, key, value):
         data_type = self._partition_types.get(key)
-        if data_type is not None and value is not None and value != self._default_part_value:
+        if data_type is not None and value is not None and not (
+                isinstance(value, str) and value == self._default_part_value):
             # A static value is a value, as a partition filter's is: an LTZ text is a local time, also where
-            # legacy names write the UTC fields to the directory.
-            parsed = _partition_spec_value(value, data_type)
-            # A value that does not convert, such as a DECIMAL overflow, names no partition. It must not
-            # select the null partition, whose files the overwrite would delete.
+            # legacy names write the UTC fields to the directory. It takes the form the partition column gives its
+            # rows, such as a DECIMAL's scale: Decimal('1.0') names the directory 1.00 of a DECIMAL(4, 2) row.
+            parsed = _typed_partition_value(value, data_type)
+            # A value that does not convert, such as a DECIMAL overflow or 1.5 for an INT, names no partition, nor does
+            # a missing value of pandas or NumPy, such as NaT. It must not select another partition, such as that of
+            # 1 or the null partition, whose files the overwrite would delete.
             if parsed is None or parsed is _UNREPRESENTABLE_PARTITION_VALUE:
-                raise ValueError(f"Static partition value '{value}' cannot be represented as {data_type}")
-            if not isinstance(value, str):
-                # A typed value takes the form the partition column gives its rows, such as a DECIMAL's
-                # scale: Decimal('1.0') names the directory 1.00 of a DECIMAL(4, 2) row.
-                try:
-                    parsed = pyarrow.scalar(parsed, type=PyarrowFieldParser.from_paimon_type(data_type)).as_py()
-                except (pyarrow.ArrowInvalid, pyarrow.ArrowTypeError, OverflowError, TypeError) as e:
-                    raise ValueError(
-                        f"Static partition value {value!r} cannot be represented as {data_type}") from e
+                raise ValueError(f"Static partition value {value!r} cannot be represented as {data_type}")
             value = _partition_value_to_string(parsed, data_type, self._legacy_partition_name)
             # A value whose directory name reads back as another value, such as non-UTF-8 BINARY, would
             # select that value's directory, and the overwrite would delete its files.
@@ -250,6 +236,7 @@ class PythonFormatTableWrite:
                 self._partition_groups(batch)
 
     def write_arrow_batch(self, data: pyarrow.RecordBatch) -> None:
+        data = self._with_table_columns(data)
         partition_keys = self.table.partition_keys
         if not partition_keys:
             part_spec = {}
@@ -258,6 +245,39 @@ class PythonFormatTableWrite:
         for part_spec, indices in self._partition_groups(data):
             sub = data.take(pyarrow.array(indices))
             self._write_single_batch(sub, part_spec)
+
+    def _with_table_columns(self, data: pyarrow.RecordBatch) -> pyarrow.RecordBatch:
+        """The batch with the table's columns in the table's order, before any file is written.
+
+        A batch may leave out a nullable column, which its files hold as null, but not a NOT NULL column. Files leave
+        the partition columns out, so a batch of only partition columns would otherwise write files without columns,
+        which lose their rows, and an overwrite would replace the old rows with none. The columns take the table's
+        order, which a reader by position, such as Java's CSV reader, takes; other columns follow, as before.
+        """
+        names = data.schema.names
+        if len(set(names)) != len(names):
+            raise ValueError(f"The input data has duplicate columns: {names}")
+        for field in self.table.fields:
+            if field.name not in names and field.name not in self.table.partition_keys and not field.type.nullable:
+                raise ValueError(f"The input data has no value for NOT NULL column '{field.name}'")
+        table_names = [field.name for field in self.table.fields]
+        if names[:len(table_names)] == table_names:
+            return data
+        arrays, fields = [], []
+        for field in self.table.fields:
+            if field.name in names:
+                index = data.schema.get_field_index(field.name)
+                arrays.append(data.column(index))
+                fields.append(data.schema.field(index))
+            elif field.name not in self.table.partition_keys:
+                declared = PyarrowFieldParser.from_paimon_field(field)
+                arrays.append(pyarrow.nulls(data.num_rows, type=declared.type))
+                fields.append(declared)
+        for index, name in enumerate(names):
+            if name not in table_names:
+                arrays.append(data.column(index))
+                fields.append(data.schema.field(index))
+        return pyarrow.RecordBatch.from_arrays(arrays, schema=pyarrow.schema(fields, data.schema.metadata))
 
     def _partition_groups(self, data: pyarrow.RecordBatch) -> List[tuple]:
         """Groups the rows by partition, checking every partition before any of them is written."""
@@ -286,7 +306,10 @@ class PythonFormatTableWrite:
                 groups[identity][1].extend(indices)
             else:
                 part_spec = dict(zip(partition_keys, [value for value, _ in entries]))
-                self._partition_dir(part_spec)
+                components, dir_path = self._partition_dir(part_spec)
+                if self._clears(components):
+                    # Before any partition of the input is written.
+                    self._check_overwrite_partition(part_spec, dir_path)
                 groups[identity] = (part_spec, indices)
         return [(part_spec, sorted(indices)) for part_spec, indices in groups.values()]
 
@@ -344,8 +367,7 @@ class PythonFormatTableWrite:
         if self._files_keep_partition_columns:
             data = self._null_default_partition_columns(data, components)
         replaced = None
-        if self._overwrite and all(
-                components.get(k) == v for k, v in self._static_partition_components.items()):
+        if self._clears(components):
             # The files that the overwrite replaces are found, and checked, before anything is written or deleted,
             # and deleted after the new files are written: a failure leaves the old files.
             replaced = self._replaced_files(partition_spec, dir_path)
@@ -364,17 +386,15 @@ class PythonFormatTableWrite:
                     pass
             raise
         if replaced is not None:
-            files, partition = replaced
-            for path in files:
+            for path in replaced:
                 try:
                     file_io.delete(path, False)
                 except Exception:
                     pass
-            # The directories and partitions are recorded once cleared, so that a write retried after a failure
-            # clears them again.
+            # A directory is recorded once cleared, so that a write retried after a failure clears it again, and a
+            # later batch of its partition, or of another value that names it, such as null and blank, keeps the
+            # files written before.
             self._overwritten_dirs.add(dir_path)
-            if partition is not None:
-                self._overwritten_partitions.add(partition)
 
     def _null_default_partition_columns(self, data: pyarrow.RecordBatch, components: dict) -> pyarrow.RecordBatch:
         """Store null for the values that name the default partition, such as blank strings.
@@ -389,102 +409,136 @@ class PythonFormatTableWrite:
                    for i, field in enumerate(data.schema)]
         return pyarrow.RecordBatch.from_arrays(columns, schema=data.schema)
 
-    def _replaced_files(self, partition_spec: dict, dir_path: str) -> tuple:
-        """The files of a partition that an overwrite replaces, and only those, with the partition they clear.
+    def _clears(self, components: dict) -> bool:
+        """Whether the write clears the partition of these directory names: an overwrite of it or of all."""
+        return self._overwrite and all(components.get(k) == v for k, v in self._static_partition_components.items())
 
-        Earlier versions named directories with str() of the values, without escaping, stopped the path at the
-        first null value, and kept the partition columns in the files. A directory can then hold another
-        partition's files, as pt=a%3Ab holds the earlier files of 'a%3Ab' and the files of 'a:b', and a
-        partition's earlier files can be elsewhere, as those of True are in pt=True. A file is deleted when it is
-        the partition's: a file without partition columns in the partition's own directory, or a file whose
-        partition columns hold only the partition's values.
-
-        A write clears a directory once, when it first writes there, and the other directories of each partition once:
-        null and blank values share a directory, but earlier versions wrote '' to pt= and ' ' to 'pt= '.
-        """
+    def _replaced_files(self, partition_spec: dict, dir_path: str) -> List[str]:
+        """The files of a partition that an overwrite replaces: the data files of its directory, cleared once."""
         file_io = self.table.file_io
-        keys = self.table.partition_keys
-        first_in_dir = dir_path not in self._overwritten_dirs
-        if not keys:
-            return (_data_files_in_path(file_io, dir_path) if first_in_dir and file_io.exists(dir_path) else []), None
+        if not self.table.partition_keys:
+            if dir_path in self._overwritten_dirs or not file_io.exists(dir_path):
+                return []
+            return _data_files_in_path(file_io, dir_path)
+        self._check_overwrite_partition(partition_spec, dir_path)
+        if dir_path in self._overwritten_dirs or not file_io.exists(dir_path):
+            # Cleared earlier in this write, for this partition or another value that names its directory.
+            return []
+        return [path for path, _ in self._data_files(dir_path)]
+
+    def _check_overwrite_partition(self, partition_spec: dict, dir_path: str) -> None:
+        """Refuse an overwrite of a partition whose rows it cannot replace, checked once a directory.
+
+        A directory that can also be an earlier version's directory of another value, such as pt=a%3Ab of 'a:b' and
+        of the earlier 'a%3Ab', must hold only the partition's rows, and the earlier version's directory of the
+        partition, where it is another partition's, none of them.
+        """
+        self._check_overwrite_layout()
+        if dir_path in self._checked_dirs:
+            return
+        file_io = self.table.file_io
         location = self._location()
         own = dir_path[len(location) + 1:]
-        if first_in_dir:
-            # An escaped name, which has '%', and the default partition name can be an earlier version's name of
-            # another value, such as the string '__DEFAULT_PARTITION__'.
-            default_name = _escape_partition_component(self._default_part_value)
-            verify = '%' in own or any(component.split('=', 1)[-1] == default_name for component in own.split('/'))
-            files = self._partition_files(dir_path, partition_spec, verify=verify, own_directory=True)
-        else:
-            files = []
-        # Null and blank values are one partition, the default one.
-        partition = tuple(None if self._names_default_partition(key, value) else (type(value), repr(value))
-                          for key, value in ((key, partition_spec.get(key)) for key in keys))
-        if partition in self._overwritten_partitions:
-            return files, partition
-        for earlier in self._earlier_partition_paths(partition_spec):
-            if earlier == own:
-                continue
-            # TEXT files keep no partition columns, also in earlier versions. Those in the earlier directory are the
-            # partition's where no other partition has files there: no partition of this version names it, and the
-            # path stopped at a null value only for the last key, if at all.
-            depth = len(earlier.split('/')) if earlier else 0
-            earlier_owned = self._file_format == Format.TEXT and (
-                depth == len(keys) - 1 or depth == len(keys) and not self._names_written_directory(earlier))
-            files += self._partition_files(
-                f"{location}/{earlier}" if earlier else location, partition_spec, verify=True,
-                own_directory=earlier_owned)
-        for other in self._other_floating_directories(partition_spec, own):
-            files += self._partition_files(f"{location}/{other}", partition_spec, verify=True, own_directory=True)
-        return files, partition
+        earlier = self._earlier_directory(partition_spec)
+        if earlier is not None and earlier != own and file_io.exists(f"{location}/{earlier}"):
+            for path, size in self._data_files(f"{location}/{earlier}"):
+                rows = self._file_partition_values(path, size)
+                if rows is _UNKNOWN_PARTITION or rows and any(self._is_partition(row, partition_spec) for row in rows):
+                    self._refuse_overwrite(path, "it holds rows of the partition in another partition's directory")
+        if file_io.exists(dir_path) and self._names_earlier_value(own):
+            for path, size in self._data_files(dir_path):
+                rows = self._file_partition_values(path, size)
+                if rows is _UNKNOWN_PARTITION or rows and not all(
+                        self._is_partition(row, partition_spec) for row in rows):
+                    self._refuse_overwrite(path, 'it holds values of another partition than its directory')
+        self._checked_dirs.add(dir_path)
 
-    def _earlier_partition_paths(self, partition_spec: dict) -> List[str]:
-        """The directories where earlier versions wrote a partition's files.
+    def _data_files(self, path: str) -> List[tuple]:
+        """The data files directly in a directory, with their sizes."""
+        return [(info.path, getattr(info, 'size', None) or 0) for info in self.table.file_io.list_status(path)
+                if info.type == pafs.FileType.File and _is_data_file_name(info.path.rstrip('/').split('/')[-1])]
 
-        They named a directory with str() of the value, without escaping, and stopped the path at the first null
-        value. The default partition holds null and blank values, so its earlier files are where the path stopped
-        and in the directories of blank values, such as pt= for ''.
+    def _earlier_directory(self, partition_spec: dict) -> Optional[str]:
+        """The directory where earlier versions wrote a partition's files: str() of its values, without escaping.
+
+        A null or blank value stopped the path or named a directory that this version does not write, a value with
+        '/' named a directory below the partition depth, which reads skip, and '.' and '..' name no partition.
         """
-        only_value = self._partition_only_value
-        found, paths = [], ['']
+        components = []
         for key in self.table.partition_keys:
             value = partition_spec.get(key)
-            if self._names_default_partition(key, value):
-                found.extend(paths)
-                prefix = '' if only_value else key + '='
-                paths = [f"{path}/{name}" if path else name
-                         for path in paths for name in self._directory_names(path)
-                         if name.startswith(prefix) and self._earlier_name_is_blank(key, name[len(prefix):])]
-                continue
-            text = str(value)
-            if only_value and text in ('.', '..'):
-                return found
-            component = text if only_value else f"{key}={text}"
-            paths = [f"{path}/{component}" if path else component for path in paths]
-        return found + paths
+            if self._names_default_partition(key, value) or '/' in str(value) or str(value) in ('.', '..'):
+                return None
+            components.append(str(value) if self._partition_only_value else f"{key}={value}")
+        return '/'.join(components)
 
-    def _earlier_name_is_blank(self, key, text: str) -> bool:
-        """Whether an earlier version's directory name, str() of a value, names a blank value: ' ' names ' ' and
-        b' ' names the bytes b' '."""
-        if _is_null_or_whitespace_only(text):
-            return True
-        if not pyarrow.types.is_binary(PyarrowFieldParser.from_paimon_type(self._partition_types[key])):
-            return False
-        if re.fullmatch(r"b'.*'|b\".*\"", text, re.S) is None:
-            return False
-        try:
-            value = ast.literal_eval(text)
-        except (ValueError, SyntaxError):
-            return False
-        return isinstance(value, bytes) and self._names_default_partition(key, value)
+    def _check_overwrite_layout(self) -> None:
+        """Refuse to overwrite a table with files where this version does not write them, checked once a write.
 
-    def _directory_names(self, path: str) -> List[str]:
-        location = self._location()
-        try:
-            infos = self.table.file_io.list_status(f"{location}/{path}" if path else location)
-        except Exception:
-            return []
-        return [info.path.rstrip('/').split('/')[-1] for info in infos if info.type == pafs.FileType.Directory]
+        Earlier versions named directories with str() of the values, without escaping, stopped the path at the
+        first null value, and kept the partition columns in the files. Java names FLOAT values by Float.toString,
+        where this version writes the exact value, and Java before 19 names some DOUBLE values differently (#11164).
+        Such files can belong to another partition than their directory's, or a partition's files can be in another
+        directory, so an overwrite could delete another partition's rows or leave the old rows next to the new ones.
+        A file is where this version writes it when it is in the directory that this version names for its values.
+        The check lists the table's directories; it reads no file.
+        """
+        if self._layout_checked:
+            return
+        from pypaimon.execution.python.read.format_table_scan import _iter_data_files
+        keys = self.table.partition_keys
+        if keys:
+            # The files are checked as they are listed, not held: a table can have millions. Those of a directory
+            # come together, so the check of the last directory is kept.
+            checked = (None, True)
+            for split in _iter_data_files(self.table.file_io, self.table.location(), keys,
+                                          self._partition_only_value, self._default_part_value):
+                path = split.file_path
+                if split.legacy_directory:
+                    self._refuse_overwrite(path, 'it is where earlier versions wrote it: above the partition depth, '
+                                                 'where they stopped the path at a null value, or in a directory '
+                                                 'that does not name its key as this version does, such as pt=a=b')
+                # The directory names as the scan found them.
+                names = split.legacy_partition if split.legacy_partition is not None else split.partition
+                directory = '/'.join(
+                    names[key] if self._partition_only_value else f"{_escape_partition_component(key)}={names[key]}"
+                    for key in keys)
+                if checked[0] != directory:
+                    checked = (directory, self._names_written_directory(directory))
+                if not checked[1]:
+                    self._refuse_overwrite(path, "its directory is not named as this version names the directory "
+                                                 "of its values, such as an earlier version's str() of a value or "
+                                                 "Java's name of a FLOAT value")
+        self._layout_checked = True
+
+    def _names_earlier_value(self, path: str) -> bool:
+        """Whether a directory of this version can also be an earlier version's directory of another value.
+
+        Earlier versions named it with str() of the value, without escaping: an escaped name, such as pt=a%3Ab for
+        'a:b', is str() only of a string, and the default partition name can be str() of a string, or of a number
+        where it is one.
+        """
+        for key, component in zip(self.table.partition_keys, path.split('/')):
+            text = component if self._partition_only_value else component.split('=', 1)[-1]
+            data_type = self._partition_types[key]
+            string = pyarrow.types.is_string(PyarrowFieldParser.from_paimon_type(data_type))
+            if string and '%' in text:
+                return True
+            if text == _escape_partition_component(self._default_part_value):
+                try:
+                    value = _partition_spec_value(self._default_part_value, data_type)
+                except ValueError:
+                    continue
+                if value is not None and value is not _UNREPRESENTABLE_PARTITION_VALUE \
+                        and str(value) == self._default_part_value:
+                    return True
+        return False
+
+    def _refuse_overwrite(self, path: str, reason: str) -> None:
+        raise ValueError(
+            f"Cannot overwrite format table {self.table.identifier}: {path} is not where this version writes the "
+            f"rows of its partition, as {reason}. An overwrite cannot tell which partition its rows belong to. "
+            f"Rewrite the table with this version before overwriting it.")
 
     def _names_written_directory(self, path: str) -> bool:
         """Whether this version names a partition's directory so."""
@@ -508,105 +562,27 @@ class PythonFormatTableWrite:
                 return False
         return True
 
-    def _other_floating_directories(self, partition_spec: dict, own: str) -> List[str]:
-        """The other directories of a partition with a FLOAT or DOUBLE value.
-
-        Java 19 changed Float and Double.toString, so Java 11 and Java 19+ name such a value differently, such as
-        2.68873286E11 and 2.6887329E11, and reads take both as the value.
-        """
-        keys = self.table.partition_keys
-        if not any(pyarrow.types.is_floating(PyarrowFieldParser.from_paimon_type(self._partition_types[key]))
-                   and partition_spec.get(key) is not None for key in keys):
-            return []
-        candidates = ['']
-        for key, component in zip(keys, own.split('/')):
-            data_type = self._partition_types[key]
-            value = partition_spec.get(key)
-            if value is None or not pyarrow.types.is_floating(PyarrowFieldParser.from_paimon_type(data_type)):
-                candidates = [f"{path}/{component}" if path else component for path in candidates]
-                continue
-            found = []
-            for path in candidates:
-                names = self._floating_directory_index(path, key).get(_floating_identity(value), [])
-                found.extend(f"{path}/{name}" if path else name for name in names)
-            candidates = found
-        return [path for path in candidates if path != own]
-
-    def _floating_directory_index(self, path: str, key: str) -> Dict[bytes, List[str]]:
-        """The directories of a FLOAT or DOUBLE key in a parent directory, by the values they name.
-
-        A parent is listed and its names parsed once per write, not once per partition, which would take quadratic
-        time in the number of partitions. This write adds only the directories that it names, whose partitions it
-        clears through their own directories.
-        """
-        from pypaimon.execution.python.read.format_table_scan import _unescape_path_name
-        index = self._floating_directories.get((path, key))
-        if index is not None:
-            return index
-        index = {}
-        self._floating_directories[path, key] = index
-        location = self._location()
-        try:
-            infos = self.table.file_io.list_status(f"{location}/{path}" if path else location)
-        except Exception:
-            return index
-        prefix = '' if self._partition_only_value else _escape_partition_component(key) + '='
-        for info in infos:
-            name = info.path.rstrip('/').split('/')[-1]
-            if info.type != pafs.FileType.Directory or not name.startswith(prefix):
-                continue
-            text = _unescape_path_name(name[len(prefix):])
-            # The default partition name, such as 0, names the null partition, not a value.
-            if text == self._default_part_value:
-                continue
-            try:
-                parsed = _partition_spec_value(text, self._partition_types[key], directory=True)
-            except ValueError:
-                continue
-            if isinstance(parsed, float):
-                index.setdefault(_floating_identity(parsed), []).append(name)
-        return index
-
-    def _partition_files(self, path: str, partition_spec: dict, verify: bool, own_directory: bool) -> List[str]:
-        """The data files directly in a directory that belong to a partition."""
-        file_io = self.table.file_io
-        try:
-            infos = file_io.list_status(path)
-        except Exception:
-            # As before, an overwrite skips a directory it cannot list, such as an earlier version's directory
-            # that does not exist or whose str() name the file system refuses.
-            return []
-        files = []
-        for info in infos:
-            name = info.path.split("/")[-1] if "/" in info.path else info.path
-            if info.type != pafs.FileType.File or not _is_data_file_name(name):
-                continue
-            if verify:
-                full_path = info.path if info.path.startswith(("/", "file:")) else f"{path.rstrip('/')}/{name}"
-                rows = self._file_partition_values(full_path, getattr(info, "size", None) or 0)
-                if rows is _UNKNOWN_PARTITION:
-                    continue
-                if rows is None:
-                    if not own_directory:
-                        continue
-                elif not all(self._is_partition(row, partition_spec) for row in rows):
-                    continue
-            files.append(info.path)
-        return files
-
     def _file_partition_values(self, path: str, size: int):
         """The partition values of a file's rows, None for a file without partition columns."""
         from pypaimon.execution.python.read.format_table_read import (
-            _csv_skip_empty_lines, _read_file_to_arrow)
+            _csv_null_literal, _csv_skip_empty_lines, _read_file_to_arrow)
         if self._file_format == Format.TEXT:
             # A TEXT file holds only its text column, also in earlier versions.
             return None
         keys = self.table.partition_keys
         try:
-            tbl = _read_file_to_arrow(
-                self.table.file_io, FormatDataSplit(file_path=path, file_size=size), self._file_format, None,
-                list(keys), self._partition_types, legacy_partition_name=self._legacy_partition_name,
-                csv_skip_empty_lines=_csv_skip_empty_lines(self.table))
+            if self._file_format in (Format.PARQUET, Format.ORC):
+                # The footer tells whether the file keeps partition columns, as files of this version do not, and
+                # only those columns are read.
+                tbl = self._columnar_partition_columns(path, size)
+                if tbl is None or tbl is _UNKNOWN_PARTITION:
+                    return tbl
+            else:
+                tbl = _read_file_to_arrow(
+                    self.table.file_io, FormatDataSplit(file_path=path, file_size=size), self._file_format, None,
+                    list(keys), self._partition_types, legacy_partition_name=self._legacy_partition_name,
+                    csv_skip_empty_lines=_csv_skip_empty_lines(self.table), missing_partitions_as_null=False,
+                    csv_null_literal=_csv_null_literal(self.table))
         except Exception as e:
             # Skipping the file would leave its rows next to the new ones, so the overwrite fails instead.
             raise RuntimeError(f"Cannot read {path} to check whether the overwrite replaces it") from e
@@ -616,6 +592,43 @@ class PythonFormatTableWrite:
         if len(present) != len(keys):
             return _UNKNOWN_PARTITION
         return list(zip(*[tbl[key].to_pylist() for key in keys]))
+
+    def _columnar_partition_columns(self, path: str, size: int):
+        """The partition columns of a Parquet or ORC file in their declared types, read without the other columns.
+
+        None for a file without partition columns, and _UNKNOWN_PARTITION for a file with only some.
+        """
+        from pypaimon.execution.python.read.reader.format_pyarrow_reader import _open_pyarrow_input_file
+        keys = self.table.partition_keys
+        source = _open_pyarrow_input_file(self.table.file_io, path, size or None)
+        try:
+            if self._file_format == Format.PARQUET:
+                import pyarrow.parquet as pq
+                reader = pq.ParquetFile(source)
+                names = reader.schema_arrow.names
+            else:
+                import pyarrow.orc as orc
+                reader = orc.ORCFile(source)
+                names = reader.schema.names
+            present = [key for key in keys if key in names]
+            if not present:
+                return None
+            if len(present) != len(keys):
+                return _UNKNOWN_PARTITION
+            tbl = reader.read(columns=list(keys))
+        finally:
+            source.close()
+        for key in keys:
+            # As reads convert the partition columns that earlier files keep.
+            declared = PyarrowFieldParser.from_paimon_type(self._partition_types[key])
+            try:
+                column = tbl[key].cast(declared)
+            except (pyarrow.ArrowInvalid, pyarrow.ArrowNotImplementedError):
+                column = pyarrow.array([_partition_spec_value(v, self._partition_types[key],
+                                                              legacy_ltz=self._legacy_partition_name)
+                                        for v in tbl[key].to_pylist()], type=declared)
+            tbl = tbl.set_column(tbl.schema.get_field_index(key), key, column)
+        return tbl
 
     def _is_partition(self, row: tuple, partition_spec: dict) -> bool:
         for key, value in zip(self.table.partition_keys, row):

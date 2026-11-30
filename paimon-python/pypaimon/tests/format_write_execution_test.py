@@ -29,7 +29,6 @@ from unittest.mock import patch
 import pandas as pd
 import pyarrow as pa
 import pyarrow.csv as pa_csv
-import pyarrow.orc as pa_orc
 import pyarrow.parquet as pq
 import pytest
 
@@ -240,7 +239,8 @@ def test_format_static_overwrite_of_ltz_takes_local_time(tmp_path, legacy):
 
 
 @pytest.mark.parametrize('data_type,value,literal', [
-    (pa.int32(), 1, 1.5), (pa.int32(), 1, None), (pa.float32(), 0.1, 0.1),
+    # 0.1000000001 spells no FLOAT, though 0.1f is the nearest.
+    (pa.int32(), 1, 1.5), (pa.int32(), 1, None), (pa.float32(), 0.1, 0.1000000001),
     (pa.decimal128(4, 2), Decimal('1.00'), '99999'),
     (pa.timestamp('us'), datetime(2024, 1, 2), pd.Timestamp('2024-01-02 00:00:00.000000001')),
 ])
@@ -257,6 +257,83 @@ def test_format_equality_does_not_narrow_literals(tmp_path, data_type, value, li
     assert reader.with_filter(predicate).new_scan().plan().splits() == []
     reader = table.new_read_builder().with_partition_filter({'pt': None})
     assert reader.new_read().to_arrow(reader.new_scan().plan().splits())['id'].to_pylist() == [2]
+
+
+def test_format_float_literal_selects_the_float_it_spells(tmp_path):
+    # Python has no single-precision literal: 0.1 is 0.1f, in this version's directory and in Java's, as '0.1' is.
+    schema = pa.schema([('id', pa.int32()), ('pt', pa.float32())])
+    table = _table(tmp_path, pa_schema=schema)
+    _write_rows(table, [{'id': 1, 'pt': 0.1}], schema)
+    java = Path(table.location()) / 'pt=0.1'
+    java.mkdir()
+    pq.write_table(pa.table({'id': pa.array([2], pa.int32())}), str(java / 'data-java.parquet'))
+    for literal in (0.1, '0.1'):
+        assert [row[0] for row in _read_rows(table, {'pt': literal})] == [1, 2]
+        reader = table.new_read_builder()
+        reader.with_filter(reader.new_predicate_builder().equal('pt', literal))
+        assert sorted(reader.new_read().to_arrow(reader.new_scan().plan().splits())['id'].to_pylist()) == [1, 2]
+
+
+@pytest.mark.parametrize('data_type,value,static', [
+    # A static value names the partition whose value it is, not the one it rounds to.
+    (pa.int32(), 1, 1.5),
+    (pa.timestamp('ms'), datetime(2024, 1, 2), datetime(2024, 1, 2, 0, 0, 0, 1)),
+    (pa.float32(), 0.1, 0.1000000001),
+    (pa.decimal128(4, 2), Decimal('1.23'), Decimal('1.234')),
+])
+def test_format_static_overwrite_refuses_value_of_no_partition(tmp_path, data_type, value, static):
+    schema = pa.schema([('id', pa.int32()), ('pt', data_type)])
+    table = _table(tmp_path, pa_schema=schema)
+    _write_rows(table, [{'id': 1, 'pt': value}], schema)
+    with pytest.raises(ValueError, match='cannot be represented as'):
+        _write_rows(table, [{'id': 2, 'pt': value}], schema, overwrite={'pt': static})
+    assert [row[0] for row in _read_rows(table)] == [1]
+
+
+@pytest.mark.parametrize('data_type,value,other,literal', [
+    # An element of a pandas Series or of its array is a NumPy scalar, such as numpy.bool_, which is no Python bool.
+    (pa.bool_(), True, False, pd.Series([True]).iloc[0]),
+    (pa.int32(), 1, 2, pd.Series([1]).iloc[0]),
+    (pa.float32(), 0.1, 0.2, pd.Series([0.1], dtype='float32').iloc[0]),
+    (pa.timestamp('us'), datetime(2024, 1, 2), datetime(2024, 1, 3),
+     pd.Series([pd.Timestamp('2024-01-02')]).to_numpy()[0]),
+])
+def test_format_partition_values_of_numpy_scalars(tmp_path, data_type, value, other, literal):
+    schema = pa.schema([('id', pa.int32()), ('pt', data_type)])
+    table = _table(tmp_path, pa_schema=schema)
+    _write_rows(table, [{'id': 1, 'pt': value}, {'id': 2, 'pt': other}], schema)
+    assert [row[0] for row in _read_rows(table, {'pt': literal})] == [1]
+    reader = table.new_read_builder()
+    reader.with_filter(reader.new_predicate_builder().equal('pt', literal))
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits())['id'].to_pylist() == [1]
+    _write_rows(table, [{'id': 3, 'pt': value}], schema, overwrite={'pt': literal})
+    assert [row[0] for row in _read_rows(table)] == [2, 3]
+
+
+@pytest.mark.parametrize('data_type,value,missing', [
+    # Only None and the default partition name select the null partition, not a missing value of pandas or NumPy.
+    (pa.timestamp('us'), datetime(2024, 1, 2), pd.NaT),
+    (pa.timestamp('us'), datetime(2024, 1, 2), pd.Series([pd.NaT], dtype='datetime64[ns]').to_numpy()[0]),
+    (pa.int32(), 1, pd.NA),
+    (pa.string(), 'a', pd.NA),
+])
+def test_format_partition_values_refuse_missing_values(tmp_path, data_type, value, missing):
+    schema = pa.schema([('id', pa.int32()), ('pt', data_type)])
+    table = _table(tmp_path, pa_schema=schema)
+    _write_rows(table, [{'id': 1, 'pt': value}, {'id': 2, 'pt': None}], schema)
+    with pytest.raises(ValueError, match='cannot be represented as'):
+        table.new_read_builder().with_partition_filter({'pt': missing})
+    with pytest.raises(ValueError, match='cannot be represented as'):
+        _write_rows(table, [{'id': 3, 'pt': None}], schema, overwrite={'pt': missing})
+    assert [row[0] for row in _read_rows(table)] == [1, 2]
+
+
+def test_format_static_overwrite_of_float_literal_replaces_its_partition(tmp_path):
+    schema = pa.schema([('id', pa.int32()), ('pt', pa.float32())])
+    table = _table(tmp_path, pa_schema=schema)
+    _write_rows(table, [{'id': 1, 'pt': 0.1}, {'id': 2, 'pt': 0.2}], schema)
+    _write_rows(table, [{'id': 3, 'pt': 0.1}], schema, overwrite={'pt': 0.1})
+    assert [row[0] for row in _read_rows(table)] == [2, 3]
 
 
 @pytest.mark.parametrize('data_type', [pa.float32(), pa.float64()])
@@ -639,62 +716,168 @@ def _read_rows(table, partition_filter=None, keys=('pt',)):
 _STRING_SCHEMA = pa.schema([('id', pa.int32()), ('pt', pa.string())])
 
 
-@pytest.mark.parametrize('directory,value,written,overwrite,old_kept,expected', [
-    # pt=a%3Ab holds the earlier files of 'a%3Ab' and the files of 'a:b': each overwrite keeps the other's.
-    ('pt=a%3Ab', 'a%3Ab', 'a:b', 'a:b', True, [(1, 'a%3Ab'), (3, 'a:b')]),
-    ('pt=a%3Ab', 'a%3Ab', 'a:b', 'a%3Ab', False, [(2, 'a:b'), (3, 'a%3Ab')]),
-    # The earlier files of 'x/y' are below the directory of 'x', deeper than the partition, so reads skip them.
-    ('pt=x/y', 'x/y', None, 'x', True, [(3, 'x')]),
-])
-def test_format_overwrite_deletes_only_its_partition_of_earlier_files(tmp_path, directory, value, written,
-                                                                      overwrite, old_kept, expected):
-    table = _table(tmp_path, pa_schema=_STRING_SCHEMA)
-    old = _write_earlier_version_file(table, directory, {'id': 1, 'pt': value}, _STRING_SCHEMA)
-    if written is not None:
-        _write_rows(table, [{'id': 2, 'pt': written}], _STRING_SCHEMA)
-    _write_rows(table, [{'id': 3, 'pt': overwrite}], _STRING_SCHEMA, overwrite={'pt': overwrite})
-    assert old.exists() == old_kept
-    assert _read_rows(table) == expected
+def _table_files(table):
+    root = Path(table.location())
+    return sorted((str(path.relative_to(root)), path.stat().st_size) for path in root.rglob('*') if path.is_file())
 
 
-@pytest.mark.parametrize('arrow_type,options,directory,value', [
-    (pa.bool_(), {}, 'pt=True', True),
-    (pa.date32(), {'partition.legacy-name': 'true'}, 'pt=2024-01-01', date(2024, 1, 1)),
-    (pa.float64(), {}, 'pt=1e+23', 1e23),
-])
-def test_format_overwrite_deletes_partition_files_of_earlier_spelling(tmp_path, arrow_type, options, directory,
-                                                                      value):
-    schema = pa.schema([('id', pa.int32()), ('pt', arrow_type)])
-    table = _table(tmp_path, options, schema)
-    old = _write_earlier_version_file(table, directory, {'id': 1, 'pt': value}, schema)
-    _write_rows(table, [{'id': 2, 'pt': value}], schema)
-    assert _read_rows(table, {'pt': value}) == [(1, value), (2, value)]
-    _write_rows(table, [{'id': 3, 'pt': value}], schema, overwrite={'pt': value})
-    assert not old.exists()
-    assert _read_rows(table) == [(3, value)]
-
-
-@pytest.mark.parametrize('keys,directory,old_rows,overwrite,remaining', [
-    # Earlier versions stopped the path at the first null value; the overwrite deletes the files whose
-    # values are the partition's.
-    (['pt'], '', [{'pt': None}], {'pt': None}, []),
-    (['a', 'pt'], 'a=x', [{'a': 'x', 'pt': None}], {'a': 'x', 'pt': None}, []),
-    (['a', 'pt'], 'a=x', [{'a': 'x', 'pt': None}], {'a': 'x'}, []),
-    (['pt'], '', [{'pt': None}], {'pt': 'y'}, [0]),
-    (['pt', 'a'], '', [{'pt': None, 'a': 'x'}, {'pt': None, 'a': 'y'}], {'pt': None, 'a': 'x'}, [1]),
-])
-def test_format_overwrite_deletes_null_partition_files_of_earlier_versions(tmp_path, keys, directory, old_rows,
-                                                                           overwrite, remaining):
-    schema = pa.schema([('id', pa.int32())] + [(key, pa.string()) for key in keys])
-    table = _table(tmp_path, pa_schema=schema, partition_keys=keys)
-    old = [_write_earlier_version_file(table, directory, dict(row, id=i + 1), schema, f'data-old-{i}.parquet')
-           for i, row in enumerate(old_rows)]
-    row = {'id': 10, **{key: overwrite.get(key, 'x' if key == 'a' else None) for key in keys}}
-    _write_rows(table, [row], schema, overwrite=overwrite)
-    assert [i for i, path in enumerate(old) if path.exists()] == remaining
+def _assert_overwrite_refused(table, rows, schema, overwrite):
+    # The overwrite fails before it writes or deletes any file, so the table keeps its rows.
+    files = _table_files(table)
     reader = table.new_read_builder()
-    ids = sorted(reader.new_read().to_arrow(reader.new_scan().plan().splits())['id'].to_pylist())
-    assert ids == sorted([i + 1 for i in remaining] + [10])
+    before = reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist()
+    with pytest.raises(ValueError, match='Cannot overwrite format table .* is not where this version writes'):
+        _write_rows(table, rows, schema, overwrite=overwrite)
+    assert _table_files(table) == files
+    reader = table.new_read_builder()
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist() == before
+
+
+@pytest.mark.parametrize('arrow_type,options,keys,directory,row,overwrite', [
+    # Earlier versions named directories with str() of the values,
+    (pa.bool_(), {}, ['pt'], 'pt=True', {'pt': True}, {'pt': True}),
+    (pa.date32(), {'partition.legacy-name': 'true'}, ['pt'], 'pt=2024-01-01', {'pt': date(2024, 1, 1)},
+     {'pt': date(2024, 1, 1)}),
+    (pa.float64(), {}, ['pt'], 'pt=1e+23', {'pt': 1e23}, {'pt': 1e23}),
+    (pa.string(), {}, ['pt'], 'pt=', {'pt': ''}, {'pt': None}),
+    (pa.string(), {}, ['pt'], 'pt= ', {'pt': ' '}, {'pt': None}),
+    (pa.binary(), {}, ['pt'], "pt=b' '", {'pt': b' '}, {'pt': b' '}),
+    (pa.binary(), {'format-table.partition-path-only-value': 'true'}, ['pt'], "b' '", {'pt': b' '}, {}),
+    # without escaping them, so that a directory of this version can hold the files of another value,
+    (pa.string(), {}, ['pt'], 'pt=a%3Ab', {'pt': 'a%3Ab'}, {'pt': 'a:b'}),
+    (pa.string(), {}, ['pt'], 'pt=a%3Ab', {'pt': 'a%3Ab'}, {'pt': 'a%3Ab'}),
+    (pa.string(), {}, ['pt'], 'pt=__DEFAULT_PARTITION__', {'pt': '__DEFAULT_PARTITION__'}, {'pt': None}),
+    # and stopped the path at the first null value.
+    (pa.string(), {}, ['pt'], '', {'pt': None}, {'pt': None}),
+    (pa.string(), {}, ['a', 'pt'], 'a=x', {'a': 'x', 'pt': None}, {'a': 'x'}),
+    (pa.string(), {}, ['pt', 'a'], '', {'pt': None, 'a': 'x'}, {'pt': None, 'a': 'x'}),
+    # The table is refused, also where another partition is overwritten.
+    (pa.string(), {}, ['pt'], '', {'pt': None}, {'pt': 'y'}),
+])
+def test_format_overwrite_refuses_tables_with_files_of_earlier_versions(
+        tmp_path, arrow_type, options, keys, directory, row, overwrite):
+    schema = pa.schema([('id', pa.int32())] + [(key, arrow_type if key == 'pt' else pa.string()) for key in keys])
+    table = _table(tmp_path, options, schema, partition_keys=keys)
+    _write_earlier_version_file(table, directory, dict(row, id=1), schema)
+    _assert_overwrite_refused(table, [dict(row, id=2, **overwrite)], schema, overwrite)
+
+
+def test_format_overwrite_of_escaped_partition_reads_only_footers(tmp_path):
+    # pt=x%2Fy can also be an earlier version's directory, so its files are checked: those of this version keep no
+    # partition columns, which their footers tell without reading their rows.
+    table = _table(tmp_path, pa_schema=_STRING_SCHEMA)
+    _write_rows(table, [{'id': 1, 'pt': 'x/y'}], _STRING_SCHEMA)
+
+    def fail(*args, **kwargs):
+        raise AssertionError('read the rows of a file')
+
+    with patch('pypaimon.execution.python.read.format_table_read._read_file_to_arrow', fail), \
+            patch.object(pq.ParquetFile, 'read', fail):
+        _write_rows(table, [{'id': 2, 'pt': 'x/y'}], _STRING_SCHEMA, overwrite={})
+    assert _read_rows(table) == [(2, 'x/y')]
+
+
+@pytest.mark.parametrize('file_format', [Format.PARQUET, Format.ORC, Format.CSV])
+@pytest.mark.parametrize('overwrite', [None, {}])
+def test_format_write_holds_the_rows_of_a_batch_without_data_columns(tmp_path, file_format, overwrite):
+    # Files leave the partition columns out; a nullable column that the batch leaves out is null.
+    table = _table(tmp_path, pa_schema=_STRING_SCHEMA)
+    table._format = file_format
+    _write_rows(table, [{'id': 1, 'pt': 'a'}], _STRING_SCHEMA)
+    builder = table.new_batch_write_builder()
+    writer = (builder.overwrite(overwrite) if overwrite is not None else builder).new_write()
+    try:
+        writer.write_arrow(pa.table({'pt': ['a', 'a']}))
+    finally:
+        writer.close()
+    expected = [{'id': None, 'pt': 'a'}] * 2 + ([{'id': 1, 'pt': 'a'}] if overwrite is None else [])
+    assert _read_values(table) == sorted(expected, key=str)
+
+
+def test_format_csv_files_hold_the_columns_in_table_order(tmp_path):
+    # Java's CSV reader takes the columns by position.
+    schema = pa.schema([('id', pa.int32()), ('note', pa.string()), ('pt', pa.string())])
+    table = _table(tmp_path, pa_schema=schema)
+    table._format = Format.CSV
+    writer = table.new_batch_write_builder().new_write()
+    try:
+        writer.write_arrow(pa.table({'note': ['n'], 'pt': ['a'], 'id': pa.array([1], pa.int32())}))
+        writer.write_arrow(pa.table({'note': ['m'], 'pt': ['a']}))
+    finally:
+        writer.close()
+    files = sorted((Path(table.location()) / 'pt=a').iterdir())
+    assert sorted(path.read_text().splitlines()[0] for path in files) == ['"id","note"'] * 2
+    assert _read_values(table) == [{'id': 1, 'note': 'n', 'pt': 'a'}, {'id': None, 'note': 'm', 'pt': 'a'}]
+
+
+def test_format_write_refuses_a_batch_without_a_not_null_column(tmp_path):
+    schema = pa.schema([pa.field('id', pa.int32(), nullable=False), ('pt', pa.string())])
+    table = _table(tmp_path, pa_schema=schema)
+    _write_rows(table, [{'id': 1, 'pt': 'a'}], schema)
+    writer = table.new_batch_write_builder().overwrite().new_write()
+    try:
+        with pytest.raises(ValueError, match="no value for NOT NULL column 'id'"):
+            writer.write_arrow(pa.table({'pt': ['a']}))
+    finally:
+        writer.close()
+    assert _read_rows(table) == [(1, 'a')]
+
+
+def test_format_write_refuses_a_batch_with_duplicate_columns(tmp_path):
+    table = _table(tmp_path, pa_schema=_STRING_SCHEMA)
+    batch = pa.RecordBatch.from_arrays([pa.array([1], pa.int32()), pa.array(['a']), pa.array([2], pa.int32())],
+                                       names=['id', 'pt', 'id'])
+    writer = table.new_batch_write_builder().new_write()
+    try:
+        with pytest.raises(ValueError, match='duplicate columns'):
+            writer.write_arrow_batch(batch)
+    finally:
+        writer.close()
+    assert not list(Path(table.location()).rglob('*.parquet'))
+
+
+def test_format_overwrite_checks_the_files_of_the_table_without_holding_them(tmp_path):
+    # A table can have millions of files: the check takes them one at a time.
+    table = _table(tmp_path, pa_schema=_STRING_SCHEMA)
+    _write_rows(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}], _STRING_SCHEMA)
+
+    def fail(*args, **kwargs):
+        raise AssertionError('listed the files of the table at once')
+
+    with patch('pypaimon.execution.python.read.format_table_scan._list_data_files_recursive', fail):
+        _write_rows(table, [{'id': 3, 'pt': 'a'}], _STRING_SCHEMA, overwrite={'pt': 'a'})
+    assert _read_rows(table) == [(2, 'b'), (3, 'a')]
+
+
+def test_format_overwrite_refuses_before_it_writes_any_partition(tmp_path):
+    # pt=a%3Ab is also the earlier directory of 'a%3Ab'; the overwrite checks it before it replaces pt=b.
+    table = _table(tmp_path, pa_schema=_STRING_SCHEMA)
+    _write_rows(table, [{'id': 1, 'pt': 'b'}], _STRING_SCHEMA)
+    _write_earlier_version_file(table, 'pt=a%3Ab', {'id': 2, 'pt': 'a%3Ab'}, _STRING_SCHEMA)
+    _assert_overwrite_refused(table, [{'id': 3, 'pt': 'b'}, {'id': 4, 'pt': 'a:b'}], _STRING_SCHEMA, {})
+
+
+@pytest.mark.parametrize('directory', [
+    # Java 11 names 268873285632f 2.68873286E11, Java 19+ 2.6887329E11 (#11164); this version writes the exact value.
+    'pt=2.68873286E11', 'pt=2.6887329E11',
+])
+def test_format_overwrite_refuses_float_directory_of_java(tmp_path, directory):
+    schema = pa.schema([('id', pa.int32()), ('pt', pa.float32())])
+    table = _table(tmp_path, pa_schema=schema)
+    java = Path(table.location()) / directory
+    java.mkdir(parents=True)
+    pq.write_table(pa.table({'id': pa.array([1], pa.int32())}), str(java / 'data-java.parquet'))
+    _write_rows(table, [{'id': 2, 'pt': 1.0}], schema)
+    _assert_overwrite_refused(table, [{'id': 3, 'pt': 268873285632.0}], schema, {'pt': '2.6887329E11'})
+
+
+def test_format_overwrite_skips_files_below_the_partition_depth(tmp_path):
+    # Earlier versions wrote 'x/y' to pt=x/y, below the directory of 'x', where reads skip its files.
+    table = _table(tmp_path, pa_schema=_STRING_SCHEMA)
+    old = _write_earlier_version_file(table, 'pt=x/y', {'id': 1, 'pt': 'x/y'}, _STRING_SCHEMA)
+    _write_rows(table, [{'id': 2, 'pt': 'x'}], _STRING_SCHEMA, overwrite={'pt': 'x'})
+    assert old.exists()
+    assert _read_rows(table) == [(2, 'x')]
 
 
 def test_format_reads_and_filters_earlier_version_directories(tmp_path):
@@ -749,19 +932,6 @@ def test_format_names_float_partitions_for_every_java(tmp_path):
         if name != 'NaN':
             assert float(name) == pa.array([float(name)], pa.float32())[0].as_py()
     assert [row[0] for row in _read_rows(table)] == list(range(len(values)))
-
-
-def test_format_overwrite_deletes_float_partition_of_other_jdk(tmp_path):
-    schema = pa.schema([('id', pa.int32()), ('pt', pa.float32())])
-    table = _table(tmp_path, pa_schema=schema)
-    # Java 11 names 268873285632f 2.68873286E11, Java 19+ 2.6887329E11.
-    java11 = Path(table.location()) / 'pt=2.68873286E11'
-    java11.mkdir(parents=True)
-    pq.write_table(pa.table({'id': pa.array([1], pa.int32())}), str(java11 / 'data-java11.parquet'))
-    _write_rows(table, [{'id': 2, 'pt': 1.0}], schema)
-    _write_rows(table, [{'id': 3, 'pt': 268873285632.0}], schema, overwrite={'pt': '2.6887329E11'})
-    assert not (java11 / 'data-java11.parquet').exists()
-    assert sorted(_read_rows(table)) == [(2, 1.0), (3, 268873285632.0)]
 
 
 def test_format_overwrite_of_float_partitions_lists_each_directory_once(tmp_path):
@@ -908,72 +1078,13 @@ def test_format_overwrite_of_blank_binary_replaces_its_null_rows(tmp_path):
     assert reader.new_read().to_arrow(reader.new_scan().plan().splits())['pt'].to_pylist() == [None]
 
 
-@pytest.mark.parametrize('options', [{}, {'partition.default-name': 'NULLS'}])
-def test_format_overwrite_keeps_earlier_value_named_as_default_partition(tmp_path, options):
-    # Earlier versions wrote the string '__DEFAULT_PARTITION__' to the directory of the default partition.
-    table = _table(tmp_path, options=options, pa_schema=_STRING_SCHEMA)
-    name = options.get('partition.default-name', '__DEFAULT_PARTITION__')
-    old = _write_earlier_version_file(table, 'pt=' + name, {'id': 1, 'pt': name}, _STRING_SCHEMA)
-    _write_rows(table, [{'id': 2, 'pt': ''}], _STRING_SCHEMA, overwrite={'pt': ''})
-    assert old.exists()
-
-
-def test_format_overwrite_of_null_and_blank_values_clears_their_earlier_directories(tmp_path):
-    # They share the default partition, but earlier versions wrote '' to pt= and ' ' to an unescaped 'pt= '.
-    table = _table(tmp_path, pa_schema=_STRING_SCHEMA)
-    old = [_write_earlier_version_file(table, 'pt=', {'id': 1, 'pt': ''}, _STRING_SCHEMA),
-           _write_earlier_version_file(table, 'pt= ', {'id': 2, 'pt': ' '}, _STRING_SCHEMA)]
-    _write_rows(table, [{'id': 3, 'pt': None}, {'id': 4, 'pt': ''}, {'id': 5, 'pt': ' '}], _STRING_SCHEMA,
-                overwrite={})
-    assert not any(path.exists() for path in old)
-    assert [row[0] for row in _read_rows(table)] == [3, 4, 5]
-
-
 @pytest.mark.parametrize('written', [None, '', ' '])
-@pytest.mark.parametrize('old_directory,old_value', [
-    # Earlier versions stopped the path at a null value, and wrote '' to pt= and ' ' to 'pt= '.
-    ('', None), ('pt=', ''), ('pt= ', ' '),
-    # This version writes them all to the default partition.
-    (None, None),
-])
-def test_format_overwrite_of_default_partition_clears_all_its_spellings(tmp_path, written, old_directory, old_value):
+@pytest.mark.parametrize('old_value', [None, '', ' '])
+def test_format_overwrite_of_default_partition_clears_all_its_values(tmp_path, written, old_value):
+    # This version writes null and blank values to the default partition.
     table = _table(tmp_path, pa_schema=_STRING_SCHEMA)
-    if old_directory is None:
-        _write_rows(table, [{'id': 1, 'pt': old_value}], _STRING_SCHEMA)
-    else:
-        _write_earlier_version_file(table, old_directory, {'id': 1, 'pt': old_value}, _STRING_SCHEMA)
+    _write_rows(table, [{'id': 1, 'pt': old_value}], _STRING_SCHEMA)
     _write_rows(table, [{'id': 2, 'pt': written}], _STRING_SCHEMA, overwrite={'pt': None})
-    assert [row[0] for row in _read_rows(table)] == [2]
-
-
-def test_format_overwrite_of_default_partition_keeps_other_partitions_where_path_stopped(tmp_path):
-    # Earlier versions wrote the files of (None, 'x') and (None, 'y') to the table root.
-    schema = pa.schema([('id', pa.int32()), ('pt', pa.string()), ('a', pa.string())])
-    table = _table(tmp_path, pa_schema=schema, partition_keys=['pt', 'a'])
-    x = _write_earlier_version_file(table, '', {'id': 1, 'pt': None, 'a': 'x'}, schema, 'data-old-x.parquet')
-    y = _write_earlier_version_file(table, '', {'id': 2, 'pt': None, 'a': 'y'}, schema, 'data-old-y.parquet')
-    _write_rows(table, [{'id': 3, 'pt': '', 'a': 'x'}], schema, overwrite={'pt': None, 'a': 'x'})
-    assert not x.exists() and y.exists()
-
-
-@pytest.mark.parametrize('file_format', [Format.PARQUET, Format.ORC, Format.CSV])
-@pytest.mark.parametrize('value', [b'', b' ', b'\t', '\u3000'.encode()])
-@pytest.mark.parametrize('only_value', ['false', 'true'])
-@pytest.mark.parametrize('static', [True, False])
-def test_format_overwrite_of_blank_binary_clears_its_earlier_directory(
-        tmp_path, file_format, value, only_value, static):
-    # Earlier versions wrote b' ' to pt=b' ', which is a blank value of the default partition now.
-    schema = pa.schema([('id', pa.int32()), ('pt', pa.binary())])
-    table = _table(tmp_path, {'format-table.partition-path-only-value': only_value}, schema)
-    table._format = file_format
-    directory = Path(table.location()) / (str(value) if only_value == 'true' else 'pt=' + str(value))
-    directory.mkdir(parents=True)
-    old = directory / ('data-old.' + file_format.value)
-    data = pa.Table.from_pylist([{'id': 1, 'pt': value}], schema=schema)
-    {Format.PARQUET: pq.write_table, Format.ORC: pa_orc.write_table, Format.CSV: pa_csv.write_csv}[file_format](
-        data, str(old))
-    _write_rows(table, [{'id': 2, 'pt': value}], schema, overwrite={'pt': value} if static else {})
-    assert not old.exists()
     assert [row[0] for row in _read_rows(table)] == [2]
 
 
@@ -988,7 +1099,7 @@ def test_format_overwrite_fails_when_it_cannot_check_a_file(tmp_path):
     writer = table.new_batch_write_builder().overwrite({'pt': 'x/y'}).new_write()
     data = pa.Table.from_pylist([{'id': 2, 'pt': 'x/y'}], schema=_STRING_SCHEMA)
     try:
-        with patch('pypaimon.execution.python.read.format_table_read._read_file_to_arrow', fail):
+        with patch('pypaimon.execution.python.read.reader.format_pyarrow_reader._open_pyarrow_input_file', fail):
             with pytest.raises(RuntimeError, match='check whether the overwrite replaces it'):
                 writer.write_arrow(data)
         assert [row[0] for row in _read_rows(table)] == [1]
@@ -997,20 +1108,6 @@ def test_format_overwrite_fails_when_it_cannot_check_a_file(tmp_path):
     finally:
         writer.close()
     assert [row[0] for row in _read_rows(table)] == [2]
-
-
-def test_format_overwrite_keeps_its_files_when_it_cannot_check_an_earlier_file(tmp_path):
-    # The files of the partition's own directory are deleted only after every file it replaces is checked.
-    schema = pa.schema([('id', pa.int32()), ('pt', pa.bool_())])
-    table = _table(tmp_path, pa_schema=schema)
-    _write_rows(table, [{'id': 1, 'pt': True}], schema)
-    earlier = Path(table.location()) / 'pt=True'
-    earlier.mkdir()
-    (earlier / 'data-old.parquet').write_bytes(b'not a parquet file')
-    own = sorted((Path(table.location()) / 'pt=true').iterdir())
-    with pytest.raises(RuntimeError, match='check whether the overwrite replaces it'):
-        _write_rows(table, [{'id': 2, 'pt': True}], schema, overwrite={})
-    assert sorted((Path(table.location()) / 'pt=true').iterdir()) == own
 
 
 class _FailingStream:
@@ -1093,6 +1190,26 @@ def test_format_text_filters_earlier_version_directories_by_their_values(tmp_pat
     assert reader.new_read().to_arrow(reader.new_scan().plan().splits())['v'].to_pylist() == ['old']
 
 
+@pytest.mark.parametrize('arrow_type,options,text,expected', [
+    # An empty field, or one that is csv.null-literal, is null; a quoted field is its text.
+    (pa.int32(), {'csv.null-literal': 'NULL'}, '1,NULL\n2,\n3,7\n', [None, None, 7]),
+    (pa.int32(), {'nullvalue': 'NULL'}, '1,NULL\n2,7\n', [None, 7]),
+    (pa.string(), {'csv.null-literal': 'NULL'}, '1,NULL\n2,"NULL"\n3,""\n4,a\n', [None, 'NULL', '', 'a']),
+    (pa.string(), {}, '1,NULL\n2,\n3,""\n', ['NULL', None, '']),
+])
+def test_format_csv_reads_null_partition_values_of_files_that_keep_them(tmp_path, arrow_type, options, text,
+                                                                        expected):
+    # Earlier versions kept the partition columns in the files, here one above the partition depth.
+    table = _table(tmp_path, options, pa.schema([('id', pa.int32()), ('pt', arrow_type)]))
+    table._format = Format.CSV
+    root = Path(table.location())
+    root.mkdir(parents=True)
+    (root / 'data-old.csv').write_text('id,pt\n' + text)
+    reader = table.new_read_builder()
+    rows = reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist()
+    assert [row['pt'] for row in sorted(rows, key=lambda row: row['id'])] == expected
+
+
 def test_format_text_reads_earlier_version_file_above_partition_depth(tmp_path):
     # Earlier versions wrote the files of a null value to the table root, where they have no partition values.
     table = _table(tmp_path, pa_schema=pa.schema([('pt', pa.string()), ('text', pa.string())]))
@@ -1100,28 +1217,82 @@ def test_format_text_reads_earlier_version_file_above_partition_depth(tmp_path):
     _write_earlier_text_file(table, '', 'hello')
     reader = table.new_read_builder()
     splits = reader.new_scan().plan().splits()
-    assert reader.new_read().to_arrow(splits).to_pylist() == [{'text': 'hello'}]
-    assert pa.Table.from_batches(list(reader.new_read().to_iterator(splits))).to_pylist() == [{'text': 'hello'}]
-
-
-def test_format_text_overwrite_of_blank_keeps_string_spelled_as_bytes(tmp_path):
-    # pt=b' ' names the bytes b' ' only in a BINARY column; here it holds the string "b' '".
-    table, schema = _text_table(tmp_path, pa.string())
-    old = _write_earlier_text_file(table, "pt=b' '", 'old')
-    _write_rows(table, [{'v': 'new', 'pt': ''}], schema, overwrite={'pt': ''})
-    assert old.exists()
-
-
-def test_format_text_overwrite_deletes_files_of_earlier_directory(tmp_path):
-    table, schema = _text_table(tmp_path, pa.string())
-    old = _write_earlier_text_file(table, 'pt=a:b', 'old')
-    _write_rows(table, [{'v': 'new', 'pt': 'a:b'}], schema, overwrite={'pt': 'a:b'})
-    assert not old.exists()
-    # pt=a%3Ab is the earlier directory of 'a%3Ab' and the directory of 'a:b': its TEXT files are kept.
-    _write_rows(table, [{'v': 'other', 'pt': 'a%3Ab'}], schema, overwrite={'pt': 'a%3Ab'})
+    # Its partition columns read as null, so that it concatenates with the other files.
+    assert reader.new_read().to_arrow(splits).to_pylist() == [{'pt': None, 'text': 'hello'}]
+    assert pa.Table.from_batches(list(reader.new_read().to_iterator(splits))).to_pylist() == [
+        {'pt': None, 'text': 'hello'}]
+    _write_rows(table, [{'pt': 'x', 'text': 'new'}], pa.schema([('pt', pa.string()), ('text', pa.string())]))
     reader = table.new_read_builder()
-    result = reader.new_read().to_arrow(reader.new_scan().plan().splits())
-    assert sorted(result['v'].to_pylist()) == ['new', 'other']
+    result = reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist()
+    assert sorted(result, key=str) == [{'pt': 'x', 'text': 'new'}, {'pt': None, 'text': 'hello'}]
+    # A filter takes the values that the read takes.
+    reader = table.new_read_builder().with_partition_filter({'pt': None})
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist() == [{'pt': None, 'text': 'hello'}]
+
+
+def _read_values(table, partition_filter=None):
+    reader = table.new_read_builder()
+    if partition_filter is not None:
+        reader = reader.with_partition_filter(partition_filter)
+    return sorted(reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist(), key=str)
+
+
+def test_format_reads_earlier_files_where_a_value_split_the_path(tmp_path):
+    # Earlier versions wrote ('x/y', None) to a=x/y, where y names no key; the file keeps its partition columns.
+    schema = pa.schema([('id', pa.int32()), ('a', pa.string()), ('pt', pa.string())])
+    table = _table(tmp_path, pa_schema=schema, partition_keys=['a', 'pt'])
+    _write_earlier_version_file(table, 'a=x/y', {'id': 1, 'a': 'x/y', 'pt': None}, schema)
+    _write_rows(table, [{'id': 2, 'a': 'x', 'pt': 'p'}], schema)
+    assert _read_values(table) == [{'id': 1, 'a': 'x/y', 'pt': None}, {'id': 2, 'a': 'x', 'pt': 'p'}]
+    assert _read_values(table, {'a': 'x/y'}) == [{'id': 1, 'a': 'x/y', 'pt': None}]
+    assert _read_values(table, {'a': 'x'}) == [{'id': 2, 'a': 'x', 'pt': 'p'}]
+    _assert_overwrite_refused(table, [{'id': 3, 'a': 'x', 'pt': 'p'}], schema, {})
+
+
+def test_format_text_reads_earlier_files_above_the_partition_depth_with_their_directory_values(tmp_path):
+    # Earlier versions stopped the path of ('x', None) at a=x: a keeps 'x', and pt is null.
+    schema = pa.schema([('v', pa.string()), ('a', pa.string()), ('pt', pa.string())])
+    table = _table(tmp_path, pa_schema=schema, partition_keys=['a', 'pt'])
+    table._format = Format.TEXT
+    _write_earlier_text_file(table, 'a=x', 'old')
+    # A TEXT file below a directory that names no key belongs to no partition that a read can tell.
+    _write_earlier_text_file(table, 'a=x/y', 'unknown')
+    old = {'v': 'old', 'a': 'x', 'pt': None}
+    assert _read_values(table) == [old]
+    assert _read_values(table, {'a': 'x'}) == [old]
+    assert _read_values(table, {'pt': None}) == [old]
+    assert _read_values(table, {'a': 'y'}) == []
+
+
+@pytest.mark.parametrize('literal,expected', [
+    (0.0, [0]), (-0.0, [1]), (float('nan'), [2]), (None, [3]), (1.5, [4]), (2.0, []), ('-0.0', [1]), ('NaN', [2]),
+])
+def test_format_filter_matches_rows_of_earlier_files_by_their_values(tmp_path, literal, expected):
+    # An earlier file keeps its partition columns; 0.0 and -0.0 name different partitions, and NaNs one.
+    schema = pa.schema([('id', pa.int32()), ('a', pa.string()), ('f', pa.float64())])
+    table = _table(tmp_path, pa_schema=schema, partition_keys=['a', 'f'])
+    values = [0.0, -0.0, float('nan'), None, 1.5]
+    _write_earlier_version_file(table, '', {'id': 0, 'a': None, 'f': 0.0}, schema)
+    path = Path(table.location()) / 'data-old.parquet'
+    pq.write_table(pa.table({'id': pa.array(range(5), pa.int32()), 'a': pa.nulls(5, pa.string()),
+                             'f': pa.array(values, pa.float64())}), str(path))
+    assert sorted(row['id'] for row in _read_values(table, {'f': literal})) == expected
+
+
+def test_format_filter_matches_earlier_files_above_the_partition_depth_by_their_values(tmp_path):
+    schema = pa.schema([('id', pa.int32()), ('a', pa.string()), ('b', pa.string())])
+    table = _table(tmp_path, pa_schema=schema, partition_keys=['a', 'b'])
+    _write_earlier_version_file(table, '', {'id': 1, 'a': None, 'b': 'x'}, schema)
+    assert _read_values(table, {'b': 'x'}) == [{'id': 1, 'a': None, 'b': 'x'}]
+    assert _read_values(table, {'a': None, 'b': 'x'}) == [{'id': 1, 'a': None, 'b': 'x'}]
+    assert _read_values(table, {'b': 'y'}) == []
+
+
+def test_format_text_overwrite_refuses_earlier_directory(tmp_path):
+    # pt=a:b is the earlier directory of 'a:b', whose name this version escapes.
+    table, schema = _text_table(tmp_path, pa.string())
+    _write_earlier_text_file(table, 'pt=a:b', 'old')
+    _assert_overwrite_refused(table, [{'v': 'new', 'pt': 'a:b'}], schema, {'pt': 'a:b'})
 
 
 @pytest.mark.parametrize('file_format', [Format.CSV, Format.JSON])
