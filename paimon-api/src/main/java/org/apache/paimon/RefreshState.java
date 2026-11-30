@@ -27,12 +27,14 @@ import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonPro
 import javax.annotation.Nullable;
 
 import java.io.Serializable;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
-/** Source snapshots and read schemas applied by a materialized table refresh. */
+/** Source progress and aggregate state applied by a materialized table refresh. */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public final class RefreshState implements Serializable {
 
@@ -41,9 +43,17 @@ public final class RefreshState implements Serializable {
     private final Map<String, Long> sourceSnapshots;
     private final Map<String, String> sourceSnapshotUuids;
     private final Map<String, String> sourceSchemaVersions;
+    private final List<ScalarAggregateState> scalarAggregates;
 
     public RefreshState(Map<String, Long> sourceSnapshots) {
         this(sourceSnapshots, null, null);
+    }
+
+    public RefreshState(
+            Map<String, Long> sourceSnapshots,
+            @Nullable Map<String, String> sourceSnapshotUuids,
+            @Nullable Map<String, String> sourceSchemaVersions) {
+        this(sourceSnapshots, sourceSnapshotUuids, sourceSchemaVersions, null);
     }
 
     @JsonCreator
@@ -51,10 +61,16 @@ public final class RefreshState implements Serializable {
             @JsonProperty("sourceSnapshots") Map<String, Long> sourceSnapshots,
             @JsonProperty("sourceSnapshotUuids") @Nullable Map<String, String> sourceSnapshotUuids,
             @JsonProperty("sourceSchemaVersions") @Nullable
-                    Map<String, String> sourceSchemaVersions) {
+                    Map<String, String> sourceSchemaVersions,
+            @JsonProperty("scalarAggregates") @Nullable
+                    List<ScalarAggregateState> scalarAggregates) {
         this.sourceSnapshots = Collections.unmodifiableMap(new LinkedHashMap<>(sourceSnapshots));
         this.sourceSnapshotUuids = copyOptionalMap(sourceSnapshotUuids);
         this.sourceSchemaVersions = copyOptionalMap(sourceSchemaVersions);
+        this.scalarAggregates =
+                scalarAggregates == null || scalarAggregates.isEmpty()
+                        ? Collections.emptyList()
+                        : Collections.unmodifiableList(new ArrayList<>(scalarAggregates));
     }
 
     @JsonGetter("sourceSnapshots")
@@ -74,6 +90,12 @@ public final class RefreshState implements Serializable {
         return sourceSchemaVersions == null ? Collections.emptyMap() : sourceSchemaVersions;
     }
 
+    @JsonGetter("scalarAggregates")
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
+    public List<ScalarAggregateState> scalarAggregates() {
+        return scalarAggregates == null ? Collections.emptyList() : scalarAggregates;
+    }
+
     @Override
     public boolean equals(Object other) {
         if (!(other instanceof RefreshState)) {
@@ -82,12 +104,14 @@ public final class RefreshState implements Serializable {
         RefreshState that = (RefreshState) other;
         return sourceSnapshots.equals(that.sourceSnapshots)
                 && sourceSnapshotUuids().equals(that.sourceSnapshotUuids())
-                && sourceSchemaVersions().equals(that.sourceSchemaVersions());
+                && sourceSchemaVersions().equals(that.sourceSchemaVersions())
+                && scalarAggregates().equals(that.scalarAggregates());
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(sourceSnapshots, sourceSnapshotUuids(), sourceSchemaVersions());
+        return Objects.hash(
+                sourceSnapshots, sourceSnapshotUuids(), sourceSchemaVersions(), scalarAggregates());
     }
 
     private static <T> Map<String, T> copyOptionalMap(@Nullable Map<String, T> values) {
