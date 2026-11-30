@@ -20,7 +20,7 @@ package org.apache.paimon.spark.commands
 
 import org.apache.paimon.Snapshot
 import org.apache.paimon.spark.PaimonSparkTestBase
-import org.apache.paimon.table.sink.{CommitMessage, CommitMessageImpl}
+import org.apache.paimon.table.sink.CommitMessage
 
 import org.apache.spark.sql.{AnalysisException, Row}
 
@@ -61,14 +61,8 @@ class ReplaceByKeysAcceptanceTest extends PaimonSparkTestBase {
       query: String = "SELECT 1 AS id, 'replacement' AS value"): ReplaceByKeysCommand =
     ReplaceByKeysCommand(loadTable("target"), createRelationV2("target"), query, Seq("id"), None)
 
-  private def commit(messages: Seq[CommitMessage], baseline: Long): Unit = {
-    val checked: Seq[CommitMessage] =
-      if (baseline < 0) messages
-      else messages.map(_.asInstanceOf[CommitMessageImpl].withCheckFromSnapshot(baseline))
-    val tableCommit = loadTable("target").newBatchWriteBuilder().newCommit()
-    try tableCommit.withOperation(Snapshot.Operation.MERGE).commit(checked.asJava)
-    finally tableCommit.close()
-  }
+  private def commit(messages: Seq[CommitMessage], baseline: Option[Snapshot]): Unit =
+    command().commit(messages, baseline)
 
   private def assertRejectedWithoutChanges(body: => Unit): Exception = {
     val targetRows = sql("SELECT *,_ROW_ID FROM target").collect().toSeq
@@ -355,15 +349,15 @@ class ReplaceByKeysAcceptanceTest extends PaimonSparkTestBase {
       checkAnswer(
         reader.sql("SELECT * FROM paimon.test.target"),
         Seq(Row(1, "old"), Row(2, "keep")))
-      assert(snapshotId() == baseline)
+      assert(snapshotId() == baseline.get.id())
       commit(messages, baseline)
-      assert(snapshotId() == baseline + 1)
+      assert(snapshotId() == baseline.get.id() + 1)
       checkAnswer(
         reader.sql("SELECT * FROM paimon.test.target"),
         Seq(Row(1, "replacement"), Row(2, "keep")))
       checkAnswer(
         reader.read
-          .option("scan.snapshot-id", baseline.toString)
+          .option("scan.snapshot-id", baseline.get.id().toString)
           .table("paimon.test.target")
           .selectExpr("*", "_ROW_ID"),
         beforeRows)
@@ -374,7 +368,7 @@ class ReplaceByKeysAcceptanceTest extends PaimonSparkTestBase {
     withTable("target") {
       createTarget()
       val (messages, baseline) = command().prepare(spark)
-      assert(baseline == -1L && messages.nonEmpty)
+      assert(baseline.isEmpty && messages.nonEmpty)
       assert(snapshotId() == -1L)
       sql("INSERT INTO target VALUES (1,'concurrent')")
       val afterAppend = snapshotId()

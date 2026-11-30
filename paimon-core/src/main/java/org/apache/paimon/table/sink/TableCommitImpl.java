@@ -30,6 +30,7 @@ import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.operation.FileStoreCommit;
+import org.apache.paimon.operation.FileStoreCommitImpl;
 import org.apache.paimon.operation.PartitionExpire;
 import org.apache.paimon.operation.metrics.CommitMetrics;
 import org.apache.paimon.partition.PartitionPredicate;
@@ -193,6 +194,11 @@ public class TableCommitImpl implements InnerTableCommit {
 
     public boolean isRangeSortConflict(RuntimeException failure) {
         return commit.isRangeSortConflict(failure);
+    }
+
+    /** Require the planning snapshot to remain in the history of this checked commit. */
+    public void requireSnapshot(Snapshot snapshot) {
+        ((FileStoreCommitImpl) commit).requireSnapshot(snapshot);
     }
 
     @Override

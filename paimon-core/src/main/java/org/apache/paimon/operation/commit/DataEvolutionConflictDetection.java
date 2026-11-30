@@ -86,6 +86,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
     private final boolean nestedFieldEnabled;
 
     private @Nullable Long rowIdCheckFromSnapshot;
+    private boolean useUncachedSnapshotHistory;
     private @Nullable RowIdConflictCheckStrategy rowIdConflictCheckStrategy;
 
     public DataEvolutionConflictDetection(
@@ -113,6 +114,17 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
         this.snapshotManager = snapshotManager;
         this.indexFileHandler = indexFileHandler;
         this.nestedFieldEnabled = nestedFieldEnabled;
+    }
+
+    public void useUncachedSnapshotHistory() {
+        useUncachedSnapshotHistory = true;
+    }
+
+    private Snapshot rowIdCheckSnapshot(long snapshotId) {
+        return useUncachedSnapshotHistory
+                ? SnapshotManager.fromPath(
+                        snapshotManager.fileIO(), snapshotManager.snapshotPath(snapshotId))
+                : snapshotManager.snapshot(snapshotId);
     }
 
     @Override
@@ -549,7 +561,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             return Optional.empty();
         }
 
-        Snapshot checkSnapshot = snapshotManager.snapshot(rowIdCheckFromSnapshot);
+        Snapshot checkSnapshot = rowIdCheckSnapshot(rowIdCheckFromSnapshot);
         if (deletionVectorRowIdsChanged(checkSnapshot, deletedFiles)) {
             return Optional.of(
                     new RuntimeException(ErrorMessages.DATA_EVOLUTION_ROW_ID_CONFLICT_MESSAGE));
@@ -562,7 +574,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
                 "Next row id cannot be null for snapshot %s.",
                 rowIdCheckFromSnapshot);
         for (long i = rowIdCheckFromSnapshot + 1; i <= latestSnapshot.id(); i++) {
-            Snapshot snapshot = snapshotManager.snapshot(i);
+            Snapshot snapshot = i == latestSnapshot.id() ? latestSnapshot : rowIdCheckSnapshot(i);
             if (snapshot.commitKind() == CommitKind.COMPACT) {
                 continue;
             }

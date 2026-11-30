@@ -51,16 +51,21 @@ case class ReplaceByKeysCommand(
     require(
       coreOptions.deletionVectorsEnabled(),
       "replace_by_keys requires deletion-vectors.enabled=true")
-    val (messages, readSnapshotId) = prepare(spark)
-    val checked =
-      if (readSnapshotId < 0) messages
-      else messages.map(_.asInstanceOf[CommitMessageImpl].withCheckFromSnapshot(readSnapshotId))
-    // Once publication is attempted an exception can have an unknown outcome. Do not abort it.
-    writer.commit(checked, Snapshot.Operation.MERGE)
+    val (messages, snapshot) = prepare(spark)
+    commit(messages, snapshot)
     Seq.empty
   }
 
-  private[spark] def prepare(spark: SparkSession): (Seq[CommitMessage], Long) = {
+  private[spark] def commit(messages: Seq[CommitMessage], snapshot: Option[Snapshot]): Unit = {
+    val checked = snapshot.fold(messages) {
+      baseline =>
+        messages.map(_.asInstanceOf[CommitMessageImpl].withCheckFromSnapshot(baseline.id()))
+    }
+    // Once publication is attempted an exception can have an unknown outcome. Do not abort it.
+    writer.commit(checked, Snapshot.Operation.MERGE, snapshot)
+  }
+
+  private[spark] def prepare(spark: SparkSession): (Seq[CommitMessage], Option[Snapshot]) = {
     val snapshot = table.snapshotManager().latestSnapshot()
     def byName(attributes: Seq[Attribute]): TreeMap[String, Attribute] = {
       val result =
@@ -103,7 +108,7 @@ case class ReplaceByKeysCommand(
     try {
       staged = prepareDeletion(spark, snapshot, sourceKeys, keys)
       staged = staged ++ writer.write(input)
-      (staged, if (snapshot == null) -1L else snapshot.id())
+      (staged, Option(snapshot))
     } catch {
       case failure: Throwable =>
         if (staged.nonEmpty) {

@@ -18,11 +18,16 @@
 
 package org.apache.paimon.spark.commands
 
-import org.apache.paimon.Snapshot
+import org.apache.paimon.{CoreOptions, Snapshot}
+import org.apache.paimon.catalog.{RenamingSnapshotCommit, SnapshotCommit}
 import org.apache.paimon.data.{BinaryString, GenericRow}
 import org.apache.paimon.errors.ErrorMessages.DATA_EVOLUTION_ROW_ID_CONFLICT_MESSAGE
+import org.apache.paimon.operation.Lock
+import org.apache.paimon.partition.PartitionStatistics
 import org.apache.paimon.spark.PaimonSparkTestBase
+import org.apache.paimon.table.{AppendOnlyFileStoreTable, CatalogEnvironment, FileStoreTable}
 import org.apache.paimon.table.sink.{CommitMessage, CommitMessageImpl}
+import org.apache.paimon.utils.SnapshotManager
 
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
@@ -43,17 +48,21 @@ class ReplaceByKeysConflictTest extends PaimonSparkTestBase {
 
   private def command(
       filter: Option[String] = None,
-      sourceQuery: String = "SELECT 1 AS id, 'replacement' AS value"): ReplaceByKeysCommand = {
+      sourceQuery: String = "SELECT 1 AS id, 'replacement' AS value",
+      table: FileStoreTable = loadTable("target")): ReplaceByKeysCommand = {
     val relation = spark
       .table("target")
       .queryExecution
       .analyzed
       .collect { case r: DataSourceV2Relation => r }
       .head
-    ReplaceByKeysCommand(loadTable("target"), relation, sourceQuery, Seq("id"), filter)
+    ReplaceByKeysCommand(table, relation, sourceQuery, Seq("id"), filter)
   }
 
-  private def commit(messages: Seq[CommitMessage], snapshotId: Long): Unit = {
+  private def commit(messages: Seq[CommitMessage], snapshot: Option[Snapshot]): Unit =
+    command().commit(messages, snapshot)
+
+  private def commitUpdate(messages: Seq[CommitMessage], snapshotId: Long): Unit = {
     val checked: Seq[CommitMessage] =
       messages.map(_.asInstanceOf[CommitMessageImpl].withCheckFromSnapshot(snapshotId))
     val commit = loadTable("target").newBatchWriteBuilder().newCommit()
@@ -92,6 +101,85 @@ class ReplaceByKeysConflictTest extends PaimonSparkTestBase {
           e => Option(e.getMessage).exists(_.contains(DATA_EVOLUTION_ROW_ID_CONFLICT_MESSAGE))))
       assert(loadTable("target").snapshotManager().latestSnapshot().id() == afterUpdate)
       checkAnswer(sql("SELECT * FROM target"), Seq(Row(1, "concurrent")))
+    }
+  }
+
+  test("replacement rejects a concurrent update that reuses its baseline snapshot ID") {
+    withTable("target") {
+      createTarget()
+      sql("INSERT INTO target VALUES (1,'old')")
+      val table = loadTable("target")
+      val snapshots = table.snapshotManager()
+      val initial = snapshots.latestSnapshot()
+      sql("INSERT INTO target VALUES (2,'rolled back')")
+      val baseline = snapshots.latestSnapshot()
+      val (messages, snapshotId) = command().prepare(spark)
+      assert(snapshotId.contains(baseline))
+
+      table.rollbackTo(initial.id())
+      sql("UPDATE target SET id=8, value='concurrent' WHERE id=1")
+      val winner = snapshots.latestSnapshot()
+      assert(winner.id() == baseline.id())
+      assert(winner.uuid() != baseline.uuid())
+      checkAnswer(sql("SELECT * FROM target"), Seq(Row(8, "concurrent")))
+
+      val failure = intercept[RuntimeException](commit(messages, snapshotId))
+      val causes = Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null)
+      assert(
+        causes.exists(
+          e => Option(e.getMessage).exists(_.contains(DATA_EVOLUTION_ROW_ID_CONFLICT_MESSAGE))))
+      assert(snapshots.latestSnapshot() == winner)
+      checkAnswer(sql("SELECT * FROM target"), Seq(Row(8, "concurrent")))
+    }
+  }
+
+  test("replacement rechecks snapshot history after an optimistic publication failure") {
+    withTable("target") {
+      createTarget()
+      sql("INSERT INTO target VALUES (1,'old')")
+      val table = loadTable("target")
+      val snapshots = table.snapshotManager()
+      val baseline = snapshots.latestSnapshot()
+      val (messages, snapshot) = command().prepare(spark)
+      assert(snapshot.contains(baseline))
+      sql("INSERT INTO target VALUES (2,'rolled back')")
+      val firstHead = snapshots.latestSnapshot()
+
+      var attempts = 0
+      val environment = new CatalogEnvironment(null, null, null, null, null, null, false, false) {
+        override def snapshotCommit(
+            manager: SnapshotManager,
+            options: CoreOptions,
+            commitUser: String): SnapshotCommit = {
+          new RenamingSnapshotCommit(manager, Lock.empty()) {
+            override protected def commitImpl(
+                baseSnapshotUuid: String,
+                candidate: Snapshot,
+                branch: String,
+                statistics: java.util.List[PartitionStatistics]): Boolean = {
+              attempts += 1
+              assert(attempts == 1)
+              assert(baseSnapshotUuid == firstHead.uuid())
+              table.rollbackTo(baseline.id())
+              sql("UPDATE target SET id=8, value='concurrent' WHERE id=1")
+              false
+            }
+          }
+        }
+      }
+      val faultingTable =
+        new AppendOnlyFileStoreTable(table.fileIO(), table.location(), table.schema(), environment)
+
+      val failure =
+        intercept[RuntimeException](command(table = faultingTable).commit(messages, snapshot))
+      val causes = Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null)
+      assert(
+        causes.exists(e => Option(e.getMessage).exists(_.contains("current snapshot history"))))
+      assert(attempts == 1)
+      val winner = snapshots.latestSnapshot()
+      assert(winner.id() == firstHead.id())
+      assert(winner.uuid() != firstHead.uuid())
+      checkAnswer(sql("SELECT * FROM target"), Seq(Row(8, "concurrent")))
     }
   }
 
@@ -199,7 +287,7 @@ class ReplaceByKeysConflictTest extends PaimonSparkTestBase {
           assert(files.size() == 1)
           files.replaceAll(file => file.assignFirstRowId(2L))
       }
-      commit(updates.asScala.toSeq, snapshotId)
+      commitUpdate(updates.asScala.toSeq, snapshotId.get.id())
       commit(messages, snapshotId)
       checkAnswer(sql("SELECT * FROM target"), Seq(Row(1, "replacement"), Row(2, "concurrent")))
     }

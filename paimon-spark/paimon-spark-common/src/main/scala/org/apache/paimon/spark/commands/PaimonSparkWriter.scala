@@ -461,6 +461,13 @@ case class PaimonSparkWriter(
   }
 
   def commit(commitMessages: Seq[CommitMessage], operation: Snapshot.Operation): Unit = {
+    commit(commitMessages, operation, None)
+  }
+
+  private[commands] def commit(
+      commitMessages: Seq[CommitMessage],
+      operation: Snapshot.Operation,
+      requiredSnapshot: Option[Snapshot]): Unit = {
     if (postponeBatchWriteFixedBucket && directPostponeWriteBuilder == null) {
       if (stagedSparkSession == null) {
         throw new IllegalStateException("Postpone staged write has no SparkSession.")
@@ -482,6 +489,8 @@ case class PaimonSparkWriter(
       tableCommit.withOperation(operation)
     }
     try {
+      requiredSnapshot.foreach(
+        snapshot => tableCommit.asInstanceOf[TableCommitImpl].requireSnapshot(snapshot))
       tableCommit.commit(commitMessages.toList.asJava)
     } catch {
       case e: Throwable => throw new RuntimeException(e);
