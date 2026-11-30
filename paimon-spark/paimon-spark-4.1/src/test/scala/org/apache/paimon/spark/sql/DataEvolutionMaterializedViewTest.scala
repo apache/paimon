@@ -22,34 +22,25 @@ import org.apache.paimon.Snapshot
 import org.apache.paimon.catalog.Identifier
 import org.apache.paimon.format.blob.BlobFileFormat.isBlobFile
 import org.apache.paimon.io.DataFileMeta
+import org.apache.paimon.reader.RecordReaderIterator
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.table.SpecialFields.{rowTypeWithRowId, ROW_ID}
 import org.apache.paimon.table.source.DataSplit
 import org.apache.paimon.types.VectorType.isVectorStoreFile
 import org.apache.paimon.utils.DataEvolutionUtils
 
-import org.apache.spark.sql.Row
+import org.apache.spark.sql.{AnalysisException, Row}
 
 import scala.collection.JavaConverters._
 
-class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
+class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
 
-  test("refresh a ROW materialized table after partial updates and a DV-only delete") {
+  test("create and refresh a ROW materialized view after partial updates and a DV-only delete") {
     withTable("events", "pose_mv") {
       sql(s"""
              |CREATE TABLE events (id INT, payload VARIANT, enabled BOOLEAN)
              |TBLPROPERTIES ($dataEvolutionOptions)
-             |""".stripMargin)
-      val select =
-        """SELECT e.id, try_variant_get(e.payload, '$.pose', 'array<float>') AS pose_200
-          |FROM events AS e WHERE e.enabled""".stripMargin
-      val definition = select.replace("'", "\\'")
-      sql(s"""
-             |CREATE TABLE pose_mv (source_row_id BIGINT, id INT, pose_200 ARRAY<FLOAT>)
-             |TBLPROPERTIES (
-             |  $dataEvolutionOptions,
-             |  'file.format' = 'row',
-             |  'materialized-table.definition-query' = '$definition')
              |""".stripMargin)
       sql("""INSERT INTO events VALUES (10, parse_json('{"pose":[10.5,null]}'), true)""")
       sql("""
@@ -60,22 +51,29 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
             |""".stripMargin)
 
       val source = table("events")
-      val target = table("pose_mv")
       val first = source.snapshotManager().latestSnapshot()
-      val call = s"CALL paimon.sys.refresh_materialized_table(table => '$dbName0.pose_mv')"
+      val view = s"paimon.`$dbName0`.`pose_mv`"
       sql("USE paimon.default")
       try {
-        checkAnswer(sql(call), Row(first.id()))
+        sql(s"""
+               |/* Initial population */
+               |CREATE /* ROW backing table */ MATERIALIZED VIEW $view AS
+               |SELECT e.id, try_variant_get(e.payload, '$$.pose', 'array<float>') AS pose_200,
+               |       ';' AS separator
+               |FROM events AS e WHERE e.enabled;
+               |""".stripMargin)
       } finally {
         sql(s"USE paimon.$dbName0")
       }
+      val target = table("pose_mv")
       val bootstrap = target.snapshotManager().latestSnapshot()
-      checkAnswer(
-        sql("SELECT source_row_id, id, pose_200 FROM pose_mv"),
-        Seq(
-          Row(0L, 10, Seq(10.5f, null)),
-          Row(1L, 11, Seq(20.5f, null)),
-          Row(2L, 12, Seq(30.5f, null))))
+      checkProgress(bootstrap, first)
+      assert(
+        sql("SELECT * FROM pose_mv").schema.fieldNames.toSeq ==
+          Seq("id", "pose_200", "separator"))
+      intercept[AnalysisException] {
+        sql("SELECT source_row_id FROM pose_mv")
+      }
       assert(
         target
           .newReadBuilder()
@@ -85,70 +83,78 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
           .asScala
           .flatMap(_.asInstanceOf[DataSplit].dataFiles().asScala)
           .forall(_.fileName().endsWith(".row")))
-      val untouchedRowId = sql("SELECT _ROW_ID FROM pose_mv WHERE id = 12").head().getLong(0)
+      val untouchedRowId = rowIds("pose_mv")(12)
+      sql("CACHE TABLE pose_mv")
+      try {
+        checkAnswer(
+          sql("SELECT * FROM pose_mv"),
+          Seq(
+            Row(10, Seq(10.5f, null), ";"),
+            Row(11, Seq(20.5f, null), ";"),
+            Row(12, Seq(30.5f, null), ";")))
 
-      sql("""UPDATE events SET payload = parse_json('{"pose":[11.5,null]}') WHERE id = 10""")
-      val payloadUpdate = source.snapshotManager().latestSnapshot()
-      assert(
-        writtenColumns(source, payloadUpdate) == Set(source.rowType().getField("payload").id()))
-      sql("UPDATE events SET enabled = true WHERE id = 13")
-      val updated = source.snapshotManager().latestSnapshot()
-      assert(writtenColumns(source, updated) == Set(source.rowType().getField("enabled").id()))
-      assert(updated.nextRowId() == first.nextRowId())
-      sql("DELETE FROM events WHERE id = 11")
-      val deleted = source.snapshotManager().latestSnapshot()
-      assert(source.store().manifestListFactory().create().readDeltaManifests(deleted).isEmpty)
-      assert(deleted.indexManifest() != updated.indexManifest())
+        sql("""UPDATE events SET payload = parse_json('{"pose":[11.5,null]}') WHERE id = 10""")
+        val payloadUpdate = source.snapshotManager().latestSnapshot()
+        assert(
+          writtenColumns(source, payloadUpdate) == Set(source.rowType().getField("payload").id()))
+        sql("UPDATE events SET enabled = true WHERE id = 13")
+        val updated = source.snapshotManager().latestSnapshot()
+        assert(writtenColumns(source, updated) == Set(source.rowType().getField("enabled").id()))
+        assert(updated.nextRowId() == first.nextRowId())
+        sql("DELETE FROM events WHERE id = 11")
+        val deleted = source.snapshotManager().latestSnapshot()
+        assert(source.store().manifestListFactory().create().readDeltaManifests(deleted).isEmpty)
+        assert(deleted.indexManifest() != updated.indexManifest())
 
-      checkAnswer(sql(call), Row(deleted.id()))
-      checkAnswer(
-        sql("SELECT source_row_id, id, pose_200 FROM pose_mv"),
-        Seq(
-          Row(0L, 10, Seq(11.5f, null)),
-          Row(2L, 12, Seq(30.5f, null)),
-          Row(3L, 13, Seq(40.5f, null))))
-      checkAnswer(sql("SELECT _ROW_ID FROM pose_mv WHERE id = 12"), Row(untouchedRowId))
-      val refreshed = target.snapshotManager().latestSnapshot()
-      assert(refreshed.id() == bootstrap.id() + 1)
-      assert(refreshed.nextRowId() == bootstrap.nextRowId().longValue() + 2)
+        val optionPrefix = s"spark.paimon.paimon.$dbName0.pose_mv"
+        withSparkSQLConf(
+          s"$optionPrefix.materialized-table.spark-view" -> "false",
+          s"$optionPrefix.materialized-table.definition-query" -> "SELECT missing FROM events") {
+          sql(s"REFRESH MATERIALIZED VIEW $view;")
+        }
+        checkAnswer(
+          sql("SELECT * FROM pose_mv"),
+          Seq(
+            Row(10, Seq(11.5f, null), ";"),
+            Row(12, Seq(30.5f, null), ";"),
+            Row(13, Seq(40.5f, null), ";")))
+        assert(rowIds("pose_mv")(12) == untouchedRowId)
+        val refreshed = target.snapshotManager().latestSnapshot()
+        assert(refreshed.id() == bootstrap.id() + 1)
+        assert(refreshed.nextRowId() == bootstrap.nextRowId().longValue() + 2)
 
-      checkProgress(refreshed, deleted)
-      checkAnswer(sql(call), Row(deleted.id()))
-      assert(target.snapshotManager().latestSnapshot() == refreshed)
+        checkProgress(refreshed, deleted)
+        sql("REFRESH MATERIALIZED VIEW pose_mv")
+        assert(target.snapshotManager().latestSnapshot() == refreshed)
+      } finally {
+        sql("UNCACHE TABLE pose_mv")
+      }
     }
   }
 
   test("advance from an empty source to its first append") {
     withTable("events", "pose_mv") {
       sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
-      createRowTarget("id INT", "id", "true")
-      val call = s"CALL paimon.sys.refresh_materialized_table(table => '$dbName0.pose_mv')"
+      createMaterializedView("id", "true")
 
-      checkAnswer(sql(call), Row(0L))
       checkAnswer(sql("SELECT * FROM pose_mv"), Seq.empty[Row])
       val empty = table("pose_mv").snapshotManager().latestSnapshot()
       assert(empty.refreshState().sourceSnapshots().values().asScala.toSeq == Seq(0L))
-      checkAnswer(sql(call), Row(0L))
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
       assert(table("pose_mv").snapshotManager().latestSnapshot() == empty)
 
       sql("INSERT INTO events VALUES (1)")
       refreshAndCheck("id", "true")
-      checkAnswer(sql("SELECT * FROM pose_mv"), Row(0L, 1))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(1))
     }
   }
 
   test("reject a nondeterministic SELECT before publishing target data") {
     withTable("events", "pose_mv") {
       sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
-      sql(s"""
-             |CREATE TABLE pose_mv (source_row_id BIGINT, value DOUBLE)
-             |TBLPROPERTIES (
-             |  $dataEvolutionOptions,
-             |  'file.format' = 'row',
-             |  'materialized-table.definition-query' = 'SELECT rand() AS value FROM events')
-             |""".stripMargin)
-
-      assertRefreshRejected("requires deterministic built-in expressions")
+      assertCreateRejected(
+        "SELECT rand() AS value FROM events",
+        "requires deterministic built-in expressions")
     }
   }
 
@@ -158,21 +164,17 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
       sql("INSERT INTO events VALUES (1)")
       sql("DECLARE VARIABLE mv_bias INT DEFAULT 10")
       try {
-        createRowTarget("value INT", "id + session.mv_bias AS value", "true")
-        assertRefreshRejected("requires deterministic built-in expressions")
+        assertCreateRejected(
+          "SELECT id + session.mv_bias AS value FROM events",
+          "requires deterministic built-in expressions")
       } finally {
         sql("DROP TEMPORARY VARIABLE IF EXISTS session.mv_bias")
       }
 
-      val definition = "SELECT id + ${mv.bias} AS value FROM events"
-      withSparkSQLConf("spark.sql.variable.substitute" -> "false") {
-        sql(s"""
-               |ALTER TABLE pose_mv SET TBLPROPERTIES (
-               |  'materialized-table.definition-query' = '$definition')
-               |""".stripMargin)
-      }
       withSparkSQLConf("spark.sql.variable.substitute" -> "true", "mv.bias" -> "10") {
-        assertRefreshRejected("cannot use SQL variable substitution")
+        assertCreateRejected(
+          "SELECT id + ${mv.bias} AS value FROM events",
+          "cannot use SQL variable substitution")
       }
     }
   }
@@ -182,7 +184,7 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
       sql(s"CREATE TABLE events (id INT, x INT) TBLPROPERTIES ($dataEvolutionOptions)")
       val projection = "id, try_add(x, 5) AS value"
       val predicate = "nvl(try_add(x, 1), 0) >= 0"
-      createRowTarget("id INT, value INT", projection, predicate)
+      createMaterializedView(projection, predicate)
       insertEvents("(1, 1), (2, 2147483647), (3, NULL)")
       refreshAndCheck(projection, predicate)
 
@@ -198,10 +200,10 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
       sql(s"CREATE TABLE events (id INT, code CHAR(4)) TBLPROPERTIES ($dataEvolutionOptions)")
       val projection = "id, length(code) AS code_length"
       val predicate = "length(code) = 4"
-      createRowTarget("id INT, code_length INT", projection, predicate)
+      createMaterializedView(projection, predicate)
       sql("INSERT INTO events VALUES (1, 'a')")
       refreshAndCheck(projection, predicate)
-      checkAnswer(sql("SELECT * FROM pose_mv"), Row(0L, 1, 4))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(1, 4))
 
       sql("INSERT INTO events VALUES (2, 'ab')")
       refreshAndCheck(projection, predicate)
@@ -215,16 +217,18 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
              |TBLPROPERTIES ($dataEvolutionOptions)
              |""".stripMargin)
       sql("INSERT INTO events VALUES (1, 'a')")
-      createRowTarget("id INT", "id", s"ds = sys.max_pt('$dbName0.events')")
-      assertRefreshRejected("requires Spark built-in functions")
+      assertCreateRejected(
+        s"SELECT id FROM events WHERE ds = sys.max_pt('$dbName0.events')",
+        "requires Spark built-in functions")
     }
   }
 
   test("reject subqueries in a stored projection") {
     withTable("events", "pose_mv") {
       sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
-      createRowTarget("id INT", "(SELECT max(id) FROM events) AS id", "true")
-      assertRefreshRejected("over one Paimon table")
+      assertCreateRejected(
+        "SELECT (SELECT max(id) FROM events) AS id FROM events",
+        "over one Paimon table")
     }
   }
 
@@ -237,8 +241,7 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
       sql("INSERT INTO events VALUES (1)")
       sql("INSERT INTO events VALUES (2)")
       checkAnswer(sql("SELECT id FROM events"), Row(2))
-      createRowTarget("id INT", "id", "true")
-      assertRefreshRejected("must read the current branch head")
+      assertCreateRejected("SELECT id FROM events", "must read the current branch head")
     }
   }
 
@@ -250,17 +253,13 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
 
       sql("ALTER TABLE events ALTER COLUMN id COMMENT 'event identifier'")
       sql("ALTER TABLE events ADD COLUMNS (extra INT)")
-      createRowTarget("id INT, extra INT", "id, extra", "true")
+      createMaterializedView("id, extra", "true")
       assert(table("events").snapshotManager().latestSnapshot() == head)
 
-      val call = s"CALL paimon.sys.refresh_materialized_table(table => '$dbName0.pose_mv')"
-      checkAnswer(sql(call), Row(head.id()))
-      checkAnswer(
-        sql("SELECT * FROM pose_mv"),
-        sql("SELECT _ROW_ID, id, extra FROM events").collect().toSeq)
+      checkAnswer(sql("SELECT * FROM pose_mv"), sql("SELECT id, extra FROM events").collect().toSeq)
       val bootstrap = table("pose_mv").snapshotManager().latestSnapshot()
       checkProgress(bootstrap, head)
-      checkAnswer(sql(call), Row(head.id()))
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
       assert(table("pose_mv").snapshotManager().latestSnapshot() == bootstrap)
     }
   }
@@ -270,16 +269,14 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
       sql(s"CREATE TABLE events (a INT, b INT) TBLPROPERTIES ($dataEvolutionOptions)")
       sql("INSERT INTO events VALUES (10, 20)")
       val head = table("events").snapshotManager().latestSnapshot()
-      createRowTarget("id INT", "a AS id", "true")
-      val call = s"CALL paimon.sys.refresh_materialized_table(table => '$dbName0.pose_mv')"
-      checkAnswer(sql(call), Row(head.id()))
+      createMaterializedView("a AS id", "true")
       checkAnswer(sql("SELECT id FROM pose_mv"), Row(10))
 
       sql("ALTER TABLE events RENAME COLUMN a TO old_a")
       sql("ALTER TABLE events RENAME COLUMN b TO a")
       assert(table("events").snapshotManager().latestSnapshot() == head)
 
-      checkAnswer(sql(call), Row(head.id()))
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
       checkAnswer(sql("SELECT id FROM pose_mv"), Row(20))
       val refreshed = table("pose_mv").snapshotManager().latestSnapshot()
       assert(refreshed.commitKind() == Snapshot.CommitKind.OVERWRITE)
@@ -287,12 +284,31 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
     }
   }
 
-  test("reject materialization into a target column with a default") {
-    withTable("events", "pose_mv") {
+  test("clean up a failed initial refresh and keep a materialized view read-only in Spark") {
+    withTable("events", "pose_mv", "copy_of_pose") {
       sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
       sql("INSERT INTO events VALUES (1)")
-      createRowTarget("value INT DEFAULT 7", "CAST(NULL AS INT) AS value", "true")
-      assertRefreshRejected("cannot use column defaults or generated columns")
+      assertCreateRejected("SELECT id AS source_row_id FROM events", "source_row_id is reserved")
+      withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
+        assertCreateRejected("SELECT 10 DIV (id - 1) AS value FROM events", "DIVIDE_BY_ZERO")
+      }
+
+      sql("CREATE MATERIALIZED VIEW pose_mv AS SELECT id FROM events WHERE id = 1")
+      sql("CREATE MATERIALIZED VIEW IF NOT EXISTS pose_mv AS SELECT id FROM events WHERE id = 2")
+      val target = table("pose_mv")
+      val first = target.snapshotManager().latestSnapshot()
+      intercept[AnalysisException] {
+        sql("INSERT INTO pose_mv VALUES (2)")
+      }
+      intercept[AnalysisException] {
+        sql("DELETE FROM pose_mv WHERE id = 1")
+      }
+      assert(target.snapshotManager().latestSnapshot() == first)
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(1))
+
+      sql("CREATE TABLE copy_of_pose LIKE pose_mv")
+      sql("INSERT INTO copy_of_pose SELECT * FROM pose_mv")
+      checkAnswer(sql("SELECT * FROM copy_of_pose"), Row(1))
     }
   }
 
@@ -304,13 +320,11 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
              |  'blob-as-descriptor' = 'true')
              |""".stripMargin)
       sql("INSERT INTO events VALUES (1, X'CAFE')")
-      createRowTarget("id INT, value INT", "id, length(picture) AS value", "true")
-      assertRefreshRejected("cannot read BLOB descriptors")
-      sql("""
-            |ALTER TABLE pose_mv SET TBLPROPERTIES (
-            |  'materialized-table.definition-query' = 'SELECT id, id AS value FROM events')
-            |""".stripMargin)
-      refreshAndCheck("id, id AS value", "true")
+      assertCreateRejected(
+        "SELECT id, length(picture) AS value FROM events",
+        "cannot read BLOB descriptors")
+      createMaterializedView("id, id AS value", "true")
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(1, 1))
     }
   }
 
@@ -330,15 +344,14 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
              |INSERT INTO events
              |SELECT id, sys.blob_view('$dbName0.raw', 'picture', _ROW_ID) FROM raw
              |""".stripMargin)
-      createRowTarget("value INT", "length(picture) AS value", "true")
-      assertRefreshRejected("BLOB views")
+      assertCreateRejected("SELECT length(picture) AS value FROM events", "BLOB views")
     }
   }
 
   test("refresh sparse DV deletes with bounded target lookup predicates") {
     withTable("events", "pose_mv") {
       sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
-      createRowTarget("id INT", "id", "true")
+      createMaterializedView("id", "true")
       sql("INSERT INTO events SELECT /*+ COALESCE(1) */ CAST(id AS INT) FROM range(384)")
       val initial = refreshAndCheck("id", "true")
       val targetIds = rowIds("pose_mv")
@@ -467,10 +480,7 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
       val projection =
         "id, detail.label AS label, detail.weight AS weight, hex(picture) AS picture_hex, embedding"
       val predicate = "detail.weight >= 0"
-      createRowTarget(
-        "id INT, label STRING, weight INT, picture_hex STRING, embedding ARRAY<FLOAT>",
-        projection,
-        predicate)
+      createMaterializedView(projection, predicate)
 
       // Keep the four changes in different row-ID ranges so none can hide a missed delta.
       Seq(1, 3, 5, 7).foreach {
@@ -533,18 +543,11 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
            |CREATE TABLE events (id INT, x INT, ds STRING)
            |$partitions TBLPROPERTIES ($dataEvolutionOptions)
            |""".stripMargin)
-    createRowTarget("id INT, score INT, ds STRING", scalarProjection, scalarPredicate)
+    createMaterializedView(scalarProjection, scalarPredicate)
   }
 
-  private def createRowTarget(columns: String, projection: String, predicate: String): Unit = {
-    val definition = s"SELECT $projection FROM events WHERE $predicate".replace("'", "\\'")
-    sql(s"""
-           |CREATE TABLE pose_mv (source_row_id BIGINT, $columns)
-           |TBLPROPERTIES (
-           |  $dataEvolutionOptions,
-           |  'file.format' = 'row',
-           |  'materialized-table.definition-query' = '$definition')
-           |""".stripMargin)
+  private def createMaterializedView(projection: String, predicate: String): Unit = {
+    sql(s"CREATE MATERIALIZED VIEW pose_mv AS SELECT $projection FROM events WHERE $predicate")
   }
 
   private def insertEvents(rows: String): Unit = {
@@ -553,31 +556,29 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
 
   private def refreshScalars(): Snapshot = refreshAndCheck(scalarProjection, scalarPredicate)
 
-  private def assertRefreshRejected(message: String): Unit = {
+  private def assertCreateRejected(definition: String, message: String): Unit = {
     val failure = intercept[Exception] {
-      sql(s"CALL paimon.sys.refresh_materialized_table(table => '$dbName0.pose_mv')").collect()
+      sql(s"CREATE MATERIALIZED VIEW pose_mv AS $definition").collect()
     }
     assert(
       Iterator
         .iterate[Throwable](failure)(_.getCause)
         .takeWhile(_ != null)
         .exists(error => Option(error.getMessage).exists(_.contains(message))))
-    assert(table("pose_mv").snapshotManager().latestSnapshot() == null)
+    assert(!spark.catalog.tableExists("pose_mv"))
   }
 
   private def refreshAndCheck(projection: String, predicate: String): Snapshot = {
     val head = table("events").snapshotManager().latestSnapshot()
     val target = table("pose_mv")
-    val previous = Option(target.snapshotManager().latestSnapshot())
-    checkAnswer(
-      sql(s"CALL paimon.sys.refresh_materialized_table(table => '$dbName0.pose_mv')"),
-      Row(head.id()))
+    val previous = target.snapshotManager().latestSnapshot()
+    sql("REFRESH MATERIALIZED VIEW pose_mv")
     val expected = sql(
-      s"SELECT _ROW_ID, $projection FROM events VERSION AS OF ${head.id()} WHERE $predicate")
+      s"SELECT $projection FROM events VERSION AS OF ${head.id()} WHERE $predicate")
     checkAnswer(sql("SELECT * FROM pose_mv"), expected.collect().toSeq)
 
     val refreshed = target.snapshotManager().latestSnapshot()
-    previous.foreach(snapshot => assert(refreshed.id() == snapshot.id() + 1L))
+    assert(refreshed.id() == previous.id() + 1L)
     checkProgress(refreshed, head)
     refreshed
   }
@@ -591,11 +592,14 @@ class DataEvolutionMaterializedTableTest extends PaimonSparkTestBase {
     assert(progress.sourceSchemaVersions().containsKey(sourceId))
   }
 
-  private def rowIds(name: String): Map[Int, Long] =
-    sql(s"SELECT id, _ROW_ID FROM $name")
-      .collect()
-      .map(row => row.getInt(0) -> row.getLong(1))
-      .toMap
+  private def rowIds(name: String): Map[Int, Long] = {
+    val dataTable = table(name)
+    val readType = rowTypeWithRowId(dataTable.rowType()).project(Seq("id", ROW_ID.name()).asJava)
+    val builder = dataTable.newReadBuilder().withReadType(readType)
+    val rows = new RecordReaderIterator(builder.newRead().createReader(builder.newScan().plan()))
+    try rows.asScala.map(row => row.getInt(0) -> row.getLong(1)).toMap
+    finally rows.close()
+  }
 
   private val dataEvolutionOptions = """
                                        |'bucket' = '-1',

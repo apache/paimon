@@ -18,9 +18,6 @@
 
 package org.apache.paimon.spark.sql
 
-import org.apache.paimon.catalog.Identifier
-import org.apache.paimon.table.FileStoreTable
-
 import org.apache.spark.sql.Row
 
 class PaimonViewTest extends PaimonViewTestBase {
@@ -40,25 +37,15 @@ class PaimonViewTest extends PaimonViewTestBase {
           sql("INSERT INTO events VALUES (1)")
           sql("CREATE VIEW event_view AS SELECT id FROM events")
           checkAnswer(sql("SELECT id FROM event_view"), Row(1))
-          sql(s"""
-                 |CREATE TABLE pose_mv (source_row_id BIGINT, id INT) USING paimon
-                 |TBLPROPERTIES (
-                 |  $options, 'file.format' = 'row',
-                 |  'materialized-table.definition-query' = 'SELECT id FROM event_view')
-                 |""".stripMargin)
-
           val failure = intercept[Exception] {
-            sql(s"CALL $paimonHiveCatalogName.sys.refresh_materialized_table('refresh_view_db.pose_mv')")
+            sql("CREATE MATERIALIZED VIEW pose_mv AS SELECT id FROM event_view")
               .collect()
           }
           assert(Iterator
             .iterate[Throwable](failure)(_.getCause)
             .takeWhile(_ != null)
             .exists(error => Option(error.getMessage).exists(_.contains("over one Paimon table"))))
-          val target = paimonCatalog
-            .getTable(Identifier.create("refresh_view_db", "pose_mv"))
-            .asInstanceOf[FileStoreTable]
-          assert(target.snapshotManager().latestSnapshot() == null)
+          assert(!spark.catalog.tableExists("pose_mv"))
         }
       }
     }

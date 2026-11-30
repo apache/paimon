@@ -38,6 +38,7 @@ import org.apache.paimon.spark.catalog.functions.FunctionIdentifierConverter;
 import org.apache.paimon.spark.catalog.functions.PaimonFunctions;
 import org.apache.paimon.spark.catalyst.analysis.PaimonGeneratedColumn;
 import org.apache.paimon.spark.utils.CatalogUtils;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FormatTable;
 import org.apache.paimon.table.iceberg.IcebergTable;
 import org.apache.paimon.table.lance.LanceTable;
@@ -1033,9 +1034,20 @@ public class SparkCatalog extends SparkBaseCatalog
             org.apache.paimon.catalog.Identifier tblIdent =
                     withBranchFromOptions(
                             catalogName, toIdentifier(ident, catalogName), extraOptions);
-            org.apache.paimon.table.Table table =
-                    copyWithSQLConf(
-                            catalog.getTable(tblIdent), catalogName, tblIdent, extraOptions);
+            org.apache.paimon.table.Table table = catalog.getTable(tblIdent);
+            String viewKey = SparkMaterializedViewTable$.MODULE$.OPTION();
+            if (table instanceof FileStoreTable
+                    && Boolean.parseBoolean(table.options().get(viewKey))) {
+                // View identity and its stored query are catalog metadata.
+                Map<String, String> viewOptions = new HashMap<>(extraOptions);
+                viewOptions.put(viewKey, table.options().get(viewKey));
+                String definitionKey = CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY.key();
+                viewOptions.put(definitionKey, table.options().get(definitionKey));
+                return new SparkMaterializedViewTable(
+                        copyWithSQLConf(
+                                (FileStoreTable) table, catalogName, tblIdent, viewOptions));
+            }
+            table = copyWithSQLConf(table, catalogName, tblIdent, extraOptions);
             if (table instanceof FormatTable) {
                 return toSparkFormatTable(ident, (FormatTable) table);
             } else if (table instanceof IcebergTable) {

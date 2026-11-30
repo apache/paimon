@@ -16,11 +16,13 @@
  * limitations under the License.
  */
 
-package org.apache.paimon.spark.procedure
+package org.apache.paimon.spark
 
-import org.apache.paimon.CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY
+import org.apache.paimon.CoreOptions.{BUCKET, DATA_EVOLUTION_ENABLED, DELETION_VECTORS_ENABLED, FILE_FORMAT, MATERIALIZED_TABLE_DEFINITION_QUERY, ROW_TRACKING_ENABLED}
+import org.apache.paimon.catalog.Catalog.ViewNotExistException
 import org.apache.paimon.data.InternalRow
-import org.apache.paimon.spark.{SparkInternalRowWrapper, SparkTable}
+import org.apache.paimon.format.row.RowFileFormatFactory
+import org.apache.paimon.spark.catalog.SupportView
 import org.apache.paimon.spark.data.SparkInternalRow
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh
@@ -29,37 +31,112 @@ import org.apache.paimon.types.{DataType, DataTypeChecks, DataTypeRoot, RowType}
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
-import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, FunctionRegistry, Resolver, UnresolvedFunction, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, FunctionRegistry, Resolver, TableAlreadyExistsException, UnresolvedFunction, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, Expression, Predicate, SubqueryExpression, Unevaluable, UnsafeProjection, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, SubqueryAlias}
 import org.apache.spark.sql.catalyst.trees.TreePattern
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
-import org.apache.spark.sql.connector.catalog.Identifier
+import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, TableCatalog}
+import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.types.{StructField, StructType}
+import org.apache.spark.sql.paimon.shims.SparkShimLoader
+import org.apache.spark.sql.types.{LongType, StructField, StructType}
+
+import java.util.{List => JList}
 
 import scala.collection.JavaConverters._
 
-/** Binds a row-local SQL definition to the Paimon snapshot refresher. */
-object SparkMaterializedTableRefresh {
+/** Creates and refreshes a ROW materialized view using a row-local SQL definition. */
+private[spark] object SparkMaterializedView {
 
   private val SelectRequirement =
     "The materialized table definition must be a SELECT with an optional WHERE over one Paimon table."
   // SQL variables were introduced in Spark 4. Keep this check compatible with Spark 3.
   private val VariableReferencePattern = TreePattern.values.find(_.toString == "VARIABLE_REFERENCE")
 
-  @throws[Exception]
+  def create(
+      spark: SparkSession,
+      catalog: StagingTableCatalog,
+      identifier: Identifier,
+      definition: String,
+      ifNotExists: Boolean): Unit = {
+    if (catalog.tableExists(identifier) || viewExists(catalog, identifier)) {
+      if (ifNotExists) return
+      throw new TableAlreadyExistsException(identifier)
+    }
+
+    val query = bind(spark, catalog.name(), identifier, definition)
+    require(
+      !query.output.fieldNames.exists(_.equalsIgnoreCase(SOURCE_ROW_ID)),
+      s"$SOURCE_ROW_ID is reserved for materialized view refreshes."
+    )
+    val properties = Map(
+      TableCatalog.PROP_PROVIDER -> SparkSource.NAME,
+      BUCKET.key() -> "-1",
+      ROW_TRACKING_ENABLED.key() -> "true",
+      DATA_EVOLUTION_ENABLED.key() -> "true",
+      DELETION_VECTORS_ENABLED.key() -> "true",
+      FILE_FORMAT.key() -> RowFileFormatFactory.IDENTIFIER,
+      MATERIALIZED_TABLE_DEFINITION_QUERY.key() -> definition,
+      SparkMaterializedViewTable.OPTION -> "true"
+    )
+    val staged =
+      try {
+        catalog.stageCreate(
+          identifier,
+          query.output.add(SOURCE_ROW_ID, LongType, nullable = false),
+          Array.empty[Transform],
+          properties.asJava)
+      } catch {
+        case _: TableAlreadyExistsException if ifNotExists => return
+      }
+    PaimonUtils.withFailureCleanup {
+      val view = catalog.loadTable(identifier).asInstanceOf[SparkMaterializedViewTable]
+      query.refresh(view.table)
+      staged.commitStagedChanges()
+    }(staged.abortStagedChanges())
+  }
+
   def refresh(
       spark: SparkSession,
-      catalog: String,
+      catalog: TableCatalog,
       identifier: Identifier,
-      target: SparkTable): Long = {
-    val targetTable = fileStoreTable(target, "target")
+      target: SparkMaterializedViewTable): Unit = {
+    val targetTable = target.table
     val property = MATERIALIZED_TABLE_DEFINITION_QUERY.key()
     val definition = targetTable.options().get(property)
     require(definition != null && definition.trim.nonEmpty, s"Set the '$property' table property.")
+
+    def refreshCache(): Unit = {
+      val relation = DataSourceV2Relation.create(target, Some(catalog), Some(identifier))
+      SparkShimLoader.shim.classicApi.recacheByPlan(spark, relation)
+    }
+
+    // A post-commit callback can fail after publishing the refreshed snapshot.
+    PaimonUtils.withFailureCleanup {
+      bind(spark, catalog.name(), identifier, definition).refresh(targetTable)
+    }(refreshCache())
+    refreshCache()
+  }
+
+  private def viewExists(catalog: TableCatalog, identifier: Identifier): Boolean = catalog match {
+    case views: SupportView =>
+      try {
+        views.loadView(identifier)
+        true
+      } catch {
+        case _: ViewNotExistException => false
+      }
+    case _ => false
+  }
+
+  private def bind(
+      spark: SparkSession,
+      catalog: String,
+      identifier: Identifier,
+      definition: String): BoundDefinition = {
     require(
       !PaimonUtils.usesSqlVariableSubstitution(definition),
       "The materialized table definition cannot use SQL variable substitution.")
@@ -91,7 +168,7 @@ object SparkMaterializedTableRefresh {
       case PhysicalOperation(projects, filters, relation: DataSourceV2Relation)
           if matchesSource(relation, sourceName, session.conf.resolver) =>
         relation.table match {
-          case table: SparkTable => (projects, filters, relation, fileStoreTable(table, "source"))
+          case SparkTable(table: FileStoreTable) => (projects, filters, relation, table)
           case _ => throw new IllegalArgumentException(SelectRequirement)
         }
       case _ => throw new IllegalArgumentException(SelectRequirement)
@@ -117,15 +194,8 @@ object SparkMaterializedTableRefresh {
     )
 
     val output = StructType(projects.map(e => StructField(e.name, e.dataType, e.nullable)))
-    val expected = StructType(target.schema.fields.filterNot(_.name == SOURCE_ROW_ID))
-    require(
-      PaimonUtils.equalsIgnoreCompatibleNullability(output, expected),
-      s"SELECT output schema ${output.toDDL} must match ${expected.toDDL} in the target table."
-    )
-
     val inputType = source.rowType().project(columns)
     requireBlobData(source, inputType, "source")
-    requireBlobData(targetTable, targetTable.rowType(), "target")
     val inputRow = SparkInternalRow.create(inputType)
     val predicate = filter.map(Predicate.create(_, inputs))
     predicate.foreach(_.initialize(0))
@@ -138,8 +208,25 @@ object SparkMaterializedTableRefresh {
       if (predicate.forall(_.eval(input))) outputRow.replace(projection.apply(input)) else null
     }
 
-    new DataEvolutionMaterializedTableRefresh(source, targetTable, columns, boundProjection)
-      .refresh()
+    BoundDefinition(source, output, columns, boundProjection)
+  }
+
+  private case class BoundDefinition(
+      source: FileStoreTable,
+      output: StructType,
+      columns: JList[String],
+      projection: Projection) {
+
+    def refresh(target: FileStoreTable): Unit = {
+      val targetSchema = SparkTypeUtils.fromPaimonRowType(target.rowType())
+      val expected = StructType(targetSchema.fields.filterNot(_.name == SOURCE_ROW_ID))
+      require(
+        PaimonUtils.equalsIgnoreCompatibleNullability(output, expected),
+        s"SELECT output schema ${output.toDDL} must match ${expected.toDDL} in the target table."
+      )
+      requireBlobData(target, target.rowType(), "target")
+      new DataEvolutionMaterializedTableRefresh(source, target, columns, projection).refresh()
+    }
   }
 
   private def isBuiltin(parts: Seq[String]): Boolean = parts match {
@@ -217,10 +304,4 @@ object SparkMaterializedTableRefresh {
         })
   }
 
-  private def fileStoreTable(sparkTable: SparkTable, role: String): FileStoreTable = {
-    sparkTable.getTable match {
-      case table: FileStoreTable => table
-      case _ => throw new IllegalArgumentException(s"Expected a Paimon file store $role table.")
-    }
-  }
 }
