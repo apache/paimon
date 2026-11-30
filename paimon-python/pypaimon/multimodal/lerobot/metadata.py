@@ -228,6 +228,9 @@ def _prepare_metadata_tables(connection, frames_table, metadata):
             "row-tracking.enabled": "true",
             "data-evolution.enabled": "true",
         }
+        if str(frames_table.table_path).startswith("oss://"):
+            # The native Jindo writer cannot create directories on OSS.
+            options["write.native.enabled"] = "false"
         paimon_schema = PaimonSchema.from_pyarrow_schema(
             schema,
             options=options,

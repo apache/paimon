@@ -20,7 +20,8 @@ import uuid
 from contextlib import nullcontext
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
@@ -30,14 +31,45 @@ import pytest
 
 from pypaimon import Schema as PaimonSchema
 from pypaimon.catalog.catalog_exception import TableNotExistException
+from pypaimon.common.options import Options
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.data.generic_variant import GenericVariant
 import pypaimon.multimodal as pm
 from pypaimon.multimodal.lerobot import aggregate
 from pypaimon.multimodal.lerobot.aggregate import _batch_stats, _transform_frames
+from pypaimon.multimodal.lerobot.metadata import (
+    _managed_table_options, _prepare_metadata_tables,
+)
 from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 
 
 pytestmark = pytest.mark.skipif(sys.version_info < (3, 10), reason="LeRobot import requires Python 3.10+")
+
+
+@pytest.mark.parametrize("table_path, native_write", [
+    ("oss://bucket/robot_frames", "false"),
+    ("file:///tmp/robot_frames", None),
+])
+def test_metadata_tables_avoid_native_jindo_writer(table_path, native_write):
+    catalog = Mock()
+    frames_table = SimpleNamespace(
+        identifier="default.robot_frames",
+        table_path=table_path,
+        table_schema=SimpleNamespace(
+            options=_managed_table_options("default.robot")),
+    )
+    metadata = {
+        "episodes_schema": pa.schema([("episode_index", pa.int64())]),
+        "datasets_table": pa.table({"id": ["source"]}),
+    }
+
+    _prepare_metadata_tables(SimpleNamespace(catalog=catalog), frames_table, metadata)
+
+    assert catalog.create_table.call_count == 2
+    for call in catalog.create_table.call_args_list:
+        options = call.args[1].options
+        assert options.get("write.native.enabled") == native_write
+        assert CoreOptions(Options(options)).native_write_enabled() == (native_write is None)
 
 
 def variant_value(value):
