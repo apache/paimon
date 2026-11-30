@@ -18,6 +18,7 @@
 
 package org.apache.paimon.operation;
 
+import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
@@ -28,6 +29,7 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.manifest.FileKind;
+import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.reader.RecordReader;
@@ -36,6 +38,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.types.DataTypes;
@@ -48,6 +51,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.function.Predicate;
 
@@ -103,6 +107,34 @@ public class RemoveUnexistingManifestsTest {
         assertThat(new RemoveUnexistingManifests(table).execute()).isFalse();
         assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(snapshotId);
         assertThat(readCount()).isEqualTo(1);
+    }
+
+    @Test
+    public void testDroppingUnavailableManifestClearsRefreshState() throws Exception {
+        commit(GenericRow.of(1, BinaryString.fromString("a")));
+        RefreshState refreshState = new RefreshState(Collections.singletonMap("events@main", 7L));
+        try (TableCommitImpl commit = table.newCommit("refresh")) {
+            ManifestCommittable refresh = new ManifestCommittable(1);
+            refresh.setRefreshState(refreshState);
+            commit.withExpectedSnapshot(
+                    table.snapshotManager().latestSnapshot(),
+                    table.schemaManager().latestOrThrow("Missing target schema"));
+            commit.commit(refresh);
+            assertThat(commit.snapshotPublicationAttempted()).isTrue();
+        }
+        Snapshot refreshed = table.snapshotManager().latestSnapshot();
+        assertThat(refreshed.refreshState()).isEqualTo(refreshState);
+        List<ManifestFileMeta> manifests = manifests();
+        assertThat(manifests).hasSize(1);
+        Path lostManifest =
+                table.store().pathFactory().toManifestFilePath(manifests.get(0).fileName());
+        assertThat(table.fileIO().delete(lostManifest, false)).isTrue();
+
+        assertThat(new RemoveUnexistingManifests(table).execute()).isTrue();
+        Snapshot repaired = table.snapshotManager().latestSnapshot();
+        assertThat(repaired.id()).isEqualTo(refreshed.id() + 1);
+        assertThat(repaired.refreshState()).isNull();
+        assertThat(readCount()).isZero();
     }
 
     @Test

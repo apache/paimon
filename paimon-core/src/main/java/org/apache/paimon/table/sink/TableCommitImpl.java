@@ -33,6 +33,7 @@ import org.apache.paimon.operation.FileStoreCommit;
 import org.apache.paimon.operation.PartitionExpire;
 import org.apache.paimon.operation.metrics.CommitMetrics;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.tag.Tag;
 import org.apache.paimon.tag.TagAutoCreation;
@@ -199,6 +200,18 @@ public class TableCommitImpl implements InnerTableCommit {
     public TableCommitImpl withOperation(Snapshot.Operation operation) {
         commit.withOperation(operation);
         return this;
+    }
+
+    /** Checks the target before publishing a single snapshot. */
+    public TableCommitImpl withExpectedSnapshot(
+            @Nullable Snapshot expectedSnapshot, TableSchema expectedSchema) {
+        commit.withExpectedSnapshot(expectedSnapshot, expectedSchema);
+        return this;
+    }
+
+    /** See {@link FileStoreCommit#snapshotPublicationAttempted()}. */
+    public boolean snapshotPublicationAttempted() {
+        return commit.snapshotPublicationAttempted();
     }
 
     @Override

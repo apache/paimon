@@ -20,6 +20,7 @@ package org.apache.paimon.operation;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.KeyValue;
+import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.TestAppendFileStore;
 import org.apache.paimon.TestFileStore;
@@ -44,11 +45,11 @@ import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.IndexManifestFile;
 import org.apache.paimon.manifest.ManifestCommittable;
+import org.apache.paimon.manifest.ManifestCommittableSerializer;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFile;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ManifestList;
-import org.apache.paimon.mergetree.compact.DeduplicateMergeFunction;
 import org.apache.paimon.operation.commit.CommitChanges;
 import org.apache.paimon.operation.commit.ConflictDetection;
 import org.apache.paimon.operation.commit.ManifestEntryChanges;
@@ -57,9 +58,6 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.FileSystemSchemaManager;
-import org.apache.paimon.schema.Schema;
-import org.apache.paimon.schema.SchemaUtils;
-import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.ColStats;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.stats.StatsFileHandler;
@@ -77,20 +75,13 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
-import org.apache.paimon.utils.FailingFileIO;
 import org.apache.paimon.utils.FileOperationThreadPool;
-import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.SlowFileIO;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.TraceableFileIO;
 
-import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.node.ObjectNode;
-
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -122,7 +113,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -147,28 +137,9 @@ import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
 /** Tests for {@link FileStoreCommitImpl}. */
-public class FileStoreCommitTest {
+public class FileStoreCommitTest extends FileStoreCommitTestBase {
 
     private static final Logger LOG = LoggerFactory.getLogger(FileStoreCommitTest.class);
-
-    private TestKeyValueGenerator gen;
-    private String failingName;
-    @TempDir java.nio.file.Path tempDir;
-
-    @BeforeEach
-    public void beforeEach() {
-        gen = new TestKeyValueGenerator();
-        // for failure tests
-        failingName = UUID.randomUUID().toString();
-        FailingFileIO.reset(failingName, 100, 100);
-    }
-
-    @AfterEach
-    public void afterEach() {
-        Predicate<Path> pathPredicate = path -> path.toString().contains(tempDir.toString());
-        assertThat(FailingFileIO.openInputStreams(pathPredicate)).isEmpty();
-        assertThat(FailingFileIO.openOutputStreams(pathPredicate)).isEmpty();
-    }
 
     @ParameterizedTest
     @CsvSource({
@@ -1166,6 +1137,13 @@ public class FileStoreCommitTest {
         CommitMessageImpl commitMessage0 =
                 store.writeDataFiles(partition, 0, Arrays.asList("f1", "f2"));
         store.commit(commitMessage0);
+        RefreshState refreshState = new RefreshState(Collections.singletonMap("events@main", 7L));
+        try (FileStoreCommitImpl commit = store.newCommit("refresh", null)) {
+            ManifestCommittable refresh = new ManifestCommittable(1);
+            refresh.setRefreshState(refreshState);
+            commit.commit(refresh, false);
+        }
+        assertThat(store.snapshotManager().latestSnapshot().refreshState()).isEqualTo(refreshState);
 
         // commit 1
         CommitMessageImpl commitMessage1 =
@@ -1177,6 +1155,7 @@ public class FileStoreCommitTest {
         store.commit(commitMessage1, commitMessage2);
 
         // assert 1
+        assertThat(store.snapshotManager().latestSnapshot().refreshState()).isNull();
         assertThat(store.scanDVIndexFiles(partition, 0).size()).isEqualTo(2);
         BucketedDvMaintainer maintainer = store.createOrRestoreDVMaintainer(partition, 0);
         Map<String, DeletionVector> dvs = maintainer.deletionVectors();
@@ -1971,113 +1950,6 @@ public class FileStoreCommitTest {
                 .isEqualTo(store.toKvMap(Collections.singletonList(original)));
     }
 
-    @ParameterizedTest
-    @CsvSource({
-        "false,false,default",
-        "false,true,default",
-        "true,false,default",
-        "true,true,default",
-        "false,false,true",
-        "false,true,true",
-        "true,false,true",
-        "true,true,true",
-        "false,false,false",
-        "false,true,false",
-        "true,false,false",
-        "true,true,false"
-    })
-    public void testCommitManifestMerge(
-            boolean sortEnabled, boolean writeOnly, String skipOnWriteOnly) throws Exception {
-        Map<String, String> options = new HashMap<>();
-        options.put(CoreOptions.MANIFEST_MERGE_MIN_COUNT.key(), "2");
-        options.put(CoreOptions.MANIFEST_SORT_ENABLED.key(), String.valueOf(sortEnabled));
-        options.put(CoreOptions.WRITE_ONLY.key(), String.valueOf(writeOnly));
-        if (!"default".equals(skipOnWriteOnly)) {
-            options.put(CoreOptions.MANIFEST_MERGE_SKIP_ON_WRITE_ONLY.key(), skipOnWriteOnly);
-        }
-        TestFileStore store = createStore(false, options);
-        // Override the randomized manifest size in TestFileStore to keep both files under budget.
-        store.options().toConfiguration().set(CoreOptions.MANIFEST_TARGET_FILE_SIZE.key(), "8 mb");
-        List<KeyValue> expected = new ArrayList<>();
-        List<ManifestFileMeta> previousManifests = Collections.emptyList();
-        for (int i = 0; i < 3; i++) {
-            KeyValue kv = gen.nextInsert("20211110", 8, (long) i, null, "value-" + i);
-            expected.add(kv);
-            Snapshot snapshot =
-                    store.commitData(Collections.singletonList(kv), gen::getPartition, value -> 0)
-                            .get(0);
-            if (i == 1) {
-                previousManifests =
-                        store.manifestListFactory().create().readDataManifests(snapshot);
-            }
-        }
-
-        Snapshot latest = store.snapshotManager().latestSnapshot();
-        List<ManifestFileMeta> baseManifests =
-                store.manifestListFactory()
-                        .create()
-                        .read(latest.baseManifestList(), latest.baseManifestListSize());
-        if (writeOnly && "true".equals(skipOnWriteOnly)) {
-            assertThat(baseManifests).hasSize(2).containsExactlyElementsOf(previousManifests);
-        } else {
-            assertThat(baseManifests).hasSize(1);
-            assertThat(baseManifests.get(0).numAddedFiles()).isEqualTo(2);
-        }
-        assertThat(store.toKvMap(store.readKvsFromSnapshot(latest.id())))
-                .isEqualTo(store.toKvMap(expected));
-    }
-
-    @ParameterizedTest
-    @CsvSource({"true,false", "false,false", "true,true", "false,true"})
-    public void testManifestCompact(boolean skipOnWriteOnly, boolean writeOnly) throws Exception {
-        Map<String, String> options = new HashMap<>();
-        options.put(
-                CoreOptions.MANIFEST_MERGE_SKIP_ON_WRITE_ONLY.key(),
-                String.valueOf(skipOnWriteOnly));
-        options.put(CoreOptions.WRITE_ONLY.key(), String.valueOf(writeOnly));
-        TestFileStore store = createStore(false, options);
-
-        List<KeyValue> keyValues = generateDataList(1);
-        BinaryRow partition = gen.getPartition(keyValues.get(0));
-        // commit 1
-        Snapshot snapshot1 = store.commitData(keyValues, s -> partition, kv -> 0).get(0);
-        // commit 2
-        Snapshot snapshot2 =
-                store.overwriteData(keyValues, s -> partition, kv -> 0, Collections.emptyMap())
-                        .get(0);
-        // commit 3
-        Snapshot snapshot3 =
-                store.overwriteData(keyValues, s -> partition, kv -> 0, Collections.emptyMap())
-                        .get(0);
-
-        long deleteNum =
-                store.manifestListFactory().create().readDataManifests(snapshot3).stream()
-                        .mapToLong(ManifestFileMeta::numDeletedFiles)
-                        .sum();
-        assertThat(deleteNum).isGreaterThan(0);
-        store.newCommit().compactManifest();
-        Snapshot latest = store.snapshotManager().latestSnapshot();
-        assertThat(
-                        store.manifestListFactory().create().readDataManifests(latest).stream()
-                                .mapToLong(ManifestFileMeta::numDeletedFiles)
-                                .sum())
-                .isEqualTo(0);
-    }
-
-    @Test
-    public void testManifestSortCompactManifestUsesFullCompactionThresholds() {
-        Options options = new Options();
-        options.set(CoreOptions.MANIFEST_SORT_ENABLED, true);
-        options.set(CoreOptions.MANIFEST_MERGE_MIN_COUNT, 100);
-        options.set(CoreOptions.MANIFEST_FULL_COMPACTION_FILE_SIZE.key(), Long.MAX_VALUE + "B");
-
-        CoreOptions compactOptions =
-                FileStoreCommitImpl.manifestCompactionOptions(new CoreOptions(options));
-
-        assertThat(compactOptions.manifestMergeMinCount()).isEqualTo(1);
-        assertThat(compactOptions.manifestFullCompactionThresholdSize().getBytes()).isEqualTo(1);
-    }
-
     @Test
     public void testRtasAppendAfterTruncateResetsInheritedIndexAndStats() throws Exception {
         TestFileStore store = createStore(false, 1, CoreOptions.ChangelogProducer.NONE);
@@ -2121,94 +1993,6 @@ public class FileStoreCommitTest {
         assertThat(rtasSnapshot.operation()).isEqualTo(Snapshot.Operation.REPLACE_TABLE_AS_SELECT);
         assertThat(rtasSnapshot.indexManifest()).isNull();
         assertThat(rtasSnapshot.statistics()).isNull();
-    }
-
-    @Test
-    public void testDropStatsForOverwrite() throws Exception {
-        TestFileStore store = createStore(false);
-        store.options().toConfiguration().set(CoreOptions.MANIFEST_DELETE_FILE_DROP_STATS, true);
-
-        List<KeyValue> keyValues = generateDataList(1);
-        BinaryRow partition = gen.getPartition(keyValues.get(0));
-        // commit 1
-        Snapshot snapshot1 = store.commitData(keyValues, s -> partition, kv -> 0).get(0);
-        // overwrite commit 2
-        Snapshot snapshot2 =
-                store.overwriteData(keyValues, s -> partition, kv -> 0, Collections.emptyMap())
-                        .get(0);
-        ManifestFile manifestFile = store.manifestFileFactory().create();
-        List<ManifestEntry> entries =
-                store.manifestListFactory().create().readDataManifests(snapshot2).stream()
-                        .flatMap(meta -> manifestFile.read(meta.fileName()).stream())
-                        .collect(Collectors.toList());
-        for (ManifestEntry manifestEntry : entries) {
-            if (manifestEntry.kind() == FileKind.DELETE) {
-                assertThat(manifestEntry.file().valueStats()).isEqualTo(EMPTY_STATS);
-            }
-        }
-    }
-
-    @Test
-    public void testManifestCompactFull() throws Exception {
-        // Disable full compaction by options.
-        TestFileStore store =
-                createStore(
-                        false,
-                        Collections.singletonMap(
-                                CoreOptions.MANIFEST_FULL_COMPACTION_FILE_SIZE.key(),
-                                String.valueOf(Long.MAX_VALUE)));
-
-        List<KeyValue> keyValues = generateDataList(1);
-        BinaryRow partition = gen.getPartition(keyValues.get(0));
-        // commit 1
-        Snapshot snapshot = store.commitData(keyValues, s -> partition, kv -> 0).get(0);
-
-        for (int i = 0; i < 100; i++) {
-            snapshot =
-                    store.overwriteData(keyValues, s -> partition, kv -> 0, Collections.emptyMap())
-                            .get(0);
-        }
-
-        long deleteNum =
-                store.manifestListFactory().create().readDataManifests(snapshot).stream()
-                        .mapToLong(ManifestFileMeta::numDeletedFiles)
-                        .sum();
-        assertThat(deleteNum).isGreaterThan(0);
-        store.newCommit().compactManifest();
-        Snapshot latest = store.snapshotManager().latestSnapshot();
-        assertThat(
-                        store.manifestListFactory().create().readDataManifests(latest).stream()
-                                .mapToLong(ManifestFileMeta::numDeletedFiles)
-                                .sum())
-                .isEqualTo(0);
-    }
-
-    @Test
-    public void testCommitManifestWithProperties() throws Exception {
-        TestFileStore store = createStore(false);
-
-        try (FileStoreCommit fileStoreCommit = store.newCommit()) {
-            fileStoreCommit.ignoreEmptyCommit(false);
-
-            // commit with empty properties, the properties in snapshot should be null
-            ManifestCommittable manifestCommittable = new ManifestCommittable(0);
-            fileStoreCommit.commit(manifestCommittable, false);
-            Snapshot snapshot = checkNotNull(store.snapshotManager().latestSnapshot());
-            assertThat(snapshot.properties()).isNull();
-
-            // commit with non-empty properties
-            manifestCommittable = new ManifestCommittable(0);
-            manifestCommittable.addProperty("k1", "v1");
-            manifestCommittable.addProperty("k2", "v2");
-            fileStoreCommit.commit(manifestCommittable, false);
-            snapshot = checkNotNull(store.snapshotManager().latestSnapshot());
-            Map<String, String> expectedProps = new HashMap<>();
-            expectedProps.put("k1", "v1");
-            expectedProps.put("k2", "v2");
-            Map<String, String> snapshotProps = snapshot.properties();
-            assertThat(snapshotProps).isNotNull();
-            assertThat(snapshotProps).isEqualTo(expectedProps);
-        }
     }
 
     @Test
@@ -2524,6 +2308,7 @@ public class FileStoreCommitTest {
                         });
         try (FileStoreCommitImpl commit = newCommitWithSnapshotCommit(store, "writer", publisher)) {
             assertThat(commit.commit(prepared, false)).isEqualTo(1);
+            assertThat(commit.snapshotPublicationAttempted()).isTrue();
         }
         assertThat(acquisitions.get()).isEqualTo(3);
         verify(publisher, times(1)).commitImpl(any(), any(), any(), any());
@@ -2585,6 +2370,7 @@ public class FileStoreCommitTest {
                                                                                     IOException
                                                                                             .class,
                                                                                     "Release failed after validation failure"))));
+            assertThat(commit.snapshotPublicationAttempted()).isFalse();
         }
         assertThat(acquisitions.get()).isEqualTo(1);
         verify(preCallback, times(1)).call(any(), any(), any(), any());
@@ -2627,20 +2413,6 @@ public class FileStoreCommitTest {
         }
         verify(preCallback, times(1)).call(any(), any(), any(), any());
         assertThat(store.snapshotManager().latestSnapshot()).isNull();
-    }
-
-    private ManifestCommittable prepareLockRetryCommittable(TestFileStore store) throws Exception {
-        AtomicReference<ManifestCommittable> prepared = new AtomicReference<>();
-        store.commitDataImpl(
-                Collections.singletonList(gen.nextInsert("20211110", 8, 1L, null, "a")),
-                gen::getPartition,
-                value -> 0,
-                false,
-                23L,
-                null,
-                Collections.emptyList(),
-                (commit, committable) -> prepared.set(committable));
-        return checkNotNull(prepared.get());
     }
 
     @Test
@@ -2967,36 +2739,10 @@ public class FileStoreCommitTest {
         assertThat(store.snapshotManager().latestSnapshot()).isEqualTo(head);
     }
 
-    @Test
-    public void testManifestReplacementAcceptsLegacySnapshotWithoutUuid() throws Exception {
-        TestFileStore store = createStore(false);
-        store.commitData(Collections.singletonList(gen.next()), gen::getPartition, value -> 0);
-        Snapshot snapshot = store.snapshotManager().latestSnapshot();
-        ObjectNode legacyJson = JsonSerdeUtil.fromJson(snapshot.toJson(), ObjectNode.class);
-        legacyJson.remove("uuid");
-        Snapshot legacy = Snapshot.fromJson(legacyJson.toString());
-        store.fileIO()
-                .overwriteFileUtf8(
-                        store.snapshotManager().snapshotPath(snapshot.id()), legacyJson.toString());
-        assertThat(store.snapshotManager().latestSnapshot().uuid()).isNull();
-        try (FileStoreCommitImpl commit = store.newCommit()) {
-            assertThat(
-                            commit.replaceManifestList(
-                                    legacy,
-                                    legacy.totalRecordCount(),
-                                    Pair.of(
-                                            legacy.baseManifestList(),
-                                            legacy.baseManifestListSize()),
-                                    Pair.of(
-                                            legacy.deltaManifestList(),
-                                            legacy.deltaManifestListSize())))
-                    .isTrue();
-        }
-        assertThat(store.readKvsFromSnapshot(2)).hasSize(1);
-    }
-
-    @Test
-    public void testCommitRetryAfterFalseSuccessDoesNotCleanManifest() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testCommitRetryAfterFalseSuccessDoesNotCleanManifest(boolean withRefreshState)
+            throws Exception {
         TestFileStore store = createStore(false);
         KeyValue kv = gen.next();
         AtomicReference<ManifestCommittable> committableRef = new AtomicReference<>();
@@ -3012,6 +2758,18 @@ public class FileStoreCommitTest {
                 (commit, committable) -> committableRef.set(committable));
 
         ManifestCommittable committable = checkNotNull(committableRef.get());
+        RefreshState refreshState =
+                withRefreshState
+                        ? new RefreshState(Collections.singletonMap("events@main", 7L))
+                        : null;
+        if (withRefreshState) {
+            committable.setRefreshState(refreshState);
+            committable.addProperty("test-property", "kept");
+            ManifestCommittableSerializer serializer = new ManifestCommittableSerializer();
+            committable =
+                    serializer.deserialize(
+                            serializer.getVersion(), serializer.serialize(committable));
+        }
         String commitUser = "retry-false-success";
         try (FileStoreCommitImpl commit =
                 newCommitWithSnapshotCommit(
@@ -3020,12 +2778,26 @@ public class FileStoreCommitTest {
                         new FalseSuccessSnapshotCommit(
                                 new RenamingSnapshotCommit(
                                         store.snapshotManager(), Lock.empty())))) {
+            if (withRefreshState) {
+                FileSystemSchemaManager schemas =
+                        new FileSystemSchemaManager(store.fileIO(), store.options().path());
+                commit.withExpectedSnapshot(null, schemas.latestOrThrow("Missing target schema"));
+            }
             commit.commit(committable, false);
+            assertThat(commit.snapshotPublicationAttempted()).isTrue();
         }
 
         Snapshot latestSnapshot = checkNotNull(store.snapshotManager().latestSnapshot());
+        assertThat(latestSnapshot.id()).isEqualTo(Snapshot.FIRST_SNAPSHOT_ID);
         assertThat(latestSnapshot.commitUser()).isEqualTo(commitUser);
         assertThat(latestSnapshot.commitIdentifier()).isEqualTo(identifier);
+        assertThat(latestSnapshot.refreshState()).isEqualTo(refreshState);
+        if (withRefreshState) {
+            assertThat(latestSnapshot.properties())
+                    .containsEntry("test-property", "kept")
+                    .doesNotContainKey(ManifestCommittable.REFRESH_STATE);
+            assertThat(committable.properties()).containsKey(ManifestCommittable.REFRESH_STATE);
+        }
         assertThat(store.readKvsFromSnapshot(latestSnapshot.id())).hasSize(1);
     }
 
@@ -3839,85 +3611,11 @@ public class FileStoreCommitTest {
         }
     }
 
-    private TestFileStore createStore(boolean failing, Map<String, String> options)
-            throws Exception {
-        return createStore(failing, 1, CoreOptions.ChangelogProducer.NONE, options);
-    }
-
     private TestFileStore createRowTrackingDataEvolutionStore() throws Exception {
         Map<String, String> options = new HashMap<>();
         options.put(CoreOptions.ROW_TRACKING_ENABLED.key(), "true");
         options.put(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true");
         return createStore(false, -1, CoreOptions.ChangelogProducer.NONE, options);
-    }
-
-    private TestFileStore createStore(boolean failing) throws Exception {
-        return createStore(failing, 1);
-    }
-
-    private TestFileStore createStore(boolean failing, int numBucket) throws Exception {
-        return createStore(
-                failing, numBucket, CoreOptions.ChangelogProducer.NONE, Collections.emptyMap());
-    }
-
-    private TestFileStore createStore(
-            boolean failing, int numBucket, CoreOptions.ChangelogProducer changelogProducer)
-            throws Exception {
-        return createStore(failing, numBucket, changelogProducer, Collections.emptyMap());
-    }
-
-    private TestFileStore createStore(
-            boolean failing,
-            int numBucket,
-            CoreOptions.ChangelogProducer changelogProducer,
-            Map<String, String> options)
-            throws Exception {
-        String root =
-                failing
-                        ? FailingFileIO.getFailingPath(failingName, tempDir.toString())
-                        : TraceableFileIO.SCHEME + "://" + tempDir.toString();
-        Path path = new Path(tempDir.toUri());
-        List<String> primaryKeys =
-                Boolean.parseBoolean(options.get(CoreOptions.ROW_TRACKING_ENABLED.key()))
-                        ? Collections.emptyList()
-                        : TestKeyValueGenerator.getPrimaryKeys(
-                                TestKeyValueGenerator.GeneratorMode.MULTI_PARTITIONED);
-        TableSchema tableSchema =
-                SchemaUtils.forceCommit(
-                        new FileSystemSchemaManager(new LocalFileIO(), path),
-                        new Schema(
-                                TestKeyValueGenerator.DEFAULT_ROW_TYPE.getFields(),
-                                TestKeyValueGenerator.DEFAULT_PART_TYPE.getFieldNames(),
-                                primaryKeys,
-                                options,
-                                null));
-        return new TestFileStore.Builder(
-                        "avro",
-                        root,
-                        numBucket,
-                        TestKeyValueGenerator.DEFAULT_PART_TYPE,
-                        TestKeyValueGenerator.KEY_TYPE,
-                        TestKeyValueGenerator.DEFAULT_ROW_TYPE,
-                        TestKeyValueGenerator.TestKeyValueFieldsExtractor.EXTRACTOR,
-                        DeduplicateMergeFunction.factory(),
-                        tableSchema)
-                .changelogProducer(changelogProducer)
-                .build();
-    }
-
-    private List<KeyValue> generateDataList(int numRecords) {
-        return generateData(numRecords).values().stream()
-                .flatMap(Collection::stream)
-                .collect(Collectors.toList());
-    }
-
-    private Map<BinaryRow, List<KeyValue>> generateData(int numRecords) {
-        Map<BinaryRow, List<KeyValue>> data = new HashMap<>();
-        for (int i = 0; i < numRecords; i++) {
-            KeyValue kv = gen.next();
-            data.computeIfAbsent(gen.getPartition(kv), p -> new ArrayList<>()).add(kv);
-        }
-        return data;
     }
 
     private List<KeyValue> kvMapToKvList(Map<BinaryRow, BinaryRow> map) {
