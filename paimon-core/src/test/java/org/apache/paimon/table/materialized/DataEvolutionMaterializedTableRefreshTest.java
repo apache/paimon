@@ -48,6 +48,7 @@ import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.operation.Lock;
+import org.apache.paimon.operation.commit.DataEvolutionRowRangeConflictException;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.schema.Schema;
@@ -90,6 +91,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
+import static org.apache.paimon.table.SpecialFields.rowTypeWithRowId;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.SOURCE_ROW_ID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -263,6 +265,64 @@ public class DataEvolutionMaterializedTableRefreshTest {
             expected.put(2L, 140F);
         }
         assertThat(readTarget(target)).containsExactlyInAnyOrderEntriesOf(expected);
+    }
+
+    @Test
+    void testAlignedRefreshRestoresFilteredRowsAndHistoricalRanges() throws Exception {
+        target = createAlignedTarget();
+        Snapshot first = append(source, event(10, 100, true), event(11, 110, true));
+        BatchWriteBuilder overwrite = source.newBatchWriteBuilder().withOverwrite();
+        try (BatchTableWrite write = overwrite.newWrite();
+                BatchTableCommit commit = overwrite.newCommit()) {
+            write.write(event(12, 120, false));
+            commit.commit(write.prepareCommit());
+        }
+
+        DataEvolutionMaterializedTableRefresh refresh = refresh(this::project);
+        assertThat(refresh.refresh()).isEqualTo(latest(source).id());
+        assertThat(readTarget(target)).isEmpty();
+        assertThat(latest(target).nextRowId()).isEqualTo(3L);
+
+        Snapshot visible = update(2, "enabled", GenericRow.of(true));
+        assertThat(refresh.refresh()).isEqualTo(visible.id());
+        assertThat(readTarget(target)).containsOnly(entry(2L, 120F));
+        assertProgress(visible);
+
+        source.rollbackTo(first.id());
+        assertThat(refresh.refresh()).isEqualTo(first.id());
+        assertThat(readTarget(target)).containsOnly(entry(0L, 100F), entry(1L, 110F));
+        assertThat(latest(target).nextRowId()).isEqualTo(3L);
+
+        Snapshot appended = append(source, event(12, 140, true));
+        assertThat(refresh.refresh()).isEqualTo(appended.id());
+        assertThat(latest(target).commitKind()).isEqualTo(Snapshot.CommitKind.APPEND);
+        assertThat(latest(target).deltaRecordCount()).isEqualTo(1L);
+        assertThat(latest(target).nextRowId()).isEqualTo(3L);
+        assertThat(readTarget(target))
+                .containsOnly(entry(0L, 100F), entry(1L, 110F), entry(2L, 140F));
+        assertProgress(appended);
+    }
+
+    @Test
+    void testRefreshRejectsOverlappingImportedRangeWithoutPlanningSnapshot() throws Exception {
+        target = createAlignedTarget();
+        Snapshot before =
+                append(target, project(event(10, 100, true)), project(event(11, 110, true)));
+        BatchWriteBuilder builder = target.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                TableCommitImpl commit = (TableCommitImpl) builder.newCommit()) {
+            write.write(project(event(12, 120, true)));
+            List<CommitMessage> messages = write.prepareCommit();
+            List<DataFileMeta> files =
+                    ((CommitMessageImpl) messages.get(0)).newFilesIncrement().newFiles();
+            files.set(0, files.get(0).assignFirstRowId(1L));
+
+            RefreshState state = new RefreshState(Collections.singletonMap(sourceId(), 1L));
+            assertThatThrownBy(() -> commit.commitRefresh(messages, state))
+                    .isInstanceOf(DataEvolutionRowRangeConflictException.class);
+            commit.abort(messages);
+        }
+        assertThat(latest(target)).isEqualTo(before);
     }
 
     @Test
@@ -489,8 +549,12 @@ public class DataEvolutionMaterializedTableRefreshTest {
         }
     }
 
-    @Test
-    void testRetriesAfterDataAndProgressHaveBeenPublished() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRetriesAfterDataAndProgressHaveBeenPublished(boolean aligned) throws Exception {
+        if (aligned) {
+            target = createAlignedTarget();
+        }
         append(source, event(10, 100, true), event(11, 110, true));
         DataEvolutionMaterializedTableRefresh refresh = refresh(this::project);
         refresh.refresh();
@@ -599,6 +663,18 @@ public class DataEvolutionMaterializedTableRefreshTest {
         Identifier id = new Identifier("db", name);
         catalog.createTable(id, schema.build(), false);
         return (FileStoreTable) catalog.getTable(id);
+    }
+
+    private FileStoreTable createAlignedTarget() throws Exception {
+        return createTable(
+                "aligned_poses",
+                dataEvolutionSchema()
+                        .column("id", DataTypes.INT().notNull())
+                        .column("pose_200", DataTypes.ARRAY(DataTypes.FLOAT()))
+                        .option(CoreOptions.FILE_FORMAT.key(), "row")
+                        .option(
+                                CoreOptions.COMMIT_CALLBACKS.key(),
+                                LostCommitResponse.class.getName()));
     }
 
     private DataEvolutionMaterializedTableRefresh refresh(
@@ -720,16 +796,23 @@ public class DataEvolutionMaterializedTableRefreshTest {
     }
 
     private static Map<Long, Float> readTarget(FileStoreTable table) throws Exception {
-        ReadBuilder builder = table.newReadBuilder();
+        RowType readType = table.rowType();
+        int sourceIdIndex = readType.getFieldIndex(SOURCE_ROW_ID);
+        if (sourceIdIndex < 0) {
+            sourceIdIndex = readType.getFieldCount();
+            readType = rowTypeWithRowId(readType);
+        }
+        int poseIndex = readType.getFieldIndex("pose_200");
+        ReadBuilder builder = table.newReadBuilder().withReadType(readType);
         Map<Long, Float> result = new HashMap<>();
         try (RecordReaderIterator<InternalRow> iterator =
                 new RecordReaderIterator<>(
                         builder.newRead().createReader(builder.newScan().plan()))) {
             while (iterator.hasNext()) {
                 InternalRow row = iterator.next();
-                long sourceId = row.getLong(1);
+                long sourceId = row.getLong(sourceIdIndex);
                 assertThat(row.getInt(0)).isEqualTo(10 + (int) sourceId);
-                InternalArray array = row.getArray(2);
+                InternalArray array = row.getArray(poseIndex);
                 assertThat(array.size()).isEqualTo(2);
                 assertThat(array.isNullAt(1)).isTrue();
                 assertThat(result.put(sourceId, array.getFloat(0))).isNull();

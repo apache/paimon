@@ -223,10 +223,15 @@ public class TableCommitImpl implements InnerTableCommit {
     /** Publishes refreshed target data and its progress in the same snapshot. */
     public void commitRefresh(List<CommitMessage> commitMessages, RefreshState refreshState) {
         checkCommitted();
-        commitMultiple(
-                singletonList(createManifestCommittable(COMMIT_IDENTIFIER, commitMessages)),
-                false,
-                refreshState);
+        commit.setMaterializedTableRefresh(true);
+        try {
+            commitMultiple(
+                    singletonList(createManifestCommittable(COMMIT_IDENTIFIER, commitMessages)),
+                    false,
+                    refreshState);
+        } finally {
+            commit.setMaterializedTableRefresh(false);
+        }
     }
 
     @Override

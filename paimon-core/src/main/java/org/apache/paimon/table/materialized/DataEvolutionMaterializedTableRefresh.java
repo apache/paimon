@@ -96,6 +96,7 @@ import static org.apache.paimon.table.BucketMode.UNAWARE_BUCKET;
 import static org.apache.paimon.table.SpecialFields.rowTypeWithRowId;
 import static org.apache.paimon.table.sink.BatchWriteBuilder.COMMIT_IDENTIFIER;
 import static org.apache.paimon.utils.DataEvolutionUtils.retrieveAnchorFile;
+import static org.apache.paimon.utils.ExceptionUtils.findThrowable;
 import static org.apache.paimon.utils.InternalRowUtils.createNullCheckingFieldGetter;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkState;
@@ -116,10 +117,11 @@ public final class DataEvolutionMaterializedTableRefresh {
     private final Projection projection;
 
     /**
-     * The projection receives the named source columns in the supplied order. The dedicated target
-     * stores a BIGINT source_row_id in addition to the projected columns. Use a dedicated target
-     * for each source and projection. The caller must serialize refreshes with each other and with
-     * other writes to the target. Reload the table handles when their schemas change.
+     * The projection receives the named source columns in the supplied order. An unpartitioned
+     * target with the projection schema keeps the source row IDs. Targets with an explicit BIGINT
+     * source_row_id field use that field to track source rows. Use a dedicated target for each
+     * source and projection. The caller must serialize refreshes with each other and with other
+     * writes to the target. Reload the table handles when their schemas change.
      */
     public DataEvolutionMaterializedTableRefresh(
             FileStoreTable source,
@@ -141,6 +143,15 @@ public final class DataEvolutionMaterializedTableRefresh {
 
     /** Applies one pinned source snapshot and returns its ID, or zero for an empty source. */
     public long refresh() throws Exception {
+        return refresh(true);
+    }
+
+    /** Refreshes a filtered projection by matching changed result values and their counts. */
+    public long refreshFiltered() throws Exception {
+        return refresh(false);
+    }
+
+    private long refresh(boolean alignRowIds) throws Exception {
         checkCurrentSchema(target, "target");
         checkCurrentSchema(source, "source");
         Snapshot base = target.snapshotManager().latestSnapshot();
@@ -154,8 +165,8 @@ public final class DataEvolutionMaterializedTableRefresh {
         RowType inputType = input.rowType().project(inputColumns);
         int sourceIdIndex = outputType.getFieldIndex(SOURCE_ROW_ID);
         checkArgument(
-                sourceIdIndex >= 0 && outputType.getTypeAt(sourceIdIndex) instanceof BigIntType,
-                "The target must contain a BIGINT %s field.",
+                sourceIdIndex < 0 || outputType.getTypeAt(sourceIdIndex) instanceof BigIntType,
+                "The target %s field must be a BIGINT.",
                 SOURCE_ROW_ID);
 
         long headId = head == null ? 0 : head.id();
@@ -191,6 +202,37 @@ public final class DataEvolutionMaterializedTableRefresh {
                     inputType.getFields().stream().map(DataField::id).collect(Collectors.toSet());
             changes = new DataEvolutionChangePlanner(input).plan(start, head, dependencies);
         }
+        String commitUser = "materialized-table-" + UUID.randomUUID();
+        RefreshState state =
+                new RefreshState(
+                        Collections.singletonMap(sourceId, headId),
+                        headUuid == null ? null : Collections.singletonMap(sourceId, headUuid),
+                        Collections.singletonMap(sourceId, schemaVersion));
+        if (sourceIdIndex < 0 && !alignRowIds) {
+            refreshProjected(
+                    input, inputType, head, start, base, changes.orElse(null), commitUser, state);
+            return headId;
+        }
+        if (sourceIdIndex < 0) {
+            checkArgument(
+                    target.partitionKeys().isEmpty(),
+                    "A row-ID aligned materialization requires an unpartitioned target.");
+            RowIdAlignedMaterialization aligned =
+                    RowIdAlignedMaterialization.plan(
+                            input, inputType, head, target, base, changes.orElse(null));
+            try (TableCommitImpl commit = newCommit(commitUser, aligned.overwrite)) {
+                List<CommitMessage> messages = new ArrayList<>();
+                try {
+                    aligned.prepare(target, base, commitUser, projection, messages);
+                } catch (Exception | Error failure) {
+                    abort(commit, messages, failure);
+                    throw failure;
+                }
+                publish(commit, messages, state, commitUser);
+            }
+            return headId;
+        }
+
         List<Range> ranges = changes.orElse(Collections.emptyList());
         Row materializedRow = new Row(outputType, sourceIdIndex);
         Map<Long, TargetRow> oldRows = new HashMap<>();
@@ -214,15 +256,9 @@ public final class DataEvolutionMaterializedTableRefresh {
         }
 
         boolean overwrite = !changes.isPresent();
-        String commitUser = "materialized-table-" + UUID.randomUUID();
         FileStoreTable writeTarget =
                 target.copyWithoutTimeTravel(
                         new Options().set(CoreOptions.WRITE_ONLY, true).toMap());
-        RefreshState state =
-                new RefreshState(
-                        Collections.singletonMap(sourceId, headId),
-                        headUuid == null ? null : Collections.singletonMap(sourceId, headUuid),
-                        Collections.singletonMap(sourceId, schemaVersion));
         try (TableCommitImpl commit = newCommit(commitUser, overwrite);
                 TableWriteImpl<?> write = writeTarget.newWrite(commitUser)) {
             List<CommitMessage> messages = new ArrayList<>();
@@ -247,16 +283,146 @@ public final class DataEvolutionMaterializedTableRefresh {
                 abort(commit, messages, failure);
                 throw failure;
             }
-            try {
-                commit.commitRefresh(messages, state);
-            } catch (CommitLockAcquisitionException failure) {
-                if (commitUser.equals(failure.commitUser())) {
-                    abort(commit, messages, failure);
-                }
-                throw failure;
-            }
+            publish(commit, messages, state, commitUser);
         }
         return headId;
+    }
+
+    private void refreshProjected(
+            FileStoreTable input,
+            RowType inputType,
+            @Nullable Snapshot head,
+            @Nullable Snapshot start,
+            @Nullable Snapshot base,
+            @Nullable List<Range> ranges,
+            String user,
+            RefreshState state)
+            throws Exception {
+        boolean overwrite = ranges == null;
+        boolean appendOnly =
+                !overwrite && (ranges.isEmpty() || ranges.get(0).from >= start.nextRowId());
+        Map<BinaryRow, Long> delta = Collections.emptyMap();
+        TargetDeletes deletes = new TargetDeletes(target.coreOptions().deletionVectorBitmap64());
+        if (!overwrite && !appendOnly) {
+            Optional<Map<BinaryRow, Long>> projected;
+            try {
+                projected =
+                        ProjectedRowDelta.compute(
+                                atSnapshot(source, start),
+                                input,
+                                inputType,
+                                target.rowType(),
+                                ranges,
+                                projection,
+                                MAX_TARGET_LOOKUP_BYTES);
+            } catch (Exception e) {
+                if (!findThrowable(e, FileNotFoundException.class).isPresent()) {
+                    throw e;
+                }
+                projected = Optional.empty();
+            }
+            overwrite =
+                    !projected.isPresent() || !findProjectedDeletes(base, projected.get(), deletes);
+            delta = projected.orElse(Collections.emptyMap());
+        }
+
+        FileStoreTable writeTarget =
+                target.copyWithoutTimeTravel(
+                        new Options().set(CoreOptions.WRITE_ONLY, true).toMap());
+        try (TableCommitImpl commit = newCommit(user, overwrite);
+                TableWriteImpl<?> write = writeTarget.newWrite(user)) {
+            List<CommitMessage> messages = new ArrayList<>();
+            try {
+                if (head != null && (overwrite || (appendOnly && !ranges.isEmpty()))) {
+                    ReadBuilder reader = input.newReadBuilder().withReadType(inputType);
+                    if (!overwrite) {
+                        reader.withRowRanges(ranges);
+                    }
+                    try (RecordReaderIterator<InternalRow> rows =
+                            new RecordReaderIterator<>(
+                                    reader.newRead()
+                                            .createReader(reader.newScan().plan().splits()))) {
+                        while (rows.hasNext()) {
+                            InternalRow result = projection.project(rows.next());
+                            if (result != null) {
+                                write.write(result);
+                            }
+                        }
+                    }
+                } else {
+                    for (Map.Entry<BinaryRow, Long> entry : delta.entrySet()) {
+                        for (long remaining = entry.getValue(); remaining > 0; remaining--) {
+                            write.write(entry.getKey());
+                        }
+                    }
+                }
+                messages.addAll(write.prepareCommit(false, COMMIT_IDENTIFIER));
+                if (!overwrite && !deletes.files.isEmpty()) {
+                    prepareDeletions(base, deletes.files, messages);
+                }
+            } catch (Exception | Error failure) {
+                abort(commit, messages, failure);
+                throw failure;
+            }
+            publish(commit, messages, state, user);
+        }
+    }
+
+    private boolean findProjectedDeletes(
+            Snapshot base, Map<BinaryRow, Long> delta, TargetDeletes deletes) throws Exception {
+        Map<BinaryRow, Long> remaining = new HashMap<>();
+        delta.forEach(
+                (value, count) -> {
+                    if (count < 0) {
+                        remaining.put(value, -count);
+                    }
+                });
+        if (remaining.isEmpty()) {
+            return true;
+        }
+        RowType type = target.rowType();
+        RowType readType = rowTypeWithRowId(type);
+        Predicate filter =
+                ProjectedRowDelta.deleteFilter(type, remaining.keySet(), MAX_TARGET_LOOKUP_RANGES);
+        ReadBuilder builder = atSnapshot(target, base).newReadBuilder().withReadType(readType);
+        if (filter != null) {
+            builder.withFilter(filter);
+        }
+        ProjectedRow values = ProjectedRow.from(type, readType);
+        InternalRowSerializer serializer = new InternalRowSerializer(type);
+        TableRead reader = builder.newRead();
+        int rowIdIndex = type.getFieldCount();
+        for (Split split : builder.newScan().plan().splits()) {
+            TargetRowLocations locations = new TargetRowLocations(split);
+            try (RecordReaderIterator<InternalRow> rows =
+                    new RecordReaderIterator<>(reader.createReader(split))) {
+                while (rows.hasNext()) {
+                    InternalRow row = rows.next();
+                    BinaryRow value = serializer.toBinaryRow(values.replaceRow(row));
+                    Long count = remaining.get(value);
+                    if (count == null) {
+                        continue;
+                    }
+                    long id = row.getLong(rowIdIndex);
+                    Map.Entry<Long, DataFileMeta> anchor = locations.anchor(id);
+                    deletes.accept(
+                            new TargetRow(
+                                    null,
+                                    locations.partition,
+                                    anchor.getValue().fileName(),
+                                    id - anchor.getKey()));
+                    if (count == 1L) {
+                        remaining.remove(value);
+                        if (remaining.isEmpty()) {
+                            return true;
+                        }
+                    } else {
+                        remaining.put(value, count - 1L);
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private void writeChanges(
@@ -351,7 +517,7 @@ public final class DataEvolutionMaterializedTableRefresh {
         return Optional.of(results);
     }
 
-    private static DataSplit dataSplit(Split split) {
+    static DataSplit dataSplit(Split split) {
         if (split instanceof IndexedSplit) {
             return ((IndexedSplit) split).dataSplit();
         }
@@ -417,6 +583,18 @@ public final class DataEvolutionMaterializedTableRefresh {
             commit.abort(messages);
         } catch (RuntimeException | Error cleanupFailure) {
             failure.addSuppressed(cleanupFailure);
+        }
+    }
+
+    private static void publish(
+            TableCommitImpl commit, List<CommitMessage> messages, RefreshState state, String user) {
+        try {
+            commit.commitRefresh(messages, state);
+        } catch (CommitLockAcquisitionException failure) {
+            if (user.equals(failure.commitUser())) {
+                abort(commit, messages, failure);
+            }
+            throw failure;
         }
     }
 

@@ -314,6 +314,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     }
 
     @Override
+    public void setMaterializedTableRefresh(boolean enabled) {
+        conflictDetection.setMaterializedTableRefresh(enabled);
+    }
+
+    @Override
     public boolean isRangeSortConflict(RuntimeException failure) {
         return rangeSortConflict != null && rangeSortConflict == failure;
     }
@@ -404,7 +409,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     || !changes.appendChangelog.isEmpty()
                     || !changes.appendIndexFiles.isEmpty()) {
                 CommitKind commitKind = CommitKind.APPEND;
-                if (appendCommitCheckConflict) {
+                if (appendCommitCheckConflict
+                        || conflictDetection.shouldCheckAppendFiles(appendSimpleEntries)) {
                     checkAppendFiles = true;
                 }
 
