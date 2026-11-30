@@ -50,7 +50,6 @@ CREATE TABLE paimon.default.events (
   payload VARIANT,
   enabled BOOLEAN
 ) TBLPROPERTIES (
-  'bucket' = '-1',
   'row-tracking.enabled' = 'true',
   'data-evolution.enabled' = 'true',
   'deletion-vectors.enabled' = 'true'
