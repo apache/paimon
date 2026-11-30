@@ -89,8 +89,11 @@ case class PaimonAnalyzeTableColumnCommand(
 
     // commit stats
     val commit = table.newBatchWriteBuilder().newCommit()
-    commit.updateStatistics(stats)
-    commit.close()
+    try {
+      commit.updateStatistics(stats)
+    } finally {  
+      commit.close()
+      } 
 
     Seq.empty[Row]
   }
