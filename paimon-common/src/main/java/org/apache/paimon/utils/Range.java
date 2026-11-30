@@ -25,6 +25,9 @@ import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
+import java.util.PriorityQueue;
+import java.util.RandomAccess;
+import java.util.stream.Collectors;
 
 /** Range represents from (inclusive) and to (inclusive). */
 public class Range implements Serializable {
@@ -183,6 +186,43 @@ public class Range implements Serializable {
         result.add(current);
 
         return result;
+    }
+
+    /** Encloses sorted, disjoint ranges within the limit while preserving the largest gaps. */
+    public static List<Range> coalesceSorted(List<Range> ranges, int limit) {
+        Preconditions.checkArgument(limit > 0, "The range limit must be positive.");
+        if (ranges.size() <= limit) {
+            return ranges;
+        }
+
+        List<Range> ordered = ranges instanceof RandomAccess ? ranges : new ArrayList<>(ranges);
+        if (limit == 1) {
+            return Collections.singletonList(
+                    new Range(ordered.get(0).from, ordered.get(ordered.size() - 1).to));
+        }
+        // The distance between signed endpoints can exceed Long.MAX_VALUE.
+        PriorityQueue<Pair<Long, Integer>> largest =
+                new PriorityQueue<>(
+                        (left, right) -> Long.compareUnsigned(left.getLeft(), right.getLeft()));
+        for (int i = 1; i < ordered.size(); i++) {
+            long gap = ordered.get(i).from - ordered.get(i - 1).to;
+            if (largest.size() < limit - 1) {
+                largest.add(Pair.of(gap, i));
+            } else if (Long.compareUnsigned(gap, largest.element().getLeft()) > 0) {
+                largest.remove();
+                largest.add(Pair.of(gap, i));
+            }
+        }
+        List<Integer> boundaries =
+                largest.stream().map(Pair::getRight).sorted().collect(Collectors.toList());
+        List<Range> coalesced = new ArrayList<>(limit);
+        int start = 0;
+        for (int boundary : boundaries) {
+            coalesced.add(new Range(ordered.get(start).from, ordered.get(boundary - 1).to));
+            start = boundary;
+        }
+        coalesced.add(new Range(ordered.get(start).from, ordered.get(ordered.size() - 1).to));
+        return coalesced;
     }
 
     /**

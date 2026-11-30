@@ -1193,6 +1193,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         String.format(
                                 "Commit failed for table %s after %s millis with %s retries, there maybe exist commit conflicts between multiple jobs.",
                                 tableName, options.commitTimeout(), retryCount);
+                if (refreshState != null
+                        && retryResult == null
+                        && failure instanceof Lock.AcquisitionException) {
+                    throw new CommitLockAcquisitionException(message, failure, commitUser);
+                }
                 throw new RuntimeException(message, failure);
             }
 

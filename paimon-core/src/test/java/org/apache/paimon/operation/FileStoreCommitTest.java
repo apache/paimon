@@ -2273,8 +2273,10 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
         verify(callback, times(1)).call(any());
     }
 
-    @Test
-    public void testUnknownPublicationSurvivesLockAcquisitionFailure() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testUnknownPublicationSurvivesLockAcquisitionFailure(boolean exhaustRetries)
+            throws Exception {
         TestFileStore store = createStore(false);
         ManifestCommittable prepared = prepareLockRetryCommittable(store);
         AtomicInteger acquisitions = new AtomicInteger();
@@ -2308,10 +2310,23 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
                                     .isTrue();
                             throw new IOException("Publication response lost");
                         });
-        try (FileStoreCommitImpl commit = newCommitWithSnapshotCommit(store, "writer", publisher)) {
-            assertThat(commit.commit(prepared, false)).isEqualTo(1);
+        Options options = Options.fromMap(store.options().toMap());
+        options.set(CoreOptions.COMMIT_MAX_RETRIES, exhaustRetries ? 1 : 2);
+        try (FileStoreCommitImpl commit =
+                newCommitWithSnapshotCommit(
+                        store, "writer", publisher, new CoreOptions(options), false)) {
+            if (exhaustRetries) {
+                RefreshState state = new RefreshState(Collections.singletonMap("events@main", 7L));
+                assertThatThrownBy(() -> commit.commit(prepared, false, state))
+                        .hasRootCauseMessage("Transient acquisition failure")
+                        .isNotInstanceOf(FileStoreCommit.CommitLockAcquisitionException.class);
+                assertThat(store.snapshotManager().latestSnapshot().refreshState())
+                        .isEqualTo(state);
+            } else {
+                assertThat(commit.commit(prepared, false)).isEqualTo(1);
+            }
         }
-        assertThat(acquisitions.get()).isEqualTo(3);
+        assertThat(acquisitions.get()).isEqualTo(exhaustRetries ? 2 : 3);
         verify(publisher, times(1)).commitImpl(any(), any(), any(), any());
         assertThat(store.snapshotManager().latestSnapshot().id()).isEqualTo(1);
         assertThat(store.readKvsFromSnapshot(1)).hasSize(1);
