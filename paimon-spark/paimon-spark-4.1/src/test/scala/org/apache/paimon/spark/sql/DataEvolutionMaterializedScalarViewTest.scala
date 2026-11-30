@@ -23,7 +23,7 @@ import org.apache.paimon.catalog.Identifier
 import org.apache.paimon.fs.Path
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.table.FileStoreTable
-import org.apache.paimon.utils.Range
+import org.apache.paimon.utils.{ExceptionUtils, Range}
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.Row
@@ -34,6 +34,10 @@ import java.util.Collections
 import scala.collection.JavaConverters._
 
 class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
+
+  private val dataEvolutionProperties =
+    "TBLPROPERTIES ('data-evolution.enabled'='true', 'row-tracking.enabled'='true', " +
+      "'deletion-vectors.enabled'='true', 'write-only'='true')"
 
   override protected def sparkConf: SparkConf =
     super.sparkConf.set("spark.driver.maxResultSize", "512k")
@@ -179,6 +183,44 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
     }
   }
 
+  test("retain aggregate pushdown when fallback evaluates HAVING") {
+    withTable("events", "scalar_mv") {
+      sql(s"""CREATE TABLE events (id INT, region STRING) PARTITIONED BY (region)
+             |$dataEvolutionProperties""".stripMargin)
+      sql("INSERT INTO events VALUES (1, 'kept'), (2, 'excluded')")
+      val query =
+        """SELECT CAST(CONCAT(CAST(COUNT(*) AS STRING), 'x') AS INT) AS result
+          |FROM events WHERE region = 'kept' HAVING COUNT(*) > 1""".stripMargin
+      val initial = createAndCheck(query)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Seq.empty)
+
+      sql("INSERT INTO events VALUES (3, 'kept')")
+      val expected = intercept[Exception](sql(query).collect())
+      assert(expected.getMessage.contains("CAST_INVALID_INPUT"))
+      val failure = intercept[Exception](sql("REFRESH MATERIALIZED VIEW scalar_mv"))
+      assert(failure.getMessage.contains("CAST_INVALID_INPUT"))
+      assert(table("scalar_mv").snapshotManager().latestSnapshot().id() == initial.id())
+    }
+  }
+
+  test("evaluate signed-zero partition equality in Spark during a rebuild") {
+    withTable("events", "scalar_mv") {
+      sql(s"""CREATE TABLE events (id INT, v DOUBLE, p DOUBLE) PARTITIONED BY (p)
+             |$dataEvolutionProperties""".stripMargin)
+      sql("INSERT INTO events VALUES (1, 10.0D, -0.0D)")
+      sql("INSERT INTO events VALUES (2, 20.0D, 0.0D)")
+      sql("""CREATE MATERIALIZED VIEW scalar_mv AS
+            |SELECT SUM(v) AS total FROM events WHERE p = 0.0D""".stripMargin)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(30.0))
+      val initial = checkProgress()
+
+      sql("UPDATE events SET v = 15.0D WHERE id = 1")
+      sql("REFRESH MATERIALIZED VIEW scalar_mv")
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(35.0))
+      assert(checkProgress().id() == initial.id() + 1L)
+    }
+  }
+
   test("rebuild when an unused aggregate expression fails during state computation") {
     withTable("events", "scalar_mv") {
       createEvents()
@@ -291,6 +333,38 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
     }
   }
 
+  test("leave no staged files when the refresh committer cannot open") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("INSERT INTO events VALUES (1, 10, true, 1, 0)")
+      val query = "SELECT SUM(v) AS total FROM events"
+      val initial = createAndCheck(query)
+      val target = table("scalar_mv")
+      def dataFiles: Set[Path] =
+        target
+          .fileIO()
+          .listFiles(target.location(), true)
+          .map(_.getPath)
+          .filter(_.getName.startsWith("data-"))
+          .toSet
+      val files = dataFiles
+      sql("INSERT INTO events VALUES (2, 20, true, 1, 0)")
+
+      sql(
+        "ALTER TABLE scalar_mv SET TBLPROPERTIES ('commit.callbacks'='example.AbsentCommitCallback')")
+      val failure = intercept[Exception](sql("REFRESH MATERIALIZED VIEW scalar_mv"))
+      assert(ExceptionUtils.findThrowable(failure, classOf[ClassNotFoundException]).isPresent)
+      assert(dataFiles == files)
+      val unchanged = table("scalar_mv").snapshotManager().latestSnapshot()
+      assert(unchanged.id() == initial.id())
+      assert(unchanged.refreshState() == initial.refreshState())
+
+      sql("ALTER TABLE scalar_mv UNSET TBLPROPERTIES ('commit.callbacks')")
+      refreshAndCheck(query, initial)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(30L))
+    }
+  }
+
   test("reject scalar DISTINCT and extrema outside the supported scope") {
     withTable("events", "scalar_mv") {
       createEvents()
@@ -308,10 +382,7 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
   private def createEvents(valueType: String = "INT"): Unit =
     sql(s"""CREATE TABLE events (
            |  id INT, v $valueType, enabled BOOLEAN, marker INT, unrelated INT
-           |) TBLPROPERTIES (
-           |  'data-evolution.enabled'='true', 'row-tracking.enabled'='true',
-           |  'deletion-vectors.enabled'='true', 'write-only'='true'
-           |)""".stripMargin)
+           |) $dataEvolutionProperties""".stripMargin)
 
   private def createAndCheck(query: String): Snapshot = {
     sql(s"CREATE MATERIALIZED VIEW scalar_mv AS $query")

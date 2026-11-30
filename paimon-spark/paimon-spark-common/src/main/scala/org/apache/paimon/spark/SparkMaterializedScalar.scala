@@ -35,8 +35,11 @@ import org.apache.spark.sql.catalyst.expressions.{Abs, Alias, Cast, Expression, 
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, Average, Count, Sum}
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LocalRelation, LogicalPlan, Project}
+import org.apache.spark.sql.connector.read.ScanBuilder
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.paimon.shims.SparkShimLoader
 import org.apache.spark.sql.types.{ByteType, Decimal, DecimalType, DoubleType, IntegerType, LongType, ShortType, StructType}
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 import java.math.{BigDecimal => JBigDecimal}
 import java.util.{Collections, List => JList, Optional}
@@ -52,6 +55,7 @@ final private[spark] class SparkMaterializedScalar(
     calls: Seq[AggregateExpression],
     relation: DataSourceV2Relation,
     scanPredicate: Option[Predicate],
+    nativeFiltersAreSafe: Boolean,
     output: StructType,
     outputType: RowType)
   extends ScalarQuery {
@@ -99,7 +103,7 @@ final private[spark] class SparkMaterializedScalar(
         }
     initialized.getOrElse(
       new Result(
-        execution.write(target, dataset(pin(plan, input, None))),
+        execution.write(target, dataset(fullResult(input))),
         Collections.emptyList(),
         true))
   }
@@ -177,6 +181,19 @@ final private[spark] class SparkMaterializedScalar(
       execution.scan(relation, input, scanPredicate.toSeq, None, ranges)
     }
     query.transformUp { case source: DataSourceV2Relation if source == relation => scan }
+  }
+
+  private def fullResult(input: FileStoreTable): LogicalPlan = {
+    if (input == null || !nativeFiltersAreSafe) {
+      return pin(plan, input, None)
+    }
+    val table = new SparkTable(input) {
+      override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+        new PaimonScanBuilder(input)
+    }
+    // Preserve both the pinned read schema and Spark's normal aggregate pushdown.
+    val scan = SparkShimLoader.shim.copyDataSourceV2Relation(relation, table, relation.output)
+    plan.transformUp { case source: DataSourceV2Relation if source == relation => scan }
   }
 
   private def dataset(query: LogicalPlan): DataFrame = PaimonUtils.createDataset(spark, query)

@@ -80,11 +80,14 @@ public final class DataEvolutionMaterializedScalarRefresh {
             return;
         }
 
-        Result planned = previous == null ? null : planResult(query, version, previous);
-        Result result = planned == null ? query.bootstrap(target, version.after()) : planned;
-        RefreshState state = MaterializedSource.progress(result.aggregates, version);
         String user = "materialized-table-" + UUID.randomUUID();
-        try (TableCommitImpl commit = newCommit(target, user, result.overwrite)) {
+        try (TableCommitImpl commit = newCommit(target, user, true)) {
+            Result planned = previous == null ? null : planResult(query, version, previous);
+            Result result = planned == null ? query.bootstrap(target, version.after()) : planned;
+            if (!result.overwrite) {
+                commit.withOverwrite(null);
+            }
+            RefreshState state = MaterializedSource.progress(result.aggregates, version);
             publish(commit, result.messages, state, user);
         }
     }
