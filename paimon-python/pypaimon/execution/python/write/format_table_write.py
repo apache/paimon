@@ -19,6 +19,7 @@ import ast
 import io
 import math
 import re
+import struct
 import uuid
 from collections import defaultdict
 from typing import Dict, List, Optional
@@ -81,6 +82,11 @@ def _same_partition_value(value, other) -> bool:
     return type(value) is type(other) and value == other
 
 
+def _floating_identity(value):
+    """A key that floats share when they name the same partition, as in _same_partition_value."""
+    return b'NaN' if math.isnan(value) else struct.pack('>d', value)
+
+
 def _distinct_values(column: pyarrow.Array) -> tuple:
     """The rows' codes and the values they stand for. Floats are told apart by bits, as 0.0 and -0.0 are equal."""
     keyed = column
@@ -93,6 +99,22 @@ def _distinct_values(column: pyarrow.Array) -> tuple:
     null_code = len(values)
     codes = [null_code if code is None else code for code in encoded.indices.to_pylist()]
     return codes, values.to_pylist() + [None]
+
+
+def _data_files_in_path(file_io, path: str) -> List[str]:
+    """The data files of the directory and its subdirectories, which an overwrite of the directory replaces."""
+    try:
+        infos = file_io.list_status(path)
+    except Exception:
+        return []
+    files = []
+    for info in infos:
+        name = info.path.split("/")[-1] if "/" in info.path else info.path
+        if info.type == pafs.FileType.Directory:
+            files.extend(_data_files_in_path(file_io, info.path))
+        elif info.type == pafs.FileType.File and _is_data_file_name(name):
+            files.append(info.path)
+    return files
 
 
 def _validate_partition_columns(
@@ -108,25 +130,6 @@ def _validate_partition_columns(
             f"Data columns: {list(names)}. "
             "Ensure partition keys exist in the Arrow schema."
         )
-
-
-def _partition_from_row(
-    row: pyarrow.RecordBatch,
-    partition_keys: List[str],
-    row_index: int,
-) -> tuple:
-    out = []
-    for k in partition_keys:
-        col = row.column(row.schema.get_field_index(k))
-        val = col[row_index]
-        is_none = val is None or (
-            hasattr(val, "as_py") and val.as_py() is None
-        )
-        if is_none:
-            out.append(None)
-        else:
-            out.append(val.as_py() if hasattr(val, "as_py") else val)
-    return tuple(out)
 
 
 def _write_arrow(writer, data: pyarrow.Table, execution: 'PythonFormatTableWrite') -> None:
@@ -159,6 +162,8 @@ class PythonFormatTableWrite:
         self._written_paths: List[str] = []
         self._overwritten_dirs: set = set()
         self._overwritten_partitions: set = set()
+        # The FLOAT and DOUBLE directories of a parent directory by their values, listed once per write.
+        self._floating_directories: Dict[tuple, Dict[bytes, List[str]]] = {}
         opt = table.options().get(
             "format-table.partition-path-only-value", "false"
         )
@@ -338,21 +343,38 @@ class PythonFormatTableWrite:
         components, dir_path = self._partition_dir(partition_spec)
         if self._files_keep_partition_columns:
             data = self._null_default_partition_columns(data, components)
+        replaced = None
         if self._overwrite and all(
                 components.get(k) == v for k, v in self._static_partition_components.items()):
-            self._clear_partition(partition_spec, dir_path)
-        self.table.file_io.check_or_mkdirs(dir_path)
-
-        if data.num_rows <= self._target_file_row_num:
-            self._write_file(data, dir_path)
-            return
-
-        for offset in range(
-                0, data.num_rows, self._target_file_row_num):
-            self._write_file(
-                data.slice(offset, self._target_file_row_num),
-                dir_path,
-            )
+            # The files that the overwrite replaces are found, and checked, before anything is written or deleted,
+            # and deleted after the new files are written: a failure leaves the old files.
+            replaced = self._replaced_files(partition_spec, dir_path)
+        file_io = self.table.file_io
+        file_io.check_or_mkdirs(dir_path)
+        written = []
+        try:
+            for offset in range(0, data.num_rows, self._target_file_row_num):
+                written.append(self._write_file(data.slice(offset, self._target_file_row_num), dir_path))
+        except BaseException:
+            for path in written:
+                self._written_paths.remove(path)
+                try:
+                    file_io.delete(path, False)
+                except Exception:
+                    pass
+            raise
+        if replaced is not None:
+            files, partition = replaced
+            for path in files:
+                try:
+                    file_io.delete(path, False)
+                except Exception:
+                    pass
+            # The directories and partitions are recorded once cleared, so that a write retried after a failure
+            # clears them again.
+            self._overwritten_dirs.add(dir_path)
+            if partition is not None:
+                self._overwritten_partitions.add(partition)
 
     def _null_default_partition_columns(self, data: pyarrow.RecordBatch, components: dict) -> pyarrow.RecordBatch:
         """Store null for the values that name the default partition, such as blank strings.
@@ -367,8 +389,8 @@ class PythonFormatTableWrite:
                    for i, field in enumerate(data.schema)]
         return pyarrow.RecordBatch.from_arrays(columns, schema=data.schema)
 
-    def _clear_partition(self, partition_spec: dict, dir_path: str) -> None:
-        """Delete the files of a partition that an overwrite replaces, and only those.
+    def _replaced_files(self, partition_spec: dict, dir_path: str) -> tuple:
+        """The files of a partition that an overwrite replaces, and only those, with the partition they clear.
 
         Earlier versions named directories with str() of the values, without escaping, stopped the path at the
         first null value, and kept the partition columns in the files. A directory can then hold another
@@ -377,20 +399,14 @@ class PythonFormatTableWrite:
         the partition's: a file without partition columns in the partition's own directory, or a file whose
         partition columns hold only the partition's values.
 
-        A write clears a directory once, before it writes there, and the other directories of each partition once:
+        A write clears a directory once, when it first writes there, and the other directories of each partition once:
         null and blank values share a directory, but earlier versions wrote '' to pt= and ' ' to 'pt= '.
         """
-        from pypaimon.execution.python.write.format_table_commit import _delete_data_files_in_path
         file_io = self.table.file_io
         keys = self.table.partition_keys
-        # The directories and partitions are recorded once cleared, so that a write retried after a failure clears
-        # them again.
         first_in_dir = dir_path not in self._overwritten_dirs
         if not keys:
-            if first_in_dir and file_io.exists(dir_path):
-                _delete_data_files_in_path(file_io, dir_path)
-            self._overwritten_dirs.add(dir_path)
-            return
+            return (_data_files_in_path(file_io, dir_path) if first_in_dir and file_io.exists(dir_path) else []), None
         location = self._location()
         own = dir_path[len(location) + 1:]
         if first_in_dir:
@@ -398,13 +414,14 @@ class PythonFormatTableWrite:
             # another value, such as the string '__DEFAULT_PARTITION__'.
             default_name = _escape_partition_component(self._default_part_value)
             verify = '%' in own or any(component.split('=', 1)[-1] == default_name for component in own.split('/'))
-            self._delete_partition_files(dir_path, partition_spec, verify=verify, own_directory=True)
-            self._overwritten_dirs.add(dir_path)
+            files = self._partition_files(dir_path, partition_spec, verify=verify, own_directory=True)
+        else:
+            files = []
         # Null and blank values are one partition, the default one.
         partition = tuple(None if self._names_default_partition(key, value) else (type(value), repr(value))
                           for key, value in ((key, partition_spec.get(key)) for key in keys))
         if partition in self._overwritten_partitions:
-            return
+            return files, partition
         for earlier in self._earlier_partition_paths(partition_spec):
             if earlier == own:
                 continue
@@ -414,12 +431,12 @@ class PythonFormatTableWrite:
             depth = len(earlier.split('/')) if earlier else 0
             earlier_owned = self._file_format == Format.TEXT and (
                 depth == len(keys) - 1 or depth == len(keys) and not self._names_written_directory(earlier))
-            self._delete_partition_files(
+            files += self._partition_files(
                 f"{location}/{earlier}" if earlier else location, partition_spec, verify=True,
                 own_directory=earlier_owned)
         for other in self._other_floating_directories(partition_spec, own):
-            self._delete_partition_files(f"{location}/{other}", partition_spec, verify=True, own_directory=True)
-        self._overwritten_partitions.add(partition)
+            files += self._partition_files(f"{location}/{other}", partition_spec, verify=True, own_directory=True)
+        return files, partition
 
     def _earlier_partition_paths(self, partition_spec: dict) -> List[str]:
         """The directories where earlier versions wrote a partition's files.
@@ -497,12 +514,10 @@ class PythonFormatTableWrite:
         Java 19 changed Float and Double.toString, so Java 11 and Java 19+ name such a value differently, such as
         2.68873286E11 and 2.6887329E11, and reads take both as the value.
         """
-        from pypaimon.execution.python.read.format_table_scan import _unescape_path_name
         keys = self.table.partition_keys
         if not any(pyarrow.types.is_floating(PyarrowFieldParser.from_paimon_type(self._partition_types[key]))
                    and partition_spec.get(key) is not None for key in keys):
             return []
-        location = self._location()
         candidates = ['']
         for key, component in zip(keys, own.split('/')):
             data_type = self._partition_types[key]
@@ -510,39 +525,58 @@ class PythonFormatTableWrite:
             if value is None or not pyarrow.types.is_floating(PyarrowFieldParser.from_paimon_type(data_type)):
                 candidates = [f"{path}/{component}" if path else component for path in candidates]
                 continue
-            prefix = '' if self._partition_only_value else _escape_partition_component(key) + '='
             found = []
             for path in candidates:
-                try:
-                    infos = self.table.file_io.list_status(f"{location}/{path}" if path else location)
-                except Exception:
-                    continue
-                for info in infos:
-                    name = info.path.rstrip('/').split('/')[-1]
-                    if info.type != pafs.FileType.Directory or not name.startswith(prefix):
-                        continue
-                    text = _unescape_path_name(name[len(prefix):])
-                    # The default partition name, such as 0, names the null partition, not a value.
-                    if text == self._default_part_value:
-                        continue
-                    try:
-                        parsed = _partition_spec_value(text, data_type, directory=True)
-                    except ValueError:
-                        continue
-                    if _same_partition_value(parsed, value):
-                        found.append(f"{path}/{name}" if path else name)
+                names = self._floating_directory_index(path, key).get(_floating_identity(value), [])
+                found.extend(f"{path}/{name}" if path else name for name in names)
             candidates = found
         return [path for path in candidates if path != own]
 
-    def _delete_partition_files(self, path: str, partition_spec: dict, verify: bool, own_directory: bool) -> None:
-        """Delete the data files directly in a directory that belong to a partition."""
+    def _floating_directory_index(self, path: str, key: str) -> Dict[bytes, List[str]]:
+        """The directories of a FLOAT or DOUBLE key in a parent directory, by the values they name.
+
+        A parent is listed and its names parsed once per write, not once per partition, which would take quadratic
+        time in the number of partitions. This write adds only the directories that it names, whose partitions it
+        clears through their own directories.
+        """
+        from pypaimon.execution.python.read.format_table_scan import _unescape_path_name
+        index = self._floating_directories.get((path, key))
+        if index is not None:
+            return index
+        index = {}
+        self._floating_directories[path, key] = index
+        location = self._location()
+        try:
+            infos = self.table.file_io.list_status(f"{location}/{path}" if path else location)
+        except Exception:
+            return index
+        prefix = '' if self._partition_only_value else _escape_partition_component(key) + '='
+        for info in infos:
+            name = info.path.rstrip('/').split('/')[-1]
+            if info.type != pafs.FileType.Directory or not name.startswith(prefix):
+                continue
+            text = _unescape_path_name(name[len(prefix):])
+            # The default partition name, such as 0, names the null partition, not a value.
+            if text == self._default_part_value:
+                continue
+            try:
+                parsed = _partition_spec_value(text, self._partition_types[key], directory=True)
+            except ValueError:
+                continue
+            if isinstance(parsed, float):
+                index.setdefault(_floating_identity(parsed), []).append(name)
+        return index
+
+    def _partition_files(self, path: str, partition_spec: dict, verify: bool, own_directory: bool) -> List[str]:
+        """The data files directly in a directory that belong to a partition."""
         file_io = self.table.file_io
         try:
             infos = file_io.list_status(path)
         except Exception:
             # As before, an overwrite skips a directory it cannot list, such as an earlier version's directory
             # that does not exist or whose str() name the file system refuses.
-            return
+            return []
+        files = []
         for info in infos:
             name = info.path.split("/")[-1] if "/" in info.path else info.path
             if info.type != pafs.FileType.File or not _is_data_file_name(name):
@@ -557,10 +591,8 @@ class PythonFormatTableWrite:
                         continue
                 elif not all(self._is_partition(row, partition_spec) for row in rows):
                     continue
-            try:
-                file_io.delete(info.path, False)
-            except Exception:
-                pass
+            files.append(info.path)
+        return files
 
     def _file_partition_values(self, path: str, size: int):
         """The partition values of a file's rows, None for a file without partition columns."""
@@ -628,7 +660,7 @@ class PythonFormatTableWrite:
         self,
         data: pyarrow.RecordBatch,
         dir_path: str,
-    ) -> None:
+    ) -> str:
         file_name = f"{self._data_file_prefix}{uuid.uuid4().hex}{self._suffix}"
         path = f"{dir_path}/{file_name}"
 
@@ -682,10 +714,18 @@ class PythonFormatTableWrite:
         else:
             raise ValueError(f"Format table write not implemented for {fmt}")
 
-        with self.table.file_io.new_output_stream(path) as out:
-            out.write(raw)
-
+        try:
+            with self.table.file_io.new_output_stream(path) as out:
+                out.write(raw)
+        except BaseException:
+            # A file that failed to write or close may hold part of its rows, which a read would fail to parse.
+            try:
+                self.table.file_io.delete(path, False)
+            except Exception:
+                pass
+            raise
         self._written_paths.append(path)
+        return path
 
     def prepare_commit(self) -> List[FormatTableCommitMessage]:
         return [

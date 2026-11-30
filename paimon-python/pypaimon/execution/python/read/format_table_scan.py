@@ -208,7 +208,9 @@ def plan(self) -> Plan:
 
         filtered = []
         for s in splits:
-            directory_matches = bool(s.partition) and not s.legacy_directory and match(s.partition)
+            # An earlier version's directory, such as pt=a=b, names the values it holds, as a read of the whole
+            # table takes them, for TEXT files that keep no partition columns.
+            directory_matches = bool(s.partition) and match(s.partition)
             # Files of earlier versions keep their partition values, which can differ from the directory's: a
             # directory named by str() of the value, such as pt=a%3Ab for 'a%3Ab' or pt=inf for infinity, which
             # does not parse as this version's name, or above the partition depth, where earlier versions

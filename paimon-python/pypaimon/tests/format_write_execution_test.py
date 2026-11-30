@@ -764,6 +764,25 @@ def test_format_overwrite_deletes_float_partition_of_other_jdk(tmp_path):
     assert sorted(_read_rows(table)) == [(2, 1.0), (3, 268873285632.0)]
 
 
+def test_format_overwrite_of_float_partitions_lists_each_directory_once(tmp_path):
+    # The directories of FLOAT and DOUBLE values are parsed once per write, not once per partition.
+    import pypaimon.execution.python.write.format_table_write as format_table_write
+    schema = pa.schema([('id', pa.int32()), ('pt', pa.float64())])
+    table = _table(tmp_path, pa_schema=schema)
+    rows = [{'id': i, 'pt': i + 0.5} for i in range(60)]
+    _write_rows(table, rows, schema)
+    parse, parsed = format_table_write._partition_spec_value, []
+
+    def counting_parse(*args, **kwargs):
+        parsed.append(args[0])
+        return parse(*args, **kwargs)
+
+    with patch.object(format_table_write, '_partition_spec_value', counting_parse):
+        _write_rows(table, rows, schema, overwrite={})
+    assert len(parsed) <= 5 * len(rows)
+    assert sorted(_read_rows(table)) == sorted((row['id'], row['pt']) for row in rows)
+
+
 @pytest.mark.parametrize('arrow_type', [pa.float32(), pa.float64()])
 @pytest.mark.parametrize('only_value', ['false', 'true'])
 def test_format_overwrite_of_float_keeps_default_partition_named_as_number(tmp_path, arrow_type, only_value):
@@ -980,6 +999,56 @@ def test_format_overwrite_fails_when_it_cannot_check_a_file(tmp_path):
     assert [row[0] for row in _read_rows(table)] == [2]
 
 
+def test_format_overwrite_keeps_its_files_when_it_cannot_check_an_earlier_file(tmp_path):
+    # The files of the partition's own directory are deleted only after every file it replaces is checked.
+    schema = pa.schema([('id', pa.int32()), ('pt', pa.bool_())])
+    table = _table(tmp_path, pa_schema=schema)
+    _write_rows(table, [{'id': 1, 'pt': True}], schema)
+    earlier = Path(table.location()) / 'pt=True'
+    earlier.mkdir()
+    (earlier / 'data-old.parquet').write_bytes(b'not a parquet file')
+    own = sorted((Path(table.location()) / 'pt=true').iterdir())
+    with pytest.raises(RuntimeError, match='check whether the overwrite replaces it'):
+        _write_rows(table, [{'id': 2, 'pt': True}], schema, overwrite={})
+    assert sorted((Path(table.location()) / 'pt=true').iterdir()) == own
+
+
+class _FailingStream:
+    """Writes the first bytes of a file, then fails, as a short write to storage does."""
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._stream.close()
+
+    def write(self, data):
+        self._stream.write(data[:5])
+        raise OSError('short write')
+
+
+def test_format_failed_overwrite_keeps_the_old_files(tmp_path):
+    # The new files are written before the old ones are deleted; a failure deletes the new and partial files.
+    table = _table(tmp_path, {'target-file-row-num': '1'}, pa_schema=_STRING_SCHEMA)
+    _write_rows(table, [{'id': 1, 'pt': 'a'}], _STRING_SCHEMA)
+    old = sorted((Path(table.location()) / 'pt=a').iterdir())
+    file_io = table.file_io
+    open_stream, opened = file_io.new_output_stream, []
+
+    def new_output_stream(path):
+        opened.append(path)
+        return _FailingStream(open_stream(path)) if len(opened) == 2 else open_stream(path)
+
+    with patch.object(file_io, 'new_output_stream', new_output_stream):
+        with pytest.raises(OSError, match='short write'):
+            _write_rows(table, [{'id': 2, 'pt': 'a'}, {'id': 3, 'pt': 'a'}], _STRING_SCHEMA, overwrite={})
+    assert sorted((Path(table.location()) / 'pt=a').iterdir()) == old
+    assert [row[0] for row in _read_rows(table)] == [1]
+
+
 def _text_table(tmp_path, partition_type):
     schema = pa.schema([('v', pa.string()), ('pt', partition_type)])
     table = _table(tmp_path, pa_schema=schema)
@@ -1004,6 +1073,20 @@ def test_format_text_reads_earlier_version_directories(tmp_path, partition_type,
     table, _ = _text_table(tmp_path, partition_type)
     _write_earlier_text_file(table, directory, 'old')
     reader = table.new_read_builder()
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist() == [{'v': 'old', 'pt': value}]
+    reader = table.new_read_builder()
+    reader.with_filter(reader.new_predicate_builder().equal('pt', value))
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits())['v'].to_pylist() == ['old']
+
+
+@pytest.mark.parametrize('directory,value', [('pt=a=b', 'a=b'), ('pt=', '')])
+def test_format_text_filters_earlier_version_directories_by_their_values(tmp_path, directory, value):
+    # Earlier versions did not escape values, so pt=a=b holds 'a=b' and pt= holds '', as a read of the whole table
+    # takes them.
+    table, _ = _text_table(tmp_path, pa.string())
+    _write_earlier_text_file(table, directory, 'old')
+    _write_earlier_text_file(table, 'pt=x', 'other')
+    reader = table.new_read_builder().with_partition_filter({'pt': value})
     assert reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist() == [{'v': 'old', 'pt': value}]
     reader = table.new_read_builder()
     reader.with_filter(reader.new_predicate_builder().equal('pt', value))
