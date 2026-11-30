@@ -126,96 +126,74 @@ public class SnapshotManager implements Serializable {
 
     public Snapshot snapshot(long snapshotId) {
         Path path = snapshotPath(snapshotId);
-        Snapshot snapshot = cache == null ? null : cache.getIfPresent(path);
-        if (snapshot == null) {
-            Snapshot fromCatalog = tryLoadFromLoader(snapshotId);
-            snapshot = fromCatalog != null ? fromCatalog : fromPath(fileIO, path);
-            if (cache != null) {
-                cache.put(path, snapshot);
-            }
+        try {
+            return readSnapshot(snapshotId, path, SNAPSHOT_EXISTS_MAX_ATTEMPTS);
+        } catch (FileNotFoundException e) {
+            throw missingSnapshotFile(path, e);
         }
-        return snapshot;
     }
 
     public Snapshot tryGetSnapshot(long snapshotId) throws FileNotFoundException {
-        Path path = snapshotPath(snapshotId);
+        return readSnapshot(snapshotId, snapshotPath(snapshotId), 1);
+    }
+
+    private Snapshot readSnapshot(long snapshotId, Path path, int fileAttempts)
+            throws FileNotFoundException {
         Snapshot snapshot = cache == null ? null : cache.getIfPresent(path);
+        if (snapshot != null) {
+            return snapshot;
+        }
+
+        snapshot = loadFromCatalog(snapshotId);
         if (snapshot == null) {
-            snapshot = getSnapshot(snapshotId, path);
-            if (cache != null) {
-                cache.put(path, snapshot);
+            try {
+                snapshot = tryFromPath(fileIO, path, fileAttempts);
+            } catch (FileNotFoundException e) {
+                // A commit may have published the snapshot since the first catalog lookup.
+                snapshot = loadFromCatalog(snapshotId);
+                if (snapshot == null) {
+                    throw e;
+                }
             }
+        }
+        if (cache != null) {
+            cache.put(path, snapshot);
         }
         return snapshot;
     }
 
-    /**
-     * Reads a snapshot by id from the catalog when it manages snapshot versions, and from the file
-     * system otherwise; a file system miss re-checks the catalog before failing.
-     */
-    private Snapshot getSnapshot(long snapshotId, Path path) throws FileNotFoundException {
-        Snapshot snapshot = tryLoadFromLoader(snapshotId);
-        if (snapshot != null) {
-            return snapshot;
-        }
-        try {
-            return tryFromPath(fileIO, path);
-        } catch (FileNotFoundException e) {
-            snapshot = tryLoadFromLoader(snapshotId);
-            if (snapshot != null) {
-                return snapshot;
-            }
-            throw e;
-        }
-    }
-
-    /** Loads the snapshot by id from the catalog, or null when unavailable or mismatched. */
     @Nullable
-    private Snapshot tryLoadFromLoader(long snapshotId) {
+    private Snapshot loadFromCatalog(long snapshotId) {
         if (snapshotLoader == null) {
             return null;
         }
         try {
-            Snapshot snapshot = snapshotLoader.load(String.valueOf(snapshotId)).orElse(null);
-            if (snapshot == null) {
-                return null;
-            }
-            if (snapshot.id() != snapshotId) {
+            Snapshot snapshot = snapshotLoader.load(snapshotId).orElse(null);
+            if (snapshot != null && snapshot.id() != snapshotId) {
                 LOG.warn(
-                        "Catalog returned snapshot {} for requested id {}, reading the file system.",
+                        "Catalog returned snapshot {} for requested snapshot {}.",
                         snapshot.id(),
                         snapshotId);
                 return null;
             }
             return snapshot;
-        } catch (UnsupportedOperationException e) {
-            LOG.debug(
-                    "Catalog cannot load snapshot {} by version, reading the file system.",
-                    snapshotId);
-            return null;
         } catch (IOException e) {
-            LOG.warn(
-                    "Failed to load snapshot {} from the catalog, reading the file system.",
-                    snapshotId,
-                    e);
+            LOG.warn("Failed to load snapshot {} from the catalog.", snapshotId, e);
             return null;
         }
     }
 
-    /**
-     * Reads a snapshot by id from the file system only, for callers that need file system truth,
-     * such as writers restoring state and snapshot expiration.
-     */
-    private Snapshot tryGetSnapshotFromFileSystem(long snapshotId) throws FileNotFoundException {
-        Path path = snapshotPath(snapshotId);
-        Snapshot snapshot = cache == null ? null : cache.getIfPresent(path);
-        if (snapshot == null) {
-            snapshot = tryFromPath(fileIO, path);
-            if (cache != null) {
-                cache.put(path, snapshot);
-            }
-        }
-        return snapshot;
+    /** A managed table's cache can contain snapshots that have no file on disk. */
+    public Snapshot snapshotFromFileSystem(long snapshotId) {
+        return snapshotLoader == null
+                ? snapshot(snapshotId)
+                : fromPath(fileIO, snapshotPath(snapshotId));
+    }
+
+    public Snapshot tryGetSnapshotFromFileSystem(long snapshotId) throws FileNotFoundException {
+        return snapshotLoader == null
+                ? tryGetSnapshot(snapshotId)
+                : tryFromPath(fileIO, snapshotPath(snapshotId));
     }
 
     public boolean snapshotExists(long snapshotId) {
@@ -297,7 +275,7 @@ public class SnapshotManager implements Serializable {
                 if (snapshotId.equals(newSnapshotId)) {
                     // Retry once to preserve the existing exception when the latest snapshot is
                     // genuinely missing instead of being concurrently expired.
-                    return snapshot(snapshotId);
+                    return snapshotFromFileSystem(snapshotId);
                 }
                 snapshotId = newSnapshotId;
             }
@@ -654,7 +632,7 @@ public class SnapshotManager implements Serializable {
 
     public Iterator<Snapshot> snapshots() throws IOException {
         return snapshotIdStream()
-                .map(this::snapshot)
+                .map(this::snapshotFromFileSystem)
                 .sorted(Comparator.comparingLong(Snapshot::id))
                 .iterator();
     }
@@ -719,7 +697,7 @@ public class SnapshotManager implements Serializable {
 
         // +1 here to include the upperBoundSnapshotId
         return LongStream.range(lowerBoundSnapshotId, upperBoundSnapshotId + 1)
-                .mapToObj(this::snapshot)
+                .mapToObj(this::snapshotFromFileSystem)
                 .sorted(Comparator.comparingLong(Snapshot::id))
                 .iterator();
     }
@@ -765,11 +743,20 @@ public class SnapshotManager implements Serializable {
     }
 
     public Optional<Snapshot> latestSnapshotOfUserFromFilesystem(String user) {
-        return latestSnapshotOfUser(user, latestSnapshotIdFromFileSystem(), null);
+        return latestSnapshotOfUser(
+                user, latestSnapshotIdFromFileSystem(), null, this::tryGetSnapshotFromFileSystem);
     }
 
     public Optional<Snapshot> latestSnapshotOfUser(
             String user, Long latestId, @Nullable Long earliestId) {
+        return latestSnapshotOfUser(user, latestId, earliestId, this::tryGetSnapshot);
+    }
+
+    private Optional<Snapshot> latestSnapshotOfUser(
+            String user,
+            Long latestId,
+            @Nullable Long earliestId,
+            FunctionWithException<Long, Snapshot, FileNotFoundException> readSnapshot) {
         if (latestId == null) {
             return Optional.empty();
         }
@@ -778,7 +765,7 @@ public class SnapshotManager implements Serializable {
         for (long id = latestId; id >= searchEnd; id--) {
             Snapshot snapshot;
             try {
-                snapshot = tryGetSnapshot(id);
+                snapshot = readSnapshot.apply(id);
             } catch (FileNotFoundException e) {
                 // this snapshot has been expired, stop searching
                 LOG.warn(
@@ -915,32 +902,42 @@ public class SnapshotManager implements Serializable {
     }
 
     public static Snapshot fromPath(FileIO fileIO, Path path) {
-        int retryNumber = 0;
-        while (true) {
+        try {
+            return tryFromPath(fileIO, path, SNAPSHOT_EXISTS_MAX_ATTEMPTS);
+        } catch (FileNotFoundException e) {
+            throw missingSnapshotFile(path, e);
+        }
+    }
+
+    private static Snapshot tryFromPath(FileIO fileIO, Path path, int attempts)
+            throws FileNotFoundException {
+        for (int attempt = 1; ; attempt++) {
             try {
                 return tryFromPath(fileIO, path);
             } catch (FileNotFoundException e) {
-                if (++retryNumber < SNAPSHOT_EXISTS_MAX_ATTEMPTS) {
-                    // Catalog metadata may become visible before the snapshot file is published.
-                    try {
-                        Thread.sleep(300);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        throw new RuntimeException(ie);
-                    }
-                    continue;
+                if (attempt >= attempts) {
+                    throw e;
                 }
-                String errorMessage =
-                        String.format(
-                                "Snapshot file %s does not exist. "
-                                        + "It might have been expired by other jobs operating on this table. "
-                                        + "In this case, you can avoid concurrent modification issues by configuring "
-                                        + "write-only = true and use a dedicated compaction job, or configuring "
-                                        + "different expiration thresholds for different jobs.",
-                                path);
-                throw new RuntimeException(errorMessage, e);
+                try {
+                    Thread.sleep(300);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(ie);
+                }
             }
         }
+    }
+
+    private static RuntimeException missingSnapshotFile(Path path, FileNotFoundException cause) {
+        return new RuntimeException(
+                String.format(
+                        "Snapshot file %s does not exist. "
+                                + "It might have been expired by other jobs operating on this table. "
+                                + "In this case, you can avoid concurrent modification issues by configuring "
+                                + "write-only = true and use a dedicated compaction job, or configuring "
+                                + "different expiration thresholds for different jobs.",
+                        path),
+                cause);
     }
 
     public static Snapshot tryFromPath(FileIO fileIO, Path path) throws FileNotFoundException {

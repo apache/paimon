@@ -113,7 +113,7 @@ public class FileSystemWriteRestore implements WriteRestore {
         Snapshot snapshot =
                 snapshotId == null
                         ? snapshotManager.latestSnapshotFromFileSystem()
-                        : snapshotManager.snapshot(snapshotId);
+                        : snapshotManager.snapshotFromFileSystem(snapshotId);
         if (snapshot == null) {
             return RestoreFiles.empty();
         }

@@ -25,6 +25,8 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 
+import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caffeine;
+
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -153,69 +155,88 @@ public class SnapshotManagerTest {
         }
     }
 
-    @Test
-    public void testSnapshotLoadsByIdFromCatalog() throws IOException {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testSnapshotLoadsByIdFromCatalog(boolean retryMissingFile) throws IOException {
         SnapshotLoader loader = Mockito.mock(SnapshotLoader.class);
-        Mockito.when(loader.load("1")).thenReturn(Optional.of(createSnapshotWithMillis(1, 1000)));
-        SnapshotManager snapshotManager = newSnapshotManagerWithLoader(loader);
+        Snapshot catalogSnapshot = createSnapshotWithMillis(1, 1000);
+        Mockito.when(loader.load(1L)).thenReturn(Optional.of(catalogSnapshot));
+        SnapshotManager manager = newSnapshotManagerWithLoader(loader);
 
-        // no snapshot file on disk: only the catalog can answer
-        assertThat(snapshotManager.snapshot(1).id()).isEqualTo(1);
-        assertThat(snapshotManager.tryGetSnapshot(1).id()).isEqualTo(1);
+        assertThat(retryMissingFile ? manager.snapshot(1) : manager.tryGetSnapshot(1))
+                .isEqualTo(catalogSnapshot);
+        Mockito.verify(loader).load(1L);
     }
 
-    @Test
-    public void testTryGetSnapshotRechecksCatalogAfterFileMiss() throws IOException {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testRecheckCatalogAfterFileMiss(boolean retryMissingFile) throws IOException {
         SnapshotLoader loader = Mockito.mock(SnapshotLoader.class);
-        Mockito.when(loader.load("2"))
+        Snapshot catalogSnapshot = createSnapshotWithMillis(2, 2000);
+        Mockito.when(loader.load(2L))
                 .thenReturn(Optional.empty())
-                .thenReturn(Optional.of(createSnapshotWithMillis(2, 2000)));
-        SnapshotManager snapshotManager = newSnapshotManagerWithLoader(loader);
+                .thenReturn(Optional.of(catalogSnapshot));
+        SnapshotManager manager = newSnapshotManagerWithLoader(loader);
 
-        assertThat(snapshotManager.tryGetSnapshot(2).id()).isEqualTo(2);
+        assertThat(retryMissingFile ? manager.snapshot(2) : manager.tryGetSnapshot(2))
+                .isEqualTo(catalogSnapshot);
+        Mockito.verify(loader, Mockito.times(2)).load(2L);
     }
 
     @Test
-    public void testSnapshotFallsBackToFileSystemWhenCatalogMisses() throws IOException {
+    public void testFileSystemReadsIgnoreCachedCatalogSnapshot() throws IOException {
         SnapshotLoader loader = Mockito.mock(SnapshotLoader.class);
-        Mockito.when(loader.load("1")).thenReturn(Optional.empty());
-        SnapshotManager snapshotManager = newSnapshotManagerWithLoader(loader);
-        snapshotManager
-                .fileIO()
-                .tryToWriteAtomic(
-                        snapshotManager.snapshotPath(1),
-                        createSnapshotWithMillis(1, 1000).toJson());
+        Snapshot fromCatalog = createSnapshotWithMillis(1, 2000);
+        Snapshot fromFile = createSnapshotWithMillis(1, 1000);
+        Mockito.when(loader.load(1L)).thenReturn(Optional.of(fromCatalog));
+        SnapshotManager manager =
+                new SnapshotManager(
+                        LocalFileIO.create(),
+                        new Path(tempDir.toString()),
+                        DEFAULT_MAIN_BRANCH,
+                        loader,
+                        Caffeine.newBuilder().build());
+        manager.fileIO().tryToWriteAtomic(manager.snapshotPath(1), fromFile.toJson());
 
-        assertThat(snapshotManager.snapshot(1).id()).isEqualTo(1);
-        assertThat(snapshotManager.tryGetSnapshot(1).id()).isEqualTo(1);
+        assertThat(manager.snapshot(1)).isEqualTo(fromCatalog);
+        assertThat(manager.tryGetSnapshot(1)).isEqualTo(fromCatalog);
+        assertThat(manager.latestSnapshotFromFileSystem()).isEqualTo(fromFile);
+        assertThat(manager.earliestSnapshot()).isEqualTo(fromFile);
+        assertThat(manager.snapshotFromFileSystem(1)).isEqualTo(fromFile);
+        assertThat(manager.snapshotsWithId(Collections.singletonList(1L)))
+                .toIterable()
+                .containsExactly(fromFile);
+
+        assertThat(manager.snapshots()).toIterable().containsExactly(fromFile);
+        Mockito.when(loader.load()).thenReturn(Optional.of(fromCatalog));
+        assertThat(manager.snapshotsWithinRange(Optional.empty(), Optional.empty()))
+                .toIterable()
+                .containsExactly(fromFile);
+
+        manager.commitLatestHint(1);
+        manager.fileIO().delete(manager.snapshotPath(1), false);
+        assertThatThrownBy(manager::latestSnapshotFromFileSystem)
+                .hasCauseInstanceOf(FileNotFoundException.class);
+        assertThat(manager.snapshotsWithId(Collections.singletonList(1L))).isExhausted();
+        Mockito.verify(loader).load(1L);
     }
 
     @Test
-    public void testSnapshotFallsBackToFileSystemOnCatalogError() throws IOException {
+    public void testFileFallbackWhenCatalogCannotSupplyRequestedSnapshot() throws IOException {
         SnapshotLoader loader = Mockito.mock(SnapshotLoader.class);
-        Mockito.when(loader.load("1")).thenThrow(new IOException("catalog unavailable"));
-        SnapshotManager snapshotManager = newSnapshotManagerWithLoader(loader);
-        snapshotManager
-                .fileIO()
-                .tryToWriteAtomic(
-                        snapshotManager.snapshotPath(1),
-                        createSnapshotWithMillis(1, 1000).toJson());
+        SnapshotManager manager = newSnapshotManagerWithLoader(loader);
+        Snapshot fromFile = createSnapshotWithMillis(1, 1000);
+        manager.fileIO().tryToWriteAtomic(manager.snapshotPath(1), fromFile.toJson());
 
-        assertThat(snapshotManager.snapshot(1).id()).isEqualTo(1);
-    }
+        Mockito.when(loader.load(1L)).thenReturn(Optional.empty());
+        assertThat(manager.snapshot(1)).isEqualTo(fromFile);
 
-    @Test
-    public void testSnapshotRejectsCatalogSnapshotWithWrongId() throws IOException {
-        SnapshotLoader loader = Mockito.mock(SnapshotLoader.class);
-        Mockito.when(loader.load("1")).thenReturn(Optional.of(createSnapshotWithMillis(2, 2000)));
-        SnapshotManager snapshotManager = newSnapshotManagerWithLoader(loader);
-        snapshotManager
-                .fileIO()
-                .tryToWriteAtomic(
-                        snapshotManager.snapshotPath(1),
-                        createSnapshotWithMillis(1, 1000).toJson());
+        Mockito.when(loader.load(1L)).thenReturn(Optional.of(createSnapshotWithMillis(2, 2000)));
+        assertThat(manager.tryGetSnapshot(1)).isEqualTo(fromFile);
 
-        assertThat(snapshotManager.snapshot(1).id()).isEqualTo(1);
+        Mockito.when(loader.load(1L)).thenThrow(new IOException("catalog unavailable"));
+        assertThat(manager.snapshot(1)).isEqualTo(fromFile);
+        Mockito.verify(loader, Mockito.times(3)).load(1L);
     }
 
     private SnapshotManager newSnapshotManagerWithLoader(SnapshotLoader loader) {

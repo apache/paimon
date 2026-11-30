@@ -60,7 +60,9 @@ The commit mechanism depends on the catalog and storage:
 
 - **Catalog-managed snapshots:** when a catalog supports snapshot version management, Paimon
   delegates publication to the catalog. The REST Catalog provides this path through its snapshot
-  commit API; the server must implement the corresponding contract.
+  commit API; the server must implement the corresponding contract. On a cache miss, a reader
+  looking up a snapshot by ID asks the catalog first. If the catalog has no matching snapshot
+  or does not support the lookup, the reader falls back to the snapshot file.
 - **Filesystem-managed snapshots:** Paimon uses the atomic-write operation provided by its
   filesystem implementation. The default implementation writes a temporary file and renames it;
   HDFS supports atomic rename. Some storage implementations provide atomic conditional creation

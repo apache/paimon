@@ -443,6 +443,9 @@ public class RESTCatalog implements Catalog {
             throws TableNotExistException {
         try {
             return Optional.ofNullable(api.loadSnapshot(identifier, version));
+        } catch (NotImplementedException e) {
+            throw new UnsupportedOperationException(
+                    "The REST server does not support loading snapshots by version.", e);
         } catch (NoSuchResourceException e) {
             if (StringUtils.equals(e.resourceType(), ErrorResponse.RESOURCE_TYPE_SNAPSHOT)) {
                 return Optional.empty();
