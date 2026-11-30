@@ -975,11 +975,11 @@ public class CoreOptions implements Serializable {
                                             "Whether to consider blob file size as a factor when performing scan splitting.")
                                     .build());
 
-    // Keep this default in sync with BlobFormatWriter.DEFAULT_COPY_BUFFER_SIZE (= 4 * 1024).
+    // Keep this default in sync with BlobFormatWriter.DEFAULT_COPY_BUFFER_SIZE.
     public static final ConfigOption<MemorySize> BLOB_COPY_BUFFER_SIZE =
             key("blob.copy-buffer-size")
                     .memoryType()
-                    .defaultValue(MemorySize.parse("4 kb"))
+                    .defaultValue(MemorySize.parse("256 kb"))
                     .withDescription(
                             "Buffer size used when copying BLOB payloads into BLOB files.");
 
@@ -1276,7 +1276,11 @@ public class CoreOptions implements Serializable {
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Whether to remove the whole row in aggregation engine when -D records are received.");
+                            "Whether to remove the whole row in aggregation engine when -D records are received. "
+                                    + "Records after a -D start a new aggregate only if the -D is merged together "
+                                    + "with the older records of the same key. If the -D and later records are "
+                                    + "merged without them first, for example when written in the same commit, "
+                                    + "the older aggregate is kept.");
 
     @Immutable
     public static final ConfigOption<Boolean> PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE =
@@ -2485,60 +2489,6 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "The definition query text of materialized table, text is expanded in contrast to the original SQL.");
 
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<String> MATERIALIZED_TABLE_INTERVAL_FRESHNESS =
-            key("materialized-table.interval-freshness")
-                    .stringType()
-                    .noDefaultValue()
-                    .withDescription(
-                            "the freshness interval of materialized table which is used to determine the physical refresh mode.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<MaterializedTableIntervalFreshnessTimeUnit>
-            MATERIALIZED_TABLE_INTERVAL_FRESHNESS_TIME_UNIT =
-                    key("materialized-table.interval-freshness.time-unit")
-                            .enumType(MaterializedTableIntervalFreshnessTimeUnit.class)
-                            .noDefaultValue()
-                            .withDescription("The time unit of freshness interval.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<MaterializedTableRefreshMode>
-            MATERIALIZED_TABLE_LOGICAL_REFRESH_MODE =
-                    key("materialized-table.logical-refresh-mode")
-                            .enumType(MaterializedTableRefreshMode.class)
-                            .noDefaultValue()
-                            .withDescription("the logical refresh mode of materialized table.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<MaterializedTableRefreshMode> MATERIALIZED_TABLE_REFRESH_MODE =
-            key("materialized-table.refresh-mode")
-                    .enumType(MaterializedTableRefreshMode.class)
-                    .noDefaultValue()
-                    .withDescription("the physical refresh mode of materialized table.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<MaterializedTableRefreshStatus>
-            MATERIALIZED_TABLE_REFRESH_STATUS =
-                    key("materialized-table.refresh-status")
-                            .enumType(MaterializedTableRefreshStatus.class)
-                            .noDefaultValue()
-                            .withDescription("the refresh status of materialized table.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<String> MATERIALIZED_TABLE_REFRESH_HANDLER_DESCRIPTION =
-            key("materialized-table.refresh-handler-description")
-                    .stringType()
-                    .noDefaultValue()
-                    .withDescription(
-                            "The summary description of materialized table's refresh handler");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<String> MATERIALIZED_TABLE_REFRESH_HANDLER_BYTES =
-            key("materialized-table.refresh-handler-bytes")
-                    .stringType()
-                    .noDefaultValue()
-                    .withDescription("The serialized refresh handler of materialized table.");
-
     public static final ConfigOption<Boolean> DISABLE_ALTER_COLUMN_NULL_TO_NOT_NULL =
             ConfigOptions.key("alter-column-null-to-not-null.disabled")
                     .booleanType()
@@ -2903,12 +2853,14 @@ public class CoreOptions implements Serializable {
                     .defaultValue(false)
                     .withDescription("Whether index file in data file directory.");
 
-    public static final ConfigOption<String> GLOBAL_INDEX_EXTERNAL_PATH =
-            key("global-index.external-path")
+    public static final ConfigOption<String> GLOBAL_INDEX_EXTERNAL_PATHS =
+            key("global-index.external-paths")
                     .stringType()
                     .noDefaultValue()
                     .withDescription(
-                            "Global index root directory, if not set, the global index files will be stored under the <table-root-directory>/index.");
+                            "Comma-separated global index root directories. "
+                                    + "New index files are distributed in round-robin order. "
+                                    + "An empty value uses <table-root-directory>/index.");
 
     public static final ConfigOption<GlobalIndexColumnUpdateAction>
             GLOBAL_INDEX_COLUMN_UPDATE_ACTION =
@@ -3084,6 +3036,14 @@ public class CoreOptions implements Serializable {
                                     + "HTTP 404 is handled by 'blob-write-null-on-missing-file'. "
                                     + "When false, the write fails when the descriptor is read.");
 
+    public static final ConfigOption<Boolean> BLOB_TRANSFER_METRICS_ENABLED =
+            key("blob-transfer-metrics.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Collect additional Blob copy duration, failed-copy payload bytes and "
+                                    + "terminal HTTP 503 metrics when a metric registry is provided.");
+
     public static final ConfigOption<Boolean> COMMIT_DISCARD_DUPLICATE_FILES =
             key("commit.discard-duplicate-files")
                     .booleanType()
@@ -3193,6 +3153,19 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "Search mode for ordinary Data Evolution scalar batch scans. An explicit "
                                     + "setting also serves as a fallback for scalar prefilters.");
+
+    public static final ConfigOption<Integer> DATA_EVOLUTION_SCALAR_INDEX_MAX_SELECTION_RANGES =
+            key("data-evolution.scalar-index.max-selection-ranges")
+                    .intType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Maximum number of disjoint candidate row-ID ranges when scalar global index "
+                                    + "results are evaluated during planning for Data Evolution batch scans. "
+                                    + "If the selection exceeds the limit, use ordinary data splits. "
+                                    + "Full and detail can prune file groups after building the ordinary scan plan. "
+                                    + "Fast uses the original scan, which can include matching rows outside index coverage. "
+                                    + "Start with 100000 when fragmented candidate ranges slow planning. "
+                                    + "An unset value or 0 disables the limit.");
 
     public static final ConfigOption<GlobalIndexSearchMode> SCALAR_INDEX_PREFILTER_SEARCH_MODE =
             key("scalar-index.prefilter.search-mode")
@@ -4199,17 +4172,24 @@ public class CoreOptions implements Serializable {
         return options.get(INDEX_FILE_IN_DATA_FILE_DIR);
     }
 
-    public Path globalIndexExternalPath() {
-        String pathString = options.get(GLOBAL_INDEX_EXTERNAL_PATH);
+    public List<Path> globalIndexExternalPaths() {
+        boolean multiple = options.contains(GLOBAL_INDEX_EXTERNAL_PATHS);
+        String pathString =
+                multiple
+                        ? options.get(GLOBAL_INDEX_EXTERNAL_PATHS)
+                        : options.get("global-index.external-path");
         if (pathString == null || pathString.isEmpty()) {
-            return null;
+            return Collections.emptyList();
         }
-        Path path = new Path(pathString);
-        String scheme = path.toUri().getScheme();
-        if (scheme == null) {
-            throw new IllegalArgumentException("scheme should not be null: " + path);
+        String[] values = multiple ? pathString.split(",") : new String[] {pathString};
+        List<Path> paths = new ArrayList<>();
+        for (String value : values) {
+            Path path = new Path(multiple ? value.trim() : value);
+            checkArgument(path.toUri().getScheme() != null, "scheme should not be null: %s", path);
+            paths.add(path);
         }
-        return path;
+        checkArgument(!paths.isEmpty(), "global index external paths is empty");
+        return paths;
     }
 
     public GlobalIndexColumnUpdateAction globalIndexColumnUpdateAction() {
@@ -4482,6 +4462,49 @@ public class CoreOptions implements Serializable {
     @Nullable
     public String dataFileExternalPaths() {
         return options.get(DATA_FILE_EXTERNAL_PATHS);
+    }
+
+    /** Returns all configured external data paths without applying the write strategy. */
+    public List<Path> dataFileExternalPathList() {
+        String externalPaths = dataFileExternalPaths();
+        if (externalPaths == null || externalPaths.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<Path> paths = new ArrayList<>();
+        for (String pathString : externalPaths.split(",")) {
+            paths.add(new Path(pathString.trim()));
+        }
+        return paths;
+    }
+
+    /** Returns external data paths eligible for writing under the configured strategy. */
+    public List<Path> createExternalPaths() {
+        String externalPaths = dataFileExternalPaths();
+        ExternalPathStrategy strategy = externalPathStrategy();
+        if (externalPaths == null
+                || externalPaths.isEmpty()
+                || strategy == ExternalPathStrategy.NONE) {
+            return Collections.emptyList();
+        }
+
+        String specificFS = externalSpecificFS();
+        List<Path> paths = new ArrayList<>();
+        for (Path path : dataFileExternalPathList()) {
+            String scheme = path.toUri().getScheme();
+            checkArgument(scheme != null, "scheme should not be null: %s", path);
+            if (strategy == ExternalPathStrategy.SPECIFIC_FS) {
+                checkArgument(
+                        specificFS != null,
+                        "External path specificFS should not be null when strategy is specificFS.");
+                if (scheme.equalsIgnoreCase(specificFS)) {
+                    paths.add(path);
+                }
+            } else {
+                paths.add(path);
+            }
+        }
+        checkArgument(!paths.isEmpty(), "External paths should not be empty");
+        return paths;
     }
 
     public ExternalPathStrategy externalPathStrategy() {
@@ -6049,6 +6072,13 @@ public class CoreOptions implements Serializable {
                 "entropy-inject",
                 "When writing a new file, a path is chosen based on the hash value of the file's content."),
 
+        ENTROPY_INJECT_TEMPLATE(
+                "entropy-inject-template",
+                "Uses a single path template in data-file.external-paths containing a '{hash}' placeholder. "
+                        + "The placeholder is replaced in place by hash directories computed from the file name. "
+                        + "Place '{hash}' before the database and table directories to share object storage prefixes across tables. "
+                        + "This strategy cannot be enabled or disabled on an existing table."),
+
         WEIGHTED(
                 "weight-robin",
                 "When writing a new file, a path is chosen based on configured weights.");
@@ -6071,36 +6101,6 @@ public class CoreOptions implements Serializable {
         public InlineElement getDescription() {
             return text(description);
         }
-    }
-
-    /** The time unit of materialized table freshness. */
-    public enum MaterializedTableIntervalFreshnessTimeUnit {
-        SECOND,
-        MINUTE,
-        HOUR,
-        DAY
-    }
-
-    /** The refresh mode of materialized table. */
-    public enum MaterializedTableRefreshMode {
-        /** The refresh pipeline will be executed in continuous mode. */
-        CONTINUOUS,
-
-        /** The refresh pipeline will be executed in full mode. */
-        FULL,
-
-        /**
-         * The refresh pipeline mode is determined by freshness of materialized table, either {@link
-         * #FULL} or {@link #CONTINUOUS}.
-         */
-        AUTOMATIC
-    }
-
-    /** The refresh status of materialized table. */
-    public enum MaterializedTableRefreshStatus {
-        INITIALIZING,
-        ACTIVATED,
-        SUSPENDED
     }
 
     /** Partition mark done actions. */
