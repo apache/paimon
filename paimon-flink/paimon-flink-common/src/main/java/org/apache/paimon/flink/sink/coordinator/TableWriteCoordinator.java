@@ -35,6 +35,7 @@ import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caff
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -162,10 +163,16 @@ public class TableWriteCoordinator {
         BinaryRow partition = deserializeBinaryRow(request.partition());
         int bucket = request.bucket();
 
-        List<ManifestEntry> entries = scan.withPartitionBucket(partition, bucket).plan().files();
-        List<DataFileMeta> restoreFiles = WriteRestore.extractDataFiles(entries);
         PartitionBucketMapping mapping = singlePartitionBucketMapping(partition);
-        Integer totalBuckets = WriteRestore.extractTotalBuckets(entries, partition, mapping);
+        List<DataFileMeta> restoreFiles = new ArrayList<>();
+        Integer totalBuckets =
+                partition.getFieldCount() > 0 ? mapping.getNumBucketsOverride(partition) : null;
+        if (request.scanDataFileMetas()) {
+            List<ManifestEntry> entries =
+                    scan.withPartitionBucket(partition, bucket).plan().files();
+            WriteRestore.extractDataFiles(entries, restoreFiles);
+            totalBuckets = WriteRestore.extractTotalBuckets(entries, partition, mapping);
+        }
 
         IndexFileMeta dynamicBucketIndex = null;
         if (request.scanDynamicBucketIndex()) {

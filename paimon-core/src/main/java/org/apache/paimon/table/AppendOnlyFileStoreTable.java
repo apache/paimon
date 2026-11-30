@@ -187,7 +187,7 @@ public class AppendOnlyFileStoreTable extends AbstractFileStoreTable {
         return new TableWriteImpl<>(
                 rowType(),
                 writer,
-                rowKeyExtractor,
+                writeType -> rowKeyExtractor,
                 (record, rowKind) -> {
                     Preconditions.checkState(
                             rowKind.isAdd(),

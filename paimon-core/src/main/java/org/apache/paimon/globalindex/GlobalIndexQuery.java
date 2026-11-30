@@ -25,12 +25,14 @@ import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner.IndexMetaFi
 import org.apache.paimon.globalindex.GlobalIndexEvaluator.Evaluation;
 import org.apache.paimon.globalindex.btree.BTreeIndexOptions;
 import org.apache.paimon.globalindex.btree.CompositeBTreePredicate;
+import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexPathFactory;
 import org.apache.paimon.io.DataInputView;
 import org.apache.paimon.io.DataOutputView;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.And;
+import org.apache.paimon.predicate.BBoxIntersects;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.GreaterOrEqual;
@@ -52,6 +54,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -90,6 +93,8 @@ class GlobalIndexQuery {
 
     /** A query's index groups; empty when none overlap this data split. */
     private final List<IndexGroup> groups;
+
+    @Nullable private volatile GroupRangeLookup rangeLookup;
 
     private GlobalIndexQuery(
             @Nullable Predicate predicate,
@@ -136,7 +141,7 @@ class GlobalIndexQuery {
             Map<Integer, List<IndexGroup>> groups,
             Options options) {
         if (predicate instanceof LeafPredicate) {
-            LeafPredicate leaf = (LeafPredicate) predicate;
+            LeafPredicate leaf = GlobalIndexEvaluator.indexLookup((LeafPredicate) predicate);
             Optional<FieldRef> field = leaf.fieldRefOptional();
             if (!field.isPresent()) {
                 return null;
@@ -336,7 +341,9 @@ class GlobalIndexQuery {
         List<IndexGroup> selectedGroups = new ArrayList<>();
         for (IndexGroup group : fieldGroups) {
             // Scalar lookups use independent single-field index definitions.
-            if (group.extraFields.isEmpty()) {
+            if (group.extraFields.isEmpty()
+                    && (!RTreeGlobalIndexerFactory.IDENTIFIER.equals(group.type)
+                            || RTreeGlobalIndexerFactory.canEvaluate(predicate))) {
                 selectedGroups.add(group.selectFiles(predicate));
             }
         }
@@ -410,18 +417,29 @@ class GlobalIndexQuery {
 
     /** Keep original row-ID offsets while removing groups unrelated to this data split. */
     GlobalIndexQuery forRanges(List<Range> ranges) {
-        List<IndexGroup> selected = new ArrayList<>();
-        for (IndexGroup group : groups) {
-            if (ranges.stream()
-                    .anyMatch(
-                            range ->
-                                    Range.intersect(
-                                            group.range.from,
-                                            group.range.to,
-                                            range.from,
-                                            range.to))) {
-                selected.add(group);
+        List<IndexGroup> selected;
+        if (ranges.isEmpty() || groups.isEmpty()) {
+            selected = Collections.emptyList();
+        } else if (groups.size() == 1) {
+            Range group = groups.get(0).range;
+            selected =
+                    ranges.stream()
+                                    .anyMatch(
+                                            range ->
+                                                    Range.intersect(
+                                                            group.from,
+                                                            group.to,
+                                                            range.from,
+                                                            range.to))
+                            ? groups
+                            : Collections.emptyList();
+        } else {
+            GroupRangeLookup lookup = rangeLookup;
+            if (lookup == null) {
+                lookup = new GroupRangeLookup(groups);
+                rangeLookup = lookup;
             }
+            selected = lookup.select(groups, ranges);
         }
         List<GlobalIndexQuery> selectedChildren = new ArrayList<>();
         for (GlobalIndexQuery child : children) {
@@ -429,6 +447,66 @@ class GlobalIndexQuery {
         }
         // Keep children without local groups so readers can retain their uncertain candidates.
         return new GlobalIndexQuery(predicate, union, selectedChildren, selected);
+    }
+
+    /** Range routing keeps the original group order, including overlapping index definitions. */
+    private static final class GroupRangeLookup {
+
+        private final Integer[] ordered;
+        private final long[] maxEnds;
+
+        private GroupRangeLookup(List<IndexGroup> groups) {
+            ordered = new Integer[groups.size()];
+            for (int i = 0; i < groups.size(); i++) {
+                ordered[i] = i;
+            }
+            Arrays.sort(ordered, Comparator.comparingLong(i -> groups.get(i).range.from));
+            maxEnds = new long[ordered.length];
+            long max = Long.MIN_VALUE;
+            for (int i = 0; i < ordered.length; i++) {
+                max = Math.max(max, groups.get(ordered[i]).range.to);
+                maxEnds[i] = max;
+            }
+        }
+
+        private List<IndexGroup> select(List<IndexGroup> groups, List<Range> ranges) {
+            Set<Integer> matches = new HashSet<>();
+            for (Range range : ranges) {
+                for (int i = firstEndingAtOrAfter(range.from); i < ordered.length; i++) {
+                    int groupIndex = ordered[i];
+                    Range group = groups.get(groupIndex).range;
+                    if (group.from > range.to) {
+                        break;
+                    }
+                    if (group.to >= range.from) {
+                        matches.add(groupIndex);
+                    }
+                }
+            }
+            if (matches.isEmpty()) {
+                return Collections.emptyList();
+            }
+            if (matches.size() == groups.size()) {
+                return groups;
+            }
+            List<Integer> selected = new ArrayList<>(matches);
+            Collections.sort(selected);
+            return selected.stream().map(groups::get).collect(Collectors.toList());
+        }
+
+        private int firstEndingAtOrAfter(long rowId) {
+            int low = 0;
+            int high = maxEnds.length;
+            while (low < high) {
+                int mid = (low + high) >>> 1;
+                if (maxEnds[mid] < rowId) {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            return low;
+        }
     }
 
     GlobalIndexResult evaluate(FileIO fileIO, Options options, List<Range> ranges)
@@ -463,6 +541,15 @@ class GlobalIndexQuery {
                                         : result.and(candidates.get());
             }
             return Optional.ofNullable(result);
+        }
+        if (predicate instanceof LeafPredicate
+                && ((LeafPredicate) predicate).function() instanceof BBoxIntersects
+                && new CoreOptions(options).scalarIndexSearchMode()
+                        == CoreOptions.GlobalIndexSearchMode.FAST) {
+            return Optional.of(
+                    evaluateWithCoverage(fileIO, options, ranges)
+                            .map(Evaluation::result)
+                            .orElseGet(GlobalIndexResult::createEmpty));
         }
         if (groups.isEmpty()) {
             return Optional.empty();
@@ -537,11 +624,12 @@ class GlobalIndexQuery {
                 supported = true;
                 continue;
             }
-            GlobalIndexer indexer = GlobalIndexer.create(group.type, group.indexFields(), options);
+            GlobalIndexer indexer =
+                    GlobalIndexer.createForRead(group.type, group.indexFields(), options);
             try (GlobalIndexReader reader =
                     indexer.createReader(
                             meta -> fileIO.newInputStream(meta.filePath()),
-                            group.files,
+                            group.readerFiles(),
                             group.range.count(),
                             splitRows.results().toRangeList(),
                             executor)) {
@@ -786,7 +874,31 @@ class GlobalIndexQuery {
             return "btree".equals(type) && !extraFields.isEmpty();
         }
 
+        private boolean routed() {
+            return !files.isEmpty() && CentroidIndexMeta.isWrapped(files.get(0).metadata());
+        }
+
+        private List<GlobalIndexIOMeta> readerFiles() {
+            if (!routed()) {
+                return files;
+            }
+            List<GlobalIndexIOMeta> decoded = new ArrayList<>(files.size());
+            for (GlobalIndexIOMeta file : files) {
+                decoded.add(
+                        CentroidIndexMeta.file(
+                                file.filePath(),
+                                file.fileSize(),
+                                file.rowCount(),
+                                file.metadata()));
+            }
+            return decoded;
+        }
+
         private IndexGroup selectFiles(Predicate predicate) {
+            // The outer router selects its shards together at read time.
+            if (routed()) {
+                return this;
+            }
             List<GlobalIndexIOMeta> selected =
                     GlobalIndexerFactoryUtils.selectFiles(type, indexFields(), predicate, files);
             // Retain the row range even when metadata proves there are no matching files.

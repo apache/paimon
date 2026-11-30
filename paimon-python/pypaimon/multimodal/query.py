@@ -65,14 +65,17 @@ class ScanQuery:
         self._limit = limit
         return self
 
-    def to_arrow(self):
+    def to_arrow(self, *, blob_parallelism=None):
+        """Collect a scan, optionally limiting per-split BLOB read concurrency."""
         if self._result_factory is not None:
+            if blob_parallelism is not None:
+                raise TypeError("blob_parallelism is only supported on scan(), not search queries.")
             return self._read_global_index_result(self._result_factory(self))
 
         read_builder = self._configured_read_builder()
         scan = read_builder.new_scan()
         plan = scan.plan()
-        return read_builder.new_read().to_arrow(plan.splits())
+        return read_builder.new_read().to_arrow(plan.splits(), blob_parallelism=blob_parallelism)
 
     def to_arrow_batch_reader(self, *, blob_parallelism=None):
         """Stream this scan as Arrow batches without collecting a table."""
@@ -597,7 +600,12 @@ class _PreFilterQuery(ScanQuery):
                     raise ValueError("Score column name conflicts with a projected column: %s" % self._score_column)
                 table = table.append_column(self._score_column, pa.array(scores, type=pa.float64()))
             if self._sort_by_score:
-                order = sorted(range(len(row_ids)), key=lambda i: (-scores[i], row_ids[i]))
+                if isinstance(self, VectorQuery):
+                    from pypaimon.globalindex.vector_search_result import vector_score_order
+
+                    order = sorted(range(len(row_ids)), key=lambda i: vector_score_order((row_ids[i], scores[i])))
+                else:
+                    order = sorted(range(len(row_ids)), key=lambda i: (-scores[i], row_ids[i]))
                 table = table.take(pa.array(order, type=pa.int64()))
         if added_row_id:
             table = table.select([i for i, name in enumerate(table.column_names) if name != SpecialFields.ROW_ID.name])

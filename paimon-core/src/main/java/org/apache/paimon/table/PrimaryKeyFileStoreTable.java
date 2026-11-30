@@ -215,7 +215,7 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
         return new TableWriteImpl<>(
                 rowType(),
                 storeWrite,
-                rowKeyExtractor,
+                writeType -> rowKeyExtractor,
                 (record, rowKind) ->
                         kv.replace(
                                 record.primaryKey(),

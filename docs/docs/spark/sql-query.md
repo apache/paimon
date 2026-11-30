@@ -116,8 +116,9 @@ changing a session option later affects newly created scans.
 In grouped mode, Paimon preserves complete splits and can provide multiple read units for the
 same bucket. Spark may group those units into one task per bucket. When a supported join uses
 `spark.sql.sources.v2.bucketing.partiallyClusteredDistribution.enabled=true`, Spark can use
-multiple tasks for a bucket. This is a join optimization; enabling grouped mode can still reduce
-the parallelism of a plain scan or TopN query.
+multiple tasks for a bucket. This is a join optimization. On Spark 4.1 and earlier, enabling
+grouped mode can still reduce the parallelism of a plain scan or TopN query; since Spark 4.2,
+Spark groups the read units of a bucket only where an operator such as a join requires it.
 
 Grouped mode requires Spark 3.3 or later and a supported fixed-bucket layout. If Spark V2
 bucketing is disabled, or the scan cannot report a supported bucket layout, Paimon uses regular
@@ -244,6 +245,32 @@ filter adjacent to its scan operation so Spark can pass runtime filters to Paimo
 Scans below expressions using `input_file_name()`, `input_file_block_start()`, or
 `input_file_block_length()` are skipped: these functions need the source reader's
 task-local file context, which is not carried through a shuffle.
+
+### TopN with NaN File Statistics
+
+Spark sorts `NaN` above numeric values. In Spark 3.5.9, descending
+`ORDER BY ... LIMIT` can miss `NaN` when the Paimon scan skips a file
+based on a finite maximum recorded for a column that contains `NaN`.
+This can affect older PyPaimon files. It has also been observed in new
+Parquet files written by the PyPaimon native batch writer with
+`pypaimon-rust` 0.5.0.
+
+For an affected snapshot, add `isnan(score)` as the first descending
+sort key. This keeps TopN in Spark and preserves the descending order
+with `NaN` first. Replace the table name and snapshot ID with the ones
+you want to read.
+
+```sql
+SELECT score
+FROM lake.audit.legacy_nan_scores VERSION AS OF 2
+ORDER BY isnan(score) DESC, score DESC
+LIMIT 1;
+```
+
+Use `EXPLAIN EXTENDED` to check for `TakeOrderedAndProject` and verify
+that the Paimon `BatchScan` has no `TopN:` annotation. Spark can select
+candidates per partition before combining them, avoiding an
+`Exchange SinglePartition` over the full input before sorting.
 
 ### Filter Pushdown
 

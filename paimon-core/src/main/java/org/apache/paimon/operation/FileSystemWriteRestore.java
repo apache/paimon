@@ -30,6 +30,7 @@ import org.apache.paimon.utils.SnapshotManager;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
@@ -113,6 +114,23 @@ public class FileSystemWriteRestore implements WriteRestore {
             boolean scanDynamicBucketIndex,
             boolean scanDeleteVectorsIndex,
             boolean scanSourceIndexPayloads) {
+        return restoreFiles(
+                partition,
+                bucket,
+                scanDynamicBucketIndex,
+                scanDeleteVectorsIndex,
+                scanSourceIndexPayloads,
+                true);
+    }
+
+    @Override
+    public RestoreFiles restoreFiles(
+            BinaryRow partition,
+            int bucket,
+            boolean scanDynamicBucketIndex,
+            boolean scanDeleteVectorsIndex,
+            boolean scanSourceIndexPayloads,
+            boolean scanDataFileMetas) {
         // NOTE: don't use snapshotManager.latestSnapshot() here,
         // because we don't want to flood the catalog with high concurrency
         Snapshot snapshot =
@@ -127,11 +145,20 @@ public class FileSystemWriteRestore implements WriteRestore {
         // single bucket. Do not use the job's routing mapping here: it may be stale after a
         // partition rescale.
         PartitionBucketMapping bucketMapping = partitionBucketMapping(snapshot);
-        List<ManifestEntry> entries =
-                scan.withSnapshot(snapshot).withPartitionBucket(partition, bucket).plan().files();
-        List<DataFileMeta> restoreFiles = WriteRestore.extractDataFiles(entries);
-
-        Integer totalBuckets = WriteRestore.extractTotalBuckets(entries, partition, bucketMapping);
+        List<DataFileMeta> restoreFiles = new ArrayList<>();
+        Integer totalBuckets =
+                partition.getFieldCount() > 0
+                        ? bucketMapping.getNumBucketsOverride(partition)
+                        : null;
+        if (scanDataFileMetas) {
+            List<ManifestEntry> entries =
+                    scan.withSnapshot(snapshot)
+                            .withPartitionBucket(partition, bucket)
+                            .plan()
+                            .files();
+            WriteRestore.extractDataFiles(entries, restoreFiles);
+            totalBuckets = WriteRestore.extractTotalBuckets(entries, partition, bucketMapping);
+        }
 
         IndexFileMeta dynamicBucketIndex = null;
         if (scanDynamicBucketIndex) {
