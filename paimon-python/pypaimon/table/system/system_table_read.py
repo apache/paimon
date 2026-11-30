@@ -113,16 +113,13 @@ class SystemTableRead:
             # an internal AttributeError.
             raise NotImplementedError(_PREDICATE_NOT_SUPPORTED)
         has_string_filter = self._validate_filter(predicate) if predicate is not None else False
-        if predicate is not None and not has_string_filter and not predicate_supports_arrow_filter(
-            predicate
-        ):
-            raise NotImplementedError(_PREDICATE_NOT_SUPPORTED)
+        requires_row_filter = has_string_filter or not predicate_supports_arrow_filter(predicate)
 
         if not splits:
             return self._empty_table()
 
         row_predicate = None
-        if has_string_filter:
+        if requires_row_filter:
             predicate_fields = predicate_field_names(predicate)
             filter_fields = [f for f in self.system_table.row_type().fields if f.name in predicate_fields]
             row_predicate = rewrite_predicate_indices(predicate, filter_fields)
