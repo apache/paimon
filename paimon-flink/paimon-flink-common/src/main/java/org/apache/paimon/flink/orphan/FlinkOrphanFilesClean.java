@@ -23,7 +23,6 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.flink.utils.BoundedOneInputOperator;
 import org.apache.paimon.flink.utils.BoundedTwoInputOperator;
-import org.apache.paimon.flink.utils.OpenableProcessFunction;
 import org.apache.paimon.flink.utils.RuntimeContextUtils;
 import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.fs.Path;
@@ -39,6 +38,7 @@ import org.apache.paimon.utils.FileStorePathFactory;
 import org.apache.flink.api.common.BatchShuffleMode;
 import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.api.common.functions.ReduceFunction;
+import org.apache.flink.api.common.typeinfo.TypeHint;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.configuration.Configuration;
@@ -157,44 +157,24 @@ public class FlinkOrphanFilesClean extends OrphanFilesClean {
         SingleOutputStreamOperator<String> usedManifestFiles =
                 env.fromCollection(branches)
                         .name("branch-source")
-                        .process(
-                                new OpenableProcessFunction<String, Tuple2<String, String>>() {
-
-                                    private transient MaintenanceProgress progress;
-
+                        .transform(
+                                "collect-snapshots",
+                                TypeInformation.of(new TypeHint<Tuple2<String, String>>() {}),
+                                new ProgressOperator<String, Tuple2<String, String>>(
+                                        location, "enumerate-snapshots-tags-changelogs") {
                                     @Override
-                                    protected void openFunction() {
-                                        progress =
-                                                new MaintenanceProgress(
-                                                        subtaskProgressContext(),
-                                                        "enumerate-snapshots-tags-changelogs");
-                                    }
-
-                                    @Override
-                                    public void close() throws Exception {
-                                        try {
-                                            if (progress != null) {
-                                                progress.complete();
-                                                progress.close();
-                                            }
-                                        } finally {
-                                            super.close();
-                                        }
-                                    }
-
-                                    @Override
-                                    public void processElement(
-                                            String branch,
-                                            ProcessFunction<String, Tuple2<String, String>>.Context
-                                                    ctx,
-                                            Collector<Tuple2<String, String>> out)
+                                    public void processElement(StreamRecord<String> element)
                                             throws Exception {
+                                        String branch = element.getValue();
                                         long item = progress.startItem("branch=" + branch);
                                         try {
                                             for (Snapshot snapshot :
                                                     safelyGetAllSnapshots(branch)) {
-                                                out.collect(
-                                                        new Tuple2<>(branch, snapshot.toJson()));
+                                                output.collect(
+                                                        new StreamRecord<>(
+                                                                new Tuple2<>(
+                                                                        branch,
+                                                                        snapshot.toJson())));
                                                 progress.add("snapshot_references_emitted", 1);
                                             }
                                             progress.add("branches_processed", 1);
@@ -202,59 +182,28 @@ public class FlinkOrphanFilesClean extends OrphanFilesClean {
                                             progress.finishItem(item);
                                         }
                                     }
-
-                                    private String subtaskProgressContext() {
-                                        return "operation=remove-orphans table="
-                                                + sanitizeUri(location.toUri().toString())
-                                                + " task="
-                                                + RuntimeContextUtils.getTaskNameWithSubtasks(
-                                                        getRuntimeContext())
-                                                + " attempt="
-                                                + RuntimeContextUtils.getAttemptNumber(
-                                                        getRuntimeContext());
-                                    }
                                 })
-                        .name("collect-snapshots")
                         .rebalance()
-                        .process(
-                                new OpenableProcessFunction<Tuple2<String, String>, String>() {
-
-                                    private transient MaintenanceProgress progress;
-
-                                    @Override
-                                    protected void openFunction() {
-                                        progress =
-                                                new MaintenanceProgress(
-                                                        subtaskProgressContext(),
-                                                        "read-snapshot-manifest-lists");
-                                    }
-
-                                    @Override
-                                    public void close() throws Exception {
-                                        try {
-                                            if (progress != null) {
-                                                progress.complete();
-                                                progress.close();
-                                            }
-                                        } finally {
-                                            super.close();
-                                        }
-                                    }
-
+                        .transform(
+                                "collect-manifests",
+                                STRING_TYPE_INFO,
+                                new ProgressOperator<Tuple2<String, String>, String>(
+                                        location, "read-snapshot-manifest-lists") {
                                     @Override
                                     public void processElement(
-                                            Tuple2<String, String> branchAndSnapshot,
-                                            ProcessFunction<Tuple2<String, String>, String>.Context
-                                                    ctx,
-                                            Collector<String> out)
+                                            StreamRecord<Tuple2<String, String>> element)
                                             throws Exception {
+                                        Tuple2<String, String> branchAndSnapshot =
+                                                element.getValue();
                                         String branch = branchAndSnapshot.f0;
                                         Snapshot snapshot = Snapshot.fromJson(branchAndSnapshot.f1);
                                         Consumer<String> manifestConsumer =
                                                 manifest -> {
                                                     Tuple2<String, String> tuple2 =
                                                             new Tuple2<>(branch, manifest);
-                                                    ctx.output(manifestOutputTag, tuple2);
+                                                    output.collect(
+                                                            manifestOutputTag,
+                                                            new StreamRecord<>(tuple2));
                                                 };
                                         long item =
                                                 progress.startItem(
@@ -266,26 +215,16 @@ public class FlinkOrphanFilesClean extends OrphanFilesClean {
                                             collectWithoutDataFile(
                                                     branch,
                                                     snapshot,
-                                                    out::collect,
+                                                    file ->
+                                                            output.collect(
+                                                                    new StreamRecord<>(file)),
                                                     manifestConsumer);
                                             progress.add("snapshots_read", 1);
                                         } finally {
                                             progress.finishItem(item);
                                         }
                                     }
-
-                                    private String subtaskProgressContext() {
-                                        return "operation=remove-orphans table="
-                                                + sanitizeUri(location.toUri().toString())
-                                                + " task="
-                                                + RuntimeContextUtils.getTaskNameWithSubtasks(
-                                                        getRuntimeContext())
-                                                + " attempt="
-                                                + RuntimeContextUtils.getAttemptNumber(
-                                                        getRuntimeContext());
-                                    }
-                                })
-                        .name("collect-manifests");
+                                });
 
         DataStream<String> usedFiles =
                 usedManifestFiles
@@ -402,37 +341,14 @@ public class FlinkOrphanFilesClean extends OrphanFilesClean {
                                 })
                         .name("list-dirs")
                         .forceNonParallel()
-                        .process(
-                                new OpenableProcessFunction<String, Tuple2<String, Long>>() {
-
-                                    private transient MaintenanceProgress progress;
-
+                        .transform(
+                                "collect-candidate-files",
+                                TypeInformation.of(new TypeHint<Tuple2<String, Long>>() {}),
+                                new ProgressOperator<String, Tuple2<String, Long>>(
+                                        location, "list-candidate-files") {
                                     @Override
-                                    protected void openFunction() {
-                                        progress =
-                                                new MaintenanceProgress(
-                                                        subtaskProgressContext(),
-                                                        "list-candidate-files");
-                                    }
-
-                                    @Override
-                                    public void close() throws Exception {
-                                        try {
-                                            if (progress != null) {
-                                                progress.complete();
-                                                progress.close();
-                                            }
-                                        } finally {
-                                            super.close();
-                                        }
-                                    }
-
-                                    @Override
-                                    public void processElement(
-                                            String dir,
-                                            ProcessFunction<String, Tuple2<String, Long>>.Context
-                                                    ctx,
-                                            Collector<Tuple2<String, Long>> out) {
+                                    public void processElement(StreamRecord<String> element) {
+                                        String dir = element.getValue();
                                         Path dirPath = new Path(dir);
                                         long item =
                                                 progress.startItem(
@@ -445,10 +361,12 @@ public class FlinkOrphanFilesClean extends OrphanFilesClean {
                                                 if (!file.isDir()
                                                         && !isManagedBlobPack(file.getPath())
                                                         && oldEnough(file)) {
-                                                    out.collect(
-                                                            Tuple2.of(
-                                                                    file.getPath().toString(),
-                                                                    file.getLen()));
+                                                    output.collect(
+                                                            new StreamRecord<>(
+                                                                    Tuple2.of(
+                                                                            file.getPath()
+                                                                                    .toString(),
+                                                                            file.getLen())));
                                                     progress.add("candidates_emitted", 1);
                                                 }
                                             }
@@ -457,7 +375,9 @@ public class FlinkOrphanFilesClean extends OrphanFilesClean {
                                                     FileStatus dirStatus =
                                                             fileIO.getFileStatus(dirPath);
                                                     if (oldEnough(dirStatus)) {
-                                                        ctx.output(emptyDirOutputTag, dirPath);
+                                                        output.collect(
+                                                                emptyDirOutputTag,
+                                                                new StreamRecord<>(dirPath));
                                                     }
                                                 } catch (IOException e) {
                                                     LOG.warn(
@@ -470,19 +390,7 @@ public class FlinkOrphanFilesClean extends OrphanFilesClean {
                                             progress.finishItem(item);
                                         }
                                     }
-
-                                    private String subtaskProgressContext() {
-                                        return "operation=remove-orphans table="
-                                                + sanitizeUri(location.toUri().toString())
-                                                + " task="
-                                                + RuntimeContextUtils.getTaskNameWithSubtasks(
-                                                        getRuntimeContext())
-                                                + " attempt="
-                                                + RuntimeContextUtils.getAttemptNumber(
-                                                        getRuntimeContext());
-                                    }
-                                })
-                        .name("collect-candidate-files");
+                                });
 
         candidates
                 .getSideOutput(emptyDirOutputTag)
@@ -683,6 +591,50 @@ public class FlinkOrphanFilesClean extends OrphanFilesClean {
         deleted = deleted.union(branchSnapshotDirDeleted);
 
         return deleted;
+    }
+
+    /** Reports END only after bounded input completes; failed attempts close as ABORTED. */
+    abstract static class ProgressOperator<IN, OUT> extends BoundedOneInputOperator<IN, OUT> {
+
+        private final Path tablePath;
+        private final String phase;
+        protected transient MaintenanceProgress progress;
+
+        ProgressOperator(Path tablePath, String phase) {
+            this.tablePath = tablePath;
+            this.phase = phase;
+        }
+
+        @Override
+        public void open() throws Exception {
+            super.open();
+            progress =
+                    new MaintenanceProgress(
+                            "operation=remove-orphans table="
+                                    + sanitizeUri(tablePath.toUri().toString())
+                                    + " task="
+                                    + RuntimeContextUtils.getTaskNameWithSubtasks(
+                                            getRuntimeContext())
+                                    + " attempt="
+                                    + RuntimeContextUtils.getAttemptNumber(getRuntimeContext()),
+                            phase);
+        }
+
+        @Override
+        public void endInput() {
+            progress.complete();
+        }
+
+        @Override
+        public void close() throws Exception {
+            try {
+                if (progress != null) {
+                    progress.close();
+                }
+            } finally {
+                super.close();
+            }
+        }
     }
 
     static void logOrphanCandidate(boolean dryRun, Path tablePath, Path path) {
