@@ -58,6 +58,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -82,6 +83,7 @@ import static org.apache.paimon.CoreOptions.DELETION_VECTORS_ENABLED;
 import static org.apache.paimon.CoreOptions.DELETION_VECTORS_MODIFIABLE;
 import static org.apache.paimon.CoreOptions.IGNORE_DELETE;
 import static org.apache.paimon.CoreOptions.IGNORE_UPDATE_BEFORE;
+import static org.apache.paimon.CoreOptions.SCHEMA_IGNORE_UNCHANGED_COMMIT;
 import static org.apache.paimon.utils.FailingFileIO.retryArtificialException;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -178,61 +180,109 @@ public class SchemaManagerTest {
         assertThat(latest.get().options()).containsEntry("new_k", "new_v");
     }
 
-    @ParameterizedTest(name = "{0}")
+    @ParameterizedTest(name = "{0}, ignore-unchanged-commit = {2}")
     @MethodSource("unchangedSchemaChanges")
-    public void testCommitUnchangedSchema(String name, List<SchemaChange> changes)
+    public void testCommitUnchangedSchema(
+            String name, List<SchemaChange> changes, String ignoreUnchangedCommit)
             throws Exception {
         SchemaManager manager =
                 new FileSystemSchemaManager(LocalFileIO.create(), new Path(tempDir.toString()));
+        if (ignoreUnchangedCommit != null) {
+            schema.options().put(SCHEMA_IGNORE_UNCHANGED_COMMIT.key(), ignoreUnchangedCommit);
+        }
         TableSchema original = manager.createTable(schema);
 
         TableSchema result = manager.commitChanges(changes);
 
-        assertThat(result.id()).isEqualTo(original.id());
-        assertThat(result.timeMillis()).isEqualTo(original.timeMillis());
-        assertThat(result.toString()).isEqualTo(original.toString());
-        assertThat(manager.latest().get().toString()).isEqualTo(original.toString());
-        assertThat(manager.listAllIds()).containsExactly(original.id());
+        if (Boolean.parseBoolean(ignoreUnchangedCommit)) {
+            assertThat(result.id()).isEqualTo(original.id());
+            assertThat(result.timeMillis()).isEqualTo(original.timeMillis());
+            assertThat(result.toString()).isEqualTo(original.toString());
+            assertThat(manager.listAllIds()).containsExactly(original.id());
+        } else {
+            assertThat(result.id()).isEqualTo(original.id() + 1);
+            assertThat(result.toSchema()).isEqualTo(original.toSchema());
+            assertThat(manager.listAllIds()).containsExactlyInAnyOrder(original.id(), result.id());
+        }
+        assertThat(manager.latest().get().toString()).isEqualTo(result.toString());
+    }
+
+    @Test
+    public void testToggleIgnoreUnchangedCommit() throws Exception {
+        SchemaManager manager =
+                new FileSystemSchemaManager(LocalFileIO.create(), new Path(tempDir.toString()));
+        TableSchema original = manager.createTable(schema);
+
+        SchemaChange enable = SchemaChange.setOption(SCHEMA_IGNORE_UNCHANGED_COMMIT.key(), "true");
+        TableSchema enabled = manager.commitChanges(enable);
+        assertThat(enabled.id()).isEqualTo(original.id() + 1);
+        assertThat(manager.commitChanges(enable).id()).isEqualTo(enabled.id());
+
+        TableSchema disabled =
+                manager.commitChanges(
+                        SchemaChange.setOption(SCHEMA_IGNORE_UNCHANGED_COMMIT.key(), "false"));
+        assertThat(disabled.id()).isEqualTo(enabled.id() + 1);
+        TableSchema committed = manager.commitChanges(Collections.emptyList());
+        assertThat(committed.id()).isEqualTo(disabled.id() + 1);
+
+        TableSchema reenabled = manager.commitChanges(enable);
+        assertThat(reenabled.id()).isEqualTo(committed.id() + 1);
+        TableSchema reset =
+                manager.commitChanges(
+                        SchemaChange.removeOption(SCHEMA_IGNORE_UNCHANGED_COMMIT.key()));
+        assertThat(reset.id()).isEqualTo(reenabled.id() + 1);
+        assertThat(reset.options()).doesNotContainKey(SCHEMA_IGNORE_UNCHANGED_COMMIT.key());
+        assertThat(manager.commitChanges(Collections.emptyList()).id()).isEqualTo(reset.id() + 1);
     }
 
     private static Stream<Arguments> unchangedSchemaChanges() {
         return Stream.of(
-                Arguments.of("empty changes", Collections.emptyList()),
-                Arguments.of(
-                        "unchanged option",
-                        Collections.singletonList(SchemaChange.setOption("key", "value"))),
-                Arguments.of(
-                        "absent option",
-                        Collections.singletonList(SchemaChange.removeOption("missing"))),
-                Arguments.of(
-                        "unchanged table comment",
-                        Collections.singletonList(SchemaChange.updateComment(""))),
-                Arguments.of(
-                        "unchanged column comment",
-                        Collections.singletonList(SchemaChange.updateColumnComment("f2", null))),
-                Arguments.of(
-                        "unchanged column type",
-                        Collections.singletonList(
-                                SchemaChange.updateColumnType("f2", new VarCharType()))),
-                Arguments.of(
-                        "unchanged column nullability",
-                        Collections.singletonList(
-                                SchemaChange.updateColumnNullability("f2", true))),
-                Arguments.of(
-                        "unchanged column position",
-                        Collections.singletonList(
-                                SchemaChange.updateColumnPosition(
-                                        SchemaChange.Move.after("f2", "f1")))),
-                Arguments.of(
-                        "added and removed option",
-                        Arrays.asList(
-                                SchemaChange.setOption("temporary", "value"),
-                                SchemaChange.removeOption("temporary"))),
-                Arguments.of(
-                        "reverted column rename",
-                        Arrays.asList(
-                                SchemaChange.renameColumn("f2", "renamed"),
-                                SchemaChange.renameColumn("renamed", "f2"))));
+                        Arguments.of("empty changes", Collections.emptyList()),
+                        Arguments.of(
+                                "unchanged option",
+                                Collections.singletonList(SchemaChange.setOption("key", "value"))),
+                        Arguments.of(
+                                "absent option",
+                                Collections.singletonList(SchemaChange.removeOption("missing"))),
+                        Arguments.of(
+                                "unchanged table comment",
+                                Collections.singletonList(SchemaChange.updateComment(""))),
+                        Arguments.of(
+                                "unchanged column comment",
+                                Collections.singletonList(
+                                        SchemaChange.updateColumnComment("f2", null))),
+                        Arguments.of(
+                                "unchanged column type",
+                                Collections.singletonList(
+                                        SchemaChange.updateColumnType("f2", new VarCharType()))),
+                        Arguments.of(
+                                "unchanged column nullability",
+                                Collections.singletonList(
+                                        SchemaChange.updateColumnNullability("f2", true))),
+                        Arguments.of(
+                                "unchanged column position",
+                                Collections.singletonList(
+                                        SchemaChange.updateColumnPosition(
+                                                SchemaChange.Move.after("f2", "f1")))),
+                        Arguments.of(
+                                "added and removed option",
+                                Arrays.asList(
+                                        SchemaChange.setOption("temporary", "value"),
+                                        SchemaChange.removeOption("temporary"))),
+                        Arguments.of(
+                                "reverted column rename",
+                                Arrays.asList(
+                                        SchemaChange.renameColumn("f2", "renamed"),
+                                        SchemaChange.renameColumn("renamed", "f2"))))
+                .flatMap(
+                        arguments ->
+                                Stream.of(null, "false", "true")
+                                        .map(
+                                                option ->
+                                                        Arguments.of(
+                                                                arguments.get()[0],
+                                                                arguments.get()[1],
+                                                                option)));
     }
 
     @Test
@@ -242,6 +292,7 @@ public class SchemaManagerTest {
         Map<String, String> options = new HashMap<>();
         options.put(CoreOptions.BUCKET.key(), "1");
         options.put(CoreOptions.DISABLE_ALTER_COLUMN_NULL_TO_NOT_NULL.key(), "false");
+        options.put(SCHEMA_IGNORE_UNCHANGED_COMMIT.key(), "true");
         // Legacy clients could persist nullable primary keys without primary-key.nullable.
         TableSchema original =
                 new TableSchema(
@@ -270,6 +321,7 @@ public class SchemaManagerTest {
     public void testCommitUnchangedOptionOnNonEmptyTable() throws Exception {
         Path tableRoot = new Path(tempDir.toString());
         SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), tableRoot);
+        schema.options().put(SCHEMA_IGNORE_UNCHANGED_COMMIT.key(), "true");
         TableSchema original = manager.createTable(schema);
         FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), tableRoot);
         String commitUser = UUID.randomUUID().toString();
@@ -291,6 +343,7 @@ public class SchemaManagerTest {
         LocalFileIO fileIO = LocalFileIO.create();
         Path tableRoot = new Path(tempDir.toString());
         SchemaManager manager = new FileSystemSchemaManager(fileIO, tableRoot);
+        schema.options().put(SCHEMA_IGNORE_UNCHANGED_COMMIT.key(), "true");
         TableSchema original = manager.createTable(schema);
         FileStoreTable table = FileStoreTableFactory.create(fileIO, tableRoot);
         String branchName = "read_branch";
@@ -318,6 +371,7 @@ public class SchemaManagerTest {
     public void testCommitChangedSchemaWithUnchangedChanges() throws Exception {
         SchemaManager manager =
                 new FileSystemSchemaManager(LocalFileIO.create(), new Path(tempDir.toString()));
+        schema.options().put(SCHEMA_IGNORE_UNCHANGED_COMMIT.key(), "true");
         TableSchema original = manager.createTable(schema);
         List<SchemaChange> changes =
                 Arrays.asList(
@@ -330,24 +384,35 @@ public class SchemaManagerTest {
         assertThat(updated.id()).isEqualTo(original.id() + 1);
         assertThat(updated.options()).containsEntry("new_k", "new_v");
         assertThat(updated.comment()).isEqualTo("updated comment");
-        assertThat(manager.commitChanges(changes).toString()).isEqualTo(updated.toString());
+        TableSchema unchanged = manager.commitChanges(changes);
+        assertThat(unchanged).isEqualTo(updated);
+        assertThat(unchanged.id()).isEqualTo(updated.id());
+        assertThat(unchanged.timeMillis()).isEqualTo(updated.timeMillis());
         assertThat(manager.listAllIds()).containsExactlyInAnyOrder(original.id(), updated.id());
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    public void testCommitChangesAfterConcurrentCommit(boolean allowSchemaReuse) throws Exception {
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    public void testCommitChangesAfterConcurrentCommit(
+            boolean ignoreUnchangedCommit, boolean allowSchemaReuse) throws Exception {
         Path tableRoot = new Path(tempDir.toString());
         FileSystemSchemaManager otherManager =
                 new FileSystemSchemaManager(LocalFileIO.create(), tableRoot);
+        schema.options()
+                .put(SCHEMA_IGNORE_UNCHANGED_COMMIT.key(), Boolean.toString(ignoreUnchangedCommit));
         TableSchema original = otherManager.createTable(schema);
         SchemaChange change = SchemaChange.setOption("key", "changed");
         FileSystemSchemaManager manager =
                 new FileSystemSchemaManager(LocalFileIO.create(), tableRoot) {
+                    private boolean firstCommit = true;
+
                     @Override
                     public boolean commit(TableSchema newSchema) throws Exception {
                         // Another writer commits the requested change before our atomic write.
-                        otherManager.commitChanges(change);
+                        if (firstCommit) {
+                            firstCommit = false;
+                            otherManager.commitChanges(change);
+                        }
                         return super.commit(newSchema);
                     }
                 };
@@ -355,11 +420,12 @@ public class SchemaManagerTest {
         TableSchema result =
                 manager.commitChanges(Collections.singletonList(change), allowSchemaReuse);
 
-        assertThat(result.id()).isEqualTo(original.id() + (allowSchemaReuse ? 1 : 2));
+        boolean reuse = ignoreUnchangedCommit && allowSchemaReuse;
+        assertThat(result.id()).isEqualTo(original.id() + (reuse ? 1 : 2));
         assertThat(result.options()).containsEntry("key", "changed");
         assertThat(result.toString()).isEqualTo(otherManager.latest().get().toString());
         assertThat(manager.listAllIds())
-                .hasSize(allowSchemaReuse ? 2 : 3)
+                .hasSize(reuse ? 2 : 3)
                 .contains(original.id(), original.id() + 1);
     }
 
@@ -374,6 +440,7 @@ public class SchemaManagerTest {
                                 .column("payload", DataTypes.INT())
                                 .primaryKey("id")
                                 .option("key", "value")
+                                .option(SCHEMA_IGNORE_UNCHANGED_COMMIT.key(), "true")
                                 .build());
 
         TableSchema typeChanged =
@@ -396,6 +463,7 @@ public class SchemaManagerTest {
     public void testCommitFieldIdAllocation() throws Exception {
         SchemaManager manager =
                 new FileSystemSchemaManager(LocalFileIO.create(), new Path(tempDir.toString()));
+        schema.options().put(SCHEMA_IGNORE_UNCHANGED_COMMIT.key(), "true");
         TableSchema original = manager.createTable(schema);
 
         TableSchema updated =
@@ -416,6 +484,7 @@ public class SchemaManagerTest {
         TableSchema original = TableSchema.create(0, schema);
         Map<String, String> options = new HashMap<>(original.options());
         options.put(CoreOptions.FILE_FORMAT.key(), "parquet");
+        options.put(SCHEMA_IGNORE_UNCHANGED_COMMIT.key(), "true");
         TableSchema legacy =
                 new TableSchema(
                         TableSchema.CURRENT_VERSION - 1,

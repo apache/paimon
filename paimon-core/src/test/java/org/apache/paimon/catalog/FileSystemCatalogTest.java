@@ -42,6 +42,7 @@ import org.apache.paimon.shade.guava30.com.google.common.collect.Lists;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -266,9 +267,10 @@ public class FileSystemCatalogTest extends CatalogTestBase {
                 .containsExactlyInAnyOrder(tuple(1, 10, 100), tuple(2, 20, 200));
     }
 
-    @ParameterizedTest(name = "unchanged = {0}")
-    @ValueSource(booleans = {false, true})
-    public void testAlterTableValidatesHistoricalIcebergTypes(boolean unchanged) throws Exception {
+    @ParameterizedTest(name = "unchanged = {0}, ignore-unchanged-commit = {1}")
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    public void testAlterTableValidatesHistoricalIcebergTypes(
+            boolean unchanged, boolean ignoreUnchangedCommit) throws Exception {
         catalog.createDatabase("test_db", false);
         Identifier identifier = Identifier.create("test_db", "legacy_iceberg_table");
         catalog.createTable(
@@ -278,6 +280,9 @@ public class FileSystemCatalogTest extends CatalogTestBase {
                         .column("payload", DataTypes.VECTOR(4, DataTypes.FLOAT()))
                         .option(CoreOptions.BUCKET.key(), "-1")
                         .option(CoreOptions.FILE_FORMAT.key(), "parquet")
+                        .option(
+                                CoreOptions.SCHEMA_IGNORE_UNCHANGED_COMMIT.key(),
+                                Boolean.toString(ignoreUnchangedCommit))
                         .build(),
                 false);
         Path tablePath =

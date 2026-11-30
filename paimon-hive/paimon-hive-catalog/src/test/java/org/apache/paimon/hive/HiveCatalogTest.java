@@ -325,7 +325,11 @@ public class HiveCatalogTest extends CatalogTestBase {
         catalog.createDatabase(databaseName, false);
         catalog.createTable(
                 identifier,
-                Schema.newBuilder().column("id", DataTypes.INT()).option("key", "value").build(),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option("key", "value")
+                        .option(CoreOptions.SCHEMA_IGNORE_UNCHANGED_COMMIT.key(), "true")
+                        .build(),
                 false);
         FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
         SchemaManager schemaManager = table.schemaManager();
@@ -374,14 +378,21 @@ public class HiveCatalogTest extends CatalogTestBase {
                 .isEqualTo(original.toString());
     }
 
-    @ParameterizedTest(name = "main branch = {0}")
-    @ValueSource(booleans = {true, false})
-    public void testUnchangedAlterSchemaReuse(boolean mainBranch) throws Exception {
+    @ParameterizedTest(name = "main branch = {0}, ignore-unchanged-commit = {1}")
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    public void testUnchangedAlterSchemaReuse(boolean mainBranch, boolean ignoreUnchangedCommit)
+            throws Exception {
         Identifier identifier = Identifier.create("test_db", "new_table");
         catalog.createDatabase(identifier.getDatabaseName(), false);
         catalog.createTable(
                 identifier,
-                Schema.newBuilder().column("id", DataTypes.INT()).option("key", "value").build(),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option("key", "value")
+                        .option(
+                                CoreOptions.SCHEMA_IGNORE_UNCHANGED_COMMIT.key(),
+                                Boolean.toString(ignoreUnchangedCommit))
+                        .build(),
                 false);
         if (!mainBranch) {
             ((FileStoreTable) catalog.getTable(identifier)).createBranch("dev");
@@ -395,10 +406,11 @@ public class HiveCatalogTest extends CatalogTestBase {
         catalog.alterTable(identifier, SchemaChange.setOption("key", "value"), false);
 
         TableSchema result = schemaManager.latest().get();
-        assertThat(result.id()).isEqualTo(original.id() + (mainBranch ? 1 : 0));
+        boolean reuse = ignoreUnchangedCommit && !mainBranch;
+        assertThat(result.id()).isEqualTo(original.id() + (reuse ? 0 : 1));
         assertThat(result.fields()).isEqualTo(original.fields());
         assertThat(result.options()).isEqualTo(original.options());
-        assertThat(schemaManager.listAllIds()).hasSize(mainBranch ? 2 : 1);
+        assertThat(schemaManager.listAllIds()).hasSize(reuse ? 1 : 2);
     }
 
     @Test

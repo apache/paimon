@@ -24,6 +24,7 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.SchemaModification;
 import org.apache.paimon.types.RowType;
@@ -206,7 +207,8 @@ public class FileSystemSchemaManager implements SchemaManager {
     }
 
     /**
-     * Update {@link SchemaChange}s, optionally reusing the latest schema if it is unchanged.
+     * Update {@link SchemaChange}s, optionally reusing the latest schema if it is unchanged and
+     * {@link CoreOptions#SCHEMA_IGNORE_UNCHANGED_COMMIT} is enabled.
      *
      * @param allowSchemaReuse whether an unchanged result can reuse the latest schema version.
      *     Callers that may roll back their schema commit must disable reuse so that each ALTER has
@@ -237,6 +239,8 @@ public class FileSystemSchemaManager implements SchemaManager {
                             oldTableSchema, changes, hasSnapshots, lazyIdentifier);
             // Ignore the revision ID and timestamp without normalizing the persisted content.
             if (allowSchemaReuse
+                    && Options.fromMap(newTableSchema.options())
+                            .get(CoreOptions.SCHEMA_IGNORE_UNCHANGED_COMMIT)
                     && oldTableSchema.version() == newTableSchema.version()
                     && oldTableSchema.highestFieldId() == newTableSchema.highestFieldId()
                     && oldTableSchema.fields().equals(newTableSchema.fields())

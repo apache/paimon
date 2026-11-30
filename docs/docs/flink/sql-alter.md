@@ -45,6 +45,17 @@ ALTER TABLE my_table SET (
 );
 ```
 
+By default, an ALTER creates a new schema revision even when the resulting schema is unchanged.
+Set `schema.ignore-unchanged-commit` to `true` to reuse the existing revision in that case:
+
+```sql
+ALTER TABLE my_table SET (
+    'schema.ignore-unchanged-commit' = 'true'
+);
+```
+
+Validation still runs. Hive catalog ALTERs on the main branch always create a new revision.
+
 ## Removing Table Properties
 
 The following SQL removes `write-buffer-size` table property.

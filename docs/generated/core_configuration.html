@@ -1729,6 +1729,12 @@ For an internal format table in a REST catalog, it also makes the catalog own th
             <td>Optional watermark used in case of "from-snapshot" scan mode. If there is no snapshot later than this watermark, will throw an exceptions.</td>
         </tr>
         <tr>
+            <td><h5>schema.ignore-unchanged-commit</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Whether to skip creating a new schema revision when an ALTER leaves the table schema unchanged. Validation is still performed. Hive catalog ALTERs on the main branch always create a new revision.</td>
+        </tr>
+        <tr>
             <td><h5>sequence.field</h5></td>
             <td style="word-wrap: break-word;">(none)</td>
             <td>String</td>
