@@ -58,4 +58,24 @@ class DataEvolutionIncrementalDiffStatsTest extends PaimonSparkTestBase {
       }
     }
   }
+
+  test("DE deletion-only DIFF has no files to read with the full scan guard enabled") {
+    withTable("t_diff_delete") {
+      sql("""CREATE TABLE t_diff_delete (id INT, p INT) PARTITIONED BY (p)
+            |TBLPROPERTIES ('bucket'='-1','row-tracking.enabled'='true',
+            |'data-evolution.enabled'='true','write-only'='true',
+            |'deletion-vectors.enabled'='true','file.format'='parquet',
+            |'metadata.stats-mode'='full')""".stripMargin)
+      sql("INSERT INTO t_diff_delete VALUES (1, 1), (2, 1), (3, 2), (4, 2)")
+      sql("DELETE FROM t_diff_delete WHERE id = 1")
+
+      withSparkSQLConf("spark.paimon.read.allow.fullScan" -> "false") {
+        val diff = spark.read
+          .option("incremental-between", "1,2")
+          .option("incremental-between-scan-mode", "diff")
+          .table("t_diff_delete")
+        assert(diff.where("id = 999").collect().isEmpty)
+      }
+    }
+  }
 }

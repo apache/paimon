@@ -191,9 +191,11 @@ abstract class PaimonBaseScan(table: InnerTable)
     paimonMetricsRegistry.buildSparkScanMetrics()
   }
 
-  final protected def ensureNoFullScan(): Unit = ensureNoFullScan(0L)
+  final protected def ensureNoFullScan(): Unit = ensureNoFullScan(0L, inputSplits.nonEmpty)
 
-  final private[spark] def ensureNoFullScan(externallyReadFiles: Long): Unit = {
+  final private[spark] def ensureNoFullScan(
+      externallyReadFiles: Long,
+      hasDataSplits: => Boolean = true): Unit = {
     if (OptionUtils.readAllowFullScan()) {
       return
     }
@@ -203,7 +205,7 @@ abstract class PaimonBaseScan(table: InnerTable)
         val skippedFiles = paimonMetricsRegistry.buildSparkScanMetrics().collectFirst {
           case m: PaimonSkippedTableFilesTaskMetric => m.value
         }
-        if (skippedFiles.exists(_ <= externallyReadFiles)) {
+        if (skippedFiles.exists(_ <= externallyReadFiles) && hasDataSplits) {
           throw new RuntimeException("Full scan is not supported.")
         }
       case _ =>

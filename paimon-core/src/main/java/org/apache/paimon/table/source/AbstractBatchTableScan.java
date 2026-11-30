@@ -34,6 +34,7 @@ import org.apache.paimon.table.source.snapshot.ReadPlanStartingScanner;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.table.source.snapshot.StartingScanner;
 import org.apache.paimon.table.source.snapshot.StartingScanner.ScannedResult;
+import org.apache.paimon.table.source.snapshot.StaticFromSnapshotStartingScanner;
 import org.apache.paimon.tag.BatchReadTagCreator;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.utils.SnapshotManager;
@@ -184,9 +185,13 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
                 listPartitionEntries(), schema.logicalPartitionType(), num, partitionFieldCount);
     }
 
-    /** Whether the resolved starting scanner compares two complete snapshots. */
+    /** Whether the resolved starting scanner implements an incremental DIFF. */
     public boolean usesSnapshotDiff() {
-        return startingScanner() instanceof IncrementalDiffStartingScanner;
+        StartingScanner scanner = startingScanner();
+        return scanner instanceof IncrementalDiffStartingScanner
+                // A timestamp DIFF starting before snapshot 1 reads the end snapshot directly.
+                || (scanner instanceof StaticFromSnapshotStartingScanner
+                        && options().startupMode() == CoreOptions.StartupMode.INCREMENTAL);
     }
 
     private StartingScanner startingScanner() {

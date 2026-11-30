@@ -564,6 +564,36 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
     }
 
     @Test
+    void testInitialTimestampDiffRejectsUnboundExternalIndexResults() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(100, "a", "old"));
+        long firstCommit = table.snapshotManager().snapshot(1).timeMillis();
+        write(table, row(200, "b", "new"));
+
+        Map<String, String> options = new HashMap<>();
+        options.put("incremental-between-timestamp", (firstCommit - 1) + "," + firstCommit);
+        options.put("incremental-between-scan-mode", "diff");
+        FileStoreTable historical = table.copy(options);
+        assertThat(collect(historical.newReadBuilder())).containsExactly(row(100, "a", "old"));
+        assertThat(
+                        collect(
+                                historical
+                                        .newReadBuilder()
+                                        .withRowRanges(Collections.singletonList(new Range(0, 0)))))
+                .containsExactly(row(100, "a", "old"));
+        assertThatThrownBy(
+                        () ->
+                                historical
+                                        .newReadBuilder()
+                                        .newScan()
+                                        .withGlobalIndexResult(
+                                                GlobalIndexResult.fromRange(new Range(1, 1)))
+                                        .plan())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("incremental DIFF");
+    }
+
+    @Test
     void testPureDeletionAndEmptyDiffDoNotReturnOldRows() throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "a", "old"));
