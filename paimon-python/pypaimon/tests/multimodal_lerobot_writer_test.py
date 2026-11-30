@@ -33,6 +33,7 @@ from pypaimon.multimodal.lerobot import PaimonLeRobotWriter
 from pypaimon.multimodal.lerobot.metadata import _append_arrow
 from pypaimon.multimodal.lerobot.writer import _read_arrow
 from pypaimon.multimodal.table import _target_schema
+from pypaimon.write import table_commit as table_commit_module
 
 try:
     from PIL import Image
@@ -89,6 +90,8 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
         features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
         get_table = self.connection.catalog.get_table
         native_companion_calls = []
+        companion_commits = []
+        prepare_native_commit = table_commit_module.prepare_native_commit
 
         def mock_oss_companions(identifier):
             table = get_table(identifier)
@@ -109,10 +112,21 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
                 return native
             return None
 
+        def fail_native_companion_commit(owner, messages, *, batch=False):
+            if (owner.table.identifier.get_object_name().endswith(
+                    ("_episodes", "_datasets"))
+                    and any(not message.is_empty() for message in messages)):
+                companion_commits.append(owner.table.identifier)
+                if owner.table.options.native_commit_enabled():
+                    raise ValueError("Jindo write is not supported")
+            return prepare_native_commit(owner, messages, batch=batch)
+
         with patch.object(self.connection.catalog, "get_table",
                           side_effect=mock_oss_companions), patch(
                 "pypaimon.execution.native.write.native_write.create_native_write",
-                side_effect=fail_native_companion_write):
+                side_effect=fail_native_companion_write), patch(
+                "pypaimon.write.table_commit.prepare_native_commit",
+                side_effect=fail_native_companion_commit):
             for value in (1.0, 2.0):
                 writer = PaimonLeRobotWriter(
                     self.connection, "reopened_writers", fps=10, features=features)
@@ -124,6 +138,7 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
                 writer.finalize()
 
         self.assertEqual([], native_companion_calls)
+        self.assertEqual(4, len(companion_commits))
         self.assertEqual(2, len(_catalog_rows(
             self.connection, "reopened_writers_episodes")))
 
