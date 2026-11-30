@@ -212,6 +212,11 @@ by dedicated compaction in the same batch. Output files may therefore exceed
 `target-file-size`. If these ranges prevent any split, a single large file is
 left unchanged. Multiple normal files can still merge when their count reaches
 `compaction.min.file-num` or their combined weighted size exceeds `target-file-size`.
+With splitting enabled, a merge of distinct normal ranges without overlapping
+column versions must reduce the file count. The planner estimates each output size
+from the input file sizes and skips the merge if an output is estimated to exceed
+the large-file split threshold. A single large normal file is rewritten only when
+the planner finds a split point.
 
 ### Materialize Deletion Vectors
 

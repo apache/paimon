@@ -237,6 +237,11 @@ public class DataEvolutionNormalCompactTask extends DataEvolutionCompactTask {
 
     @VisibleForTesting
     List<Range> planOutputRanges(long targetFileSize) {
+        return planOutputRanges(targetFileSize, Integer.MAX_VALUE);
+    }
+
+    /** Plans up to the requested number of ranges for a coordinator's rewrite check. */
+    List<Range> planOutputRanges(long targetFileSize, int rangeLimit) {
         Range inputRange = checkContiguousRowRange(compactBefore);
         double inputSize = compactBefore.stream().mapToDouble(DataFileMeta::fileSize).sum();
         long targetRows = Math.max(1L, (long) (inputRange.count() * (targetFileSize / inputSize)));
@@ -257,7 +262,7 @@ public class DataEvolutionNormalCompactTask extends DataEvolutionCompactTask {
                     end <= inputRange.to,
                     "Dedicated range must be contained in the normal compaction range.");
             result.add(new Range(start, end));
-            if (end == inputRange.to) {
+            if (end == inputRange.to || result.size() == rangeLimit) {
                 return result;
             }
             start = end + 1;

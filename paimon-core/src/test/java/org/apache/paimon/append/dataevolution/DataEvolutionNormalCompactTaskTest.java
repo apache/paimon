@@ -174,6 +174,227 @@ public class DataEvolutionNormalCompactTaskTest extends TableTestBase {
                 .isEmpty();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSizeTriggerSkipsUnchangedOutputRanges(boolean incremental) throws Exception {
+        FileStoreTable table = writeSingleRowAvroFiles(2);
+        List<DataFileMeta> inputs =
+                table.store().newScan().plan().files().stream()
+                        .map(ManifestEntry::file)
+                        .collect(Collectors.toList());
+        assertThat(inputs).hasSize(2);
+        long totalFileSize = inputs.stream().mapToLong(DataFileMeta::fileSize).sum();
+        long targetSize = totalFileSize * 3 / 4;
+        // The combined size triggers compaction, but the planned output ranges remain one row each.
+        assertThat(inputs)
+                .extracting(DataFileMeta::nonNullRowIdRange)
+                .containsExactly(new Range(0, 0), new Range(1, 1));
+        assertThat(totalFileSize).isGreaterThan(targetSize);
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.TARGET_FILE_SIZE.key(), targetSize + " b");
+        options.put(CoreOptions.SOURCE_SPLIT_OPEN_FILE_COST.key(), "1 b");
+        options.put(CoreOptions.COMPACTION_MIN_FILE_NUM.key(), "5");
+        options.put(CoreOptions.DATA_EVOLUTION_COMPACTION_LARGE_FILE_RATIO.key(), "2.0");
+        options.put(CoreOptions.DATA_EVOLUTION_COMPACTION_SPLIT_LARGE_FILES.key(), "true");
+        options.put(
+                CoreOptions.DATA_EVOLUTION_COMPACTION_INCREMENTAL_ENABLED.key(),
+                String.valueOf(incremental));
+        table = table.copy(options);
+        long snapshotId = table.snapshotManager().latestSnapshotId();
+        for (int invocation = 0; invocation < 3; invocation++) {
+            assertThat(
+                            new DataEvolutionCompactCoordinator(
+                                            table,
+                                            false,
+                                            false,
+                                            table.snapshotManager().latestSnapshot())
+                                    .plan())
+                    .isEmpty();
+            assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSizeTriggerStopsAcrossIndependentInvocations(boolean incremental)
+            throws Exception {
+        FileStoreTable table = writeSingleRowAvroFiles(3);
+        List<DataFileMeta> inputs =
+                table.store().newScan().plan().files().stream()
+                        .map(ManifestEntry::file)
+                        .collect(Collectors.toList());
+        assertThat(inputs).hasSize(3);
+        long targetSize = inputs.stream().mapToLong(DataFileMeta::fileSize).sum() * 2 / 3;
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.TARGET_FILE_SIZE.key(), targetSize + " b");
+        options.put(CoreOptions.SOURCE_SPLIT_OPEN_FILE_COST.key(), "1 b");
+        options.put(CoreOptions.COMPACTION_MIN_FILE_NUM.key(), "5");
+        options.put(CoreOptions.DATA_EVOLUTION_COMPACTION_SPLIT_LARGE_FILES.key(), "true");
+        options.put(
+                CoreOptions.DATA_EVOLUTION_COMPACTION_INCREMENTAL_ENABLED.key(),
+                String.valueOf(incremental));
+        table = table.copy(options);
+        Snapshot snapshot = table.snapshotManager().latestSnapshot();
+        List<DataEvolutionCompactTask> tasks =
+                new DataEvolutionCompactCoordinator(table, false, false, snapshot).plan();
+        assertThat(tasks).hasSize(1);
+        DataEvolutionCompactTask task = tasks.get(0);
+        List<CommitMessage> messages = new ArrayList<>();
+        messages.add(task.doCompact(table, "size-trigger-independent-invocations"));
+        assertThat(task.compactAfter())
+                .extracting(DataFileMeta::nonNullRowIdRange)
+                .containsExactly(new Range(0, 1), new Range(2, 2));
+        assertThat(task.compactAfter().stream().mapToLong(DataFileMeta::fileSize).sum())
+                .isGreaterThan(targetSize);
+        messages.addAll(
+                new DataEvolutionCompactionCommitPreparation(table, snapshot).prepare(messages));
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(messages);
+        }
+        long snapshotId = table.snapshotManager().latestSnapshotId();
+        for (int invocation = 0; invocation < 3; invocation++) {
+            // A new invocation must stop without carrying over completedNormalFiles.
+            assertThat(
+                            new DataEvolutionCompactCoordinator(
+                                            table,
+                                            false,
+                                            false,
+                                            table.snapshotManager().latestSnapshot())
+                                    .plan())
+                    .isEmpty();
+            assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId);
+        }
+
+        List<DataField> readFields = new ArrayList<>(table.rowType().getFields());
+        readFields.add(SpecialFields.ROW_ID);
+        ReadBuilder readBuilder = table.newReadBuilder().withReadType(new RowType(readFields));
+        List<Integer> ids = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                readBuilder.newRead().createReader(readBuilder.newScan().plan())) {
+            reader.forEachRemaining(
+                    row -> {
+                        ids.add(row.getInt(0));
+                        assertThat(row.getLong(1)).isEqualTo(row.getInt(0));
+                    });
+        }
+        assertThat(ids).containsExactlyInAnyOrder(0, 1, 2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSizeTriggeredMergeDoesNotSplitItsOutput(boolean incremental) throws Exception {
+        // Open-file cost makes the first two files eligible to merge. With the third file,
+        // the resulting bin's physical size would next favor splitting into three files.
+        FileStoreTable table =
+                writeAvroFilesWithPayloads(new int[] {676}, new int[] {405}, new int[] {1115});
+        compactAndCheckNextPlan(table, 1639, 809, "2.0", incremental, new Range(0, 1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testLargeFileSplitDoesNotMergeItsOutput(boolean incremental) throws Exception {
+        // The larger two-row file needs to split. Combining its output with the smaller
+        // file in the next bin would estimate two rows per file and recreate that large file.
+        FileStoreTable table =
+                writeAvroFilesWithPayloads(new int[] {240, 840}, new int[] {1200, 2760});
+        compactAndCheckNextPlan(
+                table, 3480, 1, "1.0", incremental, new Range(2, 2), new Range(3, 3));
+    }
+
+    private FileStoreTable writeAvroFilesWithPayloads(int[]... payloadLengthsByFile)
+            throws Exception {
+        catalog.createTable(
+                identifier(),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("payload", DataTypes.BYTES())
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.FILE_FORMAT.key(), "avro")
+                        .option("avro.codec", "null")
+                        .build(),
+                false);
+        FileStoreTable table = getTableDefault();
+        int id = 0;
+        for (int[] payloadLengths : payloadLengthsByFile) {
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite();
+                    BatchTableCommit commit = builder.newCommit()) {
+                for (int length : payloadLengths) {
+                    write.write(GenericRow.of(id++, new byte[length]));
+                }
+                commit.commit(write.prepareCommit());
+            }
+        }
+        return table;
+    }
+
+    private void compactAndCheckNextPlan(
+            FileStoreTable table,
+            long targetSize,
+            long openFileCost,
+            String largeFileRatio,
+            boolean incremental,
+            Range... expectedOutputRanges)
+            throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.TARGET_FILE_SIZE.key(), targetSize + " b");
+        options.put(CoreOptions.SOURCE_SPLIT_OPEN_FILE_COST.key(), openFileCost + " b");
+        options.put(CoreOptions.COMPACTION_MIN_FILE_NUM.key(), "5");
+        options.put(CoreOptions.DATA_EVOLUTION_COMPACTION_SPLIT_LARGE_FILES.key(), "true");
+        options.put(CoreOptions.DATA_EVOLUTION_COMPACTION_LARGE_FILE_RATIO.key(), largeFileRatio);
+        options.put(
+                CoreOptions.DATA_EVOLUTION_COMPACTION_INCREMENTAL_ENABLED.key(),
+                String.valueOf(incremental));
+        FileStoreTable compactTable = table.copy(options);
+        Snapshot snapshot = compactTable.snapshotManager().latestSnapshot();
+        List<DataEvolutionCompactTask> tasks =
+                new DataEvolutionCompactCoordinator(compactTable, false, false, snapshot).plan();
+        assertThat(tasks).hasSize(1);
+        DataEvolutionCompactTask task = tasks.get(0);
+        List<CommitMessage> messages = new ArrayList<>();
+        messages.add(task.doCompact(compactTable, "avro-size-trigger"));
+        assertThat(task.compactAfter())
+                .extracting(DataFileMeta::nonNullRowIdRange)
+                .containsExactly(expectedOutputRanges);
+        messages.addAll(
+                new DataEvolutionCompactionCommitPreparation(compactTable, snapshot)
+                        .prepare(messages));
+        try (BatchTableCommit commit = compactTable.newBatchWriteBuilder().newCommit()) {
+            commit.commit(messages);
+        }
+
+        Snapshot compactedSnapshot = compactTable.snapshotManager().latestSnapshot();
+        assertThat(compactedSnapshot.id()).isGreaterThan(snapshot.id());
+        assertThat(
+                        new DataEvolutionCompactCoordinator(
+                                        compactTable, false, false, compactedSnapshot)
+                                .plan())
+                .isEmpty();
+    }
+
+    private FileStoreTable writeSingleRowAvroFiles(int fileCount) throws Exception {
+        catalog.createTable(
+                identifier(),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.FILE_FORMAT.key(), "avro")
+                        .build(),
+                false);
+        FileStoreTable table = getTableDefault();
+        for (int id = 0; id < fileCount; id++) {
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite();
+                    BatchTableCommit commit = builder.newCommit()) {
+                write.write(GenericRow.of(id));
+                commit.commit(write.prepareCommit());
+            }
+        }
+        return table;
+    }
+
     @Test
     public void testPropagateWriteColsSequencesAcrossCompactions() throws Exception {
         write();
