@@ -221,9 +221,6 @@ public final class DataEvolutionMaterializedTableRefresh {
                     RowIdAlignedMaterialization.plan(
                             input, inputType, head, target, base, changes.orElse(null));
             try (TableCommitImpl commit = newCommit(commitUser, aligned.overwrite)) {
-                if (aligned.overwrite) {
-                    commit.replaceRowIdsOnOverwrite();
-                }
                 List<CommitMessage> messages = new ArrayList<>();
                 try {
                     aligned.prepare(target, base, commitUser, projection, messages);

@@ -164,12 +164,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     private enum RowIdCheck {
         DEFAULT,
         MATERIALIZE_DV,
-        RANGE_SORT,
-        REPLACE_ON_OVERWRITE;
-
-        boolean checkRewriteCompaction() {
-            return this == MATERIALIZE_DV || this == RANGE_SORT;
-        }
+        RANGE_SORT
     }
 
     private final SnapshotCommit snapshotCommit;
@@ -319,11 +314,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     }
 
     @Override
-    public FileStoreCommit replaceRowIdsOnOverwrite() {
-        checkArgument(
-                options.dataEvolutionEnabled(), "Row ID replacement requires Data Evolution.");
-        rowIdCheck = RowIdCheck.REPLACE_ON_OVERWRITE;
-        return this;
+    public void setMaterializedTableRefresh(boolean enabled) {
+        conflictDetection.setMaterializedTableRefresh(enabled);
     }
 
     @Override
@@ -417,7 +409,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     || !changes.appendChangelog.isEmpty()
                     || !changes.appendIndexFiles.isEmpty()) {
                 CommitKind commitKind = CommitKind.APPEND;
-                if (appendCommitCheckConflict) {
+                if (appendCommitCheckConflict
+                        || conflictDetection.shouldCheckAppendFiles(appendSimpleEntries)) {
                     checkAppendFiles = true;
                 }
 
@@ -969,7 +962,6 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     snapshotId);
             checkFromSnapshot = snapshotId;
         }
-        boolean checkRewriteCompaction = rowIdCheck.checkRewriteCompaction();
         String rewrite = rowIdCheck == RowIdCheck.RANGE_SORT ? "range-sort" : "materialize-DV";
         if (checkFromSnapshot != null) {
             for (CommitMessage message : commitMessages) {
@@ -977,7 +969,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     continue;
                 }
                 checkArgument(
-                        !checkRewriteCompaction,
+                        rowIdCheck == RowIdCheck.DEFAULT,
                         "A %s commit message is missing its check-from snapshot.",
                         rewrite);
                 CommitMessageImpl commitMessage = (CommitMessageImpl) message;
@@ -989,7 +981,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         "A row-id commit message is missing its check-from snapshot.");
             }
         }
-        if (checkRewriteCompaction) {
+        if (rowIdCheck != RowIdCheck.DEFAULT) {
             checkArgument(
                     checkFromSnapshot != null || commitMessages.isEmpty(),
                     "A %s commit is missing its check-from snapshot.",
@@ -1006,7 +998,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         // A range sort replaces row IDs even on tables without deletion vectors. Recheck indexes
         // at every commit attempt, including indexes built after the rewrite was prepared.
         if (!options.dataEvolutionEnabled()
-                || (!options.deletionVectorsEnabled() && !rowIdCheck.checkRewriteCompaction())) {
+                || (!options.deletionVectorsEnabled() && rowIdCheck == RowIdCheck.DEFAULT)) {
             return Collections.emptySet();
         }
 
@@ -1285,27 +1277,18 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             @Nullable Long watermark,
             Map<String, String> properties,
             @Nullable RefreshState refreshState) {
-        boolean replaceRowIds = rowIdCheck == RowIdCheck.REPLACE_ON_OVERWRITE;
-        checkArgument(
-                !replaceRowIds || partitionFilter == null,
-                "Row ID replacement requires overwriting the whole table.");
-        conflictDetection.setOverwriteRowIdReplacement(replaceRowIds);
-        try {
-            return tryCommit(
-                    scanner.overwriteChangesProvider(
-                            options.bucket(), changes, indexFiles, partitionFilter),
-                    emptyMap(),
-                    identifier,
-                    watermark,
-                    properties,
-                    refreshState,
-                    CommitKind.OVERWRITE,
-                    false,
-                    true,
-                    null);
-        } finally {
-            conflictDetection.setOverwriteRowIdReplacement(false);
-        }
+        return tryCommit(
+                scanner.overwriteChangesProvider(
+                        options.bucket(), changes, indexFiles, partitionFilter),
+                emptyMap(),
+                identifier,
+                watermark,
+                properties,
+                refreshState,
+                CommitKind.OVERWRITE,
+                false,
+                true,
+                null);
     }
 
     private boolean isRtasAfterTruncate(@Nullable Snapshot latestSnapshot, CommitKind commitKind) {

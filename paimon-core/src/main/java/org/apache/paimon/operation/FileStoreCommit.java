@@ -54,8 +54,8 @@ public interface FileStoreCommit extends AutoCloseable {
      */
     FileStoreCommit dataEvolutionRangeSortCheck();
 
-    /** Allow a whole-table overwrite to import Data Evolution row IDs. */
-    FileStoreCommit replaceRowIdsOnOverwrite();
+    /** Use the row ID checks for a materialized table refresh. */
+    void setMaterializedTableRefresh(boolean enabled);
 
     /** Whether this committer rejected its last range sort with this failure before publication. */
     boolean isRangeSortConflict(RuntimeException failure);

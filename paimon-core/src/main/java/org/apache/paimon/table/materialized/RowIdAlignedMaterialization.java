@@ -154,15 +154,8 @@ final class RowIdAlignedMaterialization {
             }
             RowRangeIndex targetCoverage = RowRangeIndex.create(replacedRanges);
             for (Range range : Range.and(sourceRanges, changes)) {
-                for (Range added :
-                        range.exclude(targetCoverage.intersectedRanges(range.from, range.to))) {
-                    if (added.from < base.nextRowId()) {
-                        // After a source rewind, an older range can become live again. Only a
-                        // whole-table refresh can introduce a range below the target watermark.
-                        return plan(input, inputType, head, target, base, null);
-                    }
-                    writeRanges.add(added);
-                }
+                writeRanges.addAll(
+                        range.exclude(targetCoverage.intersectedRanges(range.from, range.to)));
             }
             writeRanges.sort(Comparator.comparingLong(range -> range.from));
         }

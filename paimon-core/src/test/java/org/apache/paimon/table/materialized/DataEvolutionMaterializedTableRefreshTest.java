@@ -48,6 +48,7 @@ import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.operation.Lock;
+import org.apache.paimon.operation.commit.DataEvolutionRowRangeConflictException;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.schema.Schema;
@@ -294,9 +295,34 @@ public class DataEvolutionMaterializedTableRefreshTest {
 
         Snapshot appended = append(source, event(12, 140, true));
         assertThat(refresh.refresh()).isEqualTo(appended.id());
+        assertThat(latest(target).commitKind()).isEqualTo(Snapshot.CommitKind.APPEND);
+        assertThat(latest(target).deltaRecordCount()).isEqualTo(1L);
+        assertThat(latest(target).nextRowId()).isEqualTo(3L);
         assertThat(readTarget(target))
                 .containsOnly(entry(0L, 100F), entry(1L, 110F), entry(2L, 140F));
         assertProgress(appended);
+    }
+
+    @Test
+    void testRefreshRejectsOverlappingImportedRangeWithoutPlanningSnapshot() throws Exception {
+        target = createAlignedTarget();
+        Snapshot before =
+                append(target, project(event(10, 100, true)), project(event(11, 110, true)));
+        BatchWriteBuilder builder = target.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                TableCommitImpl commit = (TableCommitImpl) builder.newCommit()) {
+            write.write(project(event(12, 120, true)));
+            List<CommitMessage> messages = write.prepareCommit();
+            List<DataFileMeta> files =
+                    ((CommitMessageImpl) messages.get(0)).newFilesIncrement().newFiles();
+            files.set(0, files.get(0).assignFirstRowId(1L));
+
+            RefreshState state = new RefreshState(Collections.singletonMap(sourceId(), 1L));
+            assertThatThrownBy(() -> commit.commitRefresh(messages, state))
+                    .isInstanceOf(DataEvolutionRowRangeConflictException.class);
+            commit.abort(messages);
+        }
+        assertThat(latest(target)).isEqualTo(before);
     }
 
     @Test
