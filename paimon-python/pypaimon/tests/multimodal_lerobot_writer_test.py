@@ -23,16 +23,14 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pyarrow as pa
 
 import pypaimon.multimodal as pmm
 from pypaimon.multimodal.lerobot import PaimonLeRobotWriter
-from pypaimon.multimodal.lerobot.metadata import (
-    _append_arrow,
-)
+from pypaimon.multimodal.lerobot.metadata import _append_arrow
 from pypaimon.multimodal.lerobot.writer import _read_arrow
 from pypaimon.multimodal.table import _target_schema
 
@@ -59,6 +57,19 @@ def _dataset_row(connection, name):
     return _catalog_rows(connection, name + "_datasets")[0]
 
 
+class _OSSCompanionTable:
+
+    def __init__(self, table):
+        self._table = table
+        self.table_path = "oss://mock-bucket/" + str(table.identifier)
+
+    def copy(self, options):
+        return self._table.copy(options)
+
+    def __getattr__(self, name):
+        return getattr(self._table, name)
+
+
 class PaimonLeRobotWriterTest(unittest.TestCase):
 
     def setUp(self):
@@ -73,6 +84,48 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_selects_companion_writers_on_create_and_reopen(self):
+        features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
+        get_table = self.connection.catalog.get_table
+        native_companion_calls = []
+
+        def mock_oss_companions(identifier):
+            table = get_table(identifier)
+            name = (identifier.get_object_name()
+                    if hasattr(identifier, "get_object_name") else str(identifier))
+            if name.endswith(("_episodes", "_datasets")):
+                return _OSSCompanionTable(table)
+            return table
+
+        def fail_native_companion_write(table, *args, **kwargs):
+            if table.identifier.get_object_name().endswith(
+                    ("_episodes", "_datasets")):
+                native_companion_calls.append(table.identifier)
+                native = Mock(table=table, stream=False)
+                native._prepare_native_arrow_data.side_effect = lambda data: data
+                native.write_arrow_batch.side_effect = ValueError(
+                    "Jindo create dir is not supported")
+                return native
+            return None
+
+        with patch.object(self.connection.catalog, "get_table",
+                          side_effect=mock_oss_companions), patch(
+                "pypaimon.execution.native.write.native_write.create_native_write",
+                side_effect=fail_native_companion_write):
+            for value in (1.0, 2.0):
+                writer = PaimonLeRobotWriter(
+                    self.connection, "reopened_writers", fps=10, features=features)
+                writer.add_frame({
+                    "action": np.array([value], dtype=np.float32),
+                    "task": "pick",
+                })
+                writer.save_episode()
+                writer.finalize()
+
+        self.assertEqual([], native_companion_calls)
+        self.assertEqual(2, len(_catalog_rows(
+            self.connection, "reopened_writers_episodes")))
 
     def test_creates_lerobot_table_group_on_finalize(self):
         writer = PaimonLeRobotWriter(
