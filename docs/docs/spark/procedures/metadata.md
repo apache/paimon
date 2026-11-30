@@ -23,7 +23,7 @@ under the License.
 
 # Consumers, Views, and Functions
 
-Manage consumer positions, partition completion, view dialects, ROW materializations, and stored functions.
+Manage consumer positions, partition completion, view dialects, and stored functions.
 See [Streaming Recovery](../streaming-recovery), [SQL Functions](../sql-functions), and
 [Views](../../concepts/views) for the corresponding feature guides.
 
@@ -123,49 +123,6 @@ CALL sys.alter_view_dialect('view_identifier', 'drop', 'spark');
 
 CALL sys.alter_view_dialect(`view` => 'view_identifier', `action` => 'drop');
 ```
-
-## refresh_materialized_table
-
-Refresh a ROW materialization of a single Paimon Data Evolution table. The required `table`
-argument identifies the target. The procedure returns the applied `source_snapshot_id` as a
-`BIGINT`, with `0` representing a source with no snapshots.
-
-Create a dedicated Data Evolution target with deletion vectors, `file.format=row`, and a
-`source_row_id BIGINT` column that the procedure fills. The other target columns must match the
-output names, types, and order of the stored `SELECT`. The definition supports deterministic
-Spark built-in expressions and an optional `WHERE` over one physical Data Evolution table.
-Unqualified source names resolve in the target's database.
-
-In this Spark 4.1 example, `paimon.default.events` is a Data Evolution table with columns
-`id INT`, `payload VARIANT`, and `enabled BOOLEAN`.
-
-```sql
-CREATE TABLE paimon.default.pose_mv (
-  source_row_id BIGINT,
-  id INT,
-  pose_200 ARRAY<FLOAT>
-) TBLPROPERTIES (
-  'bucket' = '-1',
-  'row-tracking.enabled' = 'true',
-  'data-evolution.enabled' = 'true',
-  'deletion-vectors.enabled' = 'true',
-  'file.format' = 'row',
-  'materialized-table.definition-query' =
-    'SELECT id, try_variant_get(payload, \'$.pose\', \'array<float>\') AS pose_200
-     FROM events WHERE enabled'
-);
-
-CALL paimon.sys.refresh_materialized_table(table => 'default.pose_mv');
-```
-
-The first call populates the target. Later calls use the source progress stored in the target
-snapshot to refresh changed rows and publish the new progress with the data. The Java refresher
-pins the source snapshot and evaluates the bound projection on the Spark driver. It can rebuild
-the target when source history is missing or the read schema changes.
-
-Use current-head batch reads and native BLOB data for projected BLOB fields. Keep the source,
-definition, and session SQL settings fixed for a target. Serialize refresh calls with other
-writes to the target.
 
 ## create_function
 
