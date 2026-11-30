@@ -23,12 +23,10 @@ import org.apache.paimon.TableType;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.catalog.PropertyChange;
-import org.apache.paimon.format.row.RowFileFormatFactory;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
-import org.apache.paimon.types.IntType;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.ImmutableList;
 
@@ -240,37 +238,6 @@ public class FlinkCatalogTest extends FlinkCatalogTestBase {
         assertThrows(
                 TableAlreadyExistException.class,
                 () -> catalog.createTable(tablePath, materializedTable, false));
-    }
-
-    @Test
-    public void testLoadSparkMaterializedViewBackingTable() throws Exception {
-        catalog.createDatabase(path1.getDatabaseName(), null, false);
-        Options options =
-                new Options()
-                        .set(CoreOptions.TYPE, TableType.MATERIALIZED_TABLE)
-                        .set(
-                                CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY,
-                                "SELECT id FROM source")
-                        .set(CoreOptions.ROW_TRACKING_ENABLED, true)
-                        .set(CoreOptions.DATA_EVOLUTION_ENABLED, true)
-                        .set(CoreOptions.DELETION_VECTORS_ENABLED, true)
-                        .set(CoreOptions.FILE_FORMAT, RowFileFormatFactory.IDENTIFIER);
-        ((FlinkCatalog) catalog)
-                .catalog()
-                .createTable(
-                        Identifier.create(path1.getDatabaseName(), path1.getObjectName()),
-                        org.apache.paimon.schema.Schema.newBuilder()
-                                .column("id", new IntType())
-                                .options(options.toMap())
-                                .build(),
-                        false);
-        CatalogBaseTable table = catalog.getTable(path1);
-        assertThat(table).isInstanceOf(DataCatalogTable.class);
-        assertThat(table.getUnresolvedSchema().getColumns())
-                .extracting(Schema.UnresolvedColumn::getName)
-                .containsExactly("id");
-        assertThat(table.getOptions())
-                .containsEntry(CoreOptions.TYPE.key(), TableType.MATERIALIZED_TABLE.toString());
     }
 
     @ParameterizedTest

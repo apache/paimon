@@ -19,17 +19,14 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.{CoreOptions, Snapshot, TableType}
-import org.apache.paimon.catalog.CatalogUtils.MATERIALIZED_TABLE_INTERVAL_FRESHNESS_KEY
 import org.apache.paimon.catalog.Identifier
 import org.apache.paimon.format.blob.BlobFileFormat.isBlobFile
 import org.apache.paimon.io.DataFileMeta
 import org.apache.paimon.reader.RecordReaderIterator
-import org.apache.paimon.schema.Schema
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.SpecialFields.{rowTypeWithRowId, ROW_ID}
 import org.apache.paimon.table.source.DataSplit
-import org.apache.paimon.types.BigIntType
 import org.apache.paimon.types.VectorType.isVectorStoreFile
 import org.apache.paimon.utils.DataEvolutionUtils
 
@@ -77,6 +74,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
           Set(CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY.key()))
       val bootstrap = target.snapshotManager().latestSnapshot()
       checkProgress(bootstrap, first)
+      assert(bootstrap.nextRowId() == 4L)
       assert(
         sql("SELECT * FROM pose_mv").schema.fieldNames.toSeq ==
           Seq("id", "pose_200", "separator"))
@@ -93,11 +91,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
           .flatMap(_.asInstanceOf[DataSplit].dataFiles().asScala)
           .forall(_.fileName().endsWith(".row")))
       val initialIds = rowIds("pose_mv")
-      assert(initialIds == rowIds("events").filter { case (id, _) => id != 13 })
-      val untouchedFile = deltaFiles(target, bootstrap)
-        .find(file => file.firstRowId() == initialIds(14))
-        .get
-        .fileName()
+      assert(initialIds(14) != rowIds("events")(14))
       sql("CACHE TABLE pose_mv")
       try {
         checkAnswer(
@@ -133,12 +127,11 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
             Row(12, Seq(30.5f, null), ";"),
             Row(13, Seq(40.5f, null), ";"),
             Row(14, Seq(50.5f, null), ";")))
-        assert(rowIds("pose_mv") == rowIds("events"))
+        val refreshedIds = rowIds("pose_mv")
+        Seq(12, 14).foreach(id => assert(refreshedIds(id) == initialIds(id)))
         val refreshed = target.snapshotManager().latestSnapshot()
         assert(refreshed.id() == bootstrap.id() + 1)
-        assert(refreshed.nextRowId() == bootstrap.nextRowId())
-        val liveFiles = target.store().newScan().withSnapshot(refreshed).plan().files()
-        assert(liveFiles.asScala.exists(_.fileName() == untouchedFile))
+        assert(refreshed.nextRowId() == bootstrap.nextRowId().longValue() + 2L)
 
         checkProgress(refreshed, deleted)
         sql("REFRESH MATERIALIZED VIEW pose_mv")
@@ -146,6 +139,33 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       } finally {
         sql("UNCACHE TABLE pose_mv")
       }
+    }
+  }
+
+  test("refresh a filtered projection with duplicate and null results") {
+    withTable("events", "pose_mv") {
+      sql(s"""
+             |CREATE TABLE events (id INT, value INT, enabled BOOLEAN, ds STRING)
+             |PARTITIONED BY (ds) TBLPROPERTIES ($dataEvolutionOptions)
+             |""".stripMargin)
+      insertEvents("(1, NULL, true, 'a'), (2, NULL, true, 'b'), (3, 30, false, 'a')")
+      createMaterializedView("value", "enabled")
+      val target = table("pose_mv")
+      assert(target.rowType().getFieldNames.asScala.toSeq == Seq("value"))
+      val initial = target.snapshotManager().latestSnapshot()
+      assert(initial.nextRowId() == 2L)
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(null), Row(null)))
+
+      sql("UPDATE events SET enabled = false WHERE id = 1")
+      val removed = refreshAndCheck("value", "enabled")
+      assert(removed.nextRowId() == initial.nextRowId())
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(null))
+
+      sql("DELETE FROM events WHERE id = 2")
+      sql("UPDATE events SET enabled = true WHERE id = 3")
+      val replaced = refreshAndCheck("value", "enabled")
+      assert(replaced.nextRowId() == initial.nextRowId().longValue() + 1L)
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(30))
     }
   }
 
@@ -332,31 +352,6 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
     }
   }
 
-  test("read a Flink materialized table with a source_row_id result column") {
-    withTable("flink_mv") {
-      val schema = Schema
-        .newBuilder()
-        .column("source_row_id", new BigIntType(false))
-        .option(CoreOptions.TYPE.key(), TableType.MATERIALIZED_TABLE.toString)
-        .option(
-          CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY.key(),
-          "SELECT source_row_id FROM events")
-        .option(MATERIALIZED_TABLE_INTERVAL_FRESHNESS_KEY, "3")
-        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
-        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
-        .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true")
-        .option(CoreOptions.FILE_FORMAT.key(), "row")
-        .build()
-      paimonCatalog.createTable(Identifier.create(dbName0, "flink_mv"), schema, false)
-      sql("INSERT INTO flink_mv VALUES (42)")
-      assert(sql("SELECT * FROM flink_mv").schema.fieldNames.toSeq == Seq("source_row_id"))
-      checkAnswer(sql("SELECT * FROM flink_mv"), Row(42L))
-      intercept[IllegalArgumentException] {
-        sql("REFRESH MATERIALIZED VIEW flink_mv")
-      }
-    }
-  }
-
   test("reject projections over BLOB descriptors") {
     withTable("events", "pose_mv") {
       sql(s"""
@@ -396,12 +391,13 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
   test("preserve row IDs after sparse DV deletes") {
     withTable("events", "pose_mv") {
       sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
-      createMaterializedView("id", "true")
+      createMaterializedView("id")
       sql("INSERT INTO events SELECT /*+ COALESCE(1) */ CAST(id AS INT) FROM range(384)")
-      val initial = refreshAndCheck("id", "true")
+      val initial = refreshAndCheck("id")
       val targetIds = rowIds("pose_mv")
+      assert(targetIds == rowIds("events"))
       sql("DELETE FROM events WHERE id % 2 = 0")
-      val refreshed = refreshAndCheck("id", "true")
+      val refreshed = refreshAndCheck("id")
       assert(refreshed.nextRowId() == initial.nextRowId())
       assert(rowIds("pose_mv") == targetIds.filter { case (id, _) => id % 2 == 1 })
     }
@@ -573,8 +569,8 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       val refreshed = refreshAndCheck(projection, predicate)
       val updatedIds = rowIds("pose_mv")
       Seq(2, 4, 6, 8).foreach(id => assert(updatedIds(id) == initialIds(id)))
-      assert(updatedIds == rowIds("events"))
-      assert(refreshed.nextRowId() == initial.nextRowId())
+      Seq(1, 3, 5).foreach(id => assert(updatedIds(id) >= initial.nextRowId().longValue()))
+      assert(refreshed.nextRowId() == initial.nextRowId().longValue() + 3L)
       checkAnswer(sql("SELECT label, weight FROM pose_mv WHERE id = 1"), Row("new", 10))
       checkAnswer(sql("SELECT picture_hex FROM pose_mv WHERE id = 3"), Row("CAFE"))
       checkAnswer(sql("SELECT embedding FROM pose_mv WHERE id = 5"), Row(Seq(501.0f, 502.0f)))
@@ -583,7 +579,6 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
   }
 
   private val scalarProjection = "id, x * 2 AS score, ds"
-  private val scalarPredicate = "x >= 0"
 
   private def createScalarMaterialization(partitioned: Boolean): Unit = {
     val partitions = if (partitioned) "PARTITIONED BY (ds)" else ""
@@ -591,18 +586,19 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
            |CREATE TABLE events (id INT, x INT, ds STRING)
            |$partitions TBLPROPERTIES ($dataEvolutionOptions)
            |""".stripMargin)
-    createMaterializedView(scalarProjection, scalarPredicate)
+    createMaterializedView(scalarProjection)
   }
 
-  private def createMaterializedView(projection: String, predicate: String): Unit = {
-    sql(s"CREATE MATERIALIZED VIEW pose_mv AS SELECT $projection FROM events WHERE $predicate")
+  private def createMaterializedView(projection: String, predicate: String = ""): Unit = {
+    val where = if (predicate.isEmpty) "" else s" WHERE $predicate"
+    sql(s"CREATE MATERIALIZED VIEW pose_mv AS SELECT $projection FROM events$where")
   }
 
   private def insertEvents(rows: String): Unit = {
     sql(s"INSERT INTO events SELECT /*+ COALESCE(1) */ * FROM VALUES $rows")
   }
 
-  private def refreshScalars(): Snapshot = refreshAndCheck(scalarProjection, scalarPredicate)
+  private def refreshScalars(): Snapshot = refreshAndCheck(scalarProjection)
 
   private def assertCreateRejected(definition: String, message: String): Unit = {
     val failure = intercept[Exception] {
@@ -616,13 +612,13 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
     assert(!spark.catalog.tableExists("pose_mv"))
   }
 
-  private def refreshAndCheck(projection: String, predicate: String): Snapshot = {
+  private def refreshAndCheck(projection: String, predicate: String = ""): Snapshot = {
     val head = table("events").snapshotManager().latestSnapshot()
     val target = table("pose_mv")
     val previous = target.snapshotManager().latestSnapshot()
     sql("REFRESH MATERIALIZED VIEW pose_mv")
-    val expected = sql(
-      s"SELECT $projection FROM events VERSION AS OF ${head.id()} WHERE $predicate")
+    val where = if (predicate.isEmpty) "" else s" WHERE $predicate"
+    val expected = sql(s"SELECT $projection FROM events VERSION AS OF ${head.id()}$where")
     checkAnswer(sql("SELECT * FROM pose_mv"), expected.collect().toSeq)
 
     val refreshed = target.snapshotManager().latestSnapshot()

@@ -71,7 +71,6 @@ import java.util.function.Function;
 
 import static org.apache.paimon.CoreOptions.AUTO_CREATE;
 import static org.apache.paimon.CoreOptions.FORMAT_TABLE_IMPLEMENTATION;
-import static org.apache.paimon.CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY;
 import static org.apache.paimon.CoreOptions.PARTITION_DEFAULT_NAME;
 import static org.apache.paimon.CoreOptions.PARTITION_GENERATE_LEGACY_NAME;
 import static org.apache.paimon.CoreOptions.PATH;
@@ -85,23 +84,9 @@ import static org.apache.paimon.table.system.AllTablesTable.ALL_TABLES;
 import static org.apache.paimon.table.system.CatalogOptionsTable.CATALOG_OPTIONS;
 import static org.apache.paimon.utils.DefaultValueUtils.validateDefaultValue;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
-import static org.apache.paimon.utils.StringUtils.isNullOrWhitespaceOnly;
 
 /** Utils for {@link Catalog}. */
 public class CatalogUtils {
-
-    public static final String MATERIALIZED_TABLE_INTERVAL_FRESHNESS_KEY =
-            "materialized-table.interval-freshness";
-
-    /** Identifies a materialized table whose definition is refreshed on demand. */
-    public static boolean isManuallyRefreshedMaterializedTable(Map<String, String> options) {
-        return TableType.MATERIALIZED_TABLE
-                        .toString()
-                        .equalsIgnoreCase(options.get(CoreOptions.TYPE.key()))
-                && !isNullOrWhitespaceOnly(options.get(MATERIALIZED_TABLE_DEFINITION_QUERY.key()))
-                && !options.containsKey(MATERIALIZED_TABLE_INTERVAL_FRESHNESS_KEY)
-                && !options.containsKey(MATERIALIZED_TABLE_INTERVAL_FRESHNESS_KEY + ".time-unit");
-    }
 
     public static Path path(String warehouse, String database, String table) {
         return new Path(String.format("%s/%s.db/%s", warehouse, database, table));

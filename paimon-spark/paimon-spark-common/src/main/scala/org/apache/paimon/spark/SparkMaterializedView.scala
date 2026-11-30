@@ -203,14 +203,15 @@ private[spark] object SparkMaterializedView {
       if (predicate.forall(_.eval(input))) outputRow.replace(projection.apply(input)) else null
     }
 
-    BoundDefinition(source, output, columns, boundProjection)
+    BoundDefinition(source, output, columns, boundProjection, filter.isDefined)
   }
 
   private case class BoundDefinition(
       source: FileStoreTable,
       output: StructType,
       columns: JList[String],
-      projection: Projection) {
+      projection: Projection,
+      filtered: Boolean) {
 
     def refresh(target: FileStoreTable): Unit = {
       val targetSchema = SparkTypeUtils.fromPaimonRowType(target.rowType())
@@ -220,7 +221,8 @@ private[spark] object SparkMaterializedView {
         s"SELECT output schema ${output.toDDL} must match ${expected.toDDL} in the target table."
       )
       requireBlobData(target, target.rowType(), "target")
-      new DataEvolutionMaterializedTableRefresh(source, target, columns, projection).refresh()
+      val refresher = new DataEvolutionMaterializedTableRefresh(source, target, columns, projection)
+      if (filtered) refresher.refreshFiltered() else refresher.refresh()
     }
   }
 

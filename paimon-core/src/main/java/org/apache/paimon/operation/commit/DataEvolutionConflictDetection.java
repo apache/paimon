@@ -82,6 +82,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
 
     private @Nullable Long rowIdCheckFromSnapshot;
     private @Nullable RowIdConflictCheckStrategy rowIdConflictCheckStrategy;
+    private boolean overwriteRowIdReplacement;
 
     public DataEvolutionConflictDetection(
             String tableName,
@@ -120,6 +121,11 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
     public void setRowIdCheckFromSnapshotForMaterializeDvCompaction(
             @Nullable Long rowIdCheckFromSnapshot) {
         setRowIdCheckFromSnapshot(rowIdCheckFromSnapshot, MaterializeDvRowIdConflictCheck.INSTANCE);
+    }
+
+    @Override
+    public void setOverwriteRowIdReplacement(boolean enabled) {
+        this.overwriteRowIdReplacement = enabled;
     }
 
     private void setRowIdCheckFromSnapshot(
@@ -405,19 +411,18 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             Collection<SimpleFileEntry> mergedEntries,
             @Nullable RowIdConflictChecker rowIdConflictChecker,
             CommitKind commitKind,
-            String baseCommitUser,
-            boolean replacingRowIds) {
+            String baseCommitUser) {
+        boolean replaceRowIds = overwriteRowIdReplacement && commitKind == CommitKind.OVERWRITE;
         Optional<RuntimeException> exception =
-                checkRowIdExistence(
-                        baseEntries,
-                        deltaEntries,
-                        replacingRowIds ? null : latestSnapshot.nextRowId(),
-                        commitKind);
+                replaceRowIds
+                        ? checkDeletedFileRowIdExistence(baseEntries, deltaEntries)
+                        : checkRowIdExistence(
+                                baseEntries, deltaEntries, latestSnapshot.nextRowId(), commitKind);
         if (exception.isPresent()) {
             return exception;
         }
 
-        exception = checkRowIdRangeConflicts(commitKind, mergedEntries, replacingRowIds);
+        exception = checkRowIdRangeConflicts(commitKind, mergedEntries, replaceRowIds);
         if (exception.isPresent()) {
             return exception;
         }
@@ -439,10 +444,8 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
     private Optional<RuntimeException> checkRowIdRangeConflicts(
             CommitKind commitKind,
             Collection<SimpleFileEntry> mergedEntries,
-            boolean replacingRowIds) {
-        if (rowIdCheckFromSnapshot == null
-                && commitKind != CommitKind.COMPACT
-                && !replacingRowIds) {
+            boolean replaceRowIds) {
+        if (rowIdCheckFromSnapshot == null && commitKind != CommitKind.COMPACT && !replaceRowIds) {
             return Optional.empty();
         }
 

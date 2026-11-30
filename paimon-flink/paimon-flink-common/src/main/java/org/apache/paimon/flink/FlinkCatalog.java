@@ -158,7 +158,6 @@ import static org.apache.paimon.catalog.Catalog.NUM_FILES_PROP;
 import static org.apache.paimon.catalog.Catalog.NUM_ROWS_PROP;
 import static org.apache.paimon.catalog.Catalog.SYSTEM_DATABASE_NAME;
 import static org.apache.paimon.catalog.Catalog.TOTAL_SIZE_PROP;
-import static org.apache.paimon.catalog.CatalogUtils.isManuallyRefreshedMaterializedTable;
 import static org.apache.paimon.flink.FlinkCatalogOptions.DISABLE_CREATE_TABLE_IN_DEFAULT_DB;
 import static org.apache.paimon.flink.FlinkMaterializedTableOptions.MATERIALIZED_TABLE_INTERVAL_FRESHNESS;
 import static org.apache.paimon.flink.FlinkMaterializedTableOptions.MATERIALIZED_TABLE_INTERVAL_FRESHNESS_TIME_UNIT;
@@ -1209,9 +1208,7 @@ public class FlinkCatalog extends AbstractCatalog {
         FlinkDescriptorProperties.removeSchemaKeys(SCHEMA, schema, newOptions);
 
         Options options = Options.fromMap(newOptions);
-        // A manually refreshed materialization is exposed as a backing table.
-        if (TableType.MATERIALIZED_TABLE == options.get(CoreOptions.TYPE)
-                && !isManuallyRefreshedMaterializedTable(newOptions)) {
+        if (TableType.MATERIALIZED_TABLE == options.get(CoreOptions.TYPE)) {
             return buildMaterializedTable(table, newOptions, schema, options);
         }
         return new DataCatalogTable(

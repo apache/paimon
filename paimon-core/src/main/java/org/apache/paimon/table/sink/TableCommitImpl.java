@@ -192,6 +192,12 @@ public class TableCommitImpl implements InnerTableCommit {
         return this;
     }
 
+    /** Allow a whole-table overwrite to use the row IDs assigned to its new files. */
+    public TableCommitImpl replaceRowIdsOnOverwrite() {
+        commit.replaceRowIdsOnOverwrite();
+        return this;
+    }
+
     public boolean isRangeSortConflict(RuntimeException failure) {
         return commit.isRangeSortConflict(failure);
     }

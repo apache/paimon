@@ -167,17 +167,31 @@ final class RowIdAlignedMaterialization {
             writeRanges.sort(Comparator.comparingLong(range -> range.from));
         }
 
-        RowRangeIndex writeCoverage = RowRangeIndex.create(writeRanges);
+        return new RowIdAlignedMaterialization(
+                reader,
+                inputType,
+                readType,
+                writeRanges,
+                selectSourceSplits(sourceGroups, writeRanges),
+                replacedFiles,
+                overwrite);
+    }
+
+    static List<Split> orderedSourceSplits(ReadBuilder reader, List<Range> ranges) {
+        reader.withRowRanges(ranges);
+        return selectSourceSplits(sourceGroups(reader.newScan().plan().splits()), ranges);
+    }
+
+    private static List<Split> selectSourceSplits(List<SourceGroup> groups, List<Range> ranges) {
+        RowRangeIndex coverage = RowRangeIndex.create(ranges);
         List<Split> inputSplits = new ArrayList<>();
-        for (SourceGroup group : sourceGroups) {
-            List<Range> selection =
-                    writeCoverage.intersectedRanges(group.range.from, group.range.to);
+        for (SourceGroup group : groups) {
+            List<Range> selection = coverage.intersectedRanges(group.range.from, group.range.to);
             if (!selection.isEmpty()) {
                 inputSplits.add(new IndexedSplit(group.split, selection, null));
             }
         }
-        return new RowIdAlignedMaterialization(
-                reader, inputType, readType, writeRanges, inputSplits, replacedFiles, overwrite);
+        return inputSplits;
     }
 
     private static List<SourceGroup> sourceGroups(List<Split> splits) {

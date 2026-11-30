@@ -108,7 +108,7 @@ import static org.apache.paimon.CoreOptions.FILE_FORMAT;
 import static org.apache.paimon.CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY;
 import static org.apache.paimon.CoreOptions.TYPE;
 import static org.apache.paimon.TableType.FORMAT_TABLE;
-import static org.apache.paimon.catalog.CatalogUtils.isManuallyRefreshedMaterializedTable;
+import static org.apache.paimon.TableType.MATERIALIZED_TABLE;
 import static org.apache.paimon.spark.SparkCatalogOptions.DEFAULT_DATABASE;
 import static org.apache.paimon.spark.SparkCatalogOptions.DISABLE_CREATE_TABLE_IN_DEFAULT_DB;
 import static org.apache.paimon.spark.SparkCatalogOptions.V1FUNCTION_ENABLED;
@@ -1037,12 +1037,14 @@ public class SparkCatalog extends SparkBaseCatalog
                     withBranchFromOptions(
                             catalogName, toIdentifier(ident, catalogName), extraOptions);
             org.apache.paimon.table.Table table = catalog.getTable(tblIdent);
+            String definitionKey = MATERIALIZED_TABLE_DEFINITION_QUERY.key();
+            String definition = table.options().get(definitionKey);
             if (table instanceof FileStoreTable
-                    && isManuallyRefreshedMaterializedTable(table.options())) {
+                    && ((FileStoreTable) table).coreOptions().type() == MATERIALIZED_TABLE
+                    && !StringUtils.isNullOrWhitespaceOnly(definition)) {
                 // The stored query takes precedence over session and scan options.
                 Map<String, String> viewOptions = new HashMap<>(extraOptions);
-                String definitionKey = MATERIALIZED_TABLE_DEFINITION_QUERY.key();
-                viewOptions.put(definitionKey, table.options().get(definitionKey));
+                viewOptions.put(definitionKey, definition);
                 return new SparkMaterializedViewTable(
                         copyWithSQLConf(
                                 (FileStoreTable) table, catalogName, tblIdent, viewOptions));

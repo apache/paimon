@@ -92,8 +92,7 @@ public class PrimaryKeyConflictDetection extends ConflictDetection {
             Collection<SimpleFileEntry> mergedEntries,
             @Nullable RowIdConflictChecker rowIdConflictChecker,
             CommitKind commitKind,
-            String baseCommitUser,
-            boolean replacingRowIds) {
+            String baseCommitUser) {
         if (pkClusteringOverride) {
             return Optional.empty();
         }

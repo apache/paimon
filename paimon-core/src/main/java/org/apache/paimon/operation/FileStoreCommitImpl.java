@@ -57,7 +57,6 @@ import org.apache.paimon.operation.commit.DataEvolutionChangesProvider;
 import org.apache.paimon.operation.commit.DataEvolutionRowRangeConflictException;
 import org.apache.paimon.operation.commit.DiscardingCompactChangesProvider;
 import org.apache.paimon.operation.commit.ManifestEntryChanges;
-import org.apache.paimon.operation.commit.OverwriteChangesProvider;
 import org.apache.paimon.operation.commit.PrimaryKeyConflictDetection;
 import org.apache.paimon.operation.commit.RetryCommitResult;
 import org.apache.paimon.operation.commit.RetryCommitResult.CommitFailRetryResult;
@@ -165,7 +164,12 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     private enum RowIdCheck {
         DEFAULT,
         MATERIALIZE_DV,
-        RANGE_SORT
+        RANGE_SORT,
+        REPLACE_ON_OVERWRITE;
+
+        boolean checkRewriteCompaction() {
+            return this == MATERIALIZE_DV || this == RANGE_SORT;
+        }
     }
 
     private final SnapshotCommit snapshotCommit;
@@ -311,6 +315,14 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     @Override
     public FileStoreCommit dataEvolutionRangeSortCheck() {
         rowIdCheck = RowIdCheck.RANGE_SORT;
+        return this;
+    }
+
+    @Override
+    public FileStoreCommit replaceRowIdsOnOverwrite() {
+        checkArgument(
+                options.dataEvolutionEnabled(), "Row ID replacement requires Data Evolution.");
+        rowIdCheck = RowIdCheck.REPLACE_ON_OVERWRITE;
         return this;
     }
 
@@ -957,6 +969,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     snapshotId);
             checkFromSnapshot = snapshotId;
         }
+        boolean checkRewriteCompaction = rowIdCheck.checkRewriteCompaction();
         String rewrite = rowIdCheck == RowIdCheck.RANGE_SORT ? "range-sort" : "materialize-DV";
         if (checkFromSnapshot != null) {
             for (CommitMessage message : commitMessages) {
@@ -964,7 +977,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     continue;
                 }
                 checkArgument(
-                        rowIdCheck == RowIdCheck.DEFAULT,
+                        !checkRewriteCompaction,
                         "A %s commit message is missing its check-from snapshot.",
                         rewrite);
                 CommitMessageImpl commitMessage = (CommitMessageImpl) message;
@@ -976,7 +989,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         "A row-id commit message is missing its check-from snapshot.");
             }
         }
-        if (rowIdCheck != RowIdCheck.DEFAULT) {
+        if (checkRewriteCompaction) {
             checkArgument(
                     checkFromSnapshot != null || commitMessages.isEmpty(),
                     "A %s commit is missing its check-from snapshot.",
@@ -993,7 +1006,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         // A range sort replaces row IDs even on tables without deletion vectors. Recheck indexes
         // at every commit attempt, including indexes built after the rewrite was prepared.
         if (!options.dataEvolutionEnabled()
-                || (!options.deletionVectorsEnabled() && rowIdCheck == RowIdCheck.DEFAULT)) {
+                || (!options.deletionVectorsEnabled() && !rowIdCheck.checkRewriteCompaction())) {
             return Collections.emptySet();
         }
 
@@ -1272,18 +1285,27 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             @Nullable Long watermark,
             Map<String, String> properties,
             @Nullable RefreshState refreshState) {
-        return tryCommit(
-                scanner.overwriteChangesProvider(
-                        options.bucket(), changes, indexFiles, partitionFilter),
-                emptyMap(),
-                identifier,
-                watermark,
-                properties,
-                refreshState,
-                CommitKind.OVERWRITE,
-                false,
-                true,
-                null);
+        boolean replaceRowIds = rowIdCheck == RowIdCheck.REPLACE_ON_OVERWRITE;
+        checkArgument(
+                !replaceRowIds || partitionFilter == null,
+                "Row ID replacement requires overwriting the whole table.");
+        conflictDetection.setOverwriteRowIdReplacement(replaceRowIds);
+        try {
+            return tryCommit(
+                    scanner.overwriteChangesProvider(
+                            options.bucket(), changes, indexFiles, partitionFilter),
+                    emptyMap(),
+                    identifier,
+                    watermark,
+                    properties,
+                    refreshState,
+                    CommitKind.OVERWRITE,
+                    false,
+                    true,
+                    null);
+        } finally {
+            conflictDetection.setOverwriteRowIdReplacement(false);
+        }
     }
 
     private boolean isRtasAfterTruncate(@Nullable Snapshot latestSnapshot, CommitKind commitKind) {
@@ -1490,18 +1512,6 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             RowIdConflictChecker rowIdConflictChecker =
                     conflictDetection.createRowIdConflictChecker(
                             schemaManager, deltaFiles, commitKind);
-            // A whole-table refresh can import IDs from an older source snapshot. The
-            // overwrite provider replaces every current target file in the same commit.
-            boolean replacingRowIds =
-                    refreshState != null
-                            && options.dataEvolutionEnabled()
-                            && partitionType.getFieldCount() == 0
-                            && changesProvider instanceof OverwriteChangesProvider
-                            && deltaFiles.stream()
-                                    .anyMatch(
-                                            entry ->
-                                                    entry.kind() == FileKind.ADD
-                                                            && entry.file().firstRowId() != null);
             Optional<RuntimeException> exception =
                     conflictDetection.checkConflicts(
                             latestSnapshot,
@@ -1509,8 +1519,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                             SimpleFileEntry.from(deltaFiles),
                             indexFiles,
                             rowIdConflictChecker,
-                            commitKind,
-                            replacingRowIds);
+                            commitKind);
             while (exception.isPresent()
                     && exception.get() instanceof DataEvolutionRowRangeConflictException
                     && changesProvider instanceof DiscardingCompactChangesProvider
@@ -1530,8 +1539,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 SimpleFileEntry.from(deltaFiles),
                                 indexFiles,
                                 rowIdConflictChecker,
-                                commitKind,
-                                replacingRowIds);
+                                commitKind);
             }
             if (exception.isPresent()) {
                 if (allowRollback

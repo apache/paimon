@@ -1216,6 +1216,68 @@ class ConflictDetectionTest {
     }
 
     @Test
+    void testOverwriteRowIdReplacementPreservesOtherConflictChecks() {
+        DataEvolutionConflictDetection detection = createConflictDetection();
+        Snapshot latest = mock(Snapshot.class);
+        when(latest.commitUser()).thenReturn("previous-writer");
+        when(latest.nextRowId()).thenReturn(20L);
+        List<SimpleFileEntry> base =
+                Collections.singletonList(createFileEntryWithRowId("current", ADD, 10L, 10L));
+        List<SimpleFileEntry> replacement =
+                new ArrayList<>(
+                        Arrays.asList(
+                                createFileEntryWithRowId("current", DELETE, 10L, 10L),
+                                createFileEntryWithRowId("imported", ADD, 0L, 10L)));
+
+        assertThat(
+                        detection.checkConflicts(
+                                latest,
+                                base,
+                                replacement,
+                                Collections.emptyList(),
+                                null,
+                                Snapshot.CommitKind.OVERWRITE))
+                .hasValueSatisfying(
+                        e -> assertThat(e).isInstanceOf(RowIdExistenceConflictException.class));
+
+        detection.setOverwriteRowIdReplacement(true);
+        assertThat(
+                        detection.checkConflicts(
+                                latest,
+                                base,
+                                replacement,
+                                Collections.emptyList(),
+                                null,
+                                Snapshot.CommitKind.OVERWRITE))
+                .isEmpty();
+        assertThat(
+                        detection.checkConflicts(
+                                latest,
+                                base,
+                                replacement,
+                                Collections.emptyList(),
+                                null,
+                                Snapshot.CommitKind.APPEND))
+                .hasValueSatisfying(
+                        e -> assertThat(e).isInstanceOf(RowIdExistenceConflictException.class));
+
+        replacement.add(createFileEntryWithRowId("overlapping", ADD, 5L, 10L));
+        assertThat(
+                        detection.checkConflicts(
+                                latest,
+                                base,
+                                replacement,
+                                Collections.emptyList(),
+                                null,
+                                Snapshot.CommitKind.OVERWRITE))
+                .hasValueSatisfying(
+                        e ->
+                                assertThat(e)
+                                        .isInstanceOf(
+                                                DataEvolutionRowRangeConflictException.class));
+    }
+
+    @Test
     void testCheckRowIdExistenceBaseFileRewritten() {
         DataEvolutionConflictDetection detection = createConflictDetection();
 
