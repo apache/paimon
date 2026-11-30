@@ -23,9 +23,8 @@ under the License.
 
 # Materialized Views
 
-A materialized view stores the results of a query in a Paimon table. Use it to keep a
-frequently queried projection available in ROW files, such as values extracted from a
-VARIANT column.
+A materialized view stores the results of a query in a Paimon table. Use it to persist
+a frequently queried projection, such as values extracted from a VARIANT column.
 
 Use Spark 4.1 with a [Paimon catalog](./catalogs) and the Paimon Spark SQL extensions.
 The query can select columns and deterministic Spark built-in expressions from one
@@ -40,8 +39,10 @@ database. Qualify a source name when it is in another database or catalog.
 CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name AS query;
 ```
 
-The statement creates an unpartitioned ROW Data Evolution backing table with
+The statement creates an unpartitioned Data Evolution backing table with
 `type=materialized-table` and deletion vectors, then populates it synchronously.
+The backing table inherits the catalog's table defaults. It supports Parquet and ROW
+files, with Parquet as Paimon's default format.
 In Spark, the view exposes the columns of the `SELECT`.
 Paimon stores the query in the backing table's `materialized-table.definition-query`
 property. For a single-source query without `WHERE`, backing files preserve source row IDs
@@ -114,7 +115,9 @@ REFRESH MATERIALIZED VIEW paimon.default.annotated_events;
 ```
 
 Paimon reads join keys from affected row-ID ranges in the previous and current snapshots of
-both sources. It limits the old and new joins to those keys and applies the change in
-multiplicity of each result row. Both source positions are committed with the refreshed
-data in one target snapshot. Paimon rebuilds the view when the source history or schema
-requires it, or when the affected keys or projected changes exceed the incremental budget.
+both sources. Eligible partition predicates restrict the ranges read for affected keys.
+Paimon uses eligible single-source predicates and the affected keys to prune files for
+the old and new joins, then applies the change in multiplicity of each result row.
+Both source positions are committed with the refreshed data in one target snapshot.
+Paimon rebuilds the view when the source history or schema requires it, or when the
+affected keys or projected changes exceed the incremental budget.
