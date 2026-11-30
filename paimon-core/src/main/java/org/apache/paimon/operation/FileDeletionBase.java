@@ -165,7 +165,8 @@ public abstract class FileDeletionBase<T extends Snapshot> {
             executeAll(
                     "empty-directory-delete",
                     toDeleteEmptyDirectory,
-                    this::tryDeleteEmptyDirectory);
+                    this::tryDeleteEmptyDirectory,
+                    false);
 
             List<Path> hierarchicalPaths = pathFactory.getHierarchicalPartitionPath(entry.getKey());
             int hierarchies = hierarchicalPaths.size();
@@ -683,15 +684,16 @@ public abstract class FileDeletionBase<T extends Snapshot> {
     }
 
     private <F> void executeAll(String phase, Collection<F> files, Consumer<F> consumer) {
+        executeAll(phase, files, consumer, true);
+    }
+
+    private <F> void executeAll(
+            String phase, Collection<F> files, Consumer<F> consumer, boolean reportImmediately) {
         if (files.isEmpty()) {
             return;
         }
 
-        try (MaintenanceProgress progress =
-                new MaintenanceProgress(
-                        "operation=file-deletion table="
-                                + sanitizeUri(pathFactory.root().toUri().toString()),
-                        phase)) {
+        try (MaintenanceProgress progress = fileDeletionProgress(phase, reportImmediately)) {
             progress.add("total_calls", files.size());
             List<CompletableFuture<Void>> futures = new ArrayList<>(files.size());
             for (F file : files) {
@@ -730,6 +732,15 @@ public abstract class FileDeletionBase<T extends Snapshot> {
                 throw new RuntimeException(e.getCause());
             }
         }
+    }
+
+    private MaintenanceProgress fileDeletionProgress(String phase, boolean reportImmediately) {
+        String context =
+                "operation=file-deletion table="
+                        + sanitizeUri(pathFactory.root().toUri().toString());
+        return reportImmediately
+                ? new MaintenanceProgress(context, phase)
+                : MaintenanceProgress.slowOperation(context, phase);
     }
 
     public void executeAll(Collection<Runnable> tasks) {
