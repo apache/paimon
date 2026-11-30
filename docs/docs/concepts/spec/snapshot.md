@@ -108,10 +108,6 @@ references serve separate purposes; see the [file relationship diagram](./#metad
 | `refreshState` | Object, optional | Materialized table refresh progress. Its `sourceSnapshots` map records the applied snapshot ID for each source table and branch identity. |
 | `nextRowId` | Long, optional | Next row ID used by row tracking. |
 
-A refresh commit stores its progress in the same snapshot that publishes its target data.
-Compaction and statistics snapshots carry progress forward. Ordinary data changes and manifest
-repairs that drop unavailable files clear the progress.
-
 ## Interpreting Record Counts
 
 The record counts are calculated per data file and are not logical row counts. For example, a
