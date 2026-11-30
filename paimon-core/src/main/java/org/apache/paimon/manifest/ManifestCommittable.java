@@ -18,9 +18,7 @@
 
 package org.apache.paimon.manifest;
 
-import org.apache.paimon.RefreshState;
 import org.apache.paimon.table.sink.CommitMessage;
-import org.apache.paimon.utils.JsonSerdeUtil;
 
 import javax.annotation.Nullable;
 
@@ -32,9 +30,6 @@ import java.util.Objects;
 
 /** Manifest commit message. */
 public class ManifestCommittable {
-
-    /** Carries refresh state through the existing committable properties serialization. */
-    public static final String REFRESH_STATE = "materialized-table.refresh-state";
 
     private final long identifier;
     @Nullable private final Long watermark;
@@ -74,11 +69,6 @@ public class ManifestCommittable {
 
     public void addProperty(String key, String value) {
         properties.put(key, value);
-    }
-
-    /** Attach refresh progress to the snapshot published by this committable. */
-    public void setRefreshState(RefreshState refreshState) {
-        addProperty(REFRESH_STATE, JsonSerdeUtil.toJson(refreshState));
     }
 
     public long identifier() {

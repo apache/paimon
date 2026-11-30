@@ -29,7 +29,6 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.manifest.FileKind;
-import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.reader.RecordReader;
@@ -111,19 +110,16 @@ public class RemoveUnexistingManifestsTest {
 
     @Test
     public void testDroppingUnavailableManifestClearsRefreshState() throws Exception {
-        commit(GenericRow.of(1, BinaryString.fromString("a")));
         RefreshState refreshState = new RefreshState(Collections.singletonMap("events@main", 7L));
-        try (TableCommitImpl commit = table.newCommit("refresh")) {
-            ManifestCommittable refresh = new ManifestCommittable(1);
-            refresh.setRefreshState(refreshState);
-            commit.withExpectedSnapshot(
-                    table.snapshotManager().latestSnapshot(),
-                    table.schemaManager().latestOrThrow("Missing target schema"));
-            commit.commit(refresh);
-            assertThat(commit.snapshotPublicationAttempted()).isTrue();
+        try (BatchTableWrite write = table.newBatchWriteBuilder().newWrite();
+                TableCommitImpl commit = table.newCommit("refresh")) {
+            write.write(GenericRow.of(1, BinaryString.fromString("a")));
+            commit.commitRefresh(write.prepareCommit(), refreshState);
         }
         Snapshot refreshed = table.snapshotManager().latestSnapshot();
+        assertThat(refreshed.id()).isEqualTo(Snapshot.FIRST_SNAPSHOT_ID);
         assertThat(refreshed.refreshState()).isEqualTo(refreshState);
+        assertThat(readCount()).isEqualTo(1);
         List<ManifestFileMeta> manifests = manifests();
         assertThat(manifests).hasSize(1);
         Path lostManifest =

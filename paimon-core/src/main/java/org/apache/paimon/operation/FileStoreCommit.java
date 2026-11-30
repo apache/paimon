@@ -18,6 +18,7 @@
 
 package org.apache.paimon.operation;
 
+import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.disk.IOManager;
@@ -25,7 +26,6 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.operation.metrics.CommitMetrics;
 import org.apache.paimon.partition.PartitionPredicate;
-import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.utils.FileStorePathFactory;
@@ -59,16 +59,6 @@ public interface FileStoreCommit extends AutoCloseable {
 
     FileStoreCommit withOperation(Snapshot.Operation operation);
 
-    /**
-     * Requires the expected head and persisted schema for a single append or overwrite snapshot. A
-     * null snapshot expects an empty table. The committable must not contain compaction changes.
-     */
-    FileStoreCommit withExpectedSnapshot(
-            @Nullable Snapshot expectedSnapshot, TableSchema expectedSchema);
-
-    /** Whether this committer has attempted to publish any snapshot. */
-    boolean snapshotPublicationAttempted();
-
     /** Operation recorded on snapshots committed by this instance, or null when unset. */
     @Nullable
     Snapshot.Operation operation();
@@ -77,7 +67,15 @@ public interface FileStoreCommit extends AutoCloseable {
     List<ManifestCommittable> filterCommitted(List<ManifestCommittable> committables);
 
     /** Commit from manifest committable with checkAppendFiles. */
-    int commit(ManifestCommittable committable, boolean checkAppendFiles);
+    default int commit(ManifestCommittable committable, boolean checkAppendFiles) {
+        return commit(committable, checkAppendFiles, null);
+    }
+
+    /** Publish refresh progress in the snapshot contributed by the append changes. */
+    int commit(
+            ManifestCommittable committable,
+            boolean checkAppendFiles,
+            @Nullable RefreshState refreshState);
 
     /**
      * Overwrite from manifest committable and partition.
@@ -87,10 +85,27 @@ public interface FileStoreCommit extends AutoCloseable {
      *     note that this partition does not necessarily equal to the partitions of the newly added
      *     key-values. This is just the partition to be cleaned up.
      */
-    int overwritePartition(Map<String, String> partition, ManifestCommittable committable);
+    default int overwritePartition(Map<String, String> partition, ManifestCommittable committable) {
+        return overwritePartition(partition, committable, null);
+    }
+
+    /** Publish refresh progress together with the overwrite changes. */
+    int overwritePartition(
+            Map<String, String> partition,
+            ManifestCommittable committable,
+            @Nullable RefreshState refreshState);
 
     /** Overwrite from manifest committable and specified partitions. */
-    int overwriteStaticPartitions(List<BinaryRow> partitions, ManifestCommittable committable);
+    default int overwriteStaticPartitions(
+            List<BinaryRow> partitions, ManifestCommittable committable) {
+        return overwriteStaticPartitions(partitions, committable, null);
+    }
+
+    /** Publish refresh progress together with the specified partition overwrite. */
+    int overwriteStaticPartitions(
+            List<BinaryRow> partitions,
+            ManifestCommittable committable,
+            @Nullable RefreshState refreshState);
 
     /**
      * Drop multiple partitions. The {@link Snapshot.CommitKind} of generated snapshot is {@link

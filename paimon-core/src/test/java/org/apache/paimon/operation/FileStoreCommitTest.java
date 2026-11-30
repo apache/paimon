@@ -45,7 +45,6 @@ import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.IndexManifestFile;
 import org.apache.paimon.manifest.ManifestCommittable;
-import org.apache.paimon.manifest.ManifestCommittableSerializer;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFile;
 import org.apache.paimon.manifest.ManifestFileMeta;
@@ -1140,8 +1139,7 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
         RefreshState refreshState = new RefreshState(Collections.singletonMap("events@main", 7L));
         try (FileStoreCommitImpl commit = store.newCommit("refresh", null)) {
             ManifestCommittable refresh = new ManifestCommittable(1);
-            refresh.setRefreshState(refreshState);
-            commit.commit(refresh, false);
+            commit.commit(refresh, false, refreshState);
         }
         assertThat(store.snapshotManager().latestSnapshot().refreshState()).isEqualTo(refreshState);
 
@@ -2308,7 +2306,6 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
                         });
         try (FileStoreCommitImpl commit = newCommitWithSnapshotCommit(store, "writer", publisher)) {
             assertThat(commit.commit(prepared, false)).isEqualTo(1);
-            assertThat(commit.snapshotPublicationAttempted()).isTrue();
         }
         assertThat(acquisitions.get()).isEqualTo(3);
         verify(publisher, times(1)).commitImpl(any(), any(), any(), any());
@@ -2370,7 +2367,6 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
                                                                                     IOException
                                                                                             .class,
                                                                                     "Release failed after validation failure"))));
-            assertThat(commit.snapshotPublicationAttempted()).isFalse();
         }
         assertThat(acquisitions.get()).isEqualTo(1);
         verify(preCallback, times(1)).call(any(), any(), any(), any());
@@ -2413,6 +2409,20 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
         }
         verify(preCallback, times(1)).call(any(), any(), any(), any());
         assertThat(store.snapshotManager().latestSnapshot()).isNull();
+    }
+
+    private ManifestCommittable prepareLockRetryCommittable(TestFileStore store) throws Exception {
+        AtomicReference<ManifestCommittable> prepared = new AtomicReference<>();
+        store.commitDataImpl(
+                Collections.singletonList(gen.nextInsert("20211110", 8, 1L, null, "a")),
+                gen::getPartition,
+                value -> 0,
+                false,
+                23L,
+                null,
+                Collections.emptyList(),
+                (commit, committable) -> prepared.set(committable));
+        return checkNotNull(prepared.get());
     }
 
     @Test
@@ -2580,6 +2590,7 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
                         })
                 .when(callback)
                 .call(any());
+        RefreshState refreshState = new RefreshState(Collections.singletonMap("events@main", 7L));
         try (FileStoreCommitImpl commit =
                 newCommitWithSnapshotCommit(
                         store,
@@ -2588,12 +2599,14 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
                         store.options(),
                         false,
                         Collections.singletonList(callback))) {
-            commit.commit(committable, false);
+            commit.commit(committable, false, refreshState);
         }
         assertThat(store.snapshotManager().snapshot(1).commitKind())
                 .isEqualTo(Snapshot.CommitKind.APPEND);
         assertThat(store.snapshotManager().snapshot(2).commitKind())
                 .isEqualTo(Snapshot.CommitKind.COMPACT);
+        assertThat(store.snapshotManager().snapshot(1).refreshState()).isEqualTo(refreshState);
+        assertThat(store.snapshotManager().snapshot(2).refreshState()).isEqualTo(refreshState);
         assertThat(events)
                 .containsExactly(
                         "acquire",
@@ -2763,12 +2776,7 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
                         ? new RefreshState(Collections.singletonMap("events@main", 7L))
                         : null;
         if (withRefreshState) {
-            committable.setRefreshState(refreshState);
             committable.addProperty("test-property", "kept");
-            ManifestCommittableSerializer serializer = new ManifestCommittableSerializer();
-            committable =
-                    serializer.deserialize(
-                            serializer.getVersion(), serializer.serialize(committable));
         }
         String commitUser = "retry-false-success";
         try (FileStoreCommitImpl commit =
@@ -2778,13 +2786,7 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
                         new FalseSuccessSnapshotCommit(
                                 new RenamingSnapshotCommit(
                                         store.snapshotManager(), Lock.empty())))) {
-            if (withRefreshState) {
-                FileSystemSchemaManager schemas =
-                        new FileSystemSchemaManager(store.fileIO(), store.options().path());
-                commit.withExpectedSnapshot(null, schemas.latestOrThrow("Missing target schema"));
-            }
-            commit.commit(committable, false);
-            assertThat(commit.snapshotPublicationAttempted()).isTrue();
+            commit.commit(committable, false, refreshState);
         }
 
         Snapshot latestSnapshot = checkNotNull(store.snapshotManager().latestSnapshot());
@@ -2794,9 +2796,7 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
         assertThat(latestSnapshot.refreshState()).isEqualTo(refreshState);
         if (withRefreshState) {
             assertThat(latestSnapshot.properties())
-                    .containsEntry("test-property", "kept")
-                    .doesNotContainKey(ManifestCommittable.REFRESH_STATE);
-            assertThat(committable.properties()).containsKey(ManifestCommittable.REFRESH_STATE);
+                    .containsExactlyEntriesOf(Collections.singletonMap("test-property", "kept"));
         }
         assertThat(store.readKvsFromSnapshot(latestSnapshot.id())).hasSize(1);
     }

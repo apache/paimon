@@ -138,10 +138,9 @@ public class FileStoreCommitManifestTest extends FileStoreCommitTestBase {
                                 null,
                                 null,
                                 Collections.emptyList(),
-                                (commit, committable) -> {
-                                    committable.setRefreshState(refreshState);
-                                    commit.overwritePartition(Collections.emptyMap(), committable);
-                                })
+                                (commit, committable) ->
+                                        commit.overwritePartition(
+                                                Collections.emptyMap(), committable, refreshState))
                         .get(0);
         assertThat(snapshot3.refreshState()).isEqualTo(refreshState);
 

@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.sink;
 
+import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.consumer.ConsumerManager;
@@ -33,7 +34,6 @@ import org.apache.paimon.operation.FileStoreCommit;
 import org.apache.paimon.operation.PartitionExpire;
 import org.apache.paimon.operation.metrics.CommitMetrics;
 import org.apache.paimon.partition.PartitionPredicate;
-import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.tag.Tag;
 import org.apache.paimon.tag.TagAutoCreation;
@@ -202,18 +202,6 @@ public class TableCommitImpl implements InnerTableCommit {
         return this;
     }
 
-    /** Checks the target before publishing a single snapshot. */
-    public TableCommitImpl withExpectedSnapshot(
-            @Nullable Snapshot expectedSnapshot, TableSchema expectedSchema) {
-        commit.withExpectedSnapshot(expectedSnapshot, expectedSchema);
-        return this;
-    }
-
-    /** See {@link FileStoreCommit#snapshotPublicationAttempted()}. */
-    public boolean snapshotPublicationAttempted() {
-        return commit.snapshotPublicationAttempted();
-    }
-
     @Override
     public TableCommitImpl withIOManager(IOManager ioManager) {
         commit.withIOManager(ioManager);
@@ -230,6 +218,15 @@ public class TableCommitImpl implements InnerTableCommit {
     public void commit(List<CommitMessage> commitMessages) {
         checkCommitted();
         commit(COMMIT_IDENTIFIER, commitMessages);
+    }
+
+    /** Publishes refreshed target data and its progress in the same snapshot. */
+    public void commitRefresh(List<CommitMessage> commitMessages, RefreshState refreshState) {
+        checkCommitted();
+        commitMultiple(
+                singletonList(createManifestCommittable(COMMIT_IDENTIFIER, commitMessages)),
+                false,
+                refreshState);
     }
 
     @Override
@@ -325,10 +322,17 @@ public class TableCommitImpl implements InnerTableCommit {
     }
 
     public void commitMultiple(List<ManifestCommittable> committables, boolean checkAppendFiles) {
+        commitMultiple(committables, checkAppendFiles, null);
+    }
+
+    private void commitMultiple(
+            List<ManifestCommittable> committables,
+            boolean checkAppendFiles,
+            @Nullable RefreshState refreshState) {
         if (overwritePartitionSpec == null && overwriteStaticPartitions == null) {
             int newSnapshots = 0;
             for (ManifestCommittable committable : committables) {
-                newSnapshots += commit.commit(committable, checkAppendFiles);
+                newSnapshots += commit.commit(committable, checkAppendFiles, refreshState);
             }
             if (!committables.isEmpty()) {
                 maintain(
@@ -352,9 +356,10 @@ public class TableCommitImpl implements InnerTableCommit {
             }
             int newSnapshots =
                     overwriteStaticPartitions == null
-                            ? commit.overwritePartition(overwritePartitionSpec, committable)
+                            ? commit.overwritePartition(
+                                    overwritePartitionSpec, committable, refreshState)
                             : commit.overwriteStaticPartitions(
-                                    overwriteStaticPartitions, committable);
+                                    overwriteStaticPartitions, committable, refreshState);
             maintain(
                     committable.identifier(),
                     maintainExecutor,

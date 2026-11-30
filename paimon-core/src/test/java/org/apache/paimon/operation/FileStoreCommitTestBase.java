@@ -25,7 +25,6 @@ import org.apache.paimon.TestKeyValueGenerator;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
-import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.mergetree.compact.DeduplicateMergeFunction;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
@@ -45,11 +44,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
-import static org.apache.paimon.utils.Preconditions.checkNotNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Test fixtures shared by file store commit tests. */
@@ -72,21 +69,6 @@ abstract class FileStoreCommitTestBase {
         Predicate<Path> pathPredicate = path -> path.toString().contains(tempDir.toString());
         assertThat(FailingFileIO.openInputStreams(pathPredicate)).isEmpty();
         assertThat(FailingFileIO.openOutputStreams(pathPredicate)).isEmpty();
-    }
-
-    protected ManifestCommittable prepareLockRetryCommittable(TestFileStore store)
-            throws Exception {
-        AtomicReference<ManifestCommittable> prepared = new AtomicReference<>();
-        store.commitDataImpl(
-                Collections.singletonList(gen.nextInsert("20211110", 8, 1L, null, "a")),
-                gen::getPartition,
-                value -> 0,
-                false,
-                23L,
-                null,
-                Collections.emptyList(),
-                (commit, committable) -> prepared.set(committable));
-        return checkNotNull(prepared.get());
     }
 
     protected TestFileStore createStore(boolean failing, Map<String, String> options)
