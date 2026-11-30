@@ -19,6 +19,7 @@
 package org.apache.paimon.flink.dataevolution;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Blob;
@@ -36,10 +37,10 @@ import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.flink.sink.Committable;
 import org.apache.paimon.flink.utils.BoundedOneInputOperator;
 import org.apache.paimon.index.IndexFileHandler;
+import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
-import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.operation.AbstractFileStoreWrite;
 import org.apache.paimon.reader.RecordReader;
@@ -60,6 +61,7 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.BlobDescriptorResolvingRow;
 import org.apache.paimon.utils.CloseableIterator;
 import org.apache.paimon.utils.CommitIncrement;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.ProjectedRow;
 import org.apache.paimon.utils.Range;
@@ -127,6 +129,7 @@ public class DataEvolutionPartialWriteOperator
     private transient FirstRowIdLookup firstRowIdLookup;
     private transient Map<Long, BinaryRow> firstIdToPartition;
     private transient Map<Long, List<DataFileMeta>> firstIdToFiles;
+    private transient Snapshot baseSnapshot;
     private transient Map<BinaryRow, Map<String, DeletionFile>> deletionFilesByPartition;
     private transient Range currentRange;
     @Nullable private transient DeletionVector currentDeletionVector;
@@ -249,12 +252,13 @@ public class DataEvolutionPartialWriteOperator
         firstIdToPartition = new HashMap<>();
         firstIdToFiles = new HashMap<>();
 
+        baseSnapshot = table.snapshotManager().snapshot(baseSnapshotId);
         List<ManifestEntry> entries =
                 table.store()
                         .newScan()
                         .withManifestEntryFilter(
                                 DataEvolutionPartialWriteOperator::isRowIdRoutingFile)
-                        .withSnapshot(baseSnapshotId)
+                        .withSnapshot(baseSnapshot)
                         .plan()
                         .files();
 
@@ -268,25 +272,7 @@ public class DataEvolutionPartialWriteOperator
         }
         firstRowIdLookup = new FirstRowIdLookup(new ArrayList<>(rowIdSet));
 
-        deletionFilesByPartition = Collections.emptyMap();
-        if (checkSourceDeletionVectors) {
-            deletionFilesByPartition = new HashMap<>();
-            IndexFileHandler indexFileHandler = table.store().newIndexFileHandler();
-            for (IndexManifestEntry entry :
-                    indexFileHandler.scan(
-                            table.snapshotManager().snapshot(baseSnapshotId),
-                            DELETION_VECTORS_INDEX)) {
-                if (entry.bucket() == UNAWARE_BUCKET) {
-                    deletionFilesByPartition
-                            .computeIfAbsent(entry.partition(), ignored -> new HashMap<>())
-                            .putAll(
-                                    indexFileHandler
-                                            .dvIndex(entry.partition(), entry.bucket())
-                                            .toDeletionFiles(
-                                                    Collections.singletonList(entry.indexFile())));
-                }
-            }
-        }
+        deletionFilesByPartition = new HashMap<>();
 
         // initialize table read & table write
         // The split built below contains only non-blob files. Raw blob columns must be removed
@@ -342,15 +328,31 @@ public class DataEvolutionPartialWriteOperator
     @Nullable
     private DeletionVector deletionVector(long firstRowId, List<DataFileMeta> files)
             throws IOException {
+        if (!checkSourceDeletionVectors) {
+            return null;
+        }
         Map<String, DeletionFile> deletionFiles =
-                deletionFilesByPartition.get(firstIdToPartition.get(firstRowId));
-        if (deletionFiles == null || deletionFiles.isEmpty()) {
+                deletionFilesByPartition.computeIfAbsent(
+                        firstIdToPartition.get(firstRowId), this::loadDeletionFiles);
+        if (deletionFiles.isEmpty()) {
             return null;
         }
 
         DataFileMeta anchor = retrieveAnchorFile(files, file -> file);
         DeletionFile deletionFile = deletionFiles.get(anchor.fileName());
         return deletionFile == null ? null : DeletionVector.read(table.fileIO(), deletionFile);
+    }
+
+    private Map<String, DeletionFile> loadDeletionFiles(BinaryRow partition) {
+        Pair<BinaryRow, Integer> bucket = Pair.of(partition, UNAWARE_BUCKET);
+        IndexFileHandler handler = table.store().newIndexFileHandler();
+        List<IndexFileMeta> indexFiles =
+                handler.scanBuckets(
+                                baseSnapshot, DELETION_VECTORS_INDEX, Collections.singleton(bucket))
+                        .get(bucket);
+        return indexFiles == null
+                ? Collections.emptyMap()
+                : handler.dvIndex(partition, UNAWARE_BUCKET).toDeletionFiles(indexFiles);
     }
 
     private void finishWriter() throws Exception {

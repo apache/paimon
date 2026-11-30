@@ -19,10 +19,18 @@
 package org.apache.paimon.flink.action;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BlobDescriptor;
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.flink.dataevolution.DataEvolutionPartialWriteOperator;
+import org.apache.paimon.flink.sink.Committable;
+import org.apache.paimon.fs.Path;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.SpecialFields;
+import org.apache.paimon.types.RowType;
 
+import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness;
 import org.apache.flink.table.functions.ScalarFunction;
 import org.apache.flink.table.planner.factories.TestValuesTableFactory;
 import org.apache.flink.types.Row;
@@ -1684,6 +1692,53 @@ public class DataEvolutionMergeIntoActionITCase extends ActionITCaseBase {
                 assertEquals(originalFiles.get(0).getField(1), file.getField(1));
                 assertEquals(4L, file.getField(2));
             }
+        }
+    }
+
+    @Test
+    public void testIdleDirectRowIdWriterDoesNotReadDeletionVectorManifest() throws Exception {
+        sEnv.executeSql(
+                "CREATE TABLE dv_target (id INT, v INT) "
+                        + "WITH ('bucket' = '-1', 'row-tracking.enabled' = 'true', "
+                        + "'data-evolution.enabled' = 'true', 'deletion-vectors.enabled' = 'true')");
+        insertInto("dv_target", "(1, 1)", "(2, 2)");
+        createAction(
+                        DeleteAction.class,
+                        "delete",
+                        "--warehouse",
+                        warehouse,
+                        "--database",
+                        database,
+                        "--table",
+                        "dv_target",
+                        "--where",
+                        "id = 2",
+                        "--sink_parallelism",
+                        "1")
+                .run();
+
+        FileStoreTable table = getFileStoreTable("dv_target");
+        Snapshot snapshot = table.snapshotManager().latestSnapshot();
+        Path manifest =
+                table.store().newIndexFileHandler().indexManifestFilePath(snapshot.indexManifest());
+        Path hiddenManifest = new Path(manifest.getParent(), manifest.getName() + ".hidden");
+        RowType sourceType = RowType.of(table.rowType().getFields().get(1), SpecialFields.ROW_ID);
+        DataEvolutionPartialWriteOperator operator =
+                new DataEvolutionPartialWriteOperator(
+                        table,
+                        sourceType,
+                        Collections.singletonList("v"),
+                        snapshot.id(),
+                        null,
+                        true);
+        assertTrue(table.fileIO().rename(manifest, hiddenManifest));
+        try (OneInputStreamOperatorTestHarness<InternalRow, Committable> harness =
+                new OneInputStreamOperatorTestHarness<>(operator)) {
+            harness.open();
+            harness.endInput();
+            assertTrue(harness.getOutput().isEmpty());
+        } finally {
+            assertTrue(table.fileIO().rename(hiddenManifest, manifest));
         }
     }
 
