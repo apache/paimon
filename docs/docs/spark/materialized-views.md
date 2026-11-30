@@ -41,8 +41,8 @@ CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name AS query;
 
 The statement creates an unpartitioned Data Evolution backing table with
 `type=materialized-table` and deletion vectors, then populates it synchronously.
-The backing table inherits the catalog's table defaults. It supports Parquet and ROW
-files, with Parquet as Paimon's default format.
+The backing table inherits the catalog's file format. It supports Parquet, ROW, ORC,
+and Avro. Paimon uses Parquet by default.
 In Spark, the view exposes the columns of the `SELECT`.
 Paimon stores the query in the backing table's `materialized-table.definition-query`
 property. For a single-source query without `WHERE`, backing files preserve source row IDs
@@ -115,9 +115,11 @@ REFRESH MATERIALIZED VIEW paimon.default.annotated_events;
 ```
 
 Paimon reads join keys from affected row-ID ranges in the previous and current snapshots of
-both sources. Eligible partition predicates restrict the ranges read for affected keys.
-Paimon uses eligible single-source predicates and the affected keys to prune files for
-the old and new joins, then applies the change in multiplicity of each result row.
+both sources. Eligible single-source predicates prune files when collecting keys and
+evaluating the old and new joins. Paimon also prunes files using affected keys when
+the file comparison matches Spark semantics. Spark applies the exact WHERE and key
+conditions to the selected rows. Paimon then applies the change in multiplicity of each result row.
 Both source positions are committed with the refreshed data in one target snapshot.
 Paimon rebuilds the view when the source history or schema requires it, or when the
-affected keys or projected changes exceed the incremental budget.
+affected keys or projected changes exceed the incremental budget. The budget for collecting
+projected changes also respects Spark's `spark.driver.maxResultSize` setting.
