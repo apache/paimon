@@ -2840,15 +2840,6 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "Whether to compact blob files when compacting a data evolution table.");
 
-    public static final ConfigOption<Boolean> SCHEMA_IGNORE_UNCHANGED_COMMIT =
-            key("schema.ignore-unchanged-commit")
-                    .booleanType()
-                    .defaultValue(false)
-                    .withDescription(
-                            "Whether to skip creating a new schema revision when an ALTER leaves "
-                                    + "the table schema unchanged. Validation is still performed. "
-                                    + "Hive catalog ALTERs on the main branch always create a new revision.");
-
     public static final ConfigOption<Boolean> SNAPSHOT_IGNORE_EMPTY_COMMIT =
             key("snapshot.ignore-empty-commit")
                     .booleanType()
