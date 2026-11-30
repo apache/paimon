@@ -228,9 +228,6 @@ def _prepare_metadata_tables(connection, frames_table, metadata):
             "row-tracking.enabled": "true",
             "data-evolution.enabled": "true",
         }
-        if str(frames_table.table_path).startswith("oss://"):
-            # The native Jindo writer cannot create directories on OSS.
-            options["write.native.enabled"] = "false"
         paimon_schema = PaimonSchema.from_pyarrow_schema(
             schema,
             options=options,
@@ -245,6 +242,16 @@ def _prepare_metadata_tables(connection, frames_table, metadata):
         table = connection.catalog.get_table(identifier)
         tables[name] = table
     return tables
+
+
+def _metadata_write_tables(tables):
+    # Resolve each companion's own location, including on existing REST tables.
+    # The native Jindo writer cannot create directories on OSS.
+    return {
+        name: table.copy({"write.native.enabled": "false"})
+        if str(table.table_path).startswith("oss://") else table
+        for name, table in tables.items()
+    }
 
 
 def _commit_metadata(

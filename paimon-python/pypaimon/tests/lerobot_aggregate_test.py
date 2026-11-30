@@ -20,7 +20,6 @@ import uuid
 from contextlib import nullcontext
 from decimal import Decimal
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -31,45 +30,46 @@ import pytest
 
 from pypaimon import Schema as PaimonSchema
 from pypaimon.catalog.catalog_exception import TableNotExistException
-from pypaimon.common.options import Options
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.data.generic_variant import GenericVariant
 import pypaimon.multimodal as pm
 from pypaimon.multimodal.lerobot import aggregate
 from pypaimon.multimodal.lerobot.aggregate import _batch_stats, _transform_frames
-from pypaimon.multimodal.lerobot.metadata import (
-    _managed_table_options, _prepare_metadata_tables,
-)
+from pypaimon.multimodal.lerobot.metadata import _metadata_write_tables
 from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 
 
 pytestmark = pytest.mark.skipif(sys.version_info < (3, 10), reason="LeRobot import requires Python 3.10+")
 
 
-@pytest.mark.parametrize("table_path, native_write", [
-    ("oss://bucket/robot_frames", "false"),
-    ("file:///tmp/robot_frames", None),
+@pytest.mark.parametrize("episodes_path, datasets_path", [
+    ("oss://bucket/episodes", "oss://bucket/datasets"),
+    ("file:///tmp/episodes", "oss://bucket/datasets"),
 ])
-def test_metadata_tables_avoid_native_jindo_writer(table_path, native_write):
-    catalog = Mock()
-    frames_table = SimpleNamespace(
-        identifier="default.robot_frames",
-        table_path=table_path,
-        table_schema=SimpleNamespace(
-            options=_managed_table_options("default.robot")),
-    )
-    metadata = {
-        "episodes_schema": pa.schema([("episode_index", pa.int64())]),
-        "datasets_table": pa.table({"id": ["source"]}),
+def test_metadata_writers_use_each_companion_location(episodes_path, datasets_path):
+    tables = {
+        "episodes": Mock(table_path=episodes_path),
+        "datasets": Mock(table_path=datasets_path),
     }
+    writable = _metadata_write_tables(tables)
 
-    _prepare_metadata_tables(SimpleNamespace(catalog=catalog), frames_table, metadata)
+    for name, table in tables.items():
+        if table.table_path.startswith("oss://"):
+            table.copy.assert_called_once_with({"write.native.enabled": "false"})
+            assert writable[name] is table.copy.return_value
+        else:
+            table.copy.assert_not_called()
+            assert writable[name] is table
 
-    assert catalog.create_table.call_count == 2
-    for call in catalog.create_table.call_args_list:
-        options = call.args[1].options
-        assert options.get("write.native.enabled") == native_write
-        assert CoreOptions(Options(options)).native_write_enabled() == (native_write is None)
+
+def test_metadata_writer_fallback_covers_import_and_append(setup):
+    conn, sources = setup
+    with patch.object(aggregate, "_metadata_write_tables",
+                      wraps=_metadata_write_tables) as select_writers:
+        conn.load_from_lerobot("metadata_writers", sources[0])
+        conn.append_to_lerobot("metadata_writers", sources[1])
+
+    assert select_writers.call_count == 2
+    assert rows(conn, "metadata_writers_frames").num_rows == 10
 
 
 def variant_value(value):
