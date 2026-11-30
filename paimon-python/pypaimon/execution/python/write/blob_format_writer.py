@@ -38,6 +38,7 @@ from pypaimon.table.row.blob import (
     BlobData,
     BlobDescriptor,
     BlobDescriptorSerde,
+    OffsetInputStream,
 )
 from pypaimon.common.delta_varint_compressor import DeltaVarintCompressor
 
@@ -301,14 +302,22 @@ class BlobFormatWriter:
         else:
             stream = blob_value.new_input_stream()
             try:
-                chunk = stream.read(self.copy_buffer_size)
-                while chunk:
+                for chunk in self._read_blob_chunks(stream):
                     crc32 = self._write_with_crc(chunk, crc32)
-                    chunk = stream.read(self.copy_buffer_size)
             finally:
                 stream.close()
 
         return blob_pos, self.position - blob_pos, crc32
+
+    def _read_blob_chunks(self, stream):
+        if type(stream) is OffsetInputStream:
+            yield from stream._read_chunks(self.copy_buffer_size)
+            return
+        while True:
+            chunk = stream.read(self.copy_buffer_size)
+            if not chunk:
+                return
+            yield chunk
 
     def _write_with_crc(self, data: bytes, crc32: int) -> int:
         crc32 = crc_backend.crc32(data, crc32)

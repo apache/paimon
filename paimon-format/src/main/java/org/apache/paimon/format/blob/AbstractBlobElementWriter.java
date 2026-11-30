@@ -20,6 +20,7 @@ package org.apache.paimon.format.blob;
 
 import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.BlobConsumer;
+import org.apache.paimon.data.BlobData;
 import org.apache.paimon.data.BlobDescriptor;
 import org.apache.paimon.data.BlobFetchMetricReporter;
 import org.apache.paimon.data.BlobRef;
@@ -57,9 +58,10 @@ abstract class AbstractBlobElementWriter implements BlobElementSerializer.Writer
     private final BlobFetchMetricReporter blobFetchMetricReporter;
     private final boolean transferMetricsEnabled;
     private final CRC32 crc32;
-    private final byte[] copyBuffer;
+    private final int copyBufferSize;
     private final ReusingBlobRefStreamProvider reuseSource;
 
+    private byte[] copyBuffer;
     private String pathString;
 
     AbstractBlobElementWriter(
@@ -82,7 +84,7 @@ abstract class AbstractBlobElementWriter implements BlobElementSerializer.Writer
         this.blobFetchMetricReporter = blobFetchMetricReporter;
         this.transferMetricsEnabled = transferMetricsEnabled(blobFetchMetricReporter);
         this.crc32 = new CRC32();
-        this.copyBuffer = new byte[copyBufferSize];
+        this.copyBufferSize = copyBufferSize;
         this.reuseSource = new ReusingBlobRefStreamProvider();
     }
 
@@ -132,11 +134,17 @@ abstract class AbstractBlobElementWriter implements BlobElementSerializer.Writer
 
     /**
      * Prepares the byte source for a blob, or returns {@code null} to write it as NULL (missing
-     * file / fetch failure). An exact {@link BlobRef} with known length reuses one source stream
-     * (bounded to the descriptor); other blobs open their own stream and read until EOF.
+     * file / fetch failure). An exact {@link BlobData} supplies its payload array directly. An
+     * exact {@link BlobRef} with known length reuses one source stream bounded to the descriptor.
      */
     protected final @Nullable BlobCopySource prepareBlobSource(Blob blob) throws IOException {
         // Exact class only: subclasses may override newInputStream() and must not be bypassed.
+        if (blob != null && blob.getClass() == BlobData.class) {
+            byte[] data = blob.toData();
+            if (data != null) {
+                return new BlobCopySource(data);
+            }
+        }
         if (blob != null && blob.getClass() == BlobRef.class) {
             BlobRef ref = (BlobRef) blob;
             long length = ref.toDescriptor().length();
@@ -193,44 +201,60 @@ abstract class AbstractBlobElementWriter implements BlobElementSerializer.Writer
 
     protected final BlobDescriptor writeBlobData(BlobCopySource source) throws IOException {
         long blobPosition = out.getPos();
-        if (source.reused()) {
-            try {
-                if (transferMetricsEnabled) {
-                    copyWithMetrics(source.stream(), source.length());
-                } else {
-                    copyExactly(source.stream(), source.length());
+        boolean reused = source.stream != null && source.length >= 0;
+        try (SeekableInputStream streamToClose = reused ? null : source.stream) {
+            if (transferMetricsEnabled) {
+                copyWithMetrics(source);
+            } else if (source.data != null) {
+                writeData(source.data);
+            } else if (reused) {
+                copyExactly(source.stream, source.length);
+            } else {
+                byte[] buffer = copyBufferFor(-1);
+                int bytesRead = streamToClose.read(buffer);
+                while (bytesRead >= 0) {
+                    write(buffer, 0, bytesRead);
+                    bytesRead = streamToClose.read(buffer);
                 }
-            } catch (IOException | RuntimeException e) {
-                blobFetchMetricReporter.recordFetchFailure(e);
+            }
+        } catch (IOException | RuntimeException e) {
+            blobFetchMetricReporter.recordFetchFailure(e);
+            if (reused) {
                 // Source is at an unknown position now; drop it so the next blob reopens.
                 reuseSource.discardQuietly();
-                throw e;
             }
-        } else {
-            try (SeekableInputStream stream = source.stream()) {
-                if (transferMetricsEnabled) {
-                    copyWithMetrics(stream, -1L);
-                } else {
-                    int bytesRead = stream.read(copyBuffer);
-                    while (bytesRead >= 0) {
-                        write(copyBuffer, bytesRead);
-                        bytesRead = stream.read(copyBuffer);
-                    }
-                }
-            } catch (IOException | RuntimeException e) {
-                blobFetchMetricReporter.recordFetchFailure(e);
-                throw e;
-            }
+            throw e;
         }
         return new BlobDescriptor(pathString, blobPosition, out.getPos() - blobPosition);
     }
 
+    private byte[] copyBufferFor(long length) {
+        int required = length < 0 ? copyBufferSize : (int) Math.min(copyBufferSize, length);
+        if (copyBuffer == null || copyBuffer.length < required) {
+            copyBuffer = new byte[required];
+        }
+        return copyBuffer;
+    }
+
+    private void writeData(byte[] data) throws IOException {
+        int offset = 0;
+        while (offset < data.length) {
+            int length = Math.min(copyBufferSize, data.length - offset);
+            write(data, offset, length);
+            offset += length;
+        }
+    }
+
     /** Copies exactly {@code length} bytes from {@code stream}, throwing on premature EOF. */
     private void copyExactly(SeekableInputStream stream, long length) throws IOException {
+        if (length == 0) {
+            return;
+        }
+        byte[] buffer = copyBufferFor(length);
         long remaining = length;
         while (remaining > 0) {
-            int toRead = (int) Math.min(copyBuffer.length, remaining);
-            int bytesRead = stream.read(copyBuffer, 0, toRead);
+            int toRead = (int) Math.min(buffer.length, remaining);
+            int bytesRead = stream.read(buffer, 0, toRead);
             if (bytesRead < 0) {
                 throw new EOFException(
                         String.format(
@@ -243,7 +267,7 @@ abstract class AbstractBlobElementWriter implements BlobElementSerializer.Writer
                         "Source returned 0 bytes while copying BLOB payload for field "
                                 + blobFieldName);
             }
-            write(copyBuffer, bytesRead);
+            write(buffer, 0, bytesRead);
             remaining -= bytesRead;
         }
     }
@@ -258,20 +282,30 @@ abstract class AbstractBlobElementWriter implements BlobElementSerializer.Writer
     }
 
     /** Opt-in accounting around the payload-copy loop only. */
-    private void copyWithMetrics(SeekableInputStream stream, long length) throws IOException {
+    private void copyWithMetrics(BlobCopySource source) throws IOException {
         long started = System.nanoTime();
+        long length = source.length;
         long readBytes = 0;
         long writtenBytes = 0;
         long remaining = length;
         boolean completed = false;
         try {
+            byte[] buffer = source.data;
+            if (buffer == null && length != 0) {
+                buffer = copyBufferFor(length);
+            }
             while (length < 0 || remaining > 0) {
                 int toRead =
-                        length < 0
-                                ? copyBuffer.length
-                                : (int) Math.min(copyBuffer.length, remaining);
-                int bytesRead =
-                        length < 0 ? stream.read(copyBuffer) : stream.read(copyBuffer, 0, toRead);
+                        length < 0 ? copyBufferSize : (int) Math.min(copyBufferSize, remaining);
+                int offset = source.data == null ? 0 : (int) readBytes;
+                int bytesRead;
+                if (source.data != null) {
+                    bytesRead = toRead;
+                } else if (length < 0) {
+                    bytesRead = source.stream.read(buffer);
+                } else {
+                    bytesRead = source.stream.read(buffer, 0, toRead);
+                }
                 if (bytesRead < 0) {
                     if (length >= 0) {
                         throw new EOFException(
@@ -288,7 +322,7 @@ abstract class AbstractBlobElementWriter implements BlobElementSerializer.Writer
                                     + blobFieldName);
                 }
                 readBytes += bytesRead;
-                write(copyBuffer, bytesRead);
+                write(buffer, offset, bytesRead);
                 writtenBytes += bytesRead;
                 remaining -= bytesRead;
             }
@@ -328,12 +362,12 @@ abstract class AbstractBlobElementWriter implements BlobElementSerializer.Writer
     }
 
     protected final void write(byte[] bytes) throws IOException {
-        write(bytes, bytes.length);
+        write(bytes, 0, bytes.length);
     }
 
-    private void write(byte[] bytes, int length) throws IOException {
-        crc32.update(bytes, 0, length);
-        out.write(bytes, 0, length);
+    private void write(byte[] bytes, int offset, int length) throws IOException {
+        crc32.update(bytes, offset, length);
+        out.write(bytes, offset, length);
     }
 
     private boolean shouldWriteNullOnFetchFailure(Throwable e) {
@@ -390,24 +424,20 @@ abstract class AbstractBlobElementWriter implements BlobElementSerializer.Writer
     /** The byte source of a single blob payload to be copied into the blob file. */
     protected static final class BlobCopySource {
 
-        private final SeekableInputStream stream;
+        private final @Nullable SeekableInputStream stream;
+        private final @Nullable byte[] data;
         private final long length;
 
         private BlobCopySource(SeekableInputStream stream, long length) {
             this.stream = stream;
+            this.data = null;
             this.length = length;
         }
 
-        private boolean reused() {
-            return length >= 0;
-        }
-
-        private SeekableInputStream stream() {
-            return stream;
-        }
-
-        private long length() {
-            return length;
+        private BlobCopySource(byte[] data) {
+            this.stream = null;
+            this.data = data;
+            this.length = data.length;
         }
     }
 

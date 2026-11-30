@@ -237,6 +237,51 @@ class BlobTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 CoreOptions(Options({'blob.copy-buffer-size': bad})).blob_copy_buffer_size()
 
+    def test_blob_writer_bounds_short_reads_and_writes_inline_bytes_directly(self):
+        from pypaimon.execution.python.write.blob_format_writer import BlobFormatWriter
+
+        class ShortStream(io.BytesIO):
+            def __init__(self):
+                super().__init__(b"prefix0123456789suffix")
+                self.requests = []
+                self.position_checks = 0
+
+            def read(self, size=-1):
+                self.requests.append(size)
+                return super().read(min(size, 2))
+
+            def tell(self):
+                self.position_checks += 1
+                return super().tell()
+
+        streams = [ShortStream() for _ in range(4)]
+        uri_reader = MagicMock()
+        uri_reader.new_input_stream.side_effect = streams
+        field = DataField(0, "payload", AtomicType("BLOB"))
+        inline = BlobData(b"inline bytes")
+        uri = "test://source"
+        with open(self.file, 'wb') as output:
+            observed_output = MagicMock(wraps=output)
+            writer = BlobFormatWriter(observed_output, copy_buffer_size=4)
+            for offset, length in [(6, 0), (6, 1), (6, 7), (19, -1)]:
+                value = BlobRef(uri_reader, BlobDescriptor(uri, offset, length))
+                writer.add_element(GenericRow([value], [field], RowKind.INSERT))
+            writer.add_element(GenericRow([inline], [field], RowKind.INSERT))
+            writer.close()
+
+        self.assertEqual([[], [1], [4, 4, 3, 1], [4, 4, 4]], [s.requests for s in streams])
+        self.assertEqual([1, 1, 1, 0], [s.position_checks for s in streams])
+        self.assertTrue(all(s.closed for s in streams))
+        self.assertTrue(any(args[0][0] is inline.data for args in observed_output.write.call_args_list))
+        file_io = LocalFileIO(self.temp_dir, Options({}))
+        reader = FormatBlobReader(file_io, self.file, [field.name], [field], None, False)
+        try:
+            self.assertEqual(
+                [b"", b"0", b"0123456", b"fix", inline.data],
+                reader.read_arrow_batch().column(0).to_pylist())
+        finally:
+            reader.close()
+
     def test_from_data(self):
         """Test Blob.from_data() method."""
         test_data = b"test data"

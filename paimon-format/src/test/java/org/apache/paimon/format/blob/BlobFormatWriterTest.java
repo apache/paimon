@@ -22,6 +22,7 @@ import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.BlobArrayPlaceholder;
+import org.apache.paimon.data.BlobData;
 import org.apache.paimon.data.BlobDescriptor;
 import org.apache.paimon.data.BlobFetchMetricReporter;
 import org.apache.paimon.data.BlobMapPlaceholder;
@@ -32,6 +33,7 @@ import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.fs.ByteArraySeekableStream;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.PositionOutputStreamWrapper;
@@ -547,6 +549,93 @@ public class BlobFormatWriterTest {
         assertThat(readBackBlobs(outputFile, 1)).containsExactly(source);
     }
 
+    @Test
+    public void testCopyBufferGrowsWithBlobRefLength(@TempDir java.nio.file.Path tempDir)
+            throws Exception {
+        String uri = "mem://file";
+        byte[] source = sequentialBytes(22);
+        RecordingUriReader reader = new RecordingUriReader(singleFile(uri, source));
+        java.nio.file.Path outputFile = tempDir.resolve("growing.blob");
+        try (PositionOutputStream out =
+                        new LocalFileIO.LocalPositionOutputStream(outputFile.toFile());
+                BlobFormatWriter writer =
+                        new BlobFormatWriter(
+                                out,
+                                null,
+                                RowType.of(DataTypes.BLOB()),
+                                false,
+                                false,
+                                BlobFetchMetricReporter.NOOP,
+                                8)) {
+            writer.addElement(GenericRow.of(new BlobRef(reader, new BlobDescriptor(uri, 0, 0))));
+            CountingSeekableInputStream stream = reader.opened.get(0);
+            assertThat(stream.lastReadBuffer).isNull();
+            writer.addElement(GenericRow.of(new BlobRef(reader, new BlobDescriptor(uri, 0, 2))));
+            assertThat(stream.lastReadBuffer).hasSize(2);
+            writer.addElement(GenericRow.of(new BlobRef(reader, new BlobDescriptor(uri, 2, 5))));
+            byte[] grownBuffer = stream.lastReadBuffer;
+            assertThat(grownBuffer).hasSize(5);
+            writer.addElement(GenericRow.of(new BlobRef(reader, new BlobDescriptor(uri, 7, 1))));
+            assertThat(stream.lastReadBuffer).isSameAs(grownBuffer);
+            writer.addElement(GenericRow.of(new BlobRef(reader, new BlobDescriptor(uri, 8, 12))));
+            assertThat(stream.lastReadBuffer).hasSize(8);
+            writer.addElement(GenericRow.of(new BlobRef(reader, new BlobDescriptor(uri, 20, -1))));
+            assertThat(reader.opened.get(1).lastReadBuffer).isSameAs(stream.lastReadBuffer);
+        }
+        assertThat(readBackBlobs(outputFile, 6))
+                .containsExactly(
+                        new byte[0],
+                        Arrays.copyOfRange(source, 0, 2),
+                        Arrays.copyOfRange(source, 2, 7),
+                        Arrays.copyOfRange(source, 7, 8),
+                        Arrays.copyOfRange(source, 8, 20),
+                        Arrays.copyOfRange(source, 20, 22));
+    }
+
+    @Test
+    public void testBlobDataWritesOriginalArrayInChunks(@TempDir java.nio.file.Path tempDir)
+            throws Exception {
+        byte[] payload = sequentialBytes(9);
+        byte[] subclassPayload = {9, 8, 7};
+        java.nio.file.Path outputFile = tempDir.resolve("inline.blob");
+        List<Integer> offsets = new ArrayList<>();
+        List<Integer> lengths = new ArrayList<>();
+        try (PositionOutputStream out =
+                        new PositionOutputStreamWrapper(
+                                new LocalFileIO.LocalPositionOutputStream(outputFile.toFile())) {
+                            @Override
+                            public void write(byte[] b, int off, int len) throws IOException {
+                                if (b == payload) {
+                                    offsets.add(off);
+                                    lengths.add(len);
+                                }
+                                super.write(b, off, len);
+                            }
+                        };
+                BlobFormatWriter writer =
+                        new BlobFormatWriter(
+                                out,
+                                null,
+                                RowType.of(DataTypes.BLOB()),
+                                false,
+                                false,
+                                BlobFetchMetricReporter.NOOP,
+                                4)) {
+            writer.addElement(GenericRow.of(Blob.fromData(payload)));
+            writer.addElement(
+                    GenericRow.of(
+                            new BlobData(payload) {
+                                @Override
+                                public SeekableInputStream newInputStream() {
+                                    return new ByteArraySeekableStream(subclassPayload);
+                                }
+                            }));
+        }
+        assertThat(offsets).containsExactly(0, 4, 8);
+        assertThat(lengths).containsExactly(4, 4, 1);
+        assertThat(readBackBlobs(outputFile, 2)).containsExactly(payload, subclassPayload);
+    }
+
     private static BlobFormatWriter newWriter(java.nio.file.Path outputFile, RowType rowType)
             throws java.io.FileNotFoundException {
         return newWriter(
@@ -684,6 +773,7 @@ public class BlobFormatWriterTest {
     private static final class CountingSeekableInputStream extends SeekableInputStream {
 
         private final byte[] data;
+        private byte[] lastReadBuffer;
         private int pos;
         private int maxReadRequest;
         private int closeCount;
@@ -716,6 +806,7 @@ public class BlobFormatWriterTest {
             if (len == 0) {
                 return 0;
             }
+            lastReadBuffer = b;
             maxReadRequest = Math.max(maxReadRequest, len);
             if (pos >= data.length) {
                 return -1;
