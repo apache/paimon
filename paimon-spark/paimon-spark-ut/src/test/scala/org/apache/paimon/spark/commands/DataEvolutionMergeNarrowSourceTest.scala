@@ -54,6 +54,20 @@ class DataEvolutionMergeNarrowSourceTest extends PaimonSparkTestBase with Adapti
   private def fileTable(plan: LogicalPlan): FileStoreTable =
     relation(plan).table.asInstanceOf[SparkTable].getTable.asInstanceOf[FileStoreTable]
 
+  private val legacyTimestampKey = "log.scan.timestamp-millis"
+
+  private def persistLegacyTimestamp(tableName: String, timestampMillis: Long): Unit = {
+    val table = loadTable(tableName)
+    val schemas = new FileSystemSchemaManager(table.fileIO(), table.location())
+    val schema = schemas.latest().get()
+    val options = new JHashMap[String, String](schema.options())
+    options.put(legacyTimestampKey, timestampMillis.toString)
+    table
+      .fileIO()
+      .overwriteFileUtf8(schemas.toSchemaPath(schema.id()), schema.copy(options).toString)
+    paimonCatalog.invalidateTable(Identifier.create(dbName0, tableName))
+  }
+
   private def withTables(dataEvolutionSource: Boolean = false)(body: => Unit): Unit = {
     withSparkSQLConf(
       "spark.paimon.write.use-v2-write" -> "false",
@@ -248,20 +262,12 @@ class DataEvolutionMergeNarrowSourceTest extends PaimonSparkTestBase with Adapti
       assert(historical.timeMillis() < latest.timeMillis())
 
       // Emulate a legacy catalog schema while keeping both snapshots on that schema ID.
-      val schemas = new FileSystemSchemaManager(source.fileIO(), source.location())
-      val schema = schemas.latest().get()
-      val options = new JHashMap[String, String](schema.options())
-      val legacyKey = "log.scan.timestamp-millis"
-      options.put(legacyKey, historical.timeMillis().toString)
-      source
-        .fileIO()
-        .overwriteFileUtf8(schemas.toSchemaPath(schema.id()), schema.copy(options).toString)
-      paimonCatalog.invalidateTable(Identifier.create(dbName0, "source"))
+      persistLegacyTimestamp("source", historical.timeMillis())
 
       val expected = Seq(Row(1, 10, "historical"), Row(2, 20, "inserted"))
       val query = sql("SELECT * FROM source")
       val plan = query.queryExecution.analyzed
-      assert(fileTable(plan).options().get(legacyKey) == historical.timeMillis().toString)
+      assert(fileTable(plan).options().get(legacyTimestampKey) == historical.timeMillis().toString)
       assert(!fileTable(plan).options().containsKey("scan.timestamp-millis"))
       checkAnswer(query, expected)
 
@@ -277,7 +283,35 @@ class DataEvolutionMergeNarrowSourceTest extends PaimonSparkTestBase with Adapti
               |VALUES (s.id,s.value,s.insert_payload)""".stripMargin)
         checkAnswer(sql("SELECT * FROM target"), Seq(Row(1, 10, "target"), Row(2, 20, "inserted")))
       }
-      assert(loadTable("source").options().get(legacyKey) == historical.timeMillis().toString)
+      assert(
+        loadTable("source").options().get(legacyTimestampKey) == historical.timeMillis().toString)
+    }
+  }
+
+  test(
+    "target pinning rejects a persisted legacy timestamp instead of reading the latest snapshot") {
+    withTables() {
+      sql("ALTER TABLE target SET TBLPROPERTIES ('scan.mode'='default')")
+      sql("INSERT INTO target VALUES (1,10,'historical')")
+      val historical = loadTable("target").snapshotManager().latestSnapshot()
+      sql("INSERT INTO target VALUES (2,20,'latest')")
+      val latest = loadTable("target").snapshotManager().latestSnapshot()
+      assert(historical.schemaId() == latest.schemaId())
+      assert(historical.timeMillis() < latest.timeMillis())
+      persistLegacyTimestamp("target", historical.timeMillis())
+      checkAnswer(sql("SELECT * FROM target"), Seq(Row(1, 10, "historical")))
+
+      val original = createRelationV2("target")
+      val result = Try {
+        val (_, pinned) = MergeIntoPaimonDataEvolutionTable.withMatchedUpdateScanOptions(
+          original.table.asInstanceOf[SparkTable],
+          original)
+        createDataset(spark, pinned).collect().toSeq
+      }
+      assert(
+        result.failed.toOption.exists(_.getMessage.contains("[scan.snapshot-id] must be null")),
+        s"Expected the legacy timestamp to conflict with snapshot pinning, got $result"
+      )
     }
   }
 

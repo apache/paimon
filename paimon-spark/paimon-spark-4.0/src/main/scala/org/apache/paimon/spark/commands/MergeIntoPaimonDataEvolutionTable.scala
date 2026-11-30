@@ -1562,6 +1562,10 @@ object MergeIntoPaimonDataEvolutionTable {
                     snapshot =>
                       val options = new JHashMap[String, String]()
                       timeTravelOptionKeys.foreach(options.put(_, null))
+                      timestampMillis
+                        .fallbackKeys()
+                        .asScala
+                        .foreach(key => options.put(key.getKey(), null))
                       options.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), snapshot.id().toString)
                       options.put(
                         CoreOptions.SCAN_MODE.key(),
@@ -1626,13 +1630,13 @@ object MergeIntoPaimonDataEvolutionTable {
   }
 
   private def timeTravelOptionKeys: Seq[String] = Seq(
-    CoreOptions.SCAN_SNAPSHOT_ID,
-    CoreOptions.SCAN_TAG_NAME,
-    CoreOptions.SCAN_WATERMARK,
-    CoreOptions.SCAN_TIMESTAMP,
-    CoreOptions.SCAN_TIMESTAMP_MILLIS,
-    CoreOptions.SCAN_VERSION
-  ).flatMap(option => option.key() +: option.fallbackKeys().asScala.map(_.getKey()).toSeq)
+    CoreOptions.SCAN_SNAPSHOT_ID.key(),
+    CoreOptions.SCAN_TAG_NAME.key(),
+    CoreOptions.SCAN_WATERMARK.key(),
+    CoreOptions.SCAN_TIMESTAMP.key(),
+    CoreOptions.SCAN_TIMESTAMP_MILLIS.key(),
+    CoreOptions.SCAN_VERSION.key()
+  )
 
   private[commands] def isModifiedAssignment(assignment: Assignment): Boolean = {
     !sameAttributeReference(assignment.key, assignment.value)
