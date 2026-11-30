@@ -20,11 +20,18 @@ package org.apache.paimon.table.materialized;
 
 import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.serializer.InternalRowSerializer;
+import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SnapshotManager;
 
 import org.apache.paimon.shade.guava30.com.google.common.hash.Hashing;
@@ -34,6 +41,7 @@ import javax.annotation.Nullable;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -49,6 +57,9 @@ import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTabl
 
 /** The pinned source head, read schema, and previous position of a materialized refresh. */
 final class MaterializedSource {
+
+    private static final int MAX_KEYS = 128;
+    private static final long MAX_KEY_BYTES = 4L * 1024 * 1024;
 
     final FileStoreTable table;
     final FileStoreTable input;
@@ -140,6 +151,72 @@ final class MaterializedSource {
         Set<Integer> dependencies =
                 inputType.getFields().stream().map(DataField::id).collect(Collectors.toSet());
         return new DataEvolutionChangePlanner(input).plan(start, head, dependencies);
+    }
+
+    /**
+     * Collects affected keys and returns the ranges for this input's NULL keys. An absent result
+     * requests a full refresh.
+     */
+    Optional<List<Range>> collectChangedKeys(
+            String key, @Nullable Predicate scanPredicate, Set<BinaryRow> keys, boolean includeNull)
+            throws Exception {
+        Optional<List<Range>> changes = changes();
+        List<Range> ranges;
+        if (changes.isPresent()) {
+            ranges = changes.get();
+        } else {
+            // All live rows at the current head are new to a previously empty input.
+            Long nextRowId = head == null ? null : head.nextRowId();
+            if (!previouslyEmpty || nextRowId == null) {
+                return Optional.empty();
+            }
+            ranges =
+                    nextRowId == 0
+                            ? Collections.emptyList()
+                            : Collections.singletonList(new Range(0, nextRowId - 1));
+        }
+        if (ranges.isEmpty()) {
+            return Optional.of(Collections.emptyList());
+        }
+        RowType keyType = inputType.project(key);
+        InternalRowSerializer serializer = new InternalRowSerializer(keyType);
+        RowRangeIndex changedRows = RowRangeIndex.create(ranges);
+        long keyBytes = keys.stream().mapToLong(BinaryRow::getSizeInBytes).sum();
+        boolean nullKeyChanged = false;
+        for (FileStoreTable table : Arrays.asList(before(), after())) {
+            if (table == null) {
+                continue;
+            }
+            // Apply the one-sided WHERE to split planning. Only the key is needed in the reader.
+            TableScan scan =
+                    table.newScan()
+                            .withReadType(keyType)
+                            .withRowRangeIndex(changedRows)
+                            .withFilter(scanPredicate);
+            try (RecordReaderIterator<InternalRow> rows =
+                    new RecordReaderIterator<>(
+                            table.newRead().withReadType(keyType).createReader(scan.plan()))) {
+                while (rows.hasNext()) {
+                    InternalRow row = rows.next();
+                    if (row.isNullAt(0)) {
+                        if (!includeNull) {
+                            continue;
+                        }
+                        nullKeyChanged = true;
+                    }
+                    BinaryRow value = serializer.toBinaryRow(row);
+                    if (keys.contains(value)) {
+                        continue;
+                    }
+                    keyBytes += value.getSizeInBytes();
+                    if (keys.size() == MAX_KEYS || keyBytes > MAX_KEY_BYTES) {
+                        return Optional.empty();
+                    }
+                    keys.add(value.copy());
+                }
+            }
+        }
+        return Optional.of(nullKeyChanged ? ranges : Collections.emptyList());
     }
 
     static RefreshState progress(MaterializedSource... sources) {
