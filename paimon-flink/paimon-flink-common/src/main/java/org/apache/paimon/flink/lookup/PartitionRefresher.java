@@ -57,7 +57,7 @@ public class PartitionRefresher implements Closeable {
     private volatile File path;
     private ExecutorService partitionRefreshExecutor;
     private AtomicReference<RefreshResult> pendingRefresh;
-    private AtomicReference<Exception> partitionRefreshException;
+    private AtomicReference<RefreshFailure> partitionRefreshException;
 
     /** Current partitions being used for lookup. Updated when partition refresh completes. */
     private List<BinaryRow> currentPartitions;
@@ -172,7 +172,7 @@ public class PartitionRefresher implements Closeable {
                         newTable.open();
                     } catch (Exception e) {
                         LOG.error("Async partition refresh failed for table {}.", tableName, e);
-                        partitionRefreshException.set(e);
+                        partitionRefreshException.set(new RefreshFailure(e, refreshGeneration));
                         FileIOUtils.deleteDirectoryQuietly(newPath);
                         return;
                     }
@@ -185,7 +185,7 @@ public class PartitionRefresher implements Closeable {
                                 "Failed to close superseded async partition refresh for table {}.",
                                 tableName,
                                 e);
-                        partitionRefreshException.set(e);
+                        partitionRefreshException.set(new RefreshFailure(e, refreshGeneration));
                     }
                 });
     }
@@ -213,13 +213,13 @@ public class PartitionRefresher implements Closeable {
             return null;
         }
 
-        Exception asyncException = partitionRefreshException.getAndSet(null);
-        if (asyncException != null) {
+        RefreshFailure failure = partitionRefreshException.getAndSet(null);
+        if (failure != null && failure.generation == generation) {
             LOG.error(
                     "Async partition refresh failed for table {}, will stop running.",
                     tableName,
-                    asyncException);
-            throw asyncException;
+                    failure.exception);
+            throw failure.exception;
         }
 
         RefreshResult refreshResult = pendingRefresh.getAndSet(null);
@@ -258,6 +258,17 @@ public class PartitionRefresher implements Closeable {
 
     public File path() {
         return path;
+    }
+
+    private static final class RefreshFailure {
+
+        private final Exception exception;
+        private final long generation;
+
+        private RefreshFailure(Exception exception, long generation) {
+            this.exception = exception;
+            this.generation = generation;
+        }
     }
 
     private static final class RefreshResult {
