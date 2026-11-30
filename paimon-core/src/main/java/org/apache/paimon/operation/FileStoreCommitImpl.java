@@ -1513,6 +1513,10 @@ public class FileStoreCommitImpl implements FileStoreCommit {
 
         TableSchema latestSchema =
                 schemaManager.latestOrThrow("Cannot get latest schema for table " + tableName);
+        // A writer opened before ALTER still names directories with the old partition layout.
+        // Reject that commit before a snapshot is published, so the table stays readable.
+        rejectStalePartitionLayout(latestSchema, deltaFiles);
+        rejectStalePartitionLayout(latestSchema, changelogFiles);
         Long currentWatermark = latestSnapshot == null ? null : latestSnapshot.watermark();
         if (watermark != null && (currentWatermark == null || watermark > currentWatermark)) {
             TagPeriodHandler.validateWatermark(options, watermark);
@@ -2197,6 +2201,45 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         IOUtils.closeAllQuietly(commitPreCallbacks);
         IOUtils.closeAllQuietly(commitCallbacks);
         IOUtils.closeQuietly(snapshotCommit);
+    }
+
+    /**
+     * ADD files record the schema id of the writer that produced them. Partition directories are
+     * named from that schema, while readers rebuild the path from the latest schema. Publishing the
+     * commit would make those files unreadable.
+     */
+    private void rejectStalePartitionLayout(TableSchema latestSchema, List<ManifestEntry> entries) {
+        if (entries == null || entries.isEmpty()) {
+            return;
+        }
+        CoreOptions latestLayout = CoreOptions.fromMap(latestSchema.options());
+        Map<Long, TableSchema> schemas = new HashMap<>();
+        schemas.put(latestSchema.id(), latestSchema);
+        for (ManifestEntry entry : entries) {
+            if (entry.kind() != FileKind.ADD) {
+                continue;
+            }
+            long schemaId = entry.file().schemaId();
+            if (schemaId == latestSchema.id()) {
+                continue;
+            }
+            TableSchema fileSchema = schemas.get(schemaId);
+            if (fileSchema == null) {
+                fileSchema = schemaManager.schema(schemaId);
+                schemas.put(schemaId, fileSchema);
+            }
+            CoreOptions writtenLayout = CoreOptions.fromMap(fileSchema.options());
+            if (!writtenLayout.partitionDefaultName().equals(latestLayout.partitionDefaultName())
+                    || writtenLayout.legacyPartitionName() != latestLayout.legacyPartitionName()) {
+                throw new IllegalStateException(
+                        String.format(
+                                "Cannot commit files written with partition layout partition.default-name=%s, partition.legacy-name=%s after it changed to partition.default-name=%s, partition.legacy-name=%s.",
+                                writtenLayout.partitionDefaultName(),
+                                writtenLayout.legacyPartitionName(),
+                                latestLayout.partitionDefaultName(),
+                                latestLayout.legacyPartitionName()));
+            }
+        }
     }
 
     /**

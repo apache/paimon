@@ -1445,6 +1445,157 @@ public class SchemaManagerTest {
     }
 
     @Test
+    public void testRejectStalePartitionLayoutCommit() throws Exception {
+        // A writer opened before ALTER still names directories with the old layout. That commit
+        // must fail before a snapshot is published, for both partition options.
+        assertStaleLayoutCommitRejected(
+                "string-stale",
+                RowType.of(new IntType(), new VarCharType()),
+                GenericRow.of(1, null),
+                SchemaChange.setOption("partition.default-name", "EMPTY"),
+                false);
+        assertStaleLayoutCommitRejected(
+                "date-stale",
+                RowType.of(new IntType(), new DateType()),
+                GenericRow.of(1, DateTimeUtils.toInternal(LocalDate.of(1970, 1, 2))),
+                SchemaChange.setOption("partition.legacy-name", "false"),
+                true);
+    }
+
+    @Test
+    public void testRestorePartitionLayoutWhenLiveFilesAlreadyUseIt() throws Exception {
+        // An older client can commit a schema the new guard would have rejected. Restoring the
+        // layout already used by every live file is allowed; any other layout stays rejected.
+        SchemaManager stringManager =
+                createPartitionedTable(
+                        "string-restore",
+                        RowType.of(new IntType(), new VarCharType()),
+                        Collections.emptyMap());
+        writeRows(
+                fileStoreTable(stringManager),
+                tempDir + "/io-string-restore",
+                GenericRow.of(1, null));
+        Map<String, String> emptyName = new HashMap<>(stringManager.latest().get().options());
+        emptyName.put("partition.default-name", "EMPTY");
+        commitSchemaBypassingChecks(stringManager, emptyName);
+        assertThatThrownBy(() -> readRows(fileStoreTable(stringManager), false))
+                .hasStackTraceContaining("EMPTY");
+        assertPartitionOptionRejected(
+                stringManager, SchemaChange.setOption("partition.default-name", "other"));
+        stringManager.commitChanges(SchemaChange.removeOption("partition.default-name"));
+        assertThat(readRows(fileStoreTable(stringManager), false)).containsExactly("+I 1 null");
+
+        SchemaManager dateManager =
+                createPartitionedTable(
+                        "date-restore",
+                        RowType.of(new IntType(), new DateType()),
+                        Collections.emptyMap());
+        int epochDay = DateTimeUtils.toInternal(LocalDate.of(1970, 1, 2));
+        writeRows(
+                fileStoreTable(dateManager),
+                tempDir + "/io-date-restore",
+                GenericRow.of(1, epochDay));
+        Map<String, String> castNames = new HashMap<>(dateManager.latest().get().options());
+        castNames.put("partition.legacy-name", "false");
+        commitSchemaBypassingChecks(dateManager, castNames);
+        assertThatThrownBy(() -> readRows(fileStoreTable(dateManager), true))
+                .hasStackTraceContaining("1970-01-02");
+        assertThatCode(
+                        () ->
+                                dateManager.commitChanges(
+                                        SchemaChange.setOption("partition.legacy-name", "false")))
+                .doesNotThrowAnyException();
+        dateManager.commitChanges(SchemaChange.setOption("partition.legacy-name", "true"));
+        assertThat(readRows(fileStoreTable(dateManager), true)).containsExactly("+I 1 " + epochDay);
+    }
+
+    @Test
+    public void testCopyRestatesEffectivePartitionDefaults() throws Exception {
+        SchemaManager manager =
+                createPartitionedTable(
+                        "copy-defaults",
+                        RowType.of(new IntType(), new VarCharType()),
+                        Collections.emptyMap());
+        FileStoreTable empty = fileStoreTable(manager);
+        Map<String, String> restated = new HashMap<>();
+        restated.put("partition.default-name", "__DEFAULT_PARTITION__");
+        restated.put("partition.legacy-name", "true");
+        assertThatCode(() -> empty.copy(restated)).doesNotThrowAnyException();
+        assertThatCode(() -> empty.copy(Collections.singletonMap("partition.legacy-name", "TRUE")))
+                .doesNotThrowAnyException();
+
+        writeRows(empty, tempDir + "/io-copy-defaults", GenericRow.of(1, null));
+        FileStoreTable copied = empty.copy(restated);
+        assertThat(readRows(copied, false)).containsExactly("+I 1 null");
+        assertThatCode(
+                        () ->
+                                manager.commitChanges(
+                                        SchemaChange.setOption(
+                                                "partition.default-name", "__DEFAULT_PARTITION__"),
+                                        SchemaChange.setOption("partition.legacy-name", "TRUE")))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(
+                        () ->
+                                empty.copy(
+                                        Collections.singletonMap(
+                                                "partition.default-name", "EMPTY")))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Change 'partition.default-name' is not supported yet.");
+        assertThatThrownBy(
+                        () ->
+                                empty.copy(
+                                        Collections.singletonMap("partition.legacy-name", "false")))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Change 'partition.legacy-name' is not supported yet.");
+    }
+
+    private void assertStaleLayoutCommitRejected(
+            String name,
+            RowType rowType,
+            InternalRow row,
+            SchemaChange change,
+            boolean datePartition)
+            throws Exception {
+        SchemaManager manager = createPartitionedTable(name, rowType, Collections.emptyMap());
+        FileStoreTable table = fileStoreTable(manager);
+        String commitUser = UUID.randomUUID().toString();
+        TableWriteImpl<?> write =
+                table.newWrite(commitUser).withIOManager(IOManager.create(tempDir + "/" + name));
+        TableCommitImpl commit = table.newCommit(commitUser);
+        try {
+            write.write(row);
+            manager.commitChanges(change);
+            assertThatThrownBy(() -> commit.commit(1, write.prepareCommit(false, 1)))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("Cannot commit files written with partition layout");
+            assertThat(table.snapshotManager().latestSnapshot()).isNull();
+        } finally {
+            write.close();
+            commit.close();
+        }
+        FileStoreTable refreshed = fileStoreTable(manager);
+        writeRows(refreshed, tempDir + "/" + name + "-new", row);
+        assertThat(readRows(refreshed, datePartition)).hasSize(1);
+    }
+
+    private static void commitSchemaBypassingChecks(
+            SchemaManager manager, Map<String, String> options) throws Exception {
+        TableSchema current = manager.latest().get();
+        TableSchema diverged =
+                new TableSchema(
+                        current.version(),
+                        current.id() + 1,
+                        current.fields(),
+                        current.highestFieldId(),
+                        current.partitionKeys(),
+                        current.primaryKeys(),
+                        new HashMap<>(options),
+                        current.comment(),
+                        current.timeMillis());
+        assertThat(manager.commit(diverged)).isTrue();
+    }
+
+    @Test
     public void testCopyWithPrimaryKeyInOptions() throws Exception {
         // Table created with primary-key in options — normalizePrimaryKeys strips it from the
         // options map and stores it in the dedicated primaryKeys field. When the same value

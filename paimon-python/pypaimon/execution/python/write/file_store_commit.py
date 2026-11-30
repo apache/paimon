@@ -341,6 +341,33 @@ class FileStoreCommit:
             allow_empty_commit=True,
         )
 
+    def _reject_stale_partition_layout(self, latest_schema, entries) -> None:
+        """ADD files record the writer's schema. Readers rebuild partition paths from the latest schema."""
+        if latest_schema is None or not entries:
+            return
+        from pypaimon.schema.schema_manager import _partition_layout
+        latest = _partition_layout(latest_schema.options)
+        schemas = {latest_schema.id: latest_schema}
+        for entry in entries:
+            if entry.kind != 0 or entry.file.schema_id == latest_schema.id:
+                continue
+            schema_id = entry.file.schema_id
+            file_schema = schemas.get(schema_id)
+            if file_schema is None:
+                file_schema = self.table.schema_manager.get_schema(schema_id)
+                if file_schema is None:
+                    raise RuntimeError(f"Schema {schema_id} not found")
+                schemas[schema_id] = file_schema
+            written = _partition_layout(file_schema.options)
+            if written != latest:
+                raise RuntimeError(
+                    "Cannot commit files written with partition layout "
+                    "partition.default-name={}, partition.legacy-name={} "
+                    "after it changed to partition.default-name={}, "
+                    "partition.legacy-name={}.".format(
+                        written[0], str(written[1]).lower(),
+                        latest[0], str(latest[1]).lower()))
+
     def _try_commit(self, commit_kind, commit_identifier, commit_entries_plan,
                     detect_conflicts=False, index_deletes=None,
                     index_adds=None, changelog_entries=None,
@@ -576,6 +603,11 @@ class FileStoreCommit:
         changelog_manifest_list_name = None
         changelog_manifest_list_size = None
         changelog_record_count = None
+        # A writer opened before ALTER still names directories with the old
+        # partition layout. Reject that commit before a snapshot is published.
+        latest_schema = self.table.schema_manager.latest()
+        self._reject_stale_partition_layout(latest_schema, commit_entries)
+        self._reject_stale_partition_layout(latest_schema, changelog_entries)
         try:
             new_manifest_file_metas = self._write_manifest_files(commit_entries, new_manifest_file)
             delta_manifest_list_size = self.manifest_list_manager.write(
@@ -627,6 +659,9 @@ class FileStoreCommit:
             # staged IDs against the exact schema recorded by this attempt,
             # rather than relying only on the coordinator's earlier check.
             snapshot_schema = self.table.schema_manager.latest()
+            # The schema can move between the earlier check and this reload.
+            self._reject_stale_partition_layout(snapshot_schema, commit_entries)
+            self._reject_stale_partition_layout(snapshot_schema, changelog_entries)
             if update_files:
                 validate_row_id_update_fields(snapshot_schema, self.table.schema_manager, update_files)
             snapshot_data = Snapshot(

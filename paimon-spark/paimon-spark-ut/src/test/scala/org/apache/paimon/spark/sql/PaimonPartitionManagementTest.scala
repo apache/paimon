@@ -528,4 +528,26 @@ class PaimonPartitionManagementTest extends PaimonSparkTestBase {
       )
     }
   }
+
+  test("Paimon read options may restate effective partition defaults") {
+    withTable("t_part_default") {
+      spark.sql("CREATE TABLE t_part_default (id INT, p STRING) PARTITIONED BY (p)")
+      spark.sql("INSERT INTO t_part_default VALUES (1, null)")
+      checkAnswer(
+        spark.read
+          .option("partition.default-name", "__DEFAULT_PARTITION__")
+          .option("partition.legacy-name", "true")
+          .table("t_part_default"),
+        Row(1, null) :: Nil)
+
+      val table = loadTable("t_part_default")
+      val restated = new java.util.HashMap[String, String]()
+      restated.put("partition.default-name", "__DEFAULT_PARTITION__")
+      restated.put("partition.legacy-name", "TRUE")
+      assert(table.copy(restated).newScan().plan().splits().size() > 0)
+      intercept[UnsupportedOperationException] {
+        table.copy(java.util.Collections.singletonMap("partition.default-name", "EMPTY"))
+      }
+    }
+  }
 }
