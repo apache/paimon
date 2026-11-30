@@ -18,12 +18,16 @@
 
 package org.apache.paimon.spark.procedure
 
-import org.apache.paimon.globalindex.{KeySerializer, SortedIndexFileMeta}
+import org.apache.paimon.catalog.Identifier
+import org.apache.paimon.data.{GenericRow, Timestamp}
+import org.apache.paimon.globalindex.{DataEvolutionGlobalIndexScanner, KeySerializer, SortedIndexFileMeta}
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta
 import org.apache.paimon.manifest.IndexManifestEntry
 import org.apache.paimon.memory.MemorySlice
+import org.apache.paimon.predicate.{Predicate, PredicateBuilder}
+import org.apache.paimon.schema.Schema
 import org.apache.paimon.spark.PaimonSparkTestBase
-import org.apache.paimon.types.VarCharType
+import org.apache.paimon.types.{DataTypes, VarCharType}
 import org.apache.paimon.utils.Range
 
 import org.apache.spark.scheduler.{SparkListener, SparkListenerStageSubmitted}
@@ -38,6 +42,54 @@ import scala.collection.immutable
 import scala.collection.mutable
 
 class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest {
+
+  Seq(DataTypes.TIMESTAMP(9) -> false, DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(9) -> true)
+    .foreach {
+      case (tsType, compressNulls) =>
+        test(s"btree index preserves sub-microsecond $tsType keys") {
+          withTable("T") {
+            val schema = Schema
+              .newBuilder()
+              .column("id", DataTypes.INT())
+              .column("ts", tsType)
+              .option("data-evolution.enabled", "true")
+              .option("row-tracking.enabled", "true")
+              .option("global-index.enabled", "true")
+              .option("sorted-index.null-bitmap-shuffle.enabled", compressNulls.toString)
+              .build()
+            paimonCatalog.createTable(Identifier.create(dbName0, "T"), schema, false)
+            val table = loadTable("T")
+            val builder = table.newBatchWriteBuilder()
+            val write = builder.newWrite()
+            val commit = builder.newCommit()
+            def ts(nanos: Int): Timestamp = Timestamp.fromEpochMillis(1795680000000L, nanos)
+            try {
+              write.write(GenericRow.of(Int.box(0), ts(123789)))
+              write.write(GenericRow.of(Int.box(1), ts(123456)))
+              (2 until 10).foreach(i => write.write(GenericRow.of(Int.box(i), null)))
+              commit.commit(write.prepareCommit())
+            } finally {
+              write.close()
+              commit.close()
+            }
+
+            createBTreeIndex("T", "ts")
+            val predicates = new PredicateBuilder(table.rowType())
+            val files = table.store().newIndexFileHandler().scan("btree").asScala.map(_.indexFile())
+            val scanner = DataEvolutionGlobalIndexScanner.create(table, files.asJava).get()
+            try {
+              // Probe the index directly: a Spark SQL literal would truncate the probe as well.
+              def rowIds(p: Predicate): List[Long] =
+                scanner.scan(p).get().results().iterator().asScala.map(_.longValue()).toList
+              val hits = Seq(123789, 123456, 123000).map(n => rowIds(predicates.equal(1, ts(n))))
+              assert(hits == Seq(List(0L), List(1L), Nil))
+              assert(rowIds(predicates.isNull(1)) == (2L until 10L).toList)
+            } finally {
+              scanner.close()
+            }
+          }
+        }
+    }
 
   test("refresh btree index after data evolution update") {
     withTable("T", "S", "P") {
