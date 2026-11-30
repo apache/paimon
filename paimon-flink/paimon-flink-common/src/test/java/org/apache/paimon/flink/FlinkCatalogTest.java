@@ -249,7 +249,6 @@ public class FlinkCatalogTest extends FlinkCatalogTestBase {
         Options options =
                 new Options()
                         .set(CoreOptions.TYPE, TableType.MATERIALIZED_TABLE)
-                        .set(CoreOptions.MATERIALIZED_TABLE_SPARK_VIEW, true)
                         .set(
                                 CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY,
                                 "SELECT id FROM source")

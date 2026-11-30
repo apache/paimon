@@ -18,7 +18,7 @@
 
 package org.apache.paimon.spark
 
-import org.apache.paimon.CoreOptions.{BUCKET, DATA_EVOLUTION_ENABLED, DELETION_VECTORS_ENABLED, FILE_FORMAT, MATERIALIZED_TABLE_DEFINITION_QUERY, MATERIALIZED_TABLE_SPARK_VIEW, ROW_TRACKING_ENABLED, TYPE}
+import org.apache.paimon.CoreOptions.{BUCKET, DATA_EVOLUTION_ENABLED, DELETION_VECTORS_ENABLED, FILE_FORMAT, MATERIALIZED_TABLE_DEFINITION_QUERY, ROW_TRACKING_ENABLED, TYPE}
 import org.apache.paimon.TableType
 import org.apache.paimon.catalog.Catalog.ViewNotExistException
 import org.apache.paimon.data.InternalRow
@@ -81,8 +81,7 @@ private[spark] object SparkMaterializedView {
       DATA_EVOLUTION_ENABLED.key() -> "true",
       DELETION_VECTORS_ENABLED.key() -> "true",
       FILE_FORMAT.key() -> RowFileFormatFactory.IDENTIFIER,
-      MATERIALIZED_TABLE_DEFINITION_QUERY.key() -> definition,
-      MATERIALIZED_TABLE_SPARK_VIEW.key() -> "true"
+      MATERIALIZED_TABLE_DEFINITION_QUERY.key() -> definition
     )
     val staged =
       try {
@@ -107,9 +106,7 @@ private[spark] object SparkMaterializedView {
       identifier: Identifier,
       target: SparkMaterializedViewTable): Unit = {
     val targetTable = target.table
-    val property = MATERIALIZED_TABLE_DEFINITION_QUERY.key()
-    val definition = targetTable.options().get(property)
-    require(definition != null && definition.trim.nonEmpty, s"Set the '$property' table property.")
+    val definition = targetTable.options().get(MATERIALIZED_TABLE_DEFINITION_QUERY.key())
 
     def refreshCache(): Unit = {
       val relation = DataSourceV2Relation.create(target, Some(catalog), Some(identifier))

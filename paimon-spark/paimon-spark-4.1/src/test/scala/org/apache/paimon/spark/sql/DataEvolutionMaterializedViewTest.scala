@@ -19,14 +19,17 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.{CoreOptions, Snapshot, TableType}
+import org.apache.paimon.catalog.CatalogUtils.MATERIALIZED_TABLE_INTERVAL_FRESHNESS_KEY
 import org.apache.paimon.catalog.Identifier
 import org.apache.paimon.format.blob.BlobFileFormat.isBlobFile
 import org.apache.paimon.io.DataFileMeta
 import org.apache.paimon.reader.RecordReaderIterator
+import org.apache.paimon.schema.Schema
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.SpecialFields.{rowTypeWithRowId, ROW_ID}
 import org.apache.paimon.table.source.DataSplit
+import org.apache.paimon.types.BigIntType
 import org.apache.paimon.types.VectorType.isVectorStoreFile
 import org.apache.paimon.utils.DataEvolutionUtils
 
@@ -67,6 +70,9 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       }
       val target = table("pose_mv")
       assert(target.options().get(CoreOptions.TYPE.key()) == TableType.MATERIALIZED_TABLE.toString)
+      assert(
+        target.options().keySet().asScala.filter(_.startsWith("materialized-table.")).toSet ==
+          Set(CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY.key()))
       val bootstrap = target.snapshotManager().latestSnapshot()
       checkProgress(bootstrap, first)
       assert(
@@ -109,7 +115,6 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
 
         val optionPrefix = s"spark.paimon.paimon.$dbName0.pose_mv"
         withSparkSQLConf(
-          s"$optionPrefix.materialized-table.spark-view" -> "false",
           s"$optionPrefix.materialized-table.definition-query" -> "SELECT missing FROM events") {
           sql(s"REFRESH MATERIALIZED VIEW $view;")
         }
@@ -312,8 +317,32 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       checkAnswer(sql("SELECT * FROM copy_of_pose"), Row(1))
       val copiedOptions = table("copy_of_pose").coreOptions().toConfiguration()
       assert(copiedOptions.get(CoreOptions.TYPE) == TableType.TABLE)
-      assert(!copiedOptions.get(CoreOptions.MATERIALIZED_TABLE_SPARK_VIEW))
       assert(copiedOptions.get(CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY) == null)
+    }
+  }
+
+  test("read a Flink materialized table with a source_row_id result column") {
+    withTable("flink_mv") {
+      val schema = Schema
+        .newBuilder()
+        .column("source_row_id", new BigIntType(false))
+        .option(CoreOptions.TYPE.key(), TableType.MATERIALIZED_TABLE.toString)
+        .option(
+          CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY.key(),
+          "SELECT source_row_id FROM events")
+        .option(MATERIALIZED_TABLE_INTERVAL_FRESHNESS_KEY, "3")
+        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+        .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true")
+        .option(CoreOptions.FILE_FORMAT.key(), "row")
+        .build()
+      paimonCatalog.createTable(Identifier.create(dbName0, "flink_mv"), schema, false)
+      sql("INSERT INTO flink_mv VALUES (42)")
+      assert(sql("SELECT * FROM flink_mv").schema.fieldNames.toSeq == Seq("source_row_id"))
+      checkAnswer(sql("SELECT * FROM flink_mv"), Row(42L))
+      intercept[IllegalArgumentException] {
+        sql("REFRESH MATERIALIZED VIEW flink_mv")
+      }
     }
   }
 

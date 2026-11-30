@@ -26,6 +26,7 @@ import org.apache.flink.table.catalog.CatalogMaterializedTable.RefreshMode;
 import org.apache.flink.table.catalog.CatalogMaterializedTable.RefreshStatus;
 import org.apache.flink.table.catalog.IntervalFreshness.TimeUnit;
 
+import static org.apache.paimon.catalog.CatalogUtils.MATERIALIZED_TABLE_INTERVAL_FRESHNESS_KEY;
 import static org.apache.paimon.options.ConfigOptions.key;
 
 /** Flink materialized table freshness and refresh metadata. */
@@ -35,7 +36,7 @@ public final class FlinkMaterializedTableOptions {
 
     @ExcludeFromDocumentation("Only used internally to support materialized table")
     public static final ConfigOption<String> MATERIALIZED_TABLE_INTERVAL_FRESHNESS =
-            key("materialized-table.interval-freshness")
+            key(MATERIALIZED_TABLE_INTERVAL_FRESHNESS_KEY)
                     .stringType()
                     .noDefaultValue()
                     .withDescription(
@@ -43,7 +44,7 @@ public final class FlinkMaterializedTableOptions {
 
     @ExcludeFromDocumentation("Only used internally to support materialized table")
     public static final ConfigOption<TimeUnit> MATERIALIZED_TABLE_INTERVAL_FRESHNESS_TIME_UNIT =
-            key("materialized-table.interval-freshness.time-unit")
+            key(MATERIALIZED_TABLE_INTERVAL_FRESHNESS_KEY + ".time-unit")
                     .enumType(TimeUnit.class)
                     .noDefaultValue()
                     .withDescription("The time unit of freshness interval.");
