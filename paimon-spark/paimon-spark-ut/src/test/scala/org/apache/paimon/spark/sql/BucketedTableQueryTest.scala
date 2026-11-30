@@ -18,11 +18,19 @@
 
 package org.apache.paimon.spark.sql
 
-import org.apache.paimon.spark.PaimonSparkTestBase
+import org.apache.paimon.catalog.Identifier
+import org.apache.paimon.data.{BinaryString, GenericRow}
+import org.apache.paimon.schema.Schema
+import org.apache.paimon.spark.{PaimonBucketedInputPartition, PaimonScan, PaimonSparkTestBase}
+import org.apache.paimon.spark.commands.BucketExpression.quote
+import org.apache.paimon.table.source.DataSplit
+import org.apache.paimon.types.DataTypes
 
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.connector.expressions.SortDirection
 import org.apache.spark.sql.execution.SortExec
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeLike
 
 class BucketedTableQueryTest extends PaimonSparkTestBase with AdaptiveSparkPlanHelper {
@@ -36,6 +44,7 @@ class BucketedTableQueryTest extends PaimonSparkTestBase with AdaptiveSparkPlanH
     }
     withSparkSQLConf(
       "spark.sql.sources.v2.bucketing.enabled" -> "true",
+      "spark.paimon.scan.preserve-data-grouping" -> "true",
       "spark.sql.requireAllClusterKeysForCoPartition" -> "false",
       "spark.sql.autoBroadcastJoinThreshold" -> "-1"
     ) {
@@ -189,6 +198,41 @@ class BucketedTableQueryTest extends PaimonSparkTestBase with AdaptiveSparkPlanH
     }
   }
 
+  test("Query on a bucketed table - join - bucket key of an unsupported timestamp precision") {
+    assume(gteqSpark3_3)
+
+    // Spark cannot express a parameterized timestamp in DDL, so go through the table API. Spark's
+    // timestamp precision is fixed to 6, hence a bucket key of another precision is not
+    // distinguishable in the reported transform while Paimon buckets it differently.
+    Seq(("ts3", DataTypes.TIMESTAMP_MILLIS()), ("ts6", DataTypes.TIMESTAMP())).foreach {
+      case (name, tsType) =>
+        paimonCatalog.createTable(
+          Identifier.create(dbName0, name),
+          Schema.newBuilder
+            .column("ts", tsType)
+            .column("c", DataTypes.STRING())
+            .option("bucket-key", "ts")
+            .option("bucket", "2")
+            .build,
+          false
+        )
+        spark.sql(s"""
+                     |INSERT INTO $name VALUES
+                     |(timestamp'2024-01-01 00:00:01', 'x1'), (timestamp'2024-01-01 00:00:02', 'x2'),
+                     |(timestamp'2024-01-01 00:00:03', 'x3'), (timestamp'2024-01-01 00:00:04', 'x4'),
+                     |(timestamp'2024-01-01 00:00:05', 'x5'), (timestamp'2024-01-01 00:00:06', 'x6'),
+                     |(timestamp'2024-01-01 00:00:07', 'x7'), (timestamp'2024-01-01 00:00:08', 'x8')
+                     |""".stripMargin)
+    }
+
+    try {
+      checkAnswerAndShuffleSorts("SELECT * FROM ts3 JOIN ts6 on ts3.ts = ts6.ts", 2, 2)
+    } finally {
+      spark.sql("DROP TABLE IF EXISTS ts3")
+      spark.sql("DROP TABLE IF EXISTS ts6")
+    }
+  }
+
   test("Query on a bucketed table - other operators") {
     assume(gteqSpark3_3)
 
@@ -212,6 +256,68 @@ class BucketedTableQueryTest extends PaimonSparkTestBase with AdaptiveSparkPlanH
       }
       withSparkSQLConf("spark.sql.requireAllClusterKeysForDistribution" -> "true") {
         checkAnswerAndShuffleSorts("SELECT id, c, count(*) FROM t1 GROUP BY id, c", 1, 0)
+      }
+    }
+  }
+
+  for (key <- Seq("id", "#id", "a.b", "a`b")) {
+    test(s"Report scan output ordering - primary key $key") {
+      assume(gteqSpark3_4)
+
+      withTable("t") {
+        val quotedKey = quote(key)
+        sql(s"""CREATE TABLE t ($quotedKey STRING, seq INT)
+               |TBLPROPERTIES ('primary-key'='seq,$key', 'bucket-key'='seq', 'bucket'='1')
+               |""".stripMargin)
+        // Prepare data through the table API to keep this test focused on scan output ordering.
+        val writeBuilder = loadTable("t").newBatchWriteBuilder()
+        val write = writeBuilder.newWrite()
+        val commit = writeBuilder.newCommit()
+        try {
+          write.write(GenericRow.of(BinaryString.fromString("b"), 1))
+          write.write(GenericRow.of(BinaryString.fromString("a"), 1))
+          write.write(GenericRow.of(BinaryString.fromString("a"), 2))
+          commit.commit(write.prepareCommit())
+        } finally {
+          write.close()
+          commit.close()
+        }
+
+        for (preserve <- Seq(false, true); v2 <- Seq(false, true)) {
+          withSparkSQLConf(
+            "spark.paimon.scan.preserve-data-grouping" -> preserve.toString,
+            "spark.sql.sources.v2.bucketing.enabled" -> v2.toString) {
+            val df = sql(s"SELECT $quotedKey, seq FROM t")
+            checkAnswer(df, Seq(Row("a", 1), Row("b", 1), Row("a", 2)))
+            val scans = collect(df.queryExecution.executedPlan) {
+              case batch: BatchScanExec if batch.scan.isInstanceOf[PaimonScan] =>
+                batch.scan.asInstanceOf[PaimonScan]
+            }
+            assert(scans.size == 1)
+            val scan = scans.head
+            val ordering = scan.outputOrdering()
+            if (preserve && v2) {
+              val partitions = scan.inputPartitions
+              assert(partitions.size == 1)
+              assert(partitions.head.isInstanceOf[PaimonBucketedInputPartition])
+              val splits = partitions.head.asInstanceOf[PaimonBucketedInputPartition].splits
+              assert(splits.size == 1)
+              assert(splits.head.asInstanceOf[DataSplit].dataFiles().size() == 1)
+              assert(
+                ordering
+                  .map(_.expression().references().map(_.fieldNames().toSeq).toSeq)
+                  .toSeq == Seq(Seq(Seq("seq")), Seq(Seq(key))))
+              assert(ordering.forall(_.direction() == SortDirection.ASCENDING))
+            } else {
+              assert(ordering.isEmpty)
+            }
+          }
+        }
+
+        checkAnswerAndShuffleSorts(
+          s"SELECT l.$quotedKey, l.seq FROM t l JOIN t r ON l.seq = r.seq AND l.$quotedKey = r.$quotedKey",
+          0,
+          0)
       }
     }
   }

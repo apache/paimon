@@ -22,6 +22,7 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.IOUtils;
 
 import org.apache.avro.AvroRuntimeException;
+import org.apache.avro.Schema;
 import org.apache.avro.file.RawBlock;
 import org.apache.avro.file.RawBlockReader;
 
@@ -53,6 +54,24 @@ public final class AvroBlockReader implements Closeable {
         }
     }
 
+    /** Returns a copy of the complete OCF header, including schema, codec and sync marker. */
+    public byte[] headerBytes() {
+        return reader.headerBytes();
+    }
+
+    /**
+     * Returns the block offset relative to the initial input position; read immediately after
+     * {@link #nextBorrowedRawBlock()}.
+     */
+    public long blockOffset() {
+        return reader.blockOffset();
+    }
+
+    /** Returns the last-read block's encoded length, including its header and sync marker. */
+    public long blockLength() {
+        return reader.blockLength();
+    }
+
     /** Creates a record decoder from the writer schema stored in the Avro file header. */
     public AvroRecordDecoder createRecordDecoder() {
         return new AvroRecordDecoder(reader.getSchema());
@@ -60,8 +79,51 @@ public final class AvroBlockReader implements Closeable {
 
     /** Returns whether blocks use the default Avro schema for the given row type. */
     public boolean supportsRawBlockCopy(RowType rowType) {
-        return AvroSchemaConverter.convertToSchema(rowType, Collections.emptyMap())
-                .equals(reader.getSchema());
+        return hasSameBinaryLayout(
+                AvroSchemaConverter.convertToSchema(rowType, Collections.emptyMap()),
+                reader.getSchema());
+    }
+
+    static boolean hasSameBinaryLayout(Schema expected, Schema actual) {
+        if (expected.getType() != actual.getType()) {
+            return false;
+        }
+        switch (expected.getType()) {
+            case RECORD:
+                if (expected.getFields().size() != actual.getFields().size()) {
+                    return false;
+                }
+                for (int i = 0; i < expected.getFields().size(); i++) {
+                    if (!expected.getFields().get(i).name().equals(actual.getFields().get(i).name())
+                            || !hasSameBinaryLayout(
+                                    expected.getFields().get(i).schema(),
+                                    actual.getFields().get(i).schema())) {
+                        return false;
+                    }
+                }
+                return true;
+            case ARRAY:
+                return hasSameBinaryLayout(expected.getElementType(), actual.getElementType());
+            case MAP:
+                return hasSameBinaryLayout(expected.getValueType(), actual.getValueType());
+            case UNION:
+                if (expected.getTypes().size() != actual.getTypes().size()) {
+                    return false;
+                }
+                for (int i = 0; i < expected.getTypes().size(); i++) {
+                    if (!hasSameBinaryLayout(
+                            expected.getTypes().get(i), actual.getTypes().get(i))) {
+                        return false;
+                    }
+                }
+                return true;
+            case FIXED:
+                return expected.getFixedSize() == actual.getFixedSize();
+            case ENUM:
+                return expected.getEnumSymbols().equals(actual.getEnumSymbols());
+            default:
+                return true;
+        }
     }
 
     /** Returns whether another block is available. */

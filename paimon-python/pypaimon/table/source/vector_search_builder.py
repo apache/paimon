@@ -18,12 +18,15 @@
 """Builder to build vector search."""
 
 from abc import ABC, abstractmethod
+from copy import copy
+from math import isfinite
 
-from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.table.source.vector_search_read import DataEvolutionVectorRead
-from pypaimon.table.source.vector_search_scan import DataEvolutionVectorScan
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.options.vector_index_options import VectorIndexOptions
+from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
+from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.options.options import Options
+from pypaimon.globalindex.vindex_options import is_multi_vector_type
 
 
 class VectorSearchBuilder(ABC):
@@ -46,6 +49,10 @@ class VectorSearchBuilder(ABC):
         # type: (list) -> VectorSearchBuilder
         """The query vector (list of floats)."""
         pass
+
+    def with_multi_vector(self, vectors):
+        """Rank each row's embedding list against a query matrix using cosine MaxSim."""
+        raise NotImplementedError("%s does not support MultiVector search." % type(self).__name__)
 
     def with_option(self, key, value):
         # type: (str, str) -> VectorSearchBuilder
@@ -96,6 +103,8 @@ class VectorSearchBuilder(ABC):
 class AbstractVectorSearchBuilderImpl:
     """Shared state and filter/partition handling for the vector search builders."""
 
+    _native_batch_search = False
+
     def __init__(self, table):
         self._table = table
         self._limit = 0
@@ -119,13 +128,15 @@ class AbstractVectorSearchBuilderImpl:
 
     def with_option(self, key, value):
         # type: (str, str) -> VectorSearchBuilder
-        self._options[key] = value
-        return self
+        return self.with_options({key: value})
 
     def with_options(self, options):
         # type: (dict) -> VectorSearchBuilder
         if options is not None:
             self._options.update(options)
+            prefilter_key = CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key()
+            if self._options.get(prefilter_key) is None:
+                self._options.pop(prefilter_key, None)
         return self
 
     def with_filter(self, predicate):
@@ -215,25 +226,25 @@ class AbstractVectorSearchBuilderImpl:
 
     def new_vector_search_scan(self):
         # type: () -> VectorSearchScan
+        reject_search_under_query_auth(self._table)
         if self._vector_column is None:
             raise ValueError("Vector column must be set via with_vector_column()")
-        scan_class = DataEvolutionVectorScan
-        if self._is_primary_key_vector_search():
-            from pypaimon.table.source.primary_key_vector_scan import PrimaryKeyVectorScan
-            scan_class = PrimaryKeyVectorScan
-        return scan_class(
-            self._table,
-            self._vector_column,
-            filter_=self._filter,
-            partition_filter=self._partition_filter,
-            options=self._options,
-        )
+        self._validate_query_matrix_column()
+        from pypaimon.table.source.search_dispatch import create_vector_scan
+        execution = copy(self)
+        execution._options = dict(self._options)
+        return create_vector_scan(self, execution, self._native_batch_search)
 
     def _is_primary_key_vector_search(self):
-        if self._vector_column is None:
+        if self._vector_column is None or not getattr(self._table.table_schema, 'primary_keys', None):
             return False
-        core = CoreOptions(Options(dict(self._table.table_schema.options)))
-        return self._vector_column.name in core.primary_key_vector_index_columns()
+        return self._vector_column.name in VectorIndexOptions.columns(Options(dict(self._table.table_schema.options)))
+
+    def _validate_query_matrix_column(self):
+        if getattr(self, '_multi_vector', None) is not None and (
+                not self._table.options.data_evolution_enabled()
+                or not is_multi_vector_type(getattr(self._vector_column, 'type', None))):
+            raise ValueError("A query matrix requires a MultiVector column on a Data Evolution table.")
 
 
 class VectorSearchBuilderImpl(AbstractVectorSearchBuilderImpl, VectorSearchBuilder):
@@ -242,30 +253,46 @@ class VectorSearchBuilderImpl(AbstractVectorSearchBuilderImpl, VectorSearchBuild
     def __init__(self, table):
         super().__init__(table)
         self._query_vector = None
+        self._multi_vector = None
 
     def with_query_vector(self, vector):
         # type: (list) -> VectorSearchBuilder
         self._query_vector = vector
+        self._multi_vector = None
         return self
+
+    def with_multi_vector(self, vectors):
+        try:
+            query = tuple(tuple(vector) for vector in vectors)
+            valid = (query and query[0] and all(len(vector) == len(query[0]) for vector in query)
+                     and all(isfinite(value) for vector in query for value in vector))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("A query matrix requires numeric vectors with finite coordinates.") from exc
+        if not valid:
+            raise ValueError("A query matrix requires non-empty, equally sized vectors with finite coordinates.")
+        self._multi_vector = query
+        self._query_vector = None
+        return self
+
+    def execute_local(self):
+        if self._multi_vector is not None:
+            reject_search_under_query_auth(self._table)
+            self._validate_query_matrix_column()
+        from pypaimon.table.source.search_dispatch import execute_vector_search
+        return execute_vector_search(self, self._query_vector)
 
     def new_vector_search_read(self):
         # type: () -> VectorSearchRead
+        reject_search_under_query_auth(self._table)
         if self._limit <= 0:
             raise ValueError("Limit must be positive, set via with_limit()")
         if self._vector_column is None:
             raise ValueError("Vector column must be set via with_vector_column()")
-        if self._query_vector is None:
-            raise ValueError("Query vector must be set via with_query_vector()")
-        read_class = DataEvolutionVectorRead
-        if self._is_primary_key_vector_search():
-            from pypaimon.table.source.primary_key_vector_read import PrimaryKeyVectorRead
-            read_class = PrimaryKeyVectorRead
-        return read_class(
-            self._table,
-            self._limit,
-            self._vector_column,
-            self._query_vector,
-            filter_=self._filter,
-            partition_filter=self._partition_filter,
-            options=self._options,
-        )
+        self._validate_query_matrix_column()
+        if self._query_vector is None and self._multi_vector is None:
+            raise ValueError("Query must be set via with_query_vector() or with_multi_vector()")
+        from pypaimon.table.source.search_dispatch import create_vector_read
+        execution = copy(self)
+        execution._options = dict(self._options)
+        execution._query_vector = copy(self._query_vector)
+        return create_vector_read(execution)

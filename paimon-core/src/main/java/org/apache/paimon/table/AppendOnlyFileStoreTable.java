@@ -30,7 +30,7 @@ import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.query.LocalTableQuery;
-import org.apache.paimon.table.sink.RowKeyExtractor;
+import org.apache.paimon.table.sink.KeyAndBucketExtractor;
 import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.table.source.AppendBatchTableScan;
 import org.apache.paimon.table.source.AppendOnlySplitGenerator;
@@ -44,6 +44,7 @@ import org.apache.paimon.table.source.splitread.AppendTableRawFileSplitReadProvi
 import org.apache.paimon.table.source.splitread.DataEvolutionSplitReadProvider;
 import org.apache.paimon.table.source.splitread.SplitReadConfig;
 import org.apache.paimon.table.source.splitread.SplitReadProvider;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.RowKindFilter;
 
@@ -54,12 +55,15 @@ import java.util.List;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 
+import static org.apache.paimon.predicate.PredicateBuilder.andNullable;
+import static org.apache.paimon.predicate.PredicateBuilder.excludePredicateReferencingFields;
+import static org.apache.paimon.predicate.PredicateBuilder.splitAnd;
+import static org.apache.paimon.table.SpecialFields.ROW_TRACKING_FIELD_NAMES;
+
 /** {@link FileStoreTable} for append table. */
 public class AppendOnlyFileStoreTable extends AbstractFileStoreTable {
 
     private static final long serialVersionUID = 1L;
-
-    private transient AppendOnlyFileStore lazyStore;
 
     AppendOnlyFileStoreTable(FileIO fileIO, Path path, TableSchema tableSchema) {
         this(fileIO, path, tableSchema, CatalogEnvironment.empty());
@@ -75,20 +79,21 @@ public class AppendOnlyFileStoreTable extends AbstractFileStoreTable {
 
     @Override
     public AppendOnlyFileStore store() {
-        if (lazyStore == null) {
-            lazyStore =
-                    new AppendOnlyFileStore(
-                            fileIO,
-                            schemaManager(),
-                            tableSchema,
-                            new CoreOptions(tableSchema.options()),
-                            tableSchema.logicalPartitionType(),
-                            tableSchema.logicalBucketKeyType(),
-                            tableSchema.logicalRowType().notNull(),
-                            name(),
-                            catalogEnvironment);
-        }
-        return lazyStore;
+        return (AppendOnlyFileStore) runtimeStore();
+    }
+
+    @Override
+    protected AppendOnlyFileStore createStore(TableSchema runtimeSchema) {
+        return new AppendOnlyFileStore(
+                fileIO,
+                schemaManager(),
+                runtimeSchema,
+                coreOptions(),
+                runtimeSchema.logicalPartitionType(),
+                runtimeSchema.logicalBucketKeyType(),
+                runtimeSchema.logicalRowType().notNull(),
+                name(),
+                catalogEnvironment);
     }
 
     @Override
@@ -110,7 +115,16 @@ public class AppendOnlyFileStoreTable extends AbstractFileStoreTable {
 
     @Override
     protected BiConsumer<FileStoreScan, Predicate> nonPartitionFilterConsumer() {
-        return (scan, predicate) -> ((AppendOnlyFileStoreScan) scan).withFilter(predicate);
+        if (!coreOptions().rowTrackingEnabled() || coreOptions().dataEvolutionEnabled()) {
+            return (scan, predicate) -> ((AppendOnlyFileStoreScan) scan).withFilter(predicate);
+        }
+        // File stats have no row ids and sequence numbers, leave filters on them to the reader.
+        return (scan, predicate) ->
+                ((AppendOnlyFileStoreScan) scan)
+                        .withFilter(
+                                andNullable(
+                                        excludePredicateReferencingFields(
+                                                splitAnd(predicate), ROW_TRACKING_FIELD_NAMES)));
     }
 
     @Override
@@ -134,7 +148,8 @@ public class AppendOnlyFileStoreTable extends AbstractFileStoreTable {
                         schema(),
                         coreOptions(),
                         catalogEnvironment.dependencyReadContext(),
-                        () -> new AppendTableRead(providerFactories, schema()))
+                        () -> new AppendTableRead(providerFactories, schema()),
+                        fileIO())
                 : new AppendTableRead(providerFactories, schema());
     }
 
@@ -163,17 +178,19 @@ public class AppendOnlyFileStoreTable extends AbstractFileStoreTable {
 
     @Override
     public TableWriteImpl<InternalRow> newWrite(String commitUser, @Nullable Integer writeId) {
-        return newWrite(commitUser, writeId, createRowKeyExtractor());
+        return newWrite(commitUser, writeId, this::createRowKeyExtractor);
     }
 
     @Override
     public TableWriteImpl<InternalRow> newWrite(
-            String commitUser, @Nullable Integer writeId, RowKeyExtractor rowKeyExtractor) {
+            String commitUser,
+            @Nullable Integer writeId,
+            Function<RowType, KeyAndBucketExtractor<InternalRow>> keyAndBucketExtractorFactory) {
         BaseAppendFileStoreWrite writer = store().newWrite(commitUser, writeId);
         return new TableWriteImpl<>(
                 rowType(),
                 writer,
-                rowKeyExtractor,
+                keyAndBucketExtractorFactory,
                 (record, rowKind) -> {
                     Preconditions.checkState(
                             rowKind.isAdd(),

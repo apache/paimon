@@ -29,12 +29,80 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
-from pypaimon.utils.blob_view_lookup import BlobViewLookup
+from pypaimon.execution.python.read.blob_view_lookup import BlobViewLookup
 
 
 class CatalogEnvironmentTest(unittest.TestCase):
 
     _READ_VIA_OPTION = RESTApi.HEADER_PREFIX + RESTApi.READ_VIA_HEADER
+
+    def test_copy_preserves_uuid_only_for_same_identifier(self):
+        main = Identifier.create("db", "table")
+        explicit_main = Identifier.create("db", "table", branch="main")
+        dev = Identifier.create("db", "table", branch="dev")
+        cases = [
+            (main, main, "source-uuid"),
+            (main, explicit_main, "source-uuid"),
+            (explicit_main, main, "source-uuid"),
+            (dev, dev, "source-uuid"),
+            (main, dev, None),
+            (dev, main, None),
+            (dev, Identifier.create("db", "table", branch="release"), None),
+            (main, Identifier.create("db", "other"), None),
+            (main, Identifier.create("other_db", "table"), None),
+        ]
+        loader = mock.Mock()
+        for source, target, expected_uuid in cases:
+            with self.subTest(source=source, target=target):
+                environment = CatalogEnvironment(
+                    identifier=source, uuid="source-uuid", catalog_loader=loader,
+                    supports_version_management=True)
+
+                copied = environment.copy(target)
+
+                self.assertIsNot(copied, environment)
+                self.assertEqual(copied.identifier, target)
+                self.assertEqual(copied.uuid, expected_uuid)
+                self.assertIs(copied.catalog_loader, loader)
+                self.assertTrue(copied.supports_version_management)
+                self.assertEqual(environment.identifier, source)
+                self.assertEqual(environment.uuid, "source-uuid")
+
+    def test_copy_does_not_restore_unknown_uuid(self):
+        main = Identifier.create("db", "table")
+        dev = Identifier.create("db", "table", branch="dev")
+        environment = CatalogEnvironment(identifier=main, uuid="source-uuid")
+
+        self.assertIsNone(environment.copy(dev).copy(main).uuid)
+        unknown = CatalogEnvironment(identifier=main)
+        self.assertIsNone(unknown.copy(main).uuid)
+        self.assertIsNone(unknown.copy(dev).uuid)
+
+    def test_catalog_table_rollback_captures_view_uuid(self):
+        catalog = mock.Mock()
+        identifier = Identifier.create("db", "table", branch="dev")
+        environment = CatalogEnvironment(
+            identifier=identifier, uuid="loaded-uuid",
+            catalog_loader=mock.Mock(load=mock.Mock(return_value=catalog)),
+            supports_version_management=True)
+        rollback = environment.catalog_table_rollback()
+        environment.uuid = "replacement-uuid"
+        instant = mock.sentinel.instant
+
+        rollback.rollback_to(instant, 2)
+
+        catalog.rollback_to.assert_called_once_with(
+            identifier, instant, 2, table_uuid="loaded-uuid")
+
+    def test_snapshot_commit_uses_copied_identity(self):
+        main = Identifier.create("db", "table")
+        environment = CatalogEnvironment(
+            identifier=main, uuid="loaded-uuid", catalog_loader=mock.Mock(),
+            supports_version_management=True)
+        dev = Identifier.create("db", "table", branch="dev")
+
+        self.assertEqual(environment.copy(main).snapshot_commit(None).uuid, "loaded-uuid")
+        self.assertIsNone(environment.copy(dev).snapshot_commit(None).uuid)
 
     def test_dependency_read_context_for_rest_catalog(self):
         root = Identifier.create("db", "root", branch="dev")
@@ -48,6 +116,10 @@ class CatalogEnvironmentTest(unittest.TestCase):
         dependency_context = environment.dependency_read_context()
 
         self.assertIsNot(dependency_context, context)
+        self.assertIs(
+            dependency_context.blob_index_cache,
+            context.blob_index_cache,
+        )
         self.assertFalse(context.options.contains_key(self._READ_VIA_OPTION))
         self.assertEqual(
             dependency_context.options.get(CatalogOptions.METASTORE), "rest")
@@ -88,15 +160,66 @@ class CatalogEnvironmentTest(unittest.TestCase):
         self.assertFalse(context.options.contains_key(self._READ_VIA_OPTION))
 
     def test_dependency_read_context_for_external_rest_table(self):
+        # Direct RESTCatalog construction is allowed without `metastore=rest` in
+        # CatalogContext; URI and warehouse are the options RESTCatalog itself requires.
         context = CatalogContext.create_from_options(Options({
-            CatalogOptions.METASTORE.key(): "rest",
+            CatalogOptions.URI.key(): "http://127.0.0.1:1",
+            CatalogOptions.WAREHOUSE.key(): "warehouse",
         }))
         environment = CatalogEnvironment(
             identifier=Identifier.create("db", "external"),
-            catalog_loader=FileSystemCatalogLoader(context),
+            catalog_context=context,
+            rest_table_response="{}",
         )
 
-        self.assertIsNot(environment.dependency_read_context(), context)
+        copied = environment.copy(environment.identifier)
+        self.assertIsNone(copied.catalog_loader)
+        self.assertIs(copied.catalog_context(), context)
+        self.assertIs(copied.blob_index_cache(), context.blob_index_cache)
+        dependency_context = copied.dependency_read_context()
+        self.assertIsNot(dependency_context, context)
+        self.assertIs(dependency_context.blob_index_cache, context.blob_index_cache)
+        self.assertEqual(dependency_context.options.get(CatalogOptions.METASTORE), "rest")
+        self.assertFalse(context.options.contains(CatalogOptions.METASTORE))
+        self.assertEqual(
+            context.options.get(CatalogOptions.METASTORE), "filesystem")
+        self.assertFalse(context.options.contains_key(self._READ_VIA_OPTION))
+        self.assertEqual(
+            JSON.from_json(RESTUtil.decode_string(
+                dependency_context.options.to_map()[self._READ_VIA_OPTION]), Identifier),
+            environment.identifier,
+        )
+
+    def test_filesystem_catalog_loader_preserves_context_cache(self):
+        context = CatalogContext.create_from_options(Options({
+            CatalogOptions.WAREHOUSE.key(): "/tmp/warehouse",
+        }))
+
+        catalog = FileSystemCatalogLoader(context).load()
+
+        self.assertIs(catalog.catalog_context, context)
+        self.assertIs(
+            catalog.catalog_context.blob_index_cache,
+            context.blob_index_cache,
+        )
+
+    def test_rest_catalog_preserves_context_cache(self):
+        from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+
+        context = CatalogContext.create_from_options(Options({
+            CatalogOptions.WAREHOUSE.key(): "/tmp/warehouse",
+            CatalogOptions.METASTORE.key(): "rest",
+        }))
+        with mock.patch(
+                "pypaimon.catalog.rest.rest_catalog.RESTApi") as rest_api:
+            rest_api.return_value.options = context.options
+
+            catalog = RESTCatalog(context)
+
+        self.assertIs(
+            catalog.context.blob_index_cache,
+            context.blob_index_cache,
+        )
 
     def test_dependency_read_context_preserves_custom_rest_metastore(self):
         context = CatalogContext.create_from_options(Options({
@@ -159,6 +282,95 @@ class CatalogEnvironmentTest(unittest.TestCase):
             dependency_context.options.contains_key(self._READ_VIA_OPTION))
         dependency_catalog.get_table.assert_called_once_with(target)
         self.assertIs(result, dependency_table)
+
+    def test_blob_view_lookup_reconstructs_nested_external_rest_catalog(self):
+        target = Identifier.create("db", "target")
+        outermost = Identifier.create("db", "outermost")
+        read_via = RESTUtil.encode_string(
+            JSON.to_json(outermost, separators=(",", ":")))
+        context = CatalogContext.create_from_options(Options({
+            CatalogOptions.URI.key(): "http://127.0.0.1:1",
+            CatalogOptions.WAREHOUSE.key(): "warehouse",
+            self._READ_VIA_OPTION: read_via,
+        }))
+        environment = CatalogEnvironment(
+            identifier=Identifier.create("db", "intermediate"),
+            catalog_context=context,
+            rest_table_response="{}",
+        )
+        table = SimpleNamespace(catalog_environment=environment)
+        dependency_catalog = mock.MagicMock()
+        dependency_table = mock.sentinel.dependency_table
+        dependency_catalog.get_table.return_value = dependency_table
+
+        with mock.patch.object(
+                CatalogFactory,
+                "create_from_context",
+                return_value=dependency_catalog) as create_catalog:
+            result = BlobViewLookup(table)._load_table(target)
+
+        dependency_context = create_catalog.call_args.args[0]
+        create_catalog.assert_called_once_with(
+            dependency_context, config_required=False)
+        self.assertEqual(
+            dependency_context.options.get(CatalogOptions.METASTORE), "rest")
+        self.assertEqual(
+            dependency_context.options.to_map()[self._READ_VIA_OPTION], read_via)
+        dependency_catalog.get_table.assert_called_once_with(target)
+        self.assertIs(result, dependency_table)
+
+    def test_blob_view_lookup_does_not_default_unproven_context_to_rest(self):
+        target = Identifier.create("db", "target")
+        context = CatalogContext.create_from_options(Options({
+            CatalogOptions.WAREHOUSE.key(): "warehouse",
+        }))
+        environment = CatalogEnvironment(
+            identifier=Identifier.create("db", "table"),
+            catalog_context=context,
+        )
+        table = SimpleNamespace(catalog_environment=environment)
+        dependency_catalog = mock.MagicMock()
+        dependency_table = mock.sentinel.dependency_table
+        dependency_catalog.get_table.return_value = dependency_table
+
+        with mock.patch.object(
+                CatalogFactory,
+                "create_from_context",
+                return_value=dependency_catalog) as create_catalog:
+            result = BlobViewLookup(table)._load_table(target)
+
+        dependency_context = create_catalog.call_args.args[0]
+        create_catalog.assert_called_once_with(
+            dependency_context, config_required=False)
+        self.assertIs(dependency_context, context)
+        self.assertEqual(dependency_context.options.get(CatalogOptions.METASTORE), "filesystem")
+        dependency_catalog.get_table.assert_called_once_with(target)
+        self.assertIs(result, dependency_table)
+
+    def test_blob_inline_reader_resolves_views_with_external_context(self):
+        from pypaimon.common.options.core_options import CoreOptions
+        from pypaimon.execution.python.read.reader.blob_descriptor_convert_reader import (
+            BlobInlineConvertReader)
+        from pypaimon.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
+
+        class ExternalEnvironment:
+            catalog_loader = None
+
+            def catalog_context(self):
+                return mock.sentinel.catalog_context
+
+        table = SimpleNamespace(
+            options=CoreOptions(Options({
+                "blob-view-field": "picture",
+                "blob-as-descriptor": "true",
+            })),
+            catalog_environment=ExternalEnvironment(),
+        )
+
+        reader = BlobInlineConvertReader(EmptyRecordBatchReader(), table)
+
+        self.assertEqual(reader._view_fields, {"picture"})
+        reader.close()
 
     def test_blob_view_lookup_preserves_custom_rest_catalog(self):
         target = Identifier.create("db", "target")

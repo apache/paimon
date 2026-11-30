@@ -15,9 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Unit tests for the OSS bucket-in-endpoint mode (PyArrow < 16) of PyArrowFileIO.
+"""Unit tests for the OSS bucket-in-endpoint mode (PyArrow < 16) of OssFileIO.
 
-See ``PyArrowFileIO._legacy_oss_mode`` for why bucket-level operations
+See ``OssFileIO._legacy_oss_mode`` for why bucket-level operations
 must be guarded in this mode. No real OSS access is required.
 """
 
@@ -28,8 +28,8 @@ import pyarrow.fs as pafs
 
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import OssOptions
-from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
-
+from pypaimon.filesystem.oss_file_io import OssFileIO
+from pypaimon.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
 
 TABLE_PATH = "oss://test-bucket/db-uuid.db/tbl-uuid"
 
@@ -45,7 +45,28 @@ def _probe_response(status_code, body):
 
 
 class OssLegacyModeTest(unittest.TestCase):
-    """Behavior of PyArrowFileIO when OSS runs on PyArrow < 16."""
+    """Behavior of OssFileIO when OSS runs on PyArrow < 16."""
+
+    def test_cpp_keeps_python_backend_and_original_properties(self):
+        for available, backend in ((True, 'jindo'), (False, 'legacy')):
+            for explicit in (None, 'legacy', 'jindo'):
+                options = Options({'fs.oss.impl': 'cpp',
+                                   'fs.oss.cpp.library.path': '/test/libbridge.so'})
+                if explicit is not None:
+                    options.set(OssOptions.OSS_PYTHON_IMPL, explicit)
+                expected = 'legacy' if explicit == 'legacy' else backend
+                with mock.patch('pypaimon.filesystem.pyarrow_file_io.JINDO_AVAILABLE', available), \
+                        mock.patch.object(OssFileIO, '_initialize_oss_fs') as legacy, \
+                        mock.patch.object(OssFileIO, '_initialize_jindo_fs') as jindo:
+                    file_io = OssFileIO(TABLE_PATH, options)
+                self.assertEqual(jindo.call_count, int(expected == 'jindo'))
+                self.assertEqual(legacy.call_count, int(expected == 'legacy'))
+                self.assertIs(file_io.properties, options)
+                self.assertEqual(options.get(OssOptions.OSS_IMPL), 'cpp')
+
+    def test_cpp_rejects_invalid_python_backend(self):
+        with self.assertRaisesRegex(ValueError, 'fs.oss.python.impl'):
+            OssFileIO(TABLE_PATH, Options({'fs.oss.impl': 'cpp', 'fs.oss.python.impl': 'cpp'}))
 
     def _new_file_io(self, legacy):
         options = Options({
@@ -56,8 +77,8 @@ class OssLegacyModeTest(unittest.TestCase):
             OssOptions.OSS_IMPL.key(): "legacy",
         })
         with mock.patch.object(
-                PyArrowFileIO, "_initialize_oss_fs", return_value=mock.Mock()):
-            file_io = PyArrowFileIO("oss://test-bucket/", options)
+                OssFileIO, "_initialize_oss_fs", return_value=mock.Mock()):
+            file_io = OssFileIO("oss://test-bucket/", options)
         # _legacy_oss_mode() keys off the bucket-in-endpoint flag (PyArrow < 16).
         file_io._oss_bucket_in_endpoint = legacy
         file_io.filesystem = mock.Mock()
@@ -211,7 +232,7 @@ class OssLegacyModeTest(unittest.TestCase):
             OssOptions.OSS_REGION.key(): "cn-test",
             OssOptions.OSS_IMPL.key(): "legacy",
         })
-        file_io = PyArrowFileIO("oss://test-bucket/wh", options)
+        file_io = OssFileIO("oss://test-bucket/wh", options)
         file_io._legacy_bucket_checked = True
         file_io._legacy_bucket_error = "OSS bucket 'test-bucket' does not exist"
 
@@ -235,10 +256,22 @@ class OssLegacyModeTest(unittest.TestCase):
         """Fail fast instead of the misleading raw NoSuchKey selector error."""
         file_io = self._new_file_io(legacy=True)
 
-        with self.assertRaises(RuntimeError) as ctx:
+        with self.assertRaises(LegacyOssDirectoryListingError) as ctx:
             file_io.list_status(TABLE_PATH)
         self.assertIn("pyarrow >= 16", str(ctx.exception))
+        self.assertIn("set fs.oss.impl=jindo", str(ctx.exception))
         file_io.filesystem.get_file_info.assert_not_called()
+
+    def test_cpp_legacy_list_status_preserves_native_backend_in_error(self):
+        options = Options({'fs.oss.impl': 'cpp', 'fs.oss.python.impl': 'legacy'})
+        with mock.patch.object(OssFileIO, '_initialize_oss_fs', return_value=mock.Mock()):
+            file_io = OssFileIO(TABLE_PATH, options)
+        file_io._oss_bucket_in_endpoint = True
+
+        with self.assertRaises(LegacyOssDirectoryListingError) as ctx:
+            file_io.list_status(TABLE_PATH)
+        self.assertIn("set fs.oss.python.impl=jindo", str(ctx.exception))
+        self.assertNotIn("set fs.oss.impl=jindo", str(ctx.exception))
 
     def test_modern_list_status_uses_selector(self):
         file_io = self._new_file_io(legacy=False)

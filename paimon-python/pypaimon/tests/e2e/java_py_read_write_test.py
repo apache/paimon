@@ -20,6 +20,7 @@ import json
 import os
 import sys
 import unittest
+import uuid
 from decimal import Decimal
 
 import pandas as pd
@@ -27,9 +28,10 @@ import pyarrow as pa
 from parameterized import parameterized
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.data.generic_variant import GenericVariant
-from pypaimon.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
+from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
 from pypaimon.schema.data_types import PyarrowFieldParser, VectorType
 from pypaimon.schema.schema import Schema
+from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.read.read_builder import ReadBuilder
 
 if sys.version_info[:2] == (3, 6):
@@ -40,11 +42,7 @@ else:
 
 
 def get_file_format_params():
-    # lance has no wheel on Python < 3.8.
-    if sys.version_info[:2] < (3, 8):
-        return [('parquet',), ('orc',), ('avro',)]
-    else:
-        return [('parquet',), ('orc',), ('avro',), ('lance',)]
+    return [('parquet',), ('orc',), ('avro',)]
 
 
 def match_query(terms, operator=None):
@@ -141,6 +139,128 @@ class JavaPyReadWriteTest(unittest.TestCase):
         writer.close()
         commit.close()
 
+    def test_py_write_bucketed_append_sequence(self):
+        # Six one-row commits to one bucket; testReadPythonBucketedAppendOrder
+        # compacts them with a Java write and checks the append order.
+        table_name = 'default.bucketed_append_order_python_to_java'
+        self.catalog.drop_table(table_name, True)
+        arrow_schema = pa.schema([('id', pa.int32()), ('seq', pa.int32())])
+        self.catalog.create_table(table_name, Schema.from_pyarrow_schema(
+            arrow_schema, options={'bucket': '1', 'bucket-key': 'id'}), False)
+        table = self.catalog.get_table(table_name)
+        for seq in range(6):
+            builder = table.new_batch_write_builder()
+            writer, commit = builder.new_write(), builder.new_commit()
+            try:
+                writer.write_arrow(pa.Table.from_pydict(
+                    {'id': [1], 'seq': [seq]}, schema=arrow_schema))
+                commit.commit(writer.prepare_commit())
+            finally:
+                writer.close()
+                commit.close()
+
+    @parameterized.expand([
+        (type_name, order, grouping)
+        for type_name in ('float', 'double')
+        for order in ('ascending', 'descending')
+        for grouping in ('batch', 'commits')
+    ])
+    def test_py_write_floating_sequence(self, type_name, order, grouping):
+        table_name = 'default.floating_sequence_{}_{}_{}'.format(type_name, order, grouping)
+        self.catalog.drop_table(table_name, True)
+        arrow_schema = pa.schema([
+            pa.field('id', pa.int32(), nullable=False),
+            ('seq', pa.float32() if type_name == 'float' else pa.float64()),
+            ('val', pa.string()),
+        ])
+        self.catalog.create_table(table_name, Schema.from_pyarrow_schema(
+            arrow_schema, primary_keys=['id'], options={
+                'bucket': '1', 'file.format': 'parquet',
+                'sequence.field': 'seq', 'sequence.field.sort-order': order,
+                'write.native.enabled': 'false', 'commit.native.enabled': 'false',
+            }), False)
+        table = self.catalog.get_table(table_name)
+        # Java verifies both the winning payload and the stored sequence value.
+        # The two versions are either folded together or merged by Java on read.
+        versions = [
+            [(1, 1.0, 'finite'), (2, float('nan'), 'nan'),
+             (3, 0.0, 'positive-zero'), (4, -0.0, 'negative-zero'),
+             (5, None, 'null'), (6, float('nan'), 'nan'),
+             (7, float('inf'), 'infinity'), (8, float('nan'), 'nan-first'),
+             (9, float('-inf'), 'negative-infinity'), (10, None, 'null-first')],
+            [(1, float('nan'), 'nan'), (2, 1.0, 'finite'),
+             (3, -0.0, 'negative-zero'), (4, 0.0, 'positive-zero'),
+             (5, float('nan'), 'nan'), (6, None, 'null'),
+             (7, float('nan'), 'nan'), (8, -float('nan'), 'nan-last'),
+             (9, 1.0, 'finite'), (10, None, 'null-last')],
+        ]
+        groups = [versions[0] + versions[1]] if grouping == 'batch' else versions
+        for rows in groups:
+            builder = table.new_batch_write_builder()
+            writer, commit = builder.new_write(), builder.new_commit()
+            try:
+                writer.write_arrow(pa.Table.from_pydict({
+                    field.name: [row[i] for row in rows]
+                    for i, field in enumerate(arrow_schema)
+                }, schema=arrow_schema))
+                commit.commit(writer.prepare_commit())
+            finally:
+                writer.close()
+                commit.close()
+
+    def test_py_write_column_default_values(self):
+        # Java testReadPythonColumnDefaultValues opens a writer on this schema,
+        # which casts every default, and checks the values it fills in.
+        table_name = 'default.column_defaults_python_to_java'
+        self.catalog.drop_table(table_name, True)
+        self.catalog.create_table(table_name, Schema.from_pyarrow_schema(
+            pa.schema([
+                ('id', pa.int32()),
+                ('t', pa.time32('ms')),
+                ('ts', pa.timestamp('ms')),
+                ('ts_year', pa.timestamp('ms')),
+                ('ts_ltz', pa.timestamp('ms', tz='UTC')),
+                ('dec_zero', pa.decimal128(10, 2)),
+                ('dec_overflow', pa.decimal128(10, 2)),
+                ('ts_epoch', pa.timestamp('ms')),
+                ('s', pa.string()),
+                ('dec_arabic', pa.decimal128(10, 2)),
+            ]), options={'file.format': 'parquet'}), False)
+
+        # Each of these makes the Java writer fail to initialize.
+        rejected = [
+            ('t', '12:30+01:00'),
+            ('ts', '２０２４-０１-０１ ００:００:００'),
+            ('ts_ltz', '２０２４-０１-０１ ００:００:００'),
+            ('ts', '+999999999-12-31 24:00:00'),
+            ('dec_zero', '1e2147483648'),
+            ('dec_zero', '1e-2147483648'),
+            ('dec_zero', '1e-2147483646'),
+            ('s', "'"),
+            # JDK 8 Character.digit rejects this supplementary digit and this
+            # Sinhala digit, so the Java writer cannot cast them.
+            ('dec_arabic', '𝟙'),
+            ('dec_arabic', '෧'),
+        ]
+        for column, value in rejected:
+            with self.subTest(column=column, value=value):
+                with self.assertRaisesRegex(RuntimeError, 'Unsupported default value'):
+                    self.catalog.alter_table(table_name, [
+                        SchemaChange.update_column_default_value([column], value)])
+        self.assertEqual(0, self.catalog.get_table(table_name).table_schema.id)
+
+        self.catalog.alter_table(table_name, [
+            SchemaChange.update_column_default_value(['t'], '12:30+01'),
+            SchemaChange.update_column_default_value(['ts'], '2024-02-31 24:00:00'),
+            SchemaChange.update_column_default_value(['ts_year'], '+12345-01-01'),
+            SchemaChange.update_column_default_value(['ts_ltz'], '2024-01-01T24:00'),
+            SchemaChange.update_column_default_value(['dec_zero'], '0e-2147483645'),
+            SchemaChange.update_column_default_value(['dec_overflow'], '12345678901'),
+            SchemaChange.update_column_default_value(['ts_epoch'], '1700000000000'),
+            SchemaChange.update_column_default_value(['s'], "''"),
+            SchemaChange.update_column_default_value(['dec_arabic'], '١.٢'),
+        ])
+
     @parameterized.expand(get_file_format_params())
     def test_py_write_read_append_table(self, file_format):
         pa_schema = pa.schema([
@@ -202,36 +322,36 @@ class JavaPyReadWriteTest(unittest.TestCase):
         table_scan = read_builder.new_scan()
         table_read = read_builder.new_read()
         res = table_read.to_pandas(table_scan.plan().splits())
-        print(res)
+        self.assertEqual(['id', 'name', 'category', 'value'], list(res.columns))
+        self.assertEqual(
+            {
+                'id': [1, 2, 3, 4, 5, 6],
+                'name': ['Apple', 'Banana', 'Carrot', 'Broccoli', 'Chicken', 'Beef'],
+                'category': ['Fruit', 'Fruit', 'Vegetable', 'Vegetable', 'Meat', 'Meat'],
+                'value': [1.5, 0.8, 0.6, 1.2, 5.0, 8.0],
+            },
+            res.sort_values('id').to_dict(orient='list'),
+        )
 
     @parameterized.expand(get_file_format_params())
     def test_py_write_read_pk_table(self, file_format):
-        # Lance format doesn't support timestamp, so exclude timestamp columns
-        if file_format == 'lance':
-            pa_schema = pa.schema([
-                ('id', pa.int32()),
-                ('name', pa.string()),
-                ('category', pa.string()),
-                ('value', pa.float64())
-            ])
-        else:
-            pa_schema = pa.schema([
-                ('id', pa.int32()),
-                ('name', pa.string()),
-                ('category', pa.string()),
-                ('value', pa.float64()),
-                ('ts', pa.timestamp('us')),
-                ('ts_ltz', pa.timestamp('us', tz='UTC')),
-                ('t', pa.time32('ms')),
-                ('metadata', pa.struct([
-                    pa.field('source', pa.string()),
-                    pa.field('created_at', pa.int64()),
-                    pa.field('location', pa.struct([
-                        pa.field('city', pa.string()),
-                        pa.field('country', pa.string())
-                    ]))
+        pa_schema = pa.schema([
+            ('id', pa.int32()),
+            ('name', pa.string()),
+            ('category', pa.string()),
+            ('value', pa.float64()),
+            ('ts', pa.timestamp('us')),
+            ('ts_ltz', pa.timestamp('us', tz='UTC')),
+            ('t', pa.time32('ms')),
+            ('metadata', pa.struct([
+                pa.field('source', pa.string()),
+                pa.field('created_at', pa.int64()),
+                pa.field('location', pa.struct([
+                    pa.field('city', pa.string()),
+                    pa.field('country', pa.string())
                 ]))
-            ])
+            ]))
+        ])
 
         table_name = f'default.mixed_test_pk_tablep_{file_format}'
         schema = Schema.from_pyarrow_schema(
@@ -257,33 +377,24 @@ class JavaPyReadWriteTest(unittest.TestCase):
         self.catalog.create_table(table_name, schema, False)
         table = self.catalog.get_table(table_name)
 
-        # Lance format doesn't support timestamp, so exclude timestamp columns
-        if file_format == 'lance':
-            initial_data = pd.DataFrame({
-                'id': [1, 2, 3, 4, 5, 6],
-                'name': ['Apple', 'Banana', 'Carrot', 'Broccoli', 'Chicken', 'Beef'],
-                'category': ['Fruit', 'Fruit', 'Vegetable', 'Vegetable', 'Meat', 'Meat'],
-                'value': [1.5, 0.8, 0.6, 1.2, 5.0, 8.0]
-            })
-        else:
-            initial_data = pd.DataFrame({
-                'id': [1, 2, 3, 4, 5, 6],
-                'name': ['Apple', 'Banana', 'Carrot', 'Broccoli', 'Chicken', 'Beef'],
-                'category': ['Fruit', 'Fruit', 'Vegetable', 'Vegetable', 'Meat', 'Meat'],
-                'value': [1.5, 0.8, 0.6, 1.2, 5.0, 8.0],
-                'ts': pd.to_datetime([1000000, 1000001, 1000002, 1000003, 1000004, 1000005], unit='ms'),
-                'ts_ltz': pd.to_datetime([2000000, 2000001, 2000002, 2000003, 2000004, 2000005], unit='ms', utc=True),
-                't': [datetime.time(0, 0, 1), datetime.time(0, 0, 2), datetime.time(0, 0, 3),
-                      datetime.time(0, 0, 4), datetime.time(0, 0, 5), datetime.time(0, 0, 6)],
-                'metadata': [
-                    {'source': 'store1', 'created_at': 1001, 'location': {'city': 'Beijing', 'country': 'China'}},
-                    {'source': 'store1', 'created_at': 1002, 'location': {'city': 'Shanghai', 'country': 'China'}},
-                    {'source': 'store2', 'created_at': 1003, 'location': {'city': 'Tokyo', 'country': 'Japan'}},
-                    {'source': 'store2', 'created_at': 1004, 'location': {'city': 'Seoul', 'country': 'Korea'}},
-                    {'source': 'store3', 'created_at': 1005, 'location': {'city': 'NewYork', 'country': 'USA'}},
-                    {'source': 'store3', 'created_at': 1006, 'location': {'city': 'London', 'country': 'UK'}}
-                ]
-            })
+        initial_data = pd.DataFrame({
+            'id': [1, 2, 3, 4, 5, 6],
+            'name': ['Apple', 'Banana', 'Carrot', 'Broccoli', 'Chicken', 'Beef'],
+            'category': ['Fruit', 'Fruit', 'Vegetable', 'Vegetable', 'Meat', 'Meat'],
+            'value': [1.5, 0.8, 0.6, 1.2, 5.0, 8.0],
+            'ts': pd.to_datetime([1000000, 1000001, 1000002, 1000003, 1000004, 1000005], unit='ms'),
+            'ts_ltz': pd.to_datetime([2000000, 2000001, 2000002, 2000003, 2000004, 2000005], unit='ms', utc=True),
+            't': [datetime.time(0, 0, 1), datetime.time(0, 0, 2), datetime.time(0, 0, 3),
+                  datetime.time(0, 0, 4), datetime.time(0, 0, 5), datetime.time(0, 0, 6)],
+            'metadata': [
+                {'source': 'store1', 'created_at': 1001, 'location': {'city': 'Beijing', 'country': 'China'}},
+                {'source': 'store1', 'created_at': 1002, 'location': {'city': 'Shanghai', 'country': 'China'}},
+                {'source': 'store2', 'created_at': 1003, 'location': {'city': 'Tokyo', 'country': 'Japan'}},
+                {'source': 'store2', 'created_at': 1004, 'location': {'city': 'Seoul', 'country': 'Korea'}},
+                {'source': 'store3', 'created_at': 1005, 'location': {'city': 'NewYork', 'country': 'USA'}},
+                {'source': 'store3', 'created_at': 1006, 'location': {'city': 'London', 'country': 'UK'}}
+            ]
+        })
         write_builder = table.new_batch_write_builder()
         table_write = write_builder.new_write()
         table_commit = write_builder.new_commit()
@@ -298,9 +409,10 @@ class JavaPyReadWriteTest(unittest.TestCase):
         table_read = read_builder.new_read()
         result = table_read.to_pandas(table_scan.plan().splits())
         print(f"Format: {file_format}, Result:\n{result}")
-        self.assertEqual(initial_data.to_dict(), result.to_dict())
+        # Primary-key scans across partitions and buckets have no global row order.
+        self.assertEqual(initial_data.to_dict(), result.sort_values('id').reset_index(drop=True).to_dict())
 
-        from pypaimon.write.row_key_extractor import FixedBucketRowKeyExtractor
+        from pypaimon.execution.python.write.row_key_extractor import FixedBucketRowKeyExtractor
         expected_bucket_first_row = 2
         first_row = initial_data.head(1)
         batch = pa.RecordBatch.from_pandas(first_row, schema=pa_schema)
@@ -325,19 +437,18 @@ class JavaPyReadWriteTest(unittest.TestCase):
 
         # Verify data
         self.assertEqual(len(res), 7)
-        if file_format != "lance":
-            self.assertEqual(table.fields[4].type.type, "TIMESTAMP(6)")
-            self.assertEqual(table.fields[5].type.type, "TIMESTAMP(6) WITH LOCAL TIME ZONE")
-            self.assertEqual(table.fields[6].type.type, "TIME(0)")
-            self.assertEqual(table.fields[7].type.type, "BINARY(20)")
-            from pypaimon.schema.data_types import RowType
-            self.assertIsInstance(table.fields[8].type, RowType)
-            metadata_fields = table.fields[8].type.fields
-            self.assertEqual(len(metadata_fields), 3)
-            self.assertEqual(metadata_fields[0].name, 'source')
-            self.assertEqual(metadata_fields[1].name, 'created_at')
-            self.assertEqual(metadata_fields[2].name, 'location')
-            self.assertIsInstance(metadata_fields[2].type, RowType)
+        self.assertEqual(table.fields[4].type.type, "TIMESTAMP(6)")
+        self.assertEqual(table.fields[5].type.type, "TIMESTAMP(6) WITH LOCAL TIME ZONE")
+        self.assertEqual(table.fields[6].type.type, "TIME(0)")
+        self.assertEqual(table.fields[7].type.type, "BINARY(20)")
+        from pypaimon.schema.data_types import RowType
+        self.assertIsInstance(table.fields[8].type, RowType)
+        metadata_fields = table.fields[8].type.fields
+        self.assertEqual(len(metadata_fields), 3)
+        self.assertEqual(metadata_fields[0].name, 'source')
+        self.assertEqual(metadata_fields[1].name, 'created_at')
+        self.assertEqual(metadata_fields[2].name, 'location')
+        self.assertIsInstance(metadata_fields[2].type, RowType)
         
         # Data order may vary due to partitioning/bucketing, so compare as sets
         expected_names = {'Apple', 'Banana', 'Carrot', 'Broccoli', 'Chicken', 'Beef', 'Tofu'}
@@ -349,7 +460,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         self.assertEqual(len(tofu_row), 1)
         self.assertTrue(pd.isna(tofu_row['category'].iloc[0]))
 
-        if file_format != "lance" and 'bin_data' in res.columns:
+        if 'bin_data' in res.columns:
             apple_row = res[res['name'] == 'Apple']
             self.assertEqual(apple_row['bin_data'].iloc[0], b'apple_bin_data')
             carrot_row = res[res['name'] == 'Carrot']
@@ -426,15 +537,17 @@ class JavaPyReadWriteTest(unittest.TestCase):
                                             options={'bucket': '1'})
         self.catalog.create_table('default.test_pk_dv', schema, True)
         table = self.catalog.get_table('default.test_pk_dv')
+        self.assertEqual(pa_schema, PyarrowFieldParser.from_paimon_schema(table.fields))
         read_builder = table.new_read_builder()
         table_read = read_builder.new_read()
         splits = read_builder.new_scan().plan().splits()
         actual = table_sort_by(table_read.to_arrow(splits), 'pt')
+        # Read results allow runtime NULLs; the logical write schema stays NOT NULL.
         expected = pa.Table.from_pydict({
             'pt': [1, 2, 2],
             'a': [10, 21, 22],
             'b': [1000, 20001, 202]
-        }, schema=pa_schema)
+        }, schema=pa.schema([field.with_nullable(True) for field in pa_schema]))
         self.assertEqual(expected, actual)
 
     def test_pk_dv_read_multi_batch(self):
@@ -449,6 +562,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
                                             options={'bucket': '1'})
         self.catalog.create_table('default.test_pk_dv_multi_batch', schema, True)
         table = self.catalog.get_table('default.test_pk_dv_multi_batch')
+        self.assertEqual(pa_schema, PyarrowFieldParser.from_paimon_schema(table.fields))
         read_builder = table.new_read_builder()
         table_read = read_builder.new_read()
         splits = read_builder.new_scan().plan().splits()
@@ -457,7 +571,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
             'pt': [1] * 9999,
             'a': [i * 10 for i in range(1, 10001) if i * 10 != 81930],
             'b': [i * 100 for i in range(1, 10001) if i * 10 != 81930]
-        }, schema=pa_schema)
+        }, schema=pa.schema([field.with_nullable(True) for field in pa_schema]))
         self.assertEqual(expected, actual)
 
     def test_pk_dv_read_multi_batch_with_value_filter(self):
@@ -473,6 +587,8 @@ class JavaPyReadWriteTest(unittest.TestCase):
                                             options={'bucket': '1'})
         self.catalog.create_table('default.test_pk_dv_multi_batch', schema, True)
         table = self.catalog.get_table('default.test_pk_dv_multi_batch')
+
+        self.assertEqual(pa_schema, PyarrowFieldParser.from_paimon_schema(table.fields))
 
         # Unfiltered scan: count total files
         rb_all = table.new_read_builder()
@@ -494,7 +610,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
             'pt': [1, 1, 1, 1],
             'a': [10, 20, 30, 40],
             'b': [100, 200, 300, 400]
-        }, schema=pa_schema)
+        }, schema=pa.schema([field.with_nullable(True) for field in pa_schema]))
         self.assertEqual(expected, filtered_result)
 
         # Verify file pruning: filtered scan should read fewer files
@@ -514,6 +630,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
                                             options={'bucket': '1'})
         self.catalog.create_table('default.test_pk_dv_raw_convertable', schema, True)
         table = self.catalog.get_table('default.test_pk_dv_raw_convertable')
+        self.assertEqual(pa_schema, PyarrowFieldParser.from_paimon_schema(table.fields))
         read_builder = table.new_read_builder()
         table_read = read_builder.new_read()
         splits = read_builder.new_scan().plan().splits()
@@ -522,7 +639,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
             'pt': [1] * 9999,
             'a': [i * 10 for i in range(1, 10001) if i * 10 != 81930],
             'b': [i * 100 for i in range(1, 10001) if i * 10 != 81930]
-        }, schema=pa_schema)
+        }, schema=pa.schema([field.with_nullable(True) for field in pa_schema]))
         self.assertEqual(expected, actual)
 
     def test_read_btree_index_table(self):
@@ -1302,10 +1419,8 @@ class JavaPyReadWriteTest(unittest.TestCase):
         self.assertEqual(jieba_and_row_ids, [3])
 
     def test_read_lumina_vector_index(self):
-        """Test reading a Lumina vector index built by Java (orc and lance formats)."""
+        """Test reading a Lumina vector index built by Java in ORC format."""
         test_cases = [('default.test_lumina_vector', 'orc')]
-        if sys.version_info[:2] != (3, 6):
-            test_cases.append(('default.test_lumina_vector_lance', 'lance'))
         for table_name, label in test_cases:
             with self.subTest(file_format=label):
                 table = self.catalog.get_table(table_name)
@@ -1581,6 +1696,106 @@ class JavaPyReadWriteTest(unittest.TestCase):
                 [expected, None, None, None],
             )
 
+    def test_read_shared_shredding_map_written_by_java(self):
+        expected = [
+            {'hot': 10, 'warm': 20, 'overflow': 30},
+            {'hot': None, 'new': 40},
+            {},
+            None,
+            {'late': 50, 'hot': 60},
+        ]
+        for file_format in ('parquet', 'orc'):
+            with self.subTest(file_format=file_format):
+                table = self.catalog.get_table(
+                    'default.shared_shredding_map_java_test_{}'.format(
+                        file_format))
+                read_builder = table.new_read_builder()
+                result = read_builder.new_read().to_arrow(
+                    read_builder.new_scan().plan().splits())
+                result = table_sort_by(result, 'id')
+
+                self.assertTrue(
+                    pa.types.is_map(result.schema.field('metrics').type))
+                self.assertEqual([1, 2, 3, 4, 5],
+                                 result.column('id').to_pylist())
+                self.assertEqual(
+                    expected,
+                    [None if value is None else dict(value)
+                     for value in result.column('metrics').to_pylist()],
+                )
+
+    def test_read_selected_shared_shredding_keys_written_by_java(self):
+        for file_format in ('parquet', 'orc'):
+            with self.subTest(file_format=file_format):
+                table = self.catalog.get_table(
+                    'default.shared_shredding_map_java_test_{}'.format(
+                        file_format))
+                read_builder = table.new_read_builder().with_projection([
+                    'id', "metrics['hot']", "metrics['overflow']",
+                    "metrics['missing']",
+                ])
+                result = read_builder.new_read().to_arrow(
+                    read_builder.new_scan().plan().splits())
+                result = table_sort_by(result, 'id')
+
+                self.assertEqual(
+                    ['id', 'metrics_hot', 'metrics_overflow',
+                     'metrics_missing'],
+                    result.column_names,
+                )
+                self.assertEqual([10, None, None, None, 60],
+                                 result.column('metrics_hot').to_pylist())
+                self.assertEqual([30, None, None, None, None],
+                                 result.column('metrics_overflow').to_pylist())
+                self.assertEqual([None] * 5,
+                                 result.column('metrics_missing').to_pylist())
+
+    def test_write_shared_shredding_map_for_java(self):
+        schema = pa.schema([
+            pa.field('id', pa.int32()),
+            pa.field('metrics', pa.map_(pa.string(), pa.int64())),
+            pa.field('required_values', pa.map_(pa.string(), pa.field(
+                'value', pa.int64(), nullable=False))),
+            pa.field('required_rows', pa.map_(pa.string(), pa.field(
+                'value', pa.struct([pa.field('score', pa.int64(), nullable=False)]),
+                nullable=False))),
+        ])
+        rows = pa.Table.from_pydict({
+            'id': [1, 2, 3, 4],
+            'metrics': [
+                [('hot', 10), ('warm', 20), ('overflow', 30)],
+                [('hot', None), ('new', 40)],
+                [],
+                None,
+            ],
+            'required_values': [[('a', 1)], [], None, [('b', 2)]],
+            'required_rows': [[('a', {'score': 1})], [], None, [('b', {'score': 2})]],
+        }, schema=schema)
+
+        table_name = 'default.shared_shredding_map_python_test_parquet'
+        self.catalog.drop_table(table_name, True)
+        self.catalog.create_table(
+            table_name,
+            Schema.from_pyarrow_schema(schema, options={
+                'bucket': '-1',
+                'file.format': 'parquet',
+                'write-only': 'true',
+                'fields.metrics.map.storage-layout': 'shared-shredding',
+                'fields.metrics.map.shared-shredding.max-columns': '2',
+                'fields.required_values.map.storage-layout': 'shared-shredding',
+                'fields.required_values.map.shared-shredding.max-columns': '2',
+                'fields.required_rows.map.storage-layout': 'shared-shredding',
+                'fields.required_rows.map.shared-shredding.max-columns': '2',
+            }),
+            False,
+        )
+        table = self.catalog.get_table(table_name)
+        builder = table.new_batch_write_builder()
+        writer = builder.new_write()
+        writer.write_arrow(rows)
+        builder.new_commit().commit(writer.prepare_commit())
+        writer.close()
+
     def test_write_map_blob_for_java(self):
         map_blob_type = pa.map_(pa.int32(), pa.large_binary())
         boolean_map_blob_type = pa.map_(pa.bool_(), pa.large_binary())
@@ -1744,7 +1959,6 @@ class JavaPyReadWriteTest(unittest.TestCase):
         update.with_read_projection(['f0'])
         update.with_update_type(['f2'])
         upd = update.new_shard_updator(shard_num=0, total_shard_count=3)
-        print(f"Shard 0 row_ranges: {[(r[1].from_, r[1].to) for r in upd.row_ranges]}")
 
         reader = upd.arrow_reader()
         import pyarrow as pa
@@ -1931,7 +2145,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         splits = table_scan.plan().splits()
         result = table_read.to_arrow(splits)
 
-        self.assertEqual(result.num_rows, 3)
+        self.assertEqual(result.num_rows, 7)
 
         # VARIANT maps to struct<value: binary NOT NULL, metadata: binary NOT NULL>
         payload_field = result.schema.field('payload')
@@ -1972,6 +2186,31 @@ class JavaPyReadWriteTest(unittest.TestCase):
         # Row 3: Carol, [1,2,3]
         carol_data = GenericVariant.from_arrow_struct(payload_list[id_list.index(3)]).to_python()
         self.assertEqual(carol_data, [1, 2, 3])
+
+        # Row 4: Dave, DATE '2024-01-15'
+        dave_data = GenericVariant.from_arrow_struct(payload_list[id_list.index(4)]).to_python()
+        self.assertEqual(dave_data, datetime.date(2024, 1, 15))
+
+        # Row 5: Eve, TIMESTAMP_NTZ '2024-01-15 12:30:45.123456'
+        eve_data = GenericVariant.from_arrow_struct(payload_list[id_list.index(5)]).to_python()
+        self.assertEqual(
+            eve_data, datetime.datetime(2024, 1, 15, 12, 30, 45, 123456)
+        )
+
+        # Row 6: Frank, TIMESTAMP '2024-01-15 12:30:45.123456 UTC'
+        frank_data = GenericVariant.from_arrow_struct(payload_list[id_list.index(6)]).to_python()
+        self.assertEqual(
+            frank_data,
+            datetime.datetime(
+                2024, 1, 15, 12, 30, 45, 123456, tzinfo=datetime.timezone.utc
+            ),
+        )
+
+        # Row 7: Grace, UUID '12345678-1234-5678-1234-567812345678'
+        grace_data = GenericVariant.from_arrow_struct(payload_list[id_list.index(7)]).to_python()
+        self.assertEqual(
+            grace_data, uuid.UUID('12345678-1234-5678-1234-567812345678')
+        )
 
         print("test_py_read_variant_table: verified {} VARIANT rows".format(result.num_rows))
 
@@ -2029,6 +2268,9 @@ class JavaPyReadWriteTest(unittest.TestCase):
             id=2  payload=[10,20,30]
             id=3  payload="hello"
             id=4  payload=null
+            id=5  payload=DATE '2024-01-15'
+            id=6  payload=TIMESTAMP_NTZ '2024-01-15 12:30:45.123456'
+            id=7  payload=UUID '12345678-1234-5678-1234-567812345678'
         """
         variant_type = pa.struct([
             pa.field('value', pa.binary(), nullable=False),
@@ -2046,15 +2288,24 @@ class JavaPyReadWriteTest(unittest.TestCase):
         self.catalog.create_table(table_name, schema, False)
         table = self.catalog.get_table(table_name)
 
+        test_uuid = uuid.UUID('12345678-1234-5678-1234-567812345678')
         variant_col = GenericVariant.to_arrow_array([
             GenericVariant.from_python({"name": "test", "value": 42}),
             GenericVariant.from_python([10, 20, 30]),
             GenericVariant.from_python("hello"),
             None,  # SQL NULL at the column level, not a VARIANT containing JSON null
+            GenericVariant.from_python(datetime.date(2024, 1, 15)),
+            GenericVariant.from_python(
+                datetime.datetime(2024, 1, 15, 12, 30, 45, 123456)
+            ),
+            GenericVariant.from_python(test_uuid),
         ])
         data = pa.table({
-            'id': pa.array([1, 2, 3, 4], type=pa.int32()),
-            'name': pa.array(['row1', 'row2', 'row3', 'row4'], type=pa.string()),
+            'id': pa.array([1, 2, 3, 4, 5, 6, 7], type=pa.int32()),
+            'name': pa.array(
+                ['row1', 'row2', 'row3', 'row4', 'row5', 'row6', 'row7'],
+                type=pa.string()
+            ),
             'payload': variant_col,
         }, schema=pa_schema)
 
@@ -2065,7 +2316,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         table_commit.commit(table_write.prepare_commit())
         table_write.close()
         table_commit.close()
-        print("test_py_write_variant_table: wrote 4 VARIANT rows to {}".format(table_name))
+        print("test_py_write_variant_table: wrote 7 VARIANT rows to {}".format(table_name))
 
         # Also write a shredded VARIANT table (py_variant_shredded_test) for Java to read.
         # Python shreds the 'age' (BIGINT) and 'city' (VARCHAR) sub-fields of 'payload'

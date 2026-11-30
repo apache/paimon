@@ -61,6 +61,14 @@ object ScalarOperatorGens {
       generateOperatorIfNotNull(ctx, resultType, left, right)(
         (leftTerm, rightTerm) => s"$leftTerm.equals($rightTerm)")
     }
+    // geospatial values use WKB byte arrays internally
+    else if (
+      (isGeometry(left.resultType) && isGeometry(right.resultType)) ||
+      (isGeography(left.resultType) && isGeography(right.resultType))
+    ) {
+      generateOperatorIfNotNull(ctx, resultType, left, right)(
+        (leftTerm, rightTerm) => s"java.util.Arrays.equals($leftTerm, $rightTerm)")
+    }
     // numeric types
     else if (isNumeric(left.resultType) && isNumeric(right.resultType)) {
       generateComparison(ctx, "==", left, right, resultType)
@@ -239,13 +247,19 @@ object ScalarOperatorGens {
           new BooleanType(elementType.isNullable))
 
         // TODO: With BinaryVector available, we can use it here.
-        val supportsBinaryArrayEquals = !containsFloatingPoint(elementType)
+        val bothBinary =
+          s"$leftTerm instanceof $BINARY_ARRAY && $rightTerm instanceof $BINARY_ARRAY"
+        val binaryEqualsCode =
+          if (supportsBinaryEquals(elementType)) {
+            s"if ($bothBinary) { $resultTerm = $leftTerm.equals($rightTerm); } else"
+          } else {
+            // Equal bytes still mean equal values, but different bytes may not.
+            s"if ($bothBinary && $leftTerm.equals($rightTerm)) { $resultTerm = true; } else"
+          }
         val stmt =
           s"""
              |boolean $resultTerm;
-             |if ($leftTerm instanceof $BINARY_ARRAY && $rightTerm instanceof $BINARY_ARRAY && $supportsBinaryArrayEquals) {
-             |  $resultTerm = $leftTerm.equals($rightTerm);
-             |} else {
+             |$binaryEqualsCode {
              |  if ($leftTerm.size() == $rightTerm.size()) {
              |    $resultTerm = true;
              |    for (int $indexTerm = 0; $indexTerm < $leftTerm.size(); $indexTerm++) {
@@ -264,7 +278,7 @@ object ScalarOperatorGens {
              |      }
              |
              |      ${elementEqualsExpr.code}
-             |      if (!${elementEqualsExpr.resultTerm}) {
+             |      if (!${nullSafeEquals(leftElementNullTerm, rightElementNullTerm, elementEqualsExpr.resultTerm)}) {
              |        $resultTerm = false;
              |        break;
              |      }
@@ -329,7 +343,7 @@ object ScalarOperatorGens {
         val mapDataUtil = className[InternalMapSerializer]
 
         val stmt =
-          if (containsFloatingPoint(keyType)) {
+          if (requiresElementWiseKeyMatch(keyType)) {
             val leftKeyArrayTerm = newName("leftKeyArray")
             val rightKeyArrayTerm = newName("rightKeyArray")
             val leftValueArrayTerm = newName("leftValueArray")
@@ -388,7 +402,7 @@ object ScalarOperatorGens {
                |        }
                |
                |        ${valueEqualsExpr.code}
-               |        if (${valueEqualsExpr.resultTerm}) {
+               |        if (${nullSafeEquals(leftValueNullTerm, rightValueNullTerm, valueEqualsExpr.resultTerm)}) {
                |          $matchedTerm[$rightIndexTerm] = true;
                |          $foundTerm = true;
                |        }
@@ -424,7 +438,7 @@ object ScalarOperatorGens {
                |      boolean $rightValueNullTerm = ($rightValueTerm == null);
                |
                |      ${valueEqualsExpr.code}
-               |      if (!${valueEqualsExpr.resultTerm}) {
+               |      if (!${nullSafeEquals(leftValueNullTerm, rightValueNullTerm, valueEqualsExpr.resultTerm)}) {
                |        $resultTerm = false;
                |        break;
                |      }
@@ -456,6 +470,17 @@ object ScalarOperatorGens {
     }
   }
 
+  /**
+   * Null-safe equality on a nested element or value: two nulls are equal, a single null is not,
+   * otherwise the generated equality decides. `generateEquals` leaves its result flag `false` when
+   * either operand is null, so reading that flag alone treats two null elements as unequal.
+   */
+  private def nullSafeEquals(
+      leftNullTerm: String,
+      rightNullTerm: String,
+      equalsTerm: String): String =
+    s"(($leftNullTerm && $rightNullTerm) || (!$leftNullTerm && !$rightNullTerm && $equalsTerm))"
+
   private def containsFloatingPoint(t: DataType): Boolean = t.getTypeRoot match {
     case FLOAT | DOUBLE => true
     case DataTypeRoot.ARRAY | DataTypeRoot.MAP | DataTypeRoot.MULTISET | DataTypeRoot.ROW |
@@ -463,6 +488,33 @@ object ScalarOperatorGens {
       getNestedTypes(t).asScala.exists(containsFloatingPoint)
     case _ => false
   }
+
+  /**
+   * Whether two binary values of the given type are equal exactly when their bytes are equal.
+   *
+   * Floating-point values compare with `Float.compare`/`Double.compare`, under which NaNs with
+   * different bits are equal. Maps and multisets compare entries by key, so the same entries in a
+   * different order are equal.
+   */
+  private[codegen] def supportsBinaryEquals(t: DataType): Boolean = t.getTypeRoot match {
+    case FLOAT | DOUBLE | DataTypeRoot.MAP | DataTypeRoot.MULTISET => false
+    case DataTypeRoot.ARRAY | DataTypeRoot.ROW | DataTypeRoot.VECTOR =>
+      getNestedTypes(t).asScala.forall(supportsBinaryEquals)
+    case _ => true
+  }
+
+  /**
+   * Whether map keys of the given type must be matched pairwise with the generated key equality
+   * instead of being looked up through a [[java.util.Map]].
+   *
+   * A [[java.util.Map]] lookup is only correct when the internal representation of the key has
+   * value-based `equals`/`hashCode`, which holds for numeric, character string, decimal and
+   * temporal keys. Binary keys are `byte[]` and compare by identity; composite keys may be columnar
+   * views without `hashCode` support or mix generic and binary representations across the two maps;
+   * floating-point keys need `Float.compare`/`Double.compare` semantics.
+   */
+  private def requiresElementWiseKeyMatch(keyType: DataType): Boolean =
+    containsFloatingPoint(keyType) || isBinaryString(keyType) || !isComparable(keyType)
 
   // ----------------------------------------------------------------------------------------------
 }

@@ -27,21 +27,29 @@ import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.io.BundleRecords;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.memory.MemoryPoolFactory;
+import org.apache.paimon.mergetree.compact.CompactRewriterFactory;
 import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.operation.BundleFileStoreWriter;
 import org.apache.paimon.operation.FileStoreWrite;
 import org.apache.paimon.operation.FileStoreWrite.State;
 import org.apache.paimon.operation.WriteRestore;
+import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.GeneratedColumnRow;
 import org.apache.paimon.utils.Restorable;
 import org.apache.paimon.utils.RowKindFilter;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.utils.Preconditions.checkState;
@@ -54,38 +62,63 @@ import static org.apache.paimon.utils.Preconditions.checkState;
 public class TableWriteImpl<T> implements InnerTableWrite, Restorable<List<State<T>>> {
 
     private final FileStoreWrite<T> write;
-    private final KeyAndBucketExtractor<InternalRow> keyAndBucketExtractor;
+    private final Function<RowType, KeyAndBucketExtractor<InternalRow>>
+            keyAndBucketExtractorFactory;
+    private KeyAndBucketExtractor<InternalRow> keyAndBucketExtractor;
     private final RecordExtractor<T> recordExtractor;
     @Nullable private final RowKindGenerator rowKindGenerator;
     @Nullable private final RowKindFilter rowKindFilter;
 
     private boolean batchCommitted = false;
+    private final RowType rowType;
     private RowType writeType;
     private int[] notNullFieldIndex;
+    private int[] deleteNotNullFieldIndex;
 
-    private final @Nullable DefaultValueRow defaultValueRow;
+    private @Nullable DefaultValueRow defaultValueRow;
+    private @Nullable GeneratedColumnRow generatedColumnRow;
+    private final @Nullable Set<String> deleteNotNullFieldNames;
 
     public TableWriteImpl(
             RowType rowType,
             FileStoreWrite<T> write,
-            KeyAndBucketExtractor<InternalRow> keyAndBucketExtractor,
+            Function<RowType, KeyAndBucketExtractor<InternalRow>> keyAndBucketExtractorFactory,
             RecordExtractor<T> recordExtractor,
             @Nullable RowKindGenerator rowKindGenerator,
             @Nullable RowKindFilter rowKindFilter) {
+        this(
+                rowType,
+                write,
+                keyAndBucketExtractorFactory,
+                recordExtractor,
+                rowKindGenerator,
+                rowKindFilter,
+                null);
+    }
+
+    public TableWriteImpl(
+            RowType rowType,
+            FileStoreWrite<T> write,
+            Function<RowType, KeyAndBucketExtractor<InternalRow>> keyAndBucketExtractorFactory,
+            RecordExtractor<T> recordExtractor,
+            @Nullable RowKindGenerator rowKindGenerator,
+            @Nullable RowKindFilter rowKindFilter,
+            @Nullable List<String> deleteNotNullFieldNames) {
+        this.rowType = rowType;
         this.writeType = rowType;
         this.write = write;
-        this.keyAndBucketExtractor = keyAndBucketExtractor;
+        this.keyAndBucketExtractorFactory = keyAndBucketExtractorFactory;
         this.recordExtractor = recordExtractor;
         this.rowKindGenerator = rowKindGenerator;
         this.rowKindFilter = rowKindFilter;
-
-        List<String> notNullColumnNames =
-                rowType.getFields().stream()
-                        .filter(field -> !field.type().isNullable())
-                        .map(DataField::name)
-                        .collect(Collectors.toList());
-        this.notNullFieldIndex = rowType.getFieldIndices(notNullColumnNames);
+        this.deleteNotNullFieldNames =
+                deleteNotNullFieldNames == null ? null : new HashSet<>(deleteNotNullFieldNames);
+        updateNotNullFieldIndexes();
         this.defaultValueRow = DefaultValueRow.create(rowType);
+        this.generatedColumnRow =
+                GeneratedColumnRow.hasGeneratedColumns(rowType)
+                        ? new GeneratedColumnRow(rowType, rowType)
+                        : null;
     }
 
     public FileStoreWrite<T> fileStoreWrite() {
@@ -112,15 +145,61 @@ public class TableWriteImpl<T> implements InnerTableWrite, Restorable<List<State
 
     @Override
     public TableWriteImpl<T> withWriteType(RowType writeType) {
+        if (GeneratedColumnRow.hasGeneratedColumns(rowType)
+                && rowType.getFields().stream()
+                        .allMatch(
+                                field ->
+                                        field.generationExpression() != null
+                                                || writeType.containsField(field.name()))) {
+            List<DataField> physicalFields = new ArrayList<>(rowType.getFields());
+            for (DataField special :
+                    Arrays.asList(SpecialFields.ROW_ID, SpecialFields.SEQUENCE_NUMBER)) {
+                if (writeType.containsField(special.name())) {
+                    DataField input = writeType.getField(special.name());
+                    checkState(
+                            input.id() == special.id()
+                                    && input.type().equalsIgnoreNullable(special.type()),
+                            "Invalid row-tracking field '%s'.",
+                            special.name());
+                    physicalFields.add(special.newType(input.type()));
+                }
+            }
+            RowType physicalType = new RowType(rowType.isNullable(), physicalFields);
+            GeneratedColumnRow generator = new GeneratedColumnRow(physicalType, writeType);
+            if (!physicalType.equals(this.writeType)) {
+                write.withWriteType(physicalType);
+            }
+            this.writeType = physicalType;
+            updateNotNullFieldIndexes();
+            this.generatedColumnRow = generator;
+            this.keyAndBucketExtractor = null;
+            return this;
+        }
         write.withWriteType(writeType);
         this.writeType = writeType;
+        updateNotNullFieldIndexes();
+        this.defaultValueRow = DefaultValueRow.create(writeType, rowType);
+        this.generatedColumnRow = null;
+        this.keyAndBucketExtractor = null;
+        return this;
+    }
+
+    private void updateNotNullFieldIndexes() {
         List<String> notNullColumnNames =
                 writeType.getFields().stream()
                         .filter(field -> !field.type().isNullable())
                         .map(DataField::name)
                         .collect(Collectors.toList());
         this.notNullFieldIndex = writeType.getFieldIndices(notNullColumnNames);
-        return this;
+        if (deleteNotNullFieldNames == null) {
+            this.deleteNotNullFieldIndex = notNullFieldIndex;
+        } else {
+            List<String> deleteNotNullColumnNames =
+                    notNullColumnNames.stream()
+                            .filter(deleteNotNullFieldNames::contains)
+                            .collect(Collectors.toList());
+            this.deleteNotNullFieldIndex = writeType.getFieldIndices(deleteNotNullColumnNames);
+        }
     }
 
     @Override
@@ -135,6 +214,12 @@ public class TableWriteImpl<T> implements InnerTableWrite, Restorable<List<State
         return this;
     }
 
+    @Override
+    public TableWriteImpl<T> withCompactRewriterFactory(CompactRewriterFactory factory) {
+        write.withCompactRewriterFactory(factory);
+        return this;
+    }
+
     public TableWriteImpl<T> withCompactExecutor(ExecutorService compactExecutor) {
         write.withCompactExecutor(compactExecutor);
         return this;
@@ -142,13 +227,13 @@ public class TableWriteImpl<T> implements InnerTableWrite, Restorable<List<State
 
     @Override
     public BinaryRow getPartition(InternalRow row) {
-        keyAndBucketExtractor.setRecord(row);
+        setKeyAndBucketRecord(generatedColumnRow == null ? row : prepareRow(row));
         return keyAndBucketExtractor.partition();
     }
 
     @Override
     public int getBucket(InternalRow row) {
-        keyAndBucketExtractor.setRecord(row);
+        setKeyAndBucketRecord(generatedColumnRow == null ? row : prepareRow(row));
         return keyAndBucketExtractor.bucket();
     }
 
@@ -165,7 +250,7 @@ public class TableWriteImpl<T> implements InnerTableWrite, Restorable<List<State
     @Override
     public void writeBundle(BinaryRow partition, int bucket, BundleRecords bundle)
             throws Exception {
-        if (write instanceof BundleFileStoreWriter) {
+        if (write instanceof BundleFileStoreWriter && generatedColumnRow == null) {
             ((BundleFileStoreWriter) write).writeBundle(partition, bucket, bundle);
         } else {
             for (InternalRow row : bundle) {
@@ -196,13 +281,14 @@ public class TableWriteImpl<T> implements InnerTableWrite, Restorable<List<State
     @Nullable
     private SinkRecord writeAndReturn(InternalRow row, int bucket, @Nullable Integer totalBuckets)
             throws Exception {
-        checkNullability(row);
-        row = wrapDefaultValue(row);
-        RowKind rowKind = RowKindGenerator.getRowKind(rowKindGenerator, row);
+        InternalRow wrappedRow = prepareRow(row);
+        RowKind rowKind = RowKindGenerator.getRowKind(rowKindGenerator, wrappedRow);
+        checkNullability(generatedColumnRow == null ? row : wrappedRow, rowKind);
         if (rowKindFilter != null && !rowKindFilter.test(rowKind)) {
             return null;
         }
-        SinkRecord record = bucket == -1 ? toSinkRecord(row) : toSinkRecord(row, bucket);
+        SinkRecord record =
+                bucket == -1 ? toSinkRecord(wrappedRow) : toSinkRecord(wrappedRow, bucket);
         T extracted = recordExtractor.extract(record, rowKind);
         if (totalBuckets == null) {
             write.write(record.partition(), record.bucket(), extracted);
@@ -212,8 +298,10 @@ public class TableWriteImpl<T> implements InnerTableWrite, Restorable<List<State
         return record;
     }
 
-    private void checkNullability(InternalRow row) {
-        for (int idx : notNullFieldIndex) {
+    private void checkNullability(InternalRow row, RowKind rowKind) {
+        int[] fieldIndexes =
+                rowKind == RowKind.DELETE ? deleteNotNullFieldIndex : notNullFieldIndex;
+        for (int idx : fieldIndexes) {
             if (row.isNullAt(idx)) {
                 String columnName = writeType.getFields().get(idx).name();
                 throw new RuntimeException(
@@ -226,8 +314,14 @@ public class TableWriteImpl<T> implements InnerTableWrite, Restorable<List<State
         return defaultValueRow == null ? row : defaultValueRow.replaceRow(row);
     }
 
+    private InternalRow prepareRow(InternalRow row) {
+        return generatedColumnRow == null
+                ? wrapDefaultValue(row)
+                : generatedColumnRow.replaceRow(row);
+    }
+
     private SinkRecord toSinkRecord(InternalRow row) {
-        keyAndBucketExtractor.setRecord(row);
+        setKeyAndBucketRecord(row);
         return new SinkRecord(
                 keyAndBucketExtractor.partition(),
                 keyAndBucketExtractor.bucket(),
@@ -236,12 +330,20 @@ public class TableWriteImpl<T> implements InnerTableWrite, Restorable<List<State
     }
 
     private SinkRecord toSinkRecord(InternalRow row, int bucket) {
-        keyAndBucketExtractor.setRecord(row);
+        setKeyAndBucketRecord(row);
         return new SinkRecord(
                 keyAndBucketExtractor.partition(),
                 bucket,
                 keyAndBucketExtractor.trimmedPrimaryKey(),
                 row);
+    }
+
+    private void setKeyAndBucketRecord(InternalRow row) {
+        // Created on first use, as writers that bypass routing may omit partition keys.
+        if (keyAndBucketExtractor == null) {
+            keyAndBucketExtractor = keyAndBucketExtractorFactory.apply(writeType);
+        }
+        keyAndBucketExtractor.setRecord(row);
     }
 
     @Override

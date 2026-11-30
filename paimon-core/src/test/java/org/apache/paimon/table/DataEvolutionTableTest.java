@@ -21,6 +21,7 @@ package org.apache.paimon.table;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.append.dataevolution.DataEvolutionCompactCoordinator;
 import org.apache.paimon.append.dataevolution.DataEvolutionCompactTask;
+import org.apache.paimon.catalog.TableRollback;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.BlobData;
 import org.apache.paimon.data.GenericRow;
@@ -45,7 +46,6 @@ import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
-import org.apache.paimon.table.sink.BatchWriteBuilderImpl;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.DataSplit;
@@ -60,6 +60,8 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -467,6 +469,8 @@ public class DataEvolutionTableTest extends DataEvolutionTestBase {
 
             BatchTableCommit commit = builder.newCommit();
             List<CommitMessage> commitables = write1.prepareCommit();
+            // a column update of the rows written above
+            setFirstRowId(commitables, 0L);
             commit.commit(commitables);
         }
 
@@ -599,6 +603,91 @@ public class DataEvolutionTableTest extends DataEvolutionTestBase {
         TableScan.Plan plan =
                 table.newReadBuilder().withFilter(predicate).withLimit(1).newScan().plan();
         assertThat(plannedFirstRowIds(plan)).isEqualTo(Arrays.asList(0L, 1L));
+    }
+
+    @Test
+    public void testRowIdOrWithMaximumBoundReadsAllRows() throws Exception {
+        createTableDefault();
+        Schema schema = schemaDefault();
+        BatchWriteBuilder writeBuilder = getTableDefault().newBatchWriteBuilder();
+        for (int batch = 0; batch < 2; batch++) {
+            try (BatchTableWrite write = writeBuilder.newWrite();
+                    BatchTableCommit commit = writeBuilder.newCommit()) {
+                for (int i = batch * 5; i < (batch + 1) * 5; i++) {
+                    write.write(
+                            GenericRow.of(
+                                    i,
+                                    BinaryString.fromString("a" + i),
+                                    BinaryString.fromString("b" + i)));
+                }
+                commit.commit(write.prepareCommit());
+            }
+        }
+
+        PredicateBuilder builder = new PredicateBuilder(rowTypeWithRowId(schema));
+        int rowIdIndex = schema.rowType().getFieldCount();
+        Predicate filter =
+                PredicateBuilder.or(
+                        builder.between(rowIdIndex, 0L, Long.MAX_VALUE),
+                        builder.equal(rowIdIndex, 0L));
+
+        assertThat(readF0WithFilter(filter)).isEqualTo(Arrays.asList(0, 1, 2, 3, 4, 5, 6, 7, 8, 9));
+    }
+
+    @Test
+    public void testDescendingRowIdInIntersectBetweenReadsCorrectRows() throws Exception {
+        // Table-level regression: a descending _ROW_ID IN list intersected with a BETWEEN used to
+        // drop ranges (Range.toRanges/Range.and need ascending, deduped input), and the dropped
+        // ranges are rows that are never read. This is the TableRead equivalent of
+        // RowIdPredicateVisitorTest#testUnsortedInLiteralsIntersectCorrectly.
+        write(30); // one batch per column group; row id i <-> f0 == i
+        Schema schema = schemaDefault();
+        PredicateBuilder pb = new PredicateBuilder(rowTypeWithRowId(schema));
+        int rowIdIndex = schema.rowType().getFieldCount();
+
+        // IN (25,24,...,5) is 21 descending literals (> 20, so PredicateBuilder keeps a real In
+        // leaf) intersected with BETWEEN 3 AND 8 -> {5,6,7,8}.
+        Predicate filter =
+                PredicateBuilder.and(
+                        pb.in(rowIdIndex, descendingRowIds(25L, 5L)),
+                        pb.between(rowIdIndex, 3L, 8L));
+        assertThat(readF0WithFilter(filter)).isEqualTo(Arrays.asList(5, 6, 7, 8));
+    }
+
+    @Test
+    public void testEmptyRowIdIntersectionUnderOrReadsOtherBranch() throws Exception {
+        // The empty branch (disjoint IN ∩ BETWEEN) has to yield a mutable empty range list so the
+        // Or union can accumulate the other branch into it; before the fix this threw
+        // UnsupportedOperationException while planning the scan.
+        write(30);
+        Schema schema = schemaDefault();
+        PredicateBuilder pb = new PredicateBuilder(rowTypeWithRowId(schema));
+        int rowIdIndex = schema.rowType().getFieldCount();
+
+        Predicate emptyIntersection =
+                PredicateBuilder.and(
+                        pb.in(rowIdIndex, descendingRowIds(25L, 5L)),
+                        pb.between(rowIdIndex, 100L, 110L)); // disjoint from the IN -> empty
+        Predicate filter = PredicateBuilder.or(emptyIntersection, pb.between(rowIdIndex, 10L, 12L));
+        assertThat(readF0WithFilter(filter)).isEqualTo(Arrays.asList(10, 11, 12));
+    }
+
+    private List<Integer> readF0WithFilter(Predicate filter) throws Exception {
+        ReadBuilder rb = getTableDefault().newReadBuilder().withFilter(filter);
+        List<Integer> f0 = new ArrayList<>();
+        try (RecordReader<InternalRow> reader = rb.newRead().createReader(rb.newScan().plan())) {
+            reader.forEachRemaining(r -> f0.add(r.getInt(0)));
+        }
+        Collections.sort(f0);
+        return f0;
+    }
+
+    private static List<Object> descendingRowIds(long hi, long lo) {
+        List<Object> ids = new ArrayList<>();
+        for (long v = hi; v >= lo; v--) {
+            ids.add(v);
+        }
+        return ids;
     }
 
     @Test
@@ -1186,18 +1275,24 @@ public class DataEvolutionTableTest extends DataEvolutionTestBase {
         long readSnapshotId = table.latestSnapshot().get().id();
 
         RowType writeType = table.rowType().project(Collections.singletonList("f2"));
-        BatchWriteBuilderImpl staleBuilder = (BatchWriteBuilderImpl) table.newBatchWriteBuilder();
+        BatchWriteBuilder staleBuilder = table.newBatchWriteBuilder();
         List<CommitMessage> staleMessages;
         try (BatchTableWrite write = staleBuilder.newWrite().withWriteType(writeType)) {
             write.write(GenericRow.of(BinaryString.fromString("stale-10")));
             write.write(GenericRow.of(BinaryString.fromString("stale-11")));
-            staleMessages = write.prepareCommit();
-            setFirstRowId(staleMessages, firstRowId);
+            List<CommitMessage> prepared = write.prepareCommit();
+            setFirstRowId(prepared, firstRowId);
+            staleMessages =
+                    prepared.stream()
+                            .map(
+                                    message ->
+                                            ((CommitMessageImpl) message)
+                                                    .withCheckFromSnapshot(readSnapshotId))
+                            .collect(Collectors.toList());
         }
 
         updateF2(table, firstRowId, 100, 101);
         long concurrentSnapshotId = table.latestSnapshot().get().id();
-        staleBuilder.rowIdCheckConflict(readSnapshotId);
 
         assertThatThrownBy(
                         () -> {
@@ -1209,6 +1304,152 @@ public class DataEvolutionTableTest extends DataEvolutionTestBase {
                 .hasMessageContaining(DATA_EVOLUTION_ROW_ID_CONFLICT_MESSAGE);
         assertThat(table.latestSnapshot().get().id()).isEqualTo(concurrentSnapshotId);
         assertThat(readF0AndF2(table)).isEqualTo(Arrays.asList("10|updated-100", "11|updated-101"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"default", "false", "true"})
+    public void testConflictingWriterAutoRollback(String autoRollback) throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        long firstRowId = writeFullRows(table, 10, 11);
+        long readSnapshotId = table.latestSnapshot().get().id();
+
+        RowType writeType = table.rowType().project(Collections.singletonList("f2"));
+        BatchWriteBuilder staleBuilder = table.newBatchWriteBuilder();
+        List<CommitMessage> staleMessages;
+        try (BatchTableWrite write = staleBuilder.newWrite().withWriteType(writeType)) {
+            write.write(GenericRow.of(BinaryString.fromString("stale-10")));
+            write.write(GenericRow.of(BinaryString.fromString("stale-11")));
+            List<CommitMessage> prepared = write.prepareCommit();
+            setFirstRowId(prepared, firstRowId);
+            staleMessages =
+                    prepared.stream()
+                            .map(
+                                    message ->
+                                            ((CommitMessageImpl) message)
+                                                    .withCheckFromSnapshot(readSnapshotId))
+                            .collect(Collectors.toList());
+        }
+
+        updateF2(table, firstRowId, 100, 101);
+        FileStoreTable compactTable = withCompactOptions(table, "1 MB");
+        DataEvolutionCompactCoordinator coordinator =
+                new DataEvolutionCompactCoordinator(
+                        compactTable, false, false, compactTable.latestSnapshot().get());
+        List<DataEvolutionCompactTask> tasks = coordinator.plan();
+        assertThat(tasks.size()).isEqualTo(1);
+        CommitMessage compact = tasks.get(0).doCompact(compactTable, "tagged-compaction");
+        try (BatchTableCommit commit = compactTable.newBatchWriteBuilder().newCommit()) {
+            commit.commit(Collections.singletonList(compact));
+        }
+        long concurrentSnapshotId = table.latestSnapshot().get().id();
+        table.createTag("published", concurrentSnapshotId);
+        AtomicInteger rollbackCalls = new AtomicInteger();
+        CatalogEnvironment environment =
+                new CatalogEnvironment(null, null, null, null, null, null, false, false) {
+                    @Override
+                    public TableRollback catalogTableRollback(String branch) {
+                        return (instant, fromSnapshot) -> {
+                            rollbackCalls.incrementAndGet();
+                            table.rollbackTo(((Instant.SnapshotInstant) instant).getSnapshotId());
+                        };
+                    }
+                };
+        FileStoreTable writerTable =
+                new AppendOnlyFileStoreTable(
+                        table.fileIO(), table.location(), table.schema(), environment);
+        if (!autoRollback.equals("default")) {
+            writerTable =
+                    writerTable.copy(
+                            Collections.singletonMap("commit.auto-rollback.enabled", autoRollback));
+        }
+        FileStoreTable configuredWriter = writerTable;
+
+        assertThatThrownBy(
+                        () -> {
+                            try (BatchTableCommit commit =
+                                    configuredWriter.newBatchWriteBuilder().newCommit()) {
+                                commit.commit(staleMessages);
+                            }
+                        })
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining(DATA_EVOLUTION_ROW_ID_CONFLICT_MESSAGE);
+        if (autoRollback.equals("true")) {
+            assertThat(rollbackCalls.get()).isEqualTo(1);
+            assertThat(table.latestSnapshot().get().id()).isEqualTo(concurrentSnapshotId - 1);
+            assertThat(table.tagManager().tagExists("published")).isFalse();
+            return;
+        }
+        assertThat(table.tagManager().getOrThrow("published").id()).isEqualTo(concurrentSnapshotId);
+        assertThat(rollbackCalls.get()).isZero();
+        assertThat(readF0AndF2(table.copy(Collections.singletonMap("scan.tag-name", "published"))))
+                .isEqualTo(Arrays.asList("10|updated-100", "11|updated-101"));
+        assertThat(table.latestSnapshot().get().id()).isEqualTo(concurrentSnapshotId);
+        assertThat(readF0AndF2(table)).isEqualTo(Arrays.asList("10|updated-100", "11|updated-101"));
+    }
+
+    @Test
+    public void testRejectDifferentRowIdCheckSnapshotsInOneCommit() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        long firstRowId = writeFullRows(table, 10);
+        long readSnapshotId = table.latestSnapshot().get().id();
+
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        List<CommitMessage> messages;
+        try (BatchTableWrite write =
+                builder.newWrite()
+                        .withWriteType(table.rowType().project(Collections.singletonList("f2")))) {
+            write.write(GenericRow.of(BinaryString.fromString("updated")));
+            messages = write.prepareCommit();
+            setFirstRowId(messages, firstRowId);
+        }
+
+        CommitMessageImpl message = (CommitMessageImpl) messages.get(0);
+        long snapshotBeforeCommit = table.latestSnapshot().get().id();
+        try (BatchTableCommit commit = builder.newCommit()) {
+            assertThatThrownBy(
+                            () ->
+                                    commit.commit(
+                                            Arrays.asList(
+                                                    message.withCheckFromSnapshot(readSnapshotId),
+                                                    message.withCheckFromSnapshot(
+                                                            readSnapshotId + 1))))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("different row-id check snapshots");
+        }
+        assertThat(table.latestSnapshot().get().id()).isEqualTo(snapshotBeforeCommit);
+    }
+
+    @Test
+    public void testRejectMissingRowIdCheckSnapshotInMixedCommit() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        long firstRowId = writeFullRows(table, 10);
+        long readSnapshotId = table.latestSnapshot().get().id();
+
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        List<CommitMessage> messages;
+        try (BatchTableWrite write =
+                builder.newWrite()
+                        .withWriteType(table.rowType().project(Collections.singletonList("f2")))) {
+            write.write(GenericRow.of(BinaryString.fromString("updated")));
+            messages = write.prepareCommit();
+            setFirstRowId(messages, firstRowId);
+        }
+
+        CommitMessageImpl message = (CommitMessageImpl) messages.get(0);
+        try (BatchTableCommit commit = builder.newCommit()) {
+            assertThatThrownBy(
+                            () ->
+                                    commit.commit(
+                                            Arrays.asList(
+                                                    message.withCheckFromSnapshot(readSnapshotId),
+                                                    message)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("missing its check-from snapshot");
+        }
+        assertThat(table.latestSnapshot().get().id()).isEqualTo(readSnapshotId);
     }
 
     @Test
@@ -1658,7 +1899,7 @@ public class DataEvolutionTableTest extends DataEvolutionTestBase {
         FileStoreTable table = getTableDefault();
         IndexPathFactory indexPathFactory = table.store().pathFactory().globalIndexFileFactory();
 
-        Path path0 = indexPathFactory.toPath("test-file");
+        Path path0 = indexPathFactory.newPathFromName("test-file");
         assertThat(path0.toString().contains(warehouse.toString())).isTrue();
         String testExternalpath = "file:/external/path/test-file-dir";
         Path path1 =
@@ -1675,11 +1916,10 @@ public class DataEvolutionTableTest extends DataEvolutionTestBase {
 
         table =
                 table.copy(
-                        Collections.singletonMap(
-                                CoreOptions.GLOBAL_INDEX_EXTERNAL_PATH.key(), testExternalpath));
+                        Collections.singletonMap("global-index.external-path", testExternalpath));
 
         indexPathFactory = table.store().pathFactory().globalIndexFileFactory();
-        Path path3 = indexPathFactory.toPath("test-file");
+        Path path3 = indexPathFactory.newPathFromName("test-file");
         assertThat(path3.toString()).isEqualTo(testExternalpath + "/test-file");
 
         String testExternalpath2 = "file:/external/path2/test-file";

@@ -15,49 +15,19 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Build global index files from Python."""
+"""Public global index build API and shared request validation."""
 
-from functools import cmp_to_key
+from collections.abc import Mapping
 from typing import Dict, List, Optional, Sequence, Union
-
-import pyarrow as pa
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
+from pypaimon.common.options.vector_index_options import VectorIndexOptions
 from pypaimon.common.predicate import Predicate
-from pypaimon.globalindex.btree.btree_index_writer import (
-    BTREE_IDENTIFIER,
-    BTreeIndexWriter,
-)
-from pypaimon.globalindex.bitmap.bitmap_index_writer import (
-    BITMAP_IDENTIFIER,
-    BitmapIndexWriter,
-)
-from pypaimon.globalindex.build_plan import (
-    filter_non_indexable_splits as _filter_non_indexable_splits,
-    split_by_contiguous_unindexed_row_range as _split_by_contiguous_unindexed_row_range,
-    split_by_global_index_shard as _split_by_global_index_shard,
-    unindexed_row_ranges as _unindexed_row_ranges,
-)
-from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
-from pypaimon.globalindex.key_serializer import create_serializer
-from pypaimon.globalindex.full_text.native_full_text_global_index_reader import (
-    FULL_TEXT_IDENTIFIER,
-)
-from pypaimon.globalindex.full_text.native_full_text_index_writer import (
-    NativeFullTextIndexWriter,
-)
-from pypaimon.globalindex.vindex.vindex_vector_global_index_reader import (
-    VINDEX_IDENTIFIERS,
-)
-from pypaimon.globalindex.vindex.vindex_vector_index_writer import (
-    VindexVectorIndexWriter,
-)
-from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.range import Range
+from pypaimon.common.predicate_builder import PredicateBuilder
+from pypaimon.globalindex.index_types import BTREE_IDENTIFIER, BITMAP_IDENTIFIER
+from pypaimon.globalindex.full_text_options import FULL_TEXT_IDENTIFIER
+from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS, is_multi_vector_type
 from pypaimon.write.commit_message import CommitMessage
 
 
@@ -68,9 +38,16 @@ def create_global_index(
     partition_filter: Optional[Predicate] = None,
     partitions: Optional[Union[Dict[str, object], Sequence[Dict[str, object]]]] = None,
     options: Optional[Dict[str, object]] = None,
+    *,
+    extra_fields=None,
+    execution="local",
+    concurrency=None,
+    ray_remote_args=None,
 ) -> int:
     """Build and commit global index files for a table.
 
+    ``extra_fields`` maps scalar columns to ``bitmap`` for centroid-sharded
+    vector indexes. It can be a mapping or a JSON object string.
     Returns the number of index files added to the table snapshot.
     """
 
@@ -81,8 +58,10 @@ def create_global_index(
         partition_filter=partition_filter,
         partitions=partitions,
         options=options,
+        extra_fields=extra_fields,
     )
-    messages = builder.build()
+    messages = builder.build(
+        execution=execution, concurrency=concurrency, ray_remote_args=ray_remote_args)
     if not messages:
         return 0
 
@@ -96,14 +75,11 @@ def create_global_index(
 
 
 _SORTED_INDEX_IDENTIFIERS = (BTREE_IDENTIFIER, BITMAP_IDENTIFIER)
-_GENERIC_INDEX_IDENTIFIERS = tuple(VINDEX_IDENTIFIERS) + (
-    FULL_TEXT_IDENTIFIER,
-)
-_SORTED_INDEX_RECORDS_PER_RANGE_FLOATING = 1.2
+_GENERIC_INDEX_IDENTIFIERS = tuple(VINDEX_IDENTIFIERS) + (FULL_TEXT_IDENTIFIER,)
 
 
 class GlobalIndexBuilder:
-    """Small Python builder for global indexes."""
+    """Build global index files with the configured execution backend."""
 
     def __init__(
         self,
@@ -113,14 +89,23 @@ class GlobalIndexBuilder:
         partition_filter: Optional[Predicate] = None,
         partitions: Optional[Union[Dict[str, object], Sequence[Dict[str, object]]]] = None,
         options: Optional[Dict[str, object]] = None,
+        *,
+        extra_fields=None,
     ):
         self._table = table
         self._index_columns = _normalize_index_columns(index_column)
         self._index_type = index_type.lower().strip()
         self._partition_filter = partition_filter
         self._partitions = partitions
-        self._options = _merged_options(table, options)
-        self._core_options = CoreOptions(self._options)
+        self._user_options = dict(options or {})
+        if self._index_type in VINDEX_IDENTIFIERS:
+            self._user_options = _vector_procedure_options(table, self._user_options)
+        if extra_fields is not None:
+            if self._user_options.get("extra_fields") is not None:
+                raise ValueError("Specify extra_fields only once.")
+            self._user_options["extra_fields"] = (
+                dict(extra_fields) if isinstance(extra_fields, Mapping) else extra_fields)
+        self._options = _merged_options(table, self._user_options)
 
         if (
             self._index_type not in _SORTED_INDEX_IDENTIFIERS
@@ -139,6 +124,14 @@ class GlobalIndexBuilder:
                 "Python global index build currently supports one column, got %s."
                 % self._index_columns
             )
+        column = self._index_columns[0]
+        self._centroid_sharding = False
+        if self._index_type in VINDEX_IDENTIFIERS:
+            self._options, layout = self._resolve_vector_build_options(column)
+            self._centroid_sharding = layout == "centroid"
+        else:
+            self._options = CoreOptions(self._options).global_index_options(self._index_type, column)
+        self._core_options = CoreOptions(self._options)
         if not self._table.options.row_tracking_enabled():
             raise ValueError(
                 "Table '%s' must enable 'row-tracking.enabled=true' before "
@@ -150,225 +143,84 @@ class GlobalIndexBuilder:
                     "Column '%s' does not exist in table '%s'."
                     % (column, self._table.identifier)
                 )
+        self._validate_unaware_bucket_table()
         if self._index_type in _GENERIC_INDEX_IDENTIFIERS:
             self._validate_generic_index_table()
+        self._multi_vector = (self._index_type in VINDEX_IDENTIFIERS
+                              and is_multi_vector_type(self._table.field_dict[column].type))
+        if self._user_options.get("extra_fields") is not None and not self._centroid_sharding:
+            raise ValueError("extra_fields requires a centroid-sharded vector index.")
 
-    def build(self) -> List[CommitMessage]:
-        read_builder = self._table.new_read_builder()
-        partition_filter = self._resolve_partition_filter(read_builder)
-        if partition_filter is not None:
-            read_builder = read_builder.with_partition_filter(partition_filter)
+    def _resolve_vector_build_options(self, column):
+        # Keep flat procedure overrides separate from the table's field JSON.
+        # A procedure can also replace a field JSON definition in the defaults.
+        table_values = dict(self._table.options.options.to_map())
+        field_keys = CoreOptions._field_index_option_keys(self._index_type, column)
+        for key, value in self._user_options.items():
+            if value is None:
+                table_values.pop(key, None)
+            elif key in field_keys:
+                table_values[key] = value
+        defaults = VectorIndexOptions.resolve(Options(table_values), self._index_type, column).options.to_map()
+        # Rust treats only values introduced by a field declaration as field defaults.
+        declared = {key: value for key, value in defaults.items() if value != table_values.get(key)}
+        explicit_values = {key: value for key, value in self._user_options.items() if value is not None}
+        explicit = VectorIndexOptions.resolve(
+            Options(explicit_values), self._index_type, column, default_metric=False).options.to_map()
+        field_key = "fields.%s.sharding" % column
+        index_key = self._index_type + ".sharding"
+        layout = next((str(value).strip() for value in (
+            explicit.get(field_key), explicit.get(index_key), explicit.get("sharding"),
+            declared.get(field_key), declared.get(index_key), declared.get("sharding"),
+            table_values.get(field_key), table_values.get(index_key),
+        ) if value is not None), "range")
+        if layout not in ("range", "centroid"):
+            raise ValueError("%s must be range or centroid, got %s" % (index_key, layout))
+        return Options({**defaults, **explicit}), layout
 
-        scan = read_builder.new_scan()
-        plan = scan.plan_for_write()
-        splits = plan.splits()
-        if not splits:
-            return []
+    def build(self, *, execution="local", concurrency=None, ray_remote_args=None) -> List[CommitMessage]:
+        if execution not in ("local", "ray"):
+            raise ValueError("execution must be 'local' or 'ray'.")
+        if execution == "local" and (concurrency is not None or ray_remote_args is not None):
+            raise ValueError("Ray options require execution='ray'.")
+        if execution == "ray":
+            from pypaimon.ray.vector_index_build import validate_build_options
+            concurrency, ray_remote_args = validate_build_options(
+                self, concurrency, ray_remote_args)
+        partition_filter = self._resolve_partition_filter()
+        from pypaimon.globalindex.index_dispatch import build_global_index
+        return build_global_index(
+            self, partition_filter, execution=execution, concurrency=concurrency,
+            ray_remote_args=ray_remote_args)
 
-        index_field = self._table.field_dict[self._index_columns[0]]
-        snapshot = self._snapshot_for_plan(plan)
-        unindexed_ranges = _unindexed_row_ranges(
-            self._table,
-            snapshot,
-            partition_filter,
-            index_field.id,
-            self._index_type,
-        )
-        if not unindexed_ranges:
-            return []
-
-        if self._index_type in _GENERIC_INDEX_IDENTIFIERS:
-            splits = _filter_non_indexable_splits(
-                self._table, splits, self._index_columns)
-            if not splits:
-                return []
-
-        read_type = [index_field, SpecialFields.ROW_ID]
-        from pypaimon.read.table_read import TableRead
-
-        table_read = TableRead(
-            table=self._table,
-            predicate=None,
-            read_type=read_type,
-        )
-        index_path_factory = self._table.path_factory().global_index_path_factory()
-        index_path = index_path_factory.global_index_root_path()
-
-        if self._index_type in _SORTED_INDEX_IDENTIFIERS:
-            return self._build_sorted_index(
-                splits, unindexed_ranges, index_field, table_read, index_path)
-        return self._build_generic_index(
-            splits, unindexed_ranges, index_field, table_read, index_path)
-
-    def _snapshot_for_plan(self, plan):
-        snapshot_id = getattr(plan, "snapshot_id", None)
-        snapshot_manager = self._table.snapshot_manager()
-        if snapshot_id is not None:
-            return snapshot_manager.get_snapshot_by_id(snapshot_id)
-        return snapshot_manager.get_latest_snapshot()
-
-    def _build_sorted_index(
-        self, splits, unindexed_ranges, index_field, table_read, index_path: str
-    ) -> List[CommitMessage]:
-        key_serializer = create_serializer(index_field.type)
-        configured_records_per_range = (
-            self._core_options.sorted_index_records_per_range())
-        if configured_records_per_range <= 0:
-            raise ValueError("sorted-index.records-per-range must be positive.")
-        records_per_range = int(
-            configured_records_per_range
-            * _SORTED_INDEX_RECORDS_PER_RANGE_FLOATING
-        )
-
-        messages = []
-        for split, row_range in _split_by_contiguous_unindexed_row_range(
-            splits, unindexed_ranges
-        ):
-            table = table_read.to_arrow([split])
-            if table is None or table.num_rows == 0:
-                continue
-            rows = _extract_sorted_rows(
-                table,
-                self._index_columns[0],
-                SpecialFields.ROW_ID.name,
-                key_serializer,
-                row_range,
-            )
-            if not rows:
-                continue
-            index_adds = []
-            for chunk in _chunks(rows, records_per_range):
-                writer = self._create_sorted_index_writer(
-                    index_path, key_serializer)
-                for key, row_id in chunk:
-                    writer.write(key, row_id - row_range.from_)
-                result_entries = writer.finish()
-                index_adds.extend(
-                    _to_index_manifest_entries(
-                        self._table,
-                        split.partition,
-                        row_range,
-                        index_field.id,
-                        self._index_type,
-                        result_entries,
-                    )
-                )
-            if index_adds:
-                messages.append(
-                    CommitMessage(
-                        partition=tuple(split.partition.values),
-                        bucket=0,
-                        new_files=[],
-                        index_adds=index_adds,
-                    )
-                )
-        return messages
-
-    def _create_sorted_index_writer(self, index_path: str, key_serializer):
-        if self._index_type == BTREE_IDENTIFIER:
-            return BTreeIndexWriter(
-                self._table.file_io,
-                index_path,
-                key_serializer,
-                block_size=self._core_options.btree_index_block_size(),
-            )
-        if self._index_type == BITMAP_IDENTIFIER:
-            return BitmapIndexWriter(
-                self._table.file_io,
-                index_path,
-                key_serializer,
-                dictionary_block_size=(
-                    self._core_options.bitmap_index_dictionary_block_size()),
-                compression=self._core_options.bitmap_index_compression(),
-            )
-        raise ValueError("Unsupported sorted global index type: %s" % self._index_type)
-
-    def _build_generic_index(
-        self, splits, unindexed_ranges, index_field, table_read, index_path: str
-    ) -> List[CommitMessage]:
-        rows_per_shard = self._core_options.global_index_row_count_per_shard()
-        if rows_per_shard <= 0:
-            raise ValueError(
-                "Option 'global-index.row-count-per-shard' must be greater than 0."
-            )
-
-        messages = []
-        for index_split, index_range in _split_by_global_index_shard(
-            splits, rows_per_shard, unindexed_ranges
-        ):
-            table = table_read.to_arrow([index_split])
-            if table is None or table.num_rows == 0:
-                continue
-
-            writer = self._create_generic_index_writer(index_path, index_field)
-            try:
-                for value, row_id in _extract_index_rows(
-                    table,
-                    self._index_columns[0],
-                    SpecialFields.ROW_ID.name,
-                    index_range,
-                ):
-                    writer.write(value, row_id - index_range.from_)
-
-                index_adds = _to_index_manifest_entries(
-                    self._table,
-                    index_split.partition,
-                    index_range,
-                    index_field.id,
-                    self._index_type,
-                    writer.finish(),
-                )
-            finally:
-                writer.close()
-            if index_adds:
-                messages.append(
-                    CommitMessage(
-                        partition=tuple(index_split.partition.values),
-                        bucket=0,
-                        new_files=[],
-                        index_adds=index_adds,
-                    )
-                )
-        return messages
-
-    def _create_generic_index_writer(self, index_path: str, index_field):
-        if self._index_type in VINDEX_IDENTIFIERS:
-            return VindexVectorIndexWriter(
-                self._table.file_io,
-                index_path,
-                index_field.type,
-                self._index_type,
-                self._options.to_map(),
-                index_field.name,
-            )
-        if self._index_type == FULL_TEXT_IDENTIFIER:
-            return NativeFullTextIndexWriter(
-                self._table.file_io,
-                index_path,
-                index_field.type,
-                self._options.to_map(),
-            )
-        raise ValueError("Unsupported generic global index type: %s" % self._index_type)
-
-    def _validate_generic_index_table(self) -> None:
-        bucket = self._core_options.bucket()
+    def _validate_unaware_bucket_table(self) -> None:
+        # Global index files live in bucket 0 and are keyed by the table-wide
+        # _ROW_ID, so every index type needs an unaware-bucket table. Check the
+        # table options: caller options only tune the index build.
+        bucket = self._table.options.bucket()
         if bucket != -1:
             raise ValueError(
-                "Generic global index only supports unaware-bucket tables "
+                "Global index only supports unaware-bucket tables "
                 "(bucket = -1), but table '%s' has bucket = %s."
                 % (self._table.identifier, bucket)
             )
-        if self._core_options.deletion_vectors_enabled():
+
+    def _validate_generic_index_table(self) -> None:
+        if (self._table.options.deletion_vectors_enabled()
+                and not (self._index_type in VINDEX_IDENTIFIERS
+                         and self._table.options.data_evolution_enabled())):
             raise ValueError(
-                "Generic global index does not support tables with deletion "
-                "vectors enabled. Table '%s' has "
-                "'deletion-vectors.enabled' = true."
-                % self._table.identifier
+                "Global index build with deletion vectors requires a native "
+                "vector index on a data-evolution table. Table '%s', index type '%s'."
+                % (self._table.identifier, self._index_type)
             )
 
-    def _resolve_partition_filter(self, read_builder) -> Optional[Predicate]:
+    def _resolve_partition_filter(self) -> Optional[Predicate]:
         if self._partition_filter is not None:
-            return self._partition_filter
+            from pypaimon.read.push_down_utils import rewrite_predicate_indices
+
+            self._table.new_read_builder().with_partition_filter(self._partition_filter)
+            return rewrite_predicate_indices(self._partition_filter, self._table.partition_keys_fields)
         if self._partitions is None:
             return None
 
@@ -376,7 +228,7 @@ class GlobalIndexBuilder:
         if isinstance(partitions, dict):
             partitions = [partitions]
 
-        predicate_builder = read_builder.new_predicate_builder()
+        predicate_builder = PredicateBuilder(self._table.partition_keys_fields)
         partition_predicates = []
         for partition in partitions:
             sub_predicates = []
@@ -410,98 +262,14 @@ def _merged_options(table, options: Optional[Dict[str, object]]) -> Options:
     return Options(merged)
 
 
-def _extract_sorted_rows(
-    table: pa.Table,
-    index_column: str,
-    row_id_column: str,
-    key_serializer,
-    row_range: Optional[Range] = None,
-):
-    keys = table.column(index_column).to_pylist()
-    row_ids = table.column(row_id_column).to_pylist()
-    rows = []
-    for key, row_id in zip(keys, row_ids):
-        if row_id is None:
-            raise ValueError("Cannot build global index because _ROW_ID is null.")
-        row_id = int(row_id)
-        if row_range is not None and not row_range.contains(row_id):
-            continue
-        rows.append((key, row_id))
-
-    comparator = key_serializer.create_comparator()
-
-    def compare(left, right):
-        left_key = left[0]
-        right_key = right[0]
-        if left_key is None and right_key is None:
-            return 0
-        if left_key is None:
-            return -1
-        if right_key is None:
-            return 1
-        return comparator(left_key, right_key)
-
-    return sorted(rows, key=cmp_to_key(compare))
-
-
-def _extract_index_rows(
-    table: pa.Table,
-    index_column: str,
-    row_id_column: str,
-    row_range: Optional[Range] = None,
-):
-    values = table.column(index_column).to_pylist()
-    row_ids = table.column(row_id_column).to_pylist()
-    rows = []
-    for value, row_id in zip(values, row_ids):
-        if row_id is None:
-            raise ValueError("Cannot build global index because _ROW_ID is null.")
-        row_id = int(row_id)
-        if row_range is not None and not row_range.contains(row_id):
-            continue
-        rows.append((value, row_id))
-    return rows
-
-
-def _chunks(rows, size):
-    for start in range(0, len(rows), size):
-        yield rows[start:start + size]
-
-
-def _to_index_manifest_entries(
-    table,
-    partition: GenericRow,
-    row_range: Range,
-    index_field_id: int,
-    index_type: str,
-    result_entries,
-) -> List[IndexManifestEntry]:
-    path_factory = table.path_factory().global_index_path_factory()
-    entries = []
-    for result in result_entries:
-        file_path = path_factory.to_path(result.file_name)
-        file_size = table.file_io.get_file_size(file_path)
-        external_path = file_path if path_factory.is_external_path() else None
-        index_file = IndexFileMeta(
-            index_type=index_type,
-            file_name=result.file_name,
-            file_size=file_size,
-            row_count=result.row_count,
-            global_index_meta=GlobalIndexMeta(
-                row_range_start=row_range.from_,
-                row_range_end=row_range.to,
-                index_field_id=index_field_id,
-                extra_field_ids=None,
-                index_meta=result.meta,
-            ),
-            external_path=external_path,
-        )
-        entries.append(
-            IndexManifestEntry(
-                kind=0,
-                partition=partition,
-                bucket=0,
-                index_file=index_file,
-            )
-        )
-    return entries
+def _vector_procedure_options(table, options):
+    # A caller can echo the effective table options. Unchanged values keep
+    # their precedence as schema options, as in the Rust vector builder.
+    table_values = table.options.options.to_map()
+    keys = {key for key, value in table_values.items()
+            if value is not None and not key.startswith(('scan.', 'incremental-'))
+            and (key not in options or options[key] is not None)}
+    if keys and keys <= options.keys():
+        return {key: value for key, value in options.items()
+                if value is None or value != table_values.get(key)}
+    return options

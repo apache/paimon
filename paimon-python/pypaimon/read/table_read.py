@@ -15,74 +15,34 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import os
-import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, TYPE_CHECKING
 
 import pandas
 import pyarrow
 
+from pypaimon.schema.arrow_schema import read_arrow_schema
+
 from pypaimon.common.predicate import Predicate
-from pypaimon.common.predicate_json_parser import extract_referenced_fields
 from pypaimon.read.push_down_utils import predicate_field_names
 from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.reader.auth_masking_reader import (
-    AuthFilterReader, AuthMaskingReader, ColumnProjectReader,
-    RecordReaderToBatchAdapter, BatchToRecordReaderAdapter)
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
-from pypaimon.read.reader.limited_record_reader import LimitedRecordBatchReader
 from pypaimon.read.split import Split
-from pypaimon.read.split_read import (DataEvolutionSplitRead,
-                                      MergeFileSplitRead, RawFileSplitRead,
-                                      SplitRead, deferred_blob_field_names)
-from pypaimon.schema.data_types import DataField, PyarrowFieldParser
-from pypaimon.table.row.offset_row import OffsetRow
+from pypaimon.read.read_type import OutputProjection, output_schema, reader_adapter
+from pypaimon.read.blob_read_support import deferred_blob_field_names
+from pypaimon.schema.data_types import DataField
 
-ROW_KIND_COLUMN = "_row_kind"
+from pypaimon.read.constants import ROW_KIND_COLUMN
 
 
-class _RemainingRows:
-    """Thread-safe remaining-rows counter for parallel reads.
-
-    Row quota is pre-debited under a single lock so that any rows that
-    threads commit to emit are guaranteed not to overshoot the limit, even
-    if individual readers keep decoding one extra batch after the quota is
-    exhausted.
-
-    When ``limit`` is None the counter is unbounded and ``try_consume``
-    always returns the requested row count.
-    """
-
-    def __init__(self, limit: Optional[int]):
-        self._lock = threading.Lock()
-        self._remaining = limit  # None == unlimited
-
-    def try_consume(self, requested: int) -> int:
-        if self._remaining is None:
-            return requested
-        if requested <= 0:
-            return 0
-        with self._lock:
-            if self._remaining <= 0:
-                return 0
-            allowed = min(requested, self._remaining)
-            self._remaining -= allowed
-            return allowed
-
-    def exhausted(self) -> bool:
-        if self._remaining is None:
-            return False
-        with self._lock:
-            return self._remaining <= 0
+if TYPE_CHECKING:
+    from pypaimon.table.file_store_table import FileStoreTable
 
 
 class TableRead:
-    """Implementation of TableRead for native Python reading."""
+    """Public read facade selecting the configured execution backend."""
 
-    # Cap on peak concurrent blob reads across the whole parallel read: split
-    # workers (P) each spin up blob_parallelism (B) blob threads, so peak
-    # connections ~= P*B. Shrink per-split B to keep the product bounded.
+    # Cap peak concurrent BLOB range reads across the whole parallel read:
+    # split workers (P) each allow blob_parallelism (B) in-flight reads, so
+    # peak connections ~= P*B. Shrink per-reader B to keep the product bounded.
     _MAX_TOTAL_BLOB_WORKERS = 64
 
     def __init__(
@@ -91,28 +51,48 @@ class TableRead:
         predicate: Optional[Predicate],
         read_type: List[DataField],
         include_row_kind: bool = False,
-        nested_name_paths: Optional[List[List[str]]] = None,
+        output_projection=None,
         limit: Optional[int] = None,
     ):
-        from pypaimon.read.merge_engine_support import check_supported
-        from pypaimon.table.file_store_table import FileStoreTable
-
-        # Validate merge-engine support before any split-level dispatch.
-        # Raw-convertible splits skip MergeFileSplitRead, so this guard
-        # has to live at the read-builder level — otherwise unsupported
-        # options (e.g. partial-update.remove-record-on-delete) get
-        # silently ignored on fresh single-snapshot tables.
-        check_supported(table)
-
-        self.table: FileStoreTable = table
+        from pypaimon.read.merge_engine_support import check_sequence_field_valid
+        if table.is_primary_key_table:
+            check_sequence_field_valid(table)
+        self.table: "FileStoreTable" = table
+        from pypaimon.read.read_dispatch import validate_read_backend
+        validate_read_backend(self)
         self.predicate = predicate
         self.read_type = read_type
+        self.output_projection = output_projection
+        adapter = (read_type, [[field.name] for field in read_type])
+        if output_projection is not None:
+            plain_adapter = reader_adapter(read_type, self._table_read_fields())
+            # A pruned ROW or selected MAP can still need a flat adapter.
+            # Elide only when the reader already supplies the complete output.
+            if (not output_projection.named
+                    and output_projection.columns == [(field.name, [field.name]) for field in read_type]
+                    and plain_adapter == adapter):
+                self.output_projection = None
+            else:
+                adapter = self._reader_adapter(plain_adapter)
+        self._adapter_read_type = adapter[0]
+        physical_names = {field.name for field in self._table_read_fields()}
+        self.predicate = self._bind_predicate_to_adapter(self.predicate, *adapter, physical_names)
         # Split readers may need predicate-only columns that are absent from
         # the requested output. Read the widened schema internally, then use
         # ``_output_column_names`` to project batches back to ``read_type``.
         self._predicate_extra_fields = self._predicate_fields_outside_read_type()
-        self._scan_read_type = self.read_type + self._predicate_extra_fields
-        self._output_column_names = [f.name for f in self.read_type]
+        self._scan_read_type = self._adapter_read_type + self._predicate_extra_fields
+        self._output_column_names = [f.name for f in self._adapter_read_type]
+        # Output positions in ``read_type``, not ``_scan_read_type``. Predicate
+        # extras are appended for the inner scan and projected away before
+        # ``_serialize_blob_view_row_tuple``; prepending them would make these
+        # indices rewrite the wrong columns.
+        blob_view_fields = self.table.options.blob_view_fields()
+        self._blob_view_output_indices = tuple(
+            i for i, field in enumerate(self._adapter_read_type)
+            if field.name in blob_view_fields
+        )
+        self._blob_as_descriptor = bool(self.table.options.blob_as_descriptor())
         self._deferred_blob_fields = (
             deferred_blob_field_names(
                 self.table,
@@ -123,64 +103,84 @@ class TableRead:
             if self.table.options.data_evolution_enabled() else set()
         )
         self.include_row_kind = include_row_kind
-        self.nested_name_paths = nested_name_paths
+        self._row_kind_column = ROW_KIND_COLUMN
         self.limit = limit
         self._read_parallelism = self.table.options.read_parallelism()
+        self._parquet_row_group_cache = None
 
     def to_iterator(self, splits: List[Split]) -> Iterator:
-        limit = self.limit
+        """Lazily read InternalRows, using native reads when available.
 
-        def _record_generator():
-            count = 0
-            for split in splits:
-                if limit is not None and count >= limit:
-                    return
-                remaining = None if limit is None else limit - count
-                reader = self.__create_reader_for_split(
-                    split, limit=remaining)
-                try:
-                    for batch in iter(reader.read_batch, None):
-                        for row in iter(batch.next, None):
-                            yield row
-                            count += 1
-                            if limit is not None and count >= limit:
-                                return
-                finally:
-                    reader.close()
+        Rows retain their kind separately from projected fields. Like the
+        Python split reader, the iterator reuses its row view and visits splits
+        in order. Close the iterator when stopping before exhaustion.
 
-        return _record_generator()
+        Named columns and nested paths retain their projection order. Named
+        VARIANT extraction expressions require native reading.
+        """
+        from pypaimon.read.read_dispatch import to_iterator
+        return to_iterator(self, splits)
 
-    def to_arrow_batch_reader(self, splits: List[Split],
-                              blob_parallelism: Optional[int] = None) -> pyarrow.ipc.RecordBatchReader:
-        effective_bp = self._resolve_blob_parallelism(blob_parallelism)
-        schema = PyarrowFieldParser.from_paimon_schema(self.read_type)
-        if self.include_row_kind:
-            schema = self._add_row_kind_to_schema(schema)
-        batch_iterator = self._arrow_batch_generator(splits, schema, effective_bp)
-        return pyarrow.ipc.RecordBatchReader.from_batches(schema, batch_iterator)
+    def to_arrow_batch_reader(
+            self,
+            splits: List[Split],
+            blob_parallelism: Optional[int] = None,
+            parallelism: Optional[int] = None) -> pyarrow.ipc.RecordBatchReader:
+        """Lazily read batches using bounded native split concurrency.
+
+        ``parallelism`` follows :meth:`to_arrow`: an explicit value overrides
+        ``read.parallelism``, otherwise the reader auto-scales to the available
+        splits and CPUs. Native workers buffer at most one batch each; batches
+        from different split groups are emitted as they become ready because
+        table reads do not guarantee row order. Python fallback reads remain
+        serial. ``blob_parallelism`` follows the backend-specific defaults
+        and total worker budget described in :meth:`to_arrow`.
+        """
+        from pypaimon.read.read_support import to_arrow_batch_reader
+        return to_arrow_batch_reader(self, splits, blob_parallelism, parallelism)
+
+    def _to_managed_arrow_batch_reader(
+            self,
+            splits: List[Split],
+            blob_parallelism: Optional[int] = None,
+            parallelism: Optional[int] = None):
+        """Return a closeable batch reader supporting context management.
+
+        PyArrow readers do not close the Python iterator passed to
+        ``from_batches``. Retain it explicitly so native reads release their
+        resources when a caller ends the read early, including serial reads.
+        """
+        from pypaimon.read.read_support import _to_managed_arrow_batch_reader
+        return _to_managed_arrow_batch_reader(self, splits, blob_parallelism, parallelism)
+
+    def _new_arrow_batch_reader(
+            self,
+            splits: List[Split],
+            blob_parallelism: Optional[int] = None,
+            parallelism: Optional[int] = None):
+        from pypaimon.read.read_dispatch import _new_arrow_batch_reader
+        return _new_arrow_batch_reader(self, splits, blob_parallelism, parallelism)
 
     @staticmethod
-    def _add_row_kind_to_schema(schema: pyarrow.Schema) -> pyarrow.Schema:
-        """Add _row_kind column to the schema as the first column."""
-        row_kind_field = pyarrow.field(ROW_KIND_COLUMN, pyarrow.string())
-        return pyarrow.schema([row_kind_field] + list(schema))
+    def _add_row_kind_to_schema(schema: pyarrow.Schema, column_name=ROW_KIND_COLUMN) -> pyarrow.Schema:
+        """Prepend the row-kind transport column, normally named _row_kind."""
+        from pypaimon.read.read_support import _add_row_kind_to_schema
+        return _add_row_kind_to_schema(schema, column_name)
 
     @staticmethod
-    def _try_to_pad_batch_by_schema(batch: pyarrow.RecordBatch, target_schema):
-        if batch.schema.names == target_schema.names:
-            return batch
+    def _try_to_pad_batch_by_schema(
+            batch: pyarrow.RecordBatch,
+            target_schema,
+            allow_type_cast: bool = False):
+        """Align a batch with the requested schema.
 
-        columns = []
-        num_rows = batch.num_rows
-
-        for field in target_schema:
-            if field.name in batch.schema.names:
-                col = batch.column(field.name)
-            else:
-                col = pyarrow.nulls(num_rows, type=field.type)
-            columns.append(col)
-
-        return pyarrow.RecordBatch.from_arrays(columns, schema=target_schema)
+        Native batches stay strict so an outdated Rust BLOB representation
+        cannot be silently converted. Python query-auth masking is allowed
+        to cast internal dependency columns because masking intentionally may
+        change their logical type.
+        """
+        from pypaimon.read.read_support import _try_to_pad_batch_by_schema
+        return _try_to_pad_batch_by_schema(batch, target_schema, allow_type_cast)
 
     def to_arrow(
         self,
@@ -197,108 +197,120 @@ class TableRead:
                 back to the table option; when that is also unset the read
                 auto-scales to ``min(number of splits, CPU count)``. ``1``
                 keeps reads serial; ``>= 2`` caps the thread pool that reads
-                splits concurrently and assembles the final table in input
-                order. Must be ``>= 1``. Note that with ``>= 2`` (or auto)
+                byte-balanced contiguous split groups concurrently and
+                assembles the final table in input order. An unfiltered row
+                limit caps this further to avoid speculative work. Must be
+                ``>= 1``. Note that with ``>= 2`` (or auto)
                 and a ``limit`` set, the returned rows are an arbitrary
                 subset of the requested size, since which splits fill the row
-                quota first is non-deterministic. Data-evolution reads with
-                deferred BLOB resolution run serially when a limit may discard
-                rows, so payloads are not materialized from discarded splits.
-            blob_parallelism: number of threads for concurrent blob reads
-                within each batch. ``None`` or ``1`` (default) reads blobs
-                serially; ``>= 2`` uses a thread pool with ``pread`` for
-                concurrent ranged reads. GIL is released during I/O. On the
-                parallel path, peak blob threads (``parallelism`` *
-                ``blob_parallelism``) are capped at
-                ``_MAX_TOTAL_BLOB_WORKERS``; per-split ``blob_parallelism`` is
-                shrunk to stay within it.
+                quota first is non-deterministic. Reads with BLOB payloads run
+                serially when a limit may discard rows, so discarded payloads
+                are not fetched by speculative split workers.
+            blob_parallelism: maximum concurrent blob range reads within each
+                split reader. ``None`` uses the native reader default (8) when the
+                extension supports HTTP BLOB retries, otherwise 1. Python reads
+                and native preparation fallback also default to 1. Explicit ``1``
+                keeps BLOB reads serial within each split; values must be >= 1.
+                Native execution that materializes BLOB payloads caps combined
+                range reads at 64 per read. Python reduces per-split concurrency
+                toward a total budget of 64, but retains at least one read per
+                split worker; more than 64 split workers can exceed that budget.
         """
-        effective_bp = self._resolve_blob_parallelism(blob_parallelism)
-        effective = self._resolve_parallelism(parallelism, len(splits))
-        schema = PyarrowFieldParser.from_paimon_schema(self.read_type)
-        if self.include_row_kind:
-            schema = self._add_row_kind_to_schema(schema)
+        from pypaimon.read.read_dispatch import to_arrow
+        return to_arrow(self, splits, parallelism, blob_parallelism)
 
-        if self._should_run_parallel(splits, effective):
-            return self._to_arrow_parallel(splits, schema, effective, effective_bp)
+    @staticmethod
+    def _batches_to_arrow(batches, schema, allow_type_cast: bool = False):
+        from pypaimon.read.read_support import _batches_to_arrow
+        return _batches_to_arrow(batches, schema, allow_type_cast)
 
-        batch_reader = self.to_arrow_batch_reader(splits, blob_parallelism=effective_bp)
+    @property
+    def nested_name_paths(self):
+        if self.output_projection is None:
+            return None
+        _, paths = self._reader_adapter()
+        return paths if any(len(path) > 1 for path in paths) else None
 
-        table_list = []
-        for batch in iter(batch_reader.read_next_batch, None):
-            if batch.num_rows == 0:
-                continue
-            table_list.append(self._try_to_pad_batch_by_schema(batch, schema))
+    def _reader_adapter(self, adapter=None):
+        if adapter is None:
+            adapter = reader_adapter(self.read_type, self._table_read_fields())
+        if (self.predicate is None or self.output_projection is None
+                or self.output_projection.named):
+            return adapter
+        # Derive the flat working view for exact Python filtering, retaining
+        # requested whole columns and the additional top-level filter inputs.
+        columns = list(self.output_projection.columns)
+        paths = [path for _, path in columns]
+        physical_names = {field.name for field in self._table_read_fields()}
+        has_physical_path = False
+        # Predicates carrying physical paths were built against a flat view.
+        # Keep that layout stable when a projection change rebinds their
+        # aliases, including names which collide with top-level columns.
+        pending = [self.predicate]
+        while pending:
+            predicate = pending.pop()
+            if predicate.method in ('and', 'or'):
+                pending.extend(predicate.literals or [])
+            else:
+                path = predicate.field_path or ([predicate.field] if predicate.field in physical_names else None)
+                if path:
+                    has_physical_path = True
+                    if len(path) == 1 and path[0] in physical_names and path not in paths:
+                        # Keep existing top-level filter-only columns in the
+                        # flat working view. Projection assigns their aliases
+                        # together with the user outputs, preventing collisions.
+                        columns.append((path[0], path))
+                        paths.append(path)
+        projected = reader_adapter(self.read_type, self._table_read_fields(), OutputProjection(columns))
+        extra_names = {field.name for field in projected[0]} - {field.name for field in adapter[0]}
+        if has_physical_path:
+            return projected
+        return projected if predicate_field_names(self.predicate) & extra_names else adapter
 
-        if not table_list:
-            return pyarrow.Table.from_arrays([pyarrow.array([], type=field.type) for field in schema], schema=schema)
-        else:
-            return pyarrow.Table.from_batches(table_list)
+    @staticmethod
+    def _bind_predicate_to_adapter(predicate, fields, paths, physical_names):
+        if predicate is None:
+            return None
+        if predicate.method in ('and', 'or'):
+            return predicate.new_literals([
+                TableRead._bind_predicate_to_adapter(child, fields, paths, physical_names)
+                for child in predicate.literals or []])
+        path = predicate.field_path or ([predicate.field] if predicate.field in physical_names else None)
+        if not path:
+            return predicate
+        matches = [(index, field) for index, (field, candidate_path) in enumerate(zip(fields, paths))
+                   if candidate_path == path]
+        if matches:
+            index, field = matches[0]
+            bound_path = predicate.field_path or (path if field.name != predicate.field else None)
+            return Predicate(predicate.method, index, field.name, predicate.literals, bound_path)
+        if len(path) == 1 and path[0] not in {field.name for field in fields}:
+            # Existing top-level filter-only columns are appended separately.
+            return Predicate(predicate.method, predicate.index, path[0], predicate.literals, predicate.field_path)
+        raise ValueError("Predicate field %r with path %r is not in the reader projection"
+                         % (predicate.field, path))
 
-    def _arrow_batch_generator(self, splits: List[Split], schema: pyarrow.Schema,
-                               blob_parallelism: int = 1) -> Iterator[pyarrow.RecordBatch]:
-        chunk_size = 65536
-        # ``remaining`` tracks how many rows we are still allowed to emit
-        # across all splits. ``None`` means unlimited.
-        remaining = self.limit
+    def _output_arrow_schema(self, splits=None):
+        schema = read_arrow_schema(self.read_type)
+        masks = set()
+        if splits:
+            for split in splits:
+                if isinstance(split, QueryAuthSplit) and split.auth_result is not None:
+                    masks.update(split.auth_result.column_masking or {})
+        elif self.table.options.query_auth_enabled:
+            # Before a plan or for an empty plan, the grant is unknown. Masks
+            # may null any top-level column, including a declared NOT NULL one.
+            masks.update(schema.names)
+        if masks:
+            schema = pyarrow.schema([
+                field.with_nullable(True) if field.name in masks else field
+                for field in schema
+            ], metadata=schema.metadata)
+        return output_schema(schema, self.output_projection)
 
-        for split in splits:
-            if remaining is not None and remaining <= 0:
-                break
-            reader = self.__create_reader_for_split(
-                split, blob_parallelism, limit=remaining)
-            try:
-                if isinstance(reader, RecordBatchReader):
-                    for batch in iter(reader.read_arrow_batch, None):
-                        if batch.num_rows == 0:
-                            continue
-                        if remaining is not None and batch.num_rows > remaining:
-                            batch = batch.slice(0, remaining)
-                        batch = self._project_batch_to_output(batch)
-                        if self.include_row_kind:
-                            if "_row_kind" not in batch.schema.names:
-                                batch = self._add_row_kind_column_to_batch(batch, "+I")
-                        yield batch
-                        if remaining is not None:
-                            remaining -= batch.num_rows
-                            if remaining <= 0:
-                                break
-                else:
-                    row_tuple_chunk = []
-                    row_kind_chunk = []
-                    while True:
-                        row_iterator = reader.read_batch()
-                        if row_iterator is None:
-                            break
-                        stop = False
-                        for row in iter(row_iterator.next, None):
-                            if not isinstance(row, OffsetRow):
-                                raise TypeError(f"Expected OffsetRow, but got {type(row).__name__}")
-                            row_tuple_chunk.append(row.row_tuple[row.offset: row.offset + row.arity])
-                            if self.include_row_kind:
-                                row_kind_chunk.append(row.get_row_kind().to_string())
-
-                            if remaining is not None:
-                                remaining -= 1
-                                if remaining <= 0:
-                                    stop = True
-                                    break
-
-                            if len(row_tuple_chunk) >= chunk_size:
-                                yield from self._convert_rows_to_arrow_batches_with_row_kind(
-                                    row_tuple_chunk, row_kind_chunk, schema
-                                )
-                                row_tuple_chunk = []
-                                row_kind_chunk = []
-                        if stop:
-                            break
-
-                    if row_tuple_chunk:
-                        yield from self._convert_rows_to_arrow_batches_with_row_kind(
-                            row_tuple_chunk, row_kind_chunk, schema
-                        )
-            finally:
-                reader.close()
+    @staticmethod
+    def _apply_output_projection_to_schema(schema, projection):
+        return output_schema(schema, projection)
 
     def _resolve_parallelism(self, runtime: Optional[int], num_splits: int) -> int:
         """Pick the effective parallelism and reject illegal values.
@@ -309,37 +321,30 @@ class TableRead:
         caps the thread pool; ``1`` forces serial reads. The validation
         message names whichever source produced the offending value.
         """
-        if runtime is not None:
-            value, source = runtime, "parallelism"
-        elif self._read_parallelism is not None:
-            value, source = self._read_parallelism, "read.parallelism"
-        else:
-            # os.cpu_count() may return None on exotic platforms; fall back
-            # to 1. min() with num_splits avoids more workers than work.
-            return max(1, min(num_splits, os.cpu_count() or 1))
-        if value < 1:
-            raise ValueError(f"{source} must be >= 1, got {value}")
-        return value
+        from pypaimon.read.read_support import _resolve_parallelism
+        return _resolve_parallelism(self, runtime, num_splits)
+
+    def _effective_parallelism(
+            self, runtime: Optional[int], num_splits: int) -> int:
+        """Resolve parallelism and bound speculative unfiltered LIMIT reads."""
+        from pypaimon.read.read_support import _effective_parallelism
+        return _effective_parallelism(self, runtime, num_splits)
 
     @staticmethod
     def _resolve_blob_parallelism(runtime: Optional[int]) -> int:
-        if runtime is None:
-            return 1
-        if runtime < 1:
-            raise ValueError(f"blob_parallelism must be >= 1, got {runtime}")
-        return runtime
+        from pypaimon.read.read_support import _resolve_blob_parallelism
+        return _resolve_blob_parallelism(runtime)
 
     @classmethod
     def _cap_blob_parallelism(cls, workers: int, blob_parallelism: int) -> int:
-        """Shrink per-split blob_parallelism so workers*B <= cap (peak reads)."""
-        if blob_parallelism <= 1 or workers * blob_parallelism <= cls._MAX_TOTAL_BLOB_WORKERS:
-            return blob_parallelism
-        return max(1, cls._MAX_TOTAL_BLOB_WORKERS // workers)
+        """Reduce per-split concurrency toward the budget, keeping at least one."""
+        from pypaimon.read.read_support import _cap_blob_parallelism
+        return _cap_blob_parallelism(cls, workers, blob_parallelism)
 
     def _should_run_parallel(
-        self,
-        splits: List[Split],
-        effective: int,
+            self,
+            splits: List[Split],
+            effective: int,
     ) -> bool:
         """Decide whether to take the parallel read path.
 
@@ -347,206 +352,23 @@ class TableRead:
         overhead, no behavior change). A single split is never
         parallelized since there is nothing to fan out across.
         """
-        deferred_limit_may_prune = (
-            self.limit is not None
-            and self._deferred_blob_fields
-            and not self._limit_covers_all_splits(splits)
-        )
-        return (effective >= 2 and len(splits) >= 2
-                and not deferred_limit_may_prune)
+        from pypaimon.read.read_support import _should_run_parallel
+        return _should_run_parallel(self, splits, effective)
+
+    def _deferred_blob_limit_may_prune(self, splits: List[Split]) -> bool:
+        from pypaimon.read.read_support import _deferred_blob_limit_may_prune
+        return _deferred_blob_limit_may_prune(self, splits)
+
+    def _requires_batch_iterator_cleanup(self, splits: List[Split], effective: int) -> bool:
+        # A serial Core stream owns resources too. PyArrow's reader does not
+        # close the Python iterator supplied to from_batches on an early close.
+        from pypaimon.read.read_support import _requires_batch_iterator_cleanup
+        return _requires_batch_iterator_cleanup(self, splits, effective)
 
     def _limit_covers_all_splits(self, splits: List[Split]) -> bool:
         """Return whether split metadata proves that LIMIT cannot drop rows."""
-        total_rows = 0
-        for split in splits:
-            merged_row_count = split.merged_row_count()
-            if merged_row_count is None:
-                return False
-            total_rows += merged_row_count
-            if total_rows > self.limit:
-                return False
-        return True
-
-    def _to_arrow_parallel(
-        self,
-        splits: List[Split],
-        schema: pyarrow.Schema,
-        effective: int,
-        blob_parallelism: int = 1,
-    ) -> pyarrow.Table:
-        """Read ``splits`` concurrently and assemble the result in input order.
-
-        Each split is read in its own worker thread; row quota for ``limit``
-        is shared through :class:`_RemainingRows` so the combined output
-        never exceeds ``self.limit`` rows. Per-split batches are collected
-        by submission index, so the merged table preserves the order of the
-        input ``splits`` list.
-        """
-        remaining_state = _RemainingRows(self.limit)
-        results: List[Optional[List[pyarrow.RecordBatch]]] = [None] * len(splits)
-        workers = min(effective, len(splits))
-        blob_parallelism = self._cap_blob_parallelism(workers, blob_parallelism)
-        with ThreadPoolExecutor(
-            max_workers=workers,
-            thread_name_prefix="pypaimon-read",
-        ) as executor:
-            futures = {
-                executor.submit(
-                    self._read_one_split_to_batches,
-                    split,
-                    schema,
-                    remaining_state,
-                    blob_parallelism,
-                ): idx
-                for idx, split in enumerate(splits)
-            }
-            for fut in as_completed(futures):
-                results[futures[fut]] = fut.result()
-
-        table_list: List[pyarrow.RecordBatch] = []
-        for split_batches in results:
-            if split_batches is None:
-                continue
-            for batch in split_batches:
-                if batch.num_rows == 0:
-                    continue
-                table_list.append(self._try_to_pad_batch_by_schema(batch, schema))
-
-        if not table_list:
-            return pyarrow.Table.from_arrays(
-                [pyarrow.array([], type=field.type) for field in schema],
-                schema=schema,
-            )
-        return pyarrow.Table.from_batches(table_list)
-
-    def _read_one_split_to_batches(
-        self,
-        split: Split,
-        schema: pyarrow.Schema,
-        remaining_state: _RemainingRows,
-        blob_parallelism: int = 1,
-    ) -> List[pyarrow.RecordBatch]:
-        """Read a single split into arrow batches under soft-stop control.
-
-        Row quota is debited against the shared ``remaining_state``; once a
-        request returns 0, the worker stops emitting further batches. The
-        reader is always closed via ``finally``.
-        """
-        chunk_size = 65536
-        out: List[pyarrow.RecordBatch] = []
-        reader = self.__create_reader_for_split(split, blob_parallelism)
-        try:
-            if isinstance(reader, RecordBatchReader):
-                for batch in iter(reader.read_arrow_batch, None):
-                    if batch.num_rows == 0:
-                        continue
-                    allowed = remaining_state.try_consume(batch.num_rows)
-                    if allowed == 0:
-                        break
-                    if allowed < batch.num_rows:
-                        batch = batch.slice(0, allowed)
-                    batch = self._project_batch_to_output(batch)
-                    if self.include_row_kind:
-                        if "_row_kind" not in batch.schema.names:
-                            batch = self._add_row_kind_column_to_batch(batch, "+I")
-                    out.append(batch)
-                    if remaining_state.exhausted():
-                        break
-            else:
-                row_tuple_chunk: List[tuple] = []
-                row_kind_chunk: List[str] = []
-                stop = False
-                while not stop:
-                    row_iterator = reader.read_batch()
-                    if row_iterator is None:
-                        break
-                    for row in iter(row_iterator.next, None):
-                        if not isinstance(row, OffsetRow):
-                            raise TypeError(
-                                f"Expected OffsetRow, but got {type(row).__name__}")
-                        if remaining_state.try_consume(1) == 0:
-                            stop = True
-                            break
-                        row_tuple_chunk.append(
-                            row.row_tuple[row.offset: row.offset + row.arity])
-                        if self.include_row_kind:
-                            row_kind_chunk.append(row.get_row_kind().to_string())
-
-                        if len(row_tuple_chunk) >= chunk_size:
-                            out.extend(self._convert_rows_to_arrow_batches_with_row_kind(
-                                row_tuple_chunk, row_kind_chunk, schema))
-                            row_tuple_chunk = []
-                            row_kind_chunk = []
-                if row_tuple_chunk:
-                    out.extend(self._convert_rows_to_arrow_batches_with_row_kind(
-                        row_tuple_chunk, row_kind_chunk, schema))
-        finally:
-            reader.close()
-        return out
-
-    def _convert_rows_to_arrow_batches_with_row_kind(
-        self,
-        row_tuples: List[tuple],
-        row_kinds: List[str],
-        schema: pyarrow.Schema
-    ) -> Iterator[pyarrow.RecordBatch]:
-        """Convert rows to one or more Arrow batches, optionally including row kind column.
-
-        Yields more than one batch only when a column overflows pyarrow's 2GB
-        per-column limit (see ``_emit_overflow_safe_batches``); otherwise a single
-        batch is produced as before.
-        """
-        if not self.include_row_kind or not row_kinds:
-            # No row kind - use original schema (without _row_kind column)
-            data_schema = schema
-            columns_data = zip(*row_tuples)
-            pydict = {name: list(column) for name, column in zip(data_schema.names, columns_data)}
-        else:
-            # Include row kind as first column
-            # Schema already has _row_kind as first field
-            data_field_names = [f.name for f in schema if f.name != ROW_KIND_COLUMN]
-            columns_data = zip(*row_tuples)
-            pydict = {ROW_KIND_COLUMN: row_kinds}
-            for name, column in zip(data_field_names, columns_data):
-                pydict[name] = list(column)
-        yield from self._emit_overflow_safe_batches(pydict, len(row_tuples), schema)
-
-    @staticmethod
-    def _emit_overflow_safe_batches(
-        pydict: Dict[str, list],
-        row_count: int,
-        schema: pyarrow.Schema,
-    ) -> Iterator[pyarrow.RecordBatch]:
-        """Yield RecordBatches from a ``{column: list}`` dict, keeping every column
-        within pyarrow's per-column size limit.
-
-        A STRING/BYTES column maps to ``pyarrow.string()``/``binary()`` which use
-        32-bit offsets (max 2GB per column). A chunk of large values can overflow
-        that, in which case ``pyarrow.array()`` returns a ``ChunkedArray`` that a
-        single ``RecordBatch`` cannot hold. When that happens we split the rows in
-        half and recurse so every emitted batch keeps each column under the limit.
-        """
-        arrays = []
-        for field in schema:
-            arr = pyarrow.array(pydict[field.name], type=field.type)
-            if isinstance(arr, pyarrow.ChunkedArray):
-                # A column overflowed the 2GB limit and was auto-chunked; split.
-                break
-            arrays.append(arr)
-        else:
-            yield pyarrow.RecordBatch.from_arrays(arrays, schema=schema)
-            return
-
-        if row_count <= 1:
-            raise ValueError(
-                "A single row exceeds the 2GB per-column limit of "
-                "pyarrow.string()/binary(); cannot build a RecordBatch for this row."
-            )
-        mid = row_count // 2
-        left = {name: column[:mid] for name, column in pydict.items()}
-        right = {name: column[mid:] for name, column in pydict.items()}
-        yield from TableRead._emit_overflow_safe_batches(left, mid, schema)
-        yield from TableRead._emit_overflow_safe_batches(right, row_count - mid, schema)
+        from pypaimon.read.read_support import _limit_covers_all_splits
+        return _limit_covers_all_splits(self, splits)
 
     def _add_row_kind_column_to_batch(
         self,
@@ -554,10 +376,8 @@ class TableRead:
         default_row_kind: str = "+I"
     ) -> pyarrow.RecordBatch:
         """Add a _row_kind column to an existing batch."""
-        row_kind_array = pyarrow.array([default_row_kind] * batch.num_rows, type=pyarrow.string())
-        new_schema = self._add_row_kind_to_schema(batch.schema)
-        columns = [row_kind_array] + [batch.column(i) for i in range(batch.num_columns)]
-        return pyarrow.RecordBatch.from_arrays(columns, schema=new_schema)
+        from pypaimon.read.read_support import _add_row_kind_column_to_batch
+        return _add_row_kind_column_to_batch(self, batch, default_row_kind)
 
     def to_pandas(
         self,
@@ -611,7 +431,9 @@ class TableRead:
         import ray
 
         if not splits:
-            schema = PyarrowFieldParser.from_paimon_schema(self.read_type)
+            schema = self._output_arrow_schema()
+            if self.include_row_kind:
+                schema = self._add_row_kind_to_schema(schema)
             empty_table = pyarrow.Table.from_arrays(
                 [pyarrow.array([], type=field.type) for field in schema],
                 schema=schema
@@ -631,7 +453,8 @@ class TableRead:
                 read_type=self.read_type,
                 predicate=self.predicate,
                 limit=self.limit,
-                nested_name_paths=self.nested_name_paths,
+                output_projection=self.output_projection,
+                include_row_kind=self.include_row_kind,
             )
         )
         ds = ray.data.read_datasource(
@@ -654,12 +477,104 @@ class TableRead:
         streaming: bool = False,
         prefetch_concurrency: int = 1,
         *,
+        batch_format: str = "row",
+        batch_size: Optional[int] = None,
+        to_tensor_fn: Optional[Callable] = None,
         shuffle: bool = False,
         seed: int = 0,
         buffer_size: int = 1000,
         max_buffer_input_splits: int = 10,
+        auto_detect_rank: bool = False,
+        sharding_rank: Optional[int] = None,
+        sharding_world_size: Optional[int] = None,
     ) -> "torch.utils.data.Dataset":
-        """Wrap Paimon table data to PyTorch Dataset."""
+        """Wrap Paimon table data in a PyTorch Dataset.
+
+        Args:
+            splits: Splits to read.
+            streaming: Whether to return an iterable dataset. Non-streaming
+                eligible data-evolution reads fetch map-style batches lazily
+                by row ID.
+            prefetch_concurrency: Reader threads per DataLoader worker in row
+                format. Binding limits read serially to preserve the selected
+                prefix.
+            batch_format: ``"row"``, ``"pyarrow"``, or ``"torch"``. Batch
+                formats require streaming. Map-style row format supports named
+                columns, nested paths and float32 VARIANT extractions. Named
+                nested paths and VARIANT extractions materialize through Arrow
+                with its existing read restrictions. VARIANT extractions require
+                native reading in both map-style and streaming row formats.
+            batch_size: Rows per batch; ``None`` preserves reader batches when
+                unshuffled, or emits shuffle blocks of at most buffer_size rows.
+            to_tensor_fn: Optional RecordBatch converter for Torch batches.
+            shuffle: Whether to shuffle rows in a bounded buffer before output.
+            auto_detect_rank: Whether streaming reads shard by DDP rank.
+            sharding_rank: Explicit rank in the intended DDP process group.
+            sharding_world_size: Explicit size of that process group.
+        """
+        valid_batch_formats = {"row", "pyarrow", "torch"}
+        if batch_format not in valid_batch_formats:
+            raise ValueError(
+                "batch_format must be one of %s, got %r"
+                % (sorted(valid_batch_formats), batch_format)
+            )
+        if (
+            auto_detect_rank
+            or sharding_rank is not None
+            or sharding_world_size is not None
+        ) and not streaming:
+            raise ValueError("distributed sharding requires streaming=True")
+        if batch_size is not None and (
+            isinstance(batch_size, bool)
+            or not isinstance(batch_size, int)
+            or batch_size <= 0
+        ):
+            raise ValueError("batch_size must be a positive int or None")
+        if batch_format == "row":
+            if batch_size is not None:
+                raise ValueError(
+                    "batch_size requires batch_format='pyarrow' or 'torch'"
+                )
+            if to_tensor_fn is not None:
+                raise ValueError("to_tensor_fn requires batch_format='torch'")
+        else:
+            if not streaming:
+                raise ValueError(
+                    "batch_format=%r requires streaming=True" % batch_format
+                )
+            if batch_format == "pyarrow" and to_tensor_fn is not None:
+                raise ValueError("to_tensor_fn requires batch_format='torch'")
+            if to_tensor_fn is not None and not callable(to_tensor_fn):
+                raise ValueError("to_tensor_fn must be callable")
+            if (
+                isinstance(prefetch_concurrency, bool)
+                or not isinstance(prefetch_concurrency, int)
+                or prefetch_concurrency != 1
+            ):
+                raise ValueError(
+                    "batch formats require prefetch_concurrency=1"
+                )
+
+            from pypaimon.read.datasource.torch_dataset import (
+                TorchBatchIterDataset,
+                TorchShuffledBatchIterDataset,
+            )
+            dataset_type = TorchShuffledBatchIterDataset if shuffle else TorchBatchIterDataset
+            shuffle_options = (dict(seed=seed, buffer_size=buffer_size,
+                                    max_buffer_input_splits=max_buffer_input_splits)
+                               if shuffle else {})
+            return dataset_type(
+                self,
+                splits,
+                batch_format=batch_format,
+                batch_size=batch_size,
+                to_tensor_fn=to_tensor_fn,
+                auto_detect_rank=auto_detect_rank,
+                sharding_rank=sharding_rank,
+                sharding_world_size=sharding_world_size,
+                **shuffle_options,
+            )
+
         if shuffle:
             if not streaming:
                 raise ValueError("shuffle=True only supports streaming=True")
@@ -672,163 +587,37 @@ class TableRead:
                 seed=seed,
                 buffer_size=buffer_size,
                 max_buffer_input_splits=max_buffer_input_splits,
+                auto_detect_rank=auto_detect_rank,
+                sharding_rank=sharding_rank,
+                sharding_world_size=sharding_world_size,
             )
             return dataset
 
         if streaming:
             from pypaimon.read.datasource.torch_dataset import TorchIterDataset
-            dataset = TorchIterDataset(self, splits, prefetch_concurrency)
+            dataset = TorchIterDataset(
+                self,
+                splits,
+                prefetch_concurrency,
+                auto_detect_rank=auto_detect_rank,
+                sharding_rank=sharding_rank,
+                sharding_world_size=sharding_world_size,
+            )
             return dataset
         else:
             from pypaimon.read.datasource.torch_dataset import TorchDataset
             dataset = TorchDataset(self, splits)
             return dataset
 
-    def _create_split_read(self, split: Split, blob_parallelism: int = 1,
-                           read_type=None, limit: Optional[int] = None,
-                           push_down_limit: bool = True,
-                           post_merge_filter=None,
-                           eager_blob_fields=None,
-                           post_filter_after_inline: bool = False) -> SplitRead:
-        sr = self._build_split_read(
-            split,
-            read_type,
-            limit,
-            push_down_limit,
-            post_merge_filter,
-            eager_blob_fields,
-            post_filter_after_inline,
-        )
-        sr._blob_parallelism = blob_parallelism
-        return sr
-
-    def _build_split_read(self, split: Split, read_type=None,
-                          limit: Optional[int] = None,
-                          push_down_limit: bool = True,
-                          post_merge_filter=None,
-                          eager_blob_fields=None,
-                          post_filter_after_inline: bool = False) -> SplitRead:
-        effective_limit = (
-            self.limit if limit is None else limit
-        ) if push_down_limit else None
-        effective_read_type = read_type if read_type is not None else self.read_type
-        scan_read_type = self._with_predicate_extra_fields(read_type) if read_type is not None else self._scan_read_type
-        if self.table.is_primary_key_table and not split.raw_convertible:
-            inner_read_type = scan_read_type
-            outer_extract_name_paths: Optional[List[List[str]]] = None
-            if self.nested_name_paths and any(
-                    len(p) > 1 for p in self.nested_name_paths):
-                # Inner: full ROW for the merge function. Outer: extract
-                # the requested sub-paths back to the user's flat schema.
-                inner_read_type = self._with_predicate_extra_fields(
-                    self._widen_to_top_level_for_merge())
-                outer_extract_name_paths = self.nested_name_paths
-
-            # When the user's projection drops a ``sequence.field``, the merge
-            # heap can't compare it. Inject the missing sequence field(s) into
-            # the value row so the comparator resolves, then project them back
-            # out after merging (mirrors Java MergeFileSplitRead.withReadType +
-            # projectOuter). Reuses the OuterProjectionRecordReader machinery.
-            seq_fields = self.table.options.sequence_field()
-            if seq_fields:
-                present = {f.name for f in inner_read_type}
-                missing = [name for name in seq_fields if name not in present]
-                if missing:
-                    table_fields_by_name = {f.name: f for f in self.table.fields}
-                    extra = []
-                    for name in missing:
-                        field = table_fields_by_name.get(name)
-                        if field is None:
-                            raise ValueError(
-                                "sequence.field %r not found in table schema"
-                                % (name,))
-                        extra.append(field)
-                    inner_read_type = list(inner_read_type) + extra
-                    if outer_extract_name_paths is None:
-                        # Drop the injected seq columns: project back to the
-                        # user's requested (flat) columns in order.
-                        outer_extract_name_paths = [
-                            [f.name] for f in effective_read_type]
-            if read_type is None and outer_extract_name_paths is None and self._needs_output_projection():
-                outer_extract_name_paths = self._output_extract_name_paths()
-            return MergeFileSplitRead(
-                table=self.table,
-                predicate=self.predicate,
-                read_type=inner_read_type,
-                split=split,
-                row_tracking_enabled=False,
-                outer_extract_name_paths=outer_extract_name_paths,
-                outer_flat_read_type=(
-                    effective_read_type if outer_extract_name_paths else None),
-                limit=effective_limit,
-            )
-        elif self.table.options.data_evolution_enabled():
-            if self.nested_name_paths and any(
-                    len(p) > 1 for p in self.nested_name_paths):
-                raise NotImplementedError(
-                    "Nested-field projection on data-evolution tables is "
-                    "not yet supported")
-            outer_extract_name_paths = None
-            if read_type is None and self._needs_output_projection():
-                outer_extract_name_paths = self._output_extract_name_paths()
-            return DataEvolutionSplitRead(
-                table=self.table,
-                predicate=self.predicate,
-                read_type=scan_read_type,
-                split=split,
-                row_tracking_enabled=True,
-                nested_name_paths=self.nested_name_paths,
-                outer_extract_name_paths=outer_extract_name_paths,
-                outer_flat_read_type=(
-                    self.read_type if outer_extract_name_paths else None),
-                limit=effective_limit,
-                post_merge_filter=post_merge_filter,
-                eager_blob_fields=eager_blob_fields,
-                post_filter_after_inline=post_filter_after_inline,
-            )
-        else:
-            inner_read_type = scan_read_type
-            outer_extract_name_paths: Optional[List[List[str]]] = None
-            if self.nested_name_paths and any(
-                    len(p) > 1 for p in self.nested_name_paths):
-                # Mirror the merge path: read the full top-level columns so
-                # the per-file field-id normalization applies (a leaf path is
-                # only valid against the latest schema, not each file's own
-                # names/types), then extract the requested sub-paths back to
-                # the user's flat schema.
-                inner_read_type = self._with_predicate_extra_fields(
-                    self._widen_to_top_level_for_merge())
-                outer_extract_name_paths = self.nested_name_paths
-            if read_type is None and outer_extract_name_paths is None and self._needs_output_projection():
-                outer_extract_name_paths = self._output_extract_name_paths()
-            return RawFileSplitRead(
-                table=self.table,
-                predicate=self.predicate,
-                read_type=inner_read_type,
-                split=split,
-                row_tracking_enabled=self.table.options.row_tracking_enabled(),
-                outer_extract_name_paths=outer_extract_name_paths,
-                outer_flat_read_type=(
-                    effective_read_type if outer_extract_name_paths else None),
-                limit=effective_limit,
-            )
-
     def _project_batch_to_output(self, batch: pyarrow.RecordBatch) -> pyarrow.RecordBatch:
-        if not self._needs_output_projection():
-            return batch
-        if batch.schema.names == self._output_column_names:
-            return batch
-        name_to_pos = {name: i for i, name in enumerate(batch.schema.names)}
-        arrays = [batch.column(name_to_pos[name]) for name in self._output_column_names]
-        fields = [batch.schema.field(name_to_pos[name]) for name in self._output_column_names]
-        return pyarrow.RecordBatch.from_arrays(
-            arrays, schema=pyarrow.schema(fields))
+        from pypaimon.read.read_support import _project_batch_to_output
+        return _project_batch_to_output(self, batch)
 
     def _needs_output_projection(self) -> bool:
-        return bool(self._predicate_extra_fields)
+        return bool(self._predicate_extra_fields or self.output_projection)
 
     def _output_extract_name_paths(self) -> List[List[str]]:
-        return [[f.name] for f in self.read_type]
+        return [[f.name] for f in self._adapter_read_type]
 
     def _with_predicate_extra_fields(self, fields: List[DataField]) -> List[DataField]:
         names = {f.name for f in fields}
@@ -838,12 +627,17 @@ class TableRead:
     def _predicate_fields_outside_read_type(self) -> List[DataField]:
         if self.predicate is None:
             return []
-        read_names = {f.name for f in self.read_type}
+        read_names = {f.name for f in self._adapter_read_type}
         predicate_fields = predicate_field_names(self.predicate)
         missing = predicate_fields - read_names
         if not missing:
             return []
-        return [f for f in self._table_read_fields() if f.name in missing]
+        table_fields = self._table_read_fields()
+        unknown = missing - {field.name for field in table_fields}
+        if unknown:
+            raise ValueError(
+                "Predicate fields %r are not in the table schema or the reader projection" % sorted(unknown))
+        return [f for f in table_fields if f.name in missing]
 
     def _table_read_fields(self) -> List[DataField]:
         from pypaimon.table.special_fields import SpecialFields
@@ -852,117 +646,20 @@ class TableRead:
             fields = SpecialFields.row_type_with_row_tracking(fields)
         return fields
 
-    def _widen_to_top_level_for_merge(self) -> List[DataField]:
-        """Unique top-level fields from ``self.nested_name_paths``, in path order."""
-        table_fields_by_name = {f.name: f for f in self.table.fields}
-        seen = set()
-        widened: List[DataField] = []
-        for path in self.nested_name_paths or []:
-            top_name = path[0]
-            if top_name in seen:
-                continue
-            seen.add(top_name)
-            field = table_fields_by_name.get(top_name)
-            if field is None:
-                raise ValueError(
-                    "Nested projection top-level field %r not found in "
-                    "table schema" % (top_name,))
-            widened.append(field)
-        return widened
+    def _begin_auth_read(self, splits):
+        """Refresh the schema the rules are validated against, once for this read.
 
-    def __create_reader_for_split(self, split, blob_parallelism=1,
-                                  limit: Optional[int] = None):
-        auth_result = None
-        if isinstance(split, QueryAuthSplit):
-            auth_result = split.auth_result
-            split = split.split
-
-        if auth_result is not None:
-            return self.__authed_reader(
-                split, auth_result, blob_parallelism, limit)
-        if limit is None:
-            return self._create_split_read(
-                split, blob_parallelism=blob_parallelism).create_reader()
-        return self._create_split_read(
-            split,
-            blob_parallelism=blob_parallelism,
-            limit=limit,
-        ).create_reader()
-
-    def __authed_reader(self, split, auth_result, blob_parallelism=1,
-                        limit: Optional[int] = None):
-        table_fields = self.table.fields
-        read_fields = self.read_type
-
-        extra_fields = auth_result.get_extra_fields_for_filter(read_fields, table_fields)
-        effective_read_type = read_fields
-        if extra_fields:
-            effective_read_type = read_fields + extra_fields
-
-        filter_fn = auth_result.extract_row_filter()
-        effective_limit = self.limit if limit is None else limit
-        auth_fields = (
-            self._auth_filter_field_names(auth_result, effective_read_type)
-            if filter_fn is not None else set()
-        )
-        inline_blob_fields = (
-            self.table.options.blob_descriptor_fields()
-            | self.table.options.blob_view_fields()
-        )
-        embed_filter = (
-            filter_fn is not None
-            and self.table.options.data_evolution_enabled()
-        )
-        # If the auth filter references an inline BLOB, run it after inline resolution (in
-        # the split read) so it sees resolved payloads while scalar BLOBs still defer.
-        post_filter_after_inline = embed_filter and bool(auth_fields & inline_blob_fields)
-        split_read = self._create_split_read(
-            split,
-            blob_parallelism=blob_parallelism,
-            read_type=effective_read_type,
-            limit=limit,
-            push_down_limit=filter_fn is None or embed_filter,
-            post_merge_filter=filter_fn if embed_filter else None,
-            eager_blob_fields=auth_fields if embed_filter else None,
-            post_filter_after_inline=post_filter_after_inline,
-        )
-        reader = split_read.create_reader()
-
-        needs_convert_back = False
-        if not isinstance(reader, RecordBatchReader):
-            schema = PyarrowFieldParser.from_paimon_schema(effective_read_type)
-            reader = RecordReaderToBatchAdapter(reader, schema, include_row_kind=self.include_row_kind)
-            needs_convert_back = True
-
-        if filter_fn and not embed_filter:
-            reader = AuthFilterReader(reader, filter_fn)
-            if effective_limit is not None:
-                reader = LimitedRecordBatchReader(reader, effective_limit)
-
-        if auth_result.column_masking:
-            reader = AuthMaskingReader(reader, auth_result.column_masking, effective_read_type)
-
-        if extra_fields:
-            original_columns = [f.name for f in read_fields]
-            reader = ColumnProjectReader(reader, original_columns)
-
-        if needs_convert_back:
-            reader = BatchToRecordReaderAdapter(reader)
-
-        return reader
-
-    @staticmethod
-    def _auth_filter_field_names(auth_result, read_fields) -> set:
-        filters = getattr(auth_result, "filter", None)
-        if not filters:
-            return {field.name for field in read_fields}
-        names = set()
-        for filter_json in filters:
-            names.update(extract_referenced_fields(filter_json))
-        return names
+        Splits are read concurrently and temporal alignment gives each one its own rule object,
+        so a per-split refresh would ask the catalog once per worker; a per-reader one would let
+        a later read reuse a schema fetched for an earlier one.
+        """
+        from pypaimon.read.read_support import _begin_auth_read
+        return _begin_auth_read(self, splits)
 
     @staticmethod
     def convert_rows_to_arrow_batch(row_tuples: List[tuple], schema: pyarrow.Schema) -> pyarrow.RecordBatch:
-        columns_data = zip(*row_tuples)
-        pydict = {name: list(column) for name, column in zip(schema.names, columns_data)}
-        return pyarrow.RecordBatch.from_pydict(pydict, schema=schema)
+        from pypaimon.read.read_support import convert_rows_to_arrow_batch
+        return convert_rows_to_arrow_batch(row_tuples, schema)
+
+
+__all__ = ["TableRead", "ROW_KIND_COLUMN"]

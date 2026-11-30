@@ -19,6 +19,9 @@
 package org.apache.paimon.table.source;
 
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.TableQueryAuthResult;
+import org.apache.paimon.globalindex.VectorIndexUtils;
+import org.apache.paimon.options.VectorIndexOptions;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
@@ -50,6 +53,7 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
     protected int limit;
     protected DataField vectorColumn;
     protected float[] vector;
+    @Nullable protected float[][] multiVector;
     protected Map<String, String> options = new HashMap<>();
     @Nullable private Snapshot pinnedSnapshot;
 
@@ -108,7 +112,15 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
 
     @Override
     public VectorSearchBuilder withVector(float[] vector) {
+        this.multiVector = null;
         this.vector = vector;
+        return this;
+    }
+
+    @Override
+    public VectorSearchBuilder withMultiVector(float[][] vectors) {
+        this.multiVector = VectorIndexUtils.copyAndValidateQuery(vectors);
+        this.vector = multiVector[0];
         return this;
     }
 
@@ -128,14 +140,10 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
 
     @Override
     public VectorScan newVectorScan() {
+        validateSearch();
         if (isPrimaryKeyVectorSearch()) {
             return new PrimaryKeyVectorScan(
-                    table,
-                    vectorColumn.id(),
-                    table.coreOptions().primaryKeyVectorIndexType(vectorColumn.name()),
-                    partitionFilter,
-                    filter,
-                    pinnedSnapshot);
+                    table, vectorColumn.id(), partitionFilter, filter, pinnedSnapshot);
         }
         return new DataEvolutionVectorScan(
                 table, partitionFilter, filter, vectorColumn, options, pinnedSnapshot);
@@ -143,21 +151,39 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
 
     @Override
     public VectorRead newVectorRead() {
+        validateSearch();
         checkNotNull(vector, "vector must be set via withVector()");
         if (isPrimaryKeyVectorSearch()) {
             return new PrimaryKeyVectorRead(table, vectorColumn, vector, limit, options, filter);
         }
         return new DataEvolutionVectorRead(
-                table, partitionFilter, filter, limit, vectorColumn, vector, options);
+                table, partitionFilter, filter, limit, vectorColumn, vector, options, multiVector);
     }
 
     protected boolean isPrimaryKeyVectorSearch() {
-        return vectorColumn != null
-                && table.coreOptions().primaryKeyVectorIndexColumns().contains(vectorColumn.name());
+        return !table.schema().primaryKeys().isEmpty()
+                && vectorColumn != null
+                && VectorIndexOptions.columns(table.coreOptions().toConfiguration())
+                        .contains(vectorColumn.name());
     }
 
     public VectorSearchBuilderImpl withSnapshot(Snapshot snapshot) {
         this.pinnedSnapshot = snapshot;
         return this;
+    }
+
+    protected void validateSearch() {
+        rejectUnderQueryAuth();
+        if (multiVector != null
+                && (!table.coreOptions().dataEvolutionEnabled()
+                        || vectorColumn == null
+                        || !VectorIndexUtils.isMultiVector(vectorColumn.type()))) {
+            throw new IllegalArgumentException(
+                    "A query matrix requires a multivector column on a Data Evolution table.");
+        }
+    }
+
+    protected void rejectUnderQueryAuth() {
+        TableQueryAuthResult.rejectSearchUnderQueryAuth(table);
     }
 }

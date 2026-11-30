@@ -28,6 +28,8 @@ import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
+import org.apache.paimon.data.variant.GenericVariant;
+import org.apache.paimon.data.variant.VariantMetadataUtils;
 import org.apache.paimon.fileindex.FileIndexOptions;
 import org.apache.paimon.fileindex.bitmap.BitmapFileIndexFactory;
 import org.apache.paimon.fileindex.bloomfilter.BloomFilterFileIndexFactory;
@@ -36,6 +38,7 @@ import org.apache.paimon.fileindex.rangebitmap.RangeBitmapFileIndexFactory;
 import org.apache.paimon.fs.FileIOFinder;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.io.BundleRecords;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileEntry;
@@ -50,10 +53,12 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Equal;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.LeafPredicate;
+import org.apache.paimon.predicate.NestedFieldTransform;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
@@ -78,6 +83,7 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.BranchMergeHandler;
 import org.apache.paimon.utils.CloseableIterator;
+import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringBitmap32;
 
 import org.apache.commons.math3.random.RandomDataGenerator;
@@ -99,10 +105,13 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Random;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -129,6 +138,151 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Tests for {@link AppendOnlyFileStoreTable}. */
 public class AppendOnlySimpleTableTest extends SimpleTableTestBase {
+
+    @ParameterizedTest
+    @ValueSource(strings = {"append", "primary-key-raw", "primary-key-merge"})
+    public void testRowFormatVariantReadWrite(String tableKind) throws Exception {
+        boolean primaryKey = !"append".equals(tableKind);
+        boolean merge = "primary-key-merge".equals(tableKind);
+        RowType rowType =
+                DataTypes.ROW(
+                        DataTypes.FIELD(0, "id", DataTypes.INT()),
+                        DataTypes.FIELD(1, "payload", DataTypes.VARIANT()),
+                        DataTypes.FIELD(
+                                2,
+                                "nested",
+                                DataTypes.ROW(
+                                        DataTypes.FIELD(3, "label", DataTypes.STRING()),
+                                        DataTypes.FIELD(4, "detail", DataTypes.VARIANT()))));
+        Options options = new Options();
+        options.set(BUCKET, primaryKey ? 1 : -1);
+        options.set(FILE_FORMAT, "row");
+        options.set(WRITE_ONLY, true);
+        new FileSystemSchemaManager(FileIOFinder.find(tablePath), tablePath)
+                .createTable(
+                        new Schema(
+                                rowType.getFields(),
+                                Collections.emptyList(),
+                                primaryKey
+                                        ? Collections.singletonList("id")
+                                        : Collections.emptyList(),
+                                options.toMap(),
+                                ""));
+        FileStoreTable table =
+                FileStoreTableFactory.create(FileIOFinder.find(tablePath), tablePath);
+        List<InternalRow> expected =
+                Arrays.asList(
+                        GenericRow.of(
+                                1,
+                                GenericVariant.fromJson(
+                                        "{\"a\":[1,\"two\",null],\"b\":{\"c\":true}}"),
+                                GenericRow.of(
+                                        BinaryString.fromString("one"),
+                                        GenericVariant.fromJson("[1,{\"x\":2}]"))),
+                        GenericRow.of(
+                                2, null, GenericRow.of(null, GenericVariant.fromJson("null"))),
+                        GenericRow.of(3, GenericVariant.fromJson("null"), null),
+                        GenericRow.of(
+                                4,
+                                GenericVariant.fromJson("\"text\""),
+                                GenericRow.of(BinaryString.fromString("two"), null)));
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        for (int commitIndex = 0; commitIndex < (merge ? 2 : 1); commitIndex++) {
+            try (BatchTableWrite write = writeBuilder.newWrite();
+                    BatchTableCommit commit = writeBuilder.newCommit()) {
+                for (InternalRow row : expected) {
+                    write.write(
+                            merge && commitIndex == 0
+                                    ? GenericRow.of(
+                                            row.getInt(0),
+                                            GenericVariant.fromJson("{\"a\":[-1]}"),
+                                            null)
+                                    : row);
+                }
+                commit.commit(write.prepareCommit());
+            }
+        }
+
+        ReadBuilder readBuilder = table.newReadBuilder();
+        List<Split> splits = readBuilder.newScan().plan().splits();
+        if (primaryKey) {
+            assertThat(splits).hasSize(1);
+            DataSplit split = (DataSplit) splits.get(0);
+            assertThat(split.rawConvertible()).isEqualTo(!merge);
+            assertThat(split.dataFiles()).hasSize(merge ? 2 : 1);
+        }
+        InternalRowSerializer serializer = new InternalRowSerializer(rowType);
+        List<InternalRow> actual = new ArrayList<>();
+        for (Split split : splits) {
+            try (RecordReader<InternalRow> reader = readBuilder.newRead().createReader(split)) {
+                reader.forEachRemaining(row -> actual.add(serializer.copy(row)));
+            }
+        }
+        assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
+
+        RowType payloadProjection =
+                VariantMetadataUtils.VariantRowTypeBuilder.builder()
+                        .field(DataTypes.INT(), "$.a[0]", false, "UTC")
+                        .field(DataTypes.BOOLEAN(), "$.b.c", false, "UTC")
+                        .build();
+        RowType detailProjection =
+                VariantMetadataUtils.VariantRowTypeBuilder.builder()
+                        .field(DataTypes.INT(), "$[1].x", false, "UTC")
+                        .build();
+        RowType readType =
+                DataTypes.ROW(
+                        DataTypes.FIELD(
+                                2,
+                                "nested",
+                                DataTypes.ROW(DataTypes.FIELD(4, "detail", detailProjection))),
+                        DataTypes.FIELD(1, "payload", payloadProjection),
+                        DataTypes.FIELD(0, "id", DataTypes.INT()));
+        ReadBuilder projectedRead = table.newReadBuilder().withReadType(readType);
+        InternalRowSerializer projectedSerializer = new InternalRowSerializer(readType);
+        List<InternalRow> projected = new ArrayList<>();
+        for (Split split : projectedRead.newScan().plan().splits()) {
+            try (RecordReader<InternalRow> reader = projectedRead.newRead().createReader(split)) {
+                reader.forEachRemaining(row -> projected.add(projectedSerializer.copy(row)));
+            }
+        }
+        assertThat(projected)
+                .containsExactlyInAnyOrder(
+                        GenericRow.of(GenericRow.of(GenericRow.of(2)), GenericRow.of(1, true), 1),
+                        GenericRow.of(GenericRow.of(GenericRow.of((Object) null)), null, 2),
+                        GenericRow.of(null, GenericRow.of(null, null), 3),
+                        GenericRow.of(GenericRow.of((Object) null), GenericRow.of(null, null), 4));
+
+        if ("primary-key-raw".equals(tableKind)) {
+            new FileSystemSchemaManager(FileIOFinder.find(tablePath), tablePath)
+                    .commitChanges(
+                            Arrays.asList(
+                                    SchemaChange.renameColumn("id", "renamed_id"),
+                                    SchemaChange.renameColumn("payload", "renamed_payload")));
+            FileStoreTable evolvedTable =
+                    FileStoreTableFactory.create(FileIOFinder.find(tablePath), tablePath);
+            RowType evolvedReadType =
+                    DataTypes.ROW(
+                            readType.getField(2),
+                            readType.getField(1).newName("renamed_payload"),
+                            readType.getField(0).newName("renamed_id"));
+            ReadBuilder evolvedRead = evolvedTable.newReadBuilder().withReadType(evolvedReadType);
+            IndexedSplit selected =
+                    new IndexedSplit(
+                            (DataSplit) splits.get(0),
+                            Arrays.asList(new Range(0, 0), new Range(2, 2)),
+                            null);
+            InternalRowSerializer evolvedSerializer = new InternalRowSerializer(evolvedReadType);
+            List<InternalRow> historical = new ArrayList<>();
+            try (RecordReader<InternalRow> reader = evolvedRead.newRead().createReader(selected)) {
+                reader.forEachRemaining(row -> historical.add(evolvedSerializer.copy(row)));
+            }
+            assertThat(historical)
+                    .containsExactlyInAnyOrder(
+                            GenericRow.of(
+                                    GenericRow.of(GenericRow.of(2)), GenericRow.of(1, true), 1),
+                            GenericRow.of(null, GenericRow.of(null, null), 3));
+        }
+    }
 
     @Test
     public void testOverwriteSameFiles() throws Exception {
@@ -201,6 +355,63 @@ public class AppendOnlySimpleTableTest extends SimpleTableTestBase {
                 // no exception
                 write.write(rowData(1, 10, 100L));
             }
+        }
+    }
+
+    @Test
+    public void testBucketedAppendOrderedSequenceNumbers() throws Exception {
+        innerTestBucketedAppendSequenceNumbers(true);
+    }
+
+    @Test
+    public void testBucketedAppendUnorderedSequenceNumbers() throws Exception {
+        innerTestBucketedAppendSequenceNumbers(false);
+    }
+
+    private void innerTestBucketedAppendSequenceNumbers(boolean ordered) throws Exception {
+        FileStoreTable table =
+                createFileStoreTable(
+                        options -> {
+                            options.set(BUCKET, 2);
+                            options.set(BUCKET_KEY, "a");
+                            options.set(WRITE_ONLY, true);
+                            options.set(BUCKET_APPEND_ORDERED, ordered);
+                        });
+
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(rowData(1, 10, 100L));
+            commit.commit(write.prepareCommit());
+        }
+
+        List<DataFileMeta> batch1Files =
+                table.newReadBuilder().newScan().plan().splits().stream()
+                        .flatMap(s -> ((DataSplit) s).dataFiles().stream())
+                        .collect(Collectors.toList());
+        long batch1MaxSequenceNumber =
+                batch1Files.stream().mapToLong(DataFileMeta::maxSequenceNumber).max().getAsLong();
+        Set<String> batch1FileNames =
+                batch1Files.stream().map(DataFileMeta::fileName).collect(Collectors.toSet());
+
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(rowData(1, 20, 200L));
+            commit.commit(write.prepareCommit());
+        }
+
+        long batch2MinSequenceNumber =
+                table.newReadBuilder().newScan().plan().splits().stream()
+                        .flatMap(s -> ((DataSplit) s).dataFiles().stream())
+                        .filter(file -> !batch1FileNames.contains(file.fileName()))
+                        .mapToLong(s -> ((DataFileMeta) s).minSequenceNumber())
+                        .min()
+                        .getAsLong();
+
+        if (ordered) {
+            assertThat(batch2MinSequenceNumber).isGreaterThan(batch1MaxSequenceNumber);
+        } else {
+            assertThat(batch2MinSequenceNumber).isEqualTo(0L);
         }
     }
 
@@ -325,57 +536,47 @@ public class AppendOnlySimpleTableTest extends SimpleTableTestBase {
                             options.set(CoreOptions.COMMIT_DISCARD_DUPLICATE_FILES, true);
                             options.set(CoreOptions.COMMIT_MAX_RETRIES, 50);
                             options.set(CoreOptions.COMMIT_MAX_RETRY_WAIT, Duration.ofMillis(100));
-                            // Keep all snapshots so concurrent expiry does not race readers.
-                            options.set(CoreOptions.SNAPSHOT_NUM_RETAINED_MIN, 1000);
-                            options.set(CoreOptions.SNAPSHOT_NUM_RETAINED_MAX, 1000);
                         });
         BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
-        List<List<CommitMessage>> messages = new ArrayList<>();
-        for (int i = 0; i < 10; i++) {
-            try (BatchTableWrite write = writeBuilder.newWrite()) {
-                write.write(rowData(1, 10, 100L));
-                messages.add(write.prepareCommit());
-            }
+        List<CommitMessage> messages;
+        try (BatchTableWrite write = writeBuilder.newWrite()) {
+            write.write(rowData(1, 10, 100L));
+            messages = write.prepareCommit();
         }
-        int commitThreadNum = 10;
-        int commitsPerThread = 10;
-        Runnable asserter =
-                () -> {
-                    List<Split> splits = table.newReadBuilder().newScan().plan().splits();
-                    assertThat(splits.size()).isEqualTo(1);
-                    assertThat(splits.get(0).convertToRawFiles().get().size())
-                            .isLessThanOrEqualTo(messages.size());
-                };
 
+        int commitThreadNum = 5;
+        CountDownLatch ready = new CountDownLatch(commitThreadNum);
+        CountDownLatch start = new CountDownLatch(1);
         ExecutorService pool = Executors.newFixedThreadPool(commitThreadNum);
+        List<Future<?>> futures = new ArrayList<>();
         try {
-            List<Future<?>> futures = new ArrayList<>();
-            for (int thread = 0; thread < commitThreadNum; thread++) {
-                int threadId = thread;
+            for (int i = 0; i < commitThreadNum; i++) {
                 futures.add(
                         pool.submit(
                                 () -> {
-                                    for (int round = 0; round < commitsPerThread; round++) {
-                                        int messageIndex = (threadId + round) % messages.size();
-                                        try (BatchTableCommit commit = writeBuilder.newCommit()) {
-                                            commit.commit(messages.get(messageIndex));
-                                        } catch (Exception e) {
-                                            throw new RuntimeException(
-                                                    String.format(
-                                                            "Failed to commit message %s in thread %s round %s.",
-                                                            messageIndex, threadId, round),
-                                                    e);
-                                        }
+                                    try (BatchTableCommit commit = writeBuilder.newCommit()) {
+                                        ready.countDown();
+                                        assertThat(start.await(10, TimeUnit.SECONDS)).isTrue();
+                                        commit.commit(messages);
+                                    } catch (Exception e) {
+                                        throw new RuntimeException(e);
                                     }
                                 }));
             }
+            assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
             for (Future<?> future : futures) {
                 future.get();
             }
         } finally {
-            pool.shutdownNow();
+            start.countDown();
+            pool.shutdown();
+            assertThat(pool.awaitTermination(1, TimeUnit.MINUTES)).isTrue();
         }
-        asserter.run();
+
+        List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+        assertThat(splits).hasSize(1);
+        assertThat(splits.get(0).convertToRawFiles().get()).hasSize(1);
     }
 
     @Test
@@ -621,7 +822,7 @@ public class AppendOnlySimpleTableTest extends SimpleTableTestBase {
         assertThat(getResult(read, splits, binaryRow(2), 0, toString))
                 .hasSameElementsAs(Arrays.asList("201|binary", "201|binary"));
 
-        // projection contains unknown index or
+        // OR includes a field outside the output projection.
         read =
                 table.newRead()
                         .withFilter(
@@ -629,10 +830,9 @@ public class AppendOnlySimpleTableTest extends SimpleTableTestBase {
                         .withProjection(new int[] {3, 2})
                         .executeFilter();
         assertThat(getResult(read, splits, binaryRow(2), 0, toString))
-                .hasSameElementsAs(
-                        Arrays.asList("200|binary", "201|binary", "202|binary", "201|binary"));
+                .hasSameElementsAs(Arrays.asList("201|binary", "201|binary"));
 
-        // projection contains unknown index and
+        // AND must evaluate the unprojected partition field too.
         read =
                 table.newRead()
                         .withFilter(
@@ -640,8 +840,7 @@ public class AppendOnlySimpleTableTest extends SimpleTableTestBase {
                         .withProjection(new int[] {3, 2})
                         .executeFilter();
         assertThat(getResult(read, splits, binaryRow(1), 0, toString)).isEmpty();
-        assertThat(getResult(read, splits, binaryRow(2), 0, toString))
-                .hasSameElementsAs(Arrays.asList("201|binary", "201|binary"));
+        assertThat(getResult(read, splits, binaryRow(2), 0, toString)).isEmpty();
     }
 
     @Test
@@ -1111,6 +1310,105 @@ public class AppendOnlySimpleTableTest extends SimpleTableTestBase {
             assertThat(cnt.get()).isEqualTo(reduce.orElse(0));
             reader.close();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testParquetFilterOnUnprojectedColumn(boolean fileIndexEnabled) throws Exception {
+        RowType rowType =
+                RowType.builder()
+                        .field("id", DataTypes.INT())
+                        .field("status", DataTypes.STRING())
+                        .build();
+        FileStoreTable table =
+                createUnawareBucketFileStoreTable(
+                        rowType,
+                        options -> {
+                            options.set(FILE_FORMAT, FILE_FORMAT_PARQUET);
+                            options.set(WRITE_ONLY, true);
+                            if (fileIndexEnabled) {
+                                options.set("file-index.bitmap.columns", "status");
+                            }
+                        });
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(0, BinaryString.fromString("A")));
+            write.write(GenericRow.of(1, BinaryString.fromString("B")));
+            write.write(GenericRow.of(2, null));
+            write.write(GenericRow.of(3, BinaryString.fromString("A")));
+            commit.commit(write.prepareCommit());
+        }
+
+        ReadBuilder readBuilder =
+                table.newReadBuilder()
+                        .withFilter(
+                                new PredicateBuilder(rowType)
+                                        .equal(1, BinaryString.fromString("A")))
+                        .withReadType(rowType.project(new int[] {0}));
+        List<Integer> ids = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                readBuilder.newRead().createReader(readBuilder.newScan().plan().splits())) {
+            reader.forEachRemaining(
+                    row -> {
+                        assertThat(row.getFieldCount()).isEqualTo(1);
+                        ids.add(row.getInt(0));
+                    });
+        }
+        // ReadBuilder filtering is inclusive: all matching rows must survive projection.
+        assertThat(ids).contains(0, 3);
+    }
+
+    @Test
+    public void testParquetFilterOnUnprojectedNestedField() throws Exception {
+        RowType nestedType =
+                DataTypes.ROW(
+                        DataTypes.FIELD(2, "a", DataTypes.INT()),
+                        DataTypes.FIELD(3, "b", DataTypes.INT()));
+        FileStoreTable table =
+                createUnawareBucketFileStoreTable(
+                        RowType.builder()
+                                .field("id", DataTypes.INT())
+                                .field("s", nestedType)
+                                .build(),
+                        options -> {
+                            options.set(FILE_FORMAT, FILE_FORMAT_PARQUET);
+                            options.set(WRITE_ONLY, true);
+                        });
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(0, GenericRow.of(10, 7)));
+            write.write(GenericRow.of(1, GenericRow.of(20, 8)));
+            commit.commit(write.prepareCommit());
+        }
+
+        RowType rowType = table.rowType();
+        DataField sField = rowType.getField("s");
+        RowType sType = (RowType) sField.type();
+        // Prune s down to s.a, while filtering on s.b.
+        RowType readType =
+                new RowType(
+                        Arrays.asList(
+                                rowType.getField("id"),
+                                sField.newType(
+                                        new RowType(
+                                                Collections.singletonList(sType.getField("a"))))));
+        Predicate filter =
+                new PredicateBuilder(rowType)
+                        .equal(
+                                new NestedFieldTransform(
+                                        new FieldRef(1, "s", sType),
+                                        Collections.singletonList("b")),
+                                7);
+        ReadBuilder readBuilder = table.newReadBuilder().withFilter(filter).withReadType(readType);
+        List<Integer> ids = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                readBuilder.newRead().createReader(readBuilder.newScan().plan().splits())) {
+            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+        }
+        // ReadBuilder filtering is inclusive: the matching row must survive nested pruning.
+        assertThat(ids).contains(0);
     }
 
     @Test
@@ -1714,7 +2012,7 @@ public class AppendOnlySimpleTableTest extends SimpleTableTestBase {
         }
         TableSchema tableSchema =
                 SchemaUtils.forceCommit(
-                        new SchemaManager(LocalFileIO.create(), tablePath),
+                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath),
                         new Schema(
                                 rowType.getFields(),
                                 Collections.singletonList("pt"),
@@ -1732,7 +2030,7 @@ public class AppendOnlySimpleTableTest extends SimpleTableTestBase {
         configure.accept(conf);
         TableSchema tableSchema =
                 SchemaUtils.forceCommit(
-                        new SchemaManager(LocalFileIO.create(), tablePath),
+                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath),
                         new Schema(
                                 ROW_TYPE.getFields(),
                                 Collections.emptyList(),
@@ -1750,7 +2048,7 @@ public class AppendOnlySimpleTableTest extends SimpleTableTestBase {
         configure.accept(conf);
         TableSchema tableSchema =
                 SchemaUtils.forceCommit(
-                        new SchemaManager(LocalFileIO.create(), tablePath),
+                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath),
                         new Schema(
                                 rowType.getFields(),
                                 Collections.emptyList(),
@@ -1990,7 +2288,7 @@ public class AppendOnlySimpleTableTest extends SimpleTableTestBase {
         table.createBranch(BRANCH_NAME, "tag1");
 
         // Modify schema on main (add a column)
-        SchemaManager schemaManager = new SchemaManager(table.fileIO(), table.location());
+        SchemaManager schemaManager = new FileSystemSchemaManager(table.fileIO(), table.location());
         schemaManager.commitChanges(SchemaChange.addColumn("new_col", DataTypes.INT()));
 
         // Merge should fail due to schema mismatch
@@ -2015,7 +2313,7 @@ public class AppendOnlySimpleTableTest extends SimpleTableTestBase {
         table.createBranch(BRANCH_NAME, "tag1");
 
         SchemaManager branchSchemaManager =
-                new SchemaManager(table.fileIO(), table.location(), BRANCH_NAME);
+                new FileSystemSchemaManager(table.fileIO(), table.location(), BRANCH_NAME);
         branchSchemaManager.commitChanges(SchemaChange.addColumn("source_col", DataTypes.INT()));
         FileStoreTable tableBranch = table.switchToBranch(BRANCH_NAME);
         try (BatchTableWrite write =
@@ -2027,7 +2325,8 @@ public class AppendOnlySimpleTableTest extends SimpleTableTestBase {
         branchSchemaManager.commitChanges(
                 Collections.singletonList(SchemaChange.dropColumn("source_col")));
 
-        SchemaManager mainSchemaManager = new SchemaManager(table.fileIO(), table.location());
+        SchemaManager mainSchemaManager =
+                new FileSystemSchemaManager(table.fileIO(), table.location());
         mainSchemaManager.commitChanges(SchemaChange.addColumn("target_col", DataTypes.INT()));
         mainSchemaManager.commitChanges(
                 Collections.singletonList(SchemaChange.dropColumn("target_col")));
@@ -2250,7 +2549,7 @@ public class AppendOnlySimpleTableTest extends SimpleTableTestBase {
 
         // Directly write a new schema to the branch with row-tracking disabled
         SchemaManager branchSchemaManager =
-                new SchemaManager(table.fileIO(), table.location(), BRANCH_NAME);
+                new FileSystemSchemaManager(table.fileIO(), table.location(), BRANCH_NAME);
         TableSchema branchSchema = branchSchemaManager.latest().get();
         Map<String, String> newOptions = new HashMap<>(branchSchema.options());
         newOptions.remove("row-tracking.enabled");

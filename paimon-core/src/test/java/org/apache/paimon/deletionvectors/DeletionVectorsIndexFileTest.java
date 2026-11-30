@@ -31,12 +31,16 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import javax.annotation.Nullable;
+
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -46,11 +50,47 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link DeletionVectorsIndexFile}. */
 public class DeletionVectorsIndexFileTest {
 
     @TempDir java.nio.file.Path tempPath;
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testStreamingRewriteFailureRemovesOutputs(boolean rolling) throws IOException {
+        DeletionVectorsIndexFile index =
+                deletionVectorsIndexFile(
+                        getPathFactory(), MemorySize.ofBytes(rolling ? 1 : Long.MAX_VALUE), false);
+        DeletionVector bitmap = new BitmapDeletionVector();
+        bitmap.delete(1);
+        Iterator<Map.Entry<String, DeletionVector>> input =
+                new Iterator<Map.Entry<String, DeletionVector>>() {
+                    private int position;
+
+                    @Override
+                    public boolean hasNext() {
+                        if (position == 2) {
+                            throw new IllegalStateException("Injected bitmap read failure");
+                        }
+                        return true;
+                    }
+
+                    @Override
+                    public Map.Entry<String, DeletionVector> next() {
+                        return Collections.singletonMap("file-" + position++, bitmap)
+                                .entrySet()
+                                .iterator()
+                                .next();
+                    }
+                };
+        assertThatThrownBy(() -> index.writeWithRolling(input))
+                .hasMessage("Injected bitmap read failure");
+        try (Stream<java.nio.file.Path> files = Files.list(tempPath)) {
+            assertThat(files).isEmpty();
+        }
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
@@ -350,6 +390,42 @@ public class DeletionVectorsIndexFileTest {
         assertThat(dv.isDeleted(100)).isTrue();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testRejectCorruptedDeletionVectorFromIndexFile(boolean bitmap64)
+            throws IOException {
+        IndexPathFactory pathFactory = getPathFactory();
+        DeletionVectorsIndexFile deletionVectorsIndexFile =
+                deletionVectorsIndexFile(pathFactory, bitmap64);
+
+        DeletionVector deletionVector = createEmptyDV(bitmap64);
+        deletionVector.delete(1);
+        IndexFileMeta indexFileMeta =
+                deletionVectorsIndexFile
+                        .writeWithRolling(Collections.singletonMap("file.parquet", deletionVector))
+                        .get(0);
+        DeletionVectorMeta deletionVectorMeta = indexFileMeta.dvRanges().get("file.parquet");
+        Path indexPath = pathFactory.toPath(indexFileMeta);
+        java.nio.file.Path localIndexPath = java.nio.file.Paths.get(indexPath.toUri());
+        byte[] bytes = Files.readAllBytes(localIndexPath);
+        int checksumEnd =
+                deletionVectorMeta.offset()
+                        + deletionVectorMeta.length()
+                        + (bitmap64 ? 0 : Integer.BYTES * 2);
+        bytes[checksumEnd - 1] ^= 1;
+        Files.write(localIndexPath, bytes);
+
+        DeletionFile deletionFile =
+                new DeletionFile(
+                        indexPath.toString(),
+                        deletionVectorMeta.offset(),
+                        deletionVectorMeta.length(),
+                        deletionVectorMeta.cardinality());
+        assertThatThrownBy(() -> DeletionVector.read(LocalFileIO.create(), deletionFile))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("Invalid deletion vector checksum");
+    }
+
     @Test
     public void testReadOldDeletionVector32Bit() throws IOException {
         try (InputStream inputStream =
@@ -410,7 +486,7 @@ public class DeletionVectorsIndexFileTest {
         Path dir = new Path(tempPath.toUri());
         return new IndexPathFactory() {
             @Override
-            public Path toPath(String fileName) {
+            public Path newPathFromName(String fileName) {
                 return new Path(dir, fileName);
             }
 
@@ -422,6 +498,11 @@ public class DeletionVectorsIndexFileTest {
             @Override
             public boolean isExternalPath() {
                 return false;
+            }
+
+            @Override
+            public Path toPath(String fileName, @Nullable String externalPath) {
+                return externalPath == null ? newPathFromName(fileName) : new Path(externalPath);
             }
         };
     }

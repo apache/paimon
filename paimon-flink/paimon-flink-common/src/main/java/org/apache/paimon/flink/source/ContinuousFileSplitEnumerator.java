@@ -31,6 +31,8 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.EndOfScanException;
 import org.apache.paimon.table.source.IncrementalSplit;
 import org.apache.paimon.table.source.SnapshotNotExistPlan;
+import org.apache.paimon.table.source.Split;
+import org.apache.paimon.table.source.Splits;
 import org.apache.paimon.table.source.StreamTableScan;
 import org.apache.paimon.table.source.TableScan;
 
@@ -156,6 +158,10 @@ public class ContinuousFileSplitEnumerator
         try {
             context.metricGroup()
                     .gauge(SOURCE_PARALLELISM_UPPER_BOUND, () -> sourceParallelismUpperBound);
+            context.metricGroup()
+                    // Split discovery is throttled to limit memory usage, so this count does not
+                    // capture the entire backlog. Some splits have not been discovered yet.
+                    .setUnassignedSplitsGauge(() -> (long) splitAssigner.numberOfRemainingSplits());
         } catch (Exception e) {
             LOG.warn("Failed to register enumerator metrics.", e);
         }
@@ -198,7 +204,9 @@ public class ContinuousFileSplitEnumerator
     @Override
     public void addSplitsBack(List<FileStoreSourceSplit> splits, int subtaskId) {
         LOG.debug("File Source Enumerator adds splits back: {}", splits);
+        readersAwaitingSplit.remove(subtaskId);
         splitAssigner.addSplitsBack(subtaskId, splits);
+        consumerProgressCalculator.resetReaderProgress(subtaskId);
     }
 
     @Override
@@ -211,6 +219,7 @@ public class ContinuousFileSplitEnumerator
                 checkpointId,
                 readersAwaitingSplit,
                 subtask -> splitAssigner.getNextSnapshotId(subtask).orElse(nextSnapshotId),
+                splits,
                 context.currentParallelism());
 
         LOG.debug("Source Checkpoint is {}", checkpoint);
@@ -308,7 +317,7 @@ public class ContinuousFileSplitEnumerator
             List<FileStoreSourceSplit> splits = splitAssigner.getNext(task, null);
             if (!splits.isEmpty()) {
                 assignment.put(task, splits);
-                consumerProgressCalculator.updateAssignInformation(task, splits.get(0));
+                consumerProgressCalculator.updateAssignInformation(task, splits);
             }
         }
 
@@ -329,12 +338,14 @@ public class ContinuousFileSplitEnumerator
 
     protected int assignSuggestedTask(FileStoreSourceSplit split) {
         int task;
-        if (split.split() instanceof DataSplit) {
-            task = assignSuggestedTask((DataSplit) split.split());
-        } else if (split.split() instanceof ChainSplit) {
-            task = assignSuggestedTask((ChainSplit) split.split());
+        // Reads the underlying split, assigns the original.
+        Split inner = Splits.underlying(split.split());
+        if (inner instanceof DataSplit) {
+            task = assignSuggestedTask((DataSplit) inner);
+        } else if (inner instanceof ChainSplit) {
+            task = assignSuggestedTask((ChainSplit) inner);
         } else {
-            task = assignSuggestedTask((IncrementalSplit) split.split());
+            task = assignSuggestedTask((IncrementalSplit) inner);
         }
 
         // Split assigners keep splits in a map keyed by task, but only ever hand out splits for

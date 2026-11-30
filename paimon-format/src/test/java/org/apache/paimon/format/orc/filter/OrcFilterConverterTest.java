@@ -18,6 +18,7 @@
 
 package org.apache.paimon.format.orc.filter;
 
+import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.Predicate;
@@ -29,6 +30,7 @@ import org.apache.paimon.types.BooleanType;
 import org.apache.paimon.types.CharType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.DoubleType;
 import org.apache.paimon.types.FloatType;
@@ -63,6 +65,23 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Unit Tests for {@link org.apache.paimon.format.orc.filter.OrcPredicateFunctionVisitor}. */
 public class OrcFilterConverterTest {
+
+    @Test
+    public void testBoundingBoxIsNotPushedDown() {
+        PredicateBuilder builder =
+                new PredicateBuilder(RowType.of(DataTypes.INT(), DataTypes.GEOMETRY()));
+        Predicate bbox = builder.bboxIntersects(1, 0, 0, 1, 1);
+
+        assertThat(bbox.visit(OrcPredicateFunctionVisitor.VISITOR)).isEmpty();
+        assertThat(
+                        PredicateBuilder.and(builder.equal(0, 7), bbox)
+                                .visit(OrcPredicateFunctionVisitor.VISITOR))
+                .isEmpty();
+        assertThat(
+                        PredicateBuilder.or(builder.equal(0, 7), bbox)
+                                .visit(OrcPredicateFunctionVisitor.VISITOR))
+                .isEmpty();
+    }
 
     @Test
     public void testApplyCompoundPredicate() {
@@ -236,6 +255,49 @@ public class OrcFilterConverterTest {
                 true);
     }
 
+    /**
+     * {@link PredicateBuilder#in(int, List)} special-cases an empty literal list the same way it
+     * special-cases more than 20, building a raw {@code In} leaf rather than an OR chain - so an
+     * empty list reaches {@link OrcPredicateFunctionVisitor#visitIn} exactly like the many-values
+     * case above. Unlike parquet-mr, Hive's own {@code SearchArgument.Builder.in(...)} rejects a
+     * zero-length varargs call with {@code IllegalArgumentException("Can't create in expression
+     * with no arguments")}, so this predicate must never reach it - the visitor has to decline the
+     * pushdown for an empty literal list instead of building an {@code OrcFilters.In} with an empty
+     * array.
+     */
+    @Test
+    public void testInPredicateWithEmptyValuesIsNotPushedDown() {
+        PredicateBuilder builder =
+                new PredicateBuilder(
+                        new RowType(
+                                Collections.singletonList(
+                                        new DataField(0, "testField", new BigIntType()))));
+
+        assertThat(
+                        builder.in(0, Collections.emptyList())
+                                .visit(OrcPredicateFunctionVisitor.VISITOR))
+                .isEqualTo(Optional.empty());
+        assertThat(
+                        builder.notIn(0, Collections.emptyList())
+                                .visit(OrcPredicateFunctionVisitor.VISITOR))
+                .isEqualTo(Optional.empty());
+
+        // or()/and() only fold away AlwaysFalse.INSTANCE, not an empty In leaf, so the leaf
+        // survives into a compound; a declined child must decline the whole compound, not crash.
+        assertThat(
+                        PredicateBuilder.or(
+                                        builder.in(0, Collections.emptyList()),
+                                        builder.equal(0, 1L))
+                                .visit(OrcPredicateFunctionVisitor.VISITOR))
+                .isEqualTo(Optional.empty());
+        assertThat(
+                        PredicateBuilder.and(
+                                        builder.notIn(0, Collections.emptyList()),
+                                        builder.equal(0, 1L))
+                                .visit(OrcPredicateFunctionVisitor.VISITOR))
+                .isEqualTo(Optional.empty());
+    }
+
     @Test
     public void testIsNaN() {
         PredicateBuilder builder =
@@ -250,6 +312,48 @@ public class OrcFilterConverterTest {
         assertThat(builder.isNaN(0).visit(OrcPredicateFunctionVisitor.VISITOR))
                 .isEqualTo(Optional.empty());
         assertThat(builder.isNaN(1).visit(OrcPredicateFunctionVisitor.VISITOR))
+                .isEqualTo(Optional.empty());
+    }
+
+    @Test
+    public void testSignedZeroIsNotPushedDown() {
+        PredicateBuilder builder =
+                new PredicateBuilder(
+                        new RowType(
+                                Arrays.asList(
+                                        new DataField(0, "floatField", new FloatType()),
+                                        new DataField(1, "doubleField", new DoubleType()))));
+
+        assertThat(builder.equal(0, 0.0f).visit(OrcPredicateFunctionVisitor.VISITOR))
+                .isEqualTo(Optional.empty());
+        assertThat(builder.equal(0, -0.0f).visit(OrcPredicateFunctionVisitor.VISITOR))
+                .isEqualTo(Optional.empty());
+        assertThat(builder.greaterThan(0, -0.0f).visit(OrcPredicateFunctionVisitor.VISITOR))
+                .isEqualTo(Optional.empty());
+        assertThat(builder.equal(1, 0.0d).visit(OrcPredicateFunctionVisitor.VISITOR))
+                .isEqualTo(Optional.empty());
+        assertThat(builder.equal(1, -0.0d).visit(OrcPredicateFunctionVisitor.VISITOR))
+                .isEqualTo(Optional.empty());
+        assertThat(builder.greaterThan(1, -0.0d).visit(OrcPredicateFunctionVisitor.VISITOR))
+                .isEqualTo(Optional.empty());
+        assertThat(
+                        builder.in(1, Arrays.asList(-1.0d, 0.0d))
+                                .visit(OrcPredicateFunctionVisitor.VISITOR))
+                .isEqualTo(Optional.empty());
+        assertThat(builder.equal(1, 1.0d).visit(OrcPredicateFunctionVisitor.VISITOR)).isPresent();
+    }
+
+    @Test
+    public void testNotLike() {
+        PredicateBuilder builder =
+                new PredicateBuilder(
+                        new RowType(
+                                Collections.singletonList(
+                                        new DataField(0, "stringField", new VarCharType()))));
+
+        assertThat(
+                        builder.notLike(0, BinaryString.fromString("%value%"))
+                                .visit(OrcPredicateFunctionVisitor.VISITOR))
                 .isEqualTo(Optional.empty());
     }
 

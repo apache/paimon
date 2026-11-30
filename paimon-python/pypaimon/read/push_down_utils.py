@@ -19,7 +19,7 @@ from typing import Dict, List, Optional, Set
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.schema.data_types import DataField
+from pypaimon.schema.data_types import AtomicType, DataField
 
 _UNSAFE_ARROW_FILTER_METHODS = frozenset([
     'startsWith',
@@ -27,6 +27,12 @@ _UNSAFE_ARROW_FILTER_METHODS = frozenset([
     'contains',
     'like',
 ])
+
+_FLOATING_POINT_TYPES = frozenset(['FLOAT', 'DOUBLE'])
+
+# Large boolean trees can overflow or crash native Dataset scanners even when
+# balanced. Keep complex predicates on Paimon's exact row-filter path instead.
+_MAX_ARROW_FILTER_LEAVES = 256
 
 
 def extract_partition_spec_from_predicate(
@@ -135,6 +141,48 @@ def predicate_field_names(predicate: Predicate) -> Set[str]:
     return involved_fields
 
 
+def predicate_for_physical_fields(predicate: Optional[Predicate], fields: List[DataField]) -> Optional[Predicate]:
+    """Bind projected top-level leaves; omit nested leaves from file pruning.
+
+    Like Java's NestedFieldTransform, a nested ROW leaf cannot use the parent
+    column's stats, bucket key or scalar index. Its flat output name can also
+    coincide with an unrelated physical column. Keep exact filtering on the
+    original predicate after projection.
+    """
+    if predicate is None:
+        return None
+    if predicate.method in ('and', 'or'):
+        children = [predicate_for_physical_fields(child, fields) for child in predicate.literals or []]
+        if predicate.method == 'or' and any(child is None for child in children):
+            return None
+        kept = [child for child in children if child is not None]
+        combine = (PredicateBuilder.and_predicates if predicate.method == 'and'
+                   else PredicateBuilder.or_predicates)
+        return combine(kept)
+    if not predicate.field_path:
+        return predicate
+    if len(predicate.field_path) != 1:
+        return None
+    name = predicate.field_path[0]
+    index = next((index for index, field in enumerate(fields) if field.name == name), None)
+    if index is None:
+        # Synthesized row-tracking columns are absent from table.fields but
+        # already carry the physical name used by the row-range selector.
+        if name == predicate.field:
+            return predicate
+        return None
+    return Predicate(predicate.method, index, name, predicate.literals, predicate.field_path)
+
+
+def predicate_matches_physical_names(predicate: Optional[Predicate]) -> bool:
+    """Whether a predicate's output names denote the same physical columns."""
+    if predicate is None:
+        return True
+    if predicate.method in ('and', 'or'):
+        return all(predicate_matches_physical_names(child) for child in predicate.literals or [])
+    return not predicate.field_path or predicate.field_path == [predicate.field]
+
+
 def _get_all_fields(predicate: Predicate) -> Set[str]:
     return predicate_field_names(predicate)
 
@@ -149,12 +197,20 @@ def predicate_supports_arrow_filter(predicate: Optional[Predicate]) -> bool:
     """
     if predicate is None:
         return True
-    if predicate.method == 'and' or predicate.method == 'or':
-        return all(
-            predicate_supports_arrow_filter(p)
-            for p in (predicate.literals or [])
-        )
-    return predicate.method not in _UNSAFE_ARROW_FILTER_METHODS
+
+    leaves = 0
+    pending = [predicate]
+    while pending:
+        current = pending.pop()
+        if current.method == 'and' or current.method == 'or':
+            pending.extend(current.literals or [])
+            continue
+        if current.method in _UNSAFE_ARROW_FILTER_METHODS:
+            return False
+        leaves += 1
+        if leaves > _MAX_ARROW_FILTER_LEAVES:
+            return False
+    return True
 
 
 def remove_row_id_filter(predicate: Predicate) -> Optional[Predicate]:
@@ -215,3 +271,37 @@ def exclude_predicate_with_fields(predicate: Optional[Predicate], fields: Set[st
     if _get_all_fields(predicate) & fields:
         return None
     return predicate
+
+
+def vortex_pushdown_loses_rows(predicate: Optional[Predicate], fields: List[DataField]) -> bool:
+    """Whether a Vortex scan with this predicate can drop rows that Paimon matches.
+
+    Vortex compares floating point values by their bits in a total order, and
+    PyArrow compares them as IEEE values. The two agree on every value except
+    the signed zeros, which Vortex tells apart, and NaN, which Vortex orders
+    above every number. A filter that only returns extra rows is repaired by
+    the row filter after the scan, but a row that Vortex drops is gone. So a
+    floating point leaf with a zero or NaN literal must not be pushed down.
+    """
+    if predicate is None:
+        return False
+
+    floating_fields = {
+        field.name for field in fields
+        if isinstance(field.type, AtomicType) and field.type.type in _FLOATING_POINT_TYPES
+    }
+    if not floating_fields:
+        return False
+
+    pending = [predicate]
+    while pending:
+        current = pending.pop()
+        if current.method == 'and' or current.method == 'or':
+            pending.extend(current.literals or [])
+            continue
+        if current.field not in floating_fields:
+            continue
+        for literal in current.literals or []:
+            if isinstance(literal, float) and (literal == 0.0 or literal != literal):
+                return True
+    return False

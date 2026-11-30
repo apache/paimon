@@ -19,9 +19,11 @@
 package org.apache.paimon.flink;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.flink.lakestream.LakeStreamTableFactory;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.SchemaManager;
 
 import org.apache.flink.table.catalog.ResolvedCatalogTable;
@@ -42,6 +44,11 @@ public class FlinkTableFactory extends AbstractFlinkTableFactory {
 
     public FlinkTableFactory(@Nullable FlinkCatalog flinkCatalog) {
         super(flinkCatalog);
+    }
+
+    public FlinkTableFactory(
+            @Nullable FlinkCatalog flinkCatalog, @Nullable LakeStreamTableFactory lakeStream) {
+        super(flinkCatalog, lakeStream);
     }
 
     @Override
@@ -69,7 +76,7 @@ public class FlinkTableFactory extends AbstractFlinkTableFactory {
                 Path tablePath = CoreOptions.path(table.getOptions());
                 String branch = CoreOptions.branch(table.getOptions());
                 SchemaManager schemaManager =
-                        new SchemaManager(
+                        new FileSystemSchemaManager(
                                 FileIO.get(tablePath, createCatalogContext(context)),
                                 tablePath,
                                 branch);

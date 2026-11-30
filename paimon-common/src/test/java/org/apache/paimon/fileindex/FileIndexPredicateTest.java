@@ -36,8 +36,6 @@ import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
-import java.util.Map;
 import java.util.Set;
 
 import static org.apache.paimon.fileindex.FileIndexResult.REMAIN;
@@ -67,17 +65,43 @@ public class FileIndexPredicateTest {
                 new BloomFilterFileIndex(DataTypes.DOUBLE(), new Options()).createWriter();
         indexWriter.writeRecord(Double.NaN);
 
-        Map<String, Map<String, byte[]>> indexes = new HashMap<>();
-        indexes.computeIfAbsent("d", column -> new HashMap<>())
-                .put(BLOOM_FILTER, indexWriter.serializedBytes());
-
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        try (FileIndexFormat.Writer writer = FileIndexFormat.createWriter(baos)) {
-            writer.writeColumnIndexes(indexes);
+        try (FileIndexFormat.Writer writer = FileIndexFormat.createWriter(baos, 1)) {
+            writer.writeIndex("d", BLOOM_FILTER, indexWriter::writeTo);
+            writer.finish();
         }
 
         try (FileIndexPredicate predicate = new FileIndexPredicate(baos.toByteArray(), rowType)) {
             assertThat(predicate.evaluate(new PredicateBuilder(rowType).isNaN(0))).isSameAs(REMAIN);
+        }
+    }
+
+    @Test
+    public void testBoundingBoxAlongsideAnotherColumnsBloomFilter() throws Exception {
+        RowType rowType =
+                RowType.builder()
+                        .field("id", DataTypes.INT())
+                        .field("geom", DataTypes.GEOMETRY())
+                        .build();
+        FileIndexWriter indexWriter =
+                new BloomFilterFileIndex(DataTypes.INT(), new Options()).createWriter();
+        indexWriter.writeRecord(7);
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (FileIndexFormat.Writer writer = FileIndexFormat.createWriter(bytes, 1)) {
+            writer.writeIndex("id", BLOOM_FILTER, indexWriter::writeTo);
+            writer.finish();
+        }
+
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        Predicate bbox = builder.bboxIntersects(1, 0, 0, 1, 1);
+        try (FileIndexPredicate index = new FileIndexPredicate(bytes.toByteArray(), rowType)) {
+            assertThat(index.evaluate(bbox)).isSameAs(REMAIN);
+            assertThat(index.evaluate(PredicateBuilder.and(builder.equal(0, 7), bbox)).remain())
+                    .isTrue();
+            assertThat(index.evaluate(PredicateBuilder.and(builder.equal(0, 8), bbox)).remain())
+                    .isFalse();
+            assertThat(index.evaluate(PredicateBuilder.or(builder.equal(0, 8), bbox)).remain())
+                    .isTrue();
         }
     }
 
@@ -91,9 +115,9 @@ public class FileIndexPredicateTest {
 
     private static FileIndexPredicate emptyFileIndexPredicate() throws Exception {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        FileIndexFormat.Writer writer = FileIndexFormat.createWriter(baos);
-        writer.writeColumnIndexes(new HashMap<String, java.util.Map<String, byte[]>>());
-        writer.close();
+        try (FileIndexFormat.Writer writer = FileIndexFormat.createWriter(baos, 1)) {
+            writer.finish();
+        }
         return new FileIndexPredicate(baos.toByteArray(), RowType.builder().build());
     }
 

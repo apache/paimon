@@ -79,15 +79,25 @@ class DataSplit(Split):
         bucket: int,
         raw_convertible: bool = False,
         data_deletion_files: Optional[List[DeletionFile]] = None,
-        snapshot_id: Optional[int] = None
+        snapshot_id: Optional[int] = None,
+        is_streaming: bool = False,
+        bucket_path: Optional[str] = None,
+        total_buckets: Optional[int] = None,
     ):
         self._files = files
         self._partition = partition
         self._bucket = bucket
         self.raw_convertible = raw_convertible
         self.data_deletion_files = data_deletion_files
-        # Scanned snapshot; None unless populated (e.g. by the native planner).
+        # Scanned snapshot, supplied by planners so this split can be
+        # serialized independently from its enclosing Plan.
         self.snapshot_id = snapshot_id
+        self.is_streaming = is_streaming
+        # Retained when decoding SplitSerializer v1 so a cross-language
+        # decode/encode round-trip does not lose wire metadata. Python-planned
+        # splits normally leave these unset and derive paths from DataFileMeta.
+        self.bucket_path = bucket_path
+        self.total_buckets = total_buckets
 
     @property
     def files(self) -> List[DataFileMeta]:
@@ -125,7 +135,10 @@ class DataSplit(Split):
             bucket=self._bucket,
             raw_convertible=self.raw_convertible,
             data_deletion_files=filtered_data_deletion_files,
-            snapshot_id=self.snapshot_id
+            snapshot_id=self.snapshot_id,
+            is_streaming=self.is_streaming,
+            bucket_path=self.bucket_path,
+            total_buckets=self.total_buckets,
         )
 
     @property
@@ -194,23 +207,27 @@ class DataSplit(Split):
                     return False
         return True
 
+    @staticmethod
+    def row_count_before_deletions(files: List[DataFileMeta]) -> int:
+        """Count rows on disk, counting overlapping column files only once."""
+        ranges = []
+        for file in files:
+            if file.row_count == 0:
+                continue
+            row_range = file.row_id_range()
+            if row_range is None:
+                return sum(f.row_count for f in files)
+            ranges.append(row_range)
+        return sum(r.count() for r in Range.sort_and_merge_overlap(ranges))
+
     def _data_evolution_merged_row_count(self) -> int:
         if not self._files:
             return 0
-        
-        file_ranges = []
-        for file in self._files:
-            file_ranges.append(file.row_id_range())
-        
-        if not file_ranges:
-            return 0
-
-        ranges = Range.sort_and_merge_overlap(file_ranges, True, True)
-        row_count = sum([r.count() for r in ranges])
+        row_count = self.row_count_before_deletions(self._files)
         if self.data_deletion_files is not None:
             row_count -= sum(
                 deletion_file.cardinality
                 for deletion_file in self.data_deletion_files
-                if deletion_file is not None
+                if deletion_file is not None and deletion_file.cardinality is not None
             )
         return row_count

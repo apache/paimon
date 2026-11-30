@@ -21,12 +21,93 @@ from unittest import mock
 
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
+from pypaimon.common.options.core_options import ChangelogProducer
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+from pypaimon.execution.python.write.table_update_by_row_id import (
+    PythonTableUpdateByRowId as TableUpdateByRowId,
+)
+from pypaimon.execution.python.write.table_update_by_row_id import (
+    _RowIdUpdateFileWriter,
+)
+from pypaimon.execution.python.write.writer.single_file_writer import SingleFileWriter
 
 
 class TableUpdateByRowIdChunkedTest(unittest.TestCase):
+
+    def test_write_normalization_accepts_legacy_record_batch_interface(self):
+        from pypaimon.schema.data_types import AtomicType, DataField
+
+        batch = pa.record_batch([pa.array([1, 2], type=pa.int32())], names=['payload'])
+
+        class LegacyRecordBatch:
+            # Arrow 6 exposes names through schema, not column_names.
+            schema = batch.schema
+            columns = batch.columns
+
+        updater = self._updater()
+        updater.table = mock.Mock(field_dict={'payload': DataField(0, 'payload', AtomicType('INT'))})
+        normalized = updater._normalize_write_data(LegacyRecordBatch())
+        self.assertEqual(normalized.schema, batch.schema)
+        self.assertEqual(normalized.columns[0].to_pylist(), [1, 2])
+
+    def test_streaming_overlay_rejects_sidecar_before_output(self):
+        table = mock.Mock()
+        table.is_primary_key_table = False
+        table.fields = []
+        options = table.options
+        options.file_format.return_value = 'parquet'
+        options.variant_shredding_schema.return_value = None
+        options.data_evolution_row_sidecar_enabled.return_value = False
+        options.with_vector_format.return_value = False
+        options.changelog_producer.return_value = ChangelogProducer.NONE
+        self.assertTrue(_RowIdUpdateFileWriter.supports_table(table))
+
+        options.data_evolution_row_sidecar_enabled.return_value = True
+        with self.assertRaisesRegex(ValueError, 'requires plain Parquet'):
+            _RowIdUpdateFileWriter(table, (), ['id'])
+        table.file_io.new_output_stream.assert_not_called()
+
+    def test_streaming_overlay_rejects_shared_shredding_before_output(self):
+        table = mock.Mock()
+        table.is_primary_key_table = False
+        field = mock.Mock()
+        field.name = 'metrics'
+        table.fields = [field]
+        options = table.options
+        options.file_format.return_value = 'parquet'
+        options.variant_shredding_schema.return_value = None
+        options.data_evolution_row_sidecar_enabled.return_value = False
+        options.with_vector_format.return_value = False
+        options.changelog_producer.return_value = ChangelogProducer.NONE
+        options.map_storage_layout.return_value = 'shared-shredding'
+
+        with self.assertRaisesRegex(ValueError, 'requires plain Parquet'):
+            _RowIdUpdateFileWriter(table, (), ['metrics'])
+        table.file_io.new_output_stream.assert_not_called()
+
+    def test_single_file_writer_rejects_other_formats_before_open(self):
+        file_io = mock.Mock()
+        with self.assertRaisesRegex(NotImplementedError, 'only supports Parquet'):
+            SingleFileWriter(file_io, 'unused.orc', pa.schema([]), 'orc',
+                             'zstd', 1, [], mock.Mock())
+        file_io.new_output_stream.assert_not_called()
+
+    def test_single_file_writer_failed_open_only_deletes_owned_file(self):
+        file_io = mock.Mock()
+        file_io.new_output_stream.side_effect = FileExistsError('already exists')
+        with self.assertRaises(FileExistsError):
+            SingleFileWriter(file_io, 'existing.parquet', pa.schema([]), 'parquet',
+                             'zstd', 1, [], mock.Mock())
+        file_io.delete_quietly.assert_not_called()
+
+        file_io.new_output_stream.side_effect = None
+        with mock.patch.object(pq, 'ParquetWriter', side_effect=OSError('failed to open')):
+            with self.assertRaisesRegex(OSError, 'failed to open'):
+                SingleFileWriter(file_io, 'new.parquet', pa.schema([]), 'parquet',
+                                 'zstd', 1, [], mock.Mock())
+        file_io.delete_quietly.assert_called_once_with('new.parquet')
 
     @staticmethod
     def _updater():
@@ -104,6 +185,92 @@ class TableUpdateByRowIdChunkedTest(unittest.TestCase):
         with self.assertRaisesRegex(IndexError, "outside column range"):
             self._updater()._merge_update_with_original(
                 original, updates, ["payload"], first_row_id=0)
+
+    def test_streaming_update_rejects_non_contiguous_original_row_ids(self):
+        updates = pa.table({
+            SpecialFields.ROW_ID.name: pa.array([0], type=pa.int64()),
+            "payload": pa.array([3]),
+        })
+
+        for row_ids in ([0, 2], [0, 2, 1]):
+            with self.subTest(row_ids=row_ids):
+                batch = pa.RecordBatch.from_pydict({
+                    SpecialFields.ROW_ID.name:
+                        pa.array(row_ids, type=pa.int64()),
+                    "payload": pa.array(row_ids),
+                })
+                managed_reader = mock.MagicMock()
+                managed_reader.__enter__.return_value = iter([batch])
+                table_read = mock.Mock()
+                table_read._to_managed_arrow_batch_reader.return_value = (
+                    managed_reader)
+                updater = self._updater()
+                updater._original_file_read = mock.Mock(
+                    return_value=(table_read, mock.sentinel.split))
+
+                with self.assertRaisesRegex(
+                        ValueError, "not contiguous at row ID 0"):
+                    list(updater._merged_batches(0, updates, ["payload"]))
+
+    def test_streaming_update_closes_source_when_validation_or_writing_fails(self):
+        for validation_failure in (False, True):
+            with self.subTest(validation_failure=validation_failure):
+                closed = []
+                batch = pa.record_batch([pa.array([1])], names=['payload'])
+
+                def source():
+                    try:
+                        yield batch
+                    finally:
+                        closed.append(True)
+
+                def write(batches):
+                    next(batches)
+                    raise IOError('write failed')
+
+                updater = self._updater()
+                updater.table = mock.sentinel.table
+                updater._merged_batches = mock.Mock(return_value=source())
+                updater._normalize_write_data = mock.Mock(
+                    side_effect=ValueError('validation failed') if validation_failure else None,
+                    return_value=batch)
+                writer = mock.Mock()
+                writer.write_batches.side_effect = write
+                caught = []
+                with mock.patch('pypaimon.execution.python.write.table_update_by_row_id._RowIdUpdateFileWriter',
+                                return_value=writer):
+                    try:
+                        updater._write_group_streaming(mock.Mock(values=[]), 0, mock.sentinel.data, ['payload'])
+                    except (ValueError, IOError) as error:
+                        # Retain the traceback: cleanup must happen immediately,
+                        # without waiting for exception frames to be collected.
+                        caught.append(error)
+                self.assertEqual(len(caught), 1)
+                self.assertEqual(str(caught[0]), 'validation failed' if validation_failure else 'write failed')
+                self.assertEqual(closed, [True])
+                writer.abort.assert_called_once_with()
+                writer.close.assert_called_once_with()
+
+    def test_streaming_update_rejects_row_ids_before_original_group(self):
+        updates = pa.table({
+            SpecialFields.ROW_ID.name: pa.array([9], type=pa.int64()),
+            "payload": pa.array([3]),
+        })
+        batch = pa.RecordBatch.from_pydict({
+            SpecialFields.ROW_ID.name: pa.array([10, 11], type=pa.int64()),
+            "payload": pa.array([1, 2]),
+        })
+        managed_reader = mock.MagicMock()
+        managed_reader.__enter__.return_value = iter([batch])
+        table_read = mock.Mock()
+        table_read._to_managed_arrow_batch_reader.return_value = managed_reader
+        updater = self._updater()
+        updater._original_file_read = mock.Mock(
+            return_value=(table_read, mock.sentinel.split))
+
+        with self.assertRaisesRegex(
+                ValueError, "precede the original file group"):
+            list(updater._merged_batches(10, updates, ["payload"]))
 
     def test_total_offsets_over_int32_remain_in_separate_chunks(self):
         child_length = 1_100_000_000

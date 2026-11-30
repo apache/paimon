@@ -34,6 +34,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -91,14 +92,18 @@ class SortedIndexFileMetaTest {
     }
 
     @Test
-    void testLegacyOnlyNulls() {
+    void testLegacyAmbiguousNullBounds() {
         SortedIndexFileMeta meta =
                 SortedIndexFileMeta.deserialize(legacyMetaBytes(new byte[0], new byte[0], true));
 
         assertThat(meta.getFirstKey()).isNull();
         assertThat(meta.getLastKey()).isNull();
         assertThat(meta.hasNulls()).isTrue();
-        assertThat(meta.onlyNulls()).isTrue();
+        assertThat(meta.onlyNulls()).isFalse();
+        assertThat(meta.hasAmbiguousNullBounds()).isTrue();
+        assertThat(meta.serialize())
+                .containsExactly(legacyMetaBytes(new byte[0], new byte[0], true));
+        assertThat(roundTrip(meta).hasAmbiguousNullBounds()).isTrue();
     }
 
     @Test
@@ -144,21 +149,24 @@ class SortedIndexFileMetaTest {
         GlobalIndexFileWriter fileWriter =
                 new GlobalIndexFileWriter() {
                     @Override
-                    public String newFileName(String prefix) {
-                        return "test-btree-" + prefix;
+                    public String newFilePath(String prefix) {
+                        return new Path(new Path(tempPath.toUri()), "test-btree-" + prefix)
+                                .toString();
                     }
 
                     @Override
-                    public PositionOutputStream newOutputStream(String fileName)
+                    public PositionOutputStream newOutputStream(String filePath)
                             throws IOException {
-                        return fileIO.newOutputStream(
-                                new Path(new Path(tempPath.toUri()), fileName), true);
+                        return fileIO.newOutputStream(new Path(filePath), true);
                     }
                 };
         GlobalIndexSingleColumnWriter indexWriter =
                 new BTreeGlobalIndexer(
-                                new DataField(
-                                        1, "testField", new VarCharType(VarCharType.MAX_LENGTH)),
+                                Collections.singletonList(
+                                        new DataField(
+                                                1,
+                                                "testField",
+                                                new VarCharType(VarCharType.MAX_LENGTH))),
                                 new Options())
                         .createWriter(fileWriter);
         for (int index = 0; index < keys.length; index++) {

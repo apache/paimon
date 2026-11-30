@@ -25,16 +25,38 @@ specific language governing permissions and limitations
 under the License.
 -->
 
-# File index
+# File Index
 
-Define `file-index.${index_type}.columns`, Paimon will create its corresponding index file for each file. If the index
-file is too small, it will be stored directly in the manifest, or in the directory of the data file. Each data file
-corresponds to an index file, which has a separate file definition and can contain different types of indexes with
-multiple columns.
+Configure `file-index.${index_type}.columns` to build indexes for selected columns in each data
+file. A file index can contain multiple index types and columns. Small indexes can be embedded
+in the manifest; larger indexes are stored alongside the data file.
+
+This page describes the binary layout. For query-planning guidance, see
+[Query Performance](../../primary-key-table/query-performance). For dynamic bucket indexes and
+deletion vectors, see [Table Index](./tableindex).
+
+| Encoding | Section |
+| --- | --- |
+| File index container | [Index File](#index-file) |
+| Bloom filter | [BloomFilter](#index-bloomfilter) |
+| Bitmap | [Bitmap](#index-bitmap) |
+| Range bitmap | [Range Bitmap](#index-range-bitmap) |
+| Bit-slice bitmap | [Bit-Slice Index Bitmap](#index-bit-slice-index-bitmap) |
+
+By default, reading an unregistered non-empty index type fails. Set
+`file-index.read.ignore-unknown-type` to `true` to skip unregistered index types and log a warning.
+Skipped indexes do not filter any rows; registered indexes and query predicates still apply.
+This option does not suppress errors from registered index implementations.
 
 ## Index File
 
-File index file format. Put all column and offset in the header.
+The container version is selected by `file-index.format.version` (default: `1`). Readers support
+both versions. Enable version `2` after upgrading the readers of the table. The container
+version is independent of each index type's payload version.
+
+### V1
+
+V1 puts the index entries in the header before the payloads.
 
 <pre>
  ______________________________________    _____________________
@@ -83,6 +105,65 @@ redundant length:                 4 bytes int (for compatibility with later vers
 redundant bytes:                  var bytes (for compatibility with later version, in this version, is empty)
 BODY:                             column index bytes + column index bytes + column index bytes + .......
 </pre>
+
+### V2
+
+V2 writes the payloads first, followed by the footer containing the index entries and a fixed
+12-byte trailer.
+All integers are signed and big-endian; strings use Java `writeUTF` encoding.
+
+<pre>
+ ______________________________________    _____________________
+|     magic    |        version        |          PREFIX
+|--------------------------------------|    ---------------------
+|                BODY                  |
+|                BODY                  |           BODY
+|                BODY                  |
+|--------------------------------------|    ---------------------
+|            column number             |
+|--------------------------------------|
+|   column 1        |  index number    |
+|--------------------------------------|
+|  index name 1 | start pos | length   |
+|--------------------------------------|
+|  index name 2 | start pos | length   |
+|--------------------------------------|
+|   column 2        |  index number    |
+|--------------------------------------|
+|  index name 1 | start pos | length   |
+|--------------------------------------|
+|  index name 2 | start pos | length   |
+|--------------------------------------|
+|                 ...                  |          FOOTER
+|--------------------------------------|
+|                 ...                  |
+|--------------------------------------|    ---------------------
+| footer length |      tail magic      |          TRAILER
+|______________________________________|    _____________________
+
+magic:                            8 bytes long, value is 1493475289347502L, BIG_ENDIAN
+version:                          4 bytes int, BIG_ENDIAN
+BODY:                             column index bytes + column index bytes + .......
+column number:                    4 bytes int, BIG_ENDIAN
+column x name:                    var bytes, Java modified-utf-8
+index number:                     4 bytes int (how many column items below), BIG_ENDIAN
+index name x:                     var bytes, Java modified-utf-8
+start pos:                        8 bytes long, BIG_ENDIAN
+length:                           8 bytes long, BIG_ENDIAN
+footer length:                    4 bytes int, BIG_ENDIAN
+tail magic:                       8 bytes long, value is PAFIDX02
+</pre>
+
+`start pos` is relative to the container start. For a container of length `F`, the footer starts at
+`F - 12 - footer length`.
+`FileIndexFormat.createReader` receives the container length so it can locate the trailer and
+footer.
+
+V2 supports a container larger than 2 GiB by storing payload positions and lengths as 64-bit
+values. Payloads are written through `FileIndexWriter.writeTo(OutputStream)`; existing byte-array
+writers use its default implementation. `FileIndexer.createReader` receives both the start position
+and length as 64-bit values. Index implementations that load a payload into a `byte[]`, such as
+Bloom filter, may reject lengths greater than `Integer.MAX_VALUE`.
 
 ## Index: BloomFilter 
 
@@ -174,8 +255,7 @@ index block format:
 +-------------------------------------------------+
 
 value x:                       var bytes for any data type (as bitmap identifier)
-offset:                        4 bytes int (when it is negative, it represents that there is only one value
-                                 and its position is the inverse of the negative value)
+offset:                        4 bytes int; a negative offset encodes a single row position as -offset - 1
 length:                        4 bytes int
   
 </pre>
@@ -220,8 +300,7 @@ Bitmap file index format (V1)
 +-------------------------------------------------+-----------------
 *
 value x:                       var bytes for any data type (as bitmap identifier)
-offset:                        4 bytes int (when it is negative, it represents that there is only one value
-                                 and its position is the inverse of the negative value)
+offset:                        4 bytes int; a negative offset encodes a single row position as -offset - 1
 </pre>
 
 </TabItem>
@@ -230,8 +309,8 @@ offset:                        4 bytes int (when it is negative, it represents t
 
 Integers are all BIG_ENDIAN.
 
-Bitmap only support the following data type: TinyIntType, SmallIntType, IntType, BigIntType, DateType, TimeType,
-LocalZonedTimestampType, TimestampType, CharType, VarCharType, StringType, BooleanType.
+Bitmap supports boolean, integer, floating-point, character-string, date, time, and timestamp
+types, including local-zoned timestamps. `STRING` uses the `VarCharType` representation.
 
 ## Index: Range Bitmap
 
@@ -246,7 +325,8 @@ Shortcoming:
 
 Options:
 * `file-index.range-bitmap.columns`: specify the columns that need range-bitmap index.
-* `file-index.range-bitmap.<column_name>.chunk-size`: to config the chunk size, default value is 16kb.
+* `file-index.range-bitmap.<column_name>.chunk-size`: dictionary chunk size. The default is `16kb`
+  for most supported types; `BooleanType`, `TinyIntType`, and `SmallIntType` default to `0b`.
 
 Table supports using range-bitmap file index to optimize the `EQUALS`, `RANGE`, `AND/OR` and `TOPN` predicate. The bitmap and range-bitmap file index result will be merged and pushed down to the DataFile for filtering rowgroups and pages.
 
@@ -297,9 +377,9 @@ Range Bitmap file index format (V1)
 +-------------------------------------------------+
 | cardinality (4 bytes int)                       |       HEAD
 +-------------------------------------------------+
-| min value                                       |
+| min value (only when cardinality > 0)           |
 +-------------------------------------------------+
-| max value                                       |
+| max value (only when cardinality > 0)           |
 +-------------------------------------------------+
 | dictionary length (4 bytes int)                 |
 +-------------------------------------------------+-----------------
@@ -337,7 +417,7 @@ Bit-slice index bitmap format (V1)
 +-------------------------------------------------+
 | version (1 byte)                                |
 +-------------------------------------------------+
-| slices size (4 bytes int)                       |       HEAD
+| slices size (1 byte)                           |       HEAD
 +-------------------------------------------------+    
 | existence bitmap length (4 bytes int)           |       
 +-------------------------------------------------+
@@ -357,7 +437,16 @@ Bit-slice index bitmap format (V1)
 +-------------------------------------------------+-----------------
 </pre>
 
-RangeBitmap only support the following data type: TinyIntType, SmallIntType, IntType, BigIntType, DateType, TimeType, LocalZonedTimestampType, TimestampType, CharType, VarCharType, StringType, BooleanType, DoubleType, FloatType.
+RangeBitmap supports the following logical types:
+
+| Type family | Supported types and limits |
+| --- | --- |
+| Boolean and integers | BOOLEAN, TINYINT, SMALLINT, INT, BIGINT |
+| Floating point | FLOAT, DOUBLE |
+| Decimal | DECIMAL with precision at most 18 |
+| Character strings | CHAR, VARCHAR, STRING |
+| Date and time | DATE, TIME |
+| Timestamps | TIMESTAMP and local-zoned TIMESTAMP with precision at most 6 |
 
 ## Index: Bit-Slice Index Bitmap
 
@@ -414,5 +503,6 @@ BSI serialized format (V1)
 +-------------------------------------------------+
 </pre>
 
-BSI only support the following data type: TinyIntType, SmallIntType, IntType, BigIntType, DateType, LocalZonedTimestamp,
-TimestampType, DecimalType.
+Legacy BSI supports integer, date, time, timestamp (including local-zoned timestamp), and decimal
+types. A decimal's unscaled value must fit in a signed 64-bit integer. Use
+[Range Bitmap](#index-range-bitmap) for new indexes.

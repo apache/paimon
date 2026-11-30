@@ -16,90 +16,92 @@
 # limitations under the License.
 ################################################################################
 
-import re
-from typing import Mapping, Set
+
+"""Public MERGE condition helpers delegate to the shared Arrow utilities."""
+
+from typing import Mapping, Optional, Set
 
 import pyarrow as pa
 
-
-_COL_REF_PATTERN = re.compile(r'\b([st])\.(\w+)\b')
+from pypaimon.common.predicate import Predicate
 
 
 def _load_datafusion():
-    try:
-        import datafusion
-        return datafusion
-    except ImportError:
-        raise ImportError(
-            "merge_into condition expressions require the PyPaimon SQL "
-            "extra, which provides DataFusion support. Install it with: "
-            "pip install pypaimon[sql]"
-        )
-
-
-_STRING_LITERAL = re.compile(r"'(?:[^']|'')*'")
+    from pypaimon.write.merge_condition import _load_datafusion as execute
+    return execute()
 
 
 def _strip_string_literals(condition: str) -> str:
-    return _STRING_LITERAL.sub('', condition)
+    from pypaimon.write.merge_condition import _strip_string_literals as execute
+    return execute(condition)
 
 
 def rewrite_condition(condition: str) -> str:
-    parts, last = [], 0
-    for m in _STRING_LITERAL.finditer(condition):
-        parts.append(_COL_REF_PATTERN.sub(r'"\1.\2"', condition[last:m.start()]))
-        parts.append(m.group())
-        last = m.end()
-    parts.append(_COL_REF_PATTERN.sub(r'"\1.\2"', condition[last:]))
-    return ''.join(parts)
+    from pypaimon.write.merge_condition import rewrite_condition as execute
+    return execute(condition)
 
 
 def remap_source_on_keys(
     rewritten: str, on_map: Mapping[str, str],
 ) -> str:
-    for s_col, t_col in on_map.items():
-        old, new = f'"s.{s_col}"', f'"t.{t_col}"'
-        parts, last = [], 0
-        for m in _STRING_LITERAL.finditer(rewritten):
-            parts.append(rewritten[last:m.start()].replace(old, new))
-            parts.append(m.group())
-            last = m.end()
-        parts.append(rewritten[last:].replace(old, new))
-        rewritten = ''.join(parts)
-    return rewritten
+    from pypaimon.write.merge_condition import remap_source_on_keys as execute
+    return execute(rewritten, on_map)
 
 
 def filter_batch(
     batch: pa.Table, condition: str, _pre_rewritten: bool = False,
 ) -> pa.Table:
-    if batch.num_rows == 0:
-        return batch
-    datafusion = _load_datafusion()
-    rewritten = condition if _pre_rewritten else rewrite_condition(condition)
-    ctx = datafusion.SessionContext()
-    ctx.register_record_batches("_batch", [batch.to_batches()])
-    result = ctx.sql(
-        f'SELECT * FROM _batch WHERE {rewritten}'
-    )
-    return result.to_arrow_table()
+    from pypaimon.write.merge_condition import filter_batch as execute
+    return execute(batch, condition, _pre_rewritten)
 
 
 def apply_condition(
     batch: pa.Table, rewritten: str, empty_schema: pa.Schema,
 ) -> pa.Table:
-    batch = filter_batch(batch, rewritten, _pre_rewritten=True)
-    if batch.num_rows == 0:
-        return empty_schema.empty_table()
-    return batch
+    from pypaimon.write.merge_condition import apply_condition as execute
+    return execute(batch, rewritten, empty_schema)
 
 
 def extract_columns(condition: str) -> Set[str]:
-    stripped = _strip_string_literals(condition)
-    return {f"{m.group(1)}.{m.group(2)}"
-            for m in _COL_REF_PATTERN.finditer(stripped)}
+    from pypaimon.write.merge_condition import extract_columns as execute
+    return execute(condition)
 
 
 def extract_target_columns(condition: str) -> Set[str]:
-    stripped = _strip_string_literals(condition)
-    return {m.group(2) for m in _COL_REF_PATTERN.finditer(stripped)
-            if m.group(1) == "t"}
+    from pypaimon.write.merge_condition import extract_target_columns as execute
+    return execute(condition)
+
+
+def try_parse_self_merge_predicate(condition, fields) -> Optional[Predicate]:
+    from pypaimon.write.merge_condition import try_parse_self_merge_predicate as execute
+    return execute(condition, fields)
+
+
+def _parse_self_merge_expression(condition, fields):
+    from pypaimon.write.merge_condition import _parse_self_merge_expression as execute
+    return execute(condition, fields)
+
+
+def _to_paimon_predicate(expression, builder, fields_by_name):
+    from pypaimon.write.merge_condition import _to_paimon_predicate as execute
+    return execute(expression, builder, fields_by_name)
+
+
+def _comparison_predicate(node, builder, fields_by_name):
+    from pypaimon.write.merge_condition import _comparison_predicate as execute
+    return execute(node, builder, fields_by_name)
+
+
+def _datafusion_field(expression, fields_by_name):
+    from pypaimon.write.merge_condition import _datafusion_field as execute
+    return execute(expression, fields_by_name)
+
+
+def _datafusion_literal(expression):
+    from pypaimon.write.merge_condition import _datafusion_literal as execute
+    return execute(expression)
+
+
+def _safe_literals(field, literals) -> bool:
+    from pypaimon.write.merge_condition import _safe_literals as execute
+    return execute(field, literals)

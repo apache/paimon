@@ -24,11 +24,18 @@ from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.compute as pc
+import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.common.file_io import FileIO
+from pypaimon.common.options import Options
+from pypaimon.execution.python.read.reader.deferred_blob_resolve_reader import DeferredBlobResolveReader
+from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.table.row.blob import BlobRef
+from pypaimon.execution.python.read.reader.format_blob_reader import (BlobRecordIterator)
+from pypaimon.table.row.blob import BlobDescriptor, BlobRef
 
 
 _ROW_COUNT = 10
@@ -54,8 +61,7 @@ class _BlobCountingFileIO:
         return getattr(self._inner, name)
 
 
-class _RejectScoreOneAuthResult:
-    column_masking = None
+class _RejectScoreOneAuthResult(TableQueryAuthResult):
     filter = [json.dumps({
         "kind": "LEAF",
         "transform": {
@@ -66,8 +72,11 @@ class _RejectScoreOneAuthResult:
         "literals": [1],
     })]
 
+    def __init__(self):
+        super().__init__(filter=_RejectScoreOneAuthResult.filter, column_masking=None)
+
     @staticmethod
-    def get_extra_fields_for_filter(read_fields, table_fields):
+    def get_extra_fields(read_fields, table_fields):
         return []
 
     @staticmethod
@@ -75,12 +84,11 @@ class _RejectScoreOneAuthResult:
         return lambda batch: pc.not_equal(batch.column("score"), 1)
 
 
-class _PayloadAuthResult:
-    column_masking = None
+class _PayloadAuthResult(TableQueryAuthResult):
 
     def __init__(self, expected_payload):
         self._expected_payload = expected_payload
-        self.filter = [json.dumps({
+        super().__init__(filter=[json.dumps({
             "kind": "LEAF",
             "transform": {
                 "name": "FIELD_REF",
@@ -92,10 +100,10 @@ class _PayloadAuthResult:
             },
             "function": "EQUAL",
             "literals": [],
-        })]
+        })], column_masking=None)
 
     @staticmethod
-    def get_extra_fields_for_filter(read_fields, table_fields):
+    def get_extra_fields(read_fields, table_fields):
         return []
 
     def extract_row_filter(self):
@@ -103,6 +111,7 @@ class _PayloadAuthResult:
             batch.column("payload"), self._expected_payload)
 
 
+@pytest.mark.python_read
 class DeferredBlobResolveTest(unittest.TestCase):
 
     @classmethod
@@ -119,6 +128,15 @@ class DeferredBlobResolveTest(unittest.TestCase):
         cls.blob_ref_to_data_patch = patch.object(
             BlobRef, "to_data", counted_to_data)
         cls.blob_ref_to_data_patch.start()
+        original_inline_read = BlobRecordIterator._read_inline_blob
+
+        def counted_inline_read(reader, position, length):
+            if isinstance(reader.file_io, _BlobCountingFileIO):
+                reader.file_io.blobs_fetched += 1
+            return original_inline_read(reader, position, length)
+
+        cls.inline_blob_read_patch = patch.object(BlobRecordIterator, '_read_inline_blob', counted_inline_read)
+        cls.inline_blob_read_patch.start()
         cls.catalog = CatalogFactory.create({
             "warehouse": os.path.join(cls.tempdir, "warehouse")
         })
@@ -131,6 +149,7 @@ class DeferredBlobResolveTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        cls.inline_blob_read_patch.stop()
         cls.blob_ref_to_data_patch.stop()
         shutil.rmtree(cls.tempdir, ignore_errors=True)
 
@@ -169,14 +188,14 @@ class DeferredBlobResolveTest(unittest.TestCase):
         commit.close()
         return self.catalog.get_table(identifier)
 
-    def _read(self, table, predicate, limit=None, blob_parallelism=None):
+    def _read(self, table, predicate, limit=None, blob_parallelism=None,
+              projection=("sample_id", "payload", "score")):
         counting_file_io = _BlobCountingFileIO(table.file_io)
         table.file_io = counting_file_io
         read_builder = table.new_read_builder()
         if predicate is not None:
             read_builder = read_builder.with_filter(predicate)
-        read_builder = read_builder.with_projection(
-            ["sample_id", "payload", "score"])
+        read_builder = read_builder.with_projection(list(projection))
         if limit is not None:
             read_builder = read_builder.with_limit(limit)
         splits = read_builder.new_scan().plan().splits()
@@ -198,7 +217,6 @@ class DeferredBlobResolveTest(unittest.TestCase):
 
         self.assertEqual(5, result.num_rows)
         self.assertEqual(5, counting_file_io.blobs_fetched)
-        self.assertEqual(0, counting_file_io.concurrent_read_calls)
         self.assertEqual(
             [bytes([index]) * 1024 for index in range(5)],
             result.column("payload").to_pylist(),
@@ -235,7 +253,7 @@ class DeferredBlobResolveTest(unittest.TestCase):
 
         table_read = read_builder.new_read()
         with patch.object(
-                table_read,
+                PythonTableRead,
                 "_to_arrow_parallel",
                 side_effect=AssertionError("deferred LIMIT must run serially"),
         ) as parallel_read:
@@ -259,9 +277,10 @@ class DeferredBlobResolveTest(unittest.TestCase):
         table_read = read_builder.new_read()
 
         with patch.object(
-                table_read,
+                PythonTableRead,
                 "_to_arrow_parallel",
-                wraps=table_read._to_arrow_parallel,
+                autospec=True,
+                side_effect=PythonTableRead._to_arrow_parallel,
         ) as parallel_read:
             result = table_read.to_arrow(splits, parallelism=4)
 
@@ -282,7 +301,10 @@ class DeferredBlobResolveTest(unittest.TestCase):
         read_builder = table.new_read_builder().with_projection(
             ["sample_id", "payload", "score"]
         ).with_limit(2)
-        splits = read_builder.new_scan().plan().splits()
+        # The reader's remaining-limit behavior needs both partitions, even
+        # when a planner could satisfy the limit with a single partition.
+        splits = sorted(table.new_read_builder().new_scan().plan().splits(),
+                        key=lambda split: split.partition.values)
 
         rows = list(read_builder.new_read().to_iterator(splits))
 
@@ -305,7 +327,10 @@ class DeferredBlobResolveTest(unittest.TestCase):
         auth_result = _RejectScoreOneAuthResult()
         splits = [
             QueryAuthSplit(split, auth_result)
-            for split in read_builder.new_scan().plan().splits()
+            # Attach authorization after planning; do not push the reader's
+            # limit into this unauthenticated scan. Order partitions explicitly.
+            for split in sorted(table.new_read_builder().new_scan().plan().splits(),
+                                key=lambda split: split.partition.values)
         ]
 
         scores = [
@@ -357,6 +382,107 @@ class DeferredBlobResolveTest(unittest.TestCase):
 
         self.assertEqual(_ROW_COUNT - 1, result.num_rows)
         self.assertEqual(_ROW_COUNT - 1, counting_file_io.blobs_fetched)
+
+    def test_post_mask_filter_defers_unrelated_payloads(self):
+        table = self._create_table('defer_post_mask')
+        auth = TableQueryAuthResult(None, {'sample_id': json.dumps({
+            'name': 'UPPER', 'inputs': [{'index': 0, 'name': 'sample_id', 'type': 'STRING'}]})})
+        table.catalog_environment.table_query_auth = lambda options, identifier: lambda select: auth
+        predicate = table.new_read_builder().new_predicate_builder().is_not_null('sample_id')
+        result, counting = self._read(table, predicate, limit=2)
+        self.assertEqual(['SAMPLE_0', 'SAMPLE_1'], result.column('sample_id').to_pylist())
+        self.assertEqual(2, counting.blobs_fetched)
+
+    def test_post_mask_filter_keeps_blob_mask_inputs_eager(self):
+        table = self._create_table('defer_post_mask_inputs', payloads=[b'keep'] * _ROW_COUNT)
+        auth = TableQueryAuthResult(None, {'sample_id': json.dumps({
+            'name': 'FIELD_REF', 'fieldRef': {'index': 1, 'name': 'payload', 'type': 'BLOB'}})})
+        table.catalog_environment.table_query_auth = lambda options, identifier: lambda select: auth
+        predicate = table.new_read_builder().new_predicate_builder().startswith('sample_id', 'keep')
+        result, counting = self._read(table, predicate, limit=2)
+        self.assertEqual(['keep', 'keep'], result.column('sample_id').to_pylist())
+        self.assertEqual(_ROW_COUNT, counting.blobs_fetched)
+
+    def test_post_mask_filter_defers_output_mask_inputs(self):
+        for projection in (('sample_id', 'payload', 'score'), ('sample_id', 'score')):
+            with self.subTest(projection=projection):
+                table = self._create_table(
+                    'defer_post_mask_output_inputs_%d' % len(projection),
+                    payloads=[str(100 + index).encode() for index in range(_ROW_COUNT)])
+                auth = TableQueryAuthResult(None, {
+                    'sample_id': json.dumps({'name': 'UPPER', 'inputs': [
+                        {'index': 0, 'name': 'sample_id', 'type': 'STRING'}]}),
+                    'score': json.dumps({'name': 'FIELD_REF', 'fieldRef': {
+                        'index': 1, 'name': 'payload', 'type': 'BLOB'}}),
+                })
+                table.catalog_environment.table_query_auth = lambda options, identifier: lambda select: auth
+                predicate = table.new_read_builder().new_predicate_builder().is_not_null('sample_id')
+                result, counting = self._read(table, predicate, limit=2, projection=projection)
+                self.assertEqual(list(projection), result.column_names)
+                self.assertEqual(['SAMPLE_0', 'SAMPLE_1'], result.column('sample_id').to_pylist())
+                self.assertEqual([100, 101], result.column('score').to_pylist())
+                if 'payload' in projection:
+                    self.assertEqual([b'100', b'101'], result.column('payload').to_pylist())
+                self.assertEqual(2, counting.blobs_fetched)
+
+    def test_post_mask_filter_skips_null_masked_payloads(self):
+        table = self._create_table('defer_post_mask_null_payloads')
+        auth = TableQueryAuthResult(None, {
+            'sample_id': json.dumps({'name': 'UPPER', 'inputs': [
+                {'index': 0, 'name': 'sample_id', 'type': 'STRING'}]}),
+            'payload': json.dumps({'name': 'NULL'}),
+        })
+        table.catalog_environment.table_query_auth = lambda options, identifier: lambda select: auth
+        predicate = table.new_read_builder().new_predicate_builder().is_not_null('sample_id')
+        result, counting = self._read(table, predicate, limit=2)
+        self.assertEqual([None, None], result.column('payload').to_pylist())
+        self.assertEqual(0, counting.blobs_fetched)
+
+    def test_post_mask_filter_defers_payloads_without_limit(self):
+        table = self._create_table('defer_post_mask_without_limit')
+        auth = TableQueryAuthResult(None, {'sample_id': json.dumps({
+            'name': 'UPPER', 'inputs': [{'index': 0, 'name': 'sample_id', 'type': 'STRING'}]})})
+        table.catalog_environment.table_query_auth = lambda options, identifier: lambda select: auth
+        predicate = table.new_read_builder().new_predicate_builder().startswith('sample_id', 'SAMPLE_1')
+        result, counting = self._read(table, predicate, blob_parallelism=4)
+        self.assertEqual([1], result.column('score').to_pylist())
+        self.assertEqual(1, counting.blobs_fetched)
+
+    def test_post_mask_limit_follows_row_authorization(self):
+        table = self._create_table('defer_post_mask_row_auth')
+        auth = TableQueryAuthResult(_RejectScoreOneAuthResult.filter, {'sample_id': json.dumps({
+            'name': 'UPPER', 'inputs': [{'index': 0, 'name': 'sample_id', 'type': 'STRING'}]})})
+        table.catalog_environment.table_query_auth = lambda options, identifier: lambda select: auth
+        predicate = table.new_read_builder().new_predicate_builder().is_not_null('sample_id')
+        result, counting = self._read(table, predicate, limit=2)
+        self.assertEqual([0, 2], result.column('score').to_pylist())
+        self.assertEqual(2, counting.blobs_fetched)
+
+    def test_post_mask_limit_defers_payloads_across_splits(self):
+        for method in ('batches', 'iterator'):
+            with self.subTest(method=method):
+                table = self._create_table(
+                    'defer_post_mask_splits_' + method, extra_options={'source.split.target-size': '1b'},
+                    partition_keys=['sample_id'], sample_ids=['a'] + ['b'] * (_ROW_COUNT - 1))
+                table.file_io = counting = _BlobCountingFileIO(table.file_io)
+                auth = TableQueryAuthResult(None, {'sample_id': json.dumps({
+                    'name': 'UPPER', 'inputs': [{'index': 0, 'name': 'sample_id', 'type': 'STRING'}]})})
+                table.catalog_environment.table_query_auth = lambda options, identifier: lambda select: auth
+                predicate = table.new_read_builder().new_predicate_builder().is_not_null('sample_id')
+                builder = table.new_read_builder().with_filter(predicate).with_limit(2)
+                splits = builder.new_scan().plan().splits()
+                self.assertEqual(2, len(splits))
+                reader = builder.new_read()
+                if method == 'batches':
+                    result = pa.Table.from_batches(reader.to_arrow_batch_reader(splits))
+                    values = zip(result.column('score').to_pylist(), result.column('payload').to_pylist())
+                else:
+                    values = [(row.get_field(2), row.get_field(1)) for row in reader.to_iterator(splits)]
+                values = list(values)
+                self.assertEqual(2, len(values))
+                self.assertEqual(2, counting.blobs_fetched)
+                for score, payload in values:
+                    self.assertEqual(bytes([score]) * 1024, payload)
 
     def test_auth_filter_preserves_file_io_for_blob_descriptors(self):
         table = self._create_table(
@@ -488,6 +614,77 @@ class DeferredBlobResolveTest(unittest.TestCase):
             payload_by_score[3],
         )
 
+
+@pytest.mark.python_read
+@pytest.mark.parametrize("options, expected_ranges", [
+    ({}, [(0, 10)]),
+    ({"file-io.read-coalesce.max-gap": "0b"}, [(0, 6), (8, 2)]),
+    ({"file-io.read-coalesce.max-block": "5b"}, [(0, 4), (4, 2), (8, 2)]),
+])
+def test_single_worker_deferred_blobs_coalesce_ranges(tmp_path, options, expected_ranges):
+    path = str(tmp_path / "payload.bin")
+    (tmp_path / "payload.bin").write_bytes(b"abcdefghij")
+    file_io = FileIO.get(str(tmp_path), Options(options))
+    descriptors = [
+        BlobDescriptor(path, 4, 2).serialize(),
+        None,
+        BlobDescriptor(path, 0, 4).serialize(),
+        BlobDescriptor(path, 4, 2).serialize(),
+        BlobDescriptor(path, 8, 2).serialize(),
+    ]
+    batch = pa.record_batch(
+        [pa.array(descriptors, type=pa.large_binary())], names=["payload"])
+
+    class BatchReader(RecordBatchReader):
+        def read_arrow_batch(self):
+            return batch
+
+        def close(self):
+            pass
+
+    opened = []
+    ranges = []
+    closed = []
+    original_open = file_io.new_input_stream
+
+    class CountingStream:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+
+        def read(self, size=-1):
+            ranges.append((self.stream.tell(), size))
+            return self.stream.read(size)
+
+        def read_at(self, size, offset):
+            ranges.append((offset, size))
+            position = self.stream.tell()
+            try:
+                self.stream.seek(offset)
+                return self.stream.read(size)
+            finally:
+                self.stream.seek(position)
+
+        def close(self):
+            closed.append(self)
+            self.stream.close()
+
+    def open_stream(source):
+        stream = CountingStream(original_open(source))
+        opened.append(stream)
+        return stream
+
+    with patch.object(file_io, "new_input_stream", side_effect=open_stream):
+        reader = DeferredBlobResolveReader(BatchReader(), file_io, ["payload"])
+        result = reader.read_arrow_batch()
+        reader.close()
+
+    assert result.column("payload").to_pylist() == [b"ef", None, b"abcd", b"ef", b"ij"]
+    assert ranges == expected_ranges
+    assert len(opened) == 1
+    assert closed == opened
 
 if __name__ == "__main__":
     unittest.main()

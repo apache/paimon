@@ -27,7 +27,7 @@ import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.read.reader.format_pyarrow_reader import FormatPyArrowReader
+from pypaimon.execution.python.read.reader.format_pyarrow_reader import (FormatPyArrowReader, _DecodedRowGroupCache)
 from pypaimon.schema.data_types import AtomicType, DataField
 
 
@@ -54,6 +54,8 @@ class _LocalFileIO:
 
 
 def _commit_with_row_groups(table, data):
+    # This fixture injects row groups through the Python FileIO writer below.
+    table = table.copy({"write.native.enabled": "false"})
     original = table.file_io.write_parquet
 
     def patched(path, arrow_table, **kwargs):
@@ -102,10 +104,7 @@ def _rows(schema, count):
 class ToRunsTest(unittest.TestCase):
 
     def test_runs_are_sorted_deduplicated_and_empty_safe(self):
-        from pypaimon.read.reader.format_pyarrow_reader import (
-            _normalize_runs,
-            _to_runs,
-        )
+        from pypaimon.execution.python.read.reader.format_pyarrow_reader import (_normalize_runs, _to_runs)
 
         self.assertEqual(_to_runs([]), [])
         self.assertEqual(_to_runs([1, 2, 3]), [(1, 3)])
@@ -126,9 +125,7 @@ class ToRunsTest(unittest.TestCase):
 class RowIdRangeCursorTest(unittest.TestCase):
 
     def test_generates_offsets_across_batches_and_ranges(self):
-        from pypaimon.read.reader.data_file_batch_reader import (
-            _RowIdRangeCursor,
-        )
+        from pypaimon.execution.python.read.reader.data_file_batch_reader import (_RowIdRangeCursor)
 
         cursor = _RowIdRangeCursor([(10, 12), (100, 102)])
         self.assertEqual(cursor.take(2), [10, 11])
@@ -256,9 +253,7 @@ class ParquetRowRangeTest(unittest.TestCase):
         self.assertEqual(values, [None] * 6)
 
     def test_skips_per_row_python_range_filter(self):
-        from pypaimon.read.reader.row_range_filter_record_reader import (
-            RowIdFilterRecordBatchReader,
-        )
+        from pypaimon.execution.python.read.reader.row_range_filter_record_reader import (RowIdFilterRecordBatchReader)
 
         with mock.patch.object(
                 RowIdFilterRecordBatchReader,
@@ -387,6 +382,55 @@ class ParquetRowRangeTest(unittest.TestCase):
                 for index in requested
             ],
         )
+
+    def test_oversized_row_group_bypasses_decoded_cache(self):
+        path = os.path.join(self.tempdir, "oversized-row-group.parquet")
+        pq.write_table(
+            pa.table({"payload": [b"x" * 256] * 16}),
+            path,
+            row_group_size=16,
+            compression="none",
+        )
+        cache = _DecodedRowGroupCache(1024)
+        small_key = ("small",)
+        list(cache.iter_or_load(
+            small_key,
+            lambda: iter([pa.record_batch({"value": pa.array([1])})]),
+        ))
+        decoded_rows = []
+        original = FormatPyArrowReader._read_parquet_row_group_batches
+
+        def tracked(reader, row_group, columns):
+            for batch in original(reader, row_group, columns):
+                decoded_rows.append(batch.num_rows)
+                yield batch
+
+        with mock.patch.object(
+                FormatPyArrowReader,
+                "_read_parquet_row_group_batches", tracked):
+            reader = FormatPyArrowReader(
+                _LocalFileIO(),
+                "parquet",
+                path,
+                [DataField(0, "payload", AtomicType("BYTES"))],
+                None,
+                batch_size=2,
+                row_ranges=[(0, 0)],
+                row_group_cache=cache,
+            )
+            try:
+                self.assertEqual(
+                    [b"x" * 256],
+                    reader.read_arrow_batch().column(0).to_pylist(),
+                )
+                self.assertEqual(2, sum(decoded_rows))
+                while reader.read_arrow_batch() is not None:
+                    pass
+            finally:
+                reader.close()
+
+        self.assertEqual(16, sum(decoded_rows))
+        self.assertEqual([small_key], list(cache._cache._entries))
 
 
 if __name__ == "__main__":

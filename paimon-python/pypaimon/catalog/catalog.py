@@ -16,13 +16,20 @@
 # under the License.
 
 from abc import ABC, abstractmethod
-from typing import Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
+from pypaimon.api.api_response import GetTagResponse, PagedList, Partition
+from pypaimon.catalog.database import Database
+from pypaimon.catalog.rest.property_change import PropertyChange
+from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.identifier import Identifier
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
+from pypaimon.snapshot.table_snapshot import TableSnapshot
+from pypaimon.table.instant import Instant
+from pypaimon.table.table import Table
 
 
 class Catalog(ABC):
@@ -43,15 +50,16 @@ class Catalog(ABC):
         """List all database names in the catalog."""
 
     @abstractmethod
-    def get_database(self, name: str) -> 'Database':
+    def get_database(self, name: str) -> Database:
         """Get paimon database identified by the given name."""
 
     @abstractmethod
-    def create_database(self, name: str, ignore_if_exists: bool, properties: Optional[dict] = None):
+    def create_database(self, name: str, ignore_if_exists: bool,
+                        properties: Optional[Dict[str, str]] = None) -> None:
         """Create a database with properties."""
 
     @abstractmethod
-    def drop_database(self, name: str, ignore_if_not_exists: bool = False, cascade: bool = False):
+    def drop_database(self, name: str, ignore_if_not_exists: bool = False, cascade: bool = False) -> None:
         """Drop a database.
 
         Args:
@@ -71,7 +79,39 @@ class Catalog(ABC):
             List of table names.
         """
 
-    def alter_database(self, name: str, changes: list):
+    def create_model(
+            self,
+            identifier: Union[str, Identifier],
+            definition: Union['ModelDefinition', Dict[str, Any]],
+            comment: Optional[str] = None,
+            ignore_if_exists: bool = False,
+    ) -> 'Model':
+        """Create a database-scoped model and return its persisted metadata.
+
+        If ``ignore_if_exists`` is true, return the existing model on conflict.
+        """
+        raise NotImplementedError("create_model is not supported by this catalog.")
+
+    def get_model(self, identifier: Union[str, Identifier]) -> 'Model':
+        """Get a database-scoped model."""
+        raise NotImplementedError("get_model is not supported by this catalog.")
+
+    def list_models(self, database_name: str) -> List['Model']:
+        """List model metadata in a database."""
+        raise NotImplementedError("list_models is not supported by this catalog.")
+
+    def drop_model(
+            self,
+            identifier: Union[str, Identifier],
+            ignore_if_not_exists: bool = False,
+    ) -> None:
+        """Drop a database-scoped model.
+
+        If ``ignore_if_not_exists`` is true, a missing model is ignored.
+        """
+        raise NotImplementedError("drop_model is not supported by this catalog.")
+
+    def alter_database(self, name: str, changes: List[PropertyChange]) -> None:
         """Alter database properties.
 
         Args:
@@ -86,15 +126,21 @@ class Catalog(ABC):
         )
 
     @abstractmethod
-    def get_table(self, identifier: Union[str, Identifier]) -> 'Table':
+    def get_table(self, identifier: Union[str, Identifier]) -> Table:
         """Get paimon table identified by the given Identifier."""
 
+    def get_table_by_id(self, table_id: str) -> Table:
+        """Get paimon table identified by the given table id."""
+        raise NotImplementedError(
+            "get_table_by_id is not supported by this catalog."
+        )
+
     @abstractmethod
-    def create_table(self, identifier: Union[str, Identifier], schema: Schema, ignore_if_exists: bool):
+    def create_table(self, identifier: Union[str, Identifier], schema: Schema, ignore_if_exists: bool) -> None:
         """Create table with schema."""
 
     @abstractmethod
-    def drop_table(self, identifier: Union[str, Identifier], ignore_if_not_exists: bool = False):
+    def drop_table(self, identifier: Union[str, Identifier], ignore_if_not_exists: bool = False) -> None:
         """Drop a table from the catalog.
 
         Args:
@@ -105,7 +151,8 @@ class Catalog(ABC):
             TableNotExistException: If table does not exist and ignore_if_not_exists is False
         """
 
-    def rename_table(self, source_identifier: Union[str, Identifier], target_identifier: Union[str, Identifier]):
+    def rename_table(self, source_identifier: Union[str, Identifier],
+                     target_identifier: Union[str, Identifier]) -> None:
         """Rename a table.
 
         Args:
@@ -125,7 +172,7 @@ class Catalog(ABC):
         identifier: Union[str, Identifier],
         changes: List[SchemaChange],
         ignore_if_not_exists: bool = False
-    ):
+    ) -> None:
         """Alter table with schema changes."""
 
     def supports_version_management(self) -> bool:
@@ -138,14 +185,14 @@ class Catalog(ABC):
         return False
 
     @abstractmethod
-    def load_snapshot(self, identifier: Identifier):
+    def load_snapshot(self, identifier: Identifier) -> Optional[TableSnapshot]:
         """Load the snapshot of table identified by the given Identifier.
 
         Args:
             identifier: Path of the table
 
         Returns:
-            TableSnapshot instance
+            TableSnapshot instance, or None if no snapshot exists.
 
         Raises:
             NotImplementedError: If the catalog does not support version management
@@ -176,14 +223,19 @@ class Catalog(ABC):
 
         """
 
-    def rollback_to(self, identifier, instant, from_snapshot=None):
+    def rollback_to(self, identifier: Union[str, Identifier], instant: Instant,
+                    from_snapshot: Optional[int] = None, *,
+                    table_uuid: Optional[str] = None) -> None:
         """Rollback table by the given identifier and instant.
 
         Args:
-            identifier: Path of the table (Identifier instance).
+            identifier: Path of the table (Identifier or string).
             instant: The Instant (SnapshotInstant or TagInstant) to rollback to.
             from_snapshot: Optional snapshot ID. Success only occurs when the
                 latest snapshot is this snapshot.
+            table_uuid: Expected table or branch UUID from the loaded table view.
+                Omit only when its UUID is unavailable. Implementations must not
+                discard a supplied UUID or reload it by name before rollback.
 
         Raises:
             TableNotExistException: If the table does not exist.
@@ -219,7 +271,7 @@ class Catalog(ABC):
             max_results: Optional[int] = None,
             page_token: Optional[str] = None,
             partition_name_pattern: Optional[str] = None,
-    ):
+    ) -> PagedList[Partition]:
         """List partitions of a table with pagination.
 
         Args:
@@ -373,7 +425,7 @@ class Catalog(ABC):
             self,
             identifier: Union[str, Identifier],
             tag_name: str,
-    ):
+    ) -> GetTagResponse:
         """Get a tag of a table.
 
         Args:
@@ -396,7 +448,7 @@ class Catalog(ABC):
             max_results: Optional[int] = None,
             page_token: Optional[str] = None,
             tag_name_prefix: Optional[str] = None,
-    ):
+    ) -> PagedList[str]:
         """List tags of a table with pagination.
 
         Args:
@@ -415,5 +467,39 @@ class Catalog(ABC):
             "list_tags_paged is not supported by this catalog."
         )
 
-    def auth_table_query(self, identifier: Identifier, select: Optional[List[str]]) -> 'TableQueryAuthResult':
+    def rename_tag(
+            self,
+            identifier: Union[str, Identifier],
+            tag_name: str,
+            target_tag_name: str,
+    ) -> None:
+        """Rename a tag on a table.
+
+        Raises:
+            NotImplementedError: If the catalog does not support tag management.
+        """
+        raise NotImplementedError(
+            "rename_tag is not supported by this catalog."
+        )
+
+    def replace_tag(
+            self,
+            identifier: Union[str, Identifier],
+            tag_name: str,
+            snapshot_id: Optional[int] = None,
+            time_retained: Optional[str] = None,
+    ) -> None:
+        """Point an existing tag at a snapshot.
+
+        ``snapshot_id`` defaults to the latest snapshot. ``time_retained``
+        is written only when set.
+
+        Raises:
+            NotImplementedError: If the catalog does not support tag management.
+        """
+        raise NotImplementedError(
+            "replace_tag is not supported by this catalog."
+        )
+
+    def auth_table_query(self, identifier: Identifier, select: Optional[List[str]]) -> TableQueryAuthResult:
         raise NotImplementedError("auth_table_query not supported by this catalog")

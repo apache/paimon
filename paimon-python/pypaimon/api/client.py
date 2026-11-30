@@ -37,6 +37,7 @@ from pypaimon.api.rest_exception import (AlreadyExistsException,
                                          ServiceFailureException,
                                          ServiceUnavailableException)
 from pypaimon.api.typedef import RESTAuthParameter
+from pypaimon.common import user_agent
 from pypaimon.common.json_util import JSON
 
 T = TypeVar('T', bound='RESTResponse')
@@ -246,9 +247,12 @@ def _parse_error_response(response_body: Optional[str], status_code: int) -> Err
             resource_type=error.resource_type if error and error.resource_type else "",
             resource_name=error.resource_name if error and error.resource_name else "",
             message=response_body if response_body else "response body is null",
-            code=error.code if error and error.code else status_code
+            code=error.code if error and error.code is not None else status_code
         )
-    
+
+    if error.code is None:
+        error.code = status_code
+
     return error
 
 
@@ -283,7 +287,7 @@ class HttpClient(RESTClient):
     _READ_TIMEOUT_SECONDS = 180
     _MAX_RETRIES = 5
 
-    def __init__(self, uri: str):
+    def __init__(self, uri: str, user_agent_value: Optional[str] = None):
         self.logger = logging.getLogger(self.__class__.__name__)
         self.uri = _normalize_uri(uri)
         self.error_handler = DefaultErrorHandler.get_instance()
@@ -298,9 +302,14 @@ class HttpClient(RESTClient):
         # and pass it explicitly on every call (see ``_execute_request``).
         self._timeout = (self._CONNECT_TIMEOUT_SECONDS, self._READ_TIMEOUT_SECONDS)
 
+        # A per-request User-Agent, e.g. from ``header.User-Agent``, still takes precedence.
         self.session.headers.update({
-            'Accept': 'application/json'
+            'Accept': 'application/json',
+            'User-Agent': user_agent_value or user_agent.rest_user_agent(),
         })
+
+    def set_user_agent(self, value: str) -> None:
+        self.session.headers['User-Agent'] = value
 
     def set_error_handler(self, error_handler: ErrorHandler) -> None:
         self.error_handler = error_handler
@@ -315,12 +324,19 @@ class HttpClient(RESTClient):
 
     def get_with_params(self, path: str, query_params: Dict[str, str],
                         response_type: Type[T],
-                        rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]]) -> T:
+                        rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]],
+                        *, preserve_encoded_dots: bool = False) -> T:
         auth_headers = _get_headers(path, "GET", query_params, None, rest_auth_function)
         url = self._get_request_url(path, query_params)
-
+        encoded_dot_segments = None
+        if preserve_encoded_dots:
+            encoded_dot_segments = {
+                offset: segment
+                for offset, segment in enumerate(reversed(path.split('/')), start=1)
+                if segment in ('%2E', '%2E%2E')
+            }
         return self._execute_request("GET", url, headers=auth_headers,
-                                     response_type=response_type)
+                                     response_type=response_type, encoded_dot_segments=encoded_dot_segments)
 
     def post(self, path: str, body: RESTRequest,
              rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]]) -> T:
@@ -331,6 +347,8 @@ class HttpClient(RESTClient):
         try:
             body_str = JSON.to_json(body)
             auth_headers = _get_headers(path, "POST", None, body_str, rest_auth_function)
+            if not any(key.lower() == "content-type" for key in auth_headers):
+                auth_headers["Content-Type"] = "application/json"
             url = self._get_request_url(path, None)
             return self._execute_request("POST", url, data=body_str, headers=auth_headers, response_type=response_type)
         except RESTException as e:
@@ -375,16 +393,25 @@ class HttpClient(RESTClient):
     def _execute_request(self, method: str, url: str,
                          data: Optional[str] = None,
                          headers: Optional[Dict[str, str]] = None,
-                         response_type: Optional[Type[T]] = None) -> T:
+                         response_type: Optional[Type[T]] = None,
+                         encoded_dot_segments: Optional[Dict[int, str]] = None) -> T:
         try:
             start_time = int(time.time() * 1_000_000_000)
-            response = self.session.request(
-                method=method,
-                url=url,
-                data=data.encode('utf-8') if data else None,
-                headers=headers,
-                timeout=self._timeout,
-            )
+            payload = data.encode('utf-8') if data else None
+            if encoded_dot_segments:
+                prepared = self.session.prepare_request(requests.Request(method, url, headers=headers, data=payload))
+                prepared_url = urllib.parse.urlsplit(prepared.url)
+                segments = prepared_url.path.split('/')
+                # Requests unescapes encoded dots. Restore only the signed resource segments,
+                # counting from the end so normalization of the base URI remains intact.
+                for offset, segment in encoded_dot_segments.items():
+                    segments[-offset] = segment
+                prepared.url = prepared_url._replace(path='/'.join(segments)).geturl()
+                settings = self.session.merge_environment_settings(prepared.url, {}, None, None, None)
+                response = self.session.send(prepared, timeout=self._timeout, **settings)
+            else:
+                response = self.session.request(method=method, url=url, data=payload, headers=headers,
+                                                timeout=self._timeout)
             duration_ms = (int(time.time() * 1_000_000_000) - start_time) // 1_000_000
             response_request_id = response.headers.get(self.REQUEST_ID_KEY, self.DEFAULT_REQUEST_ID)
 

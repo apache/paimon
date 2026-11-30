@@ -34,6 +34,7 @@ import org.apache.paimon.io.DataFileMeta10LegacySerializer;
 import org.apache.paimon.io.DataFileMeta12LegacySerializer;
 import org.apache.paimon.io.DataFileMetaFirstRowIdLegacySerializer;
 import org.apache.paimon.io.DataFileMetaSerializer;
+import org.apache.paimon.io.DataFileMetaWriteColsLegacySerializer;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.io.DataInputDeserializer;
 import org.apache.paimon.io.DataInputView;
@@ -52,12 +53,13 @@ import static org.apache.paimon.utils.SerializationUtils.serializeBinaryRow;
 /** {@link VersionedSerializer} for {@link CommitMessage}. */
 public class CommitMessageSerializer implements VersionedSerializer<CommitMessage> {
 
-    public static final int CURRENT_VERSION = 12;
+    public static final int CURRENT_VERSION = 14;
 
     private final DataFileMetaSerializer dataFileSerializer;
     private final IndexFileMetaSerializer indexEntrySerializer;
 
     private DataFileMetaFirstRowIdLegacySerializer dataFileMetaFirstRowIdLegacySerializer;
+    private DataFileMetaWriteColsLegacySerializer dataFileMetaWriteColsLegacySerializer;
     private DataFileMeta12LegacySerializer dataFileMeta12LegacySerializer;
     private DataFileMeta10LegacySerializer dataFileMeta10LegacySerializer;
     private DataFileMeta09Serializer dataFile09Serializer;
@@ -119,6 +121,12 @@ public class CommitMessageSerializer implements VersionedSerializer<CommitMessag
         dataFileSerializer.serializeList(message.compactIncrement().changelogFiles(), view);
         indexEntrySerializer.serializeList(message.compactIncrement().newIndexFiles(), view);
         indexEntrySerializer.serializeList(message.compactIncrement().deletedIndexFiles(), view);
+
+        Long checkFromSnapshot = message.checkFromSnapshot();
+        view.writeBoolean(checkFromSnapshot != null);
+        if (checkFromSnapshot != null) {
+            view.writeLong(checkFromSnapshot);
+        }
     }
 
     @Override
@@ -141,22 +149,31 @@ public class CommitMessageSerializer implements VersionedSerializer<CommitMessag
         IOExceptionSupplier<List<IndexFileMeta>> indexEntryDeserializer =
                 indexEntryDeserializer(version, view);
         if (version >= 10) {
-            return new CommitMessageImpl(
-                    deserializeBinaryRow(view),
-                    view.readInt(),
-                    view.readBoolean() ? view.readInt() : null,
+            BinaryRow partition = deserializeBinaryRow(view);
+            int bucket = view.readInt();
+            Integer totalBuckets = view.readBoolean() ? view.readInt() : null;
+            DataIncrement dataIncrement =
                     new DataIncrement(
                             fileDeserializer.get(),
                             fileDeserializer.get(),
                             fileDeserializer.get(),
                             indexEntryDeserializer.get(),
-                            indexEntryDeserializer.get()),
+                            indexEntryDeserializer.get());
+            CompactIncrement compactIncrement =
                     new CompactIncrement(
                             fileDeserializer.get(),
                             fileDeserializer.get(),
                             fileDeserializer.get(),
                             indexEntryDeserializer.get(),
-                            indexEntryDeserializer.get()));
+                            indexEntryDeserializer.get());
+            Long checkFromSnapshot = version >= 14 && view.readBoolean() ? view.readLong() : null;
+            return new CommitMessageImpl(
+                    partition,
+                    bucket,
+                    totalBuckets,
+                    dataIncrement,
+                    compactIncrement,
+                    checkFromSnapshot);
         } else {
             BinaryRow partition = deserializeBinaryRow(view);
             int bucket = view.readInt();
@@ -186,8 +203,13 @@ public class CommitMessageSerializer implements VersionedSerializer<CommitMessag
 
     private IOExceptionSupplier<List<DataFileMeta>> fileDeserializer(
             int version, DataInputView view) {
-        if (version >= 9) {
+        if (version >= 13) {
             return () -> dataFileSerializer.deserializeList(view);
+        } else if (version >= 9) {
+            if (dataFileMetaWriteColsLegacySerializer == null) {
+                dataFileMetaWriteColsLegacySerializer = new DataFileMetaWriteColsLegacySerializer();
+            }
+            return () -> dataFileMetaWriteColsLegacySerializer.deserializeList(view);
         } else if (version == 8) {
             if (dataFileMetaFirstRowIdLegacySerializer == null) {
                 dataFileMetaFirstRowIdLegacySerializer =

@@ -62,11 +62,44 @@ public interface FunctionVisitor<T> extends PredicateVisitor<T> {
 
     T visitStartsWith(FieldRef fieldRef, Object literal);
 
+    default T visitNotStartsWith(FieldRef fieldRef, Object literal) {
+        throw new UnsupportedOperationException();
+    }
+
     T visitEndsWith(FieldRef fieldRef, Object literal);
+
+    default T visitNotEndsWith(FieldRef fieldRef, Object literal) {
+        throw new UnsupportedOperationException();
+    }
 
     T visitContains(FieldRef fieldRef, Object literal);
 
+    default T visitBBoxIntersects(
+            FieldRef fieldRef, double minX, double minY, double maxX, double maxY) {
+        throw new UnsupportedOperationException();
+    }
+
+    default T visitNotContains(FieldRef fieldRef, Object literal) {
+        throw new UnsupportedOperationException();
+    }
+
+    default T visitArrayContains(FieldRef fieldRef, Object literal) {
+        throw new UnsupportedOperationException();
+    }
+
+    default T visitArraysOverlap(FieldRef fieldRef, List<Object> literals) {
+        throw new UnsupportedOperationException();
+    }
+
+    default T visitArrayContainsAll(FieldRef fieldRef, List<Object> literals) {
+        throw new UnsupportedOperationException();
+    }
+
     T visitLike(FieldRef fieldRef, Object literal);
+
+    default T visitNotLike(FieldRef fieldRef, Object literal) {
+        throw new UnsupportedOperationException();
+    }
 
     T visitLessThan(FieldRef fieldRef, Object literal);
 

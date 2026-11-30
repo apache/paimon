@@ -143,7 +143,7 @@ final class DataEvolutionCompactRangePlanner {
         return new ArrayDeque<>(rangeHelper.mergeOverlappingRanges(manifestFileMetas));
     }
 
-    Iterator<RangeBatch> plan(List<ManifestFileMeta> manifestFileMetas) {
+    RangeBatchIterator plan(List<ManifestFileMeta> manifestFileMetas) {
         return new RangeBatchIterator(groupManifestFiles(manifestFileMetas));
     }
 
@@ -157,7 +157,8 @@ final class DataEvolutionCompactRangePlanner {
                         candidateOptions.targetFileSize,
                         candidateOptions.blobTargetFileSize,
                         candidateOptions.openFileCost,
-                        candidateOptions.compactMinFileNum);
+                        candidateOptions.compactMinFileNum,
+                        candidateOptions.largeFileThreshold);
         try {
             collectDeletedIdentifiers(manifestGroup, deletedIdentifiers, identifier);
             collectCandidateRanges(manifestGroup, deletedIdentifiers, identifier, candidateRanges);
@@ -432,7 +433,7 @@ final class DataEvolutionCompactRangePlanner {
         }
     }
 
-    private final class RangeBatchIterator implements Iterator<RangeBatch> {
+    final class RangeBatchIterator implements Iterator<RangeBatch> {
 
         private final Queue<List<ManifestFileMeta>> manifestGroups;
         private Queue<RangeBatch> currentGroupBatches = new ArrayDeque<>();
@@ -440,6 +441,11 @@ final class DataEvolutionCompactRangePlanner {
 
         private RangeBatchIterator(Queue<List<ManifestFileMeta>> manifestGroups) {
             this.manifestGroups = manifestGroups;
+        }
+
+        /** Returns the known completion state without scanning unvisited manifest groups. */
+        boolean isScanFinished() {
+            return pending == null && currentGroupBatches.isEmpty() && manifestGroups.isEmpty();
         }
 
         @Override
@@ -489,6 +495,7 @@ final class DataEvolutionCompactRangePlanner {
 
         private final boolean compactBlob;
         private final boolean compactVector;
+        private final long largeFileThreshold;
         private final long targetFileSize;
         private final long blobTargetFileSize;
         private final long openFileCost;
@@ -499,6 +506,7 @@ final class DataEvolutionCompactRangePlanner {
         CandidateOptions(
                 boolean compactBlob,
                 boolean compactVector,
+                long largeFileThreshold,
                 long targetFileSize,
                 long blobTargetFileSize,
                 long openFileCost,
@@ -507,6 +515,7 @@ final class DataEvolutionCompactRangePlanner {
                 @Nullable Set<Integer> currentBlobFieldIds) {
             this.compactBlob = compactBlob;
             this.compactVector = compactVector;
+            this.largeFileThreshold = largeFileThreshold;
             this.targetFileSize = targetFileSize;
             this.blobTargetFileSize = blobTargetFileSize;
             this.openFileCost = openFileCost;

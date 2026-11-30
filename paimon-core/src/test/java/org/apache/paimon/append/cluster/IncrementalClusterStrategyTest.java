@@ -26,6 +26,7 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.mergetree.LevelSortedRun;
 import org.apache.paimon.mergetree.SortedRun;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
@@ -56,7 +57,8 @@ public class IncrementalClusterStrategyTest {
 
     @BeforeAll
     public static void setUp() throws Exception {
-        schemaManager = new SchemaManager(LocalFileIO.create(), new Path(tempDir.toString()));
+        schemaManager =
+                new FileSystemSchemaManager(LocalFileIO.create(), new Path(tempDir.toString()));
         prepareSchema();
         incrementalClusterStrategy =
                 new IncrementalClusterStrategy(schemaManager, Arrays.asList("f0", "f1"), 25, 1, 3);
@@ -175,6 +177,23 @@ public class IncrementalClusterStrategyTest {
         assertThat(result.isPresent()).isTrue();
         assertThat(result.get().outputLevel()).isEqualTo(maxLevel);
         assertThat(result.get().files()).hasSize(3);
+    }
+
+    @Test
+    public void testPickFullCompactionWithMixedSchemasInSingleRun() {
+        int maxLevel = 2;
+        DataFileMeta matchingFile = createFile(1, 0L, maxLevel);
+        DataFileMeta nonMatchingFile = createFile(2, 1L, maxLevel);
+        LevelSortedRun run =
+                new LevelSortedRun(
+                        maxLevel,
+                        SortedRun.fromSorted(Arrays.asList(matchingFile, nonMatchingFile)));
+
+        Optional<CompactUnit> result =
+                incrementalClusterStrategy.pickFullCompaction(3, Collections.singletonList(run));
+        assertThat(result.isPresent()).isTrue();
+        assertThat(result.get().outputLevel()).isEqualTo(maxLevel);
+        assertThat(result.get().files()).hasSize(2);
     }
 
     private static void prepareSchema() throws Exception {

@@ -42,6 +42,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.apache.paimon.flink.action.cdc.format.debezium.DebeziumSchemaUtils.FIELD_AFTER;
 import static org.apache.paimon.flink.action.cdc.format.debezium.DebeziumSchemaUtils.FIELD_BEFORE;
@@ -212,10 +214,75 @@ public class DebeziumJsonRecordParser extends AbstractJsonRecordParser {
                             debeziumType, className, parameters.get(fieldName)));
         }
 
-        evalComputedColumns(resultMap, schemaBuilder);
-        evalMetadataColumns(resultMap, schemaBuilder);
+        // A nullable source field omitted from the payload must not fall back to metadata.
+        for (String fieldName : debeziumTypes.keySet()) {
+            if (!recordMap.containsKey(fieldName)) {
+                resultMap.put(fieldName, null);
+                schemaBuilder.column(
+                        fieldName,
+                        DebeziumSchemaUtils.toDataType(
+                                debeziumTypes.get(fieldName),
+                                classNames.get(fieldName),
+                                parameters.get(fieldName)));
+            }
+        }
+
+        evalComputedAndMetadataColumns(resultMap, schemaBuilder);
 
         return resultMap;
+    }
+
+    @Override
+    protected Set<String> extractBase64EncodedFields() {
+        if (!hasSchema) {
+            return Collections.emptySet();
+        }
+        return debeziumTypes.entrySet().stream()
+                .filter(
+                        entry ->
+                                DebeziumSchemaUtils.isPlainBinaryType(
+                                        entry.getValue(), classNames.get(entry.getKey())))
+                .map(Map.Entry::getKey)
+                .collect(Collectors.toSet());
+    }
+
+    @Override
+    protected List<String> extractPrimaryKeys() {
+        List<String> primaryKeys = super.extractPrimaryKeys();
+        if (!primaryKeys.isEmpty()) {
+            return primaryKeys;
+        }
+
+        Object key = currentRecord.getKey();
+        if (!(key instanceof JsonNode)) {
+            return Collections.emptyList();
+        }
+
+        JsonNode keyNode = (JsonNode) key;
+        JsonNode keySchema = keyNode.get(FIELD_SCHEMA);
+        if (!isNull(keySchema)
+                && keySchema.isObject()
+                && keySchema.has("fields")
+                && keySchema.get("fields").isArray()
+                && keyNode.has(FIELD_PAYLOAD)) {
+            ArrayNode fields = getNodeAs(keySchema, "fields", ArrayNode.class);
+            List<String> fieldNames = new ArrayList<>(fields.size());
+            for (JsonNode field : fields) {
+                String fieldName = getString(field, "field");
+                if (fieldName != null) {
+                    fieldNames.add(fieldName);
+                }
+            }
+            return fieldNames;
+        }
+
+        if (!keyNode.isObject()) {
+            return Collections.emptyList();
+        }
+
+        List<String> fieldNames = new ArrayList<>();
+        keyNode.fieldNames().forEachRemaining(fieldNames::add);
+        return fieldNames;
     }
 
     @Override

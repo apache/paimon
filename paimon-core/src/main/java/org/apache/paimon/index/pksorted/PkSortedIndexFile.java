@@ -39,6 +39,7 @@ import org.apache.paimon.utils.IOUtils;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -46,7 +47,7 @@ import java.util.Map;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
-/** Builds source-backed BTree or Bitmap payloads for ordered physical data files. */
+/** Builds source-backed scalar-index payloads for ordered physical data files. */
 public class PkSortedIndexFile extends IndexFile {
 
     public PkSortedIndexFile(FileIO fileIO, IndexPathFactory pathFactory) {
@@ -66,7 +67,8 @@ public class PkSortedIndexFile extends IndexFile {
             sourceRowCount = Math.addExact(sourceRowCount, sourceFile.rowCount());
         }
         checkArgument(
-                sourceRowCount > 0, "A sorted index group must reference at least one source row.");
+                sourceRowCount > 0,
+                "A source-backed index group must reference at least one source row.");
 
         TrackingFileWriter fileWriter = new TrackingFileWriter();
         GlobalIndexSingleColumnWriter writer = null;
@@ -74,40 +76,33 @@ public class PkSortedIndexFile extends IndexFile {
         try {
             writer = createWriter(indexType, indexField, indexOptions, fileWriter);
 
-            long writtenRows = 0;
             while (sortedEntries.hasNext()) {
                 Entry entry = sortedEntries.next();
                 checkArgument(
                         entry.rowId >= 0 && entry.rowId < sourceRowCount,
-                        "Row id %s is outside sorted index group row range [0, %s).",
+                        "Row id %s is outside source-backed index group row range [0, %s).",
                         entry.rowId,
                         sourceRowCount);
                 writer.write(entry.value, entry.rowId);
-                writtenRows++;
             }
-            checkArgument(
-                    writtenRows == sourceRowCount,
-                    "Sorted index input row count %s does not match source row count %s.",
-                    writtenRows,
-                    sourceRowCount);
 
-            List<ResultEntry> results = writer.finish();
+            List<ResultEntry> results = writer.finish(sourceRowCount);
             checkArgument(
                     results.size() == 1,
-                    "Sorted index build must produce exactly one payload file, but produced %s.",
+                    "Source-backed index build must produce exactly one payload file, but produced %s.",
                     results.size());
             ResultEntry result = results.get(0);
             checkArgument(
                     result.rowCount() == sourceRowCount,
-                    "Sorted payload row count %s does not match source row count %s.",
+                    "Source-backed payload row count %s does not match source row count %s.",
                     result.rowCount(),
                     sourceRowCount);
             byte[] sourceMeta = new PrimaryKeyIndexSourceMeta(dataLevel, sourceFiles).serialize();
-            Path payloadPath = fileWriter.path(result.fileName());
+            Path payloadPath = fileWriter.path(result.filePath());
             IndexFileMeta payload =
                     new IndexFileMeta(
                             indexType,
-                            result.fileName(),
+                            payloadPath.getName(),
                             fileIO.getFileSize(payloadPath),
                             result.rowCount(),
                             new GlobalIndexMeta(
@@ -136,7 +131,9 @@ public class PkSortedIndexFile extends IndexFile {
             Options indexOptions,
             GlobalIndexFileWriter fileWriter)
             throws IOException {
-        GlobalIndexer indexer = GlobalIndexer.create(indexType, indexField, indexOptions);
+        GlobalIndexer indexer =
+                GlobalIndexer.create(
+                        indexType, Collections.singletonList(indexField), indexOptions);
         GlobalIndexWriter writer = indexer.createWriter(fileWriter);
         checkArgument(
                 writer instanceof GlobalIndexSingleColumnWriter,
@@ -145,7 +142,7 @@ public class PkSortedIndexFile extends IndexFile {
         return (GlobalIndexSingleColumnWriter) writer;
     }
 
-    /** One sorted scalar value and its zero-based ordinal in the ordered source group. */
+    /** One index value and its zero-based source-row ordinal. */
     public static final class Entry {
 
         @Nullable private final Object value;
@@ -171,20 +168,20 @@ public class PkSortedIndexFile extends IndexFile {
         private final Map<String, Path> createdFiles = new LinkedHashMap<>();
 
         @Override
-        public String newFileName(String prefix) {
+        public String newFilePath(String prefix) {
             Path path = pathFactory.newPath();
-            createdFiles.put(path.getName(), path);
-            return path.getName();
+            createdFiles.put(path.toString(), path);
+            return path.toString();
         }
 
         @Override
-        public PositionOutputStream newOutputStream(String fileName) throws IOException {
-            return fileIO.newOutputStream(path(fileName), false);
+        public PositionOutputStream newOutputStream(String filePath) throws IOException {
+            return fileIO.newOutputStream(path(filePath), false);
         }
 
-        private Path path(String fileName) {
-            Path path = createdFiles.get(fileName);
-            checkArgument(path != null, "Sorted payload file %s was not allocated.", fileName);
+        private Path path(String filePath) {
+            Path path = createdFiles.get(filePath);
+            checkArgument(path != null, "Sorted payload file %s was not allocated.", filePath);
             return path;
         }
 

@@ -49,6 +49,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -65,13 +66,49 @@ import static org.apache.paimon.manifest.ManifestEntrySerializer.totalBucketGett
 @ThreadSafe
 public class ManifestEntryCache extends ObjectsCache<Path, ManifestEntry, ManifestEntrySegments> {
 
+    @Nullable private final FilteredReader filteredReader;
+
     public ManifestEntryCache(
             SegmentsCache<Path> cache,
             ObjectSerializer<ManifestEntry> projectedSerializer,
             RowType formatSchema,
             FunctionWithIOException<Path, Long> fileSizeFunction,
             BiFunctionWithIOE<Path, Long, CloseableIterator<InternalRow>> reader) {
+        this(cache, projectedSerializer, formatSchema, fileSizeFunction, reader, null);
+    }
+
+    public ManifestEntryCache(
+            SegmentsCache<Path> cache,
+            ObjectSerializer<ManifestEntry> projectedSerializer,
+            RowType formatSchema,
+            FunctionWithIOException<Path, Long> fileSizeFunction,
+            BiFunctionWithIOE<Path, Long, CloseableIterator<InternalRow>> reader,
+            @Nullable FilteredReader filteredReader) {
         super(cache, projectedSerializer, formatSchema, fileSizeFunction, reader);
+        this.filteredReader = filteredReader;
+    }
+
+    /** Uncached reads skip non-matching partitions and buckets before decoding their stats. */
+    @Override
+    protected CloseableIterator<InternalRow> createFilteredIterator(
+            Path path, @Nullable Long fileSize, Filters<ManifestEntry> filters) throws IOException {
+        if (filteredReader != null && filters instanceof ManifestEntryFilters) {
+            ManifestEntryFilters manifestFilters = (ManifestEntryFilters) filters;
+            return filteredReader.read(
+                    path, fileSize, manifestFilters.partitionFilter, manifestFilters.bucketFilter);
+        }
+        return super.createFilteredIterator(path, fileSize, filters);
+    }
+
+    /** Reader of manifest rows which can skip entries by partition and bucket while decoding. */
+    @FunctionalInterface
+    public interface FilteredReader {
+        CloseableIterator<InternalRow> read(
+                Path path,
+                @Nullable Long fileSize,
+                @Nullable PartitionPredicate partitionFilter,
+                @Nullable BucketFilter bucketFilter)
+                throws IOException;
     }
 
     @Override
@@ -181,6 +218,41 @@ public class ManifestEntryCache extends ObjectsCache<Path, ManifestEntry, Manife
             return ((MultiplePartitionPredicate) predicate).extractSinglePartition();
         }
         return Optional.empty();
+    }
+
+    /** Visits binary views of cached entries without constructing data-file metadata objects. */
+    public void scan(
+            Path path,
+            long fileSize,
+            @Nullable PartitionPredicate partitionFilter,
+            Consumer<ManifestEntry> consumer)
+            throws IOException {
+        ManifestEntrySegments segments = (ManifestEntrySegments) cache.getIfPresents(path);
+        if (segments == null) {
+            if (cacheMetrics != null) {
+                cacheMetrics.increaseMissedObject();
+            }
+            segments = createSegments(path, fileSize);
+            cache.put(path, segments);
+        } else if (cacheMetrics != null) {
+            cacheMetrics.increaseHitObject();
+        }
+        ProjectedManifestEntry entry = ProjectedManifestEntry.fullProjection().createEntry();
+        try {
+            for (RichSegments segment : segments.segments()) {
+                if (partitionFilter == null || partitionFilter.test(segment.partition())) {
+                    SimpleObjectsCache.forEachRow(
+                            formatSerializer.get(),
+                            segment.segments(),
+                            row -> {
+                                ManifestEntrySerializer.checkFormatIdentifier(row.getInt(0));
+                                consumer.accept(entry.replace(row));
+                            });
+                }
+            }
+        } finally {
+            entry.clear();
+        }
     }
 
     private OptionalInt extractSpecifiedBucket(@Nullable BucketFilter filter) {

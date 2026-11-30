@@ -19,12 +19,15 @@
 package org.apache.paimon.table.source;
 
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFileMetaSerializer;
+import org.apache.paimon.io.DataFileMetaWriteColsLegacySerializer;
 import org.apache.paimon.io.DataInputView;
 import org.apache.paimon.io.DataInputViewStreamWrapper;
 import org.apache.paimon.io.DataOutputView;
 import org.apache.paimon.io.DataOutputViewStreamWrapper;
+import org.apache.paimon.utils.ObjectSerializer;
 import org.apache.paimon.utils.SerializationUtils;
 
 import javax.annotation.Nullable;
@@ -40,6 +43,9 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 
+import static org.apache.paimon.utils.FileStorePathFactory.BUCKET_PATH_PREFIX;
+import static org.apache.paimon.utils.Preconditions.checkState;
+
 /**
  * A split describes chain table read scope. It follows DataSplit's custom serialization pattern and
  * extends it with branch + partition per data file.
@@ -49,7 +55,7 @@ public class ChainSplit implements Split {
     private static final long serialVersionUID = 1L;
 
     private static final int VERSION_1 = 1;
-    private static final int VERSION = 2;
+    private static final int VERSION = 3;
 
     private BinaryRow logicalPartition;
     private List<DataFileMeta> dataFiles;
@@ -74,6 +80,18 @@ public class ChainSplit implements Split {
 
     public BinaryRow logicalPartition() {
         return logicalPartition;
+    }
+
+    /** Returns the physical bucket shared by all files in this split. */
+    public int bucket() {
+        // Chain splits are built per bucket. Use the stored paths so older serialized splits
+        // can also provide bucket metadata without changing the serialization format.
+        checkState(!fileBucketPathMapping.isEmpty(), "No bucket path in chain split.");
+        String bucketPath = fileBucketPathMapping.values().iterator().next();
+        String bucketName = new Path(bucketPath).getName();
+        checkState(
+                bucketName.startsWith(BUCKET_PATH_PREFIX), "Invalid bucket path: %s", bucketPath);
+        return Integer.parseInt(bucketName.substring(BUCKET_PATH_PREFIX.length()));
     }
 
     public List<DataFileMeta> dataFiles() {
@@ -215,9 +233,12 @@ public class ChainSplit implements Split {
 
         BinaryRow logicalPartition = SerializationUtils.deserializeBinaryRow(in);
 
-        int n = in.readInt();
-        List<DataFileMeta> dataFiles = new ArrayList<>(n);
-        DataFileMetaSerializer dataFileSer = new DataFileMetaSerializer();
+        int n = SerializationUtils.readCount(in, "ChainSplit");
+        List<DataFileMeta> dataFiles = new ArrayList<>(SerializationUtils.presizedCapacity(n));
+        ObjectSerializer<DataFileMeta> dataFileSer =
+                version <= 2
+                        ? new DataFileMetaWriteColsLegacySerializer()
+                        : new DataFileMetaSerializer();
         for (int i = 0; i < n; i++) {
             dataFiles.add(dataFileSer.deserialize(in));
         }

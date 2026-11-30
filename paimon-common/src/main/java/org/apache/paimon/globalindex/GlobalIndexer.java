@@ -18,10 +18,15 @@
 
 package org.apache.paimon.globalindex;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.options.VectorIndexOptions;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.utils.Range;
+
+import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.List;
@@ -36,22 +41,41 @@ public interface GlobalIndexer {
      * Creates a reader whose relative row IDs cover {@code [0, totalRowCount)}.
      *
      * <p>The complete row count lets an index implementation answer negative predicates by
-     * complement, including for an empty shard.
+     * complement, including for an empty shard. Local row ranges are optional pruning hints;
+     * callers must still clip the returned candidates.
      */
     GlobalIndexReader createReader(
             GlobalIndexFileReader fileReader,
             List<GlobalIndexIOMeta> files,
             long totalRowCount,
+            @Nullable List<Range> rowRanges,
             ExecutorService executor);
 
-    static GlobalIndexer create(String type, DataField indexField, Options options) {
-        GlobalIndexerFactory globalIndexerFactory = GlobalIndexerFactoryUtils.load(type);
-        return globalIndexerFactory.create(indexField, options);
+    static GlobalIndexer create(String type, List<DataField> indexFields, Options options) {
+        return GlobalIndexerFactoryUtils.load(type)
+                .create(indexFields, resolveOptions(type, indexFields, options));
     }
 
-    static GlobalIndexer create(
-            String type, DataField indexField, List<DataField> extraFields, Options options) {
-        GlobalIndexerFactory globalIndexerFactory = GlobalIndexerFactoryUtils.load(type);
-        return globalIndexerFactory.create(indexField, extraFields, options);
+    /** Opens an indexer for reading existing files using the current table options. */
+    static GlobalIndexer createForRead(
+            String type, List<DataField> indexFields, Options tableOptions) {
+        return GlobalIndexerFactoryUtils.load(type).createForRead(indexFields, tableOptions);
+    }
+
+    /** Resolve the same field and procedure options for build planning and plugin creation. */
+    static Options resolveOptions(String type, List<DataField> indexFields, Options options) {
+        if (indexFields.isEmpty()) {
+            return options;
+        }
+        // The leading field owns the index; remaining fields are indexed payload columns.
+        DataField field = indexFields.get(0);
+        if (CoreOptions.isVectorIndexType(type)) {
+            VectorIndexOptions resolved =
+                    VectorIndexUtils.isMultiVector(field.type())
+                            ? VectorIndexOptions.resolveConfigured(options, type, field.name())
+                            : VectorIndexOptions.resolve(options, type, field.name());
+            return resolved.options();
+        }
+        return new CoreOptions(options).globalIndexOptions(type, field.name());
     }
 }

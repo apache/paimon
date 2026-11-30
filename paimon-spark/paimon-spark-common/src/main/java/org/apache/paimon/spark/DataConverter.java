@@ -30,16 +30,20 @@ import org.apache.paimon.spark.data.SparkInternalRow;
 import org.apache.paimon.spark.util.shim.TypeUtils;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.GeographyType;
+import org.apache.paimon.types.GeometryType;
 import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VectorType;
+import org.apache.paimon.utils.Preconditions;
 
 import org.apache.spark.sql.catalyst.util.ArrayBasedMapData;
 import org.apache.spark.sql.catalyst.util.ArrayData;
 import org.apache.spark.sql.catalyst.util.DateTimeUtils;
 import org.apache.spark.sql.catalyst.util.MapData;
+import org.apache.spark.sql.paimon.shims.SparkShimLoader;
 import org.apache.spark.sql.types.Decimal;
 import org.apache.spark.unsafe.types.UTF8String;
 
@@ -70,6 +74,16 @@ public class DataConverter {
                 return fromPaimon((InternalRow) o, (RowType) type);
             case BLOB:
                 return ((Blob) o).toData();
+            case GEOMETRY:
+                return SparkShimLoader.shim()
+                        .toSparkGeometry((byte[]) o, ((GeometryType) type).getCrs());
+            case GEOGRAPHY:
+                GeographyType geographyType = (GeographyType) type;
+                return SparkShimLoader.shim()
+                        .toSparkGeography(
+                                (byte[]) o,
+                                geographyType.getCrs(),
+                                geographyType.getAlgorithm().toString());
             default:
                 return o;
         }
@@ -141,18 +155,17 @@ public class DataConverter {
             throw new UnsupportedOperationException("Unsupported type: " + mapType);
         }
 
-        if (valueType.getTypeRoot() == org.apache.paimon.types.DataTypeRoot.BLOB) {
-            InternalArray keys = map.keyArray();
-            for (int i = 0; i < keys.size(); i++) {
-                if (keys.isNullAt(i)) {
-                    throw new IllegalArgumentException(
-                            "Spark MAP<X, BLOB> does not support null keys.");
-                }
-            }
+        InternalArray keys = map.keyArray();
+        String nullKeyErrorMessage =
+                valueType.getTypeRoot() == org.apache.paimon.types.DataTypeRoot.BLOB
+                        ? "Spark MAP<X, BLOB> does not support null keys."
+                        : "Spark map data does not support null keys.";
+        for (int i = 0; i < keys.size(); i++) {
+            Preconditions.checkArgument(!keys.isNullAt(i), nullKeyErrorMessage);
         }
 
         return new ArrayBasedMapData(
-                fromPaimonArrayElementType(map.keyArray(), keyType),
+                fromPaimonArrayElementType(keys, keyType),
                 fromPaimonArrayElementType(map.valueArray(), valueType, blobAsDescriptor));
     }
 }

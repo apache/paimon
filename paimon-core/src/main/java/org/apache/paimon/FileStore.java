@@ -30,7 +30,6 @@ import org.apache.paimon.operation.FileStoreWrite;
 import org.apache.paimon.operation.PartitionExpire;
 import org.apache.paimon.operation.SnapshotDeletion;
 import org.apache.paimon.operation.SplitRead;
-import org.apache.paimon.operation.TagDeletion;
 import org.apache.paimon.partition.PartitionExpireStrategy;
 import org.apache.paimon.service.ServiceManager;
 import org.apache.paimon.stats.StatsFileHandler;
@@ -100,8 +99,6 @@ public interface FileStore<T> {
 
     TagManager newTagManager();
 
-    TagDeletion newTagDeletion();
-
     @Nullable
     PartitionExpire newPartitionExpire(String commitUser, FileStoreTable table);
 
@@ -126,6 +123,8 @@ public interface FileStore<T> {
     List<TagCallback> createTagCallbacks(FileStoreTable table);
 
     void setManifestCache(SegmentsCache<Path> manifestCache);
+
+    void setManifestSidecarCache(SegmentsCache<Path> manifestSidecarCache);
 
     void setSnapshotCache(Cache<Path, Snapshot> cache);
 }

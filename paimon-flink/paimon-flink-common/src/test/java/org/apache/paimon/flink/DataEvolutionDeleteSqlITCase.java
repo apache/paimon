@@ -65,14 +65,24 @@ public class DataEvolutionDeleteSqlITCase extends CatalogITCaseBase {
     }
 
     @Test
-    public void testMaterializeDeletionVectorsProcedure() throws Exception {
+    public void testCompactAndMaterializeDeletionVectorsProcedure() throws Exception {
         tEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, true);
         createTable();
         sql("INSERT INTO T VALUES (1, 'one', 'A'), (2, 'two', 'A'), (3, 'three', 'A')");
+        sql("INSERT INTO T VALUES (7, 'seven', 'A'), (8, 'eight', 'A'), (9, 'nine', 'A')");
         sql("INSERT INTO T VALUES (4, 'four', 'B'), (5, 'five', 'B'), (6, 'six', 'B')");
         sql("DELETE FROM T WHERE id IN (2, 4)");
 
         FileStoreTable table = paimonTable("T");
+        assertThat(deletionVectorCardinality(table)).isEqualTo(2L);
+
+        List<Row> rowsWithIds = sql("SELECT id, _ROW_ID FROM `T$row_tracking` ORDER BY id");
+        // Force separate bitmap/old-index work in the same partition through the parallel stage.
+        sql(
+                "CALL sys.compact(`table` => 'default.T', options => "
+                        + "'compaction.min.file-num=2,deletion-vector.index-file.target-size=1 b')");
+        assertThat(sql("SELECT id, _ROW_ID FROM `T$row_tracking` ORDER BY id"))
+                .isEqualTo(rowsWithIds);
         assertThat(deletionVectorCardinality(table)).isEqualTo(2L);
 
         sql("CALL sys.materialize_deletion_vectors(`table` => 'default.T')");
@@ -84,7 +94,10 @@ public class DataEvolutionDeleteSqlITCase extends CatalogITCaseBase {
                         Row.of(1, "one", "A"),
                         Row.of(3, "three", "A"),
                         Row.of(5, "five", "B"),
-                        Row.of(6, "six", "B"));
+                        Row.of(6, "six", "B"),
+                        Row.of(7, "seven", "A"),
+                        Row.of(8, "eight", "A"),
+                        Row.of(9, "nine", "A"));
     }
 
     @Test
@@ -131,6 +144,22 @@ public class DataEvolutionDeleteSqlITCase extends CatalogITCaseBase {
         assertThatThrownBy(() -> sql("DELETE FROM T WHERE id = 1"))
                 .hasRootCauseMessage(
                         "Data-evolution delete requires deletion-vectors.enabled to be true.");
+    }
+
+    @Test
+    public void testResetDeletionVectorsAfterDelete() throws Exception {
+        createTable();
+        sql("INSERT INTO T VALUES (1, 'one', 'A'), (2, 'two', 'A'), (3, 'three', 'A')");
+        sql("DELETE FROM T WHERE id = 2");
+
+        assertThat(deletionVectorCardinality(paimonTable("T"))).isEqualTo(1L);
+        assertThatThrownBy(() -> sql("ALTER TABLE T RESET ('deletion-vectors.enabled')"))
+                .hasRootCauseMessage(
+                        "Cannot change deletion vectors mode from true to false. If modifying table "
+                                + "deletion-vectors mode without full-compaction, this may result in data "
+                                + "duplication. If you are confident, you can set table option "
+                                + "'deletion-vectors.modifiable' = 'true' to allow deletion vectors modification.");
+        assertThat(sql("SELECT id FROM T ORDER BY id")).containsExactly(Row.of(1), Row.of(3));
     }
 
     @Test

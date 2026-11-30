@@ -28,6 +28,8 @@ import org.apache.paimon.mergetree.compact.MergeFunctionWrapper;
 import org.apache.paimon.operation.MergeFileSplitRead;
 import org.apache.paimon.operation.SplitRead;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.reader.ReadBatchSizer;
+import org.apache.paimon.reader.ReaderSupplier;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.source.IncrementalSplit;
 import org.apache.paimon.table.source.KeyValueTableRead;
@@ -85,37 +87,45 @@ public class IncrementalDiffSplitRead implements SplitRead<InternalRow> {
     }
 
     @Override
+    public SplitRead<InternalRow> withReadBatchSizer(ReadBatchSizer sizer) {
+        mergeRead.withReadBatchSizer(sizer);
+        return this;
+    }
+
+    @Override
     public RecordReader<InternalRow> createReader(Split s) throws IOException {
         IncrementalSplit split = (IncrementalSplit) s;
         RecordReader<KeyValue> reader =
                 readDiff(
-                        mergeRead.createMergeReader(
-                                split.partition(),
-                                split.bucket(),
-                                split.beforeFiles(),
-                                split.beforeDeletionFiles(),
-                                forceKeepDelete),
-                        mergeRead.createMergeReader(
-                                split.partition(),
-                                split.bucket(),
-                                split.afterFiles(),
-                                split.afterDeletionFiles(),
-                                forceKeepDelete),
+                        () ->
+                                mergeRead.createMergeReader(
+                                        split.partition(),
+                                        split.bucket(),
+                                        split.beforeFiles(),
+                                        split.beforeDeletionFiles(),
+                                        forceKeepDelete),
+                        () ->
+                                mergeRead.createMergeReader(
+                                        split.partition(),
+                                        split.bucket(),
+                                        split.afterFiles(),
+                                        split.afterDeletionFiles(),
+                                        forceKeepDelete),
                         mergeRead.keyComparator(),
                         mergeRead.createUdsComparator(),
                         mergeRead.mergeSorter(),
                         forceKeepDelete);
         if (readType != null) {
-            ProjectedRow projectedRow =
-                    ProjectedRow.from(readType, mergeRead.tableSchema().logicalRowType());
+            // project from the merge read's actual output, which may itself be projected
+            ProjectedRow projectedRow = ProjectedRow.from(readType, mergeRead.actualReadType());
             reader = reader.transform(kv -> kv.replaceValue(projectedRow.replaceRow(kv.value())));
         }
         return KeyValueTableRead.unwrap(reader, mergeRead.tableSchema().options());
     }
 
     private static RecordReader<KeyValue> readDiff(
-            RecordReader<KeyValue> beforeReader,
-            RecordReader<KeyValue> afterReader,
+            ReaderSupplier<KeyValue> beforeReader,
+            ReaderSupplier<KeyValue> afterReader,
             Comparator<InternalRow> keyComparator,
             @Nullable FieldsComparator userDefinedSeqComparator,
             MergeSorter sorter,
@@ -123,8 +133,8 @@ public class IncrementalDiffSplitRead implements SplitRead<InternalRow> {
             throws IOException {
         return sorter.mergeSortNoSpill(
                 Arrays.asList(
-                        () -> wrapLevelToReader(beforeReader, BEFORE_LEVEL),
-                        () -> wrapLevelToReader(afterReader, AFTER_LEVEL)),
+                        () -> wrapLevelToReader(beforeReader.get(), BEFORE_LEVEL),
+                        () -> wrapLevelToReader(afterReader.get(), AFTER_LEVEL)),
                 keyComparator,
                 userDefinedSeqComparator,
                 new DiffMerger(keepDelete, InternalSerializers.create(sorter.valueType())));

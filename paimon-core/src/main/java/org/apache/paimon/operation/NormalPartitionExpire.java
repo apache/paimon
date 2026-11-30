@@ -34,13 +34,15 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.time.Duration;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.LinkedHashMap;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /** Expire partitions. */
@@ -52,7 +54,7 @@ public class NormalPartitionExpire implements PartitionExpire {
 
     private final Duration expirationTime;
     private final Duration checkInterval;
-    private final FileStoreScan scan;
+    private final Function<LocalDateTime, List<PartitionEntry>> partitionSelector;
     private final FileStoreCommit commit;
     @Nullable private final PartitionModification partitionModification;
     private LocalDateTime lastCheck;
@@ -71,10 +73,32 @@ public class NormalPartitionExpire implements PartitionExpire {
             boolean endInputCheckPartitionExpire,
             int maxExpireNum,
             int expireBatchSize) {
+        this(
+                expirationTime,
+                checkInterval,
+                strategy,
+                time -> strategy.selectExpiredPartitions(scan, time),
+                commit,
+                partitionModification,
+                endInputCheckPartitionExpire,
+                maxExpireNum,
+                expireBatchSize);
+    }
+
+    public NormalPartitionExpire(
+            Duration expirationTime,
+            Duration checkInterval,
+            PartitionExpireStrategy strategy,
+            Function<LocalDateTime, List<PartitionEntry>> partitionSelector,
+            FileStoreCommit commit,
+            @Nullable PartitionModification partitionModification,
+            boolean endInputCheckPartitionExpire,
+            int maxExpireNum,
+            int expireBatchSize) {
         this.expirationTime = expirationTime;
         this.checkInterval = checkInterval;
         this.strategy = strategy;
-        this.scan = scan;
+        this.partitionSelector = partitionSelector;
         this.commit = commit;
         this.partitionModification = partitionModification;
         // Avoid the execution time of stream jobs from being too short and preventing partition
@@ -154,11 +178,22 @@ public class NormalPartitionExpire implements PartitionExpire {
 
     private List<Map<String, String>> doExpire(
             LocalDateTime expireDateTime, long commitIdentifier) {
-        List<PartitionEntry> partitionEntries =
-                strategy.selectExpiredPartitions(scan, expireDateTime);
+        List<PartitionEntry> partitionEntries = partitionSelector.apply(expireDateTime);
         List<List<String>> expiredPartValues = new ArrayList<>(partitionEntries.size());
         for (PartitionEntry partition : partitionEntries) {
             Object[] array = strategy.convertPartition(partition.partition());
+            // DATE values are normalized for time extraction; use the stored names for dropping.
+            Map<String, String> partitionSpec =
+                    commit.pathFactory()
+                            .partitionComputer()
+                            .generatePartValues(partition.partition());
+            int index = 0;
+            for (String value : partitionSpec.values()) {
+                if (array[index] instanceof LocalDate) {
+                    array[index] = value;
+                }
+                index++;
+            }
             expiredPartValues.add(strategy.toPartitionValue(array));
         }
 
@@ -184,44 +219,22 @@ public class NormalPartitionExpire implements PartitionExpire {
         if (partitionModification != null) {
             try {
                 partitionModification.dropPartitions(expiredBatchPartitions);
-                // also drop corresponding .done partitions
-                partitionModification.dropPartitions(toDonePartitions(expiredBatchPartitions));
             } catch (Catalog.TableNotExistException e) {
                 throw new RuntimeException(e);
             }
         } else {
-            // .done partitions only exist when partitionModification != null
-            // (metastore.partitioned-table = true), so no need to handle them here
             commit.dropPartitions(expiredBatchPartitions, commitIdentifier);
         }
     }
 
-    private List<Map<String, String>> toDonePartitions(
-            List<Map<String, String>> expiredPartitions) {
-        List<Map<String, String>> donePartitions = new ArrayList<>(expiredPartitions.size());
-        for (Map<String, String> partition : expiredPartitions) {
-            LinkedHashMap<String, String> donePartition = new LinkedHashMap<>(partition);
-            // append .done suffix to the last partition field value
-            Map.Entry<String, String> lastEntry = null;
-            for (Map.Entry<String, String> entry : donePartition.entrySet()) {
-                lastEntry = entry;
-            }
-            if (lastEntry != null) {
-                donePartition.put(lastEntry.getKey(), lastEntry.getValue() + ".done");
-                donePartitions.add(donePartition);
-            }
-        }
-        return donePartitions;
-    }
-
     private List<Map<String, String>> convertToPartitionString(
             List<List<String>> expiredPartValues) {
+        // Sort on the joined form, but build the partition from the original values: a value
+        // may itself contain DELIMITER, and splitting the joined string back apart would then
+        // shift every following field by one.
         return expiredPartValues.stream()
-                .map(values -> String.join(DELIMITER, values))
-                .sorted()
-                // Use split(DELIMITER, -1) to preserve trailing empty strings
-                .map(s -> s.split(DELIMITER, -1))
-                .map(strategy::toPartitionString)
+                .sorted(Comparator.comparing(values -> String.join(DELIMITER, values)))
+                .map(values -> strategy.toPartitionString(values.toArray()))
                 .limit(Math.min(expiredPartValues.size(), maxExpireNum))
                 .collect(Collectors.toList());
     }

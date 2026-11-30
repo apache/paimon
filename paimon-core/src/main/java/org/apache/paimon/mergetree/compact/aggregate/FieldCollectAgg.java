@@ -33,8 +33,8 @@ import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.function.BiFunction;
 
@@ -46,19 +46,19 @@ public class FieldCollectAgg extends FieldAggregator {
     private static final long serialVersionUID = 1L;
 
     private final boolean distinct;
+    private final int countLimit;
     private final InternalArray.ElementGetter elementGetter;
     @Nullable private final BiFunction<Object, Object, Boolean> equaliser;
 
-    public FieldCollectAgg(String name, ArrayType dataType, boolean distinct) {
+    public FieldCollectAgg(String name, ArrayType dataType, boolean distinct, int countLimit) {
         super(name, dataType);
         this.distinct = distinct;
+        this.countLimit = countLimit;
         this.elementGetter = InternalArray.createElementGetter(dataType.getElementType());
 
-        if (distinct
-                && dataType.getElementType()
-                        .getTypeRoot()
-                        .getFamilies()
-                        .contains(DataTypeFamily.CONSTRUCTED)) {
+        // The equaliser is built from the element type alone: retract() needs it whether or not
+        // the array is distinct, and agg() gates de-duplication on 'distinct' separately.
+        if (needsEqualiser(dataType.getElementType())) {
             DataType elementType = dataType.getElementType();
             List<DataType> fieldTypes =
                     elementType instanceof RowType
@@ -82,72 +82,115 @@ public class FieldCollectAgg extends FieldAggregator {
         }
     }
 
+    /**
+     * Whether elements of this type need the generated equaliser rather than {@link Object#equals}.
+     *
+     * <p>Constructed types need it because two rows holding the same values are not necessarily
+     * equal objects. Binary types need it for a blunter reason: an element of {@code BINARY},
+     * {@code VARBINARY}, {@code GEOMETRY} or {@code GEOGRAPHY} is a {@code byte[]}, which inherits
+     * identity equality from {@link Object}, so two arrays with the same content never compare
+     * equal and never share a hash bucket.
+     */
+    private static boolean needsEqualiser(DataType elementType) {
+        return elementType.is(DataTypeFamily.CONSTRUCTED) || BinaryMapKeys.isBinary(elementType);
+    }
+
     @Override
     public Object aggReversed(Object accumulator, Object inputField) {
-        // we don't need to actually do the reverse here for this agg
-        // because accumulator has been distinct, just let accumulator be accumulator will speed up
-        // distinct process
-        return agg(accumulator, inputField);
+        return agg(inputField, true, accumulator, false);
     }
 
     @Override
     public Object agg(Object accumulator, Object inputField) {
-        if (accumulator == null && inputField == null) {
+        return agg(accumulator, false, inputField, true);
+    }
+
+    private Object agg(
+            Object accumulator,
+            boolean accumulatorHasDuplicate,
+            Object inputField,
+            boolean inputHasDuplicate) {
+        InternalArray accumulatorArray = (InternalArray) accumulator;
+        InternalArray inputArray = (InternalArray) inputField;
+
+        if (accumulatorArray == null && inputArray == null) {
             return null;
+        } else if (inputArray == null
+                && !distinct
+                && accumulatorArray.size() <= Math.abs(countLimit)) {
+            return accumulatorArray;
+        } else if (accumulatorArray == null
+                && !distinct
+                && inputArray.size() <= Math.abs(countLimit)) {
+            return inputArray;
         }
 
-        if ((accumulator == null || inputField == null) && !distinct) {
-            return accumulator == null ? inputField : accumulator;
-        }
-
-        if (equaliser != null) {
-            List<Object> collection = new ArrayList<>();
-            // do not need to distinct accumulator, because the accumulator is always distinct, no
-            // need to distinct it every time
-            collect(collection, accumulator);
-            collectWithEqualiser(collection, inputField);
+        Collection<Object> collection =
+                distinct && equaliser == null ? new LinkedHashSet<>() : new ArrayList<>();
+        if (countLimit >= 0) {
+            collect(
+                    collection,
+                    accumulatorArray,
+                    checkDuplicateUntil(accumulatorHasDuplicate, collection));
+            collect(collection, inputArray, checkDuplicateUntil(inputHasDuplicate, collection));
             return new GenericArray(collection.toArray());
         } else {
-            Collection<Object> collection = distinct ? new HashSet<>() : new ArrayList<>();
-            collect(collection, accumulator);
-            collect(collection, inputField);
-            return new GenericArray(collection.toArray());
+            collect(collection, inputArray, checkDuplicateUntil(inputHasDuplicate, collection));
+            collect(
+                    collection,
+                    accumulatorArray,
+                    checkDuplicateUntil(accumulatorHasDuplicate, collection));
+            List<Object> result =
+                    collection instanceof List
+                            ? (List<Object>) collection
+                            : new ArrayList<>(collection);
+            Collections.reverse(result);
+            return new GenericArray(result.toArray());
         }
     }
 
-    private void collect(Collection<Object> collection, @Nullable Object data) {
-        if (data == null) {
-            return;
-        }
-
-        InternalArray array = (InternalArray) data;
-        for (int i = 0; i < array.size(); i++) {
-            collection.add(elementGetter.getElementOrNull(array, i));
+    private int checkDuplicateUntil(boolean hasDuplicate, Collection<Object> collection) {
+        if (distinct && equaliser != null) {
+            if (hasDuplicate) {
+                return Integer.MAX_VALUE;
+            } else {
+                return collection.size();
+            }
+        } else {
+            return 0;
         }
     }
 
-    private void collectWithEqualiser(List<Object> list, Object data) {
-        if (data == null) {
+    private void collect(
+            Collection<Object> collection, @Nullable InternalArray array, int checkDuplicateUntil) {
+        if (array == null) {
             return;
         }
 
-        InternalArray array = (InternalArray) data;
-        for (int i = 0; i < array.size(); i++) {
-            Object element = elementGetter.getElementOrNull(array, i);
-            if (!contains(list, element)) {
-                list.add(element);
+        long limit = Math.abs((long) countLimit);
+        for (int i = 0; i < array.size() && collection.size() < limit; i++) {
+            Object element =
+                    elementGetter.getElementOrNull(
+                            array, countLimit < 0 ? array.size() - 1 - i : i);
+            if (!contains(collection, element, checkDuplicateUntil)) {
+                collection.add(element);
             }
         }
     }
 
-    private boolean contains(List<Object> list, @Nullable Object element) {
-        if (element == null) {
-            return list.contains(null);
+    private boolean contains(
+            Collection<Object> list, @Nullable Object element, int checkDuplicateUntil) {
+        if (checkDuplicateUntil <= 0) {
+            return false;
         }
 
         for (Object o : list) {
-            if (equaliser.apply(o, element)) {
+            if (equals(o, element)) {
                 return true;
+            }
+            checkDuplicateUntil--;
+            if (checkDuplicateUntil <= 0) {
+                break;
             }
         }
         return false;

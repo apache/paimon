@@ -44,19 +44,28 @@ import random
 import shutil
 import tempfile
 import unittest
+from dataclasses import replace
 from typing import Any, Dict, List
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.read.scanner.bucket_select_converter import (
-    MAX_VALUES, create_bucket_selector)
+from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
+from pypaimon.manifest.schema.simple_stats import SimpleStats
+from pypaimon.execution.python.read.scanner.bucket_select_converter import (MAX_VALUES, create_bucket_selector)
 from pypaimon.schema.data_types import AtomicType, DataField
-from pypaimon.write.row_key_extractor import (FixedBucketRowKeyExtractor,
-                                              _bucket_from_hash,
-                                              _hash_bytes_by_words)
+from pypaimon.execution.python.write.row_key_extractor import (
+    FixedBucketRowKeyExtractor,
+)
+from pypaimon.execution.python.write.input_routing import (
+    _bucket_from_hash,
+    _hash_bytes_by_words,
+)
 from pypaimon.table.row.generic_row import GenericRow, GenericRowSerializer
 from pypaimon.table.row.internal_row import RowKind
 
@@ -232,6 +241,25 @@ class BucketSelectConverterUnitTest(unittest.TestCase):
             create_bucket_selector(self.pb_id_val.equal('id', 1), []))
 
     # -- Selector cache + rescale -------------------------------------
+    def test_manifest_bucket_range_uses_inclusive_bounds_and_historical_bucket_count(self):
+        sel = create_bucket_selector(
+            self.pb_id_val.is_in('id', [1, 7]), [self.id_field])
+        for total in [4, 8, 16, 8]:
+            expected = {_hash_bucket([v], [self.id_field], total) for v in [1, 7]}
+            for lower in range(total):
+                for upper in range(lower, total):
+                    self.assertEqual(sel.may_contain(lower, upper, total),
+                                     any(lower <= bucket <= upper for bucket in expected))
+
+    def test_manifest_bucket_range_fails_open(self):
+        sel = create_bucket_selector(self.pb_id_val.equal('id', 7), [self.id_field])
+        for lower, upper, total in [(-2, -1, 8), (-2, 3, 8), (3, 2, 8),
+                                    (0, 1, 0), (0, 1, -1)]:
+            self.assertTrue(sel.may_contain(lower, upper, total))
+        invalid = create_bucket_selector(
+            self.pb_id_val.equal('id', 'invalid-bigint'), [self.id_field])
+        self.assertTrue(invalid.may_contain(0, 0, 8))
+
     def test_selector_caches_per_total_buckets(self):
         """Selector must answer correctly when the same query applies to
         different ``total_buckets`` values (the rescale scenario)."""
@@ -362,8 +390,7 @@ class PartitionAwareBucketSelectorUnitTest(unittest.TestCase):
     # ----- replace_partition_predicate --------------------------------
 
     def test_replace_partition_leaf_to_true_drops_constraint(self):
-        from pypaimon.read.scanner.bucket_select_converter import \
-            replace_partition_predicate
+        from pypaimon.execution.python.read.scanner.bucket_select_converter import (replace_partition_predicate)
         # ``part = 'a' AND id = 1`` against partition {part: 'a'} →
         # part leaf becomes True → AND fold removes it → only ``id = 1``
         pred = PredicateBuilder.and_predicates([
@@ -378,8 +405,7 @@ class PartitionAwareBucketSelectorUnitTest(unittest.TestCase):
         self.assertEqual(result.field, 'id')
 
     def test_replace_partition_leaf_to_false_collapses_and(self):
-        from pypaimon.read.scanner.bucket_select_converter import \
-            replace_partition_predicate
+        from pypaimon.execution.python.read.scanner.bucket_select_converter import (replace_partition_predicate)
         # ``part = 'a' AND id = 1`` against partition {part: 'b'} →
         # part leaf becomes False → AND collapses to AlwaysFalse (False).
         pred = PredicateBuilder.and_predicates([
@@ -391,8 +417,7 @@ class PartitionAwareBucketSelectorUnitTest(unittest.TestCase):
         self.assertIs(result, False)
 
     def test_replace_partition_leaf_in_or_keeps_other_branch(self):
-        from pypaimon.read.scanner.bucket_select_converter import \
-            replace_partition_predicate
+        from pypaimon.execution.python.read.scanner.bucket_select_converter import (replace_partition_predicate)
         # ``(part='a' AND id=1) OR (part='b' AND id=2)`` against
         # partition {part: 'a'} → first OR child becomes ``id=1``, second
         # collapses to AlwaysFalse and is dropped. Result is just ``id=1``.
@@ -414,8 +439,7 @@ class PartitionAwareBucketSelectorUnitTest(unittest.TestCase):
         self.assertEqual(result.literals, [1])
 
     def test_replace_partition_leaf_in_or_other_partition(self):
-        from pypaimon.read.scanner.bucket_select_converter import \
-            replace_partition_predicate
+        from pypaimon.execution.python.read.scanner.bucket_select_converter import (replace_partition_predicate)
         # Same predicate, partition {part: 'b'} → second branch survives
         # as ``id=2``.
         pred = PredicateBuilder.or_predicates([
@@ -435,8 +459,7 @@ class PartitionAwareBucketSelectorUnitTest(unittest.TestCase):
         self.assertEqual(result.literals, [2])
 
     def test_replace_partition_leaf_unrelated_predicate_unchanged(self):
-        from pypaimon.read.scanner.bucket_select_converter import \
-            replace_partition_predicate
+        from pypaimon.execution.python.read.scanner.bucket_select_converter import (replace_partition_predicate)
         # No partition leaf → predicate returned as-is.
         pred = self.pb.equal('id', 42)
         result = replace_partition_predicate(
@@ -498,12 +521,12 @@ class PartitionAwareBucketSelectorUnitTest(unittest.TestCase):
         # 3-arg form with partition=None has the same semantics.
         for b in range(8):
             self.assertTrue(sel(None, b, 8))
+            self.assertTrue(sel.may_contain(b, b, 8))
 
-    def test_selector_partition_not_matching_returns_empty_bucket_set(self):
+    def test_selector_partition_not_matching_keeps_java_bucket_fallback(self):
         # ``part = 'a' AND id = 1`` on partition {part: 'c'} simplifies to
-        # AlwaysFalse — the selector returns False for every bucket since
-        # no row in this partition can possibly match. Sound: dropping a
-        # partition that *can't* contain matches doesn't lose data.
+        # AlwaysFalse. Java cannot extract bucket-key values and falls back
+        # to all buckets; the independent partition filter rejects this row.
         pred = PredicateBuilder.and_predicates([
             self.pb.equal('part', 'a'),
             self.pb.equal('id', 1),
@@ -513,9 +536,15 @@ class PartitionAwareBucketSelectorUnitTest(unittest.TestCase):
         self.assertIsNotNone(sel)
         part_c = GenericRow(['c'], [self.part_field], RowKind.INSERT)
         for b in range(8):
-            self.assertFalse(sel(part_c, b, 8),
-                             "partition c can't satisfy part='a', "
-                             "drop every bucket (b=%d)" % b)
+            self.assertTrue(sel(part_c, b, 8))
+
+    def test_pending_buckets_are_never_pruned_by_key_hash(self):
+        pred = self.pb.equal('id', 7)
+        sel = create_bucket_selector(pred, [self.id_field], partition_fields=[self.part_field])
+        part = GenericRow(['a'], [self.part_field], RowKind.INSERT)
+        for bucket in [-2, -1]:
+            self.assertTrue(sel(part, bucket, 8))
+            self.assertTrue(sel(bucket, 8))
 
     def test_selector_partition_only_constraint_drops_partition(self):
         # ``part='a' AND id IN (1,2)`` — same partition value 'a'
@@ -701,7 +730,7 @@ class BucketPruningIntegrationTest(unittest.TestCase):
         # rows we picked.
         rb = table.new_read_builder().with_filter(pred)
         scan = rb.new_scan()
-        self.assertIsNone(scan.file_scanner._bucket_selector,
+        self.assertIsNone(PythonTableScan(scan)._file_scanner()._bucket_selector,
                           "value-only predicate must NOT produce a selector")
 
     def test_range_on_pk_falls_back_to_full_scan(self):
@@ -733,6 +762,47 @@ class BucketPruningIntegrationTest(unittest.TestCase):
                          self._expected_buckets(table, [25]),
                          "Equal on PK still narrows to the writer's bucket "
                          "even when AND'd with a non-bucket-key predicate")
+
+    @pytest.mark.python_plan
+    def test_manifest_bucket_pruning_skips_file_reads(self):
+        # This test observes Python FileIO calls; Rust uses its own file I/O.
+        table = self._create_pk_table('manifest_bucket_pruning')
+        for i in range(self.NUM_BUCKETS):
+            self._write(table, [{'id': i, 'val': i * 11}])
+        manifests = ManifestListManager(table).read_all(table.snapshot_manager().get_latest_snapshot())
+        expected_buckets = self._expected_buckets(table, [0])
+        expected_files = {m.file_name for m in manifests
+                          if any(m.min_bucket <= b <= m.max_bucket for b in expected_buckets)}
+        self.assertTrue(expected_files)
+        self.assertLess(len(expected_files), len(manifests))
+
+        predicate = table.new_read_builder().new_predicate_builder().equal('id', 0)
+        with patch.object(table.file_io, 'new_input_stream',
+                          wraps=table.file_io.new_input_stream) as read:
+            got, _ = self._read_with(table, predicate)
+        opened_manifests = {os.path.basename(str(call.args[0])) for call in read.call_args_list}
+        opened_manifests &= {m.file_name for m in manifests}
+        self.assertEqual(opened_manifests, expected_files)
+        self.assertEqual(got, [{'id': 0, 'val': 0}])
+
+    def test_manifest_bucket_pruning_keeps_unknown_metadata(self):
+        table = self._create_pk_table('manifest_bucket_fallback')
+        predicate = table.new_read_builder().new_predicate_builder().equal('id', 0)
+        scanner = PythonTableScan(table.new_read_builder().with_filter(predicate).new_scan())._file_scanner()
+        selected = next(iter(self._expected_buckets(table, [0])))
+        other = (selected + 1) % self.NUM_BUCKETS
+        meta = ManifestFileMeta('manifest', 1, 1, 0, SimpleStats.empty_stats(), 0,
+                                min_bucket=other, max_bucket=other,
+                                total_buckets=self.NUM_BUCKETS)
+        self.assertFalse(scanner._filter_manifest_file(meta))
+        for changes in [dict(min_bucket=None), dict(max_bucket=None),
+                        dict(total_buckets=None), dict(total_buckets=0), dict(total_buckets=-1),
+                        dict(min_bucket=-2), dict(min_bucket=selected, max_bucket=selected)]:
+            with self.subTest(changes=changes):
+                self.assertTrue(scanner._filter_manifest_file(replace(meta, **changes)))
+        scanner.only_read_real_buckets = True
+        self.assertFalse(scanner._filter_manifest_file(replace(meta, min_bucket=-2, max_bucket=-1)))
+        self.assertTrue(scanner._filter_manifest_file(replace(meta, min_bucket=-2, max_bucket=selected)))
 
     def test_early_filter_skips_full_entry_decode_for_pruned_buckets(self):
         """Entries the bucket selector rejects must never reach
@@ -792,7 +862,7 @@ class BucketPruningIntegrationTest(unittest.TestCase):
 
         rb = table.new_read_builder().with_filter(
             table.new_read_builder().new_predicate_builder().equal('id', 1))
-        scanner = rb.new_scan().file_scanner
+        scanner = PythonTableScan(rb.new_scan())._file_scanner()
         # Must NOT raise: the broken option falls back to "no pruning",
         # and the scan still finds the row.
         self.assertIsNone(scanner._init_bucket_selector())

@@ -19,7 +19,6 @@
 package org.apache.paimon.flink.sink;
 
 import org.apache.paimon.Snapshot;
-import org.apache.paimon.operation.TagDeletion;
 import org.apache.paimon.table.sink.TagCallback;
 import org.apache.paimon.utils.SerializableSupplier;
 import org.apache.paimon.utils.SnapshotManager;
@@ -54,7 +53,6 @@ import java.util.TreeSet;
  */
 public class AutoTagForSavepointCommitterOperator<CommitT, GlobalCommitT>
         implements OneInputStreamOperator<CommitT, CommitT>, BoundedOneInput {
-    public static final String SAVEPOINT_TAG_PREFIX = "savepoint-";
 
     private static final long serialVersionUID = 1L;
 
@@ -63,8 +61,6 @@ public class AutoTagForSavepointCommitterOperator<CommitT, GlobalCommitT>
     private final SerializableSupplier<SnapshotManager> snapshotManagerFactory;
 
     private final SerializableSupplier<TagManager> tagManagerFactory;
-
-    private final SerializableSupplier<TagDeletion> tagDeletionFactory;
 
     private final SerializableSupplier<List<TagCallback>> callbacksSupplier;
 
@@ -76,8 +72,6 @@ public class AutoTagForSavepointCommitterOperator<CommitT, GlobalCommitT>
 
     private transient TagManager tagManager;
 
-    private transient TagDeletion tagDeletion;
-
     private transient List<TagCallback> callbacks;
 
     private transient ListState<Long> identifiersForTagsState;
@@ -86,13 +80,11 @@ public class AutoTagForSavepointCommitterOperator<CommitT, GlobalCommitT>
             CommitterOperator<CommitT, GlobalCommitT> commitOperator,
             SerializableSupplier<SnapshotManager> snapshotManagerFactory,
             SerializableSupplier<TagManager> tagManagerFactory,
-            SerializableSupplier<TagDeletion> tagDeletionFactory,
             SerializableSupplier<List<TagCallback>> callbacksSupplier,
             Duration tagTimeRetained) {
         this.commitOperator = commitOperator;
         this.tagManagerFactory = tagManagerFactory;
         this.snapshotManagerFactory = snapshotManagerFactory;
-        this.tagDeletionFactory = tagDeletionFactory;
         this.callbacksSupplier = callbacksSupplier;
         this.identifiersForTags = new TreeSet<>();
         this.tagTimeRetained = tagTimeRetained;
@@ -106,7 +98,6 @@ public class AutoTagForSavepointCommitterOperator<CommitT, GlobalCommitT>
         } finally {
             snapshotManager = snapshotManagerFactory.get();
             tagManager = tagManagerFactory.get();
-            tagDeletion = tagDeletionFactory.get();
             callbacks = callbacksSupplier.get();
 
             identifiersForTagsState =
@@ -152,10 +143,8 @@ public class AutoTagForSavepointCommitterOperator<CommitT, GlobalCommitT>
     public void notifyCheckpointAborted(long checkpointId) throws Exception {
         commitOperator.notifyCheckpointAborted(checkpointId);
         identifiersForTags.remove(checkpointId);
-        String tagName = SAVEPOINT_TAG_PREFIX + checkpointId;
-        if (tagManager.tagExists(tagName)) {
-            tagManager.deleteTag(tagName, tagDeletion, snapshotManager, callbacks);
-        }
+        SavepointTagUtils.deleteTagIfMatches(
+                tagManager, commitOperator.getCommitUser(), checkpointId, callbacks);
     }
 
     private void createTagForIdentifiers(List<Long> identifiers) {
@@ -163,7 +152,7 @@ public class AutoTagForSavepointCommitterOperator<CommitT, GlobalCommitT>
                 snapshotManager.findSnapshotsForIdentifiers(
                         commitOperator.getCommitUser(), identifiers);
         for (Snapshot snapshot : snapshotForTags) {
-            String tagName = SAVEPOINT_TAG_PREFIX + snapshot.commitIdentifier();
+            String tagName = SavepointTagUtils.tagNameOf(snapshot.commitIdentifier());
             // shouldn't throw exception when tag exists
             tagManager.createTag(snapshot, tagName, tagTimeRetained, callbacks, true);
         }

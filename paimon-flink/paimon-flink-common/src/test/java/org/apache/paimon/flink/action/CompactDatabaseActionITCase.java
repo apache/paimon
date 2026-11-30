@@ -23,9 +23,17 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.flink.FlinkConnectorOptions;
+import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataFileMetaSerializer;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.StreamTableCommit;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.StreamWriteBuilder;
@@ -45,6 +53,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -58,10 +67,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import static org.apache.paimon.utils.CommonTestUtils.waitUtil;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** IT cases for {@link CompactDatabaseAction}. */
 public class CompactDatabaseActionITCase extends CompactActionITCaseBase {
@@ -295,6 +306,309 @@ public class CompactDatabaseActionITCase extends CompactActionITCaseBase {
                 assertThat(split.dataFiles().size()).isEqualTo(1);
             }
         }
+    }
+
+    @ParameterizedTest
+    @MethodSource("testData")
+    @Timeout(120)
+    public void testDataEvolutionTableCompact(String mode, String invoker) throws Exception {
+        List<FileStoreTable> evolutionTables =
+                Arrays.asList(
+                        createDataEvolutionTable(), createDataEvolutionTable("evolution_other"));
+        for (FileStoreTable table : evolutionTables) {
+            writeDataEvolutionRecords(table);
+        }
+        FileStoreTable table = evolutionTables.get(0);
+        // Compact an ordinary append table in the same job to exercise mixed-table routing.
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET.key(), "-1");
+        options.put(CoreOptions.WRITE_ONLY.key(), "true");
+        options.put(CoreOptions.COMPACTION_MIN_FILE_NUM.key(), "2");
+        FileStoreTable ordinaryTable =
+                createFileStoreTable(
+                        "ordinary_table",
+                        table.rowType(),
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        options);
+        for (int i = 1; i <= 2; i++) {
+            BatchWriteBuilder builder = ordinaryTable.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite();
+                    BatchTableCommit commit = builder.newCommit()) {
+                write.write(rowData(i, i * 10));
+                commit.commit(write.prepareCommit());
+            }
+        }
+
+        assertThat(getResult(table.newRead(), table.newScan().plan().splits(), table.rowType()))
+                .containsExactlyInAnyOrder("+I[1, 30]", "+I[2, 60]");
+
+        switch (invoker) {
+            case "action":
+                StreamExecutionEnvironment env =
+                        streamExecutionEnvironmentBuilder().batchMode().build();
+                createAction(
+                                CompactDatabaseAction.class,
+                                "compact_database",
+                                "--warehouse",
+                                warehouse,
+                                "--mode",
+                                mode)
+                        .withStreamExecutionEnvironment(env)
+                        .build();
+                env.execute();
+                break;
+            case "procedure_indexed":
+                executeSQL(String.format("CALL sys.compact_database('', '%s')", mode), false, true)
+                        .close();
+                break;
+            case "procedure_named":
+                executeSQL(
+                                String.format("CALL sys.compact_database(mode => '%s')", mode),
+                                false,
+                                true)
+                        .close();
+                break;
+            default:
+                throw new UnsupportedOperationException(invoker);
+        }
+
+        for (FileStoreTable evolutionTable : evolutionTables) {
+            checkLatestSnapshot(evolutionTable, 4, Snapshot.CommitKind.COMPACT);
+            List<DataSplit> splits = evolutionTable.newSnapshotReader().read().dataSplits();
+            assertThat(splits).hasSize(1);
+            assertThat(splits.get(0).dataFiles()).hasSize(1);
+            DataFileMeta compacted = splits.get(0).dataFiles().get(0);
+            assertThat(compacted.nonNullFirstRowId()).isZero();
+            assertThat(compacted.rowCount()).isEqualTo(2);
+            assertThat(
+                            getResult(
+                                    evolutionTable.newRead(),
+                                    evolutionTable.newScan().plan().splits(),
+                                    evolutionTable.rowType()))
+                    .containsExactlyInAnyOrder("+I[1, 30]", "+I[2, 60]");
+        }
+
+        checkLatestSnapshot(ordinaryTable, 3, Snapshot.CommitKind.COMPACT);
+        assertThat(ordinaryTable.newSnapshotReader().read().dataSplits().get(0).dataFiles())
+                .hasSize(1);
+        assertThat(
+                        getResult(
+                                ordinaryTable.newRead(),
+                                ordinaryTable.newScan().plan().splits(),
+                                ordinaryTable.rowType()))
+                .containsExactlyInAnyOrder("+I[1, 10]", "+I[2, 20]");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testDataEvolutionOnlyCombinedCompact(boolean empty) throws Exception {
+        FileStoreTable table = createDataEvolutionTable();
+        if (!empty) {
+            writeDataEvolutionRecords(table);
+        }
+        StreamExecutionEnvironment env = streamExecutionEnvironmentBuilder().batchMode().build();
+        new CompactDatabaseAction(Collections.singletonMap("warehouse", warehouse))
+                .withDatabaseCompactMode("combined")
+                .withStreamExecutionEnvironment(env)
+                .build();
+        env.execute();
+        if (empty) {
+            assertThat(table.snapshotManager().latestSnapshotId()).isNull();
+        } else {
+            checkLatestSnapshot(table, 4, Snapshot.CommitKind.COMPACT);
+            assertThat(getResult(table.newRead(), table.newScan().plan().splits(), table.rowType()))
+                    .containsExactlyInAnyOrder("+I[1, 30]", "+I[2, 60]");
+        }
+    }
+
+    @ParameterizedTest(name = "mode = {0}, useSql = {1}")
+    @CsvSource({"divided, false", "combined, false", "divided, true", "combined, true"})
+    @Timeout(120)
+    public void testDataEvolutionCompactWithPartitionIdleTime(String mode, boolean useSql)
+            throws Exception {
+        FileStoreTable idleTable = createDataEvolutionTable("idle_evolution");
+        FileStoreTable activeTable = createDataEvolutionTable("active_evolution");
+        writeDataEvolutionRecords(idleTable, true);
+        writeDataEvolutionRecords(activeTable, false);
+
+        if (useSql) {
+            executeSQL(
+                            String.format(
+                                    "CALL sys.compact_database(mode => '%s', partition_idle_time => '1 d')",
+                                    mode),
+                            false,
+                            true)
+                    .close();
+        } else {
+            StreamExecutionEnvironment env =
+                    streamExecutionEnvironmentBuilder().batchMode().build();
+            new CompactDatabaseAction(Collections.singletonMap("warehouse", warehouse))
+                    .withDatabaseCompactMode(mode)
+                    .withPartitionIdleTime(Duration.ofDays(1))
+                    .withStreamExecutionEnvironment(env)
+                    .build();
+            env.execute();
+        }
+
+        checkLatestSnapshot(idleTable, 4, Snapshot.CommitKind.COMPACT);
+        checkLatestSnapshot(activeTable, 3, Snapshot.CommitKind.APPEND);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testDataEvolutionCombinedTableFilter(boolean exclude) throws Exception {
+        FileStoreTable selected = createDataEvolutionTable();
+        FileStoreTable excluded = createDataEvolutionTable("excluded_evolution");
+        writeDataEvolutionRecords(selected);
+        writeDataEvolutionRecords(excluded);
+        StreamExecutionEnvironment env = streamExecutionEnvironmentBuilder().batchMode().build();
+        CompactDatabaseAction action =
+                new CompactDatabaseAction(Collections.singletonMap("warehouse", warehouse))
+                        .includingDatabases(Pattern.quote(database))
+                        .withDatabaseCompactMode("combined");
+        if (exclude) {
+            action.excludingTables(Pattern.quote(database + ".excluded_evolution"));
+        } else {
+            action.includingTables(Pattern.quote(database + "." + tableName));
+        }
+        action.withStreamExecutionEnvironment(env).build();
+        env.execute();
+        checkLatestSnapshot(selected, 4, Snapshot.CommitKind.COMPACT);
+        checkLatestSnapshot(excluded, 3, Snapshot.CommitKind.APPEND);
+    }
+
+    @Test
+    public void testDataEvolutionStreamingCompactRejected() throws Exception {
+        createDataEvolutionTable();
+        CompactDatabaseAction action =
+                new CompactDatabaseAction(Collections.singletonMap("warehouse", warehouse));
+        action.withStreamExecutionEnvironment(
+                streamExecutionEnvironmentBuilder().streamingMode().build());
+        assertThatThrownBy(action::build)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Data evolution table compact only supports batch mode");
+    }
+
+    @ParameterizedTest(name = "mode = {0}")
+    @ValueSource(strings = {"divided", "combined"})
+    public void testNoTablesMatchedInBatchMode(String mode) throws Exception {
+        createTable(
+                "db1",
+                "t1",
+                Arrays.asList("dt", "hh"),
+                Arrays.asList("dt", "hh", "k"),
+                Collections.singletonMap("bucket", "1"));
+        CompactDatabaseAction action =
+                new CompactDatabaseAction(Collections.singletonMap("warehouse", warehouse))
+                        .includingTables("t1")
+                        .withDatabaseCompactMode(mode);
+        action.withStreamExecutionEnvironment(
+                streamExecutionEnvironmentBuilder().batchMode().build());
+        assertThatThrownBy(action::build)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("no tables to be compacted")
+                .hasMessageContaining("'databaseName.tableName'");
+    }
+
+    @Test
+    public void testNoTablesMatchedInCombinedStreamingMode() throws Exception {
+        createTable(
+                "db1",
+                "t1",
+                Arrays.asList("dt", "hh"),
+                Arrays.asList("dt", "hh", "k"),
+                Collections.singletonMap("bucket", "1"));
+        CompactDatabaseAction action =
+                new CompactDatabaseAction(Collections.singletonMap("warehouse", warehouse))
+                        .includingTables("t1")
+                        .withDatabaseCompactMode("combined");
+        action.withStreamExecutionEnvironment(
+                streamExecutionEnvironmentBuilder().streamingMode().build());
+        // Tables matching the patterns may be created after the streaming job starts.
+        action.build();
+    }
+
+    private void writeDataEvolutionRecords(FileStoreTable table) throws Exception {
+        writeDataEvolutionRecords(table, false);
+    }
+
+    private void writeDataEvolutionRecords(FileStoreTable table, boolean old) throws Exception {
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            write.write(rowData(1, 10));
+            write.write(rowData(2, 20));
+            List<CommitMessage> messages = write.prepareCommit();
+            if (old) {
+                markFilesCreatedAtEpoch(messages);
+            }
+            commit.commit(messages);
+        }
+
+        for (int multiplier : new int[] {2, 3}) {
+            builder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write =
+                            builder.newWrite()
+                                    .withWriteType(
+                                            table.rowType()
+                                                    .project(Collections.singletonList("v")));
+                    BatchTableCommit commit = builder.newCommit()) {
+                write.write(rowData(10 * multiplier));
+                write.write(rowData(20 * multiplier));
+                List<CommitMessage> messages = write.prepareCommit();
+                assertThat(messages).hasSize(1);
+                List<DataFileMeta> files =
+                        ((CommitMessageImpl) messages.get(0)).newFilesIncrement().newFiles();
+                assertThat(files).hasSize(1);
+                assertThat(files.get(0).writeCols()).containsExactly("v");
+                files.replaceAll(file -> file.assignFirstRowId(0L));
+                if (old) {
+                    markFilesCreatedAtEpoch(messages);
+                }
+                commit.commit(messages);
+            }
+        }
+    }
+
+    private static void markFilesCreatedAtEpoch(List<CommitMessage> messages) {
+        DataFileMetaSerializer serializer = new DataFileMetaSerializer();
+        int creationTimeIndex = DataFileMeta.SCHEMA.getFieldIndex(DataFileMeta.CREATION_TIME);
+        for (CommitMessage message : messages) {
+            ((CommitMessageImpl) message)
+                    .newFilesIncrement()
+                    .newFiles()
+                    .replaceAll(
+                            file -> {
+                                GenericRow meta = (GenericRow) serializer.toRow(file);
+                                meta.setField(creationTimeIndex, Timestamp.fromEpochMillis(0));
+                                return serializer.fromRow(meta);
+                            });
+        }
+    }
+
+    private FileStoreTable createDataEvolutionTable() throws Exception {
+        return createDataEvolutionTable(tableName);
+    }
+
+    private FileStoreTable createDataEvolutionTable(String name) throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET.key(), "-1");
+        options.put(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true");
+        options.put(CoreOptions.ROW_TRACKING_ENABLED.key(), "true");
+        options.put(CoreOptions.WRITE_ONLY.key(), "true");
+        options.put(CoreOptions.FILE_FORMAT.key(), "parquet");
+        options.put(CoreOptions.COMPACTION_MIN_FILE_NUM.key(), "2");
+        return createFileStoreTable(
+                name,
+                RowType.of(
+                        new DataType[] {DataTypes.INT().notNull(), DataTypes.INT()},
+                        new String[] {"id", "v"}),
+                Collections.emptyList(),
+                Collections.emptyList(),
+                Collections.emptyList(),
+                options);
     }
 
     @ParameterizedTest(name = "mode = {0}, invoker = {1}")

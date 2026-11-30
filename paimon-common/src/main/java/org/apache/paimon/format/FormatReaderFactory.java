@@ -22,12 +22,17 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.reader.FileRecordReader;
+import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringBitmap32;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.Collections;
+import java.util.List;
+import java.util.Set;
 
 /** A factory to create {@link RecordReader} for file. */
 public interface FormatReaderFactory {
@@ -42,8 +47,27 @@ public interface FormatReaderFactory {
                         getClass().getName()));
     }
 
+    /**
+     * Row positions of the file which may satisfy the pushed down filters, computed from file
+     * metadata only, without reading any data. The ranges are sorted, not overlapping and relative
+     * to the start of the file. Returns null when the format can not prune rows this way, callers
+     * then read the whole file.
+     */
+    @Nullable
+    default List<Range> candidateRowRanges(Context context) throws IOException {
+        return null;
+    }
+
     /** Context for creating reader. */
     interface Context {
+
+        /**
+         * Fields whose missing physical values will be supplied by the caller. This only controls
+         * missing-field diagnostics; the format reader must still return null for missing values.
+         */
+        default Set<String> fallbackFields() {
+            return Collections.emptySet();
+        }
 
         FileIO fileIO();
 
@@ -53,5 +77,17 @@ public interface FormatReaderFactory {
 
         @Nullable
         RoaringBitmap32 selection();
+
+        /** Sizer shared by readers that support dynamic read batch sizing. */
+        @Nullable
+        default ReadBatchSizer readBatchSizer() {
+            return null;
+        }
+
+        /** Cache of file metadata already read for the same file, null when not shared. */
+        @Nullable
+        default FileMetadataCache metadataCache() {
+            return null;
+        }
     }
 }

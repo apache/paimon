@@ -29,6 +29,7 @@ import org.apache.paimon.utils.Filter;
 
 import javax.annotation.Nullable;
 
+import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -82,7 +83,9 @@ public interface FileEntry {
      * The same {@link Identifier} indicates that the {@link ManifestEntry} refers to the same data
      * file.
      */
-    class Identifier {
+    class Identifier implements Serializable {
+
+        private static final long serialVersionUID = 1L;
 
         public final BinaryRow partition;
         public final int bucket;
@@ -211,6 +214,19 @@ public interface FileEntry {
             length = 0;
             putBytes(entry.partitionBytes());
             return appendEntryFields(entry);
+        }
+
+        /** Replaces this encoding with an already serialized identifier. */
+        public ReusableIdentifier replace(byte[] value, int offset, int valueLength) {
+            checkArgument(value != null, "Serialized identifier cannot be null.");
+            checkArgument(
+                    offset >= 0 && valueLength >= 0 && offset <= value.length - valueLength,
+                    "Identifier byte range is invalid.");
+            length = 0;
+            ensureCapacity(valueLength);
+            System.arraycopy(value, offset, bytes, 0, valueLength);
+            length = valueLength;
+            return this;
         }
 
         private ReusableIdentifier appendEntryFields(ProjectedManifestEntry entry) {

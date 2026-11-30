@@ -51,6 +51,7 @@ import static org.apache.paimon.options.CatalogOptions.CACHE_ENABLED;
 import static org.apache.paimon.options.CatalogOptions.CACHE_EXPIRE_AFTER_ACCESS;
 import static org.apache.paimon.options.CatalogOptions.CACHE_EXPIRE_AFTER_WRITE;
 import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_MAX_MEMORY;
+import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_SIDECAR_MAX_MEMORY;
 import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_SMALL_FILE_MEMORY;
 import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_SMALL_FILE_THRESHOLD;
 import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_SOFT_VALUES;
@@ -71,6 +72,7 @@ public class CachingCatalog extends DelegateCatalog {
     protected Cache<String, Database> databaseCache;
     protected Cache<Identifier, Table> tableCache;
     @Nullable protected final SegmentsCache<Path> manifestCache;
+    @Nullable protected final SegmentsCache<Path> manifestSidecarCache;
     // partition cache will affect data latency
     @Nullable protected Cache<Identifier, List<Partition>> partitionCache;
     @Nullable protected DVMetaCache dvMetaCache;
@@ -107,6 +109,17 @@ public class CachingCatalog extends DelegateCatalog {
                         manifestCacheThreshold,
                         expireAfterAccess,
                         manifestCacheSoftValues);
+
+        MemorySize sidecarMaxMemory = options.get(CACHE_MANIFEST_SIDECAR_MAX_MEMORY);
+        this.manifestSidecarCache =
+                sidecarMaxMemory.getBytes() == 0
+                        ? manifestCache
+                        : SegmentsCache.create(
+                                (int) CoreOptions.PAGE_SIZE.defaultValue().getBytes(),
+                                sidecarMaxMemory,
+                                sidecarMaxMemory.getBytes(),
+                                expireAfterAccess,
+                                manifestCacheSoftValues);
 
         this.cachedPartitionMaxNum = options.get(CACHE_PARTITION_MAX_NUM);
 
@@ -207,8 +220,12 @@ public class CachingCatalog extends DelegateCatalog {
     @Override
     public void dropTable(Identifier identifier, boolean ignoreIfNotExists)
             throws TableNotExistException {
-        super.dropTable(identifier, ignoreIfNotExists);
-        invalidateTable(identifier);
+        try {
+            super.dropTable(identifier, ignoreIfNotExists);
+        } finally {
+            // a failed drop may already have removed the table
+            invalidateTable(identifier);
+        }
 
         // clear all branch tables of this table
         for (Identifier i : tableCache.asMap().keySet()) {
@@ -299,6 +316,9 @@ public class CachingCatalog extends DelegateCatalog {
             if (manifestCache != null) {
                 storeTable.setManifestCache(manifestCache);
             }
+            if (manifestSidecarCache != null) {
+                storeTable.setManifestSidecarCache(manifestSidecarCache);
+            }
             if (dvMetaCache != null) {
                 storeTable.setDVMetaCache(dvMetaCache);
             }
@@ -346,9 +366,20 @@ public class CachingCatalog extends DelegateCatalog {
 
     @Override
     public void createPartitions(
-            Identifier identifier, List<Map<String, String>> partitions, boolean ignoreIfExists)
+            Identifier identifier,
+            List<Map<String, String>> partitions,
+            boolean ignoreIfExists,
+            @Nullable List<PartitionStatistics> statistics,
+            boolean replaceStatistics,
+            @Nullable List<Map<String, String>> partitionOptions)
             throws TableNotExistException {
-        wrapped.createPartitions(identifier, partitions, ignoreIfExists);
+        wrapped.createPartitions(
+                identifier,
+                partitions,
+                ignoreIfExists,
+                statistics,
+                replaceStatistics,
+                partitionOptions);
         if (partitionCache != null) {
             partitionCache.invalidate(identifier);
         }
@@ -413,6 +444,11 @@ public class CachingCatalog extends DelegateCatalog {
         if (manifestCache != null) {
             manifestCacheSize = manifestCache.estimatedSize();
             manifestCacheBytes = manifestCache.totalCacheBytes();
+        }
+        // Keep reporting total manifest metadata usage even though sidecars have their own budget.
+        if (manifestSidecarCache != null && manifestSidecarCache != manifestCache) {
+            manifestCacheSize += manifestSidecarCache.estimatedSize();
+            manifestCacheBytes += manifestSidecarCache.totalCacheBytes();
         }
         long partitionCacheSize = 0L;
         if (partitionCache != null) {

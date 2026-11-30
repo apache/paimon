@@ -32,12 +32,12 @@ suitable for event attributes, model output, tool parameters, and other data tha
 frequently to model every field as a table column.
 
 Paimon stores `VARIANT` with the
-[Parquet Variant binary encoding](https://github.com/apache/parquet-format/blob/master/VariantEncoding),
+[Parquet Variant binary encoding](https://github.com/apache/parquet-format/blob/master/VariantEncoding.md),
 instead of storing its JSON text. The data is parsed when it is converted to `VARIANT`, and queries
 can extract a path as a requested SQL type.
 
 `VARIANT` does not require Data Evolution mode. SQL support requires Spark 4.0 or later, or Flink
-2.1 or later. Variant data files must use Parquet; ORC and Avro do not support this type.
+2.1 or later. Variant data files can use Parquet or ROW; ORC and Avro do not support this type.
 
 ## Variant vs. JSON String
 
@@ -92,8 +92,9 @@ Paths can address nested objects and arrays, for example `$.user.id`, `$.items[0
 `$[0]`. A missing path returns `NULL`. Conversion behavior for incompatible values is defined by
 the query engine and the Variant function being used.
 
-With a JSON string, an equivalent query uses string-oriented JSON functions and normally parses the
-text while evaluating the query:
+For an existing `json_events` table that instead stores JSON text in a
+`payload_json STRING` column, an equivalent query uses string-oriented JSON
+functions and normally parses the text while evaluating the query:
 
 ```sql
 SELECT
@@ -103,6 +104,8 @@ FROM json_events;
 ```
 
 ## Storage Layout
+
+![Plain Variant stores binary value and metadata; shredding adds typed Parquet leaves while preserving other values in overflow bytes.](/img/multimodal-variant-shredding.svg)
 
 ### Plain Variant
 
@@ -117,6 +120,11 @@ payload (GROUP)
 The binary representation avoids storing and reparsing JSON syntax. It also retains the type of
 each scalar value. Extracting a sub-field from a plain Variant still requires reading the binary
 `value` field for that Variant column.
+
+The [ROW format](../concepts/spec/rowformat.md) also supports plain Variant values. Set
+`file.format` to `row` to store the same `value` and `metadata` bytes inside compressed row blocks.
+ROW reads and decompresses the selected blocks in full; it does not support Variant shredding or
+sub-field I/O pruning.
 
 ### Shredded Variant
 
@@ -140,7 +148,8 @@ payload (GROUP)
 The `typed_value` fields are normal typed Parquet leaves. A reader that pushes Variant path
 extractions into the scan can read the required leaves instead of decoding the complete Variant
 value. This is most useful when a document is wide but queries repeatedly access a small set of
-paths.
+paths. Paimon's Spark connector does not push these extractions yet; see
+[Query Pushdown](#query-pushdown).
 
 Shredding is lossless:
 
@@ -171,11 +180,17 @@ TBLPROPERTIES (
     'variant.shreddingSchema' =
     '{"type":"ROW","fields":[{"name":"payload","type":{"type":"ROW","fields":[{"name":"user_id","type":"BIGINT"},{"name":"city","type":"STRING"}]}}]}'
 );
+
+INSERT INTO user_events VALUES
+    (1, parse_json('{"user_id":1001,"city":"Hangzhou","active":true}')),
+    (2, parse_json('{"user_id":1002,"city":"Beijing","score":9.5}'));
 ```
 
-This schema shreds `$.user_id` as `BIGINT` and `$.city` as `STRING`. Other fields remain available
-through the overflow bytes. The legacy key `parquet.variant.shreddingSchema` is accepted as an
-alias.
+This schema shreds the sample's top-level `$.user_id` as `BIGINT` and `$.city` as
+`STRING`. The `active` and `score` fields remain available through the overflow
+bytes. Unlike the earlier `events` example, this table uses a top-level `user_id`
+field rather than nested `user.id`. The legacy key
+`parquet.variant.shreddingSchema` is accepted as an alias.
 
 Shredded typed values support character and binary types, booleans, decimal and numeric types, and
 nested `ROW` and `ARRAY` types. A `VARIANT` branch in the shredding schema leaves that branch in its
@@ -186,7 +201,8 @@ predictable physical layout and avoids inference buffering.
 
 ### Automatic Schema Inference
 
-Paimon can infer a shredding schema independently for each output file:
+By default, Paimon infers a shredding schema independently for each output file
+when inference is enabled:
 
 ```sql
 CREATE TABLE inferred_events (
@@ -201,6 +217,9 @@ TBLPROPERTIES (
     'variant.shredding.maxSchemaDepth' = '50',
     'variant.shredding.minFieldCardinalityRatio' = '0.1'
 );
+
+-- Reuse the populated sample from the explicit-schema example.
+INSERT INTO inferred_events SELECT id, payload FROM user_events;
 ```
 
 The writer buffers the initial rows of a file, infers their common shape, creates the physical
@@ -211,13 +230,16 @@ fields with incompatible observed types remain unshredded.
 |---|---:|---|
 | `variant.inferShreddingSchema` | `false` | Enables per-file shredding schema inference when no explicit schema is configured. |
 | `variant.shredding.maxInferBufferRow` | `4096` | Maximum number of initial rows buffered for inference. |
-| `variant.shredding.maxSchemaWidth` | `300` | Maximum number of fields in an inferred shredding schema. |
+| `variant.shredding.maxSchemaWidth` | `300` | Inferred shredding width budget, including `value` and `typed_value` entries; not a count of JSON keys. |
 | `variant.shredding.maxSchemaDepth` | `50` | Maximum Variant traversal depth during inference. |
 | `variant.shredding.minFieldCardinalityRatio` | `0.1` | Minimum fraction of sampled non-null Variant values that must contain a field before it is shredded. |
 
-Automatic inference is convenient for exploratory or rapidly evolving data. Because inference is
-per file, different files can have different shredded paths; readers use each file's physical
-schema transparently.
+For example, an object with five shredded scalar fields needs a width budget of
+11: one root `value` entry plus one `value` and one `typed_value` entry per field.
+
+Automatic inference is convenient for exploratory or rapidly evolving data. With
+the default per-file inference, files can have different shredded paths; readers
+use each file's physical schema transparently.
 
 ## Query Pushdown
 
@@ -225,26 +247,16 @@ Shredding and query pushdown are separate capabilities. Shredding creates typed 
 the query engine must also push the requested Variant paths into the Paimon scan to avoid reading
 the full Variant.
 
-Spark 4.1 and later can push `variant_get` extractions into Paimon when
-`spark.sql.variant.pushVariantIntoScan` is enabled:
-
-```sql
-SET spark.sql.variant.pushVariantIntoScan = true;
-
-SELECT
-    variant_get(payload, '$.user_id', 'bigint'),
-    variant_get(payload, '$.city', 'string')
-FROM user_events;
-```
-
-The SQL and result are the same for plain, shredded, and mixed-layout files. Shredded files provide
-the largest I/O benefit because the requested paths are available as independent Parquet leaves.
-Selecting the complete Variant, such as `SELECT payload`, requires reading and reconstructing the
-full value.
+The Spark connector does not accept Variant extraction pushdown yet. When a scan accepts an
+extraction, Spark 4.1 and 4.2 build it without column pruning and without its metadata columns,
+which Spark 4.3 fixes in SPARK-57499. The Paimon scan therefore reads the full Variant and Spark
+evaluates `variant_get` on it, whatever `spark.sql.variant.pushVariantIntoScan` is set to. The SQL
+and result are the same for plain, shredded, and mixed-layout files.
 
 ## Limitations
 
-- Variant data files must use Parquet. ORC and Avro are not supported.
+- Plain Variant data files can use Parquet or ROW. Variant shredding requires Parquet. ORC and
+  Avro are not supported.
 - `VARIANT` cannot be used as a primary key or partition key.
 - Variant extraction does not by itself create an index or guarantee predicate pushdown. Use
   shredding to reduce sub-column I/O; use an appropriate index or modeled table column when a path

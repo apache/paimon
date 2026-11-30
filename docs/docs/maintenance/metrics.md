@@ -35,6 +35,95 @@ There are three types of metrics provided in the Paimon metric system, `Gauge`, 
 
 Paimon has supported built-in metrics to measure operations of **commits**, **scans**, **writes**, **compactions** and **lookups**, which can be bridged to any computing engine that supports, like Flink, Spark etc.
 
+## Bridging To Flink
+
+Paimon has implemented bridging metrics to Flink's metrics system, which can be reported by Flink, and the lifecycle of metric groups are managed by Flink.
+
+Please join the `<scope>.<infix>.<metric_name>` to get the complete metric identifier when using Flink to access Paimon, `metric_name` can be got from [Metric List](./metrics#metrics-list).
+
+For example, the identifier of metric `lastPartitionsWritten` for table `word_count` in Flink job named `insert_word_count` is:
+
+`localhost.taskmanager.localhost:60340-775a20.insert_word_count.Global Committer : word_count.0.paimon.table.word_count.commit.lastPartitionsWritten`.
+
+From Flink Web-UI, go to the committer operator's metrics, it's shown as:
+
+`0.Global_Committer___word_count.paimon.table.word_count.commit.lastPartitionsWritten`.
+
+:::info
+
+1. Please refer to [System Scope](https://nightlies.apache.org/flink/flink-docs-master/docs/ops/metrics/#system-scope) to understand Flink `scope`
+2. Scan metrics are only supported by Flink versions >= 1.18
+
+:::
+
+<table class="table table-bordered">
+    <thead>
+    <tr>
+      <th class="text-left" style="width: 130pt"></th>
+      <th class="text-left" style="width: 280pt">Scope</th>
+      <th class="text-left" style="width: 250pt">Infix</th>
+    </tr>
+    </thead>
+    <tbody>
+        <tr>
+            <td>Scan Metrics</td>
+            <td>&lt;host&gt;.jobmanager.&lt;job_name&gt;</td>
+            <td>&lt;source_operator_name&gt;.coordinator. enumerator.paimon.table.&lt;table_name&gt;.scan</td>
+        </tr>
+        <tr>
+            <td>Lookup Metrics</td>
+            <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;lookup_operator_name&gt;.&lt;subtask_index&gt;</td>
+            <td>paimon.table.&lt;table_name&gt;.lookup</td>
+        </tr>
+        <tr>
+            <td>Commit Metrics</td>
+            <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;committer_operator_name&gt;.&lt;subtask_index&gt;</td>
+            <td>paimon.table.&lt;table_name&gt;.commit</td>
+        </tr>
+        <tr>
+            <td>Write Metrics</td>
+            <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;writer_operator_name&gt;.&lt;subtask_index&gt;</td>
+            <td>paimon.table.&lt;table_name&gt;.partition.&lt;partition_string&gt;.bucket.&lt;bucket_index&gt;.writer</td>
+        </tr>
+        <tr>
+            <td>Write Buffer Metrics</td>
+            <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;writer_operator_name&gt;.&lt;subtask_index&gt;</td>
+            <td>paimon.table.&lt;table_name&gt;.writeBuffer</td>
+        </tr>
+        <tr>
+            <td>Blob Fetch Metrics</td>
+            <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;writer_operator_name&gt;.&lt;subtask_index&gt;</td>
+            <td>paimon.table.&lt;table_name&gt;.blobFetch</td>
+        </tr>
+        <tr>
+            <td>Compaction Metrics</td>
+            <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;writer_operator_name&gt;.&lt;subtask_index&gt;</td>
+            <td>paimon.table.&lt;table_name&gt;.partition.&lt;partition_string&gt;.bucket.&lt;bucket_index&gt;.compaction</td>
+        </tr>
+        <tr>
+            <td>Flink Source Metrics</td>
+            <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;source_operator_name&gt;.&lt;subtask_index&gt;</td>
+            <td>-</td>
+        </tr>
+        <tr>
+            <td>Flink Sink Metrics</td>
+            <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;committer_operator_name&gt;.&lt;subtask_index&gt;</td>
+            <td>-</td>
+        </tr>
+    </tbody>
+</table>
+
+## Choose Metrics for a Task
+
+Use these groups to identify the operation to investigate. For tuning options, follow the related guide.
+
+| Task | Metrics to inspect | Related guide |
+| --- | --- | --- |
+| Investigate slow commits | [Commit duration and attempts](#commit-metrics) | [Commit Memory](./write-performance#commit-memory) |
+| Investigate writer memory pressure | [Write buffer usage](#write-buffer-metrics) | [Write Memory](./write-performance#write-memory) |
+| Check whether compaction is keeping up | [Level 0 file counts and compaction activity](#compaction-metrics) | [Compaction](../primary-key-table/compaction) and [Dedicated Compaction](./dedicated-compaction) |
+| Track Flink source latency or sink throughput | [Flink Connector Standard Metrics](#flink-connector-standard-metrics) | [Write Performance](./write-performance) |
+
 ## Metrics List
 
 Below is lists of Paimon built-in metrics. They are summarized into types of scan metrics, commit metrics, write metrics, write buffer metrics, blob fetch metrics, compaction metrics and lookup metrics.
@@ -254,6 +343,11 @@ Lookup metrics are available for local partial lookup. They are reported at look
 
 ### Blob Fetch Metrics
 
+The existing fetch outcome counters are always registered when the Blob writer has a metric
+registry. Setting `blob-transfer-metrics.enabled=true` adds the five counters listed at the end
+of this table to the same `paimon.table.<table_name>.blobFetch` group. The option defaults to
+`false` and does not change the existing fetch outcomes or successful-byte accounting.
+
 <table class="table table-bordered">
     <thead>
     <tr>
@@ -328,8 +422,53 @@ Lookup metrics are available for local partial lookup. They are reported at look
             <td>Counter</td>
             <td>Total number of blob fetch failures that are not classified as HTTP status or invalid URI failures.</td>
         </tr>
+        <tr>
+            <td>blobFetchTransferTimedCount</td>
+            <td>Counter</td>
+            <td>Number of timed payload copy attempts, including empty payloads and failed copies.</td>
+        </tr>
+        <tr>
+            <td>blobFetchTransferDurationNanos</td>
+            <td>Counter</td>
+            <td>Cumulative payload copy duration in nanoseconds.</td>
+        </tr>
+        <tr>
+            <td>blobFetchFailedReadBytes</td>
+            <td>Counter</td>
+            <td>Payload bytes returned by successful read calls before a copy failed.</td>
+        </tr>
+        <tr>
+            <td>blobFetchFailedWrittenBytes</td>
+            <td>Counter</td>
+            <td>Payload bytes passed to normally returning write calls before a copy failed.</td>
+        </tr>
+        <tr>
+            <td>blobFetchHttp503</td>
+            <td>Counter</td>
+            <td>Terminal blob fetch failures classified as HTTP 503, including failures written as NULL. A subset of blobFetchHttpServerError.</td>
+        </tr>
     </tbody>
 </table>
+
+Copy timing covers payload reads and writes, excluding source open, seek, and cleanup. NULL
+values and failures before copying are not timed; an empty payload that reaches copying is
+timed. Divide the duration-counter delta by the timed-count delta for the mean copy duration.
+
+Failed-copy bytes exclude framing, checksums, and protocol overhead. A throwing write may have
+unknown side effects: only preceding, normally returning writes contribute to
+`blobFetchFailedWrittenBytes`. These bytes are not storage acknowledgments or committed data.
+Successful payload bytes remain solely in `blobFetchSuccessBytes`. The failed-byte counters
+cover failures inside the copy loop only. Later source-close, footer, or consumer-callback
+failures do not reclassify a completed copy. Therefore, successful bytes and failed-copy bytes
+are not an exhaustive traffic partition and must not be added together as total traffic.
+
+`blobFetchHttp503` classifies the logical fetch's terminal error. It does not count every HTTP
+response, hidden client retry, or redirect, and HTTP 503 alone does not prove rate limiting.
+
+Compute counter rates only when the exporter preserves each producer's identity and resets.
+The existing Spark adapter shares registry keys for same-table writers in one JVM; later
+registrations may replace exported gauges. Such series do not establish concurrent-writer
+totals or per-writer rates. This option does not change that adapter behavior.
 
 ### Compaction Metrics
 
@@ -408,6 +547,21 @@ Lookup metrics are available for local partial lookup. They are reported at look
             <td>The average total file size of all active (currently being written) buckets.</td>
         </tr>
         <tr>
+            <td>maxTotalFileCount</td>
+            <td>Gauge</td>
+            <td>The maximum total file count of an active (currently being written) bucket.</td>
+        </tr>
+        <tr>
+            <td>avgTotalFileCount</td>
+            <td>Gauge</td>
+            <td>The average total file count of all active (currently being written) buckets.</td>
+        </tr>
+        <tr>
+            <td>minAvgFileSize</td>
+            <td>Gauge</td>
+            <td>The minimum average file size across all active buckets, computed as total file size divided by total file count per bucket. Directly indicates if any bucket has a small file problem. Only reported for primary-key tables.</td>
+        </tr>
+        <tr>
             <td>maxSortBufferUsedBytes</td>
             <td>Gauge</td>
             <td>The maximum sort buffer memory currently used across all active compaction buckets, in bytes. High values relative to <code>maxSortBufferTotalBytes</code> indicate memory pressure during compaction; consider lowering <code>sort-spill-threshold</code> or reducing <code>sort-spill-buffer-size</code>.</td>
@@ -430,89 +584,11 @@ Lookup metrics are available for local partial lookup. They are reported at look
     </tbody>
 </table>
 
-## Bridging To Flink
-
-Paimon has implemented bridging metrics to Flink's metrics system, which can be reported by Flink, and the lifecycle of metric groups are managed by Flink.
-
-Please join the `<scope>.<infix>.<metric_name>` to get the complete metric identifier when using Flink to access Paimon, `metric_name` can be got from [Metric List](./metrics#metrics-list).
-
-For example, the identifier of metric `lastPartitionsWritten` for table `word_count` in Flink job named `insert_word_count` is:
-
-`localhost.taskmanager.localhost:60340-775a20.insert_word_count.Global Committer : word_count.0.paimon.table.word_count.commit.lastPartitionsWritten`.
-
-From Flink Web-UI, go to the committer operator's metrics, it's shown as:
-
-`0.Global_Committer___word_count.paimon.table.word_count.commit.lastPartitionsWritten`.
-
-:::info
-
-1. Please refer to [System Scope](https://nightlies.apache.org/flink/flink-docs-master/docs/ops/metrics/#system-scope) to understand Flink `scope`
-2. Scan metrics are only supported by Flink versions >= 1.18
-
-:::
-
-<table class="table table-bordered">
-    <thead>
-    <tr>
-      <th class="text-left" style="width: 130pt"></th>
-      <th class="text-left" style="width: 280pt">Scope</th>
-      <th class="text-left" style="width: 250pt">Infix</th>
-    </tr>
-    </thead>
-    <tbody>
-        <tr>
-            <td>Scan Metrics</td>
-            <td>&lt;host&gt;.jobmanager.&lt;job_name&gt;</td>
-            <td>&lt;source_operator_name&gt;.coordinator. enumerator.paimon.table.&lt;table_name&gt;.scan</td>
-        </tr>
-        <tr>
-            <td>Lookup Metrics</td>
-            <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;lookup_operator_name&gt;.&lt;subtask_index&gt;</td>
-            <td>paimon.table.&lt;table_name&gt;.lookup</td>
-        </tr>
-        <tr>
-            <td>Commit Metrics</td>
-            <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;committer_operator_name&gt;.&lt;subtask_index&gt;</td>
-            <td>paimon.table.&lt;table_name&gt;.commit</td>
-        </tr>
-        <tr>
-            <td>Write Metrics</td>
-            <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;writer_operator_name&gt;.&lt;subtask_index&gt;</td>
-            <td>paimon.table.&lt;table_name&gt;.partition.&lt;partition_string&gt;.bucket.&lt;bucket_index&gt;.writer</td>
-        </tr>
-        <tr>
-            <td>Write Buffer Metrics</td>
-            <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;writer_operator_name&gt;.&lt;subtask_index&gt;</td>
-            <td>paimon.table.&lt;table_name&gt;.writeBuffer</td>
-        </tr>
-        <tr>
-            <td>Blob Fetch Metrics</td>
-            <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;writer_operator_name&gt;.&lt;subtask_index&gt;</td>
-            <td>paimon.table.&lt;table_name&gt;.blobFetch</td>
-        </tr>
-        <tr>
-            <td>Compaction Metrics</td>
-            <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;writer_operator_name&gt;.&lt;subtask_index&gt;</td>
-            <td>paimon.table.&lt;table_name&gt;.partition.&lt;partition_string&gt;.bucket.&lt;bucket_index&gt;.compaction</td>
-        </tr>
-        <tr>
-            <td>Flink Source Metrics</td>
-            <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;source_operator_name&gt;.&lt;subtask_index&gt;</td>
-            <td>-</td>
-        </tr>
-        <tr>
-            <td>Flink Sink Metrics</td>
-            <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;committer_operator_name&gt;.&lt;subtask_index&gt;</td>
-            <td>-</td>
-        </tr>  
-    </tbody>
-</table>
-
-### Flink Connector Standard Metrics
+## Flink Connector Standard Metrics
 
 When using Flink to read and write, Paimon has implemented some key standard Flink connector metrics to measure the source latency and output of sink, see [FLIP-33: Standardize Connector Metrics](https://cwiki.apache.org/confluence/display/FLINK/FLIP-33%3A+Standardize+Connector+Metrics). Flink source / sink metrics implemented are listed here.
 
-#### Source Metrics (Flink)
+### Source Metrics (Flink)
 
 <table class="table table-bordered">
     <thead>
@@ -551,7 +627,7 @@ Please note that if you specified `consumer-id` in your streaming query, the lev
 
 :::
 
-#### Sink Metrics (Flink)
+### Sink Metrics (Flink)
 
 <table class="table table-bordered">
     <thead>

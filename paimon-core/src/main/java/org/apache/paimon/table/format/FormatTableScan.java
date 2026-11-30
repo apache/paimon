@@ -39,12 +39,14 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.table.FormatTable;
 import org.apache.paimon.table.source.InnerTableScan;
+import org.apache.paimon.table.source.PartitionTopNUtils;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarCharType;
 import org.apache.paimon.utils.InternalRowPartitionComputer;
+import org.apache.paimon.utils.InternalRowUtils;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.PartitionPathUtils;
 
@@ -53,26 +55,33 @@ import javax.annotation.Nullable;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 
 /** {@link TableScan} for {@link FormatTable}. */
 public class FormatTableScan implements InnerTableScan {
 
+    /** A format-table scan plan with statistics collected during split planning. */
+    public interface Plan extends TableScan.Plan {
+
+        /** Returns the row count of the planned partitions, or empty if any count is unknown. */
+        OptionalLong rowCount();
+    }
+
     final FormatTable table;
     final CoreOptions coreOptions;
     @Nullable private PartitionPredicate partitionFilter;
     private final SplitEnumerator splitEnumerator;
-    @Nullable private final Integer limit;
+    @Nullable private final Long limit;
 
     public FormatTableScan(
-            FormatTable table,
-            @Nullable PartitionPredicate partitionFilter,
-            @Nullable Integer limit) {
+            FormatTable table, @Nullable PartitionPredicate partitionFilter, @Nullable Long limit) {
         this.table = table;
         this.coreOptions = new CoreOptions(table.options());
         this.partitionFilter = partitionFilter;
@@ -93,7 +102,60 @@ public class FormatTableScan implements InnerTableScan {
 
     @Override
     public List<PartitionEntry> listPartitionEntries() {
-        return splitEnumerator.listPartitionEntries();
+        return splitEnumerator.listPartitionEntries(partitionFilter);
+    }
+
+    @Override
+    public List<BinaryRow> topNPartitions(int num, int partitionFieldCount) {
+        if (table.partitionKeys().isEmpty()) {
+            throw new UnsupportedOperationException(
+                    "Cannot find top partitions for a non-partitioned table.");
+        }
+
+        RowType partitionType = table.partitionType();
+        PartitionTopNUtils.validateParameters(partitionType, num, partitionFieldCount);
+        List<List<BinaryRow>> candidateGroups =
+                PartitionTopNUtils.partitionGroupsDescending(
+                        listPartitionEntries(), partitionType, partitionFieldCount);
+        List<BinaryRow> result = new ArrayList<>();
+        PredicateBuilder builder = new PredicateBuilder(partitionType);
+        for (List<BinaryRow> candidateGroup : candidateGroups) {
+            BinaryRow candidate = candidateGroup.get(0);
+            List<Predicate> prefixPredicates = new ArrayList<>();
+            for (int i = 0; i < partitionFieldCount; i++) {
+                Object value = InternalRowUtils.get(candidate, i, partitionType.getTypeAt(i));
+                prefixPredicates.add(value == null ? builder.isNull(i) : builder.equal(i, value));
+            }
+            PartitionPredicate candidateFilter =
+                    PartitionPredicate.fromPredicate(
+                            partitionType, PredicateBuilder.and(prefixPredicates));
+            PartitionPredicate combinedFilter =
+                    partitionFilter == null
+                            ? candidateFilter
+                            : PartitionPredicate.and(
+                                    Arrays.asList(partitionFilter, candidateFilter));
+            try {
+                List<BinaryRow> nonEmptyPartitions = new ArrayList<>();
+                for (Split split : splitEnumerator.plan(combinedFilter).splits()) {
+                    BinaryRow partition = ((FormatDataSplit) split).partition();
+                    if (partition != null) {
+                        nonEmptyPartitions.add(partition);
+                    }
+                }
+                nonEmptyPartitions =
+                        PartitionTopNUtils.distinctPartitionsDescending(
+                                nonEmptyPartitions, partitionType);
+                if (!nonEmptyPartitions.isEmpty()) {
+                    result.addAll(nonEmptyPartitions);
+                    if (--num == 0) {
+                        return result;
+                    }
+                }
+            } catch (IOException e) {
+                throw new RuntimeException("Failed to scan files", e);
+            }
+        }
+        return result;
     }
 
     @Override
@@ -135,7 +197,8 @@ public class FormatTableScan implements InnerTableScan {
      *     directories rather than table content
      * @param onlyValueInPath whether a partition directory is named by its value alone ({@code
      *     2025/}) instead of {@code key=value} ({@code year=2025/})
-     * @param defaultPartName the directory name standing for a null partition value
+     * @param defaultPartName the name standing for a null partition value, whose directory has the
+     *     escaped name
      */
     static List<FileStatus> listDataFiles(
             FileIO fileIO,
@@ -144,7 +207,10 @@ public class FormatTableScan implements InnerTableScan {
             boolean onlyValueInPath,
             @Nullable String defaultPartName)
             throws IOException {
-        String partitionDirExemptFromHiding = onlyValueInPath ? defaultPartName : null;
+        String partitionDirExemptFromHiding =
+                onlyValueInPath
+                        ? PartitionPathUtils.defaultPartitionDirName(defaultPartName)
+                        : null;
         List<FileStatus> dataFiles = new ArrayList<>();
         List<Path> level = new ArrayList<>();
         // A missing root is the caller's signal, e.g. a partition that the catalog knows but whose
@@ -204,19 +270,34 @@ public class FormatTableScan implements InnerTableScan {
     }
 
     private class FormatTableScanPlan implements Plan {
+
+        @Nullable private SplitEnumerator.ScanPlan scanPlan;
+
         @Override
         public List<Split> splits() {
-            List<Split> splits = new ArrayList<>();
+            List<Split> splits = new ArrayList<>(scanPlan().splits());
+            // Keep all splits for a positive limit because FormatDataSplit has no row count.
+            if (limit != null && limit <= 0) {
+                return new ArrayList<>();
+            }
+            return splits;
+        }
+
+        @Override
+        public OptionalLong rowCount() {
+            return scanPlan().rowCount();
+        }
+
+        private synchronized SplitEnumerator.ScanPlan scanPlan() {
+            if (scanPlan != null) {
+                return scanPlan;
+            }
             try {
-                splits.addAll(splitEnumerator.enumerate(partitionFilter));
-                // Keep all splits for a positive limit because FormatDataSplit has no row count.
-                if (limit != null && limit <= 0) {
-                    return new ArrayList<>();
-                }
+                scanPlan = splitEnumerator.plan(partitionFilter);
             } catch (IOException e) {
                 throw new RuntimeException("Failed to scan files", e);
             }
-            return splits;
+            return scanPlan;
         }
     }
 

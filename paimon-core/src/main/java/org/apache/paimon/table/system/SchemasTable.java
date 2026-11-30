@@ -62,6 +62,7 @@ import org.apache.paimon.shade.guava30.com.google.common.collect.Iterators;
 
 import javax.annotation.Nullable;
 
+import java.io.FileNotFoundException;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -184,6 +185,7 @@ public class SchemasTable implements ReadonlyTable {
     private class SchemasRead implements InnerTableRead {
 
         private RowType readType;
+        @Nullable private Predicate rowFilter;
 
         private @Nullable Long schemaIdMin = null;
         private @Nullable Long schemaIdMax = null;
@@ -191,6 +193,7 @@ public class SchemasTable implements ReadonlyTable {
 
         @Override
         public InnerTableRead withFilter(Predicate predicate) {
+            this.rowFilter = LeafPredicateExtractor.rowFilterForTransforms(predicate);
             if (predicate == null) {
                 return this;
             }
@@ -278,6 +281,9 @@ public class SchemasTable implements ReadonlyTable {
             @SuppressWarnings("DataFlowIssue")
             Iterator<InternalRow> rows =
                     Iterators.transform(tableSchemas.iterator(), SchemasTable::toRow);
+            if (rowFilter != null) {
+                rows = Iterators.filter(rows, rowFilter::test);
+            }
             if (readType != null) {
                 rows =
                         Iterators.transform(
@@ -310,13 +316,24 @@ public class SchemasTable implements ReadonlyTable {
 
     private static List<TableSchema> schemasWithId(
             SchemaManager schemaManager, List<Long> schemaIds) {
-        return schemaIds.stream().map(schemaManager::schema).collect(Collectors.toList());
+        List<TableSchema> schemas = new ArrayList<>();
+        for (long schemaId : schemaIds) {
+            try {
+                schemas.add(schemaManager.tryGetSchema(schemaId));
+            } catch (FileNotFoundException ignored) {
+            }
+        }
+        return schemas;
     }
 
     private static List<TableSchema> listWithRange(
             SchemaManager schemaManager,
             @Nullable Long optionalMinSchemaId,
             @Nullable Long optionalMaxSchemaId) {
+        if (optionalMinSchemaId != null && optionalMinSchemaId.equals(optionalMaxSchemaId)) {
+            return schemasWithId(schemaManager, Collections.singletonList(optionalMinSchemaId));
+        }
+
         long lowerBoundSchemaId = 0L;
 
         Optional<TableSchema> latest = schemaManager.latest();
@@ -333,10 +350,8 @@ public class SchemasTable implements ReadonlyTable {
 
         if (optionalMaxSchemaId != null) {
             if (optionalMaxSchemaId < lowerBoundSchemaId) {
-                throw new RuntimeException(
-                        String.format(
-                                "schema id: %s should not lower than min schema id: %s",
-                                optionalMaxSchemaId, lowerBoundSchemaId));
+                // schema ids lie in [0, latest], so the range matches none of them
+                return Collections.emptyList();
             }
             upperBoundSchematId =
                     optionalMaxSchemaId > upperBoundSchematId
@@ -346,10 +361,8 @@ public class SchemasTable implements ReadonlyTable {
 
         if (optionalMinSchemaId != null) {
             if (optionalMinSchemaId > upperBoundSchematId) {
-                throw new RuntimeException(
-                        String.format(
-                                "schema id: %s should not greater than max schema id: %s",
-                                optionalMinSchemaId, upperBoundSchematId));
+                // schema ids lie in [0, latest], so the range matches none of them
+                return Collections.emptyList();
             }
             lowerBoundSchemaId =
                     optionalMinSchemaId > lowerBoundSchemaId

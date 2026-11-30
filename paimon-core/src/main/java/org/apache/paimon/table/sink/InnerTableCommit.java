@@ -20,6 +20,7 @@ package org.apache.paimon.table.sink;
 
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.metrics.MetricRegistry;
+import org.apache.paimon.partition.PartitionPredicate;
 
 import javax.annotation.Nullable;
 
@@ -39,6 +40,12 @@ public interface InnerTableCommit extends StreamTableCommit, BatchTableCommit {
     InnerTableCommit withOverwriteStaticPartitions(List<BinaryRow> staticPartitions);
 
     /**
+     * Truncate the partitions {@code partitionFilter} matches, as {@link
+     * BatchTableCommit#truncatePartitions} does for partition specs.
+     */
+    void truncatePartitions(PartitionPredicate partitionFilter);
+
+    /**
      * If this is set to true, when there is no new data, no snapshot will be generated. By default,
      * empty commit is ignored.
      *
@@ -56,10 +63,9 @@ public interface InnerTableCommit extends StreamTableCommit, BatchTableCommit {
 
     InnerTableCommit appendCommitCheckConflict(boolean appendCommitCheckConflict);
 
-    InnerTableCommit rowIdCheckConflict(@Nullable Long rowIdCheckFromSnapshot);
+    InnerTableCommit materializeDvRowIdCheck();
 
-    InnerTableCommit rowIdCheckConflictForMaterializeDvCompaction(
-            @Nullable Long rowIdCheckFromSnapshot);
+    InnerTableCommit dataEvolutionRangeSortCheck();
 
     @Override
     InnerTableCommit withMetricRegistry(MetricRegistry registry);

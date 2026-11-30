@@ -30,6 +30,7 @@ import org.apache.paimon.operation.SplitRead;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.reader.LimitRecordReader;
+import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.source.splitread.IncrementalChangelogReadProvider;
@@ -67,7 +68,8 @@ public final class KeyValueTableRead extends AbstractDataTableRead {
     private Predicate predicate = null;
     private IOManager ioManager = null;
     @Nullable private TopN topN = null;
-    @Nullable private Integer limit = null;
+    @Nullable private Long limit = null;
+    @Nullable private ReadBatchSizer readBatchSizer;
 
     public KeyValueTableRead(
             Supplier<MergeFileSplitRead> mergeReadSupplier,
@@ -111,12 +113,29 @@ public final class KeyValueTableRead extends AbstractDataTableRead {
             read = read.withTopN(topN);
         }
         read.withFilter(predicate).withIOManager(ioManager);
+        if (readBatchSizer != null) {
+            read.withReadBatchSizer(readBatchSizer);
+        }
     }
 
     @Override
     public void applyReadType(RowType readType) {
         initialized().forEach(r -> r.withReadType(readType));
         this.readType = readType;
+    }
+
+    @Override
+    protected boolean hasSequenceNumber(Split split) {
+        if (!Boolean.parseBoolean(
+                schema().options()
+                        .getOrDefault(
+                                CoreOptions.KEY_VALUE_SEQUENCE_NUMBER_ENABLED.key(), "false"))) {
+            return false;
+        }
+        SplitReadProvider readProvider = readProvider(split);
+        return readProvider instanceof MergeFileSplitReadProvider
+                || readProvider instanceof IncrementalChangelogReadProvider
+                || readProvider instanceof IncrementalDiffReadProvider;
     }
 
     @Override
@@ -141,7 +160,7 @@ public final class KeyValueTableRead extends AbstractDataTableRead {
     }
 
     @Override
-    public InnerTableRead withLimit(int limit) {
+    public InnerTableRead withLimit(long limit) {
         this.limit = limit;
         return this;
     }
@@ -159,7 +178,9 @@ public final class KeyValueTableRead extends AbstractDataTableRead {
         if (catalogContext != null && blobViewFields.length > 0) {
             reader = createReaderWithBlobView(queryAuthContext, blobViewFields);
         } else {
-            reader = createDataReader(queryAuthContext.split(), queryAuthContext.authResult());
+            reader =
+                    createDataReader(
+                            queryAuthContext.split(), queryAuthContext.authResult(), executeFilter);
         }
         return LimitRecordReader.limit(reader, limit);
     }
@@ -180,7 +201,9 @@ public final class KeyValueTableRead extends AbstractDataTableRead {
                         executeFilter,
                         () ->
                                 createDataReader(
-                                        queryAuthContext.split(), queryAuthContext.authResult()),
+                                        queryAuthContext.split(),
+                                        queryAuthContext.authResult(),
+                                        executeFilter),
                         this::createBlobViewPrescanRead);
         return reader;
     }
@@ -198,6 +221,9 @@ public final class KeyValueTableRead extends AbstractDataTableRead {
         if (executeFilter) {
             read.executeFilter();
         }
+        if (readBatchSizer != null) {
+            read.withReadBatchSizer(readBatchSizer);
+        }
         return read;
     }
 
@@ -209,10 +235,21 @@ public final class KeyValueTableRead extends AbstractDataTableRead {
     }
 
     @Override
+    public InnerTableRead withReadBatchSizer(ReadBatchSizer sizer) {
+        initialized().forEach(r -> r.withReadBatchSizer(sizer));
+        this.readBatchSizer = sizer;
+        return this;
+    }
+
+    @Override
     public RecordReader<InternalRow> reader(Split split) throws IOException {
+        return readProvider(split).get().get().createReader(split);
+    }
+
+    private SplitReadProvider readProvider(Split split) {
         for (SplitReadProvider readProvider : readProviders) {
             if (readProvider.match(split, new SplitReadProvider.Context(forceKeepDelete))) {
-                return readProvider.get().get().createReader(split);
+                return readProvider;
             }
         }
 

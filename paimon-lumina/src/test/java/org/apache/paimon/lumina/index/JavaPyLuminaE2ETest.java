@@ -32,8 +32,8 @@ import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
-import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.SchemaUtils;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
@@ -132,7 +132,7 @@ public class JavaPyLuminaE2ETest {
 
         TableSchema tableSchema =
                 SchemaUtils.forceCommit(
-                        new SchemaManager(LocalFileIO.create(), tablePath),
+                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath),
                         new Schema(
                                 rowType.getFields(),
                                 Collections.emptyList(),
@@ -174,7 +174,7 @@ public class JavaPyLuminaE2ETest {
                         GlobalIndexBuilderUtils.createIndexWriter(
                                 table,
                                 LuminaVectorGlobalIndexerFactory.IDENTIFIER,
-                                embeddingField,
+                                Collections.singletonList(embeddingField),
                                 indexOptions);
 
         for (int i = 0; i < vectors.length; i++) {
@@ -189,7 +189,6 @@ public class JavaPyLuminaE2ETest {
         List<IndexFileMeta> indexFiles =
                 GlobalIndexBuilderUtils.toIndexFileMetas(
                         table.fileIO(),
-                        table.store().pathFactory().globalIndexFileFactory(),
                         table.coreOptions(),
                         rowRange,
                         embeddingField.id(),
@@ -239,7 +238,7 @@ public class JavaPyLuminaE2ETest {
 
         TableSchema tableSchema =
                 SchemaUtils.forceCommit(
-                        new SchemaManager(LocalFileIO.create(), tablePath),
+                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath),
                         new Schema(
                                 rowType.getFields(),
                                 Collections.emptyList(),
@@ -284,7 +283,7 @@ public class JavaPyLuminaE2ETest {
                         GlobalIndexBuilderUtils.createIndexWriter(
                                 table,
                                 LuminaVectorGlobalIndexerFactory.IDENTIFIER,
-                                embeddingField,
+                                Collections.singletonList(embeddingField),
                                 indexOptions);
         for (int i = 0; i < vectors.length; i++) {
             vectorWriter.write(vectors[i], i);
@@ -293,7 +292,6 @@ public class JavaPyLuminaE2ETest {
         List<IndexFileMeta> vectorIndexFiles =
                 GlobalIndexBuilderUtils.toIndexFileMetas(
                         table.fileIO(),
-                        table.store().pathFactory().globalIndexFileFactory(),
                         table.coreOptions(),
                         rowRange,
                         embeddingField.id(),
@@ -305,7 +303,10 @@ public class JavaPyLuminaE2ETest {
         GlobalIndexSingleColumnWriter idWriter =
                 (GlobalIndexSingleColumnWriter)
                         GlobalIndexBuilderUtils.createIndexWriter(
-                                table, BTreeGlobalIndexerFactory.IDENTIFIER, idField, indexOptions);
+                                table,
+                                BTreeGlobalIndexerFactory.IDENTIFIER,
+                                Collections.singletonList(idField),
+                                indexOptions);
         for (int i = 0; i < vectors.length; i++) {
             idWriter.write(i, i);
         }
@@ -313,7 +314,6 @@ public class JavaPyLuminaE2ETest {
         List<IndexFileMeta> idIndexFiles =
                 GlobalIndexBuilderUtils.toIndexFileMetas(
                         table.fileIO(),
-                        table.store().pathFactory().globalIndexFileFactory(),
                         table.coreOptions(),
                         rowRange,
                         idField.id(),

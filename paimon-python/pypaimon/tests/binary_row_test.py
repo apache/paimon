@@ -26,9 +26,10 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.simple_stats import SimpleStats
-from pypaimon.read.scanner.file_scanner import FileScanner
+from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 from pypaimon.table.row.generic_row import GenericRow, GenericRowDeserializer
 
 
@@ -50,10 +51,11 @@ class BinaryRowTest(unittest.TestCase):
             ('f2', pa.int64()),
         ])
         cls.catalog.create_table('default.test_append', Schema.from_pyarrow_schema(
-            pa_schema, partition_keys=['f0'], options={'file.format': _random_format()}), False)
+            pa_schema, partition_keys=['f0'], options={
+                'file.format': _random_format(), 'write.native.enabled': 'false'}), False)
         cls.catalog.create_table('default.test_pk', Schema.from_pyarrow_schema(
             pa_schema, partition_keys=['f2'], primary_keys=['f0'],
-            options={'bucket': '1', 'file.format': _random_format()}), False)
+            options={'bucket': '1', 'file.format': _random_format(), 'write.native.enabled': 'false'}), False)
         cls.data = pa.Table.from_pydict({
             'f0': [1, 2, 3, 4, 5],
             'f1': ['abc', 'abbc', 'bc', 'd', None],
@@ -77,6 +79,8 @@ class BinaryRowTest(unittest.TestCase):
         commit.commit(write.prepare_commit())
         write.close()
         commit.close()
+
+        cls.data = cls.data.cast(read_arrow_schema(append_table.fields))
 
     @classmethod
     def tearDownClass(cls):
@@ -269,11 +273,16 @@ class BinaryRowTest(unittest.TestCase):
         manifest_files = file_scanner.manifest_list_manager.read_all(latest_snapshot)
         manifest_entries = file_scanner.manifest_file_manager.read(manifest_files[0].file_name)
         self._transform_manifest_entries(manifest_entries, [])
-        for i, entry in enumerate(manifest_entries):
+        for entry in manifest_entries:
+            # Manifest entry order is not part of the file format. Derive the
+            # synthetic statistics from this file's partition value.
+            partition_id = entry.partition.values[0]
             entry.file.value_stats_cols = ['f2', 'f6', 'f8']
             entry.file.value_stats = SimpleStats(
-                GenericRow([10 * (i + 1), 100 * (i + 1), 5 - i], [table.fields[2], table.fields[6], table.fields[8]]),
-                GenericRow([10 * (i + 1), 100 * (i + 1), 5 - i], [table.fields[2], table.fields[6], table.fields[8]]),
+                GenericRow([10 * partition_id, 100 * partition_id, 6 - partition_id],
+                           [table.fields[2], table.fields[6], table.fields[8]]),
+                GenericRow([10 * partition_id, 100 * partition_id, 6 - partition_id],
+                           [table.fields[2], table.fields[6], table.fields[8]]),
                 [0, 0, 0],
             )
         file_scanner.manifest_file_manager.write(manifest_files[0].file_name, manifest_entries)
@@ -301,18 +310,21 @@ class BinaryRowTest(unittest.TestCase):
                          'f8': [0, -3, -4],
                          'f9': ['w5', 'w8', 'w9']
                          }
-        self.assertEqual(expected_data, actual.to_pydict())
+        self.assertEqual(expected_data, actual.sort_by('f0').to_pydict())
 
         file_scanner = FileScanner(table, lambda: ([], None))
         latest_snapshot = file_scanner.snapshot_manager.get_latest_snapshot()
         manifest_files = file_scanner.manifest_list_manager.read_all(latest_snapshot)
         manifest_entries = file_scanner.manifest_file_manager.read(manifest_files[0].file_name)
         self._transform_manifest_entries(manifest_entries, [])
-        for i, entry in enumerate(manifest_entries):
+        for entry in manifest_entries:
+            partition_id = entry.partition.values[0]
             entry.file.value_stats_cols = ['f2', 'f6', 'f8']
             entry.file.value_stats = SimpleStats(
-                GenericRow([0, 100 * (i + 1), 5 - i], [table.fields[2], table.fields[6], table.fields[8]]),
-                GenericRow([0, 100 * (i + 1), 5 - i], [table.fields[2], table.fields[6], table.fields[8]]),
+                GenericRow([0, 100 * partition_id, 6 - partition_id],
+                           [table.fields[2], table.fields[6], table.fields[8]]),
+                GenericRow([0, 100 * partition_id, 6 - partition_id],
+                           [table.fields[2], table.fields[6], table.fields[8]]),
                 [0, 0, 0],
             )
         file_scanner.manifest_file_manager.write(manifest_files[0].file_name, manifest_entries)

@@ -18,10 +18,17 @@
 
 package org.apache.paimon.operation.commit;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.BinaryRowWriter;
+import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.CentroidIndexMeta;
+import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
+import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileEntry;
@@ -31,16 +38,30 @@ import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.SimpleFileEntry;
 import org.apache.paimon.manifest.SimpleFileEntryWithDV;
 import org.apache.paimon.operation.commit.RetryCommitResult.CommitFailRetryResult;
+import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
+import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.VarCharType;
+import org.apache.paimon.utils.FileStorePathFactory;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.SnapshotManager;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -62,9 +83,181 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class ConflictDetectionTest {
+
+    @Test
+    void testFileEntryWithDVToStringPreservesOriginalOutput() {
+        // Guard the inherited toString() path after moving DV formatting to toStringWithPartition.
+        BinaryRow partition = BinaryRow.singleColumn(12);
+        SimpleFileEntry entry = createFileEntryWithRowId("base", ADD, partition, 2, 10L, 3L);
+        SimpleFileEntryWithDV entryWithDV = new SimpleFileEntryWithDV(entry, "dv-1");
+
+        assertThat(entryWithDV.toString())
+                .isEqualTo(entry + ", {dvFileName=dv-1}")
+                .contains("partition=" + partition);
+    }
+
+    @Test
+    void testConflictEntriesShowPartitionInFullAndSimplifiedExceptions() {
+        // Exceed the 50-entry limit in both lists while preserving DV metadata and the cause.
+        FileStorePathFactory pathFactory = mock(FileStorePathFactory.class);
+        BinaryRow partition = BinaryRow.singleColumn(12);
+        BinaryRow changedPartition = BinaryRow.singleColumn(13);
+        when(pathFactory.getPartitionString(partition)).thenReturn("hr=12/");
+        when(pathFactory.getPartitionString(changedPartition)).thenReturn("hr=13/");
+        ConflictDetection detection =
+                new AppendConflictDetection(
+                        "test-table",
+                        "test-user",
+                        RowType.of(new IntType()),
+                        pathFactory,
+                        BucketMode.HASH_FIXED,
+                        false,
+                        null,
+                        null);
+        SimpleFileEntry entry = createFileEntryWithRowId("base", ADD, partition, 2, 10L, 3L);
+        SimpleFileEntry change =
+                createFileEntryWithRowId("changed", DELETE, changedPartition, 2, 13L, 1L);
+        List<SimpleFileEntry> baseEntries = new ArrayList<>(Collections.nCopies(49, entry));
+        baseEntries.add(createFileEntryWithRowId("base-50", ADD, partition, 2, 13L, 1L));
+        baseEntries.add(createFileEntryWithRowId("base-51", ADD, partition, 2, 14L, 1L));
+        List<SimpleFileEntry> changes =
+                new ArrayList<>(Collections.nCopies(49, new SimpleFileEntryWithDV(change, "dv-1")));
+        changes.add(createFileEntryWithRowId("changed-50", DELETE, changedPartition, 2, 14L, 1L));
+        changes.add(createFileEntryWithRowId("changed-51", DELETE, changedPartition, 2, 15L, 1L));
+        RuntimeException cause = new RuntimeException("original conflict");
+
+        Pair<RuntimeException, RuntimeException> exceptions =
+                detection.createConflictException(
+                        "commit conflict", "base-user", baseEntries, changes, cause);
+
+        assertThat(exceptions.getLeft())
+                .hasMessageContaining("partition=hr=12/")
+                .hasMessageContaining("Changes are:\n{kind=DELETE, partition=hr=13/")
+                .hasMessageContaining("totalBuckets=1")
+                .hasMessageContaining("rowCount=3")
+                .hasMessageContaining("fileName=base-51")
+                .hasMessageContaining("fileName=changed-51")
+                .hasCause(cause);
+        assertThat(exceptions.getRight())
+                .hasMessageContaining("Base entries are:")
+                .hasMessageContaining("Changes are:\n{kind=DELETE, partition=hr=13/")
+                .hasMessageContaining("partition=hr=12/")
+                .hasMessageContaining("dvFileName=dv-1")
+                .hasMessageContaining("fileName=base-50")
+                .hasMessageContaining("fileName=changed-50")
+                .hasMessageNotContaining("fileName=base-51")
+                .hasMessageNotContaining("fileName=changed-51")
+                .hasCause(cause);
+    }
+
+    @Test
+    void testConflictEntriesUseEscapedPartitionPath(@TempDir java.nio.file.Path tempDir) {
+        // Use the real formatter to cover escaping and null defaults in a multi-column partition.
+        RowType partitionType =
+                RowType.of(
+                        new DataType[] {new VarCharType(10), new IntType()},
+                        new String[] {"dt", "hr"});
+        FileStorePathFactory pathFactory =
+                new FileStorePathFactory(
+                        new Path(tempDir.toString()),
+                        partitionType,
+                        "default",
+                        CoreOptions.FILE_FORMAT.defaultValue().toString(),
+                        CoreOptions.DATA_FILE_PREFIX.defaultValue(),
+                        CoreOptions.CHANGELOG_FILE_PREFIX.defaultValue(),
+                        CoreOptions.PARTITION_GENERATE_LEGACY_NAME.defaultValue(),
+                        CoreOptions.FILE_SUFFIX_INCLUDE_COMPRESSION.defaultValue(),
+                        CoreOptions.FILE_COMPRESSION.defaultValue(),
+                        null,
+                        null,
+                        CoreOptions.ExternalPathStrategy.NONE,
+                        null,
+                        false,
+                        null);
+        BinaryRow partition = new BinaryRow(2);
+        BinaryRowWriter writer = new BinaryRowWriter(partition);
+        writer.writeString(0, BinaryString.fromString("a/b=c"));
+        writer.setNullAt(1);
+        writer.complete();
+        ConflictDetection detection =
+                new AppendConflictDetection(
+                        "test-table",
+                        "test-user",
+                        partitionType,
+                        pathFactory,
+                        BucketMode.HASH_FIXED,
+                        false,
+                        null,
+                        null);
+
+        Pair<RuntimeException, RuntimeException> exceptions =
+                detection.createConflictException(
+                        "commit conflict",
+                        "base-user",
+                        Collections.singletonList(
+                                createFileEntryWithRowId("base", ADD, partition, 2, 10L, 3L)),
+                        Collections.emptyList(),
+                        null);
+
+        assertThat(exceptions.getLeft()).hasMessageContaining("partition=dt=a%2Fb%3Dc/hr=default/");
+    }
+
+    @Test
+    void testConflictEntriesForNonPartitionedTable() {
+        // An empty partition schema should produce an explicit label without a path factory.
+        ConflictDetection detection = createConflictDetection(null, false, false);
+        SimpleFileEntry entry = createFileEntry("base", ADD);
+
+        Pair<RuntimeException, RuntimeException> exceptions =
+                detection.createConflictException(
+                        "commit conflict",
+                        "base-user",
+                        Collections.singletonList(entry),
+                        Collections.emptyList(),
+                        null);
+
+        assertThat(exceptions.getLeft())
+                .isSameAs(exceptions.getRight())
+                .hasMessageContaining("partition=<non-partitioned>");
+    }
+
+    @Test
+    void testConflictEntryFormattingFailurePreservesOriginalOutputAndCause() {
+        // A formatting error must not hide the original conflict or discard DV metadata.
+        FileStorePathFactory pathFactory = mock(FileStorePathFactory.class);
+        BinaryRow partition = BinaryRow.singleColumn(12);
+        when(pathFactory.getPartitionString(partition))
+                .thenThrow(new IllegalArgumentException("invalid partition"));
+        ConflictDetection detection =
+                new AppendConflictDetection(
+                        "test-table",
+                        "test-user",
+                        RowType.of(new IntType()),
+                        pathFactory,
+                        BucketMode.HASH_FIXED,
+                        false,
+                        null,
+                        null);
+        RuntimeException cause = new RuntimeException("original conflict");
+        SimpleFileEntry entry = createFileEntryWithRowId("base", ADD, partition, 2, 10L, 3L);
+        SimpleFileEntryWithDV entryWithDV = new SimpleFileEntryWithDV(entry, "dv-1");
+
+        Pair<RuntimeException, RuntimeException> exceptions =
+                detection.createConflictException(
+                        "commit conflict",
+                        "base-user",
+                        Arrays.asList(entry, entryWithDV),
+                        Collections.emptyList(),
+                        cause);
+
+        assertThat(exceptions.getLeft())
+                .hasMessageContaining("Base entries are:\n" + entry + "\n" + entryWithDV)
+                .hasCause(cause);
+    }
 
     @Test
     void testCreateConflictDetectionByTableType() {
@@ -96,7 +289,7 @@ class ConflictDetectionTest {
     }
 
     @Test
-    void testDataEvolutionCompactScansChangedRowRanges() {
+    void testDataEvolutionCompactScansChangedRowRangesAndAddedFile() {
         CommitScanner scanner = mock(CommitScanner.class);
         DataEvolutionConflictDetection detection =
                 (DataEvolutionConflictDetection) createConflictDetection(scanner, true, false);
@@ -109,10 +302,14 @@ class ConflictDetectionTest {
         DataFileMeta dataFile = mock(DataFileMeta.class);
         when(delta.kind()).thenReturn(ADD);
         when(delta.file()).thenReturn(dataFile);
+        when(dataFile.fileName()).thenReturn("added");
         when(dataFile.firstRowId()).thenReturn(10L);
         when(dataFile.nonNullRowIdRange()).thenReturn(changedRange);
         when(scanner.readAllEntriesFromChangedRowRanges(
                         snapshot, changedPartitions, Collections.singletonList(changedRange)))
+                .thenReturn(Collections.emptyList());
+        when(scanner.readAllEntriesFromDataFiles(
+                        snapshot, changedPartitions, Collections.singleton("added")))
                 .thenReturn(Collections.emptyList());
 
         assertThat(
@@ -128,6 +325,9 @@ class ConflictDetectionTest {
         verify(scanner)
                 .readAllEntriesFromChangedRowRanges(
                         snapshot, changedPartitions, Collections.singletonList(changedRange));
+        verify(scanner)
+                .readAllEntriesFromDataFiles(
+                        snapshot, changedPartitions, Collections.singleton("added"));
     }
 
     @Test
@@ -146,7 +346,7 @@ class ConflictDetectionTest {
                 createFileEntryWithRowId("range-base", ADD, partition, 0, 10L, 10L);
         SimpleFileEntry legacyBase = createFileEntry("legacy", ADD);
         SimpleFileEntry dvBase = createFileEntry("dv-base", ADD);
-        Set<String> referencedFiles = new HashSet<>(Arrays.asList("legacy", "dv-base"));
+        Set<String> referencedFiles = new HashSet<>(Arrays.asList("added", "legacy", "dv-base"));
         when(scanner.readAllEntriesFromChangedRowRanges(
                         snapshot, changedPartitions, Collections.singletonList(changedRange)))
                 .thenReturn(Collections.singletonList(rangeBase));
@@ -169,7 +369,7 @@ class ConflictDetectionTest {
     }
 
     @Test
-    void testDataEvolutionCompactWithoutRowRangesReusesRetryScan() {
+    void testDataEvolutionCompactWithoutRowRangesSkipsScan() {
         CommitScanner scanner = mock(CommitScanner.class);
         DataEvolutionConflictDetection detection =
                 (DataEvolutionConflictDetection) createConflictDetection(scanner, true, false);
@@ -177,12 +377,8 @@ class ConflictDetectionTest {
         Snapshot latestSnapshot = snapshot(2);
         List<BinaryRow> changedPartitions = Collections.singletonList(BinaryRow.singleColumn(1));
         SimpleFileEntry oldBase = createFileEntry("old", ADD);
-        SimpleFileEntry removedBase = createFileEntry("old", DELETE);
-        SimpleFileEntry newBase = createFileEntry("new", ADD);
         List<SimpleFileEntry> cachedBase = Collections.singletonList(oldBase);
         CommitFailRetryResult previousAttempt = commitFailRetryResult(previousSnapshot, cachedBase);
-        when(scanner.readIncrementalChanges(previousSnapshot, latestSnapshot, changedPartitions))
-                .thenReturn(Arrays.asList(removedBase, newBase));
 
         assertThat(
                         detection.scanBaseDataFiles(
@@ -193,10 +389,8 @@ class ConflictDetectionTest {
                                 Snapshot.CommitKind.COMPACT,
                                 previousAttempt,
                                 false))
-                .containsExactly(newBase);
-        assertThat(cachedBase).containsExactly(oldBase);
-        verify(scanner, never())
-                .readAllEntriesFromChangedPartitions(latestSnapshot, changedPartitions);
+                .isEmpty();
+        verifyNoInteractions(scanner);
     }
 
     @Test
@@ -326,7 +520,9 @@ class ConflictDetectionTest {
                         snapshot, changedPartitions, Collections.singletonList(changedRange)))
                 .thenReturn(Collections.singletonList(rangeBase));
         when(scanner.readAllEntriesFromDataFiles(
-                        snapshot, changedPartitions, Collections.singleton("legacy")))
+                        snapshot,
+                        changedPartitions,
+                        new HashSet<>(Arrays.asList("added", "legacy"))))
                 .thenReturn(Collections.singletonList(legacyBase));
 
         assertThat(
@@ -343,15 +539,12 @@ class ConflictDetectionTest {
     }
 
     @Test
-    void testDataEvolutionOverwriteFallsBackWithoutSelectors() {
+    void testDataEvolutionOverwriteWithoutSelectorsSkipsScan() {
         CommitScanner scanner = mock(CommitScanner.class);
         DataEvolutionConflictDetection detection =
                 (DataEvolutionConflictDetection) createConflictDetection(scanner, true, false);
         Snapshot snapshot = snapshot(1);
         List<BinaryRow> changedPartitions = Collections.singletonList(BinaryRow.singleColumn(1));
-        List<SimpleFileEntry> expected = Collections.singletonList(createFileEntry("base", ADD));
-        when(scanner.readAllEntriesFromChangedPartitions(snapshot, changedPartitions))
-                .thenReturn(expected);
 
         assertThat(
                         detection.scanBaseDataFiles(
@@ -362,18 +555,91 @@ class ConflictDetectionTest {
                                 Snapshot.CommitKind.OVERWRITE,
                                 null,
                                 false))
-                .isSameAs(expected);
+                .isEmpty();
+        verifyNoInteractions(scanner);
     }
 
     @Test
-    void testDataEvolutionAppendUsesDefaultPartitionScan() {
+    void testDataEvolutionAppendDataFileWithoutRowIdScansReferencedFile() {
         CommitScanner scanner = mock(CommitScanner.class);
         DataEvolutionConflictDetection detection =
                 (DataEvolutionConflictDetection) createConflictDetection(scanner, true, false);
         Snapshot snapshot = snapshot(1);
         List<BinaryRow> changedPartitions = Collections.singletonList(BinaryRow.singleColumn(1));
-        List<SimpleFileEntry> expected = Collections.singletonList(createFileEntry("base", ADD));
-        when(scanner.readAllEntriesFromChangedPartitions(snapshot, changedPartitions))
+        Set<String> referencedDataFiles = Collections.singleton("new");
+        List<SimpleFileEntry> expected = Collections.singletonList(createFileEntry("new", ADD));
+        when(scanner.readAllEntriesFromDataFiles(snapshot, changedPartitions, referencedDataFiles))
+                .thenReturn(expected);
+
+        assertThat(
+                        detection.scanBaseDataFiles(
+                                snapshot,
+                                changedPartitions,
+                                Collections.singletonList(manifestEntry(ADD, "new", null, null)),
+                                Collections.emptyList(),
+                                Snapshot.CommitKind.APPEND,
+                                null,
+                                false))
+                .isSameAs(expected);
+        verify(scanner)
+                .readAllEntriesFromDataFiles(snapshot, changedPartitions, referencedDataFiles);
+        verify(scanner, never()).readAllEntriesFromChangedPartitions(snapshot, changedPartitions);
+    }
+
+    @Test
+    void testDataEvolutionAppendDataFilesUseSelectiveScans() {
+        CommitScanner scanner = mock(CommitScanner.class);
+        DataEvolutionConflictDetection detection =
+                (DataEvolutionConflictDetection) createConflictDetection(scanner, true, false);
+        Snapshot snapshot = snapshot(1);
+        BinaryRow partition = BinaryRow.singleColumn(1);
+        List<BinaryRow> changedPartitions = Collections.singletonList(partition);
+        Range changedRange = new Range(10, 19);
+        SimpleFileEntry rangeBase =
+                createFileEntryWithRowId("updated", ADD, partition, 0, 10L, 10L);
+        SimpleFileEntry referencedBase = createFileEntry("duplicate", ADD);
+        when(scanner.readAllEntriesFromChangedRowRanges(
+                        snapshot, changedPartitions, Collections.singletonList(changedRange)))
+                .thenReturn(Collections.singletonList(rangeBase));
+        when(scanner.readAllEntriesFromDataFiles(
+                        snapshot, changedPartitions, Collections.singleton("duplicate")))
+                .thenReturn(Collections.singletonList(referencedBase));
+
+        assertThat(
+                        detection.scanBaseDataFiles(
+                                snapshot,
+                                changedPartitions,
+                                Arrays.asList(
+                                        manifestEntry(ADD, "updated", 10L, changedRange),
+                                        manifestEntry(ADD, "duplicate", null, null)),
+                                Collections.emptyList(),
+                                Snapshot.CommitKind.APPEND,
+                                null,
+                                false))
+                .containsExactly(rangeBase, referencedBase);
+        verify(scanner)
+                .readAllEntriesFromChangedRowRanges(
+                        snapshot, changedPartitions, Collections.singletonList(changedRange));
+        verify(scanner)
+                .readAllEntriesFromDataFiles(
+                        snapshot, changedPartitions, Collections.singleton("duplicate"));
+        verify(scanner, never()).readAllEntriesFromChangedPartitions(snapshot, changedPartitions);
+    }
+
+    @Test
+    void testDataEvolutionIndexOnlyAppendScansChangedRowRanges() {
+        CommitScanner scanner = mock(CommitScanner.class);
+        DataEvolutionConflictDetection detection =
+                (DataEvolutionConflictDetection) createConflictDetection(scanner, true, false);
+        Snapshot snapshot = snapshot(1);
+        BinaryRow partition = BinaryRow.singleColumn(1);
+        List<BinaryRow> changedPartitions = Collections.singletonList(partition);
+        Range changedRange = new Range(10, 19);
+        List<SimpleFileEntry> expected =
+                Collections.singletonList(
+                        createFileEntryWithRowId("base", ADD, partition, 0, 10L, 10L));
+        when(scanner.readAllEntriesFromChangedRowRanges(
+                        snapshot, changedPartitions, Collections.singletonList(changedRange)))
                 .thenReturn(expected);
 
         assertThat(
@@ -381,11 +647,21 @@ class ConflictDetectionTest {
                                 snapshot,
                                 changedPartitions,
                                 Collections.emptyList(),
-                                Collections.emptyList(),
+                                Collections.singletonList(
+                                        createGlobalIndexEntry(
+                                                "idx",
+                                                ADD,
+                                                partition,
+                                                changedRange.from,
+                                                changedRange.to)),
                                 Snapshot.CommitKind.APPEND,
                                 null,
                                 false))
-                .isSameAs(expected);
+                .containsExactlyElementsOf(expected);
+        verify(scanner)
+                .readAllEntriesFromChangedRowRanges(
+                        snapshot, changedPartitions, Collections.singletonList(changedRange));
+        verify(scanner, never()).readAllEntriesFromChangedPartitions(snapshot, changedPartitions);
     }
 
     @Test
@@ -1095,6 +1371,74 @@ class ConflictDetectionTest {
     }
 
     @Test
+    void testCheckRowIdExistenceRejectsStaleDeleteAfterReassign() {
+        DataEvolutionConflictDetection detection = createConflictDetection();
+
+        List<SimpleFileEntry> baseEntries =
+                Collections.singletonList(createFileEntryWithRowId("f1", ADD, 100L, 10L));
+        List<SimpleFileEntry> deltaEntries =
+                Collections.singletonList(createFileEntryWithRowId("f1", DELETE, 0L, 10L));
+
+        Optional<RuntimeException> result =
+                detection.checkConflicts(
+                        snapshot(1),
+                        baseEntries,
+                        deltaEntries,
+                        Collections.emptyList(),
+                        null,
+                        Snapshot.CommitKind.APPEND);
+
+        assertThat(result).isPresent();
+        assertThat(result.get())
+                .isInstanceOf(RowIdExistenceConflictException.class)
+                .hasMessageContaining("DELETE for file 'f1'")
+                .hasMessageContaining("firstRowId=0, rowCount=10")
+                .hasMessageContaining("firstRowId=100, rowCount=10");
+    }
+
+    @Test
+    void testCheckRowIdExistenceRejectsStaleDeleteWithDifferentRowCount() {
+        DataEvolutionConflictDetection detection = createConflictDetection();
+
+        List<SimpleFileEntry> baseEntries =
+                Collections.singletonList(createFileEntryWithRowId("f1", ADD, 0L, 20L));
+        List<SimpleFileEntry> deltaEntries =
+                Collections.singletonList(createFileEntryWithRowId("f1", DELETE, 0L, 10L));
+
+        Optional<RuntimeException> result =
+                detection.checkConflicts(
+                        snapshot(1),
+                        baseEntries,
+                        deltaEntries,
+                        Collections.emptyList(),
+                        null,
+                        Snapshot.CommitKind.APPEND);
+
+        assertThat(result).isPresent();
+        assertThat(result.get()).isInstanceOf(RowIdExistenceConflictException.class);
+    }
+
+    @Test
+    void testCheckRowIdExistenceAllowsDeleteWithCurrentAssignment() {
+        DataEvolutionConflictDetection detection = createConflictDetection();
+
+        List<SimpleFileEntry> baseEntries =
+                Collections.singletonList(createFileEntryWithRowId("f1", ADD, 100L, 10L));
+        List<SimpleFileEntry> deltaEntries =
+                Collections.singletonList(createFileEntryWithRowId("f1", DELETE, 100L, 10L));
+
+        assertThat(
+                        detection.checkConflicts(
+                                snapshot(1),
+                                baseEntries,
+                                deltaEntries,
+                                Collections.emptyList(),
+                                null,
+                                Snapshot.CommitKind.APPEND))
+                .isEmpty();
+    }
+
+    @Test
     void testCheckRowIdExistenceSkipsWhenNextRowIdNull() {
         DataEvolutionConflictDetection detection = createConflictDetection();
 
@@ -1187,7 +1531,7 @@ class ConflictDetectionTest {
     }
 
     @Test
-    void testCheckRowIdRangeConflictsUsesRetryableExceptionForDataFiles() {
+    void testCheckRowIdRangeConflictsUsesRetryableExceptionForDataFiles() throws Exception {
         DataEvolutionConflictDetection detection = createConflictDetection();
 
         Optional<RuntimeException> exception =
@@ -1203,7 +1547,24 @@ class ConflictDetectionTest {
                         Snapshot.CommitKind.COMPACT);
 
         assertThat(exception).isPresent();
-        assertThat(exception.get()).isInstanceOf(DataEvolutionRowRangeConflictException.class);
+        assertThat(exception.get())
+                .isInstanceOf(DataEvolutionRowRangeConflictException.class)
+                .hasMessageContaining("partition=<non-partitioned>");
+        DataEvolutionRowRangeConflictException conflict =
+                (DataEvolutionRowRangeConflictException) exception.get();
+        assertThat(conflict.conflictingFiles())
+                .contains(createFileEntryWithRowId("compacted", ADD, 0L, 4L).identifier());
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ObjectOutputStream output = new ObjectOutputStream(bytes)) {
+            output.writeObject(conflict);
+        }
+        try (ObjectInputStream input =
+                new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            DataEvolutionRowRangeConflictException restored =
+                    (DataEvolutionRowRangeConflictException) input.readObject();
+            assertThat(restored.conflictingFiles())
+                    .containsExactlyElementsOf(conflict.conflictingFiles());
+        }
     }
 
     @Test
@@ -1224,11 +1585,55 @@ class ConflictDetectionTest {
         assertThat(exception).isPresent();
         assertThat(exception.get())
                 .isNotInstanceOf(DataEvolutionRowRangeConflictException.class)
+                .hasMessageContaining("partition=<non-partitioned>")
                 .hasMessageContaining("dedicated file")
                 .hasMessageContaining("p1.blob")
                 .hasMessageContaining("spans multiple data file ranges")
                 .hasMessageContaining("f1")
                 .hasMessageContaining("f2");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"compacted", "p1.blob", "p1.vector.data"})
+    void testRowRangeConflictEntriesShowPartitions(String fileName) {
+        // Cover overlapping data files and dedicated blob/vector files spanning adjacent ranges.
+        BinaryRow partition = BinaryRow.singleColumn(12);
+        FileStorePathFactory pathFactory = mock(FileStorePathFactory.class);
+        when(pathFactory.getPartitionString(partition)).thenReturn("hr=12/");
+        DataEvolutionConflictDetection detection =
+                new DataEvolutionConflictDetection(
+                        "test-table",
+                        "test-user",
+                        RowType.of(new DataType[] {new IntType()}, new String[] {"hr"}),
+                        pathFactory,
+                        BucketMode.HASH_FIXED,
+                        false,
+                        false,
+                        null,
+                        null,
+                        null);
+
+        Optional<RuntimeException> exception =
+                detection.checkConflicts(
+                        snapshot(1),
+                        Arrays.asList(
+                                createFileEntryWithRowId("f1", ADD, partition, 0, 0L, 2L),
+                                createFileEntryWithRowId("f2", ADD, partition, 0, 2L, 2L)),
+                        Collections.singletonList(
+                                createFileEntryWithRowId(fileName, ADD, partition, 0, 0L, 4L)),
+                        Collections.emptyList(),
+                        null,
+                        Snapshot.CommitKind.COMPACT);
+
+        assertThat(exception).isPresent();
+        assertThat(exception.get())
+                .hasMessageContaining("partition=hr=12/")
+                .hasMessageNotContaining("partition=org.apache.paimon.data.BinaryRow@")
+                .hasMessageContaining("fileName=f1")
+                .hasMessageContaining("fileName=f2")
+                .hasMessageContaining("fileName=" + fileName)
+                .hasMessageContaining("rowCount=4")
+                .hasMessageContaining("firstRowId=0");
     }
 
     @Test
@@ -1334,6 +1739,144 @@ class ConflictDetectionTest {
     }
 
     @Test
+    void testCentroidIndexChecksContiguousSourceRange() {
+        byte[] meta = CentroidIndexMeta.router(new ResultEntry("model", 0, null), 2).meta();
+        IndexManifestEntry index = centroidRouter("first", 10, 19, 1, meta);
+        List<SimpleFileEntry> data =
+                Arrays.asList(
+                        createFileEntryWithRowId("a", ADD, 10L, 10L),
+                        createFileEntryWithRowId("b", ADD, 100L, 10L));
+        assertThat(
+                        createConflictDetection()
+                                .checkConflicts(
+                                        snapshot(1),
+                                        data,
+                                        Collections.emptyList(),
+                                        Collections.singletonList(index),
+                                        null,
+                                        Snapshot.CommitKind.APPEND))
+                .isNotPresent();
+        assertThat(
+                        createConflictDetection()
+                                .checkConflicts(
+                                        snapshot(1),
+                                        data.subList(1, 2),
+                                        Collections.emptyList(),
+                                        Collections.singletonList(index),
+                                        null,
+                                        Snapshot.CommitKind.APPEND))
+                .isPresent();
+
+        Snapshot concurrent = snapshot(2);
+        SnapshotManager snapshots = mock(SnapshotManager.class);
+        when(snapshots.snapshot(2)).thenReturn(concurrent);
+        CommitScanner scanner = mock(CommitScanner.class);
+        TableSchema schema =
+                TableSchema.create(
+                        0,
+                        new Schema.Builder()
+                                .column("label", new IntType())
+                                .column("v", new IntType())
+                                .build());
+        when(scanner.schema(0)).thenReturn(schema);
+        ManifestEntry updated = manifestEntry(ADD, "updated", 10L, new Range(10, 19));
+        when(updated.partition()).thenReturn(BinaryRow.EMPTY_ROW);
+        when(updated.file().writeCols()).thenReturn(Collections.singletonList("v"));
+        when(scanner.readIncrementalEntries(
+                        concurrent, Collections.singletonList(BinaryRow.EMPTY_ROW)))
+                .thenReturn(Collections.singletonList(updated));
+        ConflictDetection detection =
+                createConflictDetection(scanner, true, false, false, snapshots);
+        assertThat(
+                        detection.checkConflicts(
+                                concurrent,
+                                data,
+                                Collections.emptyList(),
+                                Collections.singletonList(index),
+                                null,
+                                Snapshot.CommitKind.APPEND))
+                .hasValueSatisfying(
+                        error -> assertThat(error).hasMessageContaining("source rows changed"));
+        when(updated.file().writeCols()).thenReturn(Collections.singletonList("label"));
+        assertThat(
+                        detection.checkConflicts(
+                                concurrent,
+                                data,
+                                Collections.emptyList(),
+                                Collections.singletonList(index),
+                                null,
+                                Snapshot.CommitKind.APPEND))
+                .isEmpty();
+        IndexManifestEntry bitmapIndex = centroidRouter("first", 10, 19, 1, meta, 0);
+        assertThat(
+                        detection.checkConflicts(
+                                concurrent,
+                                data,
+                                Collections.emptyList(),
+                                Collections.singletonList(bitmapIndex),
+                                null,
+                                Snapshot.CommitKind.APPEND))
+                .hasValueSatisfying(
+                        error -> assertThat(error).hasMessageContaining("source rows changed"));
+        // A second router starts at snapshot 2. The change in its interval in that
+        // snapshot is already included in its training data. Both are active in snapshot 3.
+        IndexManifestEntry second = centroidRouter("second", 100, 109, 2, meta);
+        ManifestEntry appended = manifestEntry(ADD, "appended", 100L, new Range(100, 109));
+        when(appended.partition()).thenReturn(BinaryRow.EMPTY_ROW);
+        when(appended.file().writeCols()).thenReturn(null);
+        List<BinaryRow> partitions = Collections.singletonList(BinaryRow.EMPTY_ROW);
+        when(scanner.readIncrementalEntries(concurrent, partitions))
+                .thenReturn(Collections.singletonList(appended));
+        Snapshot latest = snapshot(3);
+        when(snapshots.snapshot(3)).thenReturn(latest);
+        assertThat(
+                        detection.checkConflicts(
+                                latest,
+                                data,
+                                Collections.emptyList(),
+                                Arrays.asList(index, second),
+                                null,
+                                Snapshot.CommitKind.APPEND))
+                .isNotPresent();
+        verify(scanner, times(4)).readIncrementalEntries(concurrent, partitions);
+        verify(scanner).readIncrementalEntries(latest, partitions);
+
+        when(scanner.readIncrementalEntries(latest, partitions))
+                .thenReturn(Collections.singletonList(appended));
+        assertThat(
+                        detection.checkConflicts(
+                                latest,
+                                data,
+                                Collections.emptyList(),
+                                Arrays.asList(index, second),
+                                null,
+                                Snapshot.CommitKind.APPEND))
+                .hasValueSatisfying(
+                        error -> assertThat(error).hasMessageContaining("source rows changed"));
+    }
+
+    private IndexManifestEntry centroidRouter(
+            String name, long from, long to, long snapshot, byte[] meta, int... extraFields) {
+        IndexFileMeta file =
+                new IndexFileMeta(
+                        "ivf-pq",
+                        name,
+                        100,
+                        0,
+                        null,
+                        null,
+                        new GlobalIndexMeta(
+                                from,
+                                to,
+                                1,
+                                extraFields.length == 0 ? null : extraFields,
+                                meta,
+                                new org.apache.paimon.index.DataEvolutionIndexSourceMeta(snapshot)
+                                        .serialize()));
+        return new IndexManifestEntry(ADD, BinaryRow.EMPTY_ROW, 0, file);
+    }
+
+    @Test
     void testCheckGlobalIndexRowIdExistenceBaseFileRemoved() {
         DataEvolutionConflictDetection detection = createConflictDetection();
 
@@ -1408,6 +1951,280 @@ class ConflictDetectionTest {
         return (DataEvolutionConflictDetection) createConflictDetection(null, true, false);
     }
 
+    @Test
+    void testIndexOnlyCompactionSkipsDataFileConflictDetection() {
+        IndexFileHandler handler = mock(IndexFileHandler.class);
+        CommitScanner scanner = mock(CommitScanner.class);
+        DataEvolutionConflictDetection detection = indexCompactionDetection(handler, scanner);
+        Snapshot snapshot = indexSnapshot("indexes");
+        IndexManifestEntry first = createGlobalIndexEntry("first", ADD, EMPTY_ROW, 0, 49);
+        IndexManifestEntry second = createGlobalIndexEntry("second", ADD, EMPTY_ROW, 50, 99);
+        when(handler.readManifest("indexes"))
+                .thenReturn(
+                        Arrays.asList(
+                                first,
+                                second,
+                                createGlobalIndexEntry("retained", ADD, EMPTY_ROW, 100, 199)));
+
+        assertThat(
+                        detection.canSkipDataFileConflictDetection(
+                                snapshot,
+                                Collections.emptyList(),
+                                Arrays.asList(
+                                        first.toDeleteEntry(),
+                                        second.toDeleteEntry(),
+                                        createGlobalIndexEntry("output-1", ADD, EMPTY_ROW, 0, 99),
+                                        createGlobalIndexEntry("output-2", ADD, EMPTY_ROW, 0, 99)),
+                                Snapshot.CommitKind.COMPACT))
+                .isTrue();
+        verify(handler).readManifest("indexes");
+        verifyNoInteractions(scanner);
+    }
+
+    @Test
+    void testIndexOnlyCompactionRechecksInputsForEverySnapshot() {
+        IndexFileHandler handler = mock(IndexFileHandler.class);
+        DataEvolutionConflictDetection detection = indexCompactionDetection(handler, null);
+        IndexManifestEntry input = createGlobalIndexEntry("input", ADD, EMPTY_ROW, 0, 99);
+        List<IndexManifestEntry> changes =
+                Arrays.asList(
+                        input.toDeleteEntry(),
+                        createGlobalIndexEntry("output", ADD, EMPTY_ROW, 0, 99));
+        when(handler.readManifest("before")).thenReturn(Collections.singletonList(input));
+        when(handler.readManifest("after-append")).thenReturn(Collections.singletonList(input));
+        when(handler.readManifest("after-reassign"))
+                .thenReturn(
+                        Collections.singletonList(
+                                createGlobalIndexEntry("input", ADD, EMPTY_ROW, 1000, 1099)));
+        when(handler.readManifest("after-replacement"))
+                .thenReturn(
+                        Collections.singletonList(
+                                createGlobalIndexEntry("other", ADD, EMPTY_ROW, 0, 99)));
+
+        for (String manifest : Arrays.asList("before", "after-append")) {
+            assertThat(
+                            detection.canSkipDataFileConflictDetection(
+                                    indexSnapshot(manifest),
+                                    Collections.emptyList(),
+                                    changes,
+                                    Snapshot.CommitKind.COMPACT))
+                    .isTrue();
+        }
+        for (String manifest : Arrays.asList("after-reassign", "after-replacement")) {
+            assertThat(
+                            detection.canSkipDataFileConflictDetection(
+                                    indexSnapshot(manifest),
+                                    Collections.emptyList(),
+                                    changes,
+                                    Snapshot.CommitKind.COMPACT))
+                    .isFalse();
+        }
+    }
+
+    @Test
+    void testIndexOnlyCompactionRequiresMatchingInputMetadata() {
+        IndexFileHandler handler = mock(IndexFileHandler.class);
+        DataEvolutionConflictDetection detection = indexCompactionDetection(handler, null);
+        IndexManifestEntry input = createGlobalIndexEntry("input", ADD, EMPTY_ROW, 0, 99);
+        List<IndexManifestEntry> changes =
+                Arrays.asList(
+                        input.toDeleteEntry(),
+                        createGlobalIndexEntry("output", ADD, EMPTY_ROW, 0, 99));
+        List<IndexManifestEntry> changedInputs =
+                Arrays.asList(
+                        new IndexManifestEntry(
+                                ADD, BinaryRow.singleColumn(1), 0, input.indexFile()),
+                        new IndexManifestEntry(ADD, EMPTY_ROW, 1, input.indexFile()),
+                        input.toDeleteEntry(),
+                        indexEntryWithMeta(
+                                "input", "btree", new GlobalIndexMeta(0, 99, 1, null, null)),
+                        indexEntryWithMeta(
+                                "input",
+                                "btree",
+                                new GlobalIndexMeta(0, 99, 0, new int[] {1}, null)),
+                        indexEntryWithMeta(
+                                "input",
+                                "btree",
+                                new GlobalIndexMeta(0, 99, 0, null, new byte[] {1})),
+                        indexEntryWithMeta(
+                                "input",
+                                "btree",
+                                new GlobalIndexMeta(0, 99, 0, null, null, new byte[] {1})),
+                        indexEntryWithMeta(
+                                "input", "bitmap", new GlobalIndexMeta(0, 99, 0, null, null)));
+        for (IndexManifestEntry changedInput : changedInputs) {
+            when(handler.readManifest("indexes"))
+                    .thenReturn(Collections.singletonList(changedInput));
+            assertThat(
+                            detection.canSkipDataFileConflictDetection(
+                                    indexSnapshot("indexes"),
+                                    Collections.emptyList(),
+                                    changes,
+                                    Snapshot.CommitKind.COMPACT))
+                    .as("changed input: %s", changedInput)
+                    .isFalse();
+        }
+    }
+
+    @Test
+    void testIndexOnlyCompactionRequiresMatchingOutputScope() {
+        IndexFileHandler handler = mock(IndexFileHandler.class);
+        DataEvolutionConflictDetection detection = indexCompactionDetection(handler, null);
+        IndexManifestEntry input = createGlobalIndexEntry("input", ADD, EMPTY_ROW, 0, 99);
+        IndexManifestEntry output = createGlobalIndexEntry("output", ADD, EMPTY_ROW, 0, 99);
+        List<IndexManifestEntry> changedOutputs =
+                Arrays.asList(
+                        new IndexManifestEntry(
+                                ADD, BinaryRow.singleColumn(1), 0, output.indexFile()),
+                        new IndexManifestEntry(ADD, EMPTY_ROW, 1, output.indexFile()),
+                        indexEntryWithMeta(
+                                "output", "bitmap", new GlobalIndexMeta(0, 99, 0, null, null)),
+                        indexEntryWithMeta(
+                                "output", "btree", new GlobalIndexMeta(0, 99, 1, null, null)),
+                        indexEntryWithMeta(
+                                "output",
+                                "btree",
+                                new GlobalIndexMeta(0, 99, 0, new int[] {1}, null)));
+        for (IndexManifestEntry changedOutput : changedOutputs) {
+            assertThat(
+                            detection.canSkipDataFileConflictDetection(
+                                    indexSnapshot("indexes"),
+                                    Collections.emptyList(),
+                                    Arrays.asList(input.toDeleteEntry(), changedOutput),
+                                    Snapshot.CommitKind.COMPACT))
+                    .isFalse();
+        }
+        verifyNoInteractions(handler);
+    }
+
+    @Test
+    void testIndexOnlyCompactionDoesNotFillGapsOrChangeCoverage() {
+        IndexFileHandler handler = mock(IndexFileHandler.class);
+        DataEvolutionConflictDetection detection = indexCompactionDetection(handler, null);
+        IndexManifestEntry first = createGlobalIndexEntry("first", DELETE, EMPTY_ROW, 0, 49);
+        IndexManifestEntry second = createGlobalIndexEntry("second", DELETE, EMPTY_ROW, 60, 99);
+        for (Range output : Arrays.asList(new Range(0, 99), new Range(0, 49), new Range(0, 109))) {
+            assertThat(
+                            detection.canSkipDataFileConflictDetection(
+                                    indexSnapshot("indexes"),
+                                    Collections.emptyList(),
+                                    Arrays.asList(
+                                            first,
+                                            second,
+                                            createGlobalIndexEntry(
+                                                    "output",
+                                                    ADD,
+                                                    EMPTY_ROW,
+                                                    output.from,
+                                                    output.to)),
+                                    Snapshot.CommitKind.COMPACT))
+                    .isFalse();
+        }
+        verifyNoInteractions(handler);
+    }
+
+    @Test
+    void testIndexOnlyCompactionFallsBackForOtherIndexChanges() {
+        IndexFileHandler handler = mock(IndexFileHandler.class);
+        DataEvolutionConflictDetection detection = indexCompactionDetection(handler, null);
+        IndexManifestEntry input = createGlobalIndexEntry("input", DELETE, EMPTY_ROW, 0, 99);
+        IndexManifestEntry output = createGlobalIndexEntry("output", ADD, EMPTY_ROW, 0, 99);
+        List<List<IndexManifestEntry>> changes =
+                Arrays.asList(
+                        Collections.emptyList(),
+                        Collections.singletonList(input),
+                        Collections.singletonList(output),
+                        Arrays.asList(input, input, output),
+                        Arrays.asList(input, output, output),
+                        Arrays.asList(
+                                input, createGlobalIndexEntry("input", ADD, EMPTY_ROW, 0, 99)),
+                        Arrays.asList(
+                                input,
+                                output,
+                                createDvIndexEntry("dv", ADD, Collections.singletonList("data"))));
+        for (List<IndexManifestEntry> change : changes) {
+            assertThat(
+                            detection.canSkipDataFileConflictDetection(
+                                    indexSnapshot("indexes"),
+                                    Collections.emptyList(),
+                                    change,
+                                    Snapshot.CommitKind.COMPACT))
+                    .isFalse();
+        }
+        verifyNoInteractions(handler);
+    }
+
+    @Test
+    void testIndexOnlyCompactionDoesNotBypassDataOrHistoricalChecks() {
+        IndexFileHandler handler = mock(IndexFileHandler.class);
+        DataEvolutionConflictDetection detection = indexCompactionDetection(handler, null);
+        List<IndexManifestEntry> changes =
+                Arrays.asList(
+                        createGlobalIndexEntry("input", DELETE, EMPTY_ROW, 0, 99),
+                        createGlobalIndexEntry("output", ADD, EMPTY_ROW, 0, 99));
+        for (Snapshot.CommitKind kind :
+                Arrays.asList(Snapshot.CommitKind.APPEND, Snapshot.CommitKind.OVERWRITE)) {
+            assertThat(
+                            detection.canSkipDataFileConflictDetection(
+                                    indexSnapshot("indexes"),
+                                    Collections.emptyList(),
+                                    changes,
+                                    kind))
+                    .isFalse();
+        }
+        assertThat(
+                        detection.canSkipDataFileConflictDetection(
+                                indexSnapshot("indexes"),
+                                Collections.singletonList(
+                                        manifestEntry(ADD, "data", 0L, new Range(0, 99))),
+                                changes,
+                                Snapshot.CommitKind.COMPACT))
+                .isFalse();
+        assertThat(
+                        detection.canSkipDataFileConflictDetection(
+                                snapshot(1),
+                                Collections.emptyList(),
+                                changes,
+                                Snapshot.CommitKind.COMPACT))
+                .isFalse();
+        detection.setRowIdCheckFromSnapshot(1L);
+        assertThat(
+                        detection.canSkipDataFileConflictDetection(
+                                indexSnapshot("indexes"),
+                                Collections.emptyList(),
+                                changes,
+                                Snapshot.CommitKind.COMPACT))
+                .isFalse();
+        verifyNoInteractions(handler);
+    }
+
+    private DataEvolutionConflictDetection indexCompactionDetection(
+            IndexFileHandler handler, @Nullable CommitScanner scanner) {
+        return new DataEvolutionConflictDetection(
+                "test-table",
+                "test-user",
+                RowType.of(),
+                null,
+                BucketMode.BUCKET_UNAWARE,
+                false,
+                false,
+                handler,
+                null,
+                scanner);
+    }
+
+    private Snapshot indexSnapshot(String manifest) {
+        Snapshot snapshot = mock(Snapshot.class);
+        when(snapshot.indexManifest()).thenReturn(manifest);
+        return snapshot;
+    }
+
+    private IndexManifestEntry indexEntryWithMeta(
+            String fileName, String indexType, GlobalIndexMeta meta) {
+        return new IndexManifestEntry(
+                ADD, EMPTY_ROW, 0, new IndexFileMeta(indexType, fileName, 11, 1, meta, null));
+    }
+
     private ConflictDetection createConflictDetection(
             @Nullable CommitScanner scanner,
             boolean dataEvolutionEnabled,
@@ -1430,6 +2247,7 @@ class ConflictDetectionTest {
                 BucketMode.HASH_FIXED,
                 false,
                 dataEvolutionEnabled,
+                false,
                 pkClusteringOverride,
                 null,
                 snapshotManager,
@@ -1472,6 +2290,7 @@ class ConflictDetectionTest {
                 null,
                 null,
                 "commit-user",
+                null,
                 id,
                 Snapshot.CommitKind.APPEND,
                 id,

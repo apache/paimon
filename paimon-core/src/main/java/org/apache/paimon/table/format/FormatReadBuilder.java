@@ -25,6 +25,8 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.format.FileFormatDiscover;
 import org.apache.paimon.format.FormatReaderContext;
 import org.apache.paimon.format.FormatReaderFactory;
+import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileRecordReader;
 import org.apache.paimon.mergetree.compact.ConcatRecordReader;
 import org.apache.paimon.options.CatalogOptions;
@@ -34,7 +36,9 @@ import org.apache.paimon.partition.PartitionUtils;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.TopN;
+import org.apache.paimon.reader.EmptyRecordReader;
 import org.apache.paimon.reader.FileRecordReader;
+import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.reader.ReaderSupplier;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FormatTable;
@@ -48,6 +52,9 @@ import org.apache.paimon.utils.Filter;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RowRangeIndex;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
@@ -71,12 +78,17 @@ public class FormatReadBuilder implements ReadBuilder {
 
     private static final long serialVersionUID = 1L;
 
+    private static final Logger LOG = LoggerFactory.getLogger(FormatReadBuilder.class);
+
     private final FormatTable table;
     private RowType readType;
     private final CoreOptions options;
     @Nullable private Predicate filter;
     @Nullable private PartitionPredicate partitionFilter;
+    // Keep the legacy field for Java serialization compatibility.
     @Nullable private Integer limit;
+    @Nullable private Long longLimit;
+    @Nullable private transient FormatTableFileIOResolver fileIOResolver;
 
     public FormatReadBuilder(FormatTable table) {
         this.table = table;
@@ -158,6 +170,14 @@ public class FormatReadBuilder implements ReadBuilder {
     @Override
     public ReadBuilder withLimit(int limit) {
         this.limit = limit;
+        this.longLimit = (long) limit;
+        return this;
+    }
+
+    @Override
+    public ReadBuilder withLimit(long limit) {
+        this.longLimit = limit;
+        this.limit = limit >= Integer.MIN_VALUE && limit <= Integer.MAX_VALUE ? (int) limit : null;
         return this;
     }
 
@@ -173,57 +193,98 @@ public class FormatReadBuilder implements ReadBuilder {
                 partitionFilter = partitionPredicateOpt.get();
             }
         }
-        return new FormatTableScan(table, partitionFilter, limit);
+        return new FormatTableScan(table, partitionFilter, effectiveLimit());
     }
 
     @Override
     public TableRead newRead() {
-        return new FormatTableRead(readType(), table.rowType(), this, filter, limit);
+        return new FormatTableRead(readType(), table.rowType(), this, filter, effectiveLimit());
+    }
+
+    @Nullable
+    private Long effectiveLimit() {
+        return longLimit != null ? longLimit : limit == null ? null : limit.longValue();
     }
 
     protected RecordReader<InternalRow> createReader(FormatDataSplit dataSplit) throws IOException {
+        return createReader(dataSplit, null);
+    }
+
+    protected RecordReader<InternalRow> createReader(
+            FormatDataSplit dataSplit, @Nullable ReadBatchSizer readBatchSizer) throws IOException {
+        return createReader(dataSplit, readBatchSizer, readType());
+    }
+
+    protected RecordReader<InternalRow> createReader(
+            FormatDataSplit dataSplit, @Nullable ReadBatchSizer readBatchSizer, RowType readType)
+            throws IOException {
         // Skip pushing down partition filters to reader.
         List<Predicate> readFilters =
                 excludePredicateWithFields(
                         PredicateBuilder.splitAnd(filter), new HashSet<>(table.partitionKeys()));
         RowType dataRowType = getRowTypeWithoutPartition(table.rowType(), table.partitionKeys());
-        RowType readRowType = getRowTypeWithoutPartition(readType(), table.partitionKeys());
+        RowType readRowType = getRowTypeWithoutPartition(readType, table.partitionKeys());
+        Options fileOptions = new Options(options.toConfiguration().toMap());
+        fileOptions.set(
+                CoreOptions.FILE_FORMAT,
+                FormatTablePartitionOptions.fileFormat(
+                        fileOptions.toMap(),
+                        dataSplit.fileFormat() == null
+                                ? null
+                                : Collections.singletonMap(
+                                        CoreOptions.FILE_FORMAT.key(), dataSplit.fileFormat())));
         FormatReaderFactory readerFactory =
-                FileFormatDiscover.of(options)
-                        .discover(options.formatType())
+                FileFormatDiscover.of(new CoreOptions(fileOptions))
+                        .discover(fileOptions.get(CoreOptions.FILE_FORMAT))
                         .createReaderFactory(dataRowType, readRowType, readFilters);
 
         Pair<int[], RowType> partitionMapping =
                 PartitionUtils.getPartitionMapping(
-                        table.partitionKeys(), readType().getFields(), table.partitionType());
+                        table.partitionKeys(), readType.getFields(), table.partitionType());
 
         BinaryRow partition = dataSplit.partition();
+        FileIO fileIO = fileIOResolver().fileIO(dataSplit.useCatalogContextFileIO());
         List<ReaderSupplier<InternalRow>> suppliers = new ArrayList<>();
         for (FormatDataSplit.FileMeta file : dataSplit.files()) {
-            suppliers.add(() -> createFileReader(file, partition, readerFactory, partitionMapping));
+            suppliers.add(
+                    () ->
+                            createFileReader(
+                                    fileIO,
+                                    file,
+                                    partition,
+                                    readerFactory,
+                                    partitionMapping,
+                                    readBatchSizer,
+                                    readType));
         }
         return ConcatRecordReader.create(suppliers);
     }
 
     private RecordReader<InternalRow> createFileReader(
+            FileIO fileIO,
             FormatDataSplit.FileMeta file,
             @Nullable BinaryRow partition,
             FormatReaderFactory readerFactory,
-            Pair<int[], RowType> partitionMapping)
+            Pair<int[], RowType> partitionMapping,
+            @Nullable ReadBatchSizer readBatchSizer,
+            RowType readType)
             throws IOException {
         FormatReaderContext formatReaderContext =
-                new FormatReaderContext(table.fileIO(), file.filePath(), file.fileSize(), null);
+                new FormatReaderContext(
+                        fileIO, file.filePath(), file.fileSize(), null, readBatchSizer);
+        Long length = file.length();
+        if (length == null) {
+            checkArgument(file.offset() == 0, "Offset must be 0.");
+        }
         try {
             FileRecordReader<InternalRow> reader;
-            Long length = file.length();
             if (length != null) {
                 reader = readerFactory.createReader(formatReaderContext, file.offset(), length);
             } else {
-                checkArgument(file.offset() == 0, "Offset must be 0.");
                 reader = readerFactory.createReader(formatReaderContext);
             }
             return new DataFileRecordReader(
-                    readType(),
+                    readType,
                     reader,
                     options.scanIgnoreCorruptFile(),
                     options.scanIgnoreLostFile(),
@@ -236,8 +297,20 @@ public class FormatReadBuilder implements ReadBuilder {
                     Collections.emptyMap(),
                     null,
                     formatReaderContext.filePath());
-        } catch (Exception e) {
-            FileUtils.checkExists(formatReaderContext.fileIO(), formatReaderContext.filePath());
+        } catch (Exception | InternalError e) {
+            // InternalError (such as ZipError) is only caught to be ignored as a corrupt file.
+            if (e instanceof InternalError && !options.scanIgnoreCorruptFile()) {
+                throw (InternalError) e;
+            }
+            Path filePath = formatReaderContext.filePath();
+            // A missing file is not corrupt: keep reporting it as not found.
+            FileUtils.checkExists(formatReaderContext.fileIO(), filePath);
+            // Text readers fill their first buffer while being constructed, so a small or empty
+            // compressed file can already fail here rather than in DataFileRecordReader.
+            if (options.scanIgnoreCorruptFile()) {
+                LOG.warn("Failed to create reader for file: {}, ignore exception", filePath, e);
+                return new EmptyRecordReader<>();
+            }
             // A split spans many files that a Format Table's writers may have written differently.
             // Naming the one that failed is the only way to tell them apart from the outside.
             throw new IOException(
@@ -254,6 +327,13 @@ public class FormatReadBuilder implements ReadBuilder {
                 rowType.getFieldNames().stream()
                         .filter(name -> !partitionKeys.contains(name))
                         .collect(Collectors.toList()));
+    }
+
+    private synchronized FormatTableFileIOResolver fileIOResolver() {
+        if (fileIOResolver == null) {
+            fileIOResolver = new FormatTableFileIOResolver(table);
+        }
+        return fileIOResolver;
     }
 
     // ===================== Unsupported ===============================

@@ -24,6 +24,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.consumer.Consumer;
 import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.source.snapshot.AllDeltaFollowUpScanner;
@@ -77,6 +78,7 @@ public class DataTableStreamScan extends AbstractDataTableScan implements Stream
 
     public DataTableStreamScan(
             TableSchema schema,
+            SchemaManager schemaManager,
             CoreOptions options,
             SnapshotReader snapshotReader,
             SnapshotManager snapshotManager,
@@ -84,7 +86,7 @@ public class DataTableStreamScan extends AbstractDataTableScan implements Stream
             boolean supportStreamingReadOverwrite,
             TableQueryAuth queryAuth,
             boolean hasPk) {
-        super(schema, options, snapshotReader, queryAuth);
+        super(schema, schemaManager, options, snapshotReader, queryAuth);
 
         this.options = options;
         this.scanMode = options.toConfiguration().get(CoreOptions.STREAM_SCAN_MODE);
@@ -92,7 +94,10 @@ public class DataTableStreamScan extends AbstractDataTableScan implements Stream
         this.supportStreamingReadOverwrite = supportStreamingReadOverwrite;
         this.nextSnapshotProvider =
                 new NextSnapshotFetcher(
-                        snapshotManager, changelogManager, options.changelogLifecycleDecoupled());
+                        snapshotManager,
+                        changelogManager,
+                        options.changelogLifecycleDecoupled(),
+                        readRetainedChangelog());
         this.hasPk = hasPk;
 
         if (options.bucket() == BucketMode.POSTPONE_BUCKET
@@ -102,9 +107,18 @@ public class DataTableStreamScan extends AbstractDataTableScan implements Stream
     }
 
     @Override
+    public boolean readRetainedChangelog() {
+        // Retained changelog manifests are enough for changelog scans, but not for scans
+        // requiring historical table files (for example streaming overwrite reads).
+        return options.changelogLifecycleDecoupled()
+                || (scanMode == StreamScanMode.NONE
+                        && options.changelogProducer() != CoreOptions.ChangelogProducer.NONE
+                        && !supportStreamingReadOverwrite);
+    }
+
+    @Override
     public DataTableStreamScan withFilter(Predicate predicate) {
         super.withFilter(predicate);
-        snapshotReader.withFilter(predicate);
         return this;
     }
 
@@ -113,7 +127,7 @@ public class DataTableStreamScan extends AbstractDataTableScan implements Stream
         if (!initialized) {
             initScanner();
         }
-        return startingScanner.startingContext();
+        return startingScanner().startingContext();
     }
 
     @Override
@@ -135,10 +149,15 @@ public class DataTableStreamScan extends AbstractDataTableScan implements Stream
                 "List Partition Entries is not supported in Stream Scan.");
     }
 
-    private void initScanner() {
+    private StartingScanner startingScanner() {
+        // A restored scan must not resolve its original startup options against expired history.
         if (startingScanner == null) {
             startingScanner = createStartingScanner(true);
         }
+        return startingScanner;
+    }
+
+    private void initScanner() {
         if (followUpScanner == null) {
             followUpScanner = createFollowUpScanner();
         }
@@ -152,6 +171,7 @@ public class DataTableStreamScan extends AbstractDataTableScan implements Stream
     }
 
     private Plan tryFirstPlan() {
+        StartingScanner startingScanner = startingScanner();
         StartingScanner.Result result;
         if (scanMode == FILE_MONITOR) {
             result = startingScanner.scan(snapshotReader);

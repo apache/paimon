@@ -16,19 +16,21 @@
 # under the License.
 
 import logging
+import os
 import threading
 import time
+import weakref
+from datetime import timedelta
 from typing import Optional, Union
 
 from cachetools import TTLCache
 
+from pypaimon.api.auth.bearer import BearTokenAuthProvider
+from pypaimon.api.auth.dlf_provider import DLFAuthProvider
 from pypaimon.api.rest_api import RESTApi
 from pypaimon.api.rest_util import RESTUtil
 from pypaimon.catalog.rest.rest_token import RESTToken
 from pypaimon.common.file_io import FileIO
-from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
-from pypaimon.api.auth.bearer import BearTokenAuthProvider
-from pypaimon.api.auth.dlf_provider import DLFAuthProvider
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions, OssOptions
@@ -43,23 +45,25 @@ class RESTTokenFileIO(FileIO):
     _FILE_IO_CACHE_MAXSIZE = 1000
     _FILE_IO_CACHE_TTL = 36000  # 10 hours in seconds
 
-    _FILE_IO_CACHE: TTLCache = None
+    # Process-wide like Java's FILE_IO_CACHE, so a token refresh keeps the FileIO
+    # that streams opened with the previous token still use.
+    _FILE_IO_CACHE = TTLCache(maxsize=_FILE_IO_CACHE_MAXSIZE, ttl=_FILE_IO_CACHE_TTL)
     _FILE_IO_CACHE_LOCK = threading.Lock()
 
     _TOKEN_CACHE: dict = {}
     _TOKEN_LOCKS: dict = {}
     _TOKEN_LOCKS_LOCK = threading.Lock()
+    # Size of either dict at which expired tokens and idle locks are first dropped; doubles with the live set.
+    _TOKEN_CACHE_PRUNE_SIZE = 1024
 
-    @classmethod
-    def _get_file_io_cache(cls) -> TTLCache:
-        if cls._FILE_IO_CACHE is None:
-            with cls._FILE_IO_CACHE_LOCK:
-                if cls._FILE_IO_CACHE is None:
-                    cls._FILE_IO_CACHE = TTLCache(
-                        maxsize=cls._FILE_IO_CACHE_MAXSIZE,
-                        ttl=cls._FILE_IO_CACHE_TTL
-                    )
-        return cls._FILE_IO_CACHE
+    # Objects whose lock a forked child resets.
+    _INSTANCES = weakref.WeakSet()
+
+    # Cache misses log a summary at most this often; idle processes log nothing.
+    _STATS_LOG_INTERVAL = 600
+    _FILE_IO_STATS = {"created": 0, "evicted": 0, "warned": False, "next_log": 0.0,
+                      "fds": None, "next_scan": 0.0}
+    _SHORT_TOKEN_STATS = {"count": 0, "next_log": 0.0}
 
     def __init__(self, identifier: Identifier, path: str,
                  catalog_options: Optional[Union[dict, Options]] = None):
@@ -77,12 +81,17 @@ class RESTTokenFileIO(FileIO):
         self.api_instance: Optional[RESTApi] = None
         self.log = logging.getLogger(__name__)
         self._uri_reader_factory_cache: Optional[UriReaderFactory] = None
+        self._file_io_scope: Optional[str] = None
+        self._token_lock = threading.Lock()
+        self._register_for_fork()
 
     def __getstate__(self):
         state = self.__dict__.copy()
         # Remove non-serializable objects
         state.pop('api_instance', None)
         state.pop('_uri_reader_factory_cache', None)
+        state.pop('_file_io_scope', None)
+        state.pop('_token_lock', None)
         # token can be serialized, but we'll refresh it on deserialization
         return state
 
@@ -91,45 +100,114 @@ class RESTTokenFileIO(FileIO):
         self._uri_reader_factory_cache = None
         # api_instance will be recreated when needed
         self.api_instance = None
+        self._file_io_scope = None
+        self._token_lock = threading.Lock()
+        self._register_for_fork()
+
+    def _register_for_fork(self):
+        # The cache lock is held across fork, so a child never sees the set mid-update.
+        with self._FILE_IO_CACHE_LOCK:
+            RESTTokenFileIO._INSTANCES.add(self)
+
+    @classmethod
+    def _before_fork(cls):
+        cls._FILE_IO_CACHE_LOCK.acquire()
+
+    @classmethod
+    def _after_fork_in_parent(cls):
+        cls._FILE_IO_CACHE_LOCK.release()
+
+    @classmethod
+    def _after_fork_in_child(cls):
+        # Parent threads that held these locks do not exist in the child.
+        cls._FILE_IO_CACHE_LOCK = threading.Lock()
+        cls._TOKEN_LOCKS_LOCK = threading.Lock()
+        cls._TOKEN_LOCKS = {}
+        for file_io in list(cls._INSTANCES):
+            file_io._token_lock = threading.Lock()
 
     def file_io(self) -> FileIO:
-        self.try_to_refresh_token()
+        return self._file_io_with_token()[0]
 
-        if self.token is None:
-            return FileIO.get(self.path, self.catalog_options or Options({}))
+    def _file_io_with_token(self, minimum_validity_millis: int = 0):
+        with self._token_lock:
+            if minimum_validity_millis:
+                self.try_to_refresh_token(minimum_validity_millis)
+                if not self._has_remaining_lifetime(
+                        self.token, minimum_validity_millis):
+                    raise ValueError(
+                        "Requested presigned URL validity exceeds the remaining "
+                        "REST credential lifetime after refresh.")
+            else:
+                self.try_to_refresh_token()
 
-        cache_key = self.token
-        cache = self._get_file_io_cache()
+            token = self.token
+            if token is None:
+                return (FileIO.get(
+                    self.path, self.catalog_options or Options({})), None)
 
-        file_io = cache.get(cache_key)
-        if file_io is not None:
-            return file_io
+            cache_key = (token, self._get_file_io_scope())
+            with self._FILE_IO_CACHE_LOCK:
+                cache = self._FILE_IO_CACHE
+                file_io = cache.get(cache_key)
+                if file_io is None:
+                    file_io = FileIO.get(self.path, self._merged_options(token))
+                    self._log_file_io_created(cache)
+                # Re-inserting on every access expires idle entries only, like expireAfterAccess.
+                cache[cache_key] = file_io
+            return file_io, token
 
-        with self._FILE_IO_CACHE_LOCK:
-            self.try_to_refresh_token()
+    def _log_file_io_created(self, cache):
+        # Runs under the cache lock right before the new FileIO is inserted.
+        stats = RESTTokenFileIO._FILE_IO_STATS
+        stats["created"] += 1
+        cache.expire()
+        if len(cache) >= cache.maxsize:
+            stats["evicted"] += 1
+        now = time.monotonic()
+        quiet = now < stats["next_log"]
+        if quiet and stats["warned"]:
+            return
+        fds = self._sample_open_files(stats, now)
+        crowded = stats["evicted"] > 0 or (fds is not None and fds[0] * 5 > fds[1] * 4)
+        # The first sign of trouble is logged at once; anything else waits for the interval.
+        if quiet and not crowded:
+            return
+        self.log.log(
+            logging.WARNING if crowded else logging.INFO,
+            "RESTTokenFileIO cache holds %d/%d FileIOs and %d tokens; %d FileIOs created and "
+            "%d evicted for size since the last summary; open files %s",
+            min(len(cache) + 1, cache.maxsize), cache.maxsize, len(self._TOKEN_CACHE),
+            stats["created"], stats["evicted"], "unknown" if fds is None else "%d/%d" % fds)
+        stats.update(created=0, evicted=0, warned=crowded,
+                     next_log=now + self._STATS_LOG_INTERVAL)
 
-            if self.token is None:
-                return FileIO.get(self.path, self.catalog_options or Options({}))
+    @staticmethod
+    def _sample_open_files(stats, now):
+        # Listing /proc/self/fd takes about 0.5 ms per 1,000 descriptors, so scan at most 1% of the time.
+        if now >= stats["next_scan"]:
+            stats["fds"] = _open_files()
+            stats["next_scan"] = now + 100 * (time.monotonic() - now)
+        return stats["fds"]
 
-            cache_key = self.token
-            cache = self._get_file_io_cache()
-            file_io = cache.get(cache_key)
-            if file_io is not None:
-                return file_io
+    def _get_file_io_scope(self) -> str:
+        # FileIO.get binds its result to the path (e.g. the OSS bucket) and the catalog options.
+        if self._file_io_scope is None:
+            options = self.catalog_options.to_map() if self.catalog_options else {}
+            self._file_io_scope = repr((self.path, sorted(
+                (str(key), repr(value)) for key, value in options.items())))
+        return self._file_io_scope
 
-            merged_properties = RESTUtil.merge(
-                self.catalog_options.to_map() if self.catalog_options else {},
-                self.token.token
-            )
-            if self.catalog_options:
-                dlf_oss_endpoint = self.catalog_options.get(CatalogOptions.DLF_OSS_ENDPOINT)
-                if dlf_oss_endpoint and dlf_oss_endpoint.strip():
-                    merged_properties[OssOptions.OSS_ENDPOINT.key()] = dlf_oss_endpoint
-            merged_options = Options(merged_properties)
-
-            file_io = PyArrowFileIO(self.path, merged_options)
-            cache[cache_key] = file_io
-            return file_io
+    def _merged_options(self, token: RESTToken) -> Options:
+        merged_properties = RESTUtil.merge(
+            self.catalog_options.to_map() if self.catalog_options else {},
+            token.token
+        )
+        if self.catalog_options:
+            dlf_oss_endpoint = self.catalog_options.get(CatalogOptions.DLF_OSS_ENDPOINT)
+            if dlf_oss_endpoint and dlf_oss_endpoint.strip():
+                merged_properties[OssOptions.OSS_ENDPOINT.key()] = dlf_oss_endpoint
+        return Options(merged_properties)
 
     def _merge_token_with_catalog_options(self, token: dict) -> dict:
         """Merge token with catalog options, DLF OSS endpoint should override the standard OSS endpoint."""
@@ -173,6 +251,31 @@ class RESTTokenFileIO(FileIO):
     def try_to_write_atomic(self, path: str, content: str) -> bool:
         return self.file_io().try_to_write_atomic(path, content)
 
+    def create_blob_presigned_url(self, table_root, descriptor, validity) -> str:
+        if table_root != self.path:
+            raise ValueError("Table root does not match RESTTokenFileIO bound table root.")
+        if not isinstance(validity, timedelta):
+            raise TypeError("Blob presigned URL validity must be datetime.timedelta.")
+        if validity <= timedelta(0) or validity.microseconds != 0:
+            raise ValueError("Blob presigned URL validity must be positive whole seconds.")
+        validity_millis = int(validity.total_seconds() * 1000)
+        file_io, signing_token = self._file_io_with_token(validity_millis)
+        url = file_io.create_blob_presigned_url(
+            table_root, descriptor, validity)
+        if self._has_remaining_lifetime(signing_token, validity_millis):
+            return url
+
+        # The first call materialized the range. Refresh and sign the cached
+        # object again so the returned URL has the requested lifetime.
+        file_io, signing_token = self._file_io_with_token(validity_millis)
+        url = file_io.create_blob_presigned_url(
+            table_root, descriptor, validity)
+        if not self._has_remaining_lifetime(signing_token, validity_millis):
+            raise ValueError(
+                "Requested presigned URL validity exceeds the remaining "
+                "REST credential lifetime after refresh.")
+        return url
+
     def write_parquet(self, path: str, data, compression: str = 'zstd',
                       zstd_level: int = 1, **kwargs):
         return self.file_io().write_parquet(path, data, compression, zstd_level, **kwargs)
@@ -184,15 +287,6 @@ class RESTTokenFileIO(FileIO):
     def write_avro(self, path: str, data, avro_schema=None,
                    compression: str = 'zstd', zstd_level: int = 1, **kwargs):
         return self.file_io().write_avro(path, data, avro_schema, compression, zstd_level, **kwargs)
-
-    def write_lance(self, path: str, data, **kwargs):
-        return self.file_io().write_lance(path, data, **kwargs)
-
-    def write_blob(self, path: str, data, **kwargs):
-        return self.file_io().write_blob(path, data, **kwargs)
-
-    def write_row(self, path: str, data, fields=None, zstd_level: int = 1, **kwargs):
-        return self.file_io().write_row(path, data, fields, zstd_level, **kwargs)
 
     @property
     def uri_reader_factory(self):
@@ -226,14 +320,14 @@ class RESTTokenFileIO(FileIO):
             return auth_provider.token or 'anonymous'
         return 'anonymous'
 
-    def try_to_refresh_token(self):
+    def try_to_refresh_token(self, minimum_validity_millis: int = 0):
         identifier_str = self._build_cache_key()
 
-        if self.token is not None and not self._is_token_expired(self.token):
+        if self.token is not None and not self._is_token_expired(self.token, minimum_validity_millis):
             return
 
         cached_token = self._get_cached_token(identifier_str)
-        if cached_token and not self._is_token_expired(cached_token):
+        if cached_token and not self._is_token_expired(cached_token, minimum_validity_millis):
             self.token = cached_token
             return
 
@@ -241,12 +335,12 @@ class RESTTokenFileIO(FileIO):
 
         with global_lock:
             cached_token = self._get_cached_token(identifier_str)
-            if cached_token and not self._is_token_expired(cached_token):
+            if cached_token and not self._is_token_expired(cached_token, minimum_validity_millis):
                 self.token = cached_token
                 return
 
             token_to_check = cached_token if cached_token else self.token
-            if token_to_check is None or self._is_token_expired(token_to_check):
+            if token_to_check is None or self._is_token_expired(token_to_check, minimum_validity_millis):
                 self.refresh_token()
                 self._set_cached_token(identifier_str, self.token)
 
@@ -257,16 +351,45 @@ class RESTTokenFileIO(FileIO):
     def _set_cached_token(self, identifier_str: str, token: RESTToken):
         with self._TOKEN_LOCKS_LOCK:
             self._TOKEN_CACHE[identifier_str] = token
+            self._prune_if_large()
 
-    def _is_token_expired(self, token: Optional[RESTToken]) -> bool:
+    @classmethod
+    def _prune_if_large(cls):
+        if max(len(cls._TOKEN_CACHE), len(cls._TOKEN_LOCKS)) >= RESTTokenFileIO._TOKEN_CACHE_PRUNE_SIZE:
+            cls._prune_expired_tokens()
+
+    @classmethod
+    def _prune_expired_tokens(cls):
+        # Keys embed the caller's identity, which changes whenever STS credentials rotate.
+        now = int(time.time() * 1000)
+        for key, token in list(cls._TOKEN_CACHE.items()):
+            if token.expire_at_millis <= now:
+                del cls._TOKEN_CACHE[key]
+        for key, lock in list(cls._TOKEN_LOCKS.items()):
+            if key not in cls._TOKEN_CACHE and not lock.locked():
+                del cls._TOKEN_LOCKS[key]
+        RESTTokenFileIO._TOKEN_CACHE_PRUNE_SIZE = max(1024, 2 * len(cls._TOKEN_CACHE), 2 * len(cls._TOKEN_LOCKS))
+
+    def _is_token_expired(
+            self, token: Optional[RESTToken], minimum_validity_millis: int = 0) -> bool:
         if token is None:
             return True
         current_time = int(time.time() * 1000)
-        return (token.expire_at_millis - current_time) < RESTApi.TOKEN_EXPIRATION_SAFE_TIME_MILLIS
+        return (token.expire_at_millis - current_time) < max(
+            RESTApi.TOKEN_EXPIRATION_SAFE_TIME_MILLIS, minimum_validity_millis)
+
+    @staticmethod
+    def _has_remaining_lifetime(
+            token: Optional[RESTToken], minimum_validity_millis: int) -> bool:
+        return (token is None or
+                token.expire_at_millis - int(time.time() * 1000)
+                >= minimum_validity_millis)
 
     def _get_global_token_lock(self, identifier_str: str) -> threading.Lock:
         with self._TOKEN_LOCKS_LOCK:
             if identifier_str not in self._TOKEN_LOCKS:
+                # Refreshes that keep failing add locks but no tokens.
+                self._prune_if_large()
                 self._TOKEN_LOCKS[identifier_str] = threading.Lock()
             return self._TOKEN_LOCKS[identifier_str]
 
@@ -293,10 +416,47 @@ class RESTTokenFileIO(FileIO):
         merged_token_dict = self._merge_token_with_catalog_options(response.token)
         new_token = RESTToken(merged_token_dict, response.expires_at_millis)
         self.token = new_token
+        if self._is_token_expired(new_token):
+            self._log_short_token(new_token)
+
+    def _log_short_token(self, token: RESTToken):
+        with self._TOKEN_LOCKS_LOCK:
+            stats = RESTTokenFileIO._SHORT_TOKEN_STATS
+            stats["count"] += 1
+            now = time.monotonic()
+            if now < stats["next_log"]:
+                return
+            count = stats["count"]
+            stats.update(count=0, next_log=now + self._STATS_LOG_INTERVAL)
+        self.log.warning(
+            "Data token for [%s] expires in %d s, within the %d s refresh margin, so every "
+            "access refreshes it; %d such tokens in the last %d s",
+            self.identifier, (token.expire_at_millis - int(time.time() * 1000)) // 1000,
+            RESTApi.TOKEN_EXPIRATION_SAFE_TIME_MILLIS // 1000, count, self._STATS_LOG_INTERVAL)
 
     def valid_token(self):
         self.try_to_refresh_token()
         return self.token
 
+    def _existing_valid_token(self) -> Optional[RESTToken]:
+        """Return this instance's valid token without locks or refresh requests."""
+        token = self.token
+        return token if not self._is_token_expired(token) else None
+
     def close(self):
         pass
+
+
+def _open_files():
+    try:
+        import resource
+        return len(os.listdir("/proc/self/fd")), resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    except (ImportError, OSError):
+        return None
+
+
+if hasattr(os, "register_at_fork"):
+    # Like logging: a fork waits for the cache lock, and the child starts with free locks.
+    os.register_at_fork(before=RESTTokenFileIO._before_fork,
+                        after_in_parent=RESTTokenFileIO._after_fork_in_parent,
+                        after_in_child=RESTTokenFileIO._after_fork_in_child)

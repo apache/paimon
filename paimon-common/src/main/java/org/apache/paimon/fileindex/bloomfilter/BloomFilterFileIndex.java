@@ -36,6 +36,7 @@ import java.io.IOException;
 
 import static org.apache.paimon.fileindex.FileIndexResult.REMAIN;
 import static org.apache.paimon.fileindex.FileIndexResult.SKIP;
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /**
  * Bloom filter for file index.
@@ -70,14 +71,28 @@ public class BloomFilterFileIndex implements FileIndexer {
 
     @Override
     public FileIndexReader createReader(SeekableInputStream inputStream, int start, int length) {
+        return createReader(inputStream, (long) start, (long) length);
+    }
+
+    @Override
+    public FileIndexReader createReader(SeekableInputStream inputStream, long start, long length) {
+        int payloadLength = checkedPayloadLength(length);
         try {
             inputStream.seek(start);
-            byte[] serializedBytes = new byte[length];
+            byte[] serializedBytes = new byte[payloadLength];
             IOUtils.readFully(inputStream, serializedBytes);
             return new Reader(dataType, serializedBytes);
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    private static int checkedPayloadLength(long length) {
+        if (length > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException(
+                    "bloom-filter file index payload length exceeds int32: " + length);
+        }
+        return (int) length;
     }
 
     private static class Writer extends FileIndexWriter {
@@ -86,6 +101,12 @@ public class BloomFilterFileIndex implements FileIndexer {
         private final FastHash hashFunction;
 
         public Writer(DataType type, int items, double fpp) {
+            checkArgument(
+                    fpp > 0 && fpp < 1,
+                    "Bloom filter '" + FPP + "' must be in range (0, 1), but was %s.",
+                    fpp);
+            checkArgument(
+                    items > 0, "Bloom filter '" + ITEMS + "' must be positive, but was %s.", items);
             this.filter = new BloomFilter64(items, fpp);
             this.hashFunction = FastHash.getHashFunction(type);
         }

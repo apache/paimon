@@ -19,7 +19,9 @@
 package org.apache.paimon.table.source;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -29,12 +31,16 @@ import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.GlobalIndexMultiColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
+import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
+import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexerFactory;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.testvector.TestVectorGlobalIndexer;
 import org.apache.paimon.globalindex.testvector.TestVectorGlobalIndexerFactory;
+import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
+import org.apache.paimon.index.IndexPathFactory;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
@@ -66,6 +72,9 @@ import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -77,6 +86,10 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.paimon.table.source.DeletionVectorTestUtils.commitDeletionVectors;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -524,6 +537,81 @@ public class VectorSearchBuilderTest extends TableTestBase {
         assertThat(TestVectorGlobalIndexer.metricCalls()).isGreaterThan(0);
     }
 
+    @ParameterizedTest
+    @ValueSource(floats = {1.0e20f, 1.0e-23f})
+    public void testRawCosineTopKIsInvariantToVectorScale(float scale) throws Exception {
+        Identifier id = identifier("scaled_raw_cosine");
+        catalog.createTable(
+                id,
+                vectorSchemaBuilder(VECTOR_FIELD_NAME)
+                        .option(CoreOptions.VECTOR_INDEX_SEARCH_MODE.key(), "full")
+                        .option("test.vector.metric", "cosine")
+                        .build(),
+                false);
+        FileStoreTable table = getTable(id);
+        writeVectors(table, new float[][] {{-scale, 0f}, {scale, 0f}, {0f, scale}});
+
+        ScoredGlobalIndexResult result =
+                (ScoredGlobalIndexResult)
+                        table.newVectorSearchBuilder()
+                                .withVectorColumn(VECTOR_FIELD_NAME)
+                                .withVector(new float[] {scale, 0f})
+                                .withLimit(1)
+                                .executeLocal();
+
+        assertThat(result.results()).containsExactly(1L);
+        assertThat(result.scoreGetter().score(1L)).isEqualTo(1f);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "global-index.test-vector-ann.index-columns,true",
+        "global-index.test-vector-ann.index-columns,false",
+        "global-index.test-vector-ann.index-column,true",
+        "global-index.test-vector-ann.index-column,false",
+        "fields.vec.pk-vector.index.type,true",
+        "fields.vec.pk-vector.index.type,false"
+    })
+    public void testConfiguredTypesReachRawSingleAndBatchQueries(String key, boolean tableOption)
+            throws Exception {
+        Identifier identifier = identifier("raw_type_hint_" + key.replace('.', '_') + tableOption);
+        Schema.Builder schema =
+                vectorSchemaBuilder(VECTOR_FIELD_NAME)
+                        .option(CoreOptions.GLOBAL_INDEX_SEARCH_MODE.key(), "full");
+        String value =
+                key.startsWith("global-index.")
+                        ? VECTOR_FIELD_NAME
+                        : TestVectorGlobalIndexerFactory.IDENTIFIER;
+        if (tableOption) {
+            schema.option(key, value);
+        }
+        catalog.createTable(identifier, schema.build(), false);
+        FileStoreTable table = getTable(identifier);
+        writeVectors(table, new float[][] {{1.0f, 0.0f}, {0.0f, 1.0f}});
+        Map<String, String> queryOptions =
+                tableOption ? Collections.emptyMap() : Collections.singletonMap(key, value);
+        VectorSearchBuilder single =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .withVector(new float[] {1.0f, 0.0f})
+                        .withLimit(1)
+                        .withOptions(queryOptions);
+        RawVectorSearchSplit raw =
+                rawVectorSearchSplits(single.newVectorScan().scan().splits()).get(0);
+        assertThat(raw.indexType()).isEqualTo(TestVectorGlobalIndexerFactory.IDENTIFIER);
+        assertThat(single.executeLocal().results()).containsExactly(0L);
+        List<GlobalIndexResult> batch =
+                table.newBatchVectorSearchBuilder()
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .withVectors(new float[][] {{1.0f, 0.0f}, {0.0f, 1.0f}})
+                        .withLimit(1)
+                        .withOptions(queryOptions)
+                        .executeBatchLocal();
+        assertThat(batch).hasSize(2);
+        assertThat(batch.get(0).results()).containsExactly(0L);
+        assertThat(batch.get(1).results()).containsExactly(1L);
+    }
+
     @Test
     public void testVectorSearchFastModeSkipsUnindexedDataByDefault() throws Exception {
         catalog.createTable(
@@ -585,6 +673,104 @@ public class VectorSearchBuilderTest extends TableTestBase {
 
         assertThat(result).isInstanceOf(ScoredGlobalIndexResult.class);
         assertThat(result.results()).containsExactlyInAnyOrder(2L, 3L);
+    }
+
+    @Test
+    public void testVectorSearchFilterIndexCannotEvaluate() throws Exception {
+        catalog.createTable(
+                identifier("vector_search_unsupported_scalar_predicate"),
+                withVectorSchemaOptions(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("tags", new ArrayType(DataTypes.STRING()))
+                                        .column(
+                                                VECTOR_FIELD_NAME,
+                                                new ArrayType(DataTypes.FLOAT())))
+                        .build(),
+                false);
+        FileStoreTable table = getTable(identifier("vector_search_unsupported_scalar_predicate"));
+
+        // row 0 has NULL tags and is the closest to the query: dropping the index
+        // pre-filter alone would pollute the top-K with it, and keeping the old empty
+        // bitmap would drop every row — only routing the search through the exact
+        // final-read filter returns the closest *matching* rows
+        float[][] vectors = {{0.0f, 0.0f}, {1.0f, 0.0f}, {2.0f, 0.0f}, {3.0f, 0.0f}};
+        writeVectorsWithTags(table, vectors, 0);
+        buildAndCommitIndex(table, vectors);
+        buildAndCommitMultiValueIndex(table, vectors.length);
+
+        // IS NOT NULL on the multivalue-indexed array column is a function the reader
+        // cannot evaluate; the scalar pre-filter must step aside and let the exact
+        // final-read filter decide instead of answering "no rows match"
+        Predicate filter =
+                new PredicateBuilder(table.rowType())
+                        .isNotNull(table.rowType().getFieldIndex("tags"));
+        GlobalIndexResult result =
+                table.newVectorSearchBuilder()
+                        .withVector(new float[] {0.0f, 0.0f})
+                        .withLimit(2)
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .withFilter(filter)
+                        .executeLocal();
+
+        assertThat(result.results()).containsExactly(1L, 2L);
+        assertThat(readIds(table, result)).containsExactly(1, 2);
+    }
+
+    private void writeVectorsWithTags(FileStoreTable table, float[][] vectors, int nullTagsRow)
+            throws Exception {
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            for (int i = 0; i < vectors.length; i++) {
+                GenericArray tags =
+                        i == nullTagsRow
+                                ? null
+                                : new GenericArray(
+                                        new BinaryString[] {BinaryString.fromString("t" + i)});
+                write.write(GenericRow.of(i, tags, new GenericArray(vectors[i])));
+            }
+            commit.commit(write.prepareCommit());
+        }
+    }
+
+    private void buildAndCommitMultiValueIndex(FileStoreTable table, int rowCount)
+            throws Exception {
+        Options options = table.coreOptions().toConfiguration();
+        DataField tagsField = table.rowType().getField("tags");
+
+        GlobalIndexSingleColumnWriter writer =
+                (GlobalIndexSingleColumnWriter)
+                        GlobalIndexBuilderUtils.createIndexWriter(
+                                table,
+                                MultiValueGlobalIndexerFactory.IDENTIFIER,
+                                Collections.singletonList(tagsField),
+                                options);
+        for (int row = 0; row < rowCount; row++) {
+            writer.write(BinaryString.fromString("t" + row), row);
+        }
+        List<ResultEntry> entries = writer.finish(rowCount);
+
+        List<IndexFileMeta> indexFiles =
+                GlobalIndexBuilderUtils.toIndexFileMetas(
+                        table.fileIO(),
+                        table.coreOptions(),
+                        new Range(0, rowCount - 1),
+                        tagsField.id(),
+                        MultiValueGlobalIndexerFactory.IDENTIFIER,
+                        entries);
+
+        DataIncrement dataIncrement = DataIncrement.indexIncrement(indexFiles);
+        CommitMessage message =
+                new CommitMessageImpl(
+                        BinaryRow.EMPTY_ROW,
+                        0,
+                        null,
+                        dataIncrement,
+                        CompactIncrement.emptyIncrement());
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(Collections.singletonList(message));
+        }
     }
 
     @Test
@@ -725,6 +911,138 @@ public class VectorSearchBuilderTest extends TableTestBase {
         assertThat(batchRefined).hasSize(2);
         assertThat(batchRefined.get(0).results()).containsExactly(0L);
         assertThat(batchRefined.get(1).results()).containsExactly(2L);
+
+        FileStoreTable fieldConfigured =
+                table.copy(
+                        Collections.singletonMap(
+                                "fields." + VECTOR_FIELD_NAME + ".index-options",
+                                "{\"refine_factor\":3}"));
+        assertThat(
+                        fieldConfigured
+                                .newVectorSearchBuilder()
+                                .withVector(new float[] {0.0f, 0.0f})
+                                .withLimit(1)
+                                .withVectorColumn(VECTOR_FIELD_NAME)
+                                .executeLocal()
+                                .results())
+                .containsExactly(0L);
+        List<GlobalIndexResult> fieldBatch =
+                fieldConfigured
+                        .newBatchVectorSearchBuilder()
+                        .withVectors(new float[][] {{0.0f, 0.0f}, {20.0f, 0.0f}})
+                        .withLimit(1)
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .executeBatchLocal();
+        assertThat(fieldBatch.get(0).results()).containsExactly(0L);
+        assertThat(fieldBatch.get(1).results()).containsExactly(2L);
+    }
+
+    @Test
+    public void testMultiVectorReaderKeepsQueryWhenInputIsReused() throws Exception {
+        Identifier id = identifier("reused_multi_vector_query");
+        catalog.createTable(
+                id,
+                withVectorSchemaOptions(
+                                Schema.newBuilder()
+                                        .column(
+                                                "chunks",
+                                                DataTypes.ARRAY(
+                                                        DataTypes.ARRAY(DataTypes.FLOAT()))))
+                        .option("vector-index.search-mode", "detail")
+                        .build(),
+                false);
+        FileStoreTable table = getTable(id);
+        write(
+                table,
+                GenericRow.of(
+                        new GenericArray(new Object[] {new GenericArray(new float[] {1, 0})})),
+                GenericRow.of(
+                        new GenericArray(new Object[] {new GenericArray(new float[] {0, 1})})));
+        float[][] input = {{1, 0}, {1, 0}};
+        VectorSearchBuilder search =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn("chunks")
+                        .withLimit(1)
+                        .withMultiVector(input);
+        VectorRead original = search.newVectorRead();
+        VectorScan.Plan plan = search.newVectorScan().scan();
+        input[0][0] = 0;
+        input[0][1] = 1;
+        input[1] = new float[] {0, 1};
+        assertThat(search.withMultiVector(input).newVectorRead().read(plan).results())
+                .containsExactly(1L);
+        ScoredGlobalIndexResult first = (ScoredGlobalIndexResult) original.read(plan);
+        assertThat(first.results()).containsExactly(0L);
+        assertThat(first.scoreGetter().score(0)).isEqualTo(2f);
+    }
+
+    @Test
+    public void testTypedMultiVectorValidatesQueryDimensionsOnEmptyTable() throws Exception {
+        Identifier id = identifier("empty_multi_vector");
+        catalog.createTable(
+                id,
+                Schema.newBuilder()
+                        .column("chunks", DataTypes.ARRAY(DataTypes.VECTOR(3, DataTypes.FLOAT())))
+                        .option("bucket", "-1")
+                        .option("row-tracking.enabled", "true")
+                        .option("data-evolution.enabled", "true")
+                        .build(),
+                false);
+        FileStoreTable table = getTable(id);
+        float[][] wrong = {{1, 0}, {0, 1}};
+        VectorSearchBuilder search =
+                table.newVectorSearchBuilder().withVectorColumn("chunks").withLimit(1);
+        assertThatThrownBy(() -> search.withMultiVector(wrong).executeLocal())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("expected 3, got 2");
+        assertThatThrownBy(() -> search.withVector(wrong[0]).executeLocal())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("expected 3, got 2");
+        assertThatThrownBy(
+                        () ->
+                                table.newBatchVectorSearchBuilder()
+                                        .withVectorColumn("chunks")
+                                        .withLimit(1)
+                                        .withVectors(wrong)
+                                        .executeBatchLocal())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("expected 3, got 2");
+    }
+
+    @Test
+    public void testSharedVectorDeclarationKeepsDataEvolutionReads() throws Exception {
+        catalog.createTable(
+                identifier("declared_vector"),
+                vectorSchemaBuilder(VECTOR_FIELD_NAME)
+                        .option(
+                                "global-index."
+                                        + TestVectorGlobalIndexerFactory.IDENTIFIER
+                                        + ".index-columns",
+                                VECTOR_FIELD_NAME)
+                        .build(),
+                false);
+        FileStoreTable table = getTable(identifier("declared_vector"));
+        float[][] vectors = {{1.0f, 0.0f}, {0.0f, 1.0f}};
+        writeVectors(table, vectors);
+        buildAndCommitIndex(table, vectors);
+
+        assertThat(
+                        table.newVectorSearchBuilder()
+                                .withVector(new float[] {1.0f, 0.0f})
+                                .withLimit(1)
+                                .withVectorColumn(VECTOR_FIELD_NAME)
+                                .executeLocal()
+                                .results())
+                .containsExactly(0L);
+        assertThat(
+                        table.newBatchVectorSearchBuilder()
+                                .withVectors(new float[][] {{0.0f, 1.0f}})
+                                .withLimit(1)
+                                .withVectorColumn(VECTOR_FIELD_NAME)
+                                .executeBatchLocal()
+                                .get(0)
+                                .results())
+                .containsExactly(1L);
     }
 
     @Test
@@ -775,6 +1093,100 @@ public class VectorSearchBuilderTest extends TableTestBase {
         assertThat(read.rawCandidates).containsExactly(0L, 1L, 2L);
         assertThat(reranked[0].results()).containsExactly(2L);
         assertThat(reranked[1].results()).containsExactly(2L);
+    }
+
+    @Test
+    public void testBatchReranksMultiVectorCandidatesInOneRawReadByDefault() throws Exception {
+        Identifier id = identifier("multi_vector_refine");
+        catalog.createTable(
+                id,
+                withVectorSchemaOptions(
+                                Schema.newBuilder()
+                                        .column(
+                                                "chunks",
+                                                DataTypes.ARRAY(
+                                                        DataTypes.ARRAY(DataTypes.FLOAT()))))
+                        .build(),
+                false);
+        FileStoreTable table = getTable(id);
+        GenericArray x = new GenericArray(new float[] {1, 0});
+        GenericArray y = new GenericArray(new float[] {0, 1});
+        write(
+                table,
+                GenericRow.of(new GenericArray(new Object[] {x})),
+                GenericRow.of(new GenericArray(new Object[] {y})),
+                GenericRow.of(new GenericArray(new Object[] {x, y})));
+
+        AtomicInteger rawReads = new AtomicInteger();
+        DataEvolutionBatchVectorRead read =
+                new DataEvolutionBatchVectorRead(
+                        table,
+                        null,
+                        null,
+                        2,
+                        table.rowType().getField("chunks"),
+                        new float[][] {{1, 0}, {0, 1}},
+                        null) {
+                    @Override
+                    protected GlobalIndexer createGlobalIndexer(
+                            List<IndexVectorSearchSplit> splits) {
+                        return null;
+                    }
+
+                    @Override
+                    protected CompletableFuture<List<Optional<ScoredGlobalIndexResult>>> evalBatch(
+                            GlobalIndexer indexer,
+                            IndexPathFactory paths,
+                            long from,
+                            long to,
+                            List<IndexFileMeta> files,
+                            float[][] queries,
+                            int k,
+                            RoaringNavigableMap64 included,
+                            ExecutorService executor) {
+                        // Row 2 is shared. Each other row is a candidate for only its *opposite*
+                        // query.
+                        return CompletableFuture.completedFuture(
+                                Arrays.asList(
+                                        Optional.of(
+                                                VectorSearchBuilderTest.scoredResult(0.5f, 1L, 2L)),
+                                        Optional.of(
+                                                VectorSearchBuilderTest.scoredResult(
+                                                        0.5f, 0L, 2L))));
+                    }
+
+                    @Override
+                    void readRawVectorRows(
+                            List<Range> ranges,
+                            RoaringNavigableMap64 candidates,
+                            boolean includeFilter,
+                            RawVectorConsumer consumer) {
+                        rawReads.incrementAndGet();
+                        assertThat(candidates).containsExactly(0L, 1L, 2L);
+                        super.readRawVectorRows(ranges, candidates, includeFilter, consumer);
+                    }
+                };
+        IndexFileMeta file =
+                new IndexFileMeta(
+                        "ivf-pq",
+                        "part",
+                        0,
+                        3,
+                        null,
+                        null,
+                        new GlobalIndexMeta(0, 2, 0, null, null));
+        IndexVectorSearchSplit split =
+                new IndexVectorSearchSplit(
+                        0, 2, Collections.singletonList(file), Collections.emptyList());
+        List<GlobalIndexResult> results = read.readBatch(() -> Collections.singletonList(split));
+        assertThat(rawReads.get()).isEqualTo(1);
+        for (int i = 0; i < results.size(); i++) {
+            ScoredGlobalIndexResult result = (ScoredGlobalIndexResult) results.get(i);
+            long opposite = 1 - i;
+            assertThat(result.results()).containsExactly(opposite, 2L);
+            assertThat(result.scoreGetter().score(opposite)).isZero();
+            assertThat(result.scoreGetter().score(2L)).isEqualTo(1f);
+        }
     }
 
     @Test
@@ -1190,6 +1602,13 @@ public class VectorSearchBuilderTest extends TableTestBase {
             reader.forEachRemaining(row -> ids.add(row.getInt(0)));
         }
         assertThat(ids).isEmpty();
+
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), "fast");
+        options.put(CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key(), "full");
+        searchBuilder.withOptions(options);
+        vectorPlan = searchBuilder.newVectorScan().scan();
+        assertThat(searchBuilder.newVectorRead().read(vectorPlan).results()).containsExactly(8L);
     }
 
     @Test
@@ -1333,12 +1752,13 @@ public class VectorSearchBuilderTest extends TableTestBase {
         assertThat(searchBuilder.executeLocal().results().isEmpty()).isTrue();
     }
 
-    @Test
-    public void testVectorPrimaryMultiFieldIndexServesScalarExtraField() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    public void testMultiFieldIndexDoesNotProvideSingleFieldCoverage(String mode) throws Exception {
         catalog.createTable(
                 identifier("vector_primary_scalar_extra_field_table"),
                 vectorSchemaBuilder(VECTOR_FIELD_NAME)
-                        .option(CoreOptions.GLOBAL_INDEX_SEARCH_MODE.key(), "full")
+                        .option(CoreOptions.GLOBAL_INDEX_SEARCH_MODE.key(), mode)
                         .build(),
                 false);
         FileStoreTable table = getTable(identifier("vector_primary_scalar_extra_field_table"));
@@ -1361,11 +1781,16 @@ public class VectorSearchBuilderTest extends TableTestBase {
                         .newVectorScan()
                         .scan();
 
-        // A vector-primary multi-field index can serve both the vector search and a scalar
-        // predicate on an extra field. It must therefore be attached as both vector and scalar
-        // index input, and full search mode must not create a raw fallback for the covered range.
+        // The reader can serve both roles, but a multi-field definition does not supply
+        // single-field coverage. Full/detail mode must retain a data fallback for these rows.
         assertThat(indexVectorSearchSplits(plan.splits())).hasSize(1);
-        assertThat(rawVectorSearchSplits(plan.splits())).isEmpty();
+        if ("fast".equals(mode)) {
+            assertThat(rawVectorSearchSplits(plan.splits())).isEmpty();
+        } else {
+            assertThat(rawVectorSearchSplits(plan.splits())).hasSize(1);
+            assertThat(rawVectorSearchSplits(plan.splits()).get(0).rowRanges())
+                    .containsExactly(new Range(0, 1));
+        }
 
         IndexVectorSearchSplit split = indexVectorSearchSplits(plan.splits()).get(0);
         assertThat(split.vectorIndexFiles()).hasSize(2);
@@ -1405,11 +1830,24 @@ public class VectorSearchBuilderTest extends TableTestBase {
         DataField idField = table.rowType().getField("id");
         buildAndCommitVectorIndexWithFields(
                 table, vectors, new Range(0, 3), Arrays.asList(vectorField, idField));
-        // The dedicated scalar index covers only the head. The vector index's scalar extra field
-        // must still serve the tail; otherwise DataEvolutionGlobalIndexScanner's primary-field
-        // preference drops
-        // rows [2, 3] even though coverage planning treats them as indexed.
+        // The dedicated scalar index covers only the head. The multi-field index's scalar extra
+        // field does not extend that coverage, so the tail remains eligible for a data fallback.
         buildAndCommitBTreeIndex(table, new int[] {0, 1}, new Range(0, 1));
+
+        VectorScan.Plan unfiltered =
+                table.newVectorSearchBuilder()
+                        .withVector(new float[] {1.0f, 0.0f})
+                        .withLimit(1)
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .newVectorScan()
+                        .scan();
+        assertThat(indexVectorSearchSplits(unfiltered.splits()))
+                .singleElement()
+                .satisfies(
+                        split -> {
+                            assertThat(split.vectorIndexFiles()).hasSize(2);
+                            assertThat(split.scalarIndexFiles()).isEmpty();
+                        });
 
         Predicate idFilter = new PredicateBuilder(table.rowType()).greaterOrEqual(0, 2);
         GlobalIndexResult result =
@@ -1598,6 +2036,100 @@ public class VectorSearchBuilderTest extends TableTestBase {
         List<Integer> ids1 = readIds(table, results.get(1));
         assertThat(ids1.size()).isLessThanOrEqualTo(3);
         assertThat(ids1).contains(4, 5);
+    }
+
+    @Test
+    public void testBatchConsumesSplitsIncrementallyAndPreservesFirstScore() throws Exception {
+        createTableDefault();
+        FileStoreTable table =
+                getTableDefault()
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.GLOBAL_INDEX_THREAD_NUM.key(), "1"));
+        AtomicInteger scored = new AtomicInteger();
+        DataEvolutionBatchVectorRead read =
+                new DataEvolutionBatchVectorRead(
+                        table,
+                        null,
+                        null,
+                        1,
+                        table.rowType().getField(VECTOR_FIELD_NAME),
+                        new float[][] {{0, 0}},
+                        null) {
+                    @Override
+                    protected GlobalIndexer createGlobalIndexer(
+                            List<IndexVectorSearchSplit> splits) {
+                        return null;
+                    }
+
+                    @Override
+                    protected String vectorIndexType(List<IndexVectorSearchSplit> splits) {
+                        return "ivf-flat";
+                    }
+
+                    @Override
+                    protected CompletableFuture<List<Optional<ScoredGlobalIndexResult>>> evalBatch(
+                            GlobalIndexer indexer,
+                            IndexPathFactory paths,
+                            long from,
+                            long to,
+                            List<IndexFileMeta> files,
+                            float[][] queries,
+                            int k,
+                            RoaringNavigableMap64 included,
+                            ExecutorService executor) {
+                        if (from == 1) {
+                            assertThat(scored.get()).isEqualTo(1);
+                        }
+                        RoaringNavigableMap64 rows = new RoaringNavigableMap64();
+                        rows.add(from);
+                        float score = from == 1 ? 10 : (to == 0 ? 5 : 100);
+                        return CompletableFuture.completedFuture(
+                                Collections.singletonList(
+                                        Optional.of(
+                                                ScoredGlobalIndexResult.create(
+                                                        rows,
+                                                        row -> {
+                                                            scored.incrementAndGet();
+                                                            return score;
+                                                        }))));
+                    }
+
+                    @Override
+                    protected ScoredGlobalIndexResult readRawSearch(
+                            List<Range> ranges,
+                            RoaringNavigableMap64 filter,
+                            GlobalIndexer indexer,
+                            float[] query) {
+                        return VectorSearchBuilderTest.scoredResult(200, 0L);
+                    }
+                };
+
+        List<VectorSearchSplit> splits = new ArrayList<>();
+        for (Range range : Arrays.asList(new Range(0, 0), new Range(1, 1), new Range(0, 2))) {
+            splits.add(
+                    new IndexVectorSearchSplit(
+                            range.from,
+                            range.to,
+                            Collections.singletonList(
+                                    new IndexFileMeta(
+                                            "ivf-flat",
+                                            "part",
+                                            0,
+                                            1,
+                                            null,
+                                            null,
+                                            new GlobalIndexMeta(
+                                                    range.from, range.to, 0, null, null))),
+                            Collections.emptyList()));
+        }
+        splits.add(
+                new RawVectorSearchSplit(
+                        Collections.singletonList(new Range(0, 0)), Collections.emptyList(), null));
+        ScoredGlobalIndexResult result =
+                (ScoredGlobalIndexResult) read.readBatch(() -> splits).get(0);
+        assertThat(result.results()).containsExactly(1L);
+        assertThat(result.scoreGetter().score(1L)).isEqualTo(10f);
     }
 
     @Test
@@ -1805,7 +2337,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                         GlobalIndexBuilderUtils.createIndexWriter(
                                 table,
                                 TestVectorGlobalIndexerFactory.IDENTIFIER,
-                                vectorField,
+                                Collections.singletonList(vectorField),
                                 options);
         for (int i = 0; i < vectors.length; i++) {
             writer.write(vectors[i], i);
@@ -1816,7 +2348,6 @@ public class VectorSearchBuilderTest extends TableTestBase {
         List<IndexFileMeta> indexFiles =
                 GlobalIndexBuilderUtils.toIndexFileMetas(
                         table.fileIO(),
-                        table.store().pathFactory().globalIndexFileFactory(),
                         table.coreOptions(),
                         rowRange,
                         vectorField.id(),
@@ -1848,7 +2379,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                         GlobalIndexBuilderUtils.createIndexWriter(
                                 table,
                                 TestVectorGlobalIndexerFactory.IDENTIFIER,
-                                vectorField,
+                                Collections.singletonList(vectorField),
                                 options);
         for (int i = 0; i < mid; i++) {
             writer1.write(vectors[i], i);
@@ -1858,7 +2389,6 @@ public class VectorSearchBuilderTest extends TableTestBase {
         List<IndexFileMeta> indexFiles1 =
                 GlobalIndexBuilderUtils.toIndexFileMetas(
                         table.fileIO(),
-                        table.store().pathFactory().globalIndexFileFactory(),
                         table.coreOptions(),
                         rowRange1,
                         vectorField.id(),
@@ -1871,7 +2401,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                         GlobalIndexBuilderUtils.createIndexWriter(
                                 table,
                                 TestVectorGlobalIndexerFactory.IDENTIFIER,
-                                vectorField,
+                                Collections.singletonList(vectorField),
                                 options);
         for (int i = mid; i < vectors.length; i++) {
             writer2.write(vectors[i], i - mid);
@@ -1881,7 +2411,6 @@ public class VectorSearchBuilderTest extends TableTestBase {
         List<IndexFileMeta> indexFiles2 =
                 GlobalIndexBuilderUtils.toIndexFileMetas(
                         table.fileIO(),
-                        table.store().pathFactory().globalIndexFileFactory(),
                         table.coreOptions(),
                         rowRange2,
                         vectorField.id(),
@@ -2027,8 +2556,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                             GlobalIndexBuilderUtils.createIndexWriter(
                                     table,
                                     TestVectorGlobalIndexerFactory.IDENTIFIER,
-                                    vectorField,
-                                    indexFields.subList(1, indexFields.size()),
+                                    indexFields,
                                     options);
             for (int i = 0; i < vectors.length; i++) {
                 writer.write(
@@ -2043,7 +2571,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                             GlobalIndexBuilderUtils.createIndexWriter(
                                     table,
                                     TestVectorGlobalIndexerFactory.IDENTIFIER,
-                                    vectorField,
+                                    Collections.singletonList(vectorField),
                                     options);
             for (int i = 0; i < vectors.length; i++) {
                 writer.write(vectors[i], i);
@@ -2054,7 +2582,6 @@ public class VectorSearchBuilderTest extends TableTestBase {
         List<IndexFileMeta> indexFiles =
                 GlobalIndexBuilderUtils.toIndexFileMetas(
                         table.fileIO(),
-                        table.store().pathFactory().globalIndexFileFactory(),
                         table.coreOptions(),
                         rowRange,
                         indexFields,
@@ -2083,7 +2610,10 @@ public class VectorSearchBuilderTest extends TableTestBase {
         GlobalIndexSingleColumnWriter writer =
                 (GlobalIndexSingleColumnWriter)
                         GlobalIndexBuilderUtils.createIndexWriter(
-                                table, BTreeGlobalIndexerFactory.IDENTIFIER, idField, options);
+                                table,
+                                BTreeGlobalIndexerFactory.IDENTIFIER,
+                                Collections.singletonList(idField),
+                                options);
         for (int id : ids) {
             long relativeRowId = id - rowRange.from;
             writer.write(id, relativeRowId);
@@ -2093,7 +2623,6 @@ public class VectorSearchBuilderTest extends TableTestBase {
         List<IndexFileMeta> indexFiles =
                 GlobalIndexBuilderUtils.toIndexFileMetas(
                         table.fileIO(),
-                        table.store().pathFactory().globalIndexFileFactory(),
                         table.coreOptions(),
                         rowRange,
                         idField.id(),
@@ -2124,7 +2653,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                         GlobalIndexBuilderUtils.createIndexWriter(
                                 table,
                                 TestVectorGlobalIndexerFactory.IDENTIFIER,
-                                vectorField,
+                                Collections.singletonList(vectorField),
                                 options);
         for (int i = 0; i < vectors.length; i++) {
             writer.write(vectors[i], i);
@@ -2134,7 +2663,6 @@ public class VectorSearchBuilderTest extends TableTestBase {
         List<IndexFileMeta> indexFiles =
                 GlobalIndexBuilderUtils.toIndexFileMetas(
                         table.fileIO(),
-                        table.store().pathFactory().globalIndexFileFactory(),
                         table.coreOptions(),
                         rowRange,
                         vectorField.id(),

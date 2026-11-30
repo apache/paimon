@@ -19,14 +19,39 @@
 package org.apache.paimon.spark.catalyst
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.{Cast, Expression}
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, V2WriteCommand}
+import org.apache.spark.sql.catalyst.analysis.TableOutputResolver
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Cast, Expression}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, RepartitionByExpression, V2WriteCommand}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution.ui.SQLPlanMetric
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.DataType
 
 object Compatibility {
+
+  def repartitionByExpression(expressions: Seq[Expression], query: LogicalPlan): LogicalPlan = {
+    RepartitionByExpression(expressions, query, None)
+  }
+
+  def resolveTableOutputColumns(
+      tableName: String,
+      expected: Seq[Attribute],
+      query: LogicalPlan,
+      byName: Boolean,
+      conf: SQLConf): LogicalPlan = {
+    // SPARK-38228 fixed this separation in 3.3: LEGACY assignment must use non-ANSI casts even
+    // when ANSI expression evaluation is enabled. Scope the override to this resolution only.
+    val assignmentConf = if (conf.storeAssignmentPolicy == SQLConf.StoreAssignmentPolicy.LEGACY) {
+      val legacyConf = conf.clone()
+      legacyConf.setConf(SQLConf.ANSI_ENABLED, false)
+      legacyConf
+    } else {
+      conf
+    }
+    SQLConf.withExistingConf(assignmentConf) {
+      TableOutputResolver.resolveOutputColumns(tableName, expected, query, byName, assignmentConf)
+    }
+  }
 
   def withNewQuery(o: V2WriteCommand, query: LogicalPlan): V2WriteCommand = {
     o.withNewQuery(query)
@@ -45,6 +70,7 @@ object Compatibility {
   }
 
   def getExecutionMetrics(spark: SparkSession, executionId: Long): Seq[SQLPlanMetric] = {
-    spark.sharedState.statusStore.execution(executionId).get.metrics.toSeq
+    // The SQL status store is updated asynchronously and may not have this execution yet.
+    spark.sharedState.statusStore.execution(executionId).map(_.metrics.toSeq).getOrElse(Seq.empty)
   }
 }

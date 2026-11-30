@@ -27,6 +27,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.common.json_util import JSON
 from pypaimon.schema.data_types import DataField
 from pypaimon.snapshot.snapshot import Snapshot
+from pypaimon.table.system.system_table import metadata_local_millis
 from pypaimon.table.system.snapshots_table import SnapshotsTable
 
 
@@ -56,6 +57,7 @@ def _seed_two_snapshots(table):
         commit_identifier=100,
         commit_kind="APPEND",
         time_millis=_T0,
+        writer_version="python-2.1.dev-commit-one",
         watermark=7,
     )
     snapshot_two = Snapshot(
@@ -115,7 +117,7 @@ class SnapshotsTableTest(unittest.TestCase):
             ("changelog_manifest_list", True),
             ("total_record_count", True), ("delta_record_count", True),
             ("changelog_record_count", True), ("watermark", True),
-            ("next_row_id", True),
+            ("next_row_id", True), ("writer_version", True),
         ]
         self.assertEqual([n for n, _ in expected],
                          [f.name for f in row_type.fields])
@@ -153,12 +155,14 @@ class SnapshotsTableTest(unittest.TestCase):
                          arrow_table.column("changelog_record_count").to_pylist())
         self.assertEqual([None, None],
                          arrow_table.column("next_row_id").to_pylist())
+        self.assertEqual(["python-2.1.dev-commit-one", None],
+                         arrow_table.column("writer_version").to_pylist())
 
         times = arrow_table.column("commit_time").to_pylist()
         self.assertIsInstance(times[0], datetime.datetime)
         as_ms = [int(t.replace(tzinfo=datetime.timezone.utc).timestamp() * 1000)
                  for t in times]
-        self.assertEqual([_T0, _T1], as_ms)
+        self.assertEqual([metadata_local_millis(_T0), metadata_local_millis(_T1)], as_ms)
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.append.dataevolution.DataEvolutionCompactRangePlanner.RangeBatch;
+import org.apache.paimon.append.dataevolution.DataEvolutionCompactRangePlanner.RangeBatchIterator;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.ManifestEntry;
@@ -41,10 +42,10 @@ import org.apache.paimon.utils.RangeHelper;
 
 import javax.annotation.Nullable;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -56,14 +57,16 @@ import java.util.stream.Collectors;
 import static java.util.Comparator.comparingLong;
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.types.BlobType.isBlobFileField;
+import static org.apache.paimon.types.VectorType.fieldsInVectorFile;
 import static org.apache.paimon.types.VectorType.isVectorStoreFile;
+import static org.apache.paimon.utils.DataEvolutionUtils.checkContiguousRowRange;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
+import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
 /** Compact coordinator to compact data evolution table. */
 public class DataEvolutionCompactCoordinator {
 
     private static final int BLOB_COMPACT_MIN_FILE_NUM = 2;
-
     private final CompactScanner scanner;
     private final CompactPlanner planner;
 
@@ -99,6 +102,11 @@ public class DataEvolutionCompactCoordinator {
         validateOptions(options);
 
         long targetFileSize = options.targetFileSize(false);
+        long largeFileThreshold =
+                options.dataEvolutionCompactionSplitLargeFiles()
+                        ? largeFileThreshold(
+                                targetFileSize, options.dataEvolutionCompactionLargeFileRatio())
+                        : Long.MAX_VALUE;
         long openFileCost = options.splitOpenFileCost();
         long compactMinFileNum = options.compactionMinFileNum();
         Set<String> blobInlineFields = options.blobInlineField();
@@ -114,10 +122,16 @@ public class DataEvolutionCompactCoordinator {
                                 .map(DataField::id)
                                 .collect(Collectors.toSet())
                         : null;
+        Set<Integer> currentVectorFieldIds =
+                compactVector
+                        ? DataEvolutionVectorCompactTask.fieldIds(
+                                fieldsInVectorFile(table.rowType(), options.withVectorFormat()))
+                        : null;
         DataEvolutionCompactRangePlanner.CandidateOptions candidateOptions =
                 new DataEvolutionCompactRangePlanner.CandidateOptions(
                         compactBlob,
                         compactVector,
+                        largeFileThreshold,
                         targetFileSize,
                         options.blobTargetFileSize(),
                         openFileCost,
@@ -133,16 +147,38 @@ public class DataEvolutionCompactCoordinator {
                         snapshot,
                         candidateOptions,
                         candidateFilesPerBatch);
+        DataEvolutionIncrementalCompactPlanner incrementalPlanner = null;
+        if (options.dataEvolutionCompactionIncrementalEnabled()) {
+            DataEvolutionCompactProjection projection = new DataEvolutionCompactProjection(table);
+            incrementalPlanner =
+                    new DataEvolutionIncrementalCompactPlanner(
+                            options,
+                            projection::currentFields,
+                            file -> !isBlobFile(file.fileName()),
+                            projection::canRewrite);
+        }
         this.planner =
                 new CompactPlanner(
                         compactBlob,
                         compactVector,
+                        largeFileThreshold,
                         targetFileSize,
                         options.blobTargetFileSize(),
                         openFileCost,
                         compactMinFileNum,
                         schemaFetcher,
-                        currentBlobFieldIds);
+                        currentBlobFieldIds,
+                        options.vectorTargetFileSize(),
+                        currentVectorFieldIds,
+                        incrementalPlanner);
+    }
+
+    static long largeFileThreshold(long targetFileSize, double ratio) {
+        // Preserve decimal boundaries and saturate thresholds beyond the largest possible file.
+        return BigDecimal.valueOf(targetFileSize)
+                .multiply(BigDecimal.valueOf(ratio))
+                .min(BigDecimal.valueOf(Long.MAX_VALUE))
+                .longValue();
     }
 
     public static void validateOptions(CoreOptions options) {
@@ -153,6 +189,22 @@ public class DataEvolutionCompactCoordinator {
                         + "procedure to apply deletion vectors to the latest table state and "
                         + "assign new row IDs.",
                 CoreOptions.DATA_EVOLUTION_COMPACTION_REWRITE_ROW_IDS.key());
+    }
+
+    /** Prevents this run from repeatedly compacting bins containing only its own normal outputs. */
+    public DataEvolutionCompactCoordinator withCompletedNormalFiles(Set<String> fileNames) {
+        planner.completedNormalFiles = checkNotNull(fileNames);
+        return this;
+    }
+
+    /**
+     * Prevents this run from repeatedly compacting vector-store groups containing only its own
+     * vector outputs. Size-based selection alone cannot guarantee this, because formats roll files
+     * by estimated size.
+     */
+    public DataEvolutionCompactCoordinator withCompletedVectorFiles(Set<String> fileNames) {
+        planner.withCompletedVectorFiles(fileNames);
+        return this;
     }
 
     public List<DataEvolutionCompactTask> plan() {
@@ -170,12 +222,17 @@ public class DataEvolutionCompactCoordinator {
         return scanner.snapshot();
     }
 
+    /** Returns the known scan-completion state without scanning additional manifest groups. */
+    public boolean isScanFinished() {
+        return scanner.rangeBatches.isScanFinished();
+    }
+
     /** Scanner to generate sorted ManifestEntries. */
     static class CompactScanner {
 
         private final FileStoreScan scan;
         private final Snapshot snapshot;
-        private final Iterator<RangeBatch> rangeBatches;
+        private final RangeBatchIterator rangeBatches;
         private boolean nonEmptyResultReturned;
         private boolean emptyResultReturned;
 
@@ -235,45 +292,35 @@ public class DataEvolutionCompactCoordinator {
 
         private final boolean compactBlob;
         private final boolean compactVector;
+        private final long largeFileThreshold;
         private final long targetFileSize;
         private final long blobTargetFileSize;
         private final long openFileCost;
         private final long compactMinFileNum;
         private final LongFunction<RowType> schemaFetcher;
         @Nullable private final Set<Integer> currentBlobFieldIds;
-
-        @VisibleForTesting
-        CompactPlanner(
-                boolean compactBlob,
-                boolean compactVector,
-                long targetFileSize,
-                long openFileCost,
-                long compactMinFileNum) {
-            this(
-                    compactBlob,
-                    compactVector,
-                    targetFileSize,
-                    targetFileSize,
-                    openFileCost,
-                    compactMinFileNum,
-                    schemaId -> {
-                        throw new IllegalStateException(
-                                "Schema fetcher is required for blob compaction.");
-                    },
-                    null);
-        }
+        private final long vectorTargetFileSize;
+        @Nullable private final Set<Integer> currentVectorFieldIds;
+        private Set<String> completedNormalFiles = Collections.emptySet();
+        private Set<String> completedVectorFiles = Collections.emptySet();
+        @Nullable private final DataEvolutionIncrementalCompactPlanner incrementalPlanner;
 
         CompactPlanner(
                 boolean compactBlob,
                 boolean compactVector,
+                long largeFileThreshold,
                 long targetFileSize,
                 long blobTargetFileSize,
                 long openFileCost,
                 long compactMinFileNum,
                 LongFunction<RowType> schemaFetcher,
-                @Nullable Set<Integer> currentBlobFieldIds) {
+                @Nullable Set<Integer> currentBlobFieldIds,
+                long vectorTargetFileSize,
+                @Nullable Set<Integer> currentVectorFieldIds,
+                @Nullable DataEvolutionIncrementalCompactPlanner incrementalPlanner) {
             this.compactBlob = compactBlob;
             this.compactVector = compactVector;
+            this.largeFileThreshold = largeFileThreshold;
             this.targetFileSize = targetFileSize;
             this.blobTargetFileSize = blobTargetFileSize;
             this.openFileCost = openFileCost;
@@ -282,6 +329,14 @@ public class DataEvolutionCompactCoordinator {
             this.schemaFetcher =
                     schemaId -> schemaCache.computeIfAbsent(schemaId, schemaFetcher::apply);
             this.currentBlobFieldIds = currentBlobFieldIds;
+            this.vectorTargetFileSize = vectorTargetFileSize;
+            this.currentVectorFieldIds = currentVectorFieldIds;
+            this.incrementalPlanner = incrementalPlanner;
+        }
+
+        CompactPlanner withCompletedVectorFiles(Set<String> fileNames) {
+            this.completedVectorFiles = checkNotNull(fileNames);
+            return this;
         }
 
         List<DataEvolutionCompactTask> compactPlan(List<ManifestEntry> input) {
@@ -314,12 +369,10 @@ public class DataEvolutionCompactCoordinator {
                     }
                 }
 
-                if (compactBlob) {
-                    associateDedicatedFiles(blobFiles, treeMap, dataFileToBlobFiles);
-                }
-                if (compactVector) {
-                    associateDedicatedFiles(vectorStoreFiles, treeMap, dataFileToVectorStoreFiles);
-                }
+                // Retained dedicated files constrain normal output boundaries even when their
+                // own compaction is disabled.
+                associateDedicatedFiles(blobFiles, treeMap, dataFileToBlobFiles);
+                associateDedicatedFiles(vectorStoreFiles, treeMap, dataFileToVectorStoreFiles);
 
                 RangeHelper<DataFileMeta> continuousDataRangeHelper =
                         new RangeHelper<>(
@@ -343,6 +396,23 @@ public class DataEvolutionCompactCoordinator {
                                 "Data files %s should be all row id ranges same.",
                                 continuousDataFiles);
                         long groupWeight = groupWeight(fileGroup);
+                        if (incrementalPlanner != null && fileGroup.size() > 1) {
+                            tasks.addAll(
+                                    triggerTask(
+                                            compactBin.drain(),
+                                            partition,
+                                            dataFileToBlobFiles,
+                                            dataFileToVectorStoreFiles));
+                            // Retained normal versions forbid merging this range with its
+                            // neighbours.
+                            tasks.addAll(
+                                    triggerTask(
+                                            compactBin(fileGroup, groupWeight),
+                                            partition,
+                                            dataFileToBlobFiles,
+                                            dataFileToVectorStoreFiles));
+                            continue;
+                        }
                         if (groupWeight > targetFileSize) {
                             tasks.addAll(
                                     triggerTask(
@@ -409,10 +479,30 @@ public class DataEvolutionCompactCoordinator {
 
             List<DataFileMeta> dataFiles = compactBin.files();
             List<DataEvolutionCompactTask> tasks = new ArrayList<>();
-            boolean triggerNormalFile = dataFiles.size() >= compactMinFileNum;
-            if (triggerNormalFile) {
-                tasks.add(new DataEvolutionNormalCompactTask(partition, dataFiles));
+            List<Range> protectedRanges = new ArrayList<>();
+            for (DataFileMeta dataFile : dataFiles) {
+                dataFileToBlobFiles
+                        .getOrDefault(dataFile, Collections.emptyList())
+                        .forEach(file -> protectedRanges.add(file.nonNullRowIdRange()));
+                dataFileToVectorStoreFiles
+                        .getOrDefault(dataFile, Collections.emptyList())
+                        .forEach(file -> protectedRanges.add(file.nonNullRowIdRange()));
             }
+            Range normalRange = checkContiguousRowRange(dataFiles);
+            boolean hasUncompactedFiles =
+                    dataFiles.stream()
+                            .anyMatch(file -> !completedNormalFiles.contains(file.fileName()));
+            boolean splitLargeFile =
+                    canSplit(normalRange, protectedRanges)
+                            && dataFiles.stream()
+                                    .anyMatch(
+                                            file ->
+                                                    file.fileSize() > largeFileThreshold
+                                                            && !completedNormalFiles.contains(
+                                                                    file.fileName()));
+            boolean triggerNormalFile =
+                    hasUncompactedFiles
+                            && (dataFiles.size() >= compactMinFileNum || splitLargeFile);
 
             if (compactBlob) {
                 if (triggerNormalFile) {
@@ -441,30 +531,114 @@ public class DataEvolutionCompactCoordinator {
             }
 
             if (compactVector) {
-                if (triggerNormalFile) {
-                    List<DataFileMeta> vectorStoreFiles = new ArrayList<>();
-                    for (DataFileMeta dataFile : dataFiles) {
-                        vectorStoreFiles.addAll(
-                                dataFileToVectorStoreFiles.getOrDefault(
-                                        dataFile, Collections.emptyList()));
-                    }
-                    if (vectorStoreFiles.size() >= compactMinFileNum) {
-                        tasks.add(new DataEvolutionNormalCompactTask(partition, vectorStoreFiles));
-                    }
+                List<DataFileMeta> binVectorStoreFiles = new ArrayList<>();
+                for (DataFileMeta dataFile : dataFiles) {
+                    binVectorStoreFiles.addAll(
+                            dataFileToVectorStoreFiles.getOrDefault(
+                                    dataFile, Collections.emptyList()));
+                }
+                // Output may span several normal files only when they are merged in this batch.
+                List<DataFileMeta> selectedVectorFiles =
+                        triggerNormalFile && dataFiles.size() >= compactMinFileNum
+                                ? vectorStoreFilesToCompact(binVectorStoreFiles)
+                                : Collections.emptyList();
+                if (!selectedVectorFiles.isEmpty()) {
+                    tasks.add(new DataEvolutionVectorCompactTask(partition, selectedVectorFiles));
                 } else {
                     for (DataFileMeta dataFile : dataFiles) {
                         List<DataFileMeta> vectorStoreFiles =
-                                dataFileToVectorStoreFiles.getOrDefault(
-                                        dataFile, Collections.emptyList());
-                        if (vectorStoreFiles.size() >= compactMinFileNum) {
+                                vectorStoreFilesToCompact(
+                                        dataFileToVectorStoreFiles.getOrDefault(
+                                                dataFile, Collections.emptyList()));
+                        if (!vectorStoreFiles.isEmpty()) {
                             tasks.add(
-                                    new DataEvolutionNormalCompactTask(
+                                    new DataEvolutionVectorCompactTask(
                                             partition, vectorStoreFiles));
                         }
                     }
                 }
             }
+            if (triggerNormalFile) {
+                // Dedicated compaction in the same batch may combine existing file ranges.
+                // Its outputs must also fit inside a single normal output file.
+                for (DataEvolutionCompactTask task : tasks) {
+                    protectedRanges.add(checkContiguousRowRange(task.compactBefore()));
+                }
+                if (dataFiles.size() >= compactMinFileNum
+                        || canSplit(normalRange, protectedRanges)) {
+                    List<DataFileMeta> selected =
+                            incrementalPlanner == null
+                                            || (splitLargeFile
+                                                    && canSplit(normalRange, protectedRanges))
+                                    ? dataFiles
+                                    : incrementalPlanner.selectFiles(dataFiles, compactMinFileNum);
+                    if (!selected.isEmpty()
+                            && selected.stream()
+                                    .anyMatch(
+                                            file ->
+                                                    !completedNormalFiles.contains(
+                                                            file.fileName()))) {
+                        tasks.add(
+                                0,
+                                new DataEvolutionNormalCompactTask(
+                                        partition,
+                                        selected,
+                                        protectedRanges,
+                                        selected.size() < dataFiles.size()));
+                    }
+                }
+            }
             return tasks;
+        }
+
+        private List<DataFileMeta> vectorStoreFilesToCompact(List<DataFileMeta> vectorStoreFiles) {
+            if (vectorStoreFiles.size() < 2
+                    || vectorStoreFiles.size() < compactMinFileNum
+                    || vectorStoreFiles.stream()
+                            .allMatch(file -> completedVectorFiles.contains(file.fileName()))
+                    || !vectorStoreFilesNeedRewrite(vectorStoreFiles)) {
+                return Collections.emptyList();
+            }
+            List<DataFileMeta> selected =
+                    incrementalPlanner == null
+                            ? vectorStoreFiles
+                            : incrementalPlanner.selectFiles(vectorStoreFiles, compactMinFileNum);
+            return !selected.isEmpty()
+                            && selected.stream()
+                                    .anyMatch(
+                                            file -> !completedVectorFiles.contains(file.fileName()))
+                            && DataEvolutionVectorCompactTask.coversRangeForEveryField(
+                                    selected, schemaFetcher, currentVectorFieldIds)
+                    ? selected
+                    : Collections.emptyList();
+        }
+
+        /**
+         * A rewrite is useful only if some rows are stored in several files or several files are
+         * below the vector target size. Rolled compaction output normally has neither, so a later
+         * run does not rewrite it again.
+         */
+        private boolean vectorStoreFilesNeedRewrite(List<DataFileMeta> vectorStoreFiles) {
+            List<Range> ranges =
+                    vectorStoreFiles.stream()
+                            .map(DataFileMeta::nonNullRowIdRange)
+                            .collect(Collectors.toList());
+            if (Range.sortAndMergeOverlap(ranges).size() < vectorStoreFiles.size()) {
+                return true;
+            }
+            return vectorStoreFiles.stream()
+                            .filter(file -> file.fileSize() < vectorTargetFileSize)
+                            .count()
+                    > 1;
+        }
+
+        private boolean canSplit(Range normalRange, List<Range> protectedRanges) {
+            return normalRange.from < normalRange.to
+                    && Range.sortAndMergeOverlap(protectedRanges).stream()
+                            .noneMatch(
+                                    range ->
+                                            range.from <= normalRange.from
+                                                    && range.to >= normalRange.to);
         }
 
         private CompactBin compactBin(List<DataFileMeta> files, long groupWeight) {
@@ -515,6 +689,21 @@ public class DataEvolutionCompactCoordinator {
                                 .map(DataFileMeta::nonNullRowIdRange)
                                 .collect(Collectors.toList());
                 Range rowRange = Range.sortAndMergeOverlap(rowRanges).get(0);
+                if (incrementalPlanner != null && rowRangeGroup.size() > 1) {
+                    List<DataFileMeta> selected =
+                            incrementalPlanner.selectFiles(
+                                    rowRangeGroup, BLOB_COMPACT_MIN_FILE_NUM);
+                    if (selected.size() < rowRangeGroup.size()) {
+                        // Retained versions must not be bridged by adjacent-range compaction.
+                        addFileGroupsToCompact(result, continuousOrOverlapFiles);
+                        continuousOrOverlapFiles.clear();
+                        if (!selected.isEmpty()) {
+                            result.add(selected);
+                        }
+                        expectedFirstRowId = rowRange.to + 1;
+                        continue;
+                    }
+                }
                 long firstRowId = rowRange.from;
                 if (!continuousOrOverlapFiles.isEmpty() && firstRowId != expectedFirstRowId) {
                     addFileGroupsToCompact(result, continuousOrOverlapFiles);

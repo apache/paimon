@@ -37,6 +37,7 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -191,11 +192,11 @@ public interface Expression extends Serializable {
                 Arrays.stream(ExpressionFunction.values())
                         .collect(
                                 Collectors.toMap(
-                                        value -> value.name().toLowerCase(),
+                                        value -> value.name().toLowerCase(Locale.ROOT),
                                         ExpressionFunction::getCreator));
 
         public static ExpressionCreator creator(String exprName) {
-            return EXPRESSION_FUNCTIONS.get(exprName.toLowerCase());
+            return EXPRESSION_FUNCTIONS.get(exprName.toLowerCase(Locale.ROOT));
         }
     }
 
@@ -253,7 +254,7 @@ public interface Expression extends Serializable {
             String exprName,
             String... args) {
 
-        ExpressionCreator function = ExpressionFunction.creator(exprName.toLowerCase());
+        ExpressionCreator function = ExpressionFunction.creator(exprName.toLowerCase(Locale.ROOT));
         if (function == null) {
             throw new UnsupportedOperationException(
                     String.format(
@@ -385,12 +386,12 @@ public interface Expression extends Serializable {
                         milliseconds = numericValue;
                         break;
                     case 6:
-                        milliseconds = numericValue / 1000;
-                        nanosOfMillisecond = (int) (numericValue % 1000 * 1000);
+                        milliseconds = Math.floorDiv(numericValue, 1000L);
+                        nanosOfMillisecond = (int) (Math.floorMod(numericValue, 1000L) * 1000);
                         break;
                     case 9:
-                        milliseconds = numericValue / 1_000_000;
-                        nanosOfMillisecond = (int) (numericValue % 1_000_000);
+                        milliseconds = Math.floorDiv(numericValue, 1_000_000L);
+                        nanosOfMillisecond = (int) Math.floorMod(numericValue, 1_000_000L);
                         break;
                         // no error case because precision is validated
                 }

@@ -36,6 +36,8 @@ import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
@@ -51,7 +53,7 @@ import java.util.stream.Stream;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Tests source-backed sorted index payload creation. */
+/** Tests source-backed scalar-index payload creation. */
 class PkSortedIndexFileTest {
 
     @TempDir java.nio.file.Path tempPath;
@@ -77,12 +79,12 @@ class PkSortedIndexFileTest {
                         options(),
                         new GlobalIndexFileWriter() {
                             @Override
-                            public String newFileName(String prefix) {
-                                return prefix + ".index";
+                            public String newFilePath(String prefix) {
+                                return "memory://test/" + prefix + ".index";
                             }
 
                             @Override
-                            public PositionOutputStream newOutputStream(String fileName) {
+                            public PositionOutputStream newOutputStream(String filePath) {
                                 throw new AssertionError("Writer must open output lazily.");
                             }
                         });
@@ -126,6 +128,33 @@ class PkSortedIndexFileTest {
     }
 
     @Test
+    void testBuildsMultiValuePayloadFromArrayRows() throws Exception {
+        PkSortedIndexFile indexFile =
+                new PkSortedIndexFile(LocalFileIO.create(), pathFactory(tempPath));
+        PrimaryKeyIndexSourceFile source = new PrimaryKeyIndexSourceFile("data-file", 4);
+        DataField tags = new DataField(8, "tags", DataTypes.ARRAY(DataTypes.INT()));
+
+        IndexFileMeta payload =
+                indexFile.build(
+                        1,
+                        Collections.singletonList(source),
+                        tags,
+                        "multivalue",
+                        options(),
+                        Arrays.asList(
+                                        new PkSortedIndexFile.Entry(1, 0),
+                                        new PkSortedIndexFile.Entry(2, 0),
+                                        new PkSortedIndexFile.Entry(2, 3))
+                                .iterator());
+
+        assertThat(payload.indexType()).isEqualTo("multivalue");
+        assertThat(payload.rowCount()).isEqualTo(4L);
+        assertThat(payload.globalIndexMeta().indexFieldId()).isEqualTo(8);
+        assertThat(PrimaryKeyIndexSourceMeta.fromIndexFile(payload).sourceFile()).isEqualTo(source);
+        assertThat(indexFile.exists(payload)).isTrue();
+    }
+
+    @Test
     void testBuildsMultiSourcePayloadsInOneOrdinalDomain() throws Exception {
         PkSortedIndexFile indexFile =
                 new PkSortedIndexFile(LocalFileIO.create(), pathFactory(tempPath));
@@ -157,7 +186,7 @@ class PkSortedIndexFileTest {
     }
 
     @Test
-    void testRejectsMultiplePayloadsAndDeletesWholeGroup() throws Exception {
+    void testBuildRejectsMultiplePayloadsAndDeletesThem() throws Exception {
         LocalFileIO fileIO = LocalFileIO.create();
         PkSortedIndexFile indexFile =
                 new PkSortedIndexFile(fileIO, pathFactory(tempPath)) {
@@ -179,15 +208,16 @@ class PkSortedIndexFileTest {
                             public List<ResultEntry> finish() {
                                 List<ResultEntry> results = new ArrayList<>();
                                 for (int i = 0; i < 2; i++) {
-                                    String fileName = fileWriter.newFileName("test");
+                                    String filePath = fileWriter.newFilePath("test");
                                     try (PositionOutputStream output =
-                                            fileWriter.newOutputStream(fileName)) {
+                                            fileWriter.newOutputStream(filePath)) {
                                         output.write(new byte[] {1});
                                     } catch (IOException e) {
                                         throw new RuntimeException(e);
                                     }
                                     results.add(
-                                            new ResultEntry(fileName, rowCount, new byte[] {2}));
+                                            new ResultEntry(
+                                                    filePath, rowCount / 2, new byte[] {2}));
                                 }
                                 return results;
                             }
@@ -258,7 +288,7 @@ class PkSortedIndexFileTest {
                                         Collections.singletonList(
                                                         new PkSortedIndexFile.Entry(10, 1))
                                                 .iterator()))
-                .hasMessageContaining("outside sorted index group row range");
+                .hasMessageContaining("outside source-backed index group row range");
         assertThat(closed).isTrue();
     }
 
@@ -274,7 +304,7 @@ class PkSortedIndexFileTest {
         Path path = new Path(directory.toUri());
         return new IndexPathFactory() {
             @Override
-            public Path toPath(String fileName) {
+            public Path newPathFromName(String fileName) {
                 return new Path(path, fileName);
             }
 
@@ -286,6 +316,11 @@ class PkSortedIndexFileTest {
             @Override
             public boolean isExternalPath() {
                 return false;
+            }
+
+            @Override
+            public Path toPath(String fileName, @Nullable String externalPath) {
+                return externalPath == null ? newPathFromName(fileName) : new Path(externalPath);
             }
         };
     }

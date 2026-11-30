@@ -24,19 +24,23 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import pyarrow as pa
 
+from pypaimon.common.predicate import Predicate
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.ray.data_evolution_merge_join import (
+    _resolve_matched_num_partitions,
     _resolve_source_projection,
     build_matched_delete_ds,
     build_matched_update_ds,
     build_not_matched_insert_ds,
     build_self_merge_delete_ds,
-    build_self_merge_update_ds,
+    _SelfMergeUpdatePlan,
+    build_self_merge_update_plan,
     distributed_delete_apply,
+    distributed_self_merge_update_apply,
     distributed_update_apply,
     distributed_write_collect_msgs,
 )
-from pypaimon.ray.data_evolution_merge_transform import (
+from pypaimon.write.merge_transform import (
     LiteralValue,
     OnSpec,
     SetSpec,
@@ -45,6 +49,12 @@ from pypaimon.ray.data_evolution_merge_transform import (
     WhenMatched,
     WhenNotMatched,
     _NormalizedClause,
+)
+from pypaimon.write.update_validation import _authorize_update
+from pypaimon.ray.partitioning import (
+    _default_hash_shuffle_parallelism,
+    _estimate_dataset_size_bytes,
+    _resolve_num_partitions,
 )
 
 __all__ = ["merge_into", "WhenMatched", "WhenNotMatched"]
@@ -63,6 +73,8 @@ class _PrepareCtx:
     full_pa_schema: pa.Schema
     catalog_options: Dict[str, str]
     is_self_merge: bool = False
+    self_merge_scan_predicate: Optional[Predicate] = None
+    read_columns: Tuple[str, ...] = ()
 
 
 def merge_into(
@@ -76,29 +88,83 @@ def merge_into(
     num_partitions: Optional[int] = None,
     ray_remote_args: Optional[Dict[str, Any]] = None,
     concurrency: Optional[int] = None,
+    read_columns: Optional[Sequence[str]] = None,
 ) -> Dict[str, int]:
     _require_ray_join()
-    num_partitions = _resolve_num_partitions(num_partitions)
+    requested_num_partitions = num_partitions
 
     table, source_ds, matched_specs, not_matched_specs, ctx = _prepare(
         target, source, catalog_options,
         list(when_matched), list(when_not_matched), on,
+        read_columns,
+    )
+    materialize_matched_before_routing = (
+        _has_upstream_join_or_shuffle(source_ds)
     )
     base_snapshot = table.snapshot_manager().get_latest_snapshot()
+    target_empty = _is_target_empty(base_snapshot)
+    estimated_size_bytes = None
+    if num_partitions is None:
+        estimated_size_bytes = _estimate_merge_input_size_bytes(
+            source_ds, ctx,
+        )
+    min_partitions = 1
+    unknown_num_partitions = None
+    data_context = (
+        None
+        if ctx.is_self_merge
+        else getattr(source_ds, "context", None)
+    )
+    if num_partitions is None and not ctx.is_self_merge:
+        unknown_num_partitions = _default_hash_shuffle_parallelism(
+            data_context
+        )
+        if not target_empty:
+            min_partitions = unknown_num_partitions
+    source_num_partitions = _resolve_num_partitions(
+        num_partitions,
+        estimated_size_bytes,
+        min_partitions=min_partitions,
+        unknown_num_partitions=unknown_num_partitions,
+        data_context=data_context,
+    )
 
     update_ds, delete_ds, insert_ds, update_cols_union = _build_datasets(
-        target, source_ds, matched_specs, not_matched_specs,
-        ctx, base_snapshot, num_partitions, ray_remote_args,
+        table, target, source_ds, matched_specs, not_matched_specs,
+        ctx, base_snapshot, source_num_partitions, ray_remote_args,
+        requested_num_partitions=requested_num_partitions,
+        estimated_size_bytes=estimated_size_bytes,
     )
+    update_num_partitions = None
+    delete_num_partitions = None
+    if not ctx.is_self_merge:
+        if update_ds is not None:
+            update_num_partitions = _resolve_matched_num_partitions(
+                requested_num_partitions,
+                estimated_size_bytes,
+                update_ds,
+            )
+        if delete_ds is not None:
+            delete_num_partitions = _resolve_matched_num_partitions(
+                requested_num_partitions,
+                estimated_size_bytes,
+                delete_ds,
+            )
 
     return _execute_and_commit(
         table, update_ds, delete_ds, insert_ds, update_cols_union,
-        base_snapshot, num_partitions,
+        base_snapshot, source_num_partitions,
         ray_remote_args, concurrency,
+        update_num_partitions=update_num_partitions,
+        delete_num_partitions=delete_num_partitions,
+        materialize_matched_before_routing=materialize_matched_before_routing,
     )
 
 
-def _prepare(target, source, catalog_options, when_matched, when_not_matched, on):
+def _prepare(
+    target, source, catalog_options, when_matched, when_not_matched, on,
+    read_columns=None,
+):
     if not when_matched and not when_not_matched:
         raise ValueError(
             "At least one of when_matched or when_not_matched must be non-empty."
@@ -118,6 +184,7 @@ def _prepare(target, source, catalog_options, when_matched, when_not_matched, on
 
     catalog = CatalogFactory.create(catalog_options)
     table = catalog.get_table(target)
+    _authorize_update(table)
     if not table.options.data_evolution_enabled():
         raise ValueError(
             f"merge_into requires 'data-evolution.enabled' = 'true' on '{target}'."
@@ -137,12 +204,18 @@ def _prepare(target, source, catalog_options, when_matched, when_not_matched, on
     full_target_field_names = list(table.field_names)
     settable_field_names = list(full_target_field_names)
     on_map = dict(zip(target_on_cols, source_on_cols))
+    is_self_merge = _is_self_merge(
+        target, source, target_on_cols, source_on_cols
+    )
     matched_specs = []
     for c in when_matched:
         spec = {}
         if not c.delete:
             spec = _normalize_set_spec(
-                c.update, settable_field_names, on_map,
+                c.update,
+                settable_field_names,
+                on_map,
+                allow_callables=True,
             )
         matched_specs.append(
             _NormalizedClause(
@@ -166,10 +239,7 @@ def _prepare(target, source, catalog_options, when_matched, when_not_matched, on
         for c in list(when_matched) + list(when_not_matched)
     )
     if has_condition:
-        from pypaimon.ray.merge_condition import (
-            _load_datafusion, extract_target_columns,
-        )
-        _load_datafusion()
+        from pypaimon.write.merge_condition import extract_target_columns
         for c in when_not_matched:
             if c.condition is not None:
                 t_refs = extract_target_columns(c.condition)
@@ -183,6 +253,7 @@ def _prepare(target, source, catalog_options, when_matched, when_not_matched, on
         spec = _normalize_set_spec(
             c.insert, settable_field_names, on_map,
             allow_target_refs=False,
+            allow_callables=True,
         )
         for tk, sk in on_map.items():
             if tk in settable_field_names and tk not in spec:
@@ -191,12 +262,26 @@ def _prepare(target, source, catalog_options, when_matched, when_not_matched, on
             _NormalizedClause(spec=spec, condition=c.condition)
         )
 
-    is_self_merge = _is_self_merge(target, source, target_on_cols, source_on_cols)
     if is_self_merge and not_matched_specs:
         raise ValueError(
             "Self-merge (source == target with ON _ROW_ID) does not "
             "support WHEN NOT MATCHED clauses."
         )
+
+    read_columns = tuple(dict.fromkeys(read_columns or ()))
+    has_callable = any(
+        callable(value) and not isinstance(value, type)
+        for clause in matched_specs
+        for value in clause.spec.values()
+    )
+    if read_columns and not has_callable:
+        raise ValueError("read_columns requires a callable SET value.")
+    if has_callable:
+        for col in read_columns:
+            if col not in full_target_field_names:
+                raise ValueError(
+                    f"Read column {col!r} is not in target '{target}'."
+                )
 
     if is_self_merge:
         source_ds = None
@@ -206,6 +291,7 @@ def _prepare(target, source, catalog_options, when_matched, when_not_matched, on
         source_read_projection = None
         if isinstance(source, str):
             source_table = catalog.get_table(source)
+            _authorize_update(source_table)
             source_read_projection = _resolve_source_projection(
                 matched_specs + not_matched_specs,
                 source_on_cols,
@@ -225,7 +311,7 @@ def _prepare(target, source, catalog_options, when_matched, when_not_matched, on
     )
 
     if has_condition:
-        from pypaimon.ray.merge_condition import extract_columns
+        from pypaimon.write.merge_condition import extract_columns
         target_names = set(full_target_field_names)
         if is_self_merge:
             target_names |= set(target_on_cols)
@@ -251,6 +337,23 @@ def _prepare(target, source, catalog_options, when_matched, when_not_matched, on
     update_pa_schema = pa.schema(
         [full_pa_schema.field(c) for c in settable_field_names]
     )
+    self_merge_scan_predicate = None
+    if (is_self_merge and matched_specs
+            and all(c.condition is not None for c in matched_specs)):
+        from pypaimon.common.predicate_builder import PredicateBuilder
+        from pypaimon.write.merge_condition import (
+            try_parse_self_merge_predicate,
+        )
+        predicates = [
+            try_parse_self_merge_predicate(
+                c.condition, table.table_schema.fields,
+            )
+            for c in matched_specs
+        ]
+        if all(predicate is not None for predicate in predicates):
+            self_merge_scan_predicate = PredicateBuilder.or_predicates(
+                predicates
+            )
     ctx = _PrepareCtx(
         target_on_cols=target_on_cols,
         source_on_cols=source_on_cols,
@@ -260,6 +363,8 @@ def _prepare(target, source, catalog_options, when_matched, when_not_matched, on
         full_pa_schema=full_pa_schema,
         catalog_options=catalog_options,
         is_self_merge=is_self_merge,
+        self_merge_scan_predicate=self_merge_scan_predicate,
+        read_columns=read_columns,
     )
     return table, source_ds, matched_specs, not_matched_specs, ctx
 
@@ -274,8 +379,10 @@ def _is_self_merge(target, source, target_on_cols, source_on_cols) -> bool:
 
 
 def _build_datasets(
-    target, source_ds, matched_specs, not_matched_specs,
-    ctx: "_PrepareCtx", base_snapshot, num_partitions, ray_remote_args,
+    table, target, source_ds, matched_specs, not_matched_specs,
+    ctx: "_PrepareCtx", base_snapshot, source_num_partitions, ray_remote_args,
+    requested_num_partitions: Optional[int] = None,
+    estimated_size_bytes: Optional[int] = None,
 ):
     # Pin every target read to base_snapshot so all branches see the same
     # snapshot the caller observed; otherwise concurrent commits in between
@@ -286,21 +393,24 @@ def _build_datasets(
     delete_ds = None
     insert_ds = None
     update_cols_union: List[str] = []
+    target_empty = _is_target_empty(base_snapshot)
+    native_enabled = table.options.native_write_enabled()
 
     if ctx.is_self_merge:
-        if matched_specs and base_snapshot is not None:
+        if matched_specs and not target_empty:
             update_cols_union = _union_update_cols(matched_specs)
             if update_cols_union:
-                update_ds = build_self_merge_update_ds(
-                    target_identifier=target,
+                update_ds = build_self_merge_update_plan(
+                    table=table,
                     clauses=matched_specs,
                     target_field_names=ctx.full_target_field_names,
                     target_pa_schema=ctx.update_pa_schema,
                     update_cols=update_cols_union,
-                    catalog_options=ctx.catalog_options,
                     resolve_target_projection=_resolve_target_projection,
                     snapshot_id=base_snapshot_id,
-                    ray_remote_args=ray_remote_args,
+                    scan_predicate=ctx.self_merge_scan_predicate,
+                    read_columns=ctx.read_columns,
+                    native_enabled=native_enabled,
                 )
             if any(c.delete for c in matched_specs):
                 delete_ds = build_self_merge_delete_ds(
@@ -310,14 +420,16 @@ def _build_datasets(
                     catalog_options=ctx.catalog_options,
                     resolve_target_projection=_resolve_target_projection,
                     snapshot_id=base_snapshot_id,
+                    scan_predicate=ctx.self_merge_scan_predicate,
                     ray_remote_args=ray_remote_args,
+                    native_enabled=native_enabled,
                 )
         return update_ds, delete_ds, insert_ds, update_cols_union
 
     # Mirror Spark: matched/not-matched run as two independent joins
     # (inner / left_anti). One unified left_outer join would force
     # joined.materialize() to feed both branches, which can OOM on large merges.
-    if matched_specs and base_snapshot is not None:
+    if matched_specs and not target_empty:
         update_cols_union = _union_update_cols(matched_specs)
         if update_cols_union:
             update_ds = build_matched_update_ds(
@@ -330,10 +442,12 @@ def _build_datasets(
                 target_pa_schema=ctx.update_pa_schema,
                 update_cols=update_cols_union,
                 catalog_options=ctx.catalog_options,
-                num_partitions=num_partitions,
+                num_partitions=requested_num_partitions,
+                estimated_size_bytes=estimated_size_bytes,
                 resolve_target_projection=_resolve_target_projection,
                 snapshot_id=base_snapshot_id,
                 ray_remote_args=ray_remote_args,
+                native_enabled=native_enabled,
             )
         if any(c.delete for c in matched_specs):
             delete_ds = build_matched_delete_ds(
@@ -344,10 +458,12 @@ def _build_datasets(
                 clauses=matched_specs,
                 target_field_names=ctx.settable_field_names,
                 catalog_options=ctx.catalog_options,
-                num_partitions=num_partitions,
+                num_partitions=requested_num_partitions,
+                estimated_size_bytes=estimated_size_bytes,
                 resolve_target_projection=_resolve_target_projection,
                 snapshot_id=base_snapshot_id,
                 ray_remote_args=ray_remote_args,
+                native_enabled=native_enabled,
             )
 
     if not_matched_specs:
@@ -360,10 +476,11 @@ def _build_datasets(
             target_field_names=ctx.full_target_field_names,
             target_pa_schema=ctx.full_pa_schema,
             catalog_options=ctx.catalog_options,
-            num_partitions=num_partitions,
+            num_partitions=source_num_partitions,
             snapshot_id=base_snapshot_id,
-            target_empty=base_snapshot is None,
+            target_empty=target_empty,
             ray_remote_args=ray_remote_args,
+            native_enabled=native_enabled,
         )
 
     return update_ds, delete_ds, insert_ds, update_cols_union
@@ -373,10 +490,12 @@ def _execute_and_commit(
     table, update_ds, delete_ds, insert_ds, update_cols_union,
     base_snapshot, num_partitions,
     ray_remote_args, concurrency,
+    update_num_partitions=None,
+    delete_num_partitions=None,
+    materialize_matched_before_routing=False,
 ):
     collect_action_row_ids = update_ds is not None and delete_ds is not None
-    pending_msgs: list = []
-    commit_started = False
+    commit_messages: list = []
 
     update_msgs: list = []
     num_updated = 0
@@ -385,33 +504,63 @@ def _execute_and_commit(
     num_deleted = 0
     delete_row_ids = []
     num_inserted = 0
+    insert_msgs: list = []
+    self_merge_update = isinstance(update_ds, _SelfMergeUpdatePlan)
+    update_num_partitions = (
+        num_partitions
+        if update_num_partitions is None
+        else update_num_partitions
+    )
+    delete_num_partitions = (
+        num_partitions
+        if delete_num_partitions is None
+        else delete_num_partitions
+    )
 
     try:
         if update_ds is not None:
-            update_msgs, num_updated, update_row_ids = distributed_update_apply(
-                update_ds, table, update_cols_union,
-                num_partitions=num_partitions,
-                ray_remote_args=ray_remote_args,
-                base_snapshot_id=(
-                    base_snapshot.id
-                    if base_snapshot is not None else None
-                ),
-                collect_row_ids=collect_action_row_ids,
-            )
-            pending_msgs.extend(update_msgs)
+            if isinstance(update_ds, _SelfMergeUpdatePlan):
+                update_msgs, num_updated, update_row_ids = (
+                    distributed_self_merge_update_apply(
+                        update_ds,
+                        num_partitions=update_num_partitions,
+                        ray_remote_args=ray_remote_args,
+                        collect_row_ids=collect_action_row_ids,
+                    )
+                )
+            else:
+                update_msgs, num_updated, update_row_ids = (
+                    distributed_update_apply(
+                        update_ds, table, update_cols_union,
+                        num_partitions=update_num_partitions,
+                        ray_remote_args=ray_remote_args,
+                        base_snapshot_id=(
+                            base_snapshot.id
+                            if base_snapshot is not None else None
+                        ),
+                        collect_row_ids=collect_action_row_ids,
+                        materialize_before_routing=(
+                            materialize_matched_before_routing
+                        ),
+                    )
+                )
+            commit_messages.extend(update_msgs)
 
         if delete_ds is not None:
             delete_msgs, num_deleted, delete_row_ids = distributed_delete_apply(
                 delete_ds, table,
-                num_partitions=num_partitions,
+                num_partitions=delete_num_partitions,
                 ray_remote_args=ray_remote_args,
                 base_snapshot_id=(
                     base_snapshot.id
                     if base_snapshot is not None else None
                 ),
                 collect_row_ids=collect_action_row_ids,
+                materialize_before_routing=(
+                    materialize_matched_before_routing
+                ),
             )
-            pending_msgs.extend(delete_msgs)
+            commit_messages.extend(delete_msgs)
 
         if collect_action_row_ids:
             _validate_disjoint_action_row_ids(update_row_ids, delete_row_ids)
@@ -421,34 +570,44 @@ def _execute_and_commit(
                 insert_ds, table,
                 ray_remote_args=ray_remote_args, concurrency=concurrency,
             )
-            pending_msgs.extend(insert_msgs)
+            commit_messages.extend(insert_msgs)
             num_inserted = sum(
                 f.row_count
                 for m in insert_msgs
                 for f in m.new_files
                 if not DataFileMeta.is_blob_file(f.file_name)
+                and not DataFileMeta.is_vector_file(f.file_name)
             )
 
-        all_msgs: list = list(pending_msgs)
+        all_msgs: list = list(commit_messages)
         if all_msgs:
-            table_commit = None
-            try:
-                table_commit = table.new_batch_write_builder().new_commit()
-                commit_started = True
-                table_commit.commit(all_msgs)
-            finally:
-                if table_commit is not None:
-                    try:
-                        table_commit.close()
-                    except Exception as close_error:
-                        logger.warning(
-                            "Failed to close merge_into commit: %s",
-                            close_error,
-                            exc_info=close_error,
-                        )
+            if self_merge_update and update_msgs:
+                from pypaimon.ray.row_id_conflict_rewriter import (
+                    commit_updates_with_compaction_retry,
+                )
+                commit_updates_with_compaction_retry(
+                    table,
+                    update_msgs,
+                    delete_msgs + insert_msgs,
+                    num_partitions=num_partitions,
+                    ray_remote_args=ray_remote_args,
+                )
+            else:
+                table_commit = None
+                try:
+                    table_commit = table.new_batch_write_builder().new_commit()
+                    table_commit.commit(all_msgs)
+                finally:
+                    if table_commit is not None:
+                        try:
+                            table_commit.close()
+                        except Exception as close_error:
+                            logger.warning(
+                                "Failed to close merge_into commit: %s",
+                                close_error,
+                                exc_info=close_error,
+                            )
     except Exception as e:
-        if not commit_started:
-            _abort_pending_merge_messages(table, pending_msgs)
         _reraise_inner(e)
 
     # num_matched = rows that passed a matched condition and changed
@@ -457,32 +616,6 @@ def _execute_and_commit(
         "num_inserted": num_inserted,
         "num_unchanged": 0,
     }
-
-
-def _abort_pending_merge_messages(table, commit_messages) -> None:
-    if not commit_messages:
-        return
-
-    table_commit = None
-    try:
-        table_commit = table.new_batch_write_builder().new_commit()
-        table_commit.abort(commit_messages)
-    except Exception as abort_error:
-        logger.warning(
-            "Failed to abort pending merge_into commit messages: %s",
-            abort_error,
-            exc_info=abort_error,
-        )
-    finally:
-        if table_commit is not None:
-            try:
-                table_commit.close()
-            except Exception as close_error:
-                logger.warning(
-                    "Failed to close merge_into abort commit: %s",
-                    close_error,
-                    exc_info=close_error,
-                )
 
 
 def _normalize_on(on: OnSpec) -> Tuple[List[str], List[str]]:
@@ -497,16 +630,17 @@ def _normalize_on(on: OnSpec) -> Tuple[List[str], List[str]]:
     return target_cols, source_cols
 
 
-def _resolve_num_partitions(num_partitions: Optional[int]) -> int:
-    if num_partitions is not None:
-        return num_partitions
-    try:
-        import ray
+def _estimate_merge_input_size_bytes(
+    source_ds,
+    ctx: "_PrepareCtx",
+) -> Optional[int]:
+    if ctx.is_self_merge:
+        return None
+    return _estimate_dataset_size_bytes(source_ds)
 
-        cpus = int(ray.cluster_resources().get("CPU", 4))
-        return max(1, cpus * 2)
-    except Exception:
-        return 4
+
+def _is_target_empty(snapshot) -> bool:
+    return snapshot is None or snapshot.total_record_count == 0
 
 
 def _require_ray_join() -> None:
@@ -521,14 +655,22 @@ def _require_ray_join() -> None:
 
 
 def _reraise_inner(err: BaseException) -> None:
-    """Unwrap Ray's RayTaskError so callers see the worker-side exception."""
+    """Unwrap only RayTaskError layers and preserve ordinary exception chains."""
+    try:
+        from ray.exceptions import RayTaskError
+    except ImportError:
+        raise err
+
     inner = err
-    cause = getattr(err, "cause", None) or getattr(err, "__cause__", None)
-    while cause is not None:
+    while isinstance(inner, RayTaskError):
+        cause = getattr(inner, "cause", None)
+        if cause is None or cause is inner:
+            break
         inner = cause
-        cause = getattr(inner, "cause", None) or getattr(inner, "__cause__", None)
     if inner is err:
         raise err
+    if getattr(inner, "__cause__", None) is not None:
+        raise inner
     raise inner from err
 
 
@@ -578,12 +720,16 @@ def _resolve_target_projection(
     target_on: Sequence[str],
     update_cols: Sequence[str],
     target_field_names: Sequence[str],
+    callable_columns: Optional[Sequence[str]] = None,
 ) -> list:
     needed = set(_needed_target_cols(
         clauses, target_on, update_cols, target_field_names,
     ))
+    if any(callable(value) and not isinstance(value, type)
+           for clause in clauses for value in clause.spec.values()):
+        needed.update(target_field_names if callable_columns is None else callable_columns)
     if any(c.condition is not None for c in clauses):
-        from pypaimon.ray.merge_condition import extract_target_columns
+        from pypaimon.write.merge_condition import extract_target_columns
         target_set = set(target_field_names)
         for clause in clauses:
             if clause.condition is not None:
@@ -596,6 +742,7 @@ def _normalize_set_spec(
     target_field_names: Sequence[str],
     on_map: Optional[Mapping[str, str]] = None,
     allow_target_refs: bool = True,
+    allow_callables: bool = False,
 ) -> Dict[str, Any]:
     on_map = on_map or {}
     if spec == "*":
@@ -618,9 +765,13 @@ def _normalize_set_spec(
     result: Dict[str, Any] = {}
     for key, val in spec.items():
         if callable(val) and not isinstance(val, type):
+            if allow_callables:
+                result[key] = val
+                continue
             raise TypeError(
                 "SET values must be source_col(), target_col(), "
-                "lit(), or literals, not callables"
+                "lit(), or literals; callables are only supported "
+                "for self-merge"
             )
         if isinstance(val, SourceColumnRef):
             result[key] = val
@@ -691,6 +842,35 @@ def _normalize_source(
         "source must be a ray.data.Dataset, a Paimon table identifier string, "
         f"a pyarrow.Table, or a pandas.DataFrame; got {type(source).__name__}."
     )
+
+
+def _has_upstream_join_or_shuffle(dataset) -> bool:
+    """Best-effort check for a lazy source join or shuffle."""
+    try:
+        logical_plan = getattr(dataset, "_logical_plan", None)
+        operator = getattr(logical_plan, "dag", None)
+        pending = [operator] if operator is not None else []
+        visited = set()
+        while pending:
+            operator = pending.pop()
+            if id(operator) in visited:
+                continue
+            visited.add(id(operator))
+            operator_name = type(operator).__name__
+            if operator_name in {
+                "Aggregate", "Join", "RandomShuffle", "Sort",
+            }:
+                return True
+            if operator_name == "Repartition":
+                shuffle = getattr(
+                    operator, "shuffle", getattr(operator, "_shuffle", False)
+                )
+                if shuffle:
+                    return True
+            pending.extend(getattr(operator, "input_dependencies", ()))
+    except Exception:
+        pass
+    return False
 
 
 def _source_schema_or_raise(source_ds):

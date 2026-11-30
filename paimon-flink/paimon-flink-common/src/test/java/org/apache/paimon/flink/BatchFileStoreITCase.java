@@ -374,7 +374,8 @@ public class BatchFileStoreITCase extends CatalogITCaseBase {
                                                 time3)))
                 .hasRootCauseInstanceOf(IllegalArgumentException.class)
                 .hasRootCauseMessage(
-                        "[scan.snapshot-id] must be null when you set [scan.timestamp-millis,scan.timestamp]");
+                        "Only one of the following parameters may be set : "
+                                + "[scan.snapshot-id, scan.tag-name, scan.watermark, scan.timestamp, scan.timestamp-millis]");
 
         assertThatThrownBy(
                         () ->
@@ -929,6 +930,52 @@ public class BatchFileStoreITCase extends CatalogITCaseBase {
     }
 
     @Test
+    public void testMinMaxCountsStatsModeNotPushDown() {
+        // a column with stats-mode `counts` has a null count but no min/max
+        sql(
+                "CREATE TABLE min_max_counts (f0 INT, f1 INT) "
+                        + "WITH ('fields.f0.stats-mode' = 'counts')");
+        sql("INSERT INTO min_max_counts VALUES (1, 10), (2, 20), (3, CAST(NULL AS INT))");
+
+        String sql = "SELECT MIN(f0), MAX(f0) FROM min_max_counts";
+        assertThat(sql(sql)).containsOnly(Row.of(1, 3));
+        validateAggregateNotPushDown(sql, "MinAggFunction", "MaxAggFunction");
+
+        sql = "SELECT MIN(f1), MAX(f1) FROM min_max_counts";
+        assertThat(sql(sql)).containsOnly(Row.of(10, 20));
+        validateAggregatePushDown(sql, "MinAggFunction", "MaxAggFunction");
+
+        sql(
+                "CREATE TABLE min_max_counts_all (f0 INT, f1 INT) "
+                        + "WITH ('metadata.stats-mode' = 'counts')");
+        sql("INSERT INTO min_max_counts_all VALUES (1, 10), (2, 20)");
+        sql = "SELECT MIN(f0), MAX(f1) FROM min_max_counts_all";
+        assertThat(sql(sql)).containsOnly(Row.of(1, 20));
+        validateAggregateNotPushDown(sql, "MinAggFunction", "MaxAggFunction");
+    }
+
+    @Test
+    public void testMinMaxNotPushDownAfterOrderBreakingTypeChange() {
+        // one writer, so one file holds '100' and '2': as strings its min is '100', its max '2'
+        sql(
+                "CREATE TABLE min_max_type_change (f0 STRING, f1 INT) "
+                        + "WITH ('sink.parallelism' = '1')");
+        sql("INSERT INTO min_max_type_change VALUES ('100', 1), ('2', 2)");
+        sql("ALTER TABLE min_max_type_change MODIFY f0 INT");
+        sql("INSERT INTO min_max_type_change VALUES (50, 3)");
+
+        String sql = "SELECT MIN(f0), MAX(f0) FROM min_max_type_change";
+        assertThat(sql(sql)).containsOnly(Row.of(2, 100));
+        validateAggregateNotPushDown(sql, "MinAggFunction", "MaxAggFunction");
+
+        // a widening keeps the order of values, so the aggregate is still pushed down
+        sql("ALTER TABLE min_max_type_change MODIFY f1 BIGINT");
+        sql = "SELECT MIN(f1), MAX(f1) FROM min_max_type_change";
+        assertThat(sql(sql)).containsOnly(Row.of(1L, 3L));
+        validateAggregatePushDown(sql, "MinAggFunction", "MaxAggFunction");
+    }
+
+    @Test
     public void testMinMaxPKNotPushDown() {
         sql("CREATE TABLE min_max_pk (f0 INT PRIMARY KEY NOT ENFORCED, f1 INT)");
         sql("INSERT INTO min_max_pk VALUES (1, 3), (2, 5)");
@@ -1099,6 +1146,16 @@ public class BatchFileStoreITCase extends CatalogITCaseBase {
         String query =
                 "SELECT Q.id, P.v FROM Q INNER JOIN P /*+ OPTIONS('scan.partitions' = 'pt=b;pt=c') */ ON Q.id = P.id ORDER BY Q.id, P.v";
         assertThat(sql(query)).containsExactly(Row.of(1, 11), Row.of(1, 12), Row.of(2, 22));
+    }
+
+    @Test
+    public void testScanWithPartialSpecifiedPartition() {
+        sql("CREATE TABLE P (dt STRING, hh INT, v INT) PARTITIONED BY (dt, hh)");
+        sql(
+                "INSERT INTO P VALUES ('20260814', CAST(NULL AS INT), 1), ('20260814', 10, 2), ('20260815', CAST(NULL AS INT), 3)");
+
+        assertThat(sql("SELECT COUNT(*) FROM P /*+ OPTIONS('scan.partitions' = 'dt=20260814') */"))
+                .containsExactly(Row.of(1L));
     }
 
     @Test

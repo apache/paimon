@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 import os
 import random
 import string
@@ -25,16 +26,145 @@ from unittest import mock
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.write.table_update import PythonTableUpdate
+from pypaimon.read.read_builder import ReadBuilder
+from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.tests.data_evolution_test_helpers import (
     BatchModeMixin,
     DataEvolutionTestBase,
     StreamModeMixin,
 )
+from pypaimon.write.table_update import BatchTableUpdate
+from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+from pypaimon.write.write_builder import BatchWriteBuilder, StreamWriteBuilder
 
 
 # ======================================================================
 # Shared base for batch & stream table-update tests
 # ======================================================================
+
+
+@pytest.mark.parametrize("stream, commit_identifier", [
+    (False, BATCH_COMMIT_IDENTIFIER),
+    (True, 123),
+])
+def test_write_builder_creates_row_id_updater_with_commit_identity(
+        stream, commit_identifier):
+    table = mock.Mock()
+    table.options.commit_user_prefix.return_value = None
+    table.catalog_environment.table_query_auth.return_value = None
+    files_info = mock.Mock(
+        snapshot_id=42,
+        first_row_ids=[0],
+        first_row_id_index={},
+        valid_row_id_ranges=[],
+    )
+
+    builder = StreamWriteBuilder(table) if stream else BatchWriteBuilder(table)
+    update = builder.new_update()
+    if stream:
+        updater = update.new_update_by_row_id(
+            commit_identifier, _precomputed_files_info=files_info)
+    else:
+        updater = update.new_update_by_row_id(
+            _precomputed_files_info=files_info)
+
+    assert updater.table is table
+    assert updater.commit_user == update.commit_user == builder.commit_user
+    assert updater.commit_identifier == commit_identifier
+    assert updater._snapshot_files_info().snapshot_id == 42
+    table.new_read_builder.assert_not_called()
+
+
+@pytest.mark.parametrize('missing_method,option', [
+    ('data_evolution_enabled', 'data-evolution.enabled'),
+    ('row_tracking_enabled', 'row-tracking.enabled'),
+    ('deletion_vectors_enabled', 'deletion-vectors.enabled'),
+])
+def test_python_row_id_delete_reports_unsupported_table_capabilities(missing_method, option):
+    from pypaimon.write.table_delete import TableDeleteByRowId
+
+    table = mock.Mock()
+    table.options.native_write_enabled.return_value = False
+    table.catalog_environment.table_query_auth.return_value = None
+    table.options.data_evolution_enabled.return_value = True
+    table.options.row_tracking_enabled.return_value = True
+    table.options.deletion_vectors_enabled.return_value = True
+    getattr(table.options, missing_method).return_value = False
+    with pytest.raises(NotImplementedError, match=option):
+        TableDeleteByRowId(table).delete([])
+    table.snapshot_manager.assert_not_called()
+
+
+def test_python_row_id_delete_keeps_invalid_input_as_value_error():
+    from pypaimon.write.table_delete import TableDeleteByRowId
+
+    table = mock.Mock()
+    table.options.native_write_enabled.return_value = False
+    table.catalog_environment.table_query_auth.return_value = None
+    table.options.data_evolution_enabled.return_value = True
+    table.options.row_tracking_enabled.return_value = True
+    table.options.deletion_vectors_enabled.return_value = True
+    with pytest.raises(ValueError, match='_ROW_ID value must not be null'):
+        TableDeleteByRowId(table).delete([None])
+    table.snapshot_manager.assert_not_called()
+
+
+def test_batch_row_id_update_batches_reuse_file_index():
+    table = mock.MagicMock()
+    table.field_names = ["value"]
+    batches = [
+        pa.table({"_ROW_ID": [0], "value": [10]}),
+        pa.table({"_ROW_ID": [1], "value": [20]}),
+    ]
+
+    with mock.patch.object(
+            PythonTableUpdate, "_new_row_id_updater") as factory:
+        updater = factory.return_value
+        updater.commit_messages = []
+
+        def update_columns(batch, columns):
+            updater.commit_messages.append((batch, columns))
+            return updater.commit_messages
+
+        updater.update_columns.side_effect = update_columns
+        messages = (
+            BatchTableUpdate(table, "user")
+            .with_update_type(["value"])
+            .update_by_arrow_batches_with_row_id(iter(batches))
+        )
+
+    factory.assert_called_once_with(BATCH_COMMIT_IDENTIFIER)
+    assert updater.update_columns.call_count == 2
+    assert messages == [
+        (batches[0], ["value"]),
+        (batches[1], ["value"]),
+    ]
+
+
+def test_batch_row_id_update_detects_overlap_before_write():
+    updater = PythonTableUpdateByRowId.__new__(PythonTableUpdateByRowId)
+    updater.table = mock.Mock(field_names=['age'])
+    updater.commit_messages = []
+    updater._updated_first_row_ids_by_column = {}
+
+    def route(data):
+        return data.append_column(
+            TableUpdateByRowId.FIRST_ROW_ID_COLUMN,
+            pa.array([0], type=pa.int64()),
+        )
+
+    with mock.patch.object(
+            updater, '_calculate_first_row_id', side_effect=route):
+        with mock.patch.object(updater, '_write_by_first_row_id') as write:
+            updater.update_columns(
+                pa.table({'_ROW_ID': [0], 'age': [26]}), ['age'])
+            with pytest.raises(ValueError, match='overlapping first_row_ids'):
+                updater.update_columns(
+                    pa.table({'_ROW_ID': [1], 'age': [31]}), ['age'])
+
+    assert write.call_count == 1
+
 
 class _TableUpdateTestBase(DataEvolutionTestBase):
     """Shared tests for ``TableUpdate.update_by_arrow_with_row_id``.
@@ -54,7 +184,8 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
         raise NotImplementedError
 
     def _apply_update_by_predicate(
-            self, table_update, predicate, assignments, cid):
+            self, table_update, predicate, assignments, cid,
+            read_columns=None):
         raise NotImplementedError
 
     def _apply_delete_by_predicate(self, table_update, predicate, cid):
@@ -138,7 +269,8 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
         tc.close()
         return msgs
 
-    def _do_update_by_predicate(self, table, predicate, assignments):
+    def _do_update_by_predicate(
+            self, table, predicate, assignments, read_columns=None):
         wb = self._make_write_builder(table)
         tu = wb.new_update()
         cid = self._next_commit_id()
@@ -147,11 +279,20 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
             predicate,
             assignments,
             cid,
+            read_columns,
         )
         tc = wb.new_commit()
         self._apply_commit(tc, msgs, cid)
         tc.close()
         return msgs
+
+    @staticmethod
+    def _list_table_files(table):
+        return {
+            os.path.relpath(os.path.join(root, name), table.table_path)
+            for root, _dirs, files in os.walk(table.table_path)
+            for name in files
+        }
 
     def _do_delete_by_predicate(self, table, predicate):
         wb = self._make_write_builder(table)
@@ -217,7 +358,8 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
         self._apply_commit(tc, msgs, cid)
         tc.close()
 
-        result = self._read_all(table)
+        # Table scans are unordered; compare in stable business-key order.
+        result = self._read_all(table).sort_by('id')
         self.assertEqual(
             [25, 30, 99, 99, 99],
             result['age'].to_pylist(),
@@ -229,6 +371,117 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
         self.assertEqual(
             ['Alice', 'Bob', 'Charlie', 'David', 'Eve'],
             result['name'].to_pylist(),
+        )
+
+    @pytest.mark.python_plan
+    @pytest.mark.python_write
+    def test_update_by_predicate_processes_one_file_group_at_a_time(self):
+        from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+
+        table = self._create_seeded_table()
+        self._do_update(
+            table,
+            pa.Table.from_pydict({'_ROW_ID': [0], 'age': [26]}),
+            ['age'],
+        )
+        splits = table.new_read_builder().new_scan().plan_all().splits()
+        self.assertEqual(1, len(splits))
+
+        group_sizes = []
+        original = TableUpdateByRowId.update_columns
+
+        def capture(updater, data, columns):
+            group_sizes.append(data.num_rows)
+            return original(updater, data, columns)
+
+        with mock.patch.object(TableUpdateByRowId, 'update_columns', capture):
+            self._do_update_by_predicate(table, None, {'city': 'Updated'})
+
+        self.assertEqual([2, 3], group_sizes)
+        self.assertEqual(
+            [26, 30, 35, 40, 45],
+            self._read_all(table)['age'].to_pylist(),
+        )
+        self.assertEqual(
+            ['Updated'] * 5,
+            self._read_all(table)['city'].to_pylist(),
+        )
+
+    @pytest.mark.python_write
+    def test_predicate_update_preserves_groups_after_later_failure(self):
+        from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+
+        table = self._create_seeded_table()
+        self._do_update(
+            table,
+            pa.Table.from_pydict({'_ROW_ID': [0], 'age': [26]}),
+            ['age'],
+        )
+        before_files = self._list_table_files(table)
+        calls = 0
+        original = TableUpdateByRowId.update_columns
+
+        def fail_second_group(updater, data, columns):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("second group failed")
+            messages = original(updater, data, columns)
+            return messages
+
+        with mock.patch.object(
+                TableUpdateByRowId, 'update_columns', fail_second_group):
+            with self.assertRaisesRegex(RuntimeError, "second group failed"):
+                self._do_update_by_predicate(
+                    table,
+                    None,
+                    {'city': 'Updated'},
+                )
+
+        self.assertEqual(2, calls)
+        self.assertLess(before_files, self._list_table_files(table))
+
+    @pytest.mark.python_write
+    def test_callable_update_preserves_groups_after_later_failure(self):
+        table = self._create_seeded_table()
+        before_files = self._list_table_files(table)
+        calls = 0
+
+        def fail_second_group(rows):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("second callback failed")
+            return pa.compute.add(rows['age'], 1)
+
+        with self.assertRaisesRegex(RuntimeError, "second callback failed"):
+            self._do_update_by_predicate(
+                table,
+                None,
+                {'age': fail_second_group},
+                read_columns=['age'],
+            )
+
+        self.assertEqual(2, calls)
+        self.assertLess(before_files, self._list_table_files(table))
+
+    def test_array_assignment_spans_file_groups(self):
+        table = self._create_seeded_table()
+        self._do_update(
+            table,
+            pa.Table.from_pydict({'_ROW_ID': [0], 'age': [26]}),
+            ['age'],
+        )
+
+        self._do_update_by_predicate(
+            table,
+            None,
+            {'age': pa.array([101, 102, 103, 104, 105])},
+        )
+
+        self.assertEqual(
+            [101, 102, 103, 104, 105],
+            self._read_all(table)['age'].to_pylist(),
         )
 
     def test_update_by_predicate_no_match_is_noop(self):
@@ -244,6 +497,31 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
         self.assertEqual(
             [25, 30, 35, 40, 45],
             self._read_all(table)['age'].to_pylist(),
+        )
+
+    @pytest.mark.python_write
+    def test_literal_predicate_update_projects_only_row_id(self):
+        table = self._create_seeded_table()
+        pb = table.new_read_builder().new_predicate_builder()
+        projections = []
+        with_projection = ReadBuilder.with_projection
+
+        def capture_projection(builder, projection):
+            projections.append(projection)
+            return with_projection(builder, projection)
+
+        with mock.patch.object(
+                ReadBuilder, 'with_projection', capture_projection):
+            self._do_update_by_predicate(
+                table,
+                pb.greater_or_equal('age', 35),
+                {'city': 'Updated'},
+            )
+
+        self.assertEqual([['_ROW_ID']], projections)
+        self.assertEqual(
+            ['NYC', 'LA', 'Updated', 'Updated', 'Updated'],
+            self._read_all(table).sort_by('id')['city'].to_pylist(),
         )
 
     def test_update_by_predicate_accepts_array_chunked_and_scalar_values(self):
@@ -283,12 +561,64 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
             rows,
         )
 
+    def test_update_by_predicate_accepts_struct_subset_assignment(self):
+        schema = pa.schema([
+            ('id', pa.int32()),
+            ('payload', pa.struct([('a', pa.int64())])),
+        ])
+        source_type = pa.struct([('a', pa.int32()), ('b', pa.int32())])
+        for chunked in (False, True):
+            with self.subTest(chunked=chunked):
+                table = self._create_table(pa_schema=schema)
+                self._write_arrow(table, pa.Table.from_pylist(
+                    [{'id': 1, 'payload': {'a': 0}}], schema=schema))
+                values = pa.array([{'a': 7, 'b': 99}], type=source_type)
+                if chunked:
+                    values = pa.chunked_array([values])
+                predicate = table.new_read_builder().new_predicate_builder().equal('id', 1)
+
+                self._do_update_by_predicate(table, predicate, {'payload': values})
+
+                self.assertEqual(
+                    [{'a': 7}], self._read_all(table)['payload'].to_pylist())
+
+    def test_update_by_predicate_accepts_callable_assignments(self):
+        table = self._create_seeded_table()
+        pb = table.new_read_builder().new_predicate_builder()
+
+        def increment_age(rows):
+            self.assertEqual(
+                ['age', 'city', '_ROW_ID'], rows.column_names
+            )
+            return pa.compute.add(rows['age'], 1)
+
+        self._do_update_by_predicate(
+            table,
+            pb.greater_or_equal('age', 35),
+            {
+                'age': increment_age,
+                'city': lambda rows: pa.compute.utf8_upper(rows['city']),
+            },
+            read_columns=['age', 'city'],
+        )
+
+        result = self._read_all(table).sort_by('id')
+        self.assertEqual([25, 30, 36, 41, 46], result['age'].to_pylist())
+        self.assertEqual(
+            ['NYC', 'LA', 'CHICAGO', 'HOUSTON', 'PHOENIX'],
+            result['city'].to_pylist(),
+        )
+
     def test_update_by_predicate_updates_all_rows_when_predicate_is_none(self):
         table = self._create_seeded_table()
         self._do_update_by_predicate(
             table,
             None,
-            {'age': pa.scalar(7, type=pa.int64()), 'city': None},
+            {
+                'age': pa.scalar(7, type=pa.int64()),
+                'city': None,
+                'name': 'UPDATED',
+            },
         )
 
         result = self._read_all(table)
@@ -296,9 +626,104 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
         self.assertEqual([None, None, None, None, None],
                          result['city'].to_pylist())
         self.assertEqual(
-            ['Alice', 'Bob', 'Charlie', 'David', 'Eve'],
+            ['UPDATED'] * 5,
             result['name'].to_pylist(),
         )
+
+    def test_update_by_predicate_streams_callable_by_file_group(self):
+        table = self._create_seeded_table()
+        group_sizes = []
+
+        def increment_age(rows):
+            group_sizes.append(rows.num_rows)
+            return pa.compute.add(rows['age'], 1)
+
+        self._do_update_by_predicate(
+            table,
+            None,
+            {'age': increment_age},
+            read_columns=['age'],
+        )
+
+        self.assertEqual([2, 3], group_sizes)
+        self.assertEqual(
+            [26, 31, 36, 41, 46],
+            self._read_all(table)['age'].to_pylist(),
+        )
+
+    def test_update_by_predicate_requires_callable_read_columns(self):
+        table = self._create_seeded_table()
+        pb = table.new_read_builder().new_predicate_builder()
+        with self.assertRaisesRegex(
+                ValueError, "Callable assignments require read_columns"):
+            self._do_update_by_predicate(
+                table,
+                pb.equal('id', 1),
+                {'age': lambda rows: rows['age']},
+            )
+
+    def test_update_by_predicate_rejects_unused_read_columns(self):
+        table = self._create_seeded_table()
+        pb = table.new_read_builder().new_predicate_builder()
+        with self.assertRaisesRegex(
+                ValueError, "read_columns requires a callable assignment"):
+            self._do_update_by_predicate(
+                table,
+                pb.equal('id', 1),
+                {'age': 26},
+                read_columns=['age'],
+            )
+
+    def test_update_by_predicate_rejects_callable_with_array_assignment(self):
+        table = self._create_seeded_table()
+        with self.assertRaisesRegex(
+                ValueError, "cannot be combined with Arrow array"):
+            self._do_update_by_predicate(
+                table,
+                None,
+                {
+                    'age': lambda rows: rows['age'],
+                    'city': pa.array(['A', 'B', 'C', 'D', 'E']),
+                },
+                read_columns=['age'],
+            )
+
+    def test_no_match_does_not_invoke_callable(self):
+        table = self._create_seeded_table()
+        pb = table.new_read_builder().new_predicate_builder()
+
+        def unexpected(_rows):
+            self.fail("Callable should not run without matched rows.")
+
+        messages = self._do_update_by_predicate(
+            table,
+            pb.greater_than('age', 100),
+            {'age': unexpected},
+            read_columns=['age'],
+        )
+
+        self.assertEqual([], messages)
+
+    def test_callable_assignment_rejects_python_list(self):
+        table_schema = pa.schema([
+            ('id', pa.int32()),
+            ('values', pa.list_(pa.int32())),
+        ])
+        table = self._create_table(pa_schema=table_schema)
+        self._write_arrow(table, pa.Table.from_pydict({
+            'id': [1, 2],
+            'values': [[0], [0]],
+        }, schema=table_schema))
+        pb = table.new_read_builder().new_predicate_builder()
+
+        with self.assertRaisesRegex(
+                ValueError, "must return a pyarrow.Array"):
+            self._do_update_by_predicate(
+                table,
+                pb.greater_or_equal('id', 1),
+                {'values': lambda _rows: [1, 2]},
+                read_columns=['id'],
+            )
 
     def test_update_by_predicate_rejects_assignment_array_length_mismatch(self):
         table = self._create_seeded_table()
@@ -556,7 +981,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
         table = self._create_seeded_table()
         pb = table.new_read_builder().new_predicate_builder()
 
-        with self.assertRaises(ValueError) as ctx:
+        with self.assertRaises(NotImplementedError) as ctx:
             self._do_delete_by_predicate(table, pb.equal('id', 1))
 
         self.assertIn('deletion-vectors.enabled', str(ctx.exception))
@@ -574,7 +999,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
     def test_delete_by_row_id_requires_deletion_vectors(self):
         table = self._create_seeded_table()
 
-        with self.assertRaises(ValueError) as ctx:
+        with self.assertRaises(NotImplementedError) as ctx:
             self._do_delete_by_row_id(table, [0])
 
         self.assertIn('deletion-vectors.enabled', str(ctx.exception))
@@ -671,7 +1096,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
             result['city'].to_pylist(),
         )
 
-    def test_delete_by_partition_predicate_conflicts_when_partition_changes(self):
+    def test_delete_by_partition_predicate_preserves_concurrent_appends(self):
         table = self._create_seeded_table(partition_keys=['city'])
         wb = self._make_write_builder(table)
         tu = wb.new_update()
@@ -687,10 +1112,10 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
         }, schema=self.pa_schema))
 
         tc = wb.new_commit()
-        with self.assertRaises(RuntimeError) as ctx:
-            self._apply_commit(tc, msgs, cid)
+        self._apply_commit(tc, msgs, cid)
         tc.close()
-        self.assertIn('Overwrite conflict', str(ctx.exception))
+        result = self._read_all(table).sort_by('id')
+        self.assertEqual([1, 3, 4, 5, 6], result['id'].to_pylist())
 
     def test_delete_by_mixed_partition_predicate_still_requires_dv(self):
         table = self._create_seeded_table(partition_keys=['city'])
@@ -700,7 +1125,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
             pb.equal('age', 30),
         ])
 
-        with self.assertRaises(ValueError) as ctx:
+        with self.assertRaises(NotImplementedError) as ctx:
             self._do_delete_by_predicate(table, predicate)
 
         self.assertIn('deletion-vectors.enabled', str(ctx.exception))
@@ -1252,55 +1677,8 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
             [[('a', None)], [('k2', 'dict_val')], [('b', '2')]],
             result4['meta'].to_pylist())
 
-
-# ======================================================================
-# Mode-specific mixins (add the ``update_by_arrow_with_row_id`` primitive)
-# ======================================================================
-
-class _BatchModeMixin(BatchModeMixin):
-    def _apply_update(self, table_update, data, cid):
-        return table_update.update_by_arrow_with_row_id(data)
-
-    def _apply_update_by_predicate(
-            self, table_update, predicate, assignments, cid):
-        return table_update.update_by_predicate(predicate, assignments)
-
-    def _apply_delete_by_predicate(self, table_update, predicate, cid):
-        return table_update.delete_by_predicate(predicate)
-
-    def _apply_delete_by_row_id(self, table_update, row_ids, cid):
-        return table_update.delete_by_row_id(row_ids)
-
-
-class _StreamModeMixin(StreamModeMixin):
-    def _apply_update(self, table_update, data, cid):
-        return table_update.update_by_arrow_with_row_id(data, cid)
-
-    def _apply_update_by_predicate(
-            self, table_update, predicate, assignments, cid):
-        return table_update.update_by_predicate(
-            predicate,
-            assignments,
-            cid,
-        )
-
-    def _apply_delete_by_predicate(self, table_update, predicate, cid):
-        return table_update.delete_by_predicate(predicate, cid)
-
-    def _apply_delete_by_row_id(self, table_update, row_ids, cid):
-        return table_update.delete_by_row_id(row_ids, cid)
-
-
-# ======================================================================
-# Concrete test classes
-# ======================================================================
-
-class TableUpdateBatchTest(_BatchModeMixin, _TableUpdateTestBase, unittest.TestCase):
-    """All shared update tests under batch (``BatchWriteBuilder``) semantics."""
-
-    def test_update_by_row_id_aborts_files_after_prepare_commit_failure(self):
-        from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-
+    @pytest.mark.python_write
+    def test_update_by_row_id_preserves_files_after_prepare_commit_failure(self):
         table_schema = pa.schema([
             ('id', pa.int32()),
             ('age', pa.int32()),
@@ -1318,37 +1696,230 @@ class TableUpdateBatchTest(_BatchModeMixin, _TableUpdateTestBase, unittest.TestC
             rb.new_scan().plan().splits()).sort_by('id')['_ROW_ID']
         before_files = self._list_table_files(table)
 
+        prepared_files = []
+
         def fail_after_prepare_commit(
                 new_files, first_row_id, column_names, blob_columns):
+            prepared_files.extend(new_files)
             raise RuntimeError("forced failure after prepare_commit")
 
-        wb = self._make_write_builder(table)
-        tu = wb.new_update().with_update_type(['age', 'picture'])
+        for columns in (['age'], ['picture'], ['age', 'picture']):
+            with self.subTest(columns=columns):
+                wb = self._make_write_builder(table)
+                tu = wb.new_update().with_update_type(columns)
+                with mock.patch.object(
+                        PythonTableUpdateByRowId,
+                        '_assign_update_file_metadata',
+                        new=staticmethod(fail_after_prepare_commit)):
+                    with self.assertRaisesRegex(
+                            RuntimeError, "forced failure after prepare_commit"):
+                        self._apply_update(tu, pa.Table.from_pydict({
+                            '_ROW_ID': [row_ids[0].as_py()],
+                            'age': [99],
+                            'picture': [b'updated-blob'],
+                        }, schema=pa.schema([
+                            ('_ROW_ID', pa.int64()),
+                            ('age', pa.int32()),
+                            ('picture', pa.large_binary()),
+                        ])).select(['_ROW_ID'] + columns), self._next_commit_id())
+
+                self.assertLess(before_files, self._list_table_files(table))
+                self.assertTrue(prepared_files)
+                self.assertTrue(all(table.file_io.exists(file.physical_path())
+                                    for file in prepared_files))
+                self.assertEqual([10, 20], self._read_all(table)['age'].to_pylist())
+                self.assertEqual(
+                    [b'blob-1', b'blob-2'], self._read_all(table)['picture'].to_pylist())
+
+
+# ======================================================================
+# Mode-specific mixins (add the ``update_by_arrow_with_row_id`` primitive)
+# ======================================================================
+
+class _BatchModeMixin(BatchModeMixin):
+    def _apply_update(self, table_update, data, cid):
+        return table_update.update_by_arrow_with_row_id(data)
+
+    def _apply_update_by_predicate(
+            self, table_update, predicate, assignments, cid,
+            read_columns=None):
+        return table_update.update_by_predicate(
+            predicate, assignments, read_columns
+        )
+
+    def _apply_delete_by_predicate(self, table_update, predicate, cid):
+        return table_update.delete_by_predicate(predicate)
+
+    def _apply_delete_by_row_id(self, table_update, row_ids, cid):
+        return table_update.delete_by_row_id(row_ids)
+
+
+class _StreamModeMixin(StreamModeMixin):
+    def _apply_update(self, table_update, data, cid):
+        return table_update.update_by_arrow_with_row_id(data, cid)
+
+    def _apply_update_by_predicate(
+            self, table_update, predicate, assignments, cid,
+            read_columns=None):
+        return table_update.update_by_predicate(
+            predicate,
+            assignments,
+            cid,
+            read_columns,
+        )
+
+    def _apply_delete_by_predicate(self, table_update, predicate, cid):
+        return table_update.delete_by_predicate(predicate, cid)
+
+    def _apply_delete_by_row_id(self, table_update, row_ids, cid):
+        return table_update.delete_by_row_id(row_ids, cid)
+
+
+# ======================================================================
+# Concrete test classes
+# ======================================================================
+
+class TableUpdateBatchTest(_BatchModeMixin, _TableUpdateTestBase, unittest.TestCase):
+    """All shared update tests under batch (``BatchWriteBuilder``) semantics."""
+
+    @pytest.mark.python_write
+    def test_update_batches_reject_same_file_and_preserve_staged_files(self):
+        table = self._create_seeded_table()
+        before_files = self._list_table_files(table)
+        update = (
+            self._make_write_builder(table)
+            .new_update()
+            .with_update_type(['age'])
+        )
+
+        with self.assertRaisesRegex(
+                ValueError, "overlapping first_row_ids.*0"):
+            update.update_by_arrow_batches_with_row_id(iter([
+                pa.Table.from_pydict({'_ROW_ID': [0], 'age': [26]}),
+                pa.Table.from_pydict({'_ROW_ID': [1], 'age': [31]}),
+            ]))
+
+        self.assertLess(before_files, self._list_table_files(table))
+        self.assertEqual(
+            [25, 30, 35, 40, 45],
+            self._read_all(table)['age'].to_pylist(),
+        )
+
+    def test_update_batches_allow_same_file_for_different_columns(self):
+        table = self._create_seeded_table()
+        builder = self._make_write_builder(table)
+        messages = (
+            builder.new_update()
+            .update_by_arrow_batches_with_row_id(iter([
+                pa.Table.from_pydict({'_ROW_ID': [0], 'age': [26]}),
+                pa.Table.from_pydict({'_ROW_ID': [1], 'city': ['Seattle']}),
+            ]))
+        )
+
+        commit = builder.new_commit()
+        commit.commit(messages)
+        commit.close()
+
+        rows = self._read_all(table)
+        self.assertEqual([26, 30, 35, 40, 45], rows['age'].to_pylist())
+        self.assertEqual(
+            ['NYC', 'Seattle', 'Chicago', 'Houston', 'Phoenix'],
+            rows['city'].to_pylist(),
+        )
+
+    def test_callable_output_preserves_large_offset_chunks(self):
+        from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+
+        chunks = [
+            pa.ListArray.from_arrays(
+                pa.array([0, 1_100_000_000], type=pa.int32()),
+                pa.nulls(1_100_000_000),
+            )
+            for _ in range(2)
+        ]
+        value = pa.chunked_array(chunks)
+
+        result = PythonTableUpdate._assignment_to_array(value, value.type, 2)
+
+        self.assertEqual(2, result.num_chunks)
+        self.assertEqual(2_200_000_000, sum(
+            len(chunk.values) for chunk in result.chunks
+        ))
+
+        updater = PythonTableUpdateByRowId.__new__(PythonTableUpdateByRowId)
+        updater.table = mock.Mock(field_names=['payload'])
+        updater.commit_messages = []
+        updater._updated_first_row_ids_by_column = {}
+        updates = pa.Table.from_arrays(
+            [pa.array([1, 0], type=pa.int64()), result],
+            names=['_ROW_ID', 'payload'],
+        )
         with mock.patch.object(
-                TableUpdateByRowId,
-                '_assign_update_file_metadata',
-                new=staticmethod(fail_after_prepare_commit)):
-            with self.assertRaisesRegex(
-                    RuntimeError, "forced failure after prepare_commit"):
-                self._apply_update(tu, pa.Table.from_pydict({
-                    '_ROW_ID': [row_ids[0].as_py()],
-                    'age': [99],
-                    'picture': [b'updated-blob'],
-                }, schema=pa.schema([
-                    ('_ROW_ID', pa.int64()),
-                    ('age', pa.int32()),
-                    ('picture', pa.large_binary()),
-                ])), self._next_commit_id())
+                updater, '_calculate_first_row_id',
+                side_effect=lambda data: data.append_column(
+                    TableUpdateByRowId.FIRST_ROW_ID_COLUMN,
+                    pa.array([0, 0], type=pa.int64()),
+                )) as calculate:
+            with mock.patch.object(updater, '_write_by_first_row_id'):
+                updater.update_columns(updates, ['payload'])
 
-        self.assertEqual(before_files, self._list_table_files(table))
+        routed = calculate.call_args[0][0]
+        self.assertEqual([1, 0], routed['_ROW_ID'].to_pylist())
+        self.assertEqual(2, routed['payload'].num_chunks)
 
-    @staticmethod
-    def _list_table_files(table):
-        return {
-            os.path.relpath(os.path.join(root, name), table.table_path)
-            for root, _dirs, files in os.walk(table.table_path)
-            for name in files
-        }
+    def test_callable_predicate_update_allows_concurrent_read_column_update(self):
+        table = self._create_seeded_table()
+        pb = table.new_read_builder().new_predicate_builder()
+        wb = self._make_write_builder(table)
+        messages = wb.new_update().update_by_predicate(
+            pb.equal('id', 1),
+            {
+                'name': lambda rows: pa.array([
+                    'age-%d' % value for value in rows['age'].to_pylist()
+                ]),
+            },
+            read_columns=['age'],
+        )
+
+        self._do_update(table, pa.Table.from_pydict({
+            '_ROW_ID': pa.array([0], type=pa.int64()),
+            'age': pa.array([100], type=pa.int32()),
+        }), ['age'])
+
+        commit = wb.new_commit()
+        commit.commit(messages)
+        commit.close()
+
+        result = self._read_all(table).sort_by('id')
+        self.assertEqual(100, result['age'][0].as_py())
+        self.assertEqual('age-25', result['name'][0].as_py())
+
+    def test_callable_predicate_update_conflicts_with_concurrent_update(self):
+        table = self._create_seeded_table()
+        pb = table.new_read_builder().new_predicate_builder()
+        wb = self._make_write_builder(table)
+        update = wb.new_update()
+
+        def increment_age(rows):
+            self.assertEqual([25], rows['age'].to_pylist())
+            self._do_update(table, pa.Table.from_pydict({
+                '_ROW_ID': pa.array([0], type=pa.int64()),
+                'age': pa.array([100], type=pa.int32()),
+            }), ['age'])
+            return pa.compute.add(rows['age'], 1)
+
+        messages = update.update_by_predicate(
+            pb.equal('id', 1),
+            {'age': increment_age},
+            read_columns=['age'],
+        )
+        commit = wb.new_commit()
+        with self.assertRaisesRegex(RuntimeError, "multiple 'MERGE INTO'"):
+            commit.commit(messages)
+        commit.close()
+
+        result = self._read_all(table).sort_by('id')
+        self.assertEqual([100, 30, 35, 40, 45], result['age'].to_pylist())
 
 
 class TableUpdateStreamTest(_StreamModeMixin, _TableUpdateTestBase, unittest.TestCase):

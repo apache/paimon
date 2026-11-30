@@ -126,24 +126,26 @@ public abstract class AbstractIndexReaderTest {
         fileWriter =
                 new GlobalIndexFileWriter() {
                     @Override
-                    public String newFileName(String prefix) {
-                        return "test-btree-" + UUID.randomUUID() + prefix;
+                    public String newFilePath(String prefix) {
+                        return new Path(
+                                        new Path(tempPath.toUri()),
+                                        "test-btree-" + UUID.randomUUID() + prefix)
+                                .toString();
                     }
 
                     @Override
-                    public PositionOutputStream newOutputStream(String fileName)
+                    public PositionOutputStream newOutputStream(String filePath)
                             throws IOException {
-                        return fileIO.newOutputStream(
-                                new Path(new Path(tempPath.toUri()), fileName), true);
+                        return fileIO.newOutputStream(new Path(filePath), true);
                     }
                 };
-        fileReader =
-                meta ->
-                        fileIO.newInputStream(
-                                new Path(new Path(tempPath.toUri()), meta.filePath()));
+        fileReader = meta -> fileIO.newInputStream(meta.filePath());
         options = new Options();
         options.set(BTreeIndexOptions.BTREE_INDEX_CACHE_SIZE, MemorySize.ofMebiBytes(8));
-        globalIndexer = new BTreeGlobalIndexer(new DataField(1, "testField", dataType), options);
+        globalIndexer =
+                new BTreeGlobalIndexer(
+                        Collections.singletonList(new DataField(1, "testField", dataType)),
+                        options);
         keySerializer = KeySerializer.create(dataType);
         comparator = keySerializer.createComparator();
 
@@ -277,6 +279,30 @@ public abstract class AbstractIndexReaderTest {
     }
 
     @TestTemplate
+    public void testInPredicateWithNullLiteral() throws Exception {
+        FieldRef ref = new FieldRef(1, "testField", dataType);
+
+        try (GlobalIndexReader reader = prepareDataAndCreateReader()) {
+            // Mixed null literal: SQL IN never matches NULL, so the null is ignored
+            // and the remaining literals drive the result (previously NPE'd).
+            List<Object> literals =
+                    new ArrayList<>(
+                            data.get(0).getKey() == null
+                                    ? Collections.emptyList()
+                                    : Collections.singletonList(data.get(0).getKey()));
+            literals.add(null);
+            GlobalIndexResult result = reader.visitIn(ref, literals).join().get();
+            List<Object> finalLiterals = literals;
+            assertResult(result, filter(finalLiterals::contains));
+
+            // All-null list matches nothing.
+            GlobalIndexResult allNull =
+                    reader.visitIn(ref, Collections.singletonList(null)).join().get();
+            assertThat(allNull.results().isEmpty()).isTrue();
+        }
+    }
+
+    @TestTemplate
     public void testStartsWith() throws Exception {
         if (!dataType.is(DataTypeFamily.CHARACTER_STRING)) {
             return;
@@ -310,7 +336,12 @@ public abstract class AbstractIndexReaderTest {
     protected abstract GlobalIndexReader prepareDataAndCreateReader() throws Exception;
 
     protected GlobalIndexIOMeta writeData(List<Pair<Object, Long>> data) throws IOException {
-        GlobalIndexSingleColumnWriter indexWriter = globalIndexer.createWriter(fileWriter);
+        return writeData(data, globalIndexer.createWriter(fileWriter));
+    }
+
+    protected GlobalIndexIOMeta writeData(
+            List<Pair<Object, Long>> data, GlobalIndexSingleColumnWriter indexWriter)
+            throws IOException {
         for (Pair<Object, Long> pair : data) {
             indexWriter.write(pair.getKey(), pair.getValue());
         }
@@ -318,11 +349,9 @@ public abstract class AbstractIndexReaderTest {
         Assertions.assertEquals(1, results.size());
 
         ResultEntry resultEntry = results.get(0);
-        String fileName = resultEntry.fileName();
+        Path filePath = new Path(resultEntry.filePath());
         return new GlobalIndexIOMeta(
-                new Path(new Path(tempPath.toUri()), fileName),
-                fileIO.getFileSize(new Path(new Path(tempPath.toUri()), fileName)),
-                resultEntry.meta());
+                filePath, fileIO.getFileSize(filePath), resultEntry.rowCount(), resultEntry.meta());
     }
 
     protected List<Long> filter(Predicate<Object> filter) {

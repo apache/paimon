@@ -15,6 +15,7 @@
 #  specific language governing permissions and limitations
 #  under the License.
 
+import inspect
 import os
 import shutil
 import tempfile
@@ -30,7 +31,7 @@ pypaimon = pytest.importorskip("pypaimon")
 ray = pytest.importorskip("ray")
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.ray import update_by_row_id
+from pypaimon.ray import read_paimon, update_by_row_id
 
 
 class RayUpdateByRowIdTest(unittest.TestCase):
@@ -73,7 +74,10 @@ class RayUpdateByRowIdTest(unittest.TestCase):
         t = self.catalog.get_table(target)
         wb = t.new_batch_write_builder()
         w = wb.new_write()
-        w.write_arrow(data)
+        # These fixtures use the file count to derive Ray shuffle parallelism.
+        chunk_size = min(max(1, data.num_rows), t.options.target_file_row_num())
+        for batch in data.to_batches(max_chunksize=chunk_size):
+            w.write_arrow_batch(batch)
         wb.new_commit().commit(w.prepare_commit())
         w.close()
 
@@ -130,6 +134,26 @@ class RayUpdateByRowIdTest(unittest.TestCase):
         self.assertEqual(got[21], 999)
         self.assertTrue(all(v == 0 for k, v in got.items() if k != 21))
 
+    def test_empty_dataset_after_transform_is_noop(self):
+        target = self._create()
+        self._write(target, pa.Table.from_pydict(
+            {"id": [1], "name": ["a"], "age": [1]}, schema=self.pa_schema))
+        rid = self._rowid_by_id(target)
+        source = ray.data.from_arrow(pa.table({
+            "_ROW_ID": pa.array([rid[1]], pa.int64()),
+            "age": pa.array([9], pa.int32()),
+        })).map_batches(
+            lambda batch: batch.slice(0, 0),
+            batch_format="pyarrow",
+        )
+
+        self.assertEqual(
+            update_by_row_id(
+                target, source, self.catalog_options, update_cols=["age"]),
+            {"num_updated": 0},
+        )
+        self.assertEqual(self._read(target).column("age").to_pylist(), [1])
+
     def test_pins_base_snapshot_for_conflict_detection(self):
         # The update pins its base snapshot and threads it to distributed_update_apply,
         # which uses it for commit-time conflict detection against concurrent writers.
@@ -147,15 +171,223 @@ class RayUpdateByRowIdTest(unittest.TestCase):
         captured = {}
 
         def fake_apply(update_ds, table, cols, *, num_partitions,
-                       ray_remote_args=None, base_snapshot_id=None):
+                       ray_remote_args=None, base_snapshot_id=None,
+                       estimated_size_bytes=None, estimated_num_rows=None,
+                       data_context=None):
             captured["base_snapshot_id"] = base_snapshot_id
+            captured["num_partitions"] = num_partitions
+            captured["estimated_size_bytes"] = estimated_size_bytes
+            captured["estimated_num_rows"] = estimated_num_rows
+            captured["data_context"] = data_context
             return [], 0, []
 
         with mock.patch.object(m, "distributed_update_apply", fake_apply):
             update_by_row_id(target, src, self.catalog_options, update_cols=["age"])
         self.assertEqual(captured["base_snapshot_id"], expected_sid)
+        self.assertIsNone(captured["num_partitions"])
+        self.assertGreater(captured["estimated_size_bytes"], 0)
+        self.assertEqual(captured["estimated_num_rows"], 1)
+        self.assertIsNotNone(captured["data_context"])
 
-    def test_new_commit_failure_aborts_pending_messages(self):
+    def test_transformed_paimon_source_adapts_partitions(self):
+        import pypaimon.ray.data_evolution_merge_join as merge_join
+
+        target = self._create()
+        for value in range(3):
+            self._write(target, pa.Table.from_pydict(
+                {"id": [value], "name": ["n{}".format(value)], "age": [0]},
+                schema=self.pa_schema,
+            ))
+
+        source = read_paimon(
+            target,
+            self.catalog_options,
+            projection=["_ROW_ID", "age"],
+        ).map_batches(
+            lambda batch: pa.table({
+                "_ROW_ID": batch.column("_ROW_ID"),
+                "age": pa.array([99] * batch.num_rows, type=pa.int32()),
+            }),
+            batch_format="pyarrow",
+        )
+        real_resolve = merge_join._resolve_row_id_num_partitions
+        resolved = []
+
+        def track_resolve(*args, **kwargs):
+            result = real_resolve(*args, **kwargs)
+            resolved.append((args, result))
+            return result
+
+        with mock.patch(
+            "ray.cluster_resources", return_value={"CPU": 320}
+        ), mock.patch.object(
+            merge_join,
+            "_resolve_row_id_num_partitions",
+            side_effect=track_resolve,
+        ):
+            stats = update_by_row_id(
+                target,
+                source,
+                self.catalog_options,
+                update_cols=["age"],
+            )
+
+        self.assertEqual(stats, {"num_updated": 3})
+        self.assertEqual([result for _, result in resolved], [3])
+        cardinality_parameter = inspect.signature(
+            ray.data.Dataset.map_batches
+        ).parameters.get("udf_modifying_row_count")
+        expected_num_rows = (
+            3
+            if cardinality_parameter is not None
+            and cardinality_parameter.default is False
+            else None
+        )
+        self.assertEqual(
+            resolved[0][0][1:], (None, expected_num_rows, 3)
+        )
+        self.assertEqual(self._read(target).column("age").to_pylist(), [99] * 3)
+
+    def test_expanding_transform_keeps_target_parallelism(self):
+        import pypaimon.ray.data_evolution_merge_join as merge_join
+
+        target = self._create()
+        for value in range(3):
+            self._write(target, pa.Table.from_pydict(
+                {"id": [value], "name": ["n{}".format(value)], "age": [0]},
+                schema=self.pa_schema,
+            ))
+
+        rows = read_paimon(
+            target,
+            self.catalog_options,
+            projection=["_ROW_ID"],
+        ).take_all()
+        row_ids = [row["_ROW_ID"] for row in rows]
+        map_kwargs = {"batch_format": "pyarrow"}
+        if "udf_modifying_row_count" in inspect.signature(
+            ray.data.Dataset.map_batches
+        ).parameters:
+            map_kwargs["udf_modifying_row_count"] = True
+        source = ray.data.from_arrow(pa.table({"seed": [0]})).map_batches(
+            lambda batch: pa.table({
+                "_ROW_ID": pa.array(row_ids, type=pa.int64()),
+                "age": pa.array([77] * len(row_ids), type=pa.int32()),
+            }),
+            **map_kwargs,
+        )
+        real_resolve = merge_join._resolve_row_id_num_partitions
+        resolved = []
+
+        def track_resolve(*args, **kwargs):
+            result = real_resolve(*args, **kwargs)
+            resolved.append((args, result))
+            return result
+
+        with mock.patch(
+            "ray.cluster_resources", return_value={"CPU": 320}
+        ), mock.patch.object(
+            merge_join,
+            "_resolve_row_id_num_partitions",
+            side_effect=track_resolve,
+        ):
+            stats = update_by_row_id(
+                target,
+                source,
+                self.catalog_options,
+                update_cols=["age"],
+            )
+
+        self.assertEqual(stats, {"num_updated": 3})
+        self.assertEqual(resolved, [((None, None, None, 3), 3)])
+        self.assertEqual(self._read(target).column("age").to_pylist(), [77] * 3)
+
+    def test_filtered_paimon_source_uses_ray_shuffle_default(self):
+        import pypaimon.ray.data_evolution_merge_join as merge_join
+
+        target = "default.u_{}".format(uuid.uuid4().hex[:8])
+        schema = pa.schema([
+            ("content_key", pa.string()),
+            ("clip_id", pa.int32()),
+            ("age", pa.int32()),
+        ])
+        options = dict(self.de_options)
+        options["target-file-row-num"] = "1"
+        self.catalog.create_table(
+            target,
+            Schema.from_pyarrow_schema(schema, options=options),
+            False,
+        )
+        matched_rows = 39
+        total_rows = 201
+        self._write(target, pa.Table.from_pydict({
+            "content_key": ["wanted"] * matched_rows
+            + ["other"] * (total_rows - matched_rows),
+            "clip_id": [7] * matched_rows
+            + [8] * (total_rows - matched_rows),
+            "age": [0] * total_rows,
+        }, schema=schema))
+
+        table = self.catalog.get_table(target)
+        predicates = table.new_read_builder().new_predicate_builder()
+        predicate = predicates.and_predicates([
+            predicates.equal("content_key", "wanted"),
+            predicates.equal("clip_id", 7),
+        ])
+        source = read_paimon(
+            target,
+            self.catalog_options,
+            filter=predicate,
+            projection=["_ROW_ID", "content_key", "clip_id", "age"],
+        ).map_batches(
+            lambda batch: pa.table({
+                "_ROW_ID": batch.column("_ROW_ID"),
+                "age": pa.array([88] * batch.num_rows, type=pa.int32()),
+            }),
+            batch_format="pyarrow",
+        )
+        real_resolve = merge_join._resolve_row_id_num_partitions
+        real_groupby = ray.data.Dataset.groupby
+        resolved = []
+        group_partitions = []
+
+        def track_resolve(*args, **kwargs):
+            with mock.patch(
+                "ray.cluster_resources", return_value={"CPU": 320}
+            ):
+                result = real_resolve(*args, **kwargs)
+            resolved.append((args, result))
+            return result
+
+        def run_small_groupby(dataset, key, num_partitions=None):
+            # Assert the requested value but keep the test execution small.
+            group_partitions.append(num_partitions)
+            return real_groupby(dataset, key, num_partitions=4)
+
+        with mock.patch.object(
+            merge_join,
+            "_resolve_row_id_num_partitions",
+            side_effect=track_resolve,
+        ), mock.patch.object(
+            ray.data.Dataset,
+            "groupby",
+            new=run_small_groupby,
+        ):
+            stats = update_by_row_id(
+                target,
+                source,
+                self.catalog_options,
+                update_cols=["age"],
+            )
+
+        self.assertEqual(stats, {"num_updated": matched_rows})
+        self.assertEqual(resolved, [((None, None, None, total_rows), 200)])
+        self.assertEqual(group_partitions, [200])
+        ages = self._read(target).column("age").to_pylist()
+        self.assertEqual(ages.count(88), matched_rows)
+        self.assertEqual(ages.count(0), total_rows - matched_rows)
+
+    def test_new_commit_failure_preserves_pending_messages(self):
         err = RuntimeError("new_commit failed")
         recorder = {}
 
@@ -166,8 +398,8 @@ class RayUpdateByRowIdTest(unittest.TestCase):
             )
 
         self.assertEqual(recorder["commit_calls"], 0)
-        self.assertEqual(recorder["abort_calls"], 1)
-        self.assertEqual(recorder["abort_msgs"], recorder["msgs"])
+        self.assertEqual(recorder["abort_calls"], 0)
+        self.assertEqual(recorder["new_commit_calls"], 1)
 
     def test_commit_failure_does_not_abort_after_commit_started(self):
         err = RuntimeError("commit failed")
@@ -186,14 +418,14 @@ class RayUpdateByRowIdTest(unittest.TestCase):
     def test_close_failure_after_success_warns_and_returns_stats(self):
         close_error = RuntimeError("close failed")
 
-        with self.assertLogs("pypaimon.ray.update_by_row_id", level="WARNING") as logs:
+        with self.assertLogs("pypaimon.ray.row_id_conflict_rewriter", level="WARNING") as logs:
             recorder = self._run_with_fake_commit(close_error=close_error)
 
         self.assertEqual(recorder["result"], {"num_updated": 3})
         self.assertEqual(recorder["commit_calls"], 1)
         self.assertEqual(recorder["abort_calls"], 0)
         self.assertIn(
-            "Failed to close update_by_row_id commit",
+            "Failed to close row-id update commit",
             "\n".join(logs.output),
         )
 
@@ -260,17 +492,52 @@ class RayUpdateByRowIdTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             update_by_row_id(name, src, self.catalog_options, update_cols=["name"])
 
-    def test_rejects_deletion_vectors_table(self):
-        # A DV-deleted row still lives in its file, so update_by_row_id can't tell it is
-        # gone without reading the target; DV tables are refused for now.
+    def test_updates_live_rows_with_deletion_vectors(self):
         opts = dict(self.de_options, **{"deletion-vectors.enabled": "true"})
         target = self._create(options=opts)
         self._write(target, pa.Table.from_pydict(
-            {"id": [1], "name": ["a"], "age": [1]}, schema=self.pa_schema))
-        src = pa.table({"_ROW_ID": [0], "age": [9]},
-                       schema=pa.schema([("_ROW_ID", pa.int64()), ("age", pa.int32())]))
-        with self.assertRaises(ValueError):
-            update_by_row_id(target, src, self.catalog_options, update_cols=["age"])
+            {"id": [1, 2, 3, 4], "name": ["a"] * 4, "age": [10, 20, 30, 40]},
+            schema=self.pa_schema))
+        table = self.catalog.get_table(target)
+        wb = table.new_batch_write_builder()
+        commit = wb.new_commit()
+        try:
+            commit.commit(wb.new_update().delete_by_row_id([0, 2]))
+        finally:
+            commit.close()
+        src = pa.table({"_ROW_ID": [1, 3], "age": [99, 88]})
+        self.assertEqual(update_by_row_id(
+            target, src, self.catalog_options, update_cols=["age"]), {"num_updated": 2})
+        rb = table.new_read_builder().with_projection(["id", "age", "_ROW_ID"])
+        rows = rb.new_read().to_arrow(rb.new_scan().plan().splits()).to_pylist()
+        self.assertEqual(sorted(rows, key=lambda r: r["id"]), [
+            {"id": 2, "age": 99, "_ROW_ID": 1}, {"id": 4, "age": 88, "_ROW_ID": 3}])
+        # Deleting after workers have prepared their column files must not
+        # resurrect the row when the update is committed.
+        import importlib
+        module = importlib.import_module("pypaimon.ray.update_by_row_id")
+        original_commit = module._commit_update_messages
+
+        def delete_then_commit(target_table, messages, **kwargs):
+            builder = target_table.new_batch_write_builder()
+            concurrent = builder.new_commit()
+            try:
+                concurrent.commit(builder.new_update().delete_by_row_id([3]))
+            finally:
+                concurrent.close()
+            original_commit(target_table, messages, **kwargs)
+
+        with mock.patch.object(module, "_commit_update_messages", delete_then_commit):
+            update_by_row_id(target, pa.table({"_ROW_ID": [3], "age": [77]}),
+                             self.catalog_options, update_cols=["age"])
+        rb = table.new_read_builder().with_projection(["id", "age", "_ROW_ID"])
+        self.assertEqual(rb.new_read().to_arrow(rb.new_scan().plan().splits()).to_pylist(),
+                         [{"id": 2, "age": 99, "_ROW_ID": 1}])
+        snapshot = table.snapshot_manager().get_latest_snapshot().id
+        with self.assertRaisesRegex(ValueError, "deleted _ROW_ID"):
+            update_by_row_id(target, pa.table({"_ROW_ID": [0, 1], "age": [9, 9]}),
+                             self.catalog_options, update_cols=["age"])
+        self.assertEqual(table.snapshot_manager().get_latest_snapshot().id, snapshot)
 
     def test_rejects_blob_column_update(self):
         blob_schema = pa.schema([("id", pa.int32()), ("payload", pa.large_binary())])
@@ -333,7 +600,7 @@ class RayUpdateByRowIdTest(unittest.TestCase):
         if recorder is None:
             recorder = {}
         recorder.update({
-            "msgs": [object()],
+            "msgs": [types.SimpleNamespace(check_from_snapshot=1, new_files=[])],
             "new_commit_errors": list(new_commit_errors or []),
             "commit_error": commit_error,
             "close_error": close_error,
@@ -352,6 +619,12 @@ class RayUpdateByRowIdTest(unittest.TestCase):
 
             def deletion_vectors_enabled(self):
                 return False
+
+            def data_evolution_row_id_conflict_rewrite_max_size(self):
+                return 256 * 1024 * 1024
+
+            def commit_timeout(self):
+                return 60_000
 
         class FakeCommit:
             def commit(self, msgs):
@@ -380,12 +653,17 @@ class RayUpdateByRowIdTest(unittest.TestCase):
             field_names = ["age"]
             partition_keys = []
             options = FakeOptions()
-            table_schema = types.SimpleNamespace(fields=[
+            table_schema = types.SimpleNamespace(id=0, fields=[
                 types.SimpleNamespace(
+                    id=0,
                     name="age",
                     type=types.SimpleNamespace(type="INT"),
                 )
             ])
+
+            @property
+            def schema_manager(self):
+                return types.SimpleNamespace(latest=lambda: self.table_schema)
 
             def snapshot_manager(self):
                 return types.SimpleNamespace(get_latest_snapshot=lambda: types.SimpleNamespace(
@@ -395,6 +673,9 @@ class RayUpdateByRowIdTest(unittest.TestCase):
 
             def new_batch_write_builder(self):
                 return FakeWriteBuilder()
+
+            def copy_without_time_travel(self, options):
+                return self
 
         class FakeCatalog:
             def get_table(self, target):

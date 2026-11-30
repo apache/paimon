@@ -18,11 +18,14 @@
 
 package org.apache.paimon.rest;
 
+import org.apache.paimon.annotation.Experimental;
+import org.apache.paimon.management.PermissionResource;
 import org.apache.paimon.options.Options;
 
 import org.apache.paimon.shade.guava30.com.google.common.base.Joiner;
 
 import static org.apache.paimon.rest.RESTUtil.encodeString;
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Resource paths for REST catalog. */
 public class ResourcePaths {
@@ -35,13 +38,19 @@ public class ResourcePaths {
     protected static final String TAGS = "tags";
     protected static final String SNAPSHOTS = "snapshots";
     protected static final String CONSUMERS = "consumers";
+    protected static final String SCHEMAS = "schemas";
     protected static final String VIEWS = "views";
+    protected static final String SEMANTIC_VIEWS = "semantic-views";
     protected static final String TABLE_DETAILS = "table-details";
     protected static final String VIEW_DETAILS = "view-details";
     protected static final String ROLLBACK = "rollback";
     protected static final String REGISTER = "register";
     protected static final String FUNCTIONS = "functions";
+    protected static final String MODELS = "models";
     protected static final String FUNCTION_DETAILS = "function-details";
+    protected static final String PERMISSIONS = "permissions";
+    protected static final String POLICIES = "policies";
+    protected static final String LABELS = "labels";
     protected static final String ID = "id";
 
     private static final Joiner SLASH = Joiner.on("/").skipNulls();
@@ -60,12 +69,101 @@ public class ResourcePaths {
         this.prefix = encodeString(prefix);
     }
 
+    /** Label listing; the entity is named in the query, never in the path. */
+    @Experimental
+    public String labels() {
+        return SLASH.join(V1, prefix, LABELS);
+    }
+
+    /** Single-binding label actions name the entity and key in the request body. */
+    @Experimental
+    public String getLabel() {
+        return SLASH.join(labels(), "get");
+    }
+
+    @Experimental
+    public String upsertLabel() {
+        return SLASH.join(labels(), "upsert");
+    }
+
+    @Experimental
+    public String deleteLabel() {
+        return SLASH.join(labels(), "delete");
+    }
+
+    private static String encodePathSegment(String value) {
+        // Form encoding leaves dot segments unchanged, but they must be treated as names here.
+        if (".".equals(value) || "..".equals(value)) {
+            return value.replace(".", "%2E");
+        }
+        return encodeString(value);
+    }
+
+    /** Semantic view names are encoded as independent path segments. */
+    @Experimental
+    public String semanticViews(String database) {
+        checkArgument(database != null && !database.trim().isEmpty(), "database must not be blank");
+        return SLASH.join(V1, prefix, DATABASES, encodePathSegment(database), SEMANTIC_VIEWS);
+    }
+
+    @Experimental
+    public String semanticView(String database, String semanticView) {
+        checkArgument(
+                semanticView != null && !semanticView.trim().isEmpty(),
+                "semanticView must not be blank");
+        return SLASH.join(semanticViews(database), encodePathSegment(semanticView));
+    }
+
+    @Experimental
+    public String permissions() {
+        return SLASH.join(V1, prefix, PERMISSIONS);
+    }
+
+    @Experimental
+    public String grantPermission() {
+        return SLASH.join(permissions(), "grant");
+    }
+
+    @Experimental
+    public String revokePermission() {
+        return SLASH.join(permissions(), "revoke");
+    }
+
+    /** Policy collection nested below its attachment resource. */
+    @Experimental
+    public String policies(PermissionResource resource) {
+        resource.validatePolicyAttachment();
+        return SLASH.join(table(resource.getDatabase(), resource.getTable()), POLICIES);
+    }
+
+    /** Action endpoint for dropping one policy from its attachment resource. */
+    @Experimental
+    public String dropPolicy(PermissionResource resource) {
+        return SLASH.join(policies(resource), "drop");
+    }
+
     public String databases() {
         return SLASH.join(V1, prefix, DATABASES);
     }
 
     public String database(String databaseName) {
         return SLASH.join(V1, prefix, DATABASES, encodeString(databaseName));
+    }
+
+    public String models(String databaseName) {
+        checkModelPathSegment(databaseName, "databaseName");
+        return SLASH.join(V1, prefix, DATABASES, encodeString(databaseName), MODELS);
+    }
+
+    public String model(String databaseName, String modelName) {
+        checkModelPathSegment(modelName, "modelName");
+        return SLASH.join(models(databaseName), encodeString(modelName));
+    }
+
+    private static void checkModelPathSegment(String value, String name) {
+        checkArgument(value != null && !value.trim().isEmpty(), "%s must not be blank", name);
+        checkArgument(
+                !".".equals(value) && !"..".equals(value), "%s must not be a dot segment", name);
     }
 
     public String tables(String databaseName) {
@@ -118,6 +216,10 @@ public class ResourcePaths {
                 TABLES,
                 encodeString(objectName),
                 "commit");
+    }
+
+    public String commitLock(String databaseName, String objectName) {
+        return table(databaseName, objectName) + "/commit-lock";
     }
 
     public String rollbackTable(String databaseName, String objectName) {
@@ -189,6 +291,21 @@ public class ResourcePaths {
                 TABLES,
                 encodeString(objectName),
                 SNAPSHOTS);
+    }
+
+    public String schemas(String databaseName, String objectName) {
+        return SLASH.join(
+                V1,
+                prefix,
+                DATABASES,
+                encodeString(databaseName),
+                TABLES,
+                encodeString(objectName),
+                SCHEMAS);
+    }
+
+    public String schemas(String databaseName, String objectName, String version) {
+        return SLASH.join(schemas(databaseName, objectName), encodeString(version));
     }
 
     public String authTable(String databaseName, String objectName) {

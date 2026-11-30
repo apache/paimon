@@ -20,22 +20,34 @@ package org.apache.paimon.spark
 
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.table.source.ReadBuilder
+import org.apache.paimon.utils.UriReaderFactory
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, PartitionReaderFactory}
 
-import java.util.Objects
+import java.util.{Arrays, Objects}
 
 case class PaimonPartitionReaderFactory(
     readBuilder: ReadBuilder,
     metadataColumns: Seq[PaimonMetadataColumn] = Seq.empty,
-    blobAsDescriptor: Boolean)
+    blobAsDescriptor: Boolean,
+    uriReaderFactory: UriReaderFactory = null,
+    blobDescriptorFieldIndices: Array[Int] = Array.empty[Int],
+    dataProjection: Array[Int] = null)
   extends PartitionReaderFactory {
 
   override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
     partition match {
       case paimonInputPartition: PaimonInputPartition =>
-        PaimonPartitionReader(readBuilder, paimonInputPartition, metadataColumns, blobAsDescriptor)
+        PaimonPartitionReader(
+          readBuilder = readBuilder,
+          partition = paimonInputPartition,
+          metadataColumns = metadataColumns,
+          blobAsDescriptor = blobAsDescriptor,
+          uriReaderFactory = uriReaderFactory,
+          blobDescriptorFieldIndices = blobDescriptorFieldIndices,
+          dataProjection = dataProjection
+        )
       case _ =>
         throw new RuntimeException(s"It's not a Paimon input partition, $partition")
     }
@@ -44,7 +56,9 @@ case class PaimonPartitionReaderFactory(
   override def equals(obj: Any): Boolean = {
     obj match {
       case other: PaimonPartitionReaderFactory =>
-        this.readBuilder.equals(other.readBuilder) && this.metadataColumns == other.metadataColumns
+        this.readBuilder.equals(
+          other.readBuilder) && this.metadataColumns == other.metadataColumns &&
+        Arrays.equals(this.dataProjection, other.dataProjection)
 
       case _ => false
     }

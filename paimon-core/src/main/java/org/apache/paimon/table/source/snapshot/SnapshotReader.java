@@ -73,6 +73,12 @@ public interface SnapshotReader {
     @Nullable
     IndexFileHandler indexFileHandler();
 
+    /** Snapshot explicitly selected for this reader, if available before planning. */
+    @Nullable
+    default Snapshot specifiedSnapshot() {
+        return null;
+    }
+
     SnapshotReader withSnapshot(long snapshotId);
 
     SnapshotReader withSnapshot(Snapshot snapshot);
@@ -132,7 +138,7 @@ public interface SnapshotReader {
 
     SnapshotReader withReadType(RowType readType);
 
-    SnapshotReader withLimit(int limit);
+    SnapshotReader withLimit(long limit);
 
     /** Whether the pushed filter still contains non-partition predicates. */
     boolean hasNonPartitionFilter();
@@ -166,6 +172,10 @@ public interface SnapshotReader {
          */
         @Nullable
         Long snapshotId();
+
+        /** Snapshot used to plan the splits, if available. */
+        @Nullable
+        Snapshot snapshot();
 
         /** Result splits. */
         List<Split> splits();

@@ -27,7 +27,10 @@ under the License.
 
 # Manage Snapshots
 
-This section will describe the management and behavior related to snapshots.
+Use this guide to [expire snapshots](#expire-snapshots), [roll back to a snapshot](#rollback-to-snapshot),
+or [remove orphan files](#remove-orphan-files). For cleanup across partitions, snapshots, and tags, see
+[Clean Up Stored Data](./#clean-up-stored-data). To compare snapshot and tag recovery modes, see
+[Recover Table Data](./#recover-table-data).
 
 ## Expire Snapshots
 
@@ -239,7 +242,23 @@ batch mode, it is not recommended to use asynchronous expiration mode, as the ex
 may fail to complete successfully.
 
 ## Manually expire snapshot
-Manually expire a table's snapshots
+Manually expire a table's snapshots.
+
+Retention overrides such as `retain_max` and dynamic `options` apply only to that expiration
+operation; they do not update the table properties. An override can cause changelogs to be retained
+independently even though the persisted snapshot and changelog retention settings are equal.
+For example, with both maximum counts set to `4` and otherwise matching retention settings,
+calling `expire_snapshots` with `retain_max=1` can leave changelog history after its snapshots expire.
+Ordinary streaming readers with `changelog-producer` set to `input`, `lookup`, or `full-compaction`
+can discover this retained history without repeating the retention overrides. The changelog
+metadata and the files it references must still be available. This does not restore expired
+snapshots for full reads, and does not apply to streaming overwrite reads or special scans
+such as file monitoring and compaction. Flink lookup joins keep their existing discovery rules.
+If a timestamp-based start cannot be located safely because retained metadata has a gap,
+the reader reports the missing history instead of skipping it, even if the next retained commit
+matches the requested timestamp. Starting from an explicit retained snapshot ID avoids this
+ambiguity when that starting point is intended.
+
 <Tabs groupId="manually-expire-snapshot">
 
 <TabItem value="flink-sql" label="Flink SQL">
@@ -267,9 +286,9 @@ Run the following command:
     /path/to/paimon-flink-action-@@VERSION@@.jar \
     expire_snapshots \
     --warehouse <warehouse-path> \
-    --identifier <identifier> \
+    --database <database-name> \
+    --table <table-name> \
     --older_than <timestamp> \
-    --version <snapshot-id> \
     --max_deletes <max-deletes> \
     --retain_max <retain-max> \
     --retain_min <retain-min> \
@@ -293,6 +312,10 @@ CALL sys.expire_snapshots(table => 'database_name.table_name', retain_max => 10,
 ## Rollback to Snapshot
 
 Rollback a table to a specific snapshot ID.
+
+To restore the target state as a new latest snapshot while preserving later snapshots and tags, see
+[Rollback to Snapshot as Latest](#rollback-to-snapshot-as-latest). To restore a named tag, see
+[Rollback to Tag](./manage-tags#rollback-to-tag).
 
 <Tabs groupId="rollback-to">
 
@@ -391,9 +414,10 @@ changelog producer.
 
 ## Remove Orphan Files
 
-Paimon files are deleted physically only when expiring snapshots. However, it is possible that some unexpected errors occurred
-when deleting files, so that there may exist files that are not used by Paimon snapshots (so-called "orphan files"). You can
-submit a `remove_orphan_files` job to clean them:
+Snapshot expiration physically deletes unused files. Deleting a tag only removes its tag file,
+and unexpected errors during file deletion can also leave unused files behind. Files that are no longer
+referenced by any snapshot, tag, or changelog are called "orphan files". You can submit a `remove_orphan_files` job
+to clean them:
 
 <Tabs groupId="remove-orphan-files">
 

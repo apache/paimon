@@ -25,12 +25,16 @@ import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.consumer.ConsumerInfo;
 import org.apache.paimon.function.Function;
 import org.apache.paimon.function.FunctionChange;
+import org.apache.paimon.operation.Lock;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.rest.responses.GetTagResponse;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.Instant;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.TableSnapshot;
@@ -151,6 +155,10 @@ public interface Catalog extends AutoCloseable {
      * Return a {@link Table} identified by the given {@link Identifier}.
      *
      * <p>System tables can be got by '$' splitter.
+     *
+     * <p>File-store tables load their definition without initializing the runtime store. Runtime
+     * option validation happens when a read, scan, write, commit, or explicit store access first
+     * initializes that store. Loading a table is not a runtime configuration check.
      *
      * @param identifier Path of the table
      * @return The requested table
@@ -711,7 +719,7 @@ public interface Catalog extends AutoCloseable {
      * <ul>
      *   <li>{@link #commitSnapshot(Identifier, String, String, Snapshot, List)}.
      *   <li>{@link #loadSnapshot(Identifier)}.
-     *   <li>{@link #rollbackTo(Identifier, Instant)}.
+     *   <li>{@link #rollbackTo(Identifier, String, Instant, Long)}.
      *   <li>{@link #createBranch(Identifier, String, String)}.
      *   <li>{@link #dropBranch(Identifier, String)}.
      *   <li>{@link #renameBranch(Identifier, String, String)}.
@@ -836,31 +844,22 @@ public interface Catalog extends AutoCloseable {
     }
 
     /**
-     * rollback table by the given {@link Identifier} and instant.
+     * Rollback table by the given {@link Identifier} and instant.
      *
      * @param identifier path of the table
-     * @param instant like snapshotId or tagName
-     * @throws Catalog.TableNotExistException if the table does not exist
-     * @throws UnsupportedOperationException if the catalog does not {@link
-     *     #supportsVersionManagement()}
-     */
-    default void rollbackTo(Identifier identifier, Instant instant)
-            throws Catalog.TableNotExistException {
-        rollbackTo(identifier, instant, null);
-    }
-
-    /**
-     * rollback table by the given {@link Identifier} and instant.
-     *
-     * @param identifier path of the table
+     * @param tableUuid expected table incarnation, or null when its UUID is unavailable
      * @param instant like snapshotId or tagName
      * @param fromSnapshot snapshot from, success only occurs when the latest snapshot is this
-     *     snapshot.
+     *     snapshot
      * @throws Catalog.TableNotExistException if the table does not exist
      * @throws UnsupportedOperationException if the catalog does not {@link
      *     #supportsVersionManagement()}
      */
-    void rollbackTo(Identifier identifier, Instant instant, @Nullable Long fromSnapshot)
+    void rollbackTo(
+            Identifier identifier,
+            @Nullable String tableUuid,
+            Instant instant,
+            @Nullable Long fromSnapshot)
             throws Catalog.TableNotExistException;
 
     /**
@@ -876,6 +875,37 @@ public interface Catalog extends AutoCloseable {
      */
     default void rollbackSchema(Identifier identifier, long schemaId)
             throws Catalog.TableNotExistException {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Return the schema of a table for the given version. The version can be {@code EARLIEST},
+     * {@code LATEST}, or a schema ID.
+     *
+     * @param identifier path of the table
+     * @param version version of the schema
+     * @return the requested schema
+     * @throws TableNotExistException if the table does not exist
+     * @throws UnsupportedOperationException if the catalog does not support loading schemas
+     */
+    default Optional<TableSchema> loadSchema(Identifier identifier, String version)
+            throws TableNotExistException {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Get a paged schema list of a table in descending schema ID order.
+     *
+     * @param identifier path of the table
+     * @param maxResults maximum number of results, or {@code null} for the server default
+     * @param pageToken token from the previous response, or {@code null} for the first page
+     * @return schemas and the token for the next page
+     * @throws TableNotExistException if the table does not exist
+     * @throws UnsupportedOperationException if the catalog does not support listing schemas
+     */
+    default PagedList<TableSchema> listSchemasPaged(
+            Identifier identifier, @Nullable Integer maxResults, @Nullable String pageToken)
+            throws TableNotExistException {
         throw new UnsupportedOperationException();
     }
 
@@ -1040,21 +1070,23 @@ public interface Catalog extends AutoCloseable {
     // ==================== Partition Modifications ==========================
 
     /**
-     * Whether this catalog supports partition modification for tables.
+     * Whether committing a table through this catalog maintains that table's partitions in the
+     * catalog.
      *
-     * <p>If not, following methods will do nothing:
+     * <p>What this gates is the handler a table is given: {@link
+     * CatalogEnvironment#partitionModification()} is null for a catalog that says false, so the
+     * commits of a table loaded from it register, alter and drop nothing. It does not disable the
+     * methods themselves, which is how a Format Table with catalog-managed partitions registers
+     * what a commit wrote even though its catalog reports false here:
      *
      * <ul>
      *   <li>{@link #createPartitions(Identifier, List)}.
      *   <li>{@link #alterPartitions(Identifier, List)}.
-     * </ul>
-     *
-     * <p>If not, following method will be exactly the same as directly using {@link
-     * BatchTableCommit#truncatePartitions}:
-     *
-     * <ul>
      *   <li>{@link #dropPartitions(Identifier, List)}.
      * </ul>
+     *
+     * <p>A catalog that keeps no partitions of its own inherits defaults that match: creating and
+     * altering do nothing, and dropping is exactly {@link BatchTableCommit#truncatePartitions}.
      */
     boolean supportsPartitionModification();
 
@@ -1069,17 +1101,34 @@ public interface Catalog extends AutoCloseable {
             throws TableNotExistException {}
 
     /**
-     * Create partitions of the specify table with explicit existence semantics.
+     * Create partitions atomically unless existing entries are ignored, with optional statistics
+     * and position-aligned options.
      *
-     * @param identifier path of the table to create partitions
-     * @param partitions partitions to be created
-     * @param ignoreIfExists if false, fail when any partition already exists and apply none of the
-     *     batch; if true, behave like {@link #createPartitions(Identifier, List)}
-     * @throws TableNotExistException if the table does not exist
+     * <p>For an existing partition, omitting {@code path} keeps its location, and naming the
+     * partition's own default directory returns it there without deleting data, which needs
+     * replacement statistics for that partition. Additive statistics are rejected for a Format
+     * Table partition that already has a custom location. Each call is atomic on its own.
      */
     default void createPartitions(
-            Identifier identifier, List<Map<String, String>> partitions, boolean ignoreIfExists)
+            Identifier identifier,
+            List<Map<String, String>> partitions,
+            boolean ignoreIfExists,
+            @Nullable List<PartitionStatistics> statistics,
+            boolean replaceStatistics,
+            @Nullable List<Map<String, String>> partitionOptions)
             throws TableNotExistException {
+        if (partitionOptions != null) {
+            if (partitionOptions.size() != partitions.size() || partitionOptions.contains(null)) {
+                throw new IllegalArgumentException(
+                        "Partition options must contain one non-null map per partition.");
+            }
+            if (partitionOptions.stream().anyMatch(options -> !options.isEmpty())) {
+                throw new UnsupportedOperationException(
+                        String.format(
+                                "Catalog %s does not support partition options.",
+                                getClass().getName()));
+            }
+        }
         if (!ignoreIfExists) {
             throw new UnsupportedOperationException(
                     String.format(
@@ -1116,6 +1165,37 @@ public interface Catalog extends AutoCloseable {
      */
     default void alterPartitions(Identifier identifier, List<PartitionStatistics> partitions)
             throws TableNotExistException {}
+
+    // ======================= Model methods ===============================
+
+    /** List model metadata in a database. */
+    default List<Model> listModels(String databaseName) throws DatabaseNotExistException {
+        throw new UnsupportedOperationException("Current Catalog does not support models");
+    }
+
+    /** Get model metadata by identifier. */
+    default Model getModel(Identifier identifier)
+            throws ModelNotExistException, DatabaseNotExistException {
+        throw new UnsupportedOperationException("Current Catalog does not support models");
+    }
+
+    /**
+     * Create model metadata.
+     *
+     * @param identifier path of the model to create
+     * @param model model metadata
+     * @param ignoreIfExists whether to return existing metadata when the model already exists
+     */
+    default Model createModel(Identifier identifier, Model model, boolean ignoreIfExists)
+            throws ModelAlreadyExistException, DatabaseNotExistException, ModelNotExistException {
+        throw new UnsupportedOperationException("Current Catalog does not support models");
+    }
+
+    /** Drop model metadata. */
+    default void dropModel(Identifier identifier, boolean ignoreIfNotExists)
+            throws ModelNotExistException, DatabaseNotExistException {
+        throw new UnsupportedOperationException("Current Catalog does not support models");
+    }
 
     // ======================= Function methods ===============================
 
@@ -1268,6 +1348,28 @@ public interface Catalog extends AutoCloseable {
      */
     TableQueryAuthResult authTableQuery(Identifier identifier, @Nullable List<String> select)
             throws TableNotExistException;
+
+    // ========================== Locking ==============================
+
+    /**
+     * Create a lock bound to the table incarnation and exact writer identity.
+     *
+     * <p>The caller owns the returned lock and must close it. A lease may end when its snapshot is
+     * published; each additional snapshot must use a new {@link Lock#runWithLock} scope. Catalogs
+     * without configured locking return a no-op lock.
+     *
+     * @param identifier table and branch to lock
+     * @param tableUuid table incarnation, required by catalogs that fence table recreation
+     * @param commitUser exact logical writer identity for commits; null for catalog operations
+     * @param tableOptions runtime table options controlling lock support
+     */
+    default Lock createLock(
+            Identifier identifier,
+            @Nullable String tableUuid,
+            @Nullable String commitUser,
+            Options tableOptions) {
+        return Lock.empty();
+    }
 
     // ==================== Catalog Information ==========================
 
@@ -1790,6 +1892,48 @@ public interface Catalog extends AutoCloseable {
 
         public String dialect() {
             return dialect;
+        }
+    }
+
+    /** Exception for trying to create a model that already exists. */
+    class ModelAlreadyExistException extends Exception {
+
+        private static final String MSG = "Model %s already exists.";
+
+        private final Identifier identifier;
+
+        public ModelAlreadyExistException(Identifier identifier) {
+            this(identifier, null);
+        }
+
+        public ModelAlreadyExistException(Identifier identifier, Throwable cause) {
+            super(String.format(MSG, identifier.getFullName()), cause);
+            this.identifier = identifier;
+        }
+
+        public Identifier identifier() {
+            return identifier;
+        }
+    }
+
+    /** Exception for trying to get a model that doesn't exist. */
+    class ModelNotExistException extends Exception {
+
+        private static final String MSG = "Model %s doesn't exist.";
+
+        private final Identifier identifier;
+
+        public ModelNotExistException(Identifier identifier) {
+            this(identifier, null);
+        }
+
+        public ModelNotExistException(Identifier identifier, Throwable cause) {
+            super(String.format(MSG, identifier.getFullName()), cause);
+            this.identifier = identifier;
+        }
+
+        public Identifier identifier() {
+            return identifier;
         }
     }
 

@@ -23,6 +23,7 @@ import org.apache.paimon.options.ConfigOptions;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.options.description.DescribedEnum;
 import org.apache.paimon.options.description.InlineElement;
+import org.apache.paimon.utils.Preconditions;
 
 import static org.apache.paimon.options.description.TextElement.text;
 
@@ -33,7 +34,7 @@ public class CsvOptions {
             ConfigOptions.key("csv.field-delimiter")
                     .stringType()
                     .defaultValue(",")
-                    .withFallbackKeys("field-delimiter", "seq", "delimiter")
+                    .withFallbackKeys("field-delimiter", "seq", "delimiter", "sep")
                     .withDescription("The field delimiter for CSV or TXT format");
 
     public static final ConfigOption<String> LINE_DELIMITER =
@@ -71,6 +72,22 @@ public class CsvOptions {
                     .withFallbackKeys("nullvalue")
                     .withDescription("The literal for null values in CSV format");
 
+    public static final ConfigOption<Boolean> SKIP_EMPTY_LINES =
+            ConfigOptions.key("csv.skip-empty-lines")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to skip empty lines when reading, the same way as Spark's CSV "
+                                    + "source. Only supported for format tables. A line is empty if "
+                                    + "nothing is left after String#trim, which removes all "
+                                    + "characters up to U+0020, including spaces, tabs and other "
+                                    + "control characters. By default such a line is read as a row "
+                                    + "of NULLs. Note that Paimon itself writes a row whose values "
+                                    + "are all NULL as an empty line in a single-column table, or as "
+                                    + "a line of delimiters only, which can also be empty after "
+                                    + "trimming (e.g. a tab). Such rows are skipped when this option "
+                                    + "is enabled.");
+
     public static final ConfigOption<Mode> MODE =
             ConfigOptions.key("csv.mode")
                     .enumType(Mode.class)
@@ -86,15 +103,39 @@ public class CsvOptions {
     private final String quoteCharacter;
     private final String escapeCharacter;
     private final Mode mode;
+    private final boolean skipEmptyLines;
 
     public CsvOptions(Options options) {
-        this.fieldDelimiter = options.get(FIELD_DELIMITER);
+        this.fieldDelimiter = singleCharacter(options, FIELD_DELIMITER);
         this.lineDelimiter = options.get(LINE_DELIMITER);
+        Preconditions.checkArgument(
+                !lineDelimiter.isEmpty(), "'%s' must not be empty.", LINE_DELIMITER.key());
         this.nullLiteral = options.get(NULL_LITERAL);
         this.includeHeader = options.get(INCLUDE_HEADER);
-        this.quoteCharacter = options.get(QUOTE_CHARACTER);
-        this.escapeCharacter = options.get(ESCAPE_CHARACTER);
+        this.quoteCharacter = singleCharacter(options, QUOTE_CHARACTER);
+        this.escapeCharacter = singleCharacter(options, ESCAPE_CHARACTER);
         this.mode = options.get(MODE);
+        this.skipEmptyLines = options.get(SKIP_EMPTY_LINES);
+    }
+
+    public boolean skipEmptyLines() {
+        return skipEmptyLines;
+    }
+
+    /**
+     * {@link CsvParser} keeps only the first character of these options while the writer emits the
+     * whole string, so a longer value is written and read differently. The line delimiter is
+     * deliberately not restricted here: {@code CustomLineReader} matches all of its bytes for the
+     * Paimon implementation.
+     */
+    private static String singleCharacter(Options options, ConfigOption<String> option) {
+        String value = options.get(option);
+        Preconditions.checkArgument(
+                value.length() == 1,
+                "'%s' must be a single character, but was '%s'.",
+                option.key(),
+                value);
+        return value;
     }
 
     public String fieldDelimiter() {

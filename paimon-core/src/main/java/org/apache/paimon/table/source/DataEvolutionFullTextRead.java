@@ -18,13 +18,17 @@
 
 package org.apache.paimon.table.source;
 
+import org.apache.paimon.CoreOptions.GlobalIndexSearchMode;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.globalindex.DataEvolutionGlobalIndexCoverage;
+import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
+import org.apache.paimon.globalindex.DataEvolutionIndexSchema;
+import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReadThreadPool;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexer;
-import org.apache.paimon.globalindex.GlobalIndexerFactoryUtils;
 import org.apache.paimon.globalindex.OffsetGlobalIndexReader;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
@@ -33,19 +37,28 @@ import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexPathFactory;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.FullTextSearch;
+import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import javax.annotation.Nullable;
 
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 
@@ -55,8 +68,11 @@ import static org.apache.paimon.utils.Preconditions.checkNotNull;
 /** Implementation for {@link FullTextRead}. */
 public class DataEvolutionFullTextRead implements FullTextRead {
 
+    private static final Logger LOG = LoggerFactory.getLogger(DataEvolutionFullTextRead.class);
+
     private final FileStoreTable table;
     @Nullable private final PartitionPredicate partitionFilter;
+    @Nullable private final Predicate filter;
     private final int limit;
     private final DataField textColumn;
     private final String query;
@@ -67,8 +83,19 @@ public class DataEvolutionFullTextRead implements FullTextRead {
             int limit,
             List<DataField> textColumns,
             String query) {
+        this(table, partitionFilter, null, limit, textColumns, query);
+    }
+
+    public DataEvolutionFullTextRead(
+            FileStoreTable table,
+            @Nullable PartitionPredicate partitionFilter,
+            @Nullable Predicate filter,
+            int limit,
+            List<DataField> textColumns,
+            String query) {
         this.table = table;
         this.partitionFilter = partitionFilter;
+        this.filter = filter;
         this.limit = limit;
         if (textColumns.size() != 1) {
             throw new IllegalArgumentException(
@@ -100,10 +127,12 @@ public class DataEvolutionFullTextRead implements FullTextRead {
         ExecutorService executor = GlobalIndexReadThreadPool.getExecutorService(parallelism);
 
         Map<String, List<IndexFullTextSearchSplit>> splitsByColumn = new HashMap<>();
+        List<IndexFullTextSearchSplit> indexSplits = new ArrayList<>();
         List<Range> rawRowRanges = new ArrayList<>();
         for (FullTextSearchSplit split : splits) {
             if (split instanceof IndexFullTextSearchSplit) {
                 IndexFullTextSearchSplit indexSplit = (IndexFullTextSearchSplit) split;
+                indexSplits.add(indexSplit);
                 splitsByColumn
                         .computeIfAbsent(indexSplit.columnName(), k -> new ArrayList<>())
                         .add(indexSplit);
@@ -115,14 +144,22 @@ public class DataEvolutionFullTextRead implements FullTextRead {
         GlobalIndexFileReader indexFileReader = m -> table.fileIO().newInputStream(m.filePath());
         RoaringNavigableMap64 liveRows =
                 GlobalIndexLiveRowFilter.liveRows(table, planSnapshot, partitionFilter, null);
+        RoaringNavigableMap64 matchedRows = matchedRows(indexSplits, planSnapshot, liveRows);
         ScoredGlobalIndexResult result =
-                evalQuery(splitsByColumn, indexPathFactory, indexFileReader, executor, liveRows);
+                evalQuery(
+                        splitsByColumn,
+                        indexPathFactory,
+                        indexFileReader,
+                        executor,
+                        liveRows,
+                        matchedRows);
         if (!rawRowRanges.isEmpty()) {
             result =
                     new RawFullTextReadImpl(
                                     table,
                                     planSnapshot,
                                     partitionFilter,
+                                    filter,
                                     limit,
                                     textColumn,
                                     this::evalQuery)
@@ -131,12 +168,149 @@ public class DataEvolutionFullTextRead implements FullTextRead {
         return result.topK(limit);
     }
 
+    /**
+     * Rows of the indexed splits that satisfy {@link #filter}, or {@code null} when there is no
+     * filter. The set is exact: rows enter top-k ranking only when the whole predicate holds.
+     *
+     * <ul>
+     *   <li>Rows whose filter columns are covered by a scalar global index are decided by the
+     *       index. When the index answer may be a superset (a conjunct it could not evaluate was
+     *       dropped, or a {@code contains} / {@code endsWith} / {@code like} leaf, which BTree
+     *       answers with every non-null row), the candidates are refined by reading their filter
+     *       columns if {@code global-index.filter.refine-from-data} allows it, and excluded
+     *       otherwise. When every index covering the filter columns declines the predicate, the
+     *       rows are excluded in {@code fast} and otherwise decided by reading their filter
+     *       columns.
+     *   <li>Rows whose filter columns are not covered follow {@code
+     *       scalar-index.prefilter.search-mode}: excluded in {@code fast}, otherwise decided by
+     *       reading their filter columns.
+     * </ul>
+     *
+     * <p>Either way the rows stay in the existing full-text index and are handed to it as an
+     * include bitmap, so BM25 statistics are those of the full corpus.
+     */
+    @Nullable
+    private RoaringNavigableMap64 matchedRows(
+            List<IndexFullTextSearchSplit> indexSplits,
+            @Nullable Snapshot planSnapshot,
+            @Nullable RoaringNavigableMap64 liveRows) {
+        if (filter == null || indexSplits.isEmpty()) {
+            return null;
+        }
+
+        RoaringNavigableMap64 covered = new RoaringNavigableMap64();
+        Set<IndexFileMeta> scalarIndexFiles =
+                new TreeSet<>(Comparator.comparing(IndexFileMeta::fileName));
+        for (IndexFullTextSearchSplit split : indexSplits) {
+            for (Range range : split.searchRowRanges()) {
+                covered.addRange(range);
+            }
+            scalarIndexFiles.addAll(split.scalarIndexFiles());
+        }
+        if (liveRows != null) {
+            covered.and(liveRows);
+        }
+
+        RoaringNavigableMap64 unindexed = new RoaringNavigableMap64();
+        GlobalIndexSearchMode prefilterMode = table.coreOptions().scalarPrefilterSearchMode();
+        DataEvolutionIndexSchema schema = new DataEvolutionIndexSchema(table);
+        for (Range range :
+                new DataEvolutionGlobalIndexCoverage(
+                                table,
+                                planSnapshot,
+                                partitionFilter,
+                                scalarIndexFiles,
+                                prefilterMode,
+                                schema)
+                        .unindexedRanges(table.rowType(), filter)) {
+            unindexed.addRange(range);
+        }
+        unindexed.and(covered);
+        RoaringNavigableMap64 decidedByIndex =
+                RoaringNavigableMap64.or(new RoaringNavigableMap64(), covered);
+        decidedByIndex.andNot(unindexed);
+
+        RoaringNavigableMap64 matched = new RoaringNavigableMap64();
+        if (!decidedByIndex.isEmpty()) {
+            Optional<GlobalIndexEvaluator.Evaluation> evaluation =
+                    evaluateWithIndexes(scalarIndexFiles, planSnapshot, prefilterMode, schema);
+            if (evaluation.isPresent()) {
+                RoaringNavigableMap64 fromIndex =
+                        RoaringNavigableMap64.and(
+                                evaluation.get().result().results(), decidedByIndex);
+                if (!FilteredRowIdReader.isExact(
+                                table.rowType(), filter, evaluation.get(), scalarIndexFiles)
+                        && !fromIndex.isEmpty()) {
+                    if (FilteredRowIdReader.shouldRefine(table, filter)) {
+                        fromIndex =
+                                new FilteredRowIdReader(
+                                                table, planSnapshot, partitionFilter, filter)
+                                        .matchingRowIds(fromIndex);
+                    } else {
+                        FilteredRowIdReader.warnCandidatesExcluded(LOG, table, filter);
+                        fromIndex = new RoaringNavigableMap64();
+                    }
+                }
+                matched.or(fromIndex);
+            } else {
+                if (prefilterMode == GlobalIndexSearchMode.FAST) {
+                    warnUnindexedFilter();
+                } else {
+                    // No scalar index could evaluate the filter: decide these rows from the data,
+                    // like rows whose filter columns have no index.
+                    unindexed.or(decidedByIndex);
+                }
+            }
+        }
+        if (!unindexed.isEmpty()) {
+            matched.or(
+                    new FilteredRowIdReader(table, planSnapshot, partitionFilter, filter)
+                            .matchingRowIds(unindexed));
+        }
+        return matched;
+    }
+
+    private Optional<GlobalIndexEvaluator.Evaluation> evaluateWithIndexes(
+            Set<IndexFileMeta> scalarIndexFiles,
+            @Nullable Snapshot planSnapshot,
+            GlobalIndexSearchMode prefilterMode,
+            DataEvolutionIndexSchema schema) {
+        Optional<DataEvolutionGlobalIndexScanner> optionalScanner =
+                DataEvolutionGlobalIndexScanner.createForScalarFilters(
+                        table,
+                        planSnapshot,
+                        partitionFilter,
+                        scalarIndexFiles,
+                        prefilterMode,
+                        schema);
+        if (!optionalScanner.isPresent()) {
+            return Optional.empty();
+        }
+        try (DataEvolutionGlobalIndexScanner scanner = optionalScanner.get()) {
+            return scanner.scanWithCoverage(filter);
+        } catch (IOException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private void warnUnindexedFilter() {
+        LOG.warn(
+                "Full-text search on table {} has a row filter {} that no scalar global index "
+                        + "can evaluate. The fast scalar prefilter excludes these rows. Build a "
+                        + "scalar index on the filtered columns or set "
+                        + "scalar-index.prefilter.search-mode to full.",
+                table.name(),
+                filter);
+    }
+
     ScoredGlobalIndexResult evalQuery(
             Map<String, List<IndexFullTextSearchSplit>> splitsByColumn,
             IndexPathFactory indexPathFactory,
             GlobalIndexFileReader indexFileReader,
-            ExecutorService executor) {
-        return evalQuery(splitsByColumn, indexPathFactory, indexFileReader, executor, null);
+            ExecutorService executor,
+            @Nullable RoaringNavigableMap64 includeRowIds) {
+        return evalQuery(
+                splitsByColumn, indexPathFactory, indexFileReader, executor, null, includeRowIds);
     }
 
     private ScoredGlobalIndexResult evalQuery(
@@ -144,14 +318,16 @@ public class DataEvolutionFullTextRead implements FullTextRead {
             IndexPathFactory indexPathFactory,
             GlobalIndexFileReader indexFileReader,
             ExecutorService executor,
-            @Nullable RoaringNavigableMap64 liveRows) {
+            @Nullable RoaringNavigableMap64 liveRows,
+            @Nullable RoaringNavigableMap64 matchedRows) {
         return evalColumnQuery(
                 textColumn.name(),
                 splitsByColumn,
                 indexPathFactory,
                 indexFileReader,
                 executor,
-                liveRows);
+                liveRows,
+                matchedRows);
     }
 
     private ScoredGlobalIndexResult evalColumnQuery(
@@ -160,7 +336,8 @@ public class DataEvolutionFullTextRead implements FullTextRead {
             IndexPathFactory indexPathFactory,
             GlobalIndexFileReader indexFileReader,
             ExecutorService executor,
-            @Nullable RoaringNavigableMap64 liveRows) {
+            @Nullable RoaringNavigableMap64 liveRows,
+            @Nullable RoaringNavigableMap64 matchedRows) {
         List<IndexFullTextSearchSplit> columnSplits = splitsByColumn.get(column);
         if (columnSplits == null || columnSplits.isEmpty()) {
             return ScoredGlobalIndexResult.createEmpty();
@@ -183,7 +360,7 @@ public class DataEvolutionFullTextRead implements FullTextRead {
                             split.fullTextIndexFiles(),
                             indexFileReader,
                             executor,
-                            includeRowIds(split, liveRows)));
+                            includeRowIds(split, liveRows, matchedRows)));
         }
 
         CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
@@ -201,13 +378,18 @@ public class DataEvolutionFullTextRead implements FullTextRead {
 
     @Nullable
     private static RoaringNavigableMap64 includeRowIds(
-            IndexFullTextSearchSplit split, @Nullable RoaringNavigableMap64 liveRows) {
+            IndexFullTextSearchSplit split,
+            @Nullable RoaringNavigableMap64 liveRows,
+            @Nullable RoaringNavigableMap64 matchedRows) {
         RoaringNavigableMap64 include = new RoaringNavigableMap64();
         for (Range range : split.searchRowRanges()) {
             include.addRange(range);
         }
         if (liveRows != null) {
             include.and(liveRows);
+        }
+        if (matchedRows != null) {
+            include.and(matchedRows);
         }
         long physicalRowCount = split.rowRangeEnd() - split.rowRangeStart() + 1;
         return include.getLongCardinality() == physicalRowCount ? null : include;
@@ -222,14 +404,15 @@ public class DataEvolutionFullTextRead implements FullTextRead {
         String indexType = file.indexType();
         GlobalIndexMeta meta = checkNotNull(file.globalIndexMeta());
         if (meta.extraFieldIds() != null) {
-            return GlobalIndexerFactoryUtils.load(indexType)
-                    .create(
-                            meta.getIndexField(table.rowType()),
-                            meta.getExtraFields(table.rowType()),
-                            table.coreOptions().toConfiguration());
+            return GlobalIndexer.create(
+                    indexType,
+                    meta.getIndexedFields(table.rowType()),
+                    table.coreOptions().toConfiguration());
         }
-        return GlobalIndexerFactoryUtils.load(indexType)
-                .create(textColumn, table.coreOptions().toConfiguration());
+        return GlobalIndexer.create(
+                indexType,
+                Collections.singletonList(textColumn),
+                table.coreOptions().toConfiguration());
     }
 
     private CompletableFuture<Optional<ScoredGlobalIndexResult>> eval(
@@ -258,20 +441,16 @@ public class DataEvolutionFullTextRead implements FullTextRead {
                         indexFileReader,
                         indexIOMetaList,
                         rowRangeEnd - rowRangeStart + 1,
+                        null,
                         executor);
+        // Each split returns its own top-k; the union's top-k after merge equals the global
+        // top-k, and the native engine scores compound queries per document, so there is no
+        // need to request every candidate of the range.
         FullTextSearch fullTextSearch =
-                new FullTextSearch(
-                                textColumn.name(),
-                                query,
-                                candidateLimit(rowRangeStart, rowRangeEnd))
+                new FullTextSearch(textColumn.name(), query, limit)
                         .withIncludeRowIds(includeRowIds);
         return new OffsetGlobalIndexReader(reader, rowRangeStart, rowRangeEnd)
                 .visitFullTextSearch(fullTextSearch)
                 .whenComplete((r, t) -> IOUtils.closeQuietly(reader));
-    }
-
-    private static int candidateLimit(long rowRangeStart, long rowRangeEnd) {
-        long size = rowRangeEnd - rowRangeStart + 1;
-        return size > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) size;
     }
 }

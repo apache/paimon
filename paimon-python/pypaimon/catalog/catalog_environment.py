@@ -39,12 +39,16 @@ class CatalogEnvironment:
             identifier: Optional[Identifier] = None,
             uuid: Optional[str] = None,
             catalog_loader: Optional[CatalogLoader] = None,
-            supports_version_management: bool = False
+            supports_version_management: bool = False,
+            rest_table_response: Optional[str] = None,
+            catalog_context: Optional[CatalogContext] = None
     ):
         self.identifier = identifier
         self.uuid = uuid
         self.catalog_loader = catalog_loader
         self.supports_version_management = supports_version_management
+        self.rest_table_response = rest_table_response
+        self._catalog_context = catalog_context
 
     def snapshot_commit(self, snapshot_manager) -> Optional[SnapshotCommit]:
         """
@@ -80,7 +84,7 @@ class CatalogEnvironment:
         if self.catalog_loader is not None and self.supports_version_management:
             from pypaimon.catalog.table_rollback import TableRollback
             catalog = self.catalog_loader.load()
-            return TableRollback(catalog, self.identifier)
+            return TableRollback(catalog, self.identifier, self.uuid)
         return None
 
     def snapshot_loader(self) -> Optional[SnapshotLoader]:
@@ -94,10 +98,15 @@ class CatalogEnvironment:
         return None
 
     def catalog_context(self) -> Optional[CatalogContext]:
+        if self._catalog_context is not None:
+            return self._catalog_context
         if self.catalog_loader is None:
             return None
         context = getattr(self.catalog_loader, "context", None)
         return context() if callable(context) else None
+
+    def blob_index_cache(self):
+        return getattr(self.catalog_context(), "blob_index_cache", None)
 
     def dependency_read_context(self) -> Optional[CatalogContext]:
         context = self.catalog_context()
@@ -106,8 +115,13 @@ class CatalogEnvironment:
 
         from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
 
+        # External REST tables intentionally have no snapshot loader, and a directly
+        # constructed RESTCatalog may omit `metastore=rest` from CatalogContext.
+        # For those cases, the resolved GetTable response is the remaining
+        # provenance proving that dependency reads must still use the REST transport.
         rest_catalog = (
             isinstance(self.catalog_loader, RESTCatalogLoader)
+            or self.rest_table_response is not None
             or context.options.get(CatalogOptions.METASTORE) == "rest"
         )
         if not rest_catalog:
@@ -121,12 +135,7 @@ class CatalogEnvironment:
         dependency_options.to_map()[self._READ_VIA_OPTION] = RESTUtil.encode_string(
             JSON.to_json(self.identifier, separators=(",", ":"))
         )
-        return CatalogContext.create(
-            dependency_options,
-            context.hadoop_conf,
-            context.prefer_io_loader,
-            context.fallback_io_loader,
-        )
+        return context.with_options(dependency_options)
 
     def copy(self, identifier: Identifier) -> 'CatalogEnvironment':
         """
@@ -140,9 +149,11 @@ class CatalogEnvironment:
         """
         return CatalogEnvironment(
             identifier=identifier,
-            uuid=self.uuid,
+            uuid=self.uuid if identifier == self.identifier else None,
             catalog_loader=self.catalog_loader,
-            supports_version_management=self.supports_version_management
+            supports_version_management=self.supports_version_management,
+            rest_table_response=getattr(self, 'rest_table_response', None),
+            catalog_context=self._catalog_context
         )
 
     @staticmethod

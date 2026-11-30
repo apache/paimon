@@ -15,15 +15,15 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pyarrow as pa
 
-from pypaimon.read.reader.concat_batch_reader import (
-    DataEvolutionMergeReader,
-    MergeAllBatchReader,
-)
+from pypaimon.execution.python.read.reader.concat_batch_reader import (DataEvolutionMergeReader, MergeAllBatchReader)
 from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
 
 
@@ -40,6 +40,70 @@ class _BatchReader(RecordBatchReader):
 
 
 class ConcatBatchReaderTest(unittest.TestCase):
+
+    def test_merge_all_resolves_blob_refs_and_keeps_row_payloads(self):
+        from pypaimon.common.options import Options
+        from pypaimon.common.options.core_options import CoreOptions
+        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.read.reader.blob_descriptor_convert_reader import (
+            BlobDataBatchReader,
+            BlobInlineConvertReader,
+        )
+        from pypaimon.table.row.blob import BlobDescriptor
+
+        with tempfile.TemporaryDirectory() as root:
+            # Both representations can have the same descriptor-shaped bytes.
+            payload = BlobDescriptor(str(Path(root) / 'must-not-read'), 0, 1).serialize()
+            source = Path(root) / 'source'
+            source.write_bytes(payload)
+            reference = BlobDescriptor(str(source), 0, len(payload)).serialize()
+            table = SimpleNamespace(
+                options=CoreOptions(Options({'blob-descriptor-field': 'payload'})),
+                file_io=LocalFileIO.create(),
+                catalog_environment=SimpleNamespace(catalog_loader=None))
+            schema = pa.schema([pa.field(
+                'payload', pa.large_binary(), metadata={b'description': b'keep'})])
+            for reverse in (False, True):
+                with self.subTest(reverse=reverse):
+                    refs = _BatchReader([pa.RecordBatch.from_arrays(
+                        [pa.array([reference], type=pa.large_binary())], schema=schema)])
+                    data = BlobDataBatchReader(_BatchReader([pa.RecordBatch.from_arrays(
+                        [pa.array([payload, None], type=pa.large_binary())], schema=schema)]), {'payload'})
+                    sources = [data, refs] if reverse else [refs, data]
+                    merged = MergeAllBatchReader(
+                        [lambda reader=reader: reader for reader in sources], batch_size=3)
+                    reader = BlobInlineConvertReader(merged, table)
+                    values = []
+                    sizes = []
+                    try:
+                        while True:
+                            batch = reader.read_arrow_batch()
+                            if batch is None:
+                                break
+                            values.extend(batch.column(0).to_pylist())
+                            sizes.append(batch.num_rows)
+                            metadata = batch.schema.field(0).metadata or {}
+                            self.assertNotIn(b'paimon.row-sidecar.blob-data', metadata)
+                            if batch.num_rows == 2:
+                                self.assertEqual(metadata, {b'description': b'keep'})
+                    finally:
+                        reader.close()
+                    self.assertEqual(values, [payload, None, payload] if reverse else [payload, payload, None])
+                    self.assertEqual(sizes, [2, 1] if reverse else [1, 2])
+
+    def test_merge_all_zero_column_batches_keep_row_counts(self):
+        batches = [pa.record_batch([pa.array(range(size))], names=['id']).select([])
+                   for size in (1, 2, 2)]
+        reader = MergeAllBatchReader(
+            [lambda batch=batch: _BatchReader([batch]) for batch in batches], batch_size=2)
+        actual = []
+        while True:
+            batch = reader.read_arrow_batch()
+            if batch is None:
+                break
+            self.assertEqual(batch.num_columns, 0)
+            actual.append(batch.num_rows)
+        self.assertEqual(actual, [2, 2, 1])
 
     def test_merge_all_coalesces_small_batches(self):
         batches = [
@@ -71,7 +135,7 @@ class ConcatBatchReaderTest(unittest.TestCase):
         )
 
         with patch(
-                "pypaimon.read.reader.concat_batch_reader._MAX_ARROW_OFFSET",
+                "pypaimon.execution.python.read.reader.concat_batch_reader._MAX_ARROW_OFFSET",
                 4):
             actual = []
             while True:
@@ -129,7 +193,7 @@ class ConcatBatchReaderTest(unittest.TestCase):
                     batch_size=2,
                 )
                 with patch(
-                        "pypaimon.read.reader.concat_batch_reader."
+                        "pypaimon.execution.python.read.reader.concat_batch_reader."
                         "_MAX_ARROW_OFFSET",
                         3):
                     sizes = []
@@ -174,6 +238,27 @@ class ConcatBatchReaderTest(unittest.TestCase):
 
         self.assertEqual(batch_sizes, [1024] * 9 + [784])
         self.assertEqual(values, list(range(row_count)))
+
+    def test_merge_reader_skips_empty_batches_before_later_rows(self):
+        empty = pa.record_batch([pa.array([], type=pa.int64())], names=['left'])
+        left = _BatchReader([
+            empty,
+            pa.record_batch([pa.array([1])], names=['left']),
+            empty,
+            pa.record_batch([pa.array([2])], names=['left']),
+        ])
+        right = _BatchReader([
+            pa.record_batch([pa.array([10, 20])], names=['right']),
+        ])
+        reader = DataEvolutionMergeReader(
+            row_offsets=[0, 1],
+            field_offsets=[0, 0],
+            readers=[left, right],
+            schema=pa.schema([('left', pa.int64()), ('right', pa.int64())]),
+        )
+        self.assertEqual({'left': [1], 'right': [10]}, reader.read_arrow_batch().to_pydict())
+        self.assertEqual({'left': [2], 'right': [20]}, reader.read_arrow_batch().to_pydict())
+        self.assertIsNone(reader.read_arrow_batch())
 
     def test_merge_reader_does_not_join_buffered_remainders(self):
         left = _BatchReader([

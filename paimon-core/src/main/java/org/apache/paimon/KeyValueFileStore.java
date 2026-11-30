@@ -120,6 +120,10 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
                 schemaManager,
                 schema,
                 valueType,
+                dataSchema ->
+                        KeyValue.createKeyValueFields(
+                                keyValueFieldsExtractor.keyFields(dataSchema),
+                                keyValueFieldsExtractor.valueFields(dataSchema)),
                 FileFormatDiscover.of(options),
                 pathFactory(),
                 options);
@@ -184,10 +188,7 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
             dvMaintainerFactory = BucketedDvMaintainer.factory(newIndexFileHandler());
         }
         BucketedPrimaryKeyIndexMaintainer.Factory primaryKeyIndexMaintainerFactory = null;
-        if (writeOptions.primaryKeyVectorIndexEnabled()
-                || writeOptions.primaryKeyFullTextIndexEnabled()
-                || !writeOptions.primaryKeyBTreeIndexColumns().isEmpty()
-                || !writeOptions.primaryKeyBitmapIndexColumns().isEmpty()) {
+        if (writeOptions.primaryKeyIndexEnabled()) {
             primaryKeyIndexMaintainerFactory =
                     BucketedPrimaryKeyIndexMaintainer.Factory.create(
                             newIndexFileHandler(), newReaderFactoryBuilder(), schema);
@@ -221,7 +222,7 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
         BucketSelectConverter bucketSelectConverter =
                 new BucketSelectConverter(
                         bucketMode(),
-                        options.bucketFunctionType(),
+                        options,
                         schema.logicalRowType(),
                         partitionType,
                         schema.logicalBucketKeyType());
@@ -238,7 +239,9 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
                 options.deletionVectorsEnabled(),
                 options.mergeEngine(),
                 options.changelogProducer(),
-                options.fileIndexReadEnabled() && options.deletionVectorsEnabled());
+                options.fileIndexReadEnabled() && options.deletionVectorsEnabled(),
+                options.fileIndexReadIgnoreUnknownType(),
+                tableName);
     }
 
     @Override

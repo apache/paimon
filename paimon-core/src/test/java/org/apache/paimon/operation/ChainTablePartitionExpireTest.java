@@ -30,14 +30,19 @@ import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.partition.PartitionUpdateTimeExpireStrategy;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.CatalogEnvironment;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.PartitionModification;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.TableCommitImpl;
@@ -636,13 +641,191 @@ public class ChainTablePartitionExpireTest {
                 .isEqualTo(2L);
     }
 
+    @Test
+    public void testRollbackRejectedWhenBatchDroppingBaselinesOfDelta() throws Exception {
+        Path tablePath = tablePath("rollback_reject_batch_baseline");
+        createChainTable(tablePath, true);
+
+        FileStoreTable snapshotTable = loadTable(tablePath).switchToBranch("snapshot");
+        FileStoreTable deltaTable = loadTable(tablePath).switchToBranch("delta");
+
+        writeGrouped(snapshotTable, "US", "20250101", "v1"); // snapshot #1, unrelated group
+        writeGrouped(snapshotTable, "CN", "20250201", "v2"); // snapshot #2, CN baseline
+        writeGrouped(snapshotTable, "CN", "20250301", "v3"); // snapshot #3, CN baseline
+        // a delta partition anchored on CN/20250301
+        writeGrouped(deltaTable, "CN", "20250315", "v4");
+
+        // Rolling back to snapshot #1 drops CN/20250201 and CN/20250301 in ONE pure-delete
+        // commit. Validating CN/20250301 against the PRE-commit partition list wrongly
+        // accepts it: CN/20250201 (dropped by the same commit) still counts as its
+        // predecessor, and after the commit the delta has no baseline at all.
+        FileStoreTable snapshotBranch = loadTable(tablePath).switchToBranch("snapshot");
+        Snapshot target = snapshotBranch.snapshotManager().snapshot(1);
+        String protectionTag = "rollback-to-as-latest-" + target.id() + "-" + UUID.randomUUID();
+        snapshotBranch
+                .tagManager()
+                .createTag(target, protectionTag, null, Collections.emptyList(), false);
+        try (TableCommitImpl commit = snapshotBranch.newCommit(commitUser)) {
+            assertThatThrownBy(
+                            () ->
+                                    commit.rollbackToAsLatest(
+                                            snapshotBranch.tagManager().getOrThrow(protectionTag)))
+                    .hasMessageContaining("Snapshot partition cannot be dropped");
+        }
+        // The dangerous rollback was aborted, so the latest snapshot is unchanged.
+        assertThat(
+                        loadTable(tablePath)
+                                .switchToBranch("snapshot")
+                                .snapshotManager()
+                                .latestSnapshotId())
+                .isEqualTo(3L);
+    }
+
+    @Test
+    public void testRollbackAllowedWhenPartitionOnlyPartiallyDeleted() throws Exception {
+        Path tablePath = tablePath("rollback_partial_partition");
+        createChainTable(tablePath, true);
+
+        FileStoreTable snapshotTable = loadTable(tablePath).switchToBranch("snapshot");
+        FileStoreTable deltaTable = loadTable(tablePath).switchToBranch("delta");
+
+        writeGrouped(snapshotTable, "US", "20250101", "v1"); // snapshot #1
+        writeGrouped(snapshotTable, "CN", "20250201", "v2"); // snapshot #2, first file
+        writeGrouped(snapshotTable, "CN", "20250201", "v3"); // snapshot #3, second file
+        writeGrouped(snapshotTable, "CN", "20250301", "v4"); // snapshot #4
+        // a delta partition anchored on CN/20250301
+        writeGrouped(deltaTable, "CN", "20250315", "v5");
+
+        // Rolling back to snapshot #2 deletes the second CN/20250201 file (the partition
+        // itself survives with its first file) and fully drops CN/20250301. The surviving
+        // CN/20250201 must still count as the baseline of CN/20250315, so the rollback is
+        // safe and must not be vetoed.
+        FileStoreTable snapshotBranch = loadTable(tablePath).switchToBranch("snapshot");
+        Snapshot target = snapshotBranch.snapshotManager().snapshot(2);
+        String protectionTag = "rollback-to-as-latest-" + target.id() + "-" + UUID.randomUUID();
+        snapshotBranch
+                .tagManager()
+                .createTag(target, protectionTag, null, Collections.emptyList(), false);
+        try (TableCommitImpl commit = snapshotBranch.newCommit(commitUser)) {
+            commit.rollbackToAsLatest(snapshotBranch.tagManager().getOrThrow(protectionTag));
+        }
+        assertThat(
+                        loadTable(tablePath)
+                                .switchToBranch("snapshot")
+                                .snapshotManager()
+                                .latestSnapshotId())
+                .isEqualTo(5L);
+        assertThat(listGroupedPartitions(loadTable(tablePath).switchToBranch("snapshot")))
+                .containsExactly("CN|20250201", "US|20250101");
+    }
+
+    @Test
+    public void testDropDeltaPartitionKeepsSnapshotBranch() throws Exception {
+        Path tablePath = tablePath("drop_delta_keeps_snapshot");
+        createChainTable(tablePath, false);
+        FileStoreTable snapshotTable = physicalBranch(tablePath, "snapshot");
+        FileStoreTable deltaTable = physicalBranch(tablePath, "delta");
+
+        write(snapshotTable, "20250101", "snap-1");
+        write(snapshotTable, "20250103", "snap-3");
+        write(deltaTable, "20250101", "delta-1");
+        write(deltaTable, "20250102", "delta-2");
+
+        deltaTable = physicalBranch(tablePath, "delta");
+        try (BatchTableCommit commit = deltaTable.newBatchWriteBuilder().newCommit()) {
+            commit.truncatePartitions(
+                    Arrays.asList(
+                            Collections.singletonMap("dt", "20250101"),
+                            Collections.singletonMap("dt", "20250102")));
+        }
+
+        deltaTable = physicalBranch(tablePath, "delta");
+        snapshotTable = physicalBranch(tablePath, "snapshot");
+        assertThat(deltaTable.snapshotManager().latestSnapshot().operation())
+                .isEqualTo(Snapshot.Operation.TRUNCATE);
+        assertThat(listPartitions(deltaTable)).isEmpty();
+        assertThat(listPartitions(snapshotTable)).containsExactly("20250101", "20250103");
+    }
+
+    @Test
+    public void testOverwriteDeltaPartitionDropsSnapshotBaseline() throws Exception {
+        Path tablePath = tablePath("overwrite_delta_drops_snapshot");
+        createChainTable(tablePath, false);
+        FileStoreTable snapshotTable = physicalBranch(tablePath, "snapshot");
+        FileStoreTable deltaTable = physicalBranch(tablePath, "delta");
+
+        write(snapshotTable, "20250101", "snap-1");
+        write(snapshotTable, "20250103", "snap-3");
+        write(deltaTable, "20250102", "delta-2");
+
+        deltaTable = physicalBranch(tablePath, "delta");
+        BatchWriteBuilder builder =
+                deltaTable
+                        .newBatchWriteBuilder()
+                        .withOverwrite(Collections.singletonMap("dt", "20250103"));
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            write.write(
+                    GenericRow.of(
+                            BinaryString.fromString("20250103"),
+                            BinaryString.fromString("new"),
+                            BinaryString.fromString("new")));
+            commit.commit(write.prepareCommit());
+        }
+
+        deltaTable = physicalBranch(tablePath, "delta");
+        snapshotTable = physicalBranch(tablePath, "snapshot");
+        assertThat(deltaTable.snapshotManager().latestSnapshot().commitKind())
+                .isEqualTo(Snapshot.CommitKind.OVERWRITE);
+        assertThat(deltaTable.snapshotManager().latestSnapshot().operation())
+                .isNotEqualTo(Snapshot.Operation.TRUNCATE);
+        assertThat(listPartitions(deltaTable)).containsExactly("20250102", "20250103");
+        assertThat(listPartitions(snapshotTable)).containsExactly("20250101");
+    }
+
+    @Test
+    public void testTruncateThenOverwriteOnSameCommitDropsSnapshotBaseline() throws Exception {
+        Path tablePath = tablePath("truncate_then_overwrite_same_commit");
+        createChainTable(tablePath, false);
+        FileStoreTable snapshotTable = physicalBranch(tablePath, "snapshot");
+        FileStoreTable deltaTable = physicalBranch(tablePath, "delta");
+
+        write(snapshotTable, "20250102", "snap-2");
+        write(snapshotTable, "20250103", "snap-3");
+        write(deltaTable, "20250102", "delta-2");
+
+        deltaTable = physicalBranch(tablePath, "delta");
+        BatchWriteBuilder builder =
+                deltaTable
+                        .newBatchWriteBuilder()
+                        .withOverwrite(Collections.singletonMap("dt", "20250103"));
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            commit.truncatePartitions(
+                    Collections.singletonList(Collections.singletonMap("dt", "20250102")));
+            write.write(
+                    GenericRow.of(
+                            BinaryString.fromString("20250103"),
+                            BinaryString.fromString("new"),
+                            BinaryString.fromString("new")));
+            commit.commit(write.prepareCommit());
+        }
+
+        deltaTable = physicalBranch(tablePath, "delta");
+        snapshotTable = physicalBranch(tablePath, "snapshot");
+        assertThat(deltaTable.snapshotManager().latestSnapshot().operation())
+                .isNotEqualTo(Snapshot.Operation.TRUNCATE);
+        assertThat(listPartitions(deltaTable)).containsExactly("20250103");
+        assertThat(listPartitions(snapshotTable)).containsExactly("20250102");
+    }
+
     private Path tablePath(String tableName) {
         return new Path(tempDir.toUri().toString(), tableName);
     }
 
     private void createChainTable(Path tablePath, boolean withGroupPartition) throws Exception {
         LocalFileIO fileIO = LocalFileIO.create();
-        SchemaManager schemaManager = new SchemaManager(fileIO, tablePath);
+        SchemaManager schemaManager = new FileSystemSchemaManager(fileIO, tablePath);
 
         Map<String, String> options = new HashMap<>();
         options.put(CoreOptions.BUCKET.key(), "1");
@@ -700,8 +883,18 @@ public class ChainTablePartitionExpireTest {
             chainTableOptions.add(SchemaChange.setOption("chain-table.chain-partition-keys", "dt"));
         }
         schemaManager.commitChanges(chainTableOptions);
-        new SchemaManager(fileIO, tablePath, "snapshot").commitChanges(chainTableOptions);
-        new SchemaManager(fileIO, tablePath, "delta").commitChanges(chainTableOptions);
+        new FileSystemSchemaManager(fileIO, tablePath, "snapshot").commitChanges(chainTableOptions);
+        new FileSystemSchemaManager(fileIO, tablePath, "delta").commitChanges(chainTableOptions);
+    }
+
+    /** Branch table without chain fallback, matching {@code table$branch_name}. */
+    private FileStoreTable physicalBranch(Path tablePath, String branch) {
+        FileStoreTable branchTable = loadTable(tablePath).switchToBranch(branch);
+        if (branchTable instanceof FallbackReadFileStoreTable) {
+            branchTable = ((FallbackReadFileStoreTable) branchTable).wrapped();
+        }
+        assertThat(branchTable.coreOptions().branch()).isEqualTo(branch);
+        return branchTable;
     }
 
     private FileStoreTable loadTable(Path tablePath) {
@@ -709,7 +902,8 @@ public class ChainTablePartitionExpireTest {
         Options options = new Options();
         options.set(CoreOptions.PATH, tablePath.toString());
         String branchName = CoreOptions.branch(options.toMap());
-        TableSchema tableSchema = new SchemaManager(fileIO, tablePath, branchName).latest().get();
+        TableSchema tableSchema =
+                new FileSystemSchemaManager(fileIO, tablePath, branchName).latest().get();
         return FileStoreTableFactory.create(
                 fileIO, tablePath, tableSchema, CatalogEnvironment.empty());
     }
@@ -809,6 +1003,16 @@ public class ChainTablePartitionExpireTest {
                 throws Catalog.TableNotExistException {
             for (Map<String, String> partition : partitions) {
                 droppedPartitions.add(new HashMap<>(partition));
+                // Model the Hive metastore's cleanup of the corresponding marker.
+                Map<String, String> donePartition = new HashMap<>(partition);
+                String lastKey = null;
+                for (String key : partition.keySet()) {
+                    lastKey = key;
+                }
+                if (lastKey != null) {
+                    donePartition.put(lastKey, partition.get(lastKey) + ".done");
+                    droppedPartitions.add(donePartition);
+                }
             }
         }
 

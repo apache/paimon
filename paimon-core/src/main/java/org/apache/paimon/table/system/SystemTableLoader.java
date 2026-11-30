@@ -33,6 +33,7 @@ import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
@@ -56,6 +57,7 @@ import static org.apache.paimon.table.system.ManifestsTable.MANIFESTS;
 import static org.apache.paimon.table.system.OptionsTable.OPTIONS;
 import static org.apache.paimon.table.system.PartitionsTable.PARTITIONS;
 import static org.apache.paimon.table.system.ReadOptimizedTable.READ_OPTIMIZED;
+import static org.apache.paimon.table.system.RowRangesTable.ROW_RANGES;
 import static org.apache.paimon.table.system.RowTrackingTable.ROW_TRACKING;
 import static org.apache.paimon.table.system.SchemasTable.SCHEMAS;
 import static org.apache.paimon.table.system.SnapshotsTable.SNAPSHOTS;
@@ -86,6 +88,7 @@ public class SystemTableLoader {
                     .put(STATISTICS, StatisticTable::new)
                     .put(BINLOG, BinlogTable::new)
                     .put(TABLE_INDEXES, TableIndexesTable::new)
+                    .put(ROW_RANGES, RowRangesTable::new)
                     .put(ROW_TRACKING, RowTrackingTable::new)
                     .build();
 
@@ -94,9 +97,25 @@ public class SystemTableLoader {
     public static final List<String> GLOBAL_SYSTEM_TABLES =
             Arrays.asList(ALL_TABLES, ALL_PARTITIONS, ALL_TABLE_OPTIONS, CATALOG_OPTIONS);
 
+    /**
+     * System tables built from raw metadata -- file names, row counts, per-column min/max and
+     * distinct/null counts -- none of which a column mask covers.
+     */
+    private static final List<String> PHYSICAL_METADATA_TABLES =
+            Arrays.asList(FILES, FILE_KEY_RANGES, ROW_RANGES, BINLOG, STATISTICS);
+
     @Nullable
     public static Table load(String type, FileStoreTable dataTable) {
-        return Optional.ofNullable(SYSTEM_TABLE_LOADERS.get(type.toLowerCase()))
+        String name = type.toLowerCase(Locale.ROOT);
+        if (PHYSICAL_METADATA_TABLES.contains(name) && dataTable.coreOptions().queryAuthEnabled()) {
+            throw new UnsupportedOperationException(
+                    String.format(
+                            "System table '%s' is not supported on a query-auth table: it reports "
+                                    + "raw file statistics, which column masking cannot be applied "
+                                    + "to.",
+                            name));
+        }
+        return Optional.ofNullable(SYSTEM_TABLE_LOADERS.get(name))
                 .map(f -> f.apply(dataTable))
                 .orElse(null);
     }

@@ -18,7 +18,9 @@
 
 package org.apache.paimon.manifest;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.format.SimpleColStats;
 import org.apache.paimon.format.SimpleStatsCollector;
 import org.apache.paimon.format.avro.AvroBlockWriter;
@@ -29,9 +31,10 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.io.RollingFileWriter;
 import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.stats.SimpleStatsConverter;
 import org.apache.paimon.types.RowType;
-import org.apache.paimon.utils.IOUtils;
+import org.apache.paimon.utils.ExceptionUtils;
 import org.apache.paimon.utils.ObjectSerializer;
 import org.apache.paimon.utils.PathFactory;
 
@@ -41,9 +44,12 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+
+import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
 /**
  * Avro writer for manifest entries.
@@ -54,6 +60,8 @@ import java.util.Map;
  */
 public final class ManifestAvroWriter implements AutoCloseable {
 
+    private static final int MAX_BUFFERED_ENCODED_PARTITIONS = 8_192;
+
     private final FileIO fileIO;
     private final SchemaManager schemaManager;
     private final RowType partitionType;
@@ -62,6 +70,7 @@ public final class ManifestAvroWriter implements AutoCloseable {
     private final String compression;
     private final PathFactory pathFactory;
     private final long targetFileSize;
+    private final CoreOptions options;
 
     private final List<ManifestFileMeta> results = new ArrayList<>();
     private final List<Path> completedPaths = new ArrayList<>();
@@ -77,7 +86,8 @@ public final class ManifestAvroWriter implements AutoCloseable {
             ObjectSerializer<ManifestEntry> serializer,
             String compression,
             PathFactory pathFactory,
-            long targetFileSize) {
+            long targetFileSize,
+            CoreOptions options) {
         this.fileIO = fileIO;
         this.schemaManager = schemaManager;
         this.partitionType = partitionType;
@@ -86,6 +96,7 @@ public final class ManifestAvroWriter implements AutoCloseable {
         this.compression = compression;
         this.pathFactory = pathFactory;
         this.targetFileSize = targetFileSize;
+        this.options = options;
     }
 
     public void write(ManifestEntry entry) throws IOException {
@@ -93,14 +104,19 @@ public final class ManifestAvroWriter implements AutoCloseable {
             currentWriter().write(entry);
             afterWrite(1, false);
         } catch (IOException | RuntimeException | Error failure) {
-            abort();
+            abort(failure);
             throw failure;
         }
     }
 
     public void write(Iterable<? extends ManifestEntry> entries) throws IOException {
-        for (ManifestEntry entry : entries) {
-            write(entry);
+        try {
+            for (ManifestEntry entry : entries) {
+                write(entry);
+            }
+        } catch (IOException | RuntimeException | Error failure) {
+            abort(failure);
+            throw failure;
         }
     }
 
@@ -109,12 +125,24 @@ public final class ManifestAvroWriter implements AutoCloseable {
             currentWriter().writeEncoded(encodedRecord, metadata);
             afterWrite(1, false);
         } catch (IOException | RuntimeException | Error failure) {
-            abort();
+            abort(failure);
             throw failure;
         }
     }
 
-    public void writeEncodedBlock(AvroRawBlock block, EncodedBlock metadata) throws IOException {
+    /** Writes an already decoded manifest row while collecting its projected metadata. */
+    public void writeRow(InternalRow row, EncodedEntry metadata) throws IOException {
+        try {
+            currentWriter().writeRow(row, metadata);
+            afterWrite(1, false);
+        } catch (IOException | RuntimeException | Error failure) {
+            abort(failure);
+            throw failure;
+        }
+    }
+
+    public void writeEncodedBlock(AvroRawBlock block, EncodedBlockMeta metadata)
+            throws IOException {
         if (metadata.addedFiles < 0 || metadata.deletedFiles < 0) {
             throw new IllegalArgumentException(
                     String.format(
@@ -132,7 +160,39 @@ public final class ManifestAvroWriter implements AutoCloseable {
             currentWriter().writeEncodedBlock(block, metadata);
             afterWrite(metadataRecordCount, true);
         } catch (IOException | RuntimeException | Error failure) {
-            abort();
+            abort(failure);
+            throw failure;
+        }
+    }
+
+    /** Copies all raw blocks from one manifest and reuses its aggregate metadata. */
+    public void writeEncodedManifest(ManifestAvroReader reader, ManifestFileMeta metadata)
+            throws IOException {
+        if (!reader.rawBlockCopySupported()) {
+            throw new IllegalArgumentException(
+                    "Manifest schema is incompatible with raw block copying.");
+        }
+        try {
+            FileWriter fileWriter = currentWriter();
+            long copiedRecords = 0;
+            while (reader.hasNext()) {
+                ManifestAvroReader.RawBlock block = reader.next();
+                fileWriter.ensureOpen();
+                fileWriter.writer.addEncodedBlock(block.encodedBlock());
+                copiedRecords = Math.addExact(copiedRecords, block.recordCount());
+            }
+            long metadataRecords =
+                    Math.addExact(metadata.numAddedFiles(), metadata.numDeletedFiles());
+            if (copiedRecords != metadataRecords) {
+                throw new IllegalArgumentException(
+                        String.format(
+                                "Manifest record count mismatch: metadata %s, blocks %s.",
+                                metadataRecords, copiedRecords));
+            }
+            fileWriter.collectStats(metadata);
+            afterWrite(copiedRecords, true);
+        } catch (IOException | RuntimeException | Error failure) {
+            abort(failure);
             throw failure;
         }
     }
@@ -163,6 +223,9 @@ public final class ManifestAvroWriter implements AutoCloseable {
         currentWriter.close();
         ManifestFileMeta result = currentWriter.result();
         completedPaths.add(currentWriter.path);
+        if (currentWriter.sidecarCreated) {
+            completedPaths.add(ManifestSidecar.path(currentWriter.path));
+        }
         results.add(result);
         currentWriter = null;
     }
@@ -180,14 +243,44 @@ public final class ManifestAvroWriter implements AutoCloseable {
     }
 
     public void abort() {
+        Throwable cleanupFailure = abortCollecting(null);
+        if (cleanupFailure != null) {
+            ExceptionUtils.rethrow(cleanupFailure);
+        }
+    }
+
+    /** Aborts this writer and adds cleanup failures as suppressed exceptions. */
+    public void abort(Throwable primaryFailure) {
+        abortCollecting(checkNotNull(primaryFailure));
+    }
+
+    private Throwable abortCollecting(@Nullable Throwable primaryFailure) {
         if (currentWriter != null) {
-            currentWriter.abort();
+            primaryFailure = currentWriter.abortCollecting(primaryFailure, true);
         }
         for (Path path : completedPaths) {
-            fileIO.deleteQuietly(path);
+            try {
+                fileIO.deleteQuietly(path);
+            } catch (Throwable cleanupFailure) {
+                primaryFailure = ExceptionUtils.firstOrSuppressed(cleanupFailure, primaryFailure);
+            }
         }
         completedPaths.clear();
         results.clear();
+        return primaryFailure;
+    }
+
+    private static Throwable closeCollecting(
+            @Nullable AutoCloseable closeable, @Nullable Throwable primaryFailure) {
+        if (closeable == null) {
+            return primaryFailure;
+        }
+        try {
+            closeable.close();
+        } catch (Throwable cleanupFailure) {
+            primaryFailure = ExceptionUtils.firstOrSuppressed(cleanupFailure, primaryFailure);
+        }
+        return primaryFailure;
     }
 
     @Override
@@ -198,7 +291,7 @@ public final class ManifestAvroWriter implements AutoCloseable {
         try {
             closeCurrentWriter();
         } catch (IOException | RuntimeException | Error failure) {
-            abort();
+            abort(failure);
             throw failure;
         } finally {
             closed = true;
@@ -211,8 +304,10 @@ public final class ManifestAvroWriter implements AutoCloseable {
         private byte kind;
         private BinaryRow partition;
         private int bucket;
+        private int totalBuckets;
         private int level;
         private long schemaId;
+        private boolean hasRowId;
         private long firstRowId;
         private long rowCount;
 
@@ -220,6 +315,7 @@ public final class ManifestAvroWriter implements AutoCloseable {
                 byte kind,
                 BinaryRow partition,
                 int bucket,
+                int totalBuckets,
                 int level,
                 long schemaId,
                 long firstRowId,
@@ -227,58 +323,74 @@ public final class ManifestAvroWriter implements AutoCloseable {
             this.kind = kind;
             this.partition = partition;
             this.bucket = bucket;
+            this.totalBuckets = totalBuckets;
             this.level = level;
             this.schemaId = schemaId;
+            this.hasRowId = true;
             this.firstRowId = firstRowId;
+            this.rowCount = rowCount;
+            return this;
+        }
+
+        public EncodedEntry replace(
+                byte kind,
+                BinaryRow partition,
+                int bucket,
+                int totalBuckets,
+                int level,
+                long schemaId,
+                long rowCount) {
+            this.kind = kind;
+            this.partition = partition;
+            this.bucket = bucket;
+            this.totalBuckets = totalBuckets;
+            this.level = level;
+            this.schemaId = schemaId;
+            this.hasRowId = false;
+            this.firstRowId = 0;
             this.rowCount = rowCount;
             return this;
         }
     }
 
     /** Aggregate statistics for an encoded Avro block copied without decompression. */
-    public static final class EncodedBlock {
+    public static final class EncodedBlockMeta {
 
         private final long addedFiles;
         private final long deletedFiles;
         private final long schemaId;
         private final int minBucket;
         private final int maxBucket;
+        private final @Nullable Integer totalBuckets;
         private final int minLevel;
         private final int maxLevel;
         private final long minRowId;
         private final long maxRowId;
-        private final @Nullable BinaryRow nullPartition;
-        private final long nullPartitionCount;
-        private final @Nullable BinaryRow minNonNullPartition;
-        private final @Nullable BinaryRow maxNonNullPartition;
+        private final SimpleStats partitionStats;
 
-        public EncodedBlock(
+        public EncodedBlockMeta(
                 long addedFiles,
                 long deletedFiles,
                 long schemaId,
                 int minBucket,
                 int maxBucket,
+                @Nullable Integer totalBuckets,
                 int minLevel,
                 int maxLevel,
                 long minRowId,
                 long maxRowId,
-                @Nullable BinaryRow nullPartition,
-                long nullPartitionCount,
-                @Nullable BinaryRow minNonNullPartition,
-                @Nullable BinaryRow maxNonNullPartition) {
+                SimpleStats partitionStats) {
             this.addedFiles = addedFiles;
             this.deletedFiles = deletedFiles;
             this.schemaId = schemaId;
             this.minBucket = minBucket;
             this.maxBucket = maxBucket;
+            this.totalBuckets = totalBuckets;
             this.minLevel = minLevel;
             this.maxLevel = maxLevel;
             this.minRowId = minRowId;
             this.maxRowId = maxRowId;
-            this.nullPartition = nullPartition;
-            this.nullPartitionCount = nullPartitionCount;
-            this.minNonNullPartition = minNonNullPartition;
-            this.maxNonNullPartition = maxNonNullPartition;
+            this.partitionStats = partitionStats;
         }
     }
 
@@ -289,6 +401,9 @@ public final class ManifestAvroWriter implements AutoCloseable {
         private final SimpleStatsConverter partitionStatsSerializer;
         private final Map<BinaryRow, long[]> encodedPartitionCounts = new IdentityHashMap<>();
         private final long[] repeatedNullCounts = new long[partitionType.getFieldCount()];
+        private final long[] copiedManifestNullCounts = new long[partitionType.getFieldCount()];
+        private final long[] copiedManifestRepresentativeNullCounts =
+                new long[partitionType.getFieldCount()];
         private @Nullable PositionOutputStream out;
         private @Nullable AvroBlockWriter writer;
         private @Nullable Long outputBytes;
@@ -297,10 +412,16 @@ public final class ManifestAvroWriter implements AutoCloseable {
         private long schemaId = Long.MIN_VALUE;
         private int minBucket = Integer.MAX_VALUE;
         private int maxBucket = Integer.MIN_VALUE;
+        private @Nullable Integer totalBuckets;
         private int minLevel = Integer.MAX_VALUE;
         private int maxLevel = Integer.MIN_VALUE;
+        private boolean bucketStatsKnown = true;
+        private boolean totalBucketsKnown = true;
+        private boolean levelStatsKnown = true;
         private @Nullable RowIdStats rowIdStats = new RowIdStats();
         private boolean closed;
+        private boolean aborted;
+        private boolean sidecarCreated;
 
         private FileWriter(Path path) {
             this.path = path;
@@ -314,19 +435,13 @@ public final class ManifestAvroWriter implements AutoCloseable {
                         avroFileFormat.createBlockWriter(
                                 out, ManifestEntry.MANIFEST_ROW_TYPE, compression);
             } catch (IOException failure) {
-                IOUtils.closeQuietly(writer);
-                IOUtils.closeQuietly(out);
-                if (outputCreated) {
-                    fileIO.deleteQuietly(path);
-                }
-                throw new UncheckedIOException(
-                        "Failed to create manifest Avro writer for " + path, failure);
+                UncheckedIOException primaryFailure =
+                        new UncheckedIOException(
+                                "Failed to create manifest Avro writer for " + path, failure);
+                abortCollecting(primaryFailure, outputCreated);
+                throw primaryFailure;
             } catch (RuntimeException | Error failure) {
-                IOUtils.closeQuietly(writer);
-                IOUtils.closeQuietly(out);
-                if (outputCreated) {
-                    fileIO.deleteQuietly(path);
-                }
+                abortCollecting(failure, outputCreated);
                 throw failure;
             }
         }
@@ -348,20 +463,19 @@ public final class ManifestAvroWriter implements AutoCloseable {
             addEncodedPartition(metadata.partition, 1);
         }
 
-        private void writeEncodedBlock(AvroRawBlock block, EncodedBlock metadata)
+        private void writeRow(InternalRow row, EncodedEntry metadata) throws IOException {
+            ensureOpen();
+            writer.addElement(row);
+            collectStats(metadata);
+            addEncodedPartition(metadata.partition, 1);
+        }
+
+        private void writeEncodedBlock(AvroRawBlock block, EncodedBlockMeta metadata)
                 throws IOException {
             ensureOpen();
             writer.addEncodedBlock(block);
             collectStats(metadata);
-            if (metadata.nullPartitionCount > 0) {
-                addEncodedPartition(metadata.nullPartition, metadata.nullPartitionCount);
-            }
-            if (metadata.minNonNullPartition != null) {
-                addEncodedPartition(metadata.minNonNullPartition, 1);
-                if (metadata.maxNonNullPartition != metadata.minNonNullPartition) {
-                    addEncodedPartition(metadata.maxNonNullPartition, 1);
-                }
-            }
+            collectCopiedPartitionStats(metadata.partitionStats);
         }
 
         private void collectStats(ManifestEntry entry) {
@@ -378,11 +492,12 @@ public final class ManifestAvroWriter implements AutoCloseable {
             schemaId = Math.max(schemaId, entry.file().schemaId());
             minBucket = Math.min(minBucket, entry.bucket());
             maxBucket = Math.max(maxBucket, entry.bucket());
+            collectTotalBuckets(entry.totalBuckets());
             minLevel = Math.min(minLevel, entry.level());
             maxLevel = Math.max(maxLevel, entry.level());
             if (rowIdStats != null) {
                 Long firstRowId = entry.file().firstRowId();
-                if (firstRowId == null) {
+                if (!validRowIdRange(firstRowId, entry.file().rowCount())) {
                     rowIdStats = null;
                 } else {
                     rowIdStats.collect(firstRowId, entry.file().rowCount());
@@ -405,23 +520,98 @@ public final class ManifestAvroWriter implements AutoCloseable {
             schemaId = Math.max(schemaId, entry.schemaId);
             minBucket = Math.min(minBucket, entry.bucket);
             maxBucket = Math.max(maxBucket, entry.bucket);
+            collectTotalBuckets(entry.totalBuckets);
             minLevel = Math.min(minLevel, entry.level);
             maxLevel = Math.max(maxLevel, entry.level);
             if (rowIdStats != null) {
-                rowIdStats.collect(entry.firstRowId, entry.rowCount);
+                if (!entry.hasRowId || !validRowIdRange(entry.firstRowId, entry.rowCount)) {
+                    rowIdStats = null;
+                } else {
+                    rowIdStats.collect(entry.firstRowId, entry.rowCount);
+                }
             }
         }
 
-        private void collectStats(EncodedBlock block) {
-            numAddedFiles = Math.addExact(numAddedFiles, block.addedFiles);
-            numDeletedFiles = Math.addExact(numDeletedFiles, block.deletedFiles);
-            schemaId = Math.max(schemaId, block.schemaId);
-            minBucket = Math.min(minBucket, block.minBucket);
-            maxBucket = Math.max(maxBucket, block.maxBucket);
-            minLevel = Math.min(minLevel, block.minLevel);
-            maxLevel = Math.max(maxLevel, block.maxLevel);
+        private void collectStats(EncodedBlockMeta metadata) {
+            numAddedFiles = Math.addExact(numAddedFiles, metadata.addedFiles);
+            numDeletedFiles = Math.addExact(numDeletedFiles, metadata.deletedFiles);
+            schemaId = Math.max(schemaId, metadata.schemaId);
+            minBucket = Math.min(minBucket, metadata.minBucket);
+            maxBucket = Math.max(maxBucket, metadata.maxBucket);
+            collectTotalBuckets(metadata.totalBuckets);
+            minLevel = Math.min(minLevel, metadata.minLevel);
+            maxLevel = Math.max(maxLevel, metadata.maxLevel);
             if (rowIdStats != null) {
-                rowIdStats.collectRange(block.minRowId, block.maxRowId);
+                if (metadata.minRowId < 0 || metadata.maxRowId < 0) {
+                    rowIdStats = null;
+                } else {
+                    rowIdStats.collectRange(metadata.minRowId, metadata.maxRowId);
+                }
+            }
+        }
+
+        private void collectStats(ManifestFileMeta manifest) {
+            numAddedFiles = Math.addExact(numAddedFiles, manifest.numAddedFiles());
+            numDeletedFiles = Math.addExact(numDeletedFiles, manifest.numDeletedFiles());
+            schemaId = Math.max(schemaId, manifest.schemaId());
+            if (manifest.minBucket() == null || manifest.maxBucket() == null) {
+                bucketStatsKnown = false;
+            } else {
+                minBucket = Math.min(minBucket, manifest.minBucket());
+                maxBucket = Math.max(maxBucket, manifest.maxBucket());
+            }
+            collectTotalBuckets(manifest.totalBuckets());
+            if (manifest.minLevel() == null || manifest.maxLevel() == null) {
+                levelStatsKnown = false;
+            } else {
+                minLevel = Math.min(minLevel, manifest.minLevel());
+                maxLevel = Math.max(maxLevel, manifest.maxLevel());
+            }
+            if (rowIdStats != null) {
+                if (manifest.minRowId() == null || manifest.maxRowId() == null) {
+                    rowIdStats = null;
+                } else {
+                    rowIdStats.collectRange(manifest.minRowId(), manifest.maxRowId());
+                }
+            }
+
+            collectCopiedPartitionStats(manifest.partitionStats());
+        }
+
+        private void collectTotalBuckets(@Nullable Integer candidate) {
+            if (!totalBucketsKnown) {
+                return;
+            }
+            if (candidate == null || candidate <= 0) {
+                totalBucketsKnown = false;
+                totalBuckets = null;
+            } else if (totalBuckets == null) {
+                totalBuckets = candidate;
+            } else if (!totalBuckets.equals(candidate)) {
+                totalBucketsKnown = false;
+                totalBuckets = null;
+            }
+        }
+
+        private void collectCopiedPartitionStats(SimpleStats partitionStats) {
+            collectCopiedPartitionRepresentative(partitionStats.minValues());
+            if (!partitionStats.maxValues().equals(partitionStats.minValues())) {
+                collectCopiedPartitionRepresentative(partitionStats.maxValues());
+            }
+            for (int field = 0; field < copiedManifestNullCounts.length; field++) {
+                copiedManifestNullCounts[field] =
+                        Math.addExact(
+                                copiedManifestNullCounts[field],
+                                partitionStats.nullCounts().getLong(field));
+            }
+        }
+
+        private void collectCopiedPartitionRepresentative(BinaryRow partition) {
+            partitionStatsCollector.collect(partition);
+            for (int field = 0; field < partition.getFieldCount(); field++) {
+                if (partition.isNullAt(field)) {
+                    copiedManifestRepresentativeNullCounts[field]++;
+                }
             }
         }
 
@@ -432,9 +622,37 @@ public final class ManifestAvroWriter implements AutoCloseable {
             long[] value =
                     encodedPartitionCounts.computeIfAbsent(partition, ignored -> new long[1]);
             value[0] = Math.addExact(value[0], count);
+            if (encodedPartitionCounts.size() >= MAX_BUFFERED_ENCODED_PARTITIONS) {
+                flushEncodedPartitions();
+            }
         }
 
         private SimpleColStats[] partitionStats() {
+            flushEncodedPartitions();
+            SimpleColStats[] stats = partitionStatsCollector.extract();
+            for (int field = 0; field < stats.length; field++) {
+                // The collector sees only the min/max partition representatives of each copied
+                // block or manifest. Add the remaining nulls from its aggregate statistics.
+                long nullCountAdjustment =
+                        Math.addExact(
+                                repeatedNullCounts[field],
+                                Math.subtractExact(
+                                        copiedManifestNullCounts[field],
+                                        copiedManifestRepresentativeNullCounts[field]));
+                if (nullCountAdjustment == 0) {
+                    continue;
+                }
+                SimpleColStats current = stats[field];
+                stats[field] =
+                        new SimpleColStats(
+                                current.min(),
+                                current.max(),
+                                Math.addExact(current.nullCount(), nullCountAdjustment));
+            }
+            return stats;
+        }
+
+        private void flushEncodedPartitions() {
             for (Map.Entry<BinaryRow, long[]> entry : encodedPartitionCounts.entrySet()) {
                 BinaryRow partition = entry.getKey();
                 partitionStatsCollector.collect(partition);
@@ -450,19 +668,6 @@ public final class ManifestAvroWriter implements AutoCloseable {
                 }
             }
             encodedPartitionCounts.clear();
-            SimpleColStats[] stats = partitionStatsCollector.extract();
-            for (int field = 0; field < stats.length; field++) {
-                if (repeatedNullCounts[field] == 0) {
-                    continue;
-                }
-                SimpleColStats current = stats[field];
-                stats[field] =
-                        new SimpleColStats(
-                                current.min(),
-                                current.max(),
-                                Math.addExact(current.nullCount(), repeatedNullCounts[field]));
-            }
-            return stats;
         }
 
         private boolean reachTargetSize(boolean suggestedCheck, long targetSize)
@@ -477,13 +682,39 @@ public final class ManifestAvroWriter implements AutoCloseable {
             }
         }
 
-        private void abort() {
-            IOUtils.closeQuietly(writer);
-            writer = null;
-            IOUtils.closeQuietly(out);
-            out = null;
-            fileIO.deleteQuietly(path);
+        private Throwable abortCollecting(@Nullable Throwable primaryFailure, boolean deletePath) {
+            if (aborted) {
+                return primaryFailure;
+            }
+            aborted = true;
             closed = true;
+            outputBytes = null;
+
+            AvroBlockWriter currentBlockWriter = writer;
+            writer = null;
+            primaryFailure = closeCollecting(currentBlockWriter, primaryFailure);
+
+            PositionOutputStream currentOut = out;
+            out = null;
+            primaryFailure = closeCollecting(currentOut, primaryFailure);
+
+            if (deletePath) {
+                try {
+                    fileIO.deleteQuietly(path);
+                } catch (Throwable cleanupFailure) {
+                    primaryFailure =
+                            ExceptionUtils.firstOrSuppressed(cleanupFailure, primaryFailure);
+                }
+            }
+            if (sidecarCreated) {
+                try {
+                    fileIO.deleteQuietly(ManifestSidecar.path(path));
+                } catch (Throwable cleanupFailure) {
+                    primaryFailure =
+                            ExceptionUtils.firstOrSuppressed(cleanupFailure, primaryFailure);
+                }
+            }
+            return primaryFailure;
         }
 
         private void close() throws IOException {
@@ -497,11 +728,32 @@ public final class ManifestAvroWriter implements AutoCloseable {
                 outputBytes = out.getPos();
                 out.close();
                 out = null;
+                writeSidecar();
             } catch (IOException | RuntimeException | Error failure) {
-                abort();
+                abortCollecting(failure, true);
                 throw failure;
             } finally {
                 closed = true;
+            }
+        }
+
+        private void writeSidecar() throws IOException {
+            if (!options.manifestSidecarEnabled()) {
+                return;
+            }
+            byte[] bytes =
+                    ManifestSidecar.build(
+                            fileIO,
+                            path,
+                            outputBytes,
+                            Math.addExact(numAddedFiles, numDeletedFiles),
+                            options.dataEvolutionEnabled(),
+                            options.bucket() != -1);
+            // Publish result() only after both immutable objects have closed. No rename.
+            try (PositionOutputStream sidecarOut =
+                    fileIO.newOutputStream(ManifestSidecar.path(path), false)) {
+                sidecarCreated = true;
+                sidecarOut.write(bytes);
             }
         }
 
@@ -519,13 +771,21 @@ public final class ManifestAvroWriter implements AutoCloseable {
                     numAddedFiles + numDeletedFiles > 0
                             ? schemaId
                             : schemaManager.latest().get().id(),
-                    minBucket,
-                    maxBucket,
-                    minLevel,
-                    maxLevel,
+                    bucketStatsKnown ? minBucket : null,
+                    bucketStatsKnown ? maxBucket : null,
+                    levelStatsKnown ? minLevel : null,
+                    levelStatsKnown ? maxLevel : null,
                     rowIdStats == null ? null : rowIdStats.minRowId,
-                    rowIdStats == null ? null : rowIdStats.maxRowId);
+                    rowIdStats == null ? null : rowIdStats.maxRowId,
+                    totalBucketsKnown ? totalBuckets : null,
+                    sidecarCreated
+                            ? Collections.singletonList(ManifestSidecar.path(path).getName())
+                            : null);
         }
+    }
+
+    private static boolean validRowIdRange(@Nullable Long first, long count) {
+        return first != null && first >= 0 && count > 0 && count - 1 <= Long.MAX_VALUE - first;
     }
 
     private static class RowIdStats {

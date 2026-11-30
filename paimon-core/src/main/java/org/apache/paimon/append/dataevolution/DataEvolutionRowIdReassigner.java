@@ -29,12 +29,15 @@ import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.IndexManifestFile;
+import org.apache.paimon.manifest.ManifestAvroWriter;
 import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.manifest.ManifestEntrySerializer;
 import org.apache.paimon.manifest.ManifestFile;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ManifestList;
 import org.apache.paimon.manifest.ProjectedManifestEntry;
 import org.apache.paimon.operation.FileStoreCommitImpl;
+import org.apache.paimon.operation.Lock.AcquireMode;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.stats.SimpleStats;
@@ -43,6 +46,8 @@ import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.utils.CloseableIterator;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RetryWaiter;
+import org.apache.paimon.utils.ThreadPoolUtils.CloseableBatchIterator;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -59,7 +64,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
+import static java.util.Collections.singletonList;
+import static org.apache.paimon.append.dataevolution.SerializationAssignment.writeProperties;
+import static org.apache.paimon.utils.ManifestReadThreadPool.sequentialBatchedExecuteCloseable;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkState;
 
@@ -68,11 +78,11 @@ public class DataEvolutionRowIdReassigner {
 
     private static final Logger LOG = LoggerFactory.getLogger(DataEvolutionRowIdReassigner.class);
     private static final String COMMIT_USER_PREFIX = "reassign-row-id";
-    private static final int MAX_COMMIT_ATTEMPTS = 3;
 
     private final FileStoreTable table;
     private final @Nullable PartitionPredicate partitionPredicate;
     private final Runnable beforeCommit;
+    private final Consumer<ManifestFileMeta> beforeManifestRewrite;
 
     public DataEvolutionRowIdReassigner(FileStoreTable table) {
         this(table, null);
@@ -88,9 +98,19 @@ public class DataEvolutionRowIdReassigner {
             FileStoreTable table,
             @Nullable PartitionPredicate partitionPredicate,
             Runnable beforeCommit) {
+        this(table, partitionPredicate, beforeCommit, manifest -> {});
+    }
+
+    @VisibleForTesting
+    DataEvolutionRowIdReassigner(
+            FileStoreTable table,
+            @Nullable PartitionPredicate partitionPredicate,
+            Runnable beforeCommit,
+            Consumer<ManifestFileMeta> beforeManifestRewrite) {
         this.table = table;
         this.partitionPredicate = partitionPredicate;
         this.beforeCommit = beforeCommit;
+        this.beforeManifestRewrite = beforeManifestRewrite;
     }
 
     public Result reassign() {
@@ -126,8 +146,7 @@ public class DataEvolutionRowIdReassigner {
 
         ManifestFile manifestFile = table.store().manifestFileFactory().create();
         ManifestList manifestList = table.store().manifestListFactory().create();
-        Optional<AssignmentPlan> optionalPlan =
-                planAssignment(manifestList.readDataManifests(latest));
+        Optional<AssignmentPlan> optionalPlan = planAssignment(latest, manifestList);
         if (!optionalPlan.isPresent()) {
             LOG.info(
                     "Skip reassigning row IDs for table {} because no partition requires reassignment.",
@@ -135,55 +154,32 @@ public class DataEvolutionRowIdReassigner {
             return Result.skipped(
                     latest.id(), nextRowId, "no partition requires row-id reassignment");
         }
-        AssignmentPlan assignmentPlan = optionalPlan.get();
 
-        for (int attempt = 1; attempt <= MAX_COMMIT_ATTEMPTS; attempt++) {
-            Assignment assignment = assignmentPlan.createAssignment(latest);
-            CommitAssignmentResult commitResult =
-                    commitAssignment(assignment, manifestFile, manifestList, commitUser);
-            if (commitResult.success) {
-                LOG.info(
-                        "Reassigned row IDs for table {} from {} to {}, partitions={}, files={}, rows={}.",
-                        table.name(),
-                        assignment.firstAssignedRowId,
-                        assignment.nextRowId,
-                        assignment.rowIdMappings.size(),
-                        commitResult.fileCount,
-                        assignment.logicalRowCount());
-                return new Result(
-                        assignment.snapshot.id(),
-                        assignment.snapshot.id() + 1,
-                        commitResult.fileCount,
-                        assignment.logicalRowCount(),
-                        commitResult.indexFileCount,
-                        assignment.firstAssignedRowId,
-                        assignment.nextRowId);
-            }
+        AssignmentAttempt committed =
+                commitAssignmentWithRetry(
+                        optionalPlan.get(), manifestFile, manifestList, commitUser);
+        Assignment assignment = committed.assignment;
+        LOG.info(
+                "Reassigned row IDs for table {} from {} to {}, partitions={}, files={}, rows={}.",
+                table.name(),
+                assignment.firstAssignedRowId,
+                assignment.nextRowId,
+                assignment.rowIdMappings.size(),
+                committed.fileCount,
+                assignment.logicalRowCount());
 
-            if (attempt == MAX_COMMIT_ATTEMPTS) {
-                throw new RuntimeException(
-                        "Failed to reassign row IDs because a newer snapshot has been committed.");
-            }
-
-            Snapshot newLatest = table.snapshotManager().latestSnapshot();
-            checkState(newLatest != null, "Latest snapshot disappeared while reassigning row IDs.");
-            assignmentPlan =
-                    advanceAssignmentPlan(
-                            assignmentPlan, latest, newLatest, manifestFile, manifestList);
-            LOG.info(
-                    "Failed to commit row-id reassignment for table {} based on snapshot {} because snapshot {} has been committed. Retrying {}/{} with the updated assignment plan.",
-                    table.name(),
-                    latest.id(),
-                    newLatest.id(),
-                    attempt + 1,
-                    MAX_COMMIT_ATTEMPTS);
-            latest = newLatest;
-        }
-
-        throw new IllegalStateException("Unreachable retry state while reassigning row IDs.");
+        return new Result(
+                assignment.snapshot.id(),
+                assignment.snapshot.id() + 1,
+                committed.fileCount,
+                assignment.logicalRowCount(),
+                committed.indexFileCount,
+                assignment.firstAssignedRowId,
+                assignment.nextRowId);
     }
 
-    private Optional<AssignmentPlan> planAssignment(List<ManifestFileMeta> manifestMetas) {
+    private Optional<AssignmentPlan> planAssignment(Snapshot snapshot, ManifestList manifestList) {
+        List<ManifestFileMeta> manifestMetas = manifestList.readDataManifests(snapshot);
         List<List<ManifestFileMeta>> manifestGroups = manifestGroupsByPartition(manifestMetas);
         List<List<ManifestFileMeta>> includedGroups = new ArrayList<>();
         for (List<ManifestFileMeta> manifestGroup : manifestGroups) {
@@ -208,6 +204,7 @@ public class DataEvolutionRowIdReassigner {
 
         return Optional.of(
                 new AssignmentPlan(
+                        snapshot,
                         manifestMetasToRewrite,
                         new RelativeRowIdMappings(
                                 compactPlan.rowIdMappings, compactPlan.totalOffset)));
@@ -358,11 +355,75 @@ public class DataEvolutionRowIdReassigner {
         return partitionPredicate != null;
     }
 
-    private CommitAssignmentResult commitAssignment(
-            Assignment assignment,
+    private AssignmentAttempt commitAssignmentWithRetry(
+            AssignmentPlan initialAssignmentPlan,
             ManifestFile manifestFile,
             ManifestList manifestList,
             String commitUser) {
+        AssignmentPlan assignmentPlan = initialAssignmentPlan;
+        int retryCount = 0;
+        long startMillis = System.currentTimeMillis();
+        CoreOptions options = table.coreOptions();
+        RetryWaiter retryWaiter =
+                new RetryWaiter(options.commitMinRetryWait(), options.commitMaxRetryWait());
+
+        while (true) {
+            AssignmentPlan currentPlan = assignmentPlan;
+            AssignmentAttempt attempt;
+            try (FileStoreCommitImpl commit =
+                    (FileStoreCommitImpl) table.store().newCommit(commitUser, table)) {
+                attempt =
+                        commit.runWithLock(
+                                () ->
+                                        commitAssignment(
+                                                currentPlan, manifestFile, manifestList, commit),
+                                retryCount == 0
+                                        ? AcquireMode.OPTIMISTIC_ALLOWED
+                                        : AcquireMode.REQUIRED);
+            }
+            if (attempt.success) {
+                return attempt;
+            }
+            assignmentPlan = attempt.plan;
+
+            if (System.currentTimeMillis() - startMillis > options.commitTimeout()
+                    || retryCount >= options.commitMaxRetries()) {
+                throw new RuntimeException(
+                        String.format(
+                                "Failed to commit row-id reassignment after %s millis with %s retries.",
+                                System.currentTimeMillis() - startMillis, retryCount));
+            }
+
+            LOG.info(
+                    "Failed to commit row-id reassignment for table {} based on snapshot {}. Retrying {}/{}.",
+                    table.name(),
+                    assignmentPlan.snapshot.id(),
+                    retryCount + 1,
+                    options.commitMaxRetries());
+            retryWaiter.retryWait(retryCount);
+            retryCount++;
+        }
+    }
+
+    private AssignmentAttempt commitAssignment(
+            AssignmentPlan plan,
+            ManifestFile manifestFile,
+            ManifestList manifestList,
+            FileStoreCommitImpl commit) {
+        Snapshot latest = table.snapshotManager().latestSnapshot();
+        checkState(latest != null, "Latest snapshot disappeared while reassigning row IDs.");
+        if (!latest.equals(plan.snapshot)) {
+            checkState(
+                    latest.id() > plan.snapshot.id(),
+                    "Cannot reassign row IDs because snapshot %s (UUID %s) was replaced by snapshot %s (UUID %s).",
+                    plan.snapshot.id(),
+                    plan.snapshot.uuid(),
+                    latest.id(),
+                    latest.uuid());
+            plan = advanceAssignmentPlan(plan, latest, manifestFile, manifestList);
+        }
+
+        Assignment assignment = plan.createAssignment();
         RewrittenDataManifests rewrittenDataManifests =
                 writeManifestReplacements(assignment, manifestFile);
         Pair<String, Long> baseManifestList =
@@ -373,35 +434,38 @@ public class DataEvolutionRowIdReassigner {
         Pair<String, Long> deltaManifestList = manifestList.write(Collections.emptyList());
         RewrittenIndexManifest rewrittenIndexManifest = rewriteIndexManifest(assignment);
 
-        boolean success;
-        try (FileStoreCommitImpl commit =
-                (FileStoreCommitImpl) table.store().newCommit(commitUser, table)) {
-            beforeCommit.run();
-            success =
-                    commit.replaceManifestList(
-                            assignment.snapshot,
-                            assignment.snapshot.totalRecordCount(),
-                            baseManifestList,
-                            deltaManifestList,
-                            rewrittenIndexManifest.indexManifest,
-                            assignment.nextRowId);
-        }
-        return new CommitAssignmentResult(
-                success, rewrittenDataManifests.fileCount, rewrittenIndexManifest.indexFileCount);
+        Map<String, String> properties =
+                writeProperties(
+                        table,
+                        assignment.snapshot,
+                        assignment.rowIdMappings,
+                        assignment.firstAssignedRowId,
+                        assignment.nextRowId);
+
+        beforeCommit.run();
+        boolean success =
+                commit.replaceManifestList(
+                        assignment.snapshot,
+                        assignment.snapshot.totalRecordCount(),
+                        baseManifestList,
+                        deltaManifestList,
+                        rewrittenIndexManifest.indexManifest,
+                        assignment.nextRowId,
+                        properties);
+        return new AssignmentAttempt(
+                plan,
+                assignment,
+                success,
+                rewrittenDataManifests.fileCount,
+                rewrittenIndexManifest.indexFileCount);
     }
 
     private AssignmentPlan advanceAssignmentPlan(
             AssignmentPlan assignmentPlan,
-            Snapshot previous,
             Snapshot latest,
             ManifestFile manifestFile,
             ManifestList manifestList) {
-        checkState(
-                latest.id() > previous.id(),
-                "Cannot advance row-id assignment from snapshot %s to %s.",
-                previous.id(),
-                latest.id());
-
+        Snapshot previous = assignmentPlan.snapshot;
         Set<String> previousManifestFiles = new HashSet<>();
         for (ManifestFileMeta manifestMeta : manifestList.readDataManifests(previous)) {
             previousManifestFiles.add(manifestMeta.fileName());
@@ -423,8 +487,7 @@ public class DataEvolutionRowIdReassigner {
                         e);
             }
 
-            if (snapshot.commitKind() == Snapshot.CommitKind.COMPACT
-                    || snapshot.commitKind() == Snapshot.CommitKind.OVERWRITE) {
+            if (snapshot.commitKind() == Snapshot.CommitKind.OVERWRITE) {
                 throw new RuntimeException(
                         String.format(
                                 "Abort row-id reassignment because %s snapshot %s was committed after snapshot %s.",
@@ -434,14 +497,15 @@ public class DataEvolutionRowIdReassigner {
                 continue;
             }
             checkState(
-                    snapshot.commitKind() == Snapshot.CommitKind.APPEND,
+                    snapshot.commitKind() == Snapshot.CommitKind.APPEND
+                            || snapshot.commitKind() == Snapshot.CommitKind.COMPACT,
                     "Unsupported snapshot kind %s while advancing row-id assignment.",
                     snapshot.commitKind());
 
             for (ManifestFileMeta manifestMeta : manifestList.readDeltaManifests(snapshot)) {
                 boolean needsReassign =
-                        appendedManifestNeedsReassign(
-                                assignmentPlan, manifestFile, manifestMeta, snapshot.id());
+                        deltaManifestNeedsReassign(
+                                assignmentPlan, manifestFile, manifestMeta, snapshot);
                 newManifestNeedsReassign.put(manifestMeta.fileName(), needsReassign);
                 if (needsReassign) {
                     manifestMetasToRewrite.put(manifestMeta.fileName(), manifestMeta);
@@ -470,6 +534,7 @@ public class DataEvolutionRowIdReassigner {
                 !reboundManifestMetasToRewrite.isEmpty(),
                 "Cannot advance row-id assignment because no current manifest contains the planned row-id ranges.");
         return new AssignmentPlan(
+                latest,
                 new ArrayList<>(reboundManifestMetasToRewrite.values()),
                 assignmentPlan.relativeRowIdMappings);
     }
@@ -498,11 +563,11 @@ public class DataEvolutionRowIdReassigner {
         }
     }
 
-    private boolean appendedManifestNeedsReassign(
+    private boolean deltaManifestNeedsReassign(
             AssignmentPlan assignmentPlan,
             ManifestFile manifestFile,
             ManifestFileMeta manifestMeta,
-            long appendSnapshotId) {
+            Snapshot snapshot) {
         boolean needsReassign = false;
         try (CloseableIterator<ProjectedManifestEntry> entries =
                 manifestFile.scan(
@@ -513,11 +578,11 @@ public class DataEvolutionRowIdReassigner {
                     continue;
                 }
                 checkState(
-                        entry.isAdd(),
+                        snapshot.commitKind() != Snapshot.CommitKind.APPEND || entry.isAdd(),
                         "APPEND snapshot %s contains a non-ADD entry in manifest %s.",
-                        appendSnapshotId,
+                        snapshot.id(),
                         manifestMeta.fileName());
-                if (appendedEntryNeedsReassign(assignmentPlan, entry)) {
+                if (entryNeedsReassign(assignmentPlan, entry)) {
                     needsReassign = true;
                 }
             }
@@ -530,8 +595,7 @@ public class DataEvolutionRowIdReassigner {
         }
     }
 
-    private boolean appendedEntryNeedsReassign(
-            AssignmentPlan assignmentPlan, ManifestEntry appendedEntry) {
+    private boolean entryNeedsReassign(AssignmentPlan assignmentPlan, ManifestEntry appendedEntry) {
         RowRangeMappingIndex mapping =
                 assignmentPlan.relativeRowIdMappings.mappings.get(appendedEntry.partition());
         if (mapping == null) {
@@ -545,7 +609,7 @@ public class DataEvolutionRowIdReassigner {
 
         checkState(
                 !mapping.overlaps(appendedRange),
-                "Cannot advance row-id assignment because appended row-id range %s partially overlaps planned ranges in partition %s.",
+                "Cannot advance row-id assignment because row-id range %s partially overlaps planned ranges in partition %s.",
                 appendedRange,
                 appendedEntry.partition());
         return false;
@@ -556,51 +620,107 @@ public class DataEvolutionRowIdReassigner {
             Map<String, List<ManifestFileMeta>> rewrittenManifestMetas,
             ManifestList manifestList) {
         List<ManifestFileMeta> baseManifestMetas = new ArrayList<>();
+        Set<String> unmatchedReplacements = new HashSet<>(rewrittenManifestMetas.keySet());
         for (ManifestFileMeta manifestMeta : manifestMetas) {
             List<ManifestFileMeta> replacement =
                     rewrittenManifestMetas.get(manifestMeta.fileName());
             if (replacement == null) {
                 baseManifestMetas.add(manifestMeta);
             } else {
+                unmatchedReplacements.remove(manifestMeta.fileName());
                 baseManifestMetas.addAll(replacement);
             }
         }
+        checkState(
+                unmatchedReplacements.isEmpty(),
+                "Cannot replace planned manifests %s because they are not in the current manifest list.",
+                unmatchedReplacements);
         return manifestList.write(baseManifestMetas);
     }
 
     private RewrittenDataManifests writeManifestReplacements(
             Assignment assignment, ManifestFile manifestFile) {
-        Map<String, List<ManifestFileMeta>> rewrittenManifestMetas = new HashMap<>();
-        long fileCount = 0L;
-        for (ManifestFileMeta manifestMeta : assignment.manifestMetasToRewrite) {
-            List<ManifestEntry> entries =
-                    manifestFile.read(manifestMeta.fileName(), manifestMeta.fileSize());
-            long reassignedAddFileCount = 0L;
-            boolean hasRewrittenEntry = false;
-            for (int i = 0; i < entries.size(); i++) {
-                ManifestEntry entry = entries.get(i);
-                RowRangeMappingIndex mapping = assignment.rowIdMappings.get(entry.partition());
-                if (mapping == null) {
-                    continue;
+        Integer parallelism = table.coreOptions().scanManifestParallelism();
+        List<RewrittenDataManifest> rewritten =
+                new ArrayList<>(assignment.manifestMetasToRewrite.size());
+        if (assignment.manifestMetasToRewrite.size() == 1
+                || (parallelism != null && parallelism == 1)) {
+            for (ManifestFileMeta manifestMeta : assignment.manifestMetasToRewrite) {
+                rewritten.add(rewriteDataManifest(assignment, manifestFile, manifestMeta));
+            }
+        } else {
+            Function<ManifestFileMeta, List<RewrittenDataManifest>> rewriter =
+                    manifestMeta ->
+                            singletonList(
+                                    rewriteDataManifest(
+                                            assignment,
+                                            table.store().manifestFileFactory().create(),
+                                            manifestMeta));
+            try (CloseableBatchIterator<RewrittenDataManifest> results =
+                    sequentialBatchedExecuteCloseable(
+                            rewriter, assignment.manifestMetasToRewrite, parallelism)) {
+                while (results.hasNext()) {
+                    rewritten.add(results.next());
                 }
-                Optional<Range> reassignedRange = mapping.map(entry.file().nonNullRowIdRange());
-                if (reassignedRange.isPresent()) {
-                    validatePlanningEntry(entry);
-                    entries.set(i, entry.assignFirstRowId(reassignedRange.get().from));
-                    hasRewrittenEntry = true;
-                    if (entry.kind() == FileKind.ADD) {
-                        reassignedAddFileCount++;
+            }
+        }
+
+        Map<String, List<ManifestFileMeta>> rewrittenManifestMetas = new LinkedHashMap<>();
+        long fileCount = 0L;
+        for (RewrittenDataManifest manifest : rewritten) {
+            rewrittenManifestMetas.put(manifest.originalFileName, manifest.replacements);
+            fileCount += manifest.reassignedAddFileCount;
+        }
+        return new RewrittenDataManifests(rewrittenManifestMetas, fileCount);
+    }
+
+    private RewrittenDataManifest rewriteDataManifest(
+            Assignment assignment, ManifestFile manifestFile, ManifestFileMeta manifestMeta) {
+        beforeManifestRewrite.accept(manifestMeta);
+        ManifestEntrySerializer serializer = new ManifestEntrySerializer();
+        ManifestAvroWriter writer = manifestFile.createAvroWriter();
+        long reassignedAddFileCount = 0L;
+        boolean hasRewrittenEntry = false;
+        List<ManifestFileMeta> replacements;
+        try (CloseableIterator<ProjectedManifestEntry> entries =
+                manifestFile.scan(
+                        manifestMeta.fileName(), ProjectedManifestEntry.fullProjection())) {
+            while (entries.hasNext()) {
+                ProjectedManifestEntry entry = entries.next();
+                ManifestEntry output = entry;
+                RowRangeMappingIndex mapping = assignment.rowIdMappings.get(entry.partition());
+                if (mapping != null) {
+                    Optional<Range> reassignedRange = mapping.map(entry.file().nonNullRowIdRange());
+                    if (reassignedRange.isPresent()) {
+                        validatePlanningEntry(entry);
+                        output =
+                                serializer
+                                        .fromRow(entry.fullRow())
+                                        .assignFirstRowId(reassignedRange.get().from);
+                        hasRewrittenEntry = true;
+                        if (entry.kind() == FileKind.ADD) {
+                            reassignedAddFileCount++;
+                        }
                     }
                 }
+                writer.write(output);
             }
             checkState(
                     hasRewrittenEntry,
                     "Cannot find entries to reassign in planned manifest %s.",
                     manifestMeta.fileName());
-            rewrittenManifestMetas.put(manifestMeta.fileName(), manifestFile.write(entries));
-            fileCount += reassignedAddFileCount;
+            writer.close();
+            replacements = writer.result();
+        } catch (RuntimeException | Error failure) {
+            writer.abort(failure);
+            throw failure;
+        } catch (Exception failure) {
+            writer.abort(failure);
+            throw new RuntimeException(
+                    "Failed to stream manifest file " + manifestMeta.fileName(), failure);
         }
-        return new RewrittenDataManifests(rewrittenManifestMetas, fileCount);
+        return new RewrittenDataManifest(
+                manifestMeta.fileName(), replacements, reassignedAddFileCount);
     }
 
     private void validatePlanningEntry(ManifestEntry entry) {
@@ -792,17 +912,20 @@ public class DataEvolutionRowIdReassigner {
     }
 
     private static class AssignmentPlan {
+        private final Snapshot snapshot;
         private final List<ManifestFileMeta> manifestMetasToRewrite;
         private final RelativeRowIdMappings relativeRowIdMappings;
 
         private AssignmentPlan(
+                Snapshot snapshot,
                 List<ManifestFileMeta> manifestMetasToRewrite,
                 RelativeRowIdMappings relativeRowIdMappings) {
+            this.snapshot = snapshot;
             this.manifestMetasToRewrite = new ArrayList<>(manifestMetasToRewrite);
             this.relativeRowIdMappings = relativeRowIdMappings;
         }
 
-        private Assignment createAssignment(Snapshot snapshot) {
+        private Assignment createAssignment() {
             Long firstAssignedRowId = snapshot.nextRowId();
             checkState(
                     firstAssignedRowId != null,
@@ -860,12 +983,36 @@ public class DataEvolutionRowIdReassigner {
         }
     }
 
-    private static class CommitAssignmentResult {
+    private static class RewrittenDataManifest {
+        private final String originalFileName;
+        private final List<ManifestFileMeta> replacements;
+        private final long reassignedAddFileCount;
+
+        private RewrittenDataManifest(
+                String originalFileName,
+                List<ManifestFileMeta> replacements,
+                long reassignedAddFileCount) {
+            this.originalFileName = originalFileName;
+            this.replacements = replacements;
+            this.reassignedAddFileCount = reassignedAddFileCount;
+        }
+    }
+
+    private static class AssignmentAttempt {
+        private final AssignmentPlan plan;
+        private final Assignment assignment;
         private final boolean success;
         private final long fileCount;
         private final long indexFileCount;
 
-        private CommitAssignmentResult(boolean success, long fileCount, long indexFileCount) {
+        private AssignmentAttempt(
+                AssignmentPlan plan,
+                Assignment assignment,
+                boolean success,
+                long fileCount,
+                long indexFileCount) {
+            this.plan = plan;
+            this.assignment = assignment;
             this.success = success;
             this.fileCount = fileCount;
             this.indexFileCount = indexFileCount;

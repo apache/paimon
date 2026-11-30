@@ -38,6 +38,7 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RowRangeIndex;
 
@@ -53,6 +54,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import static org.apache.paimon.utils.DataEvolutionUtils.fileFieldIds;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Tests for {@link DataEvolutionFileStoreScan}. */
@@ -65,6 +67,328 @@ public class DataEvolutionFileStoreScanTest {
     public void setUp() {
         schemas = new HashMap<>();
         scanTableSchema = schemas::get;
+    }
+
+    @Test
+    public void testReadTypePruningKeepsAnchorAsRowRepresentative() {
+        // query reads a freshly added column no file in the group writes: the group must
+        // still contribute one row-count representative, and that representative is the
+        // oldest full-range normal file — not group.get(0), which can be a blob file
+        // covering only part of the group's row ids
+        Schema schema = createSchema("v", "b");
+        TableSchema tableSchema = TableSchema.create(0L, schema);
+        schemas.put(0L, tableSchema);
+
+        // blob file first in the group, covering only row ids [0, 1]
+        ManifestEntry blob =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "data-blob-0.blob",
+                        0L,
+                        new String[] {"b"},
+                        new String[] {"b"},
+                        null,
+                        0L,
+                        0L,
+                        2L);
+        // normal files covering the whole group range [0, 9]; write only "v", not "c"
+        ManifestEntry newer =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "data-newer.parquet",
+                        0L,
+                        new String[] {"v"},
+                        new String[] {"v"},
+                        null,
+                        5L,
+                        0L,
+                        10L);
+        ManifestEntry older =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "data-older.parquet",
+                        0L,
+                        new String[] {"v"},
+                        new String[] {"v"},
+                        null,
+                        1L,
+                        0L,
+                        10L);
+
+        RowType readType =
+                DataTypes.ROW(
+                        DataTypes.FIELD(tableSchema.highestFieldId() + 1, "c", DataTypes.INT()));
+
+        List<ManifestEntry> pruned =
+                DataEvolutionFileStoreScan.pruneByReadType(
+                        Arrays.asList(blob, newer, older),
+                        readType,
+                        Collections.emptySet(),
+                        false,
+                        entry -> fileFieldIds(schemas.get(entry.file().schemaId()), entry.file()));
+
+        assertThat(pruned)
+                .extracting(e -> e.file().fileName())
+                .containsExactly("data-older.parquet");
+    }
+
+    @Test
+    public void testReadTypePruningKeepsAnchorWhenOnlyDedicatedFilesRemain() {
+        // SELECT only a blob column: the anchor normal file does not write it, so without
+        // this fix the kept list would hold the blob file alone and the reader would derive
+        // the logical row range from the blob file's sub-range, dropping the rows outside
+        Schema schema = createSchema("v", "b");
+        TableSchema tableSchema = TableSchema.create(0L, schema);
+        schemas.put(0L, tableSchema);
+
+        // anchor normal file covers the whole group range [0, 9] but does not write "b"
+        ManifestEntry anchorFile =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "data-anchor.parquet",
+                        0L,
+                        new String[] {"v"},
+                        new String[] {"v"},
+                        null,
+                        1L,
+                        0L,
+                        10L);
+        // blob file covers only row ids [0, 2]
+        ManifestEntry blob =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "data-b-0.blob",
+                        0L,
+                        new String[] {"b"},
+                        new String[] {"b"},
+                        null,
+                        5L,
+                        0L,
+                        3L);
+
+        RowType readType = DataTypes.ROW(DataTypes.FIELD(1, "b", DataTypes.STRING()));
+
+        List<ManifestEntry> pruned =
+                DataEvolutionFileStoreScan.pruneByReadType(
+                        Arrays.asList(anchorFile, blob),
+                        readType,
+                        Collections.emptySet(),
+                        false,
+                        entry -> fileFieldIds(schemas.get(entry.file().schemaId()), entry.file()));
+
+        assertThat(pruned)
+                .extracting(e -> e.file().fileName())
+                .containsExactlyInAnyOrder("data-b-0.blob", "data-anchor.parquet");
+    }
+
+    @Test
+    public void testReadTypePruningKeepsAnchorOnlyWhenNoNormalFileRemains() {
+        // projection references the blob column and a normal column that a newer full-range
+        // normal file writes: kept already contains a normal file, so the anchor must not
+        // be pulled in just because the group has dedicated files
+        Schema schema = createSchema("u", "v", "b");
+        TableSchema tableSchema = TableSchema.create(0L, schema);
+        schemas.put(0L, tableSchema);
+
+        // anchor writes only "u", which the query does not reference
+        ManifestEntry anchorFile =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "data-anchor.parquet",
+                        0L,
+                        new String[] {"u"},
+                        new String[] {"u"},
+                        null,
+                        1L,
+                        0L,
+                        10L);
+        ManifestEntry newer =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "data-newer.parquet",
+                        0L,
+                        new String[] {"v"},
+                        new String[] {"v"},
+                        null,
+                        5L,
+                        0L,
+                        10L);
+        ManifestEntry blob =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "data-b-0.blob",
+                        0L,
+                        new String[] {"b"},
+                        new String[] {"b"},
+                        null,
+                        5L,
+                        0L,
+                        3L);
+        RowType readType =
+                DataTypes.ROW(
+                        DataTypes.FIELD(1, "v", DataTypes.STRING()),
+                        DataTypes.FIELD(2, "b", DataTypes.INT()));
+
+        List<ManifestEntry> pruned =
+                DataEvolutionFileStoreScan.pruneByReadType(
+                        Arrays.asList(anchorFile, newer, blob),
+                        readType,
+                        Collections.emptySet(),
+                        false,
+                        entry -> fileFieldIds(schemas.get(entry.file().schemaId()), entry.file()));
+
+        assertThat(pruned)
+                .extracting(e -> e.file().fileName())
+                .containsExactlyInAnyOrder("data-newer.parquet", "data-b-0.blob");
+    }
+
+    @Test
+    public void testReadTypePruningKeepsAnchorEvenWhenDedicatedFilesCoverTheGroup() {
+        // Two rolled blob files cover the whole group [0, 9]; the anchor is kept anyway, since only
+        // its metadata is needed and the reader opens no bunch without requested fields.
+        Schema schema = createSchema("v", "b");
+        TableSchema tableSchema = TableSchema.create(0L, schema);
+        schemas.put(0L, tableSchema);
+
+        ManifestEntry anchorFile =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "data-anchor.parquet",
+                        0L,
+                        new String[] {"v"},
+                        new String[] {"v"},
+                        null,
+                        1L,
+                        0L,
+                        10L);
+        ManifestEntry blob0 =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "data-b-0.blob",
+                        0L,
+                        new String[] {"b"},
+                        new String[] {"b"},
+                        null,
+                        5L,
+                        0L,
+                        5L);
+        ManifestEntry blob5 =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "data-b-5.blob",
+                        0L,
+                        new String[] {"b"},
+                        new String[] {"b"},
+                        null,
+                        5L,
+                        5L,
+                        5L);
+        RowType readType = DataTypes.ROW(DataTypes.FIELD(1, "b", DataTypes.STRING()));
+
+        List<ManifestEntry> pruned =
+                DataEvolutionFileStoreScan.pruneByReadType(
+                        Arrays.asList(anchorFile, blob0, blob5),
+                        readType,
+                        Collections.emptySet(),
+                        false,
+                        entry -> fileFieldIds(schemas.get(entry.file().schemaId()), entry.file()));
+
+        assertThat(pruned)
+                .extracting(e -> e.file().fileName())
+                .containsExactlyInAnyOrder("data-b-0.blob", "data-b-5.blob", "data-anchor.parquet");
+    }
+
+    @Test
+    public void testReadTypePruningKeepsAnchorForMultiColumnBlobs() {
+        // SELECT two blob columns covering different sub-ranges: b1 over [0, 6] and b2 over [3, 9].
+        // Their union spans the whole group, but each column is read as its own field bunch, so
+        // the anchor is needed for b1's gap at [7, 9].
+        Schema schema = createSchema("v", "b1", "b2");
+        TableSchema tableSchema = TableSchema.create(0L, schema);
+        schemas.put(0L, tableSchema);
+
+        ManifestEntry anchorFile =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "data-anchor.parquet",
+                        0L,
+                        new String[] {"v"},
+                        new String[] {"v"},
+                        null,
+                        1L,
+                        0L,
+                        10L);
+        ManifestEntry b1 =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "data-b1-0.blob",
+                        0L,
+                        new String[] {"b1"},
+                        new String[] {"b1"},
+                        null,
+                        5L,
+                        0L,
+                        7L);
+        ManifestEntry b2 =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "data-b2-3.blob",
+                        0L,
+                        new String[] {"b2"},
+                        new String[] {"b2"},
+                        null,
+                        5L,
+                        3L,
+                        7L);
+        RowType readType =
+                DataTypes.ROW(
+                        DataTypes.FIELD(1, "b1", DataTypes.STRING()),
+                        DataTypes.FIELD(2, "b2", DataTypes.STRING()));
+
+        List<ManifestEntry> pruned =
+                DataEvolutionFileStoreScan.pruneByReadType(
+                        Arrays.asList(anchorFile, b1, b2),
+                        readType,
+                        Collections.emptySet(),
+                        false,
+                        entry -> fileFieldIds(schemas.get(entry.file().schemaId()), entry.file()));
+
+        assertThat(pruned)
+                .extracting(e -> e.file().fileName())
+                .containsExactlyInAnyOrder(
+                        "data-b1-0.blob", "data-b2-3.blob", "data-anchor.parquet");
+    }
+
+    @Test
+    public void testReadTypePruningKeepsDedicatedOnlyGroup() {
+        // An incremental (DELTA) scan only sees the files a snapshot added, so a group can hold two
+        // blob updates over [0, 1] while its normal file stays in an earlier snapshot.
+        Schema schema = createSchema("v", "b1", "b2");
+        TableSchema tableSchema = TableSchema.create(0L, schema);
+        schemas.put(0L, tableSchema);
+
+        ManifestEntry b1 =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "data-b1-0.blob",
+                        0L,
+                        new String[] {"b1"},
+                        new String[] {"b1"},
+                        null,
+                        5L,
+                        0L,
+                        2L);
+        ManifestEntry b2 =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "data-b2-0.blob",
+                        0L,
+                        new String[] {"b2"},
+                        new String[] {"b2"},
+                        null,
+                        5L,
+                        0L,
+                        2L);
+        RowType readType =
+                DataTypes.ROW(
+                        DataTypes.FIELD(1, "b1", DataTypes.STRING()),
+                        DataTypes.FIELD(2, "b2", DataTypes.STRING()));
+
+        List<ManifestEntry> pruned =
+                DataEvolutionFileStoreScan.pruneByReadType(
+                        Arrays.asList(b1, b2),
+                        readType,
+                        Collections.emptySet(),
+                        false,
+                        entry -> fileFieldIds(schemas.get(entry.file().schemaId()), entry.file()));
+
+        assertThat(pruned)
+                .extracting(e -> e.file().fileName())
+                .containsExactlyInAnyOrder("data-b1-0.blob", "data-b2-0.blob");
     }
 
     @Test
@@ -745,11 +1069,24 @@ public class DataEvolutionFileStoreScanTest {
             String[] valueStatsCols,
             SimpleStats stats,
             long sequence) {
+        return createManifestEntryWithDifferentColsAndFileName(
+                fileName, schemaId, writeCols, valueStatsCols, stats, sequence, 0L, 100L);
+    }
+
+    private ManifestEntry createManifestEntryWithDifferentColsAndFileName(
+            String fileName,
+            Long schemaId,
+            String[] writeCols,
+            String[] valueStatsCols,
+            SimpleStats stats,
+            long sequence,
+            long firstRowId,
+            long rowCount) {
         DataFileMeta fileMeta =
                 DataFileMeta.create(
                         fileName,
                         100L,
-                        100L,
+                        rowCount,
                         createBinaryRow(1),
                         createBinaryRow(100),
                         stats,
@@ -764,7 +1101,7 @@ public class DataEvolutionFileStoreScanTest {
                         FileSource.APPEND,
                         Arrays.stream(valueStatsCols).collect(Collectors.toList()),
                         null,
-                        0L,
+                        firstRowId,
                         Arrays.stream(writeCols).collect(Collectors.toList()));
 
         return ManifestEntry.create(FileKind.ADD, createBinaryRow(0), 0, 0, fileMeta);

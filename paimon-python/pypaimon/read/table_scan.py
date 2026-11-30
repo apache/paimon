@@ -15,55 +15,25 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import json as _json
-import logging
-from typing import List, Optional, Tuple
+from dataclasses import replace
+from typing import Optional, Tuple, TYPE_CHECKING
 
-from pypaimon.catalog.catalog_exception import TableNoPermissionException
-from pypaimon.common.identifier import UNKNOWN_DATABASE
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
-from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.read.auth_support import (
+    authorize, latest_auth_fields, validate_auth_rules)
 from pypaimon.read.plan import Plan
-from pypaimon.read.query_auth_split import resolve_auth_result, wrap_plan_with_auth
+from pypaimon.read.scan_config import (
+    _validate_scan_mode, _parse_incremental_timestamp_window, validate_scan_options)
+from pypaimon.read.scan_request import ScanRequest
 from pypaimon.read.scan_stats import ScanStats
-from pypaimon.read.scanner.file_scanner import FileScanner
 
-logger = logging.getLogger(__name__)
 
-_NATIVE_FAMILY_SEARCH_MODE_OPTIONS = frozenset({
-    CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(),
-    CoreOptions.VECTOR_INDEX_SEARCH_MODE.key(),
-    CoreOptions.FULL_TEXT_INDEX_SEARCH_MODE.key(),
-})
-_NATIVE_SEARCH_MODE_OPTIONS = _NATIVE_FAMILY_SEARCH_MODE_OPTIONS | {
-    CoreOptions.GLOBAL_INDEX_SEARCH_MODE.key(),
-}
-_NATIVE_FORWARDED_OPTIONS = frozenset({
-    CoreOptions.SCAN_NATIVE_PLAN_ENABLED.key(),
-    CoreOptions.SOURCE_SPLIT_TARGET_SIZE.key(),
-    CoreOptions.SOURCE_SPLIT_OPEN_FILE_COST.key(),
-    CoreOptions.SCAN_SNAPSHOT_ID.key(),
-    CoreOptions.SCAN_TAG_NAME.key(),
-    CoreOptions.SCAN_TIMESTAMP.key(),
-    CoreOptions.SCAN_TIMESTAMP_MILLIS.key(),
-}) | _NATIVE_SEARCH_MODE_OPTIONS
-_NATIVE_PLAN_INDEPENDENT_OPTIONS = frozenset({
-    CoreOptions.BLOB_AS_DESCRIPTOR.key(),
-    CoreOptions.READ_BATCH_SIZE.key(),
-    CoreOptions.READ_PARALLELISM.key(),
-})
-_NATIVE_TIME_TRAVEL_OPTIONS = frozenset({
-    CoreOptions.SCAN_SNAPSHOT_ID.key(),
-    CoreOptions.SCAN_TAG_NAME.key(),
-    CoreOptions.SCAN_TIMESTAMP.key(),
-    CoreOptions.SCAN_TIMESTAMP_MILLIS.key(),
-})
+if TYPE_CHECKING:
+    from pypaimon.table.file_store_table import FileStoreTable
 
 
 class TableScan:
-    """Implementation of TableScan for native Python reading."""
+    """Public scan facade selecting the configured execution backend."""
 
     def __init__(
         self,
@@ -72,514 +42,150 @@ class TableScan:
         limit: Optional[int],
         partition_predicate: Optional[Predicate] = None,
     ):
-        from pypaimon.table.file_store_table import FileStoreTable
-
-        self.table: FileStoreTable = table
+        self.table: "FileStoreTable" = table
         self.predicate = predicate
         self.limit = limit
         self.partition_predicate = partition_predicate
         self._read_type = None
         self._query_auth_fn = self.table.catalog_environment.table_query_auth(
             self.table.options, self.table.identifier)
-        self.file_scanner = self._create_file_scanner()
+        self._file_scanner = None
+        self._execution = None
+        validate_scan_options(self.table)
+        self._scan_configuration = ScanRequest.for_table(
+            table, predicate, limit, partition_predicate)
+
+    @property
+    def file_scanner(self):
+        """Return file-level configuration using the selected execution backend."""
+        if self._file_scanner is None:
+            self._file_scanner = self._create_file_scanner()
+        return self._file_scanner
+
+    @file_scanner.setter
+    def file_scanner(self, scanner):
+        self._file_scanner = scanner
+        self._execution = None
+
+    def _scan_request(self) -> ScanRequest:
+        """Capture current public scanner configuration for one preparation."""
+        scanner = self._file_scanner
+        if scanner is None:
+            return replace(
+                self._scan_configuration,
+                read_predicate=self.predicate,
+                read_limit=self.limit,
+                partition_filter=self.partition_predicate,
+                read_type=tuple(self._read_type) if self._read_type is not None else None,
+            )
+        neutral = getattr(type(scanner), '_is_dispatch_file_scanner', False) is True
+        row_ranges = getattr(scanner, '_row_ranges', None)
+        chunk_shuffle = getattr(scanner, 'chunk_shuffle', None)
+        return ScanRequest(
+            is_primary_key_table=self.table.is_primary_key_table,
+            partition_keys=tuple(self.table.partition_keys or ()),
+            predicate=scanner.predicate,
+            user_predicate=scanner._user_predicate,
+            partition_key_predicate=scanner.partition_key_predicate,
+            explicit_partition_filter=scanner._explicit_partition_filter,
+            auth_has_non_partition_filter=scanner.auth_has_non_partition_filter,
+            limit=scanner.limit,
+            data_evolution=scanner.data_evolution,
+            deletion_vectors_enabled=getattr(scanner, 'deletion_vectors_enabled', False),
+            idx_of_this_subtask=scanner.idx_of_this_subtask,
+            number_of_para_subtasks=scanner.number_of_para_subtasks,
+            start_pos_of_this_subtask=scanner.start_pos_of_this_subtask,
+            end_pos_of_this_subtask=scanner.end_pos_of_this_subtask,
+            chunk_shuffle=tuple(chunk_shuffle) if chunk_shuffle is not None else None,
+            global_index_result=scanner._global_index_result,
+            row_ranges=(tuple((range_.from_, range_.to) for range_ in row_ranges)
+                        if row_ranges is not None else None),
+            read_predicate=scanner._user_predicate if neutral else self.predicate,
+            read_limit=scanner.limit if neutral else self.limit,
+            partition_filter=((scanner.partition_key_predicate if scanner._explicit_partition_filter else None)
+                              if neutral else self.partition_predicate),
+            read_type=tuple(self._read_type) if self._read_type is not None else None,
+            file_filters=((scanner.skip_level0, scanner.only_read_real_buckets)
+                          if neutral and scanner._policy_overrides else None),
+        )
 
     def plan(self) -> Plan:
-        auth_result = self.__auth_query()
-        # Native planning covers only a plain full-snapshot scan and bypasses the
-        # auth-aware file scanner; fall back to the normal path otherwise.
-        if (auth_result is None and self.table.options.native_plan_enabled()
-                and self._native_plan_supported()):
-            native = self._try_native_plan()
-            if native is not None:
-                return native
-        if auth_result is not None:
-            prune_scanner_by_auth(self.table, self.file_scanner, auth_result)
-        plan = self.file_scanner.scan()
-        return wrap_plan_with_auth(auth_result, plan)
+        from pypaimon.read.read_dispatch import plan_scan
+        return plan_scan(self)
 
-    def _native_plan_supported(self) -> bool:
-        # Any probe failure (e.g. a remote schema/metadata read) must fall back, not fail the scan.
-        try:
-            return self._native_plan_supported_impl()
-        except Exception as e:
-            logger.warning("Native-plan capability probe failed, falling back: %s", e)
-            return False
+    def plan_all(self) -> Plan:
+        """Plan splits including L0 and all matching data-evolution column files.
 
-    def _native_plan_supported_impl(self) -> bool:
-        """Fall back to the Python scanner for scans native can't carry:
-        shard/slice, chunk-shuffle, explicit row ranges, scored or primary-key
-        global-index results, first-row merge-engine (Rust drops L0), deletion
-        vectors, postpone bucket,
-        a primary-key table whose trimmed PK is empty (PK equals the partition
-        key; native may mark splits raw-convertible and skip merge), dynamic
-        bucket / cross-partition PK tables (unconfirmed Rust parity), a stale
-        schema without time travel, removed copy() options which Rust cannot
-        represent, unsupported time travel selectors,
-        query auth, non-main branch, incremental scans, a missing/old
-        pypaimon-rust, or a catalog / identifier Rust cannot reconstruct. Keep
-        this capability gate in sync when adding scan features."""
-        from pypaimon.read.native_plan import native_runtime_available
-        if not native_runtime_available():
-            return False
-        fs = self.file_scanner
-        if (getattr(fs, 'idx_of_this_subtask', None) is not None
-                or getattr(fs, 'start_pos_of_this_subtask', None) is not None
-                or getattr(fs, 'chunk_shuffle', None) is not None
-                or getattr(fs, '_row_ranges', None) is not None
-                or not self._native_global_index_result_supported()
-                or getattr(fs, 'deletion_vectors_enabled', False)
-                or getattr(fs, 'only_read_real_buckets', False)):
-            return False
-        loader = getattr(
-            getattr(self.table, 'catalog_environment', None),
-            'catalog_loader',
-            None,
-        )
-        context_fn = getattr(loader, 'context', None)
-        if not callable(context_fn):
-            return False
-        from pypaimon.read.native_plan import _catalog_metastore
-        if _catalog_metastore(loader) is None:
-            return False
-        context = context_fn()
-        catalog_options = getattr(context, 'options', None)
-        if catalog_options is None:
-            return False
-        if any(getattr(context, attr, None) is not None for attr in (
-                'hadoop_conf', 'prefer_io_loader', 'fallback_io_loader')):
-            return False
-        database_name = self.table.identifier.get_database_name()
-        if not database_name or database_name == UNKNOWN_DATABASE or '.' in database_name:
-            return False
-        if self.table.options.query_auth_enabled \
-                or self.table.options.merge_engine() == 'first-row' \
-                or self.table.current_branch() != 'main':
-            return False
-        # Empty trimmed PK (PK == partition key): native skips merge -> duplicate/stale rows.
-        if getattr(self.table, 'is_primary_key_table', False) \
-                and not self.table.trimmed_primary_keys:
-            return False
-        # Dynamic-bucket / cross-partition PK: Rust parity unconfirmed -> fall back.
-        from pypaimon.table.bucket_mode import BucketMode
-        if self.table.bucket_mode() in (BucketMode.HASH_DYNAMIC, BucketMode.CROSS_PARTITION):
-            return False
-        options = self.table.options.options
-        if (any(options.contains_key(key)
-                for key in _NATIVE_FAMILY_SEARCH_MODE_OPTIONS)):
-            from pypaimon.read.native_plan import native_family_search_modes_available
-            if not native_family_search_modes_available():
-                return False
-        supported_time_travel = any(
-            options.contains_key(key) for key in _NATIVE_TIME_TRAVEL_OPTIONS)
-        # Time travel intentionally carries a historical schema; other stale
-        # table objects must still fall back because Rust reloads the latest.
-        latest_schema = self.table.schema_manager.latest()
-        if (not supported_time_travel and latest_schema is not None
-                and latest_schema.id != self.table.table_schema.id):
-            return False
-        # Rust cannot remove an option persisted in the catalog-loaded schema.
-        applied_options = getattr(self.table, '_applied_dynamic_options', {}) or {}
-        allowed_options = (
-            _NATIVE_FORWARDED_OPTIONS | _NATIVE_PLAN_INDEPENDENT_OPTIONS)
-        if (set(applied_options) - allowed_options
-                or any(key in (_NATIVE_TIME_TRAVEL_OPTIONS
-                               | _NATIVE_SEARCH_MODE_OPTIONS) and value is None
-                       for key, value in applied_options.items())):
-            return False
-        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-        unsupported_scan_keys = set(SCAN_KEYS) - _NATIVE_TIME_TRAVEL_OPTIONS
-        if any(options.contains_key(k) for k in unsupported_scan_keys) \
-                or options.contains_key('scan.version'):
-            return False
-        return not options.contains(CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP)
-
-    def _native_global_index_result_supported(self) -> bool:
-        result = self.file_scanner._global_index_result
-        if result is None:
-            return True
-        if (self.table.is_primary_key_table
-                or not self.file_scanner.data_evolution):
-            return False
-        from pypaimon.globalindex.global_index_result import GlobalIndexResult
-        from pypaimon.globalindex.vector_search_result import ScoredGlobalIndexResult
-        return (isinstance(result, GlobalIndexResult)
-                and not isinstance(result, ScoredGlobalIndexResult))
-
-    def _native_global_index_row_ranges(self) -> Optional[List[Tuple[int, int]]]:
-        result = self.file_scanner._global_index_result
-        if result is None:
-            return None
-        return [(range_.from_, range_.to)
-                for range_ in result.results().to_range_list()]
-
-    def _try_native_plan(self) -> Optional[Plan]:
-        """Plan via pypaimon_rust, then drop partitions the predicate rejects.
-
-        Predicate and limit are pushed into Rust planning and are still enforced
-        by the reader. Empty unrestricted scans fall back to preserve snapshot
-        metadata; explicit empty row ranges are a terminal empty result.
+        Existing filters and limits still apply. Query authorization must be
+        unrestricted, as required by writer restore, overwrite and indexing.
         """
-        from pypaimon.read.native_plan import native_plan
+        from pypaimon.read.read_dispatch import plan_all
+        return plan_all(self)
 
-        try:
-            row_ranges = self._native_global_index_row_ranges()
-            native_predicate = self.predicate
-            if self.partition_predicate is not None:
-                native_predicate = PredicateBuilder.and_predicates([
-                    predicate for predicate in (
-                        native_predicate,
-                        self.file_scanner.partition_key_predicate,
-                    ) if predicate is not None
-                ])
-            splits = native_plan(
-                self.table,
-                predicate=native_predicate,
-                limit=self.limit,
-                projection=(
-                    [field.name for field in self._read_type]
-                    if self._read_type is not None else None),
-                row_ranges=row_ranges,
-            )
-            if not splits:
-                return Plan([]) if row_ranges is not None else None
-            snapshot_id = splits[0].snapshot_id
-            partition_predicate = self.file_scanner.partition_key_predicate
-            if partition_predicate is not None:
-                splits = [s for s in splits
-                          if getattr(s, 'partition', None) is None
-                          or partition_predicate.test(s.partition)]
-            return Plan(splits, snapshot_id=snapshot_id)
-        except Exception as e:
-            # Any native construction/planning/pruning failure -> fall back.
-            logger.warning(
-                "Native plan failed, falling back to the Python scanner: %s", e)
-            return None
-
-    def plan_for_write(self) -> Plan:
-        if self.__auth_query() is not None:
-            raise TableNoPermissionException(self.table.identifier)
-        return self.file_scanner.scan()
-
-    def __auth_query(self):
-        return resolve_auth_result(self._query_auth_fn, self._read_type)
+    def __auth_query(self, all_columns=False):
+        request = self._scan_request()
+        return authorize(self.table, self._query_auth_fn, None if all_columns else self._read_type,
+                         request.read_predicate, request.partition_filter)
 
     def scan_with_stats(self) -> Tuple[Plan, Optional[ScanStats]]:
         """Run :meth:`plan` while recording manifest / pruning counters.
 
         Only used by :meth:`ReadBuilder.explain`; the regular read path
-        keeps going through :meth:`plan`. Native planning is not tracked, so
-        stats is None on the native path -- explain reflects the real plan and
-        marks the pruning funnel as untracked.
+        keeps going through :meth:`plan`. Native scans always collect lightweight
+        counters in the same core planning pass, without opening data files.
         """
-        auth_result = self.__auth_query()
-        if (auth_result is None and self.table.options.native_plan_enabled()
-                and self._native_plan_supported()):
-            native = self._try_native_plan()
-            if native is not None:
-                return native, None
-        if auth_result is not None:
-            prune_scanner_by_auth(self.table, self.file_scanner, auth_result)
-        plan, stats = self.file_scanner.scan_with_stats()
-        return wrap_plan_with_auth(auth_result, plan), stats
-
-    def _create_file_scanner(self) -> FileScanner:
-        options = self.table.options.options
-        snapshot_manager = self.table.snapshot_manager()
-        manifest_list_manager = ManifestListManager(self.table)
-
-        self._validate_scan_mode()
-
-        from pypaimon.snapshot.time_travel_util import TimeTravelUtil, SCAN_KEYS
-        has_time_travel = any(options.contains_key(key) for key in SCAN_KEYS)
-        has_incremental = options.contains(CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP)
-
-        if has_incremental and has_time_travel:
-            raise ValueError(
-                "incremental-between-timestamp cannot be used together with "
-                "point-in-time scan options: %s" % SCAN_KEYS
-            )
-
-        if has_incremental:
-            ts = options.get(CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP).split(",")
-            if len(ts) != 2:
-                raise ValueError(
-                    "The incremental-between-timestamp must specific start(exclusive) and end timestamp. But is: " +
-                    options.get(CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP))
-            earliest_snapshot = snapshot_manager.try_get_earliest_snapshot()
-            latest_snapshot = snapshot_manager.get_latest_snapshot()
-            if earliest_snapshot is None or latest_snapshot is None:
-                return FileScanner(
-                    self.table,
-                    lambda: ([], None),
-                    partition_predicate=self.partition_predicate,
-                )
-            start_timestamp = int(ts[0])
-            end_timestamp = int(ts[1])
-            if start_timestamp >= end_timestamp:
-                raise ValueError(
-                    "Ending timestamp %s should be >= starting timestamp %s." % (end_timestamp, start_timestamp))
-            if (start_timestamp == end_timestamp or start_timestamp > latest_snapshot.time_millis
-                    or end_timestamp < earliest_snapshot.time_millis):
-                return FileScanner(
-                    self.table,
-                    lambda: ([], None),
-                    partition_predicate=self.partition_predicate,
-                )
-
-            starting_snapshot = snapshot_manager.earlier_or_equal_time_mills(start_timestamp)
-            earliest_snapshot = snapshot_manager.try_get_earliest_snapshot()
-
-            # If earliest_snapshot.time_millis > start_timestamp we should include the earliest_snapshot
-            if starting_snapshot is None or (earliest_snapshot and earliest_snapshot.time_millis > start_timestamp):
-                start_id = earliest_snapshot.id - 1 if earliest_snapshot else -1
-            else:
-                start_id = starting_snapshot.id
-
-            end_snapshot = snapshot_manager.earlier_or_equal_time_mills(end_timestamp)
-            latest_snapshot = snapshot_manager.get_latest_snapshot()
-            end_id = end_snapshot.id if end_snapshot else (latest_snapshot.id if latest_snapshot else -1)
-
-            def incremental_manifest():
-                snapshots_in_range = []
-                end_snapshot = snapshot_manager.get_snapshot_by_id(end_id) if end_id >= 1 else None
-                for snapshot_id in range(start_id + 1, end_id + 1):
-                    snapshot = snapshot_manager.get_snapshot_by_id(snapshot_id)
-                    end_snapshot = snapshot
-                    if snapshot.commit_kind == "APPEND":
-                        snapshots_in_range.append(snapshot)
-
-                manifests = []
-
-                for snapshot in snapshots_in_range:
-                    manifest_files = manifest_list_manager.read_delta(snapshot)
-                    manifests.extend(manifest_files)
-                return manifests, end_snapshot
-
-            return FileScanner(
-                self.table,
-                incremental_manifest,
-                self.predicate,
-                self.limit,
-                partition_predicate=self.partition_predicate,
-            )
-
-        if has_time_travel:
-            def time_travel_manifest_scanner():
-                snapshot = TimeTravelUtil.try_travel_to_snapshot(
-                    options, self.table.tag_manager(), snapshot_manager
-                )
-                if snapshot is None:
-                    raise ValueError(
-                        "Could not resolve time travel snapshot from scan options."
-                    )
-                return manifest_list_manager.read_all(snapshot), snapshot
-
-            return FileScanner(
-                self.table,
-                time_travel_manifest_scanner,
-                self.predicate,
-                self.limit,
-                partition_predicate=self.partition_predicate,
-            )
-
-        def all_manifests():
-            snapshot = snapshot_manager.get_latest_snapshot()
-            return manifest_list_manager.read_all(snapshot), snapshot
-
-        return FileScanner(
-            self.table,
-            all_manifests,
-            self.predicate,
-            self.limit,
-            partition_predicate=self.partition_predicate,
-        )
+        from pypaimon.read.read_dispatch import scan_with_stats
+        return scan_with_stats(self)
 
     def with_shard(self, idx_of_this_subtask, number_of_para_subtasks) -> 'TableScan':
-        self.file_scanner.with_shard(idx_of_this_subtask, number_of_para_subtasks)
+        if self._file_scanner is None:
+            self._execution = None
+            self._scan_configuration = self._scan_configuration.with_shard(idx_of_this_subtask, number_of_para_subtasks)
+        else:
+            self._file_scanner.with_shard(idx_of_this_subtask, number_of_para_subtasks)
         return self
 
     def with_slice(self, start_pos, end_pos) -> 'TableScan':
-        self.file_scanner.with_slice(start_pos, end_pos)
+        if self._file_scanner is None:
+            self._execution = None
+            self._scan_configuration = self._scan_configuration.with_slice(start_pos, end_pos)
+        else:
+            self._file_scanner.with_slice(start_pos, end_pos)
         return self
 
     def with_global_index_result(self, result) -> 'TableScan':
-        self.file_scanner.with_global_index_result(result)
+        if self._file_scanner is None:
+            self._execution = None
+            self._scan_configuration = self._scan_configuration.with_global_index_result(result)
+        else:
+            self._file_scanner.with_global_index_result(result)
         return self
 
     def with_row_ranges(self, row_ranges) -> 'TableScan':
-        self.file_scanner.with_row_ranges(row_ranges)
+        if self._file_scanner is None:
+            self._execution = None
+            self._scan_configuration = self._scan_configuration.with_row_ranges(row_ranges)
+        else:
+            self._file_scanner.with_row_ranges(row_ranges)
         return self
 
     def with_chunk_shuffle(self, seed: int, chunk_size: int) -> 'TableScan':
-        self.file_scanner.with_chunk_shuffle(seed, chunk_size)
+        if self._file_scanner is None:
+            self._execution = None
+            self._scan_configuration = self._scan_configuration.with_chunk_shuffle(seed, chunk_size)
+        else:
+            self._file_scanner.with_chunk_shuffle(seed, chunk_size)
         return self
 
     def _validate_scan_mode(self):
-        """Validate scan.mode against companion options using a whitelist approach.
+        _validate_scan_mode(self.table)
 
-        Each StartupMode declares exactly which scan keys are allowed. Any
-        scan key present but not in the whitelist for the resolved mode is
-        rejected. This matches Java's SchemaValidation mutual-exclusion matrix.
-        """
-        from pypaimon.common.options.core_options import StartupMode
-
-        core_options = self.table.options
-        mode = core_options.startup_mode()
-        options = core_options.options
-
-        has_snapshot_id = options.contains(CoreOptions.SCAN_SNAPSHOT_ID)
-        has_tag_name = options.contains(CoreOptions.SCAN_TAG_NAME)
-        has_watermark = options.contains(CoreOptions.SCAN_WATERMARK)
-        has_timestamp_millis = options.contains(CoreOptions.SCAN_TIMESTAMP_MILLIS)
-        has_timestamp = options.contains(CoreOptions.SCAN_TIMESTAMP)
-        has_incremental = options.contains(CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP)
-        has_file_creation_time = options.contains(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS)
-        has_creation_time = options.contains(CoreOptions.SCAN_CREATION_TIME_MILLIS)
-
-        present_keys = []
-        if has_snapshot_id:
-            present_keys.append(CoreOptions.SCAN_SNAPSHOT_ID.key())
-        if has_tag_name:
-            present_keys.append(CoreOptions.SCAN_TAG_NAME.key())
-        if has_watermark:
-            present_keys.append(CoreOptions.SCAN_WATERMARK.key())
-        if has_timestamp_millis:
-            present_keys.append(CoreOptions.SCAN_TIMESTAMP_MILLIS.key())
-        if has_timestamp:
-            present_keys.append(CoreOptions.SCAN_TIMESTAMP.key())
-        if has_incremental:
-            present_keys.append(CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key())
-        if has_file_creation_time:
-            present_keys.append(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key())
-        if has_creation_time:
-            present_keys.append(CoreOptions.SCAN_CREATION_TIME_MILLIS.key())
-
-        # scan.timestamp-millis and scan.timestamp are mutually exclusive
-        if has_timestamp_millis and has_timestamp:
-            raise ValueError(
-                "scan.timestamp-millis and scan.timestamp cannot both be set."
-            )
-
-        # Define allowed companion keys per mode
-        if mode == StartupMode.FROM_TIMESTAMP:
-            allowed = {
-                CoreOptions.SCAN_TIMESTAMP_MILLIS.key(),
-                CoreOptions.SCAN_TIMESTAMP.key(),
-            }
-            if not (has_timestamp_millis or has_timestamp):
-                raise ValueError(
-                    "scan.mode is 'from-timestamp' but neither "
-                    "scan.timestamp-millis nor scan.timestamp is set."
-                )
-        elif mode == StartupMode.FROM_SNAPSHOT_FULL:
-            allowed = {CoreOptions.SCAN_SNAPSHOT_ID.key()}
-            if not has_snapshot_id:
-                raise ValueError(
-                    "scan.mode is 'from-snapshot-full' but scan.snapshot-id is not set."
-                )
-        elif mode == StartupMode.FROM_SNAPSHOT:
-            allowed = {
-                CoreOptions.SCAN_SNAPSHOT_ID.key(),
-                CoreOptions.SCAN_TAG_NAME.key(),
-                CoreOptions.SCAN_WATERMARK.key(),
-            }
-            if not (has_snapshot_id or has_tag_name or has_watermark):
-                raise ValueError(
-                    "scan.mode is 'from-snapshot' but none of "
-                    "scan.snapshot-id, scan.tag-name, or scan.watermark is set."
-                )
-        elif mode == StartupMode.INCREMENTAL:
-            allowed = {CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key()}
-            if not has_incremental:
-                raise ValueError(
-                    "scan.mode is 'incremental' but "
-                    "incremental-between-timestamp is not set."
-                )
-        elif mode in (StartupMode.LATEST_FULL, StartupMode.LATEST):
-            allowed = set()
-        elif mode in (StartupMode.COMPACTED_FULL,
-                      StartupMode.FROM_CREATION_TIMESTAMP,
-                      StartupMode.FROM_FILE_CREATION_TIME):
-            raise ValueError(
-                f"scan.mode '{mode.value}' is not yet supported in pypaimon."
-            )
-        else:
-            allowed = set()
-
-        # Reject any scan key that's not in the whitelist for this mode
-        disallowed = [k for k in present_keys if k not in allowed]
-        if disallowed:
-            raise ValueError(
-                f"scan.mode '{mode.value}' conflicts with: {disallowed}. "
-                f"Only {sorted(allowed) if allowed else 'no scan keys'} "
-                f"are allowed for this mode."
-            )
+    def _create_file_scanner(self) -> "FileScanner":
+        from pypaimon.read.read_dispatch import new_file_scanner
+        return new_file_scanner(self)
 
 
-def prune_scanner_by_auth(table, scanner, auth_result):
-    if not auth_result.filter:
-        return
-    partition_preds, has_non_partition = __split_auth_filter(table, auth_result)
-    if partition_preds:
-        combined = PredicateBuilder.and_predicates(partition_preds)
-        scanner.auth_partition_predicate = combined
-    if has_non_partition:
-        scanner.auth_has_non_partition_filter = True
-
-
-def __split_auth_filter(table, auth_result):
-    partition_keys = list(table.partition_keys or [])
-    if not partition_keys:
-        return [], bool(auth_result.filter)
-
-    partition_preds = []
-    has_non_partition = False
-    partition_key_set = set(partition_keys)
-    partition_index_map = {name: i for i, name in enumerate(partition_keys)}
-
-    for json_str in (auth_result.filter or []):
-        pred = __try_parse_partition_predicate(table, json_str, partition_key_set, partition_index_map)
-        if pred is not None:
-            partition_preds.append(pred)
-        else:
-            has_non_partition = True
-    return partition_preds, has_non_partition
-
-
-def __try_parse_partition_predicate(table, json_str, partition_keys, partition_index_map):
-    data = _json.loads(json_str)
-    if data is None or data.get("kind") != "LEAF":
-        return None
-    transform = data.get("transform", {})
-    if transform.get("name") != "FIELD_REF":
-        return None
-    field_name = transform.get("fieldRef", {}).get("name")
-    if field_name is None or field_name not in partition_keys:
-        return None
-    field_index = partition_index_map.get(field_name)
-    if field_index is None:
-        return None
-
-    partition_field_type = None
-    for f in table.fields:
-        if f.name == field_name:
-            partition_field_type = getattr(f.type, 'type', '')
-            break
-    base_type = partition_field_type.split('(')[0] if partition_field_type else ''
-    safe_types = {'INT', 'BIGINT', 'SMALLINT', 'TINYINT', 'STRING', 'VARCHAR', 'CHAR'}
-    if base_type not in safe_types:
-        return None
-
-    function = data.get("function", "")
-    literals = data.get("literals", [])
-    method_map = {
-        "EQUAL": "equal", "NOT_EQUAL": "notEqual",
-        "LESS_THAN": "lessThan", "LESS_OR_EQUAL": "lessOrEqual",
-        "GREATER_THAN": "greaterThan", "GREATER_OR_EQUAL": "greaterOrEqual",
-        "IS_NULL": "isNull", "IS_NOT_NULL": "isNotNull",
-        "IN": "in", "NOT_IN": "notIn",
-    }
-    method = method_map.get(function)
-    if method is None:
-        return None
-    return Predicate(method=method, index=field_index, field=field_name, literals=literals)
+__all__ = [
+    "TableScan", "authorize", "latest_auth_fields", "validate_auth_rules",
+    "_validate_scan_mode", "_parse_incremental_timestamp_window",
+]

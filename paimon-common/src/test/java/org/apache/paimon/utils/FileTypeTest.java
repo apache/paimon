@@ -31,6 +31,80 @@ public class FileTypeTest {
 
     private static final String TABLE_ROOT = "hdfs://cluster/warehouse/db.db/table";
 
+    // ===== mutable files (bypass the cache) =====
+
+    @Test
+    public void testIsMutable() {
+        // Files overwritten in place under a stable path must bypass the cache.
+        assertThat(FileType.isMutable(new Path(TABLE_ROOT + "/snapshot/EARLIEST"))).isTrue();
+        assertThat(FileType.isMutable(new Path(TABLE_ROOT + "/snapshot/LATEST"))).isTrue();
+        assertThat(FileType.isMutable(new Path(TABLE_ROOT + "/consumer/consumer-myGroup")))
+                .isTrue();
+        assertThat(FileType.isMutable(new Path(TABLE_ROOT + "/service/service-primary-key-lookup")))
+                .isTrue();
+        assertThat(FileType.isMutable(new Path(TABLE_ROOT + "/tag/tag-myTag"))).isTrue();
+        assertThat(FileType.isMutable(new Path(TABLE_ROOT + "/dt=2024-01-01/bucket-0/_SUCCESS")))
+                .isTrue();
+        // A temp rewrite of a mutable file is still mutable.
+        assertThat(
+                        FileType.isMutable(
+                                new Path(
+                                        TABLE_ROOT
+                                                + "/consumer/.consumer-myGroup."
+                                                + UUID.randomUUID()
+                                                + ".tmp")))
+                .isTrue();
+
+        // Write-once files stay cacheable: a new version lands under a new name.
+        assertThat(FileType.isMutable(new Path(TABLE_ROOT + "/snapshot/snapshot-1"))).isFalse();
+        assertThat(FileType.isMutable(new Path(TABLE_ROOT + "/schema/schema-0"))).isFalse();
+        assertThat(FileType.isMutable(new Path(TABLE_ROOT + "/manifest/manifest-a1b2c3d4-0")))
+                .isFalse();
+        assertThat(FileType.isMutable(new Path(TABLE_ROOT + "/bucket-0/data-abc.orc"))).isFalse();
+    }
+
+    @Test
+    public void testTempFilesAreMutable() {
+        String uuid = UUID.randomUUID().toString();
+        Path snapshotTmp = new Path(TABLE_ROOT + "/snapshot/.snapshot-13." + uuid + ".tmp");
+        assertThat(FileType.classify(snapshotTmp)).isEqualTo(FileType.META);
+        assertThat(FileType.isMutable(snapshotTmp)).isTrue();
+        assertThat(FileType.isMutable(new Path(TABLE_ROOT + "/snapshot/snapshot-13"))).isFalse();
+
+        Path dataTmp = new Path(TABLE_ROOT + "/bucket-0/.data-abc.orc." + uuid + ".tmp");
+        assertThat(FileType.classify(dataTmp)).isEqualTo(FileType.DATA);
+        assertThat(FileType.isMutable(dataTmp)).isTrue();
+
+        // Not the createTempPath() format, judged by its own name.
+        assertThat(FileType.isMutable(new Path(TABLE_ROOT + "/bucket-0/data-abc.tmp"))).isFalse();
+    }
+
+    @Test
+    public void testIcebergMetadataIsMutable() {
+        Path versionHint = new Path(TABLE_ROOT + "/metadata/version-hint.text");
+        assertThat(FileType.isMutable(versionHint)).isTrue();
+        assertThat(FileType.classify(versionHint)).isEqualTo(FileType.DATA);
+        assertThat(FileType.isMutable(new Path(TABLE_ROOT + "/metadata/retire-pending"))).isTrue();
+        assertThat(FileType.isMutable(new Path(TABLE_ROOT + "/metadata/v3.metadata.json")))
+                .isTrue();
+        assertThat(FileType.isMutable(new Path(TABLE_ROOT + "/metadata/snap-1-1-abc.avro")))
+                .isFalse();
+    }
+
+    @Test
+    public void testTagSuccessFile() {
+        Path success = new Path(TABLE_ROOT + "/tag/tag-success-file/t1_SUCCESS");
+        assertThat(FileType.classify(success)).isEqualTo(FileType.META);
+        assertThat(FileType.isMutable(success)).isTrue();
+    }
+
+    @Test
+    public void testChangelogMetadataIsImmutable() {
+        Path changelog = new Path(TABLE_ROOT + "/changelog/changelog-5");
+        assertThat(FileType.classify(changelog)).isEqualTo(FileType.META);
+        assertThat(FileType.isMutable(changelog)).isFalse();
+    }
+
     // ===== META files =====
 
     @Test
@@ -82,6 +156,22 @@ public class FileTypeTest {
                 .isEqualTo(FileType.META);
         // service
         assertThat(FileType.classify(new Path(TABLE_ROOT + "/service/service-primary-key-lookup")))
+                .isEqualTo(FileType.META);
+    }
+
+    @Test
+    public void testManifestSidecarFiles() {
+        Path sidecar = new Path(TABLE_ROOT + "/manifest/manifest-a1b2c3d4-0.avro.sidecar");
+        assertThat(FileType.classify(sidecar)).isEqualTo(FileType.META);
+        assertThat(FileType.isMutable(sidecar)).isFalse();
+        // Sidecar names come from ManifestFileMeta#extraFiles and need not contain "manifest".
+        assertThat(
+                        FileType.classify(
+                                new Path(TABLE_ROOT + "/manifest/explicit-rewrite.avro.sidecar")))
+                .isEqualTo(FileType.META);
+        assertThat(
+                        FileType.classify(
+                                new Path(TABLE_ROOT + "/manifest/index-a1b2c3d4.avro.sidecar")))
                 .isEqualTo(FileType.META);
     }
 
@@ -154,6 +244,29 @@ public class FileTypeTest {
                                         TABLE_ROOT
                                                 + "/dt=2024-01-01/bucket-0/data-a1b2c3d4-0.parquet.index")))
                 .isEqualTo(FileType.FILE_INDEX);
+    }
+
+    // ===== parseWhitelist() =====
+
+    @Test
+    public void testParseWhitelist() {
+        assertThat(FileType.parseWhitelist("meta,global-index"))
+                .containsExactlyInAnyOrder(FileType.META, FileType.GLOBAL_INDEX);
+        assertThat(FileType.parseWhitelist(" data , unknown ,, ")).containsExactly(FileType.DATA);
+        assertThat(FileType.parseWhitelist("")).isEmpty();
+    }
+
+    @Test
+    public void testParseWhitelistWildcard() {
+        FileType[] all = {
+            FileType.META,
+            FileType.DATA,
+            FileType.BUCKET_INDEX,
+            FileType.GLOBAL_INDEX,
+            FileType.FILE_INDEX
+        };
+        assertThat(FileType.parseWhitelist("*")).containsExactlyInAnyOrder(all);
+        assertThat(FileType.parseWhitelist(" meta , * ")).containsExactlyInAnyOrder(all);
     }
 
     // ===== isIndex() =====

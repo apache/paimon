@@ -28,6 +28,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 
+from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.options import Options
 from pypaimon.catalog.catalog_context import CatalogContext
@@ -44,7 +45,7 @@ from pypaimon.table.row.generic_row import (GenericRow, GenericRowDeserializer,
 from pypaimon.table.row.row_kind import RowKind
 from pypaimon.tests.py36.pyarrow_compat import table_sort_by
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
-from pypaimon.write.file_store_commit import FileStoreCommit
+from pypaimon.execution.python.write.file_store_commit import FileStoreCommit
 
 
 class RESTAOReadWritePy36Test(RESTBaseTest):
@@ -211,7 +212,7 @@ class RESTAOReadWritePy36Test(RESTBaseTest):
             ('f11', pa.date32()),
         ])
         stats_enabled = random.random() < 0.5
-        options = {'metadata.stats-mode': 'full'} if stats_enabled else {}
+        options = {'metadata.stats-mode': 'full' if stats_enabled else 'none'}
         schema = Schema.from_pyarrow_schema(simple_pa_schema, options=options)
         self.rest_catalog.create_table('default.test_full_data_types', schema, False)
         table = self.rest_catalog.get_table('default.test_full_data_types')
@@ -252,12 +253,12 @@ class RESTAOReadWritePy36Test(RESTBaseTest):
 
         # to test GenericRow ability
         latest_snapshot = table.snapshot_manager().get_latest_snapshot()
-        manifest_files = table_scan.file_scanner.manifest_list_manager.read_all(latest_snapshot)
-        manifest_entries = table_scan.file_scanner.manifest_file_manager.read(
+        file_scanner = PythonTableScan(table_scan)._file_scanner()
+        manifest_files = file_scanner.manifest_list_manager.read_all(latest_snapshot)
+        manifest_entries = file_scanner.manifest_file_manager.read(
             manifest_files[0].file_name,
-            lambda row: table_scan.file_scanner._filter_manifest_entry(row),
+            lambda row: file_scanner._filter_manifest_entry(row),
             drop_stats=False)
-        # Python write does not produce value stats
         if stats_enabled:
             self.assertEqual(manifest_entries[0].file.value_stats_cols, None)
             min_value_stats = GenericRowDeserializer.from_bytes(manifest_entries[0].file.value_stats.min_values.data,
@@ -283,7 +284,7 @@ class RESTAOReadWritePy36Test(RESTBaseTest):
             ('region', pa.string()),
             ('city', pa.string())
         ])
-        schema = Schema.from_pyarrow_schema(pa_schema)
+        schema = Schema.from_pyarrow_schema(pa_schema, partition_keys=['region', 'city'])
         self.rest_catalog.create_table('default.tb', schema, False)
         table = self.rest_catalog.get_table('default.tb')
         partition_fields = [
@@ -341,7 +342,7 @@ class RESTAOReadWritePy36Test(RESTBaseTest):
             ('region', pa.string()),
             ('city', pa.string())
         ])
-        schema = Schema.from_pyarrow_schema(pa_schema)
+        schema = Schema.from_pyarrow_schema(pa_schema, partition_keys=['region', 'city'])
         self.rest_catalog.create_table('default.tb1', schema, False)
         table = self.rest_catalog.get_table('default.tb1')
         partition_fields = [

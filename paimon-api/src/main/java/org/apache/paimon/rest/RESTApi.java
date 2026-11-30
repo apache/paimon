@@ -20,11 +20,18 @@ package org.apache.paimon.rest;
 
 import org.apache.paimon.PagedList;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.annotation.Experimental;
 import org.apache.paimon.annotation.Public;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.consumer.ConsumerInfo;
 import org.apache.paimon.function.FunctionChange;
+import org.apache.paimon.management.DataPolicy;
+import org.apache.paimon.management.ListPermissionsRequest;
+import org.apache.paimon.management.ListPoliciesRequest;
+import org.apache.paimon.management.PermissionAssignment;
+import org.apache.paimon.management.PermissionResource;
+import org.apache.paimon.management.PolicyType;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.partition.PartitionStatistics;
@@ -38,27 +45,38 @@ import org.apache.paimon.rest.requests.AlterFunctionRequest;
 import org.apache.paimon.rest.requests.AlterTableRequest;
 import org.apache.paimon.rest.requests.AlterViewRequest;
 import org.apache.paimon.rest.requests.AuthTableQueryRequest;
+import org.apache.paimon.rest.requests.CommitLockRequest;
 import org.apache.paimon.rest.requests.CommitTableRequest;
 import org.apache.paimon.rest.requests.CreateBranchRequest;
 import org.apache.paimon.rest.requests.CreateDatabaseRequest;
 import org.apache.paimon.rest.requests.CreateFunctionRequest;
+import org.apache.paimon.rest.requests.CreateModelRequest;
 import org.apache.paimon.rest.requests.CreatePartitionsRequest;
 import org.apache.paimon.rest.requests.CreateTableRequest;
 import org.apache.paimon.rest.requests.CreateTagRequest;
 import org.apache.paimon.rest.requests.CreateViewRequest;
+import org.apache.paimon.rest.requests.DeleteLabelRequest;
 import org.apache.paimon.rest.requests.DropPartitionsRequest;
+import org.apache.paimon.rest.requests.DropPolicyRequest;
 import org.apache.paimon.rest.requests.ForwardBranchRequest;
+import org.apache.paimon.rest.requests.GetLabelRequest;
+import org.apache.paimon.rest.requests.GrantPermissionRequest;
 import org.apache.paimon.rest.requests.ListPartitionsByFilterRequest;
 import org.apache.paimon.rest.requests.ListPartitionsByNamesRequest;
 import org.apache.paimon.rest.requests.MarkDonePartitionsRequest;
+import org.apache.paimon.rest.requests.PolicyRequest;
 import org.apache.paimon.rest.requests.RegisterTableRequest;
 import org.apache.paimon.rest.requests.RenameTableRequest;
 import org.apache.paimon.rest.requests.ReplaceTableRequest;
 import org.apache.paimon.rest.requests.ResetConsumerRequest;
+import org.apache.paimon.rest.requests.RevokePermissionRequest;
 import org.apache.paimon.rest.requests.RollbackSchemaRequest;
 import org.apache.paimon.rest.requests.RollbackTableRequest;
+import org.apache.paimon.rest.requests.UpsertLabelRequest;
+import org.apache.paimon.rest.requests.UpsertSemanticViewRequest;
 import org.apache.paimon.rest.responses.AlterDatabaseResponse;
 import org.apache.paimon.rest.responses.AuthTableQueryResponse;
+import org.apache.paimon.rest.responses.CommitLockResponse;
 import org.apache.paimon.rest.responses.CommitTableResponse;
 import org.apache.paimon.rest.responses.ConfigResponse;
 import org.apache.paimon.rest.responses.CreatePartitionsResponse;
@@ -66,6 +84,10 @@ import org.apache.paimon.rest.responses.DropPartitionsResponse;
 import org.apache.paimon.rest.responses.ErrorResponse;
 import org.apache.paimon.rest.responses.GetDatabaseResponse;
 import org.apache.paimon.rest.responses.GetFunctionResponse;
+import org.apache.paimon.rest.responses.GetLabelResponse;
+import org.apache.paimon.rest.responses.GetModelResponse;
+import org.apache.paimon.rest.responses.GetSchemaResponse;
+import org.apache.paimon.rest.responses.GetSemanticViewResponse;
 import org.apache.paimon.rest.responses.GetTableResponse;
 import org.apache.paimon.rest.responses.GetTableSnapshotResponse;
 import org.apache.paimon.rest.responses.GetTableTokenResponse;
@@ -78,7 +100,13 @@ import org.apache.paimon.rest.responses.ListDatabasesResponse;
 import org.apache.paimon.rest.responses.ListFunctionDetailsResponse;
 import org.apache.paimon.rest.responses.ListFunctionsGloballyResponse;
 import org.apache.paimon.rest.responses.ListFunctionsResponse;
+import org.apache.paimon.rest.responses.ListLabelsResponse;
+import org.apache.paimon.rest.responses.ListModelsResponse;
 import org.apache.paimon.rest.responses.ListPartitionsResponse;
+import org.apache.paimon.rest.responses.ListPermissionsResponse;
+import org.apache.paimon.rest.responses.ListPoliciesResponse;
+import org.apache.paimon.rest.responses.ListSchemasResponse;
+import org.apache.paimon.rest.responses.ListSemanticViewsResponse;
 import org.apache.paimon.rest.responses.ListSnapshotsResponse;
 import org.apache.paimon.rest.responses.ListTableDetailsResponse;
 import org.apache.paimon.rest.responses.ListTablesGloballyResponse;
@@ -90,11 +118,13 @@ import org.apache.paimon.rest.responses.ListViewsResponse;
 import org.apache.paimon.rest.responses.PagedResponse;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.Instant;
 import org.apache.paimon.table.TableSnapshot;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.StringUtils;
+import org.apache.paimon.view.SemanticViewDefinition;
 import org.apache.paimon.view.ViewChange;
 import org.apache.paimon.view.ViewSchema;
 
@@ -106,6 +136,7 @@ import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.ObjectMap
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -118,6 +149,7 @@ import static org.apache.paimon.rest.RESTFunctionValidator.isValidFunctionName;
 import static org.apache.paimon.rest.RESTUtil.extractPrefixMap;
 import static org.apache.paimon.rest.auth.AuthProviderFactory.createAuthProvider;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
+import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
 /**
  * REST API for REST Catalog.
@@ -150,6 +182,7 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
 public class RESTApi {
 
     public static final String HEADER_PREFIX = "header.";
+    private static final String USER_AGENT_HEADER = "User-Agent";
     /**
      * Optional header carrying the URL-encoded {@link Identifier} JSON of the table which initiated
      * a dependency read.
@@ -169,6 +202,8 @@ public class RESTApi {
     public static final String FUNCTION_NAME_PATTERN = "functionNamePattern";
     public static final String PARTITION_NAME_PATTERN = "partitionNamePattern";
     public static final String TAG_NAME_PREFIX = "tagNamePrefix";
+    public static final String ENTITY_TYPE = "entityType";
+    public static final String ENTITY_NAME = "entityName";
 
     public static final long TOKEN_EXPIRATION_SAFE_TIME_MILLIS = 3_600_000L;
 
@@ -216,13 +251,26 @@ public class RESTApi {
                                             ResourcePaths.config(),
                                             queryParams,
                                             ConfigResponse.class,
-                                            new RESTAuthFunction(baseHeaders, authProvider))
+                                            new RESTAuthFunction(
+                                                    withUserAgent(baseHeaders, options),
+                                                    authProvider))
                                     .merge(options.toMap()));
             baseHeaders.putAll(extractPrefixMap(options, HEADER_PREFIX));
         }
-        this.restAuthFunction = new RESTAuthFunction(baseHeaders, authProvider);
+        this.restAuthFunction =
+                new RESTAuthFunction(withUserAgent(baseHeaders, options), authProvider);
         this.options = options;
         this.resourcePaths = ResourcePaths.forCatalogProperties(options);
+    }
+
+    /** Adds Paimon's unified User-Agent unless {@code header.User-Agent} is set. */
+    private static Map<String, String> withUserAgent(Map<String, String> headers, Options options) {
+        if (headers.keySet().stream().anyMatch(USER_AGENT_HEADER::equalsIgnoreCase)) {
+            return headers;
+        }
+        Map<String, String> result = new HashMap<>(headers);
+        result.put(USER_AGENT_HEADER, HttpClientUtils.userAgent(options));
+        return result;
     }
 
     /** Get the configured options which has been merged from REST Server. */
@@ -695,24 +743,38 @@ public class RESTApi {
         return response.isSuccess();
     }
 
-    /**
-     * Rollback instant for table.
-     *
-     * @param identifier database name and table name.
-     * @param instant instant to rollback
-     * @throws NoSuchResourceException Exception thrown on HTTP 404 means the table or the snapshot
-     *     or the tag not exists
-     * @throws ForbiddenException Exception thrown on HTTP 403 means don't have the permission for
-     *     this table
-     */
-    public void rollbackTo(Identifier identifier, Instant instant) {
-        rollbackTo(identifier, instant, null);
+    public CommitLockResponse acquireCommitLock(
+            Identifier identifier, String tableUuid, String commitUser) {
+        return client.post(
+                resourcePaths.commitLock(identifier.getDatabaseName(), identifier.getObjectName()),
+                new CommitLockRequest(tableUuid, commitUser),
+                CommitLockResponse.class,
+                restAuthFunction);
+    }
+
+    public CommitLockResponse renewCommitLock(
+            Identifier identifier, String tableUuid, String commitUser) {
+        return client.post(
+                resourcePaths.commitLock(identifier.getDatabaseName(), identifier.getObjectName())
+                        + "/renew",
+                new CommitLockRequest(tableUuid, commitUser),
+                CommitLockResponse.class,
+                restAuthFunction);
+    }
+
+    public void releaseCommitLock(Identifier identifier, String tableUuid, String commitUser) {
+        client.post(
+                resourcePaths.commitLock(identifier.getDatabaseName(), identifier.getObjectName())
+                        + "/release",
+                new CommitLockRequest(tableUuid, commitUser),
+                restAuthFunction);
     }
 
     /**
      * Rollback instant for table.
      *
      * @param identifier database name and table name.
+     * @param tableUuid expected table incarnation, or null when its UUID is unavailable
      * @param instant instant to rollback
      * @param fromSnapshot snapshot from, success only occurs when the latest snapshot is this
      *     snapshot.
@@ -721,8 +783,12 @@ public class RESTApi {
      * @throws ForbiddenException Exception thrown on HTTP 403 means don't have the permission for
      *     this table
      */
-    public void rollbackTo(Identifier identifier, Instant instant, @Nullable Long fromSnapshot) {
-        RollbackTableRequest request = new RollbackTableRequest(instant, fromSnapshot);
+    public void rollbackTo(
+            Identifier identifier,
+            @Nullable String tableUuid,
+            Instant instant,
+            @Nullable Long fromSnapshot) {
+        RollbackTableRequest request = new RollbackTableRequest(instant, fromSnapshot, tableUuid);
         client.post(
                 resourcePaths.rollbackTable(
                         identifier.getDatabaseName(), identifier.getObjectName()),
@@ -746,6 +812,34 @@ public class RESTApi {
                         identifier.getDatabaseName(), identifier.getObjectName()),
                 request,
                 restAuthFunction);
+    }
+
+    /** Load the schema of a table for the given version. */
+    public TableSchema loadSchema(Identifier identifier, String version) {
+        GetSchemaResponse response =
+                client.get(
+                        resourcePaths.schemas(
+                                identifier.getDatabaseName(), identifier.getObjectName(), version),
+                        GetSchemaResponse.class,
+                        restAuthFunction);
+        return response.getSchema();
+    }
+
+    /** Get a paged schema list of a table in descending schema ID order. */
+    public PagedList<TableSchema> listSchemasPaged(
+            Identifier identifier, @Nullable Integer maxResults, @Nullable String pageToken) {
+        ListSchemasResponse response =
+                client.get(
+                        resourcePaths.schemas(
+                                identifier.getDatabaseName(), identifier.getObjectName()),
+                        buildPagedQueryParams(maxResults, pageToken),
+                        ListSchemasResponse.class,
+                        restAuthFunction);
+        List<TableSchema> schemas = response.getSchemas();
+        if (schemas == null) {
+            return new PagedList<>(emptyList(), null);
+        }
+        return new PagedList<>(schemas, response.getNextPageToken());
     }
 
     /**
@@ -834,6 +928,250 @@ public class RESTApi {
     }
 
     /**
+     * Creates or replaces one label on an existing entity in the configured catalog prefix.
+     *
+     * <p>The server atomically upserts the binding identified by entity type, canonical entity
+     * name, and key. Only its value is replaced; other labels are unchanged. Repeating the same
+     * request leaves the same label value. Entity types and name resolution are server-defined;
+     * this client does not split, normalize, or resolve entity names.
+     *
+     * @param value label value; an empty string is allowed, null is not
+     * @throws NoSuchResourceException if the entity does not exist
+     * @throws ForbiddenException if the caller cannot label the entity
+     */
+    @Experimental
+    public void upsertLabel(String entityType, String entityName, String key, String value) {
+        client.post(
+                resourcePaths.upsertLabel(),
+                new UpsertLabelRequest(entityType, entityName, key, value),
+                restAuthFunction);
+    }
+
+    /**
+     * Gets one label attached directly to an entity.
+     *
+     * @throws NoSuchResourceException if the entity or label does not exist
+     * @throws ForbiddenException if the caller cannot read labels on the entity
+     */
+    @Experimental
+    public GetLabelResponse getLabel(String entityType, String entityName, String key) {
+        return client.post(
+                resourcePaths.getLabel(),
+                new GetLabelRequest(entityType, entityName, key),
+                GetLabelResponse.class,
+                restAuthFunction);
+    }
+
+    /** Lists all labels attached directly to an entity, following catalog pagination. */
+    @Experimental
+    public List<GetLabelResponse> listLabels(String entityType, String entityName) {
+        Map<String, String> entity = labelEntityQueryParams(entityType, entityName);
+        return listDataFromPageApi(
+                queryParams -> {
+                    queryParams.putAll(entity);
+                    return client.get(
+                            resourcePaths.labels(),
+                            queryParams,
+                            ListLabelsResponse.class,
+                            restAuthFunction);
+                });
+    }
+
+    /**
+     * Lists one page of labels attached directly to an entity.
+     *
+     * @param maxResults maximum page size, from 1 to 1000; null uses the server default
+     * @param pageToken opaque continuation token from the preceding response
+     * @throws NoSuchResourceException if the entity does not exist
+     * @throws ForbiddenException if the caller cannot read labels on the entity
+     */
+    @Experimental
+    public PagedList<GetLabelResponse> listLabelsPaged(
+            String entityType,
+            String entityName,
+            @Nullable Integer maxResults,
+            @Nullable String pageToken) {
+        checkArgument(
+                maxResults == null || (maxResults >= 1 && maxResults <= 1000),
+                "maxResults must be between 1 and 1000");
+        Map<String, String> queryParams = labelEntityQueryParams(entityType, entityName);
+        queryParams.putAll(buildPagedQueryParams(maxResults, pageToken));
+        ListLabelsResponse response =
+                client.get(
+                        resourcePaths.labels(),
+                        queryParams,
+                        ListLabelsResponse.class,
+                        restAuthFunction);
+        return new PagedList<>(response.getLabels(), response.getNextPageToken());
+    }
+
+    /**
+     * Deletes a label binding. Deleting an already absent binding succeeds.
+     *
+     * @throws NoSuchResourceException if the entity does not exist
+     * @throws ForbiddenException if the caller cannot label the entity
+     */
+    @Experimental
+    public void deleteLabel(String entityType, String entityName, String key) {
+        client.post(
+                resourcePaths.deleteLabel(),
+                new DeleteLabelRequest(entityType, entityName, key),
+                restAuthFunction);
+    }
+
+    /**
+     * Creates or atomically replaces the complete semantic model definition. The last successful
+     * write takes effect. SQL view name conflicts return HTTP 409, mapped to
+     * AlreadyExistsException.
+     */
+    @Experimental
+    public GetSemanticViewResponse upsertSemanticView(
+            Identifier identifier, SemanticViewDefinition definition) {
+        checkArgument(identifier != null, "identifier must not be null");
+        return client.post(
+                resourcePaths.semanticView(
+                        identifier.getDatabaseName(), identifier.getObjectName()),
+                new UpsertSemanticViewRequest(definition),
+                GetSemanticViewResponse.class,
+                restAuthFunction);
+    }
+
+    /** Gets the complete model definition. Missing objects return HTTP 404. */
+    @Experimental
+    public GetSemanticViewResponse getSemanticView(Identifier identifier) {
+        checkArgument(identifier != null, "identifier must not be null");
+        return client.get(
+                resourcePaths.semanticView(
+                        identifier.getDatabaseName(), identifier.getObjectName()),
+                GetSemanticViewResponse.class,
+                restAuthFunction);
+    }
+
+    /** Lists semantic view names only, following catalog pagination. */
+    @Experimental
+    public List<String> listSemanticViews(String database) {
+        return PagedList.listAllFromPagedApi(
+                token -> listSemanticViewsPaged(database, null, token));
+    }
+
+    /** Lists names with a page size of 1 to 1000, or the server default when null. */
+    @Experimental
+    public PagedList<String> listSemanticViewsPaged(
+            String database, @Nullable Integer maxResults, @Nullable String pageToken) {
+        checkArgument(
+                maxResults == null || (maxResults >= 1 && maxResults <= 1000),
+                "maxResults must be between 1 and 1000");
+        ListSemanticViewsResponse response =
+                client.get(
+                        resourcePaths.semanticViews(database),
+                        buildPagedQueryParams(maxResults, pageToken),
+                        ListSemanticViewsResponse.class,
+                        restAuthFunction);
+        return new PagedList<>(response.getSemanticViews(), response.getNextPageToken());
+    }
+
+    /** Deletes a semantic view; an absent object returns HTTP 404. */
+    @Experimental
+    public void deleteSemanticView(Identifier identifier) {
+        checkArgument(identifier != null, "identifier must not be null");
+        client.delete(
+                resourcePaths.semanticView(
+                        identifier.getDatabaseName(), identifier.getObjectName()),
+                restAuthFunction);
+    }
+
+    /** Lists permissions on an exact resource in the configured REST catalog. */
+    @Experimental
+    public ListPermissionsResponse listPermissions(ListPermissionsRequest request) {
+        Map<String, String> queryParams = Maps.newHashMap();
+        putQueryParameter(queryParams, "resourceType", request.getResourceType().name());
+        putQueryParameter(queryParams, "database", request.getDatabase());
+        putQueryParameter(queryParams, "table", request.getTable());
+        putQueryParameter(queryParams, "function", request.getFunction());
+        putQueryParameter(queryParams, "view", request.getView());
+        putQueryParameter(queryParams, "principal", request.getPrincipal());
+        putQueryParameter(queryParams, "access", request.getAccess());
+        if (request.getMaxResults() != null) {
+            queryParams.put(MAX_RESULTS, request.getMaxResults().toString());
+        }
+        putQueryParameter(queryParams, PAGE_TOKEN, request.getPageToken());
+        return client.get(
+                resourcePaths.permissions(),
+                queryParams,
+                ListPermissionsResponse.class,
+                restAuthFunction);
+    }
+
+    /** Grants a permission for the configured REST catalog. */
+    @Experimental
+    public void grantPermission(PermissionAssignment assignment) {
+        client.post(
+                resourcePaths.grantPermission(),
+                new GrantPermissionRequest(assignment),
+                restAuthFunction);
+    }
+
+    /** Revokes a permission for the configured REST catalog. */
+    @Experimental
+    public void revokePermission(PermissionResource resource, String access, String principal) {
+        client.post(
+                resourcePaths.revokePermission(),
+                new RevokePermissionRequest(resource, access, principal),
+                restAuthFunction);
+    }
+
+    /** Lists policies attached to an exact table resource. */
+    @Experimental
+    public ListPoliciesResponse listPolicies(ListPoliciesRequest request) {
+        Map<String, String> queryParams = Maps.newHashMap();
+        if (request.getType() != null) {
+            putQueryParameter(queryParams, "type", request.getType().name());
+        }
+        putQueryParameter(queryParams, "principal", request.getPrincipal());
+        putQueryParameter(queryParams, "column", request.getColumn());
+        if (request.getMaxResults() != null) {
+            queryParams.put(MAX_RESULTS, request.getMaxResults().toString());
+        }
+        putQueryParameter(queryParams, PAGE_TOKEN, request.getPageToken());
+        return client.get(
+                resourcePaths.policies(request.getResource()),
+                queryParams,
+                ListPoliciesResponse.class,
+                restAuthFunction);
+    }
+
+    /** Creates a principal policy on its attachment resource. */
+    @Experimental
+    public void createPolicy(DataPolicy policy) {
+        client.post(
+                resourcePaths.policies(policy.getResource()),
+                new PolicyRequest(policy),
+                restAuthFunction);
+    }
+
+    /** Drops a principal policy from its exact attachment resource. */
+    @Experimental
+    public void dropPolicy(
+            PermissionResource resource,
+            PolicyType type,
+            String principal,
+            @Nullable String column,
+            boolean ignoreIfNotExists) {
+        checkNotNull(resource, "resource cannot be null").validatePolicyAttachment();
+        try {
+            client.post(
+                    resourcePaths.dropPolicy(resource),
+                    new DropPolicyRequest(type, principal, column),
+                    restAuthFunction);
+        } catch (NoSuchResourceException e) {
+            if (!ignoreIfNotExists
+                    || !ErrorResponse.RESOURCE_TYPE_POLICY.equals(e.resourceType())) {
+                throw e;
+            }
+        }
+    }
+
+    /**
      * Drop table.
      *
      * @param identifier database name and table name.
@@ -872,16 +1210,48 @@ public class RESTApi {
                 restAuthFunction);
     }
 
-    /** Create partitions for table, ignoring partitions which already exist. */
+    /**
+     * Create partitions for table, optionally reporting their statistics in the same request, so
+     * that a partition is never registered by a request whose statistics failed on their own. A
+     * server that stores no statistics still registers the partitions.
+     *
+     * <p>How a report combines with the stored values is per field. Replacing overwrites all four
+     * of recordCount, fileSizeInBytes, fileCount and lastFileCreationTime; adding sums the three
+     * counts and keeps the later creation time, since two timestamps do not add. A field reported
+     * as unknown leaves the stored one alone either way, and a report never creates or removes a
+     * partition row.
+     *
+     * <p>For an existing partition, omitting {@code path} keeps its location, and naming the
+     * partition's own default directory returns it there without deleting data, which needs
+     * replacement statistics for that partition. Additive statistics are rejected for a Format
+     * Table partition that already has a custom location.
+     *
+     * @param identifier database name and table name
+     * @param partitions partitions to be created
+     * @param ignoreIfExists if false, fail when any partition already exists and apply none of the
+     *     batch
+     * @param statistics statistics to report, matched to {@code partitions} by {@link
+     *     PartitionStatistics#spec()} rather than by position, or null to report none
+     * @param replaceStatistics whether the report replaces the stored values rather than adding to
+     *     them; ignored when {@code statistics} is null, and not sent at all in that case
+     * @param partitionOptions options aligned with {@code partitions} by position, or null; a
+     *     {@code path} naming the partition's default directory returns it there
+     * @return the partitions the server created and the ones it already held
+     */
     public CreatePartitionsResponse createPartitions(
-            Identifier identifier, List<Map<String, String>> partitions) {
-        return createPartitions(identifier, partitions, true);
-    }
-
-    /** Create partitions for table. */
-    public CreatePartitionsResponse createPartitions(
-            Identifier identifier, List<Map<String, String>> partitions, boolean ignoreIfExists) {
-        CreatePartitionsRequest request = new CreatePartitionsRequest(partitions, ignoreIfExists);
+            Identifier identifier,
+            List<Map<String, String>> partitions,
+            boolean ignoreIfExists,
+            @Nullable List<PartitionStatistics> statistics,
+            boolean replaceStatistics,
+            @Nullable List<Map<String, String>> partitionOptions) {
+        CreatePartitionsRequest request =
+                new CreatePartitionsRequest(
+                        partitions,
+                        ignoreIfExists,
+                        statistics,
+                        statistics == null ? null : replaceStatistics,
+                        partitionOptions);
         return client.post(
                 resourcePaths.partitions(identifier.getDatabaseName(), identifier.getObjectName()),
                 request,
@@ -1359,7 +1729,8 @@ public class RESTApi {
             throw new NoSuchResourceException(
                     ErrorResponse.RESOURCE_TYPE_FUNCTION,
                     identifier.getObjectName(),
-                    "Invalid function name: " + identifier.getObjectName());
+                    "Invalid function name: %s",
+                    identifier.getObjectName());
         }
         return client.get(
                 resourcePaths.function(identifier.getDatabaseName(), identifier.getObjectName()),
@@ -1397,6 +1768,47 @@ public class RESTApi {
         checkFunctionName(identifier.getObjectName());
         client.delete(
                 resourcePaths.function(identifier.getDatabaseName(), identifier.getObjectName()),
+                restAuthFunction);
+    }
+
+    /** List model metadata for a database. */
+    public List<GetModelResponse> listModels(String databaseName) {
+        return listDataFromPageApi(
+                queryParams ->
+                        client.get(
+                                resourcePaths.models(databaseName),
+                                queryParams,
+                                ListModelsResponse.class,
+                                restAuthFunction));
+    }
+
+    /** Get model metadata by identifier. */
+    public GetModelResponse getModel(Identifier identifier) {
+        return client.get(
+                resourcePaths.model(identifier.getDatabaseName(), identifier.getObjectName()),
+                GetModelResponse.class,
+                restAuthFunction);
+    }
+
+    /** Create model metadata and return its persisted representation. */
+    public GetModelResponse createModel(Identifier identifier, CreateModelRequest request) {
+        checkArgument(
+                !".".equals(request.getName()) && !"..".equals(request.getName()),
+                "Model name must not be a dot segment");
+        checkArgument(
+                identifier.getObjectName().equals(request.getName()),
+                "Model request name must match the identifier");
+        return client.post(
+                resourcePaths.models(identifier.getDatabaseName()),
+                request,
+                GetModelResponse.class,
+                restAuthFunction);
+    }
+
+    /** Drop model metadata by identifier. */
+    public void dropModel(Identifier identifier) {
+        client.delete(
+                resourcePaths.model(identifier.getDatabaseName(), identifier.getObjectName()),
                 restAuthFunction);
     }
 
@@ -1670,7 +2082,7 @@ public class RESTApi {
             if (response.data() != null) {
                 results.addAll(response.data());
             }
-            if (pageToken == null || response.data() == null || response.data().isEmpty()) {
+            if (pageToken == null) {
                 break;
             }
         } while (StringUtils.isNotEmpty(pageToken));
@@ -1703,5 +2115,24 @@ public class RESTApi {
     @VisibleForTesting
     RESTAuthFunction authFunction() {
         return restAuthFunction;
+    }
+
+    private static Map<String, String> labelEntityQueryParams(
+            String entityType, String entityName) {
+        checkArgument(
+                entityType != null && !entityType.trim().isEmpty(), "entityType must not be blank");
+        checkArgument(
+                entityName != null && !entityName.trim().isEmpty(), "entityName must not be blank");
+        Map<String, String> queryParams = Maps.newHashMap();
+        queryParams.put(ENTITY_TYPE, entityType);
+        queryParams.put(ENTITY_NAME, entityName);
+        return queryParams;
+    }
+
+    private static void putQueryParameter(
+            Map<String, String> queryParams, String name, @Nullable String value) {
+        if (StringUtils.isNotEmpty(value)) {
+            queryParams.put(name, value);
+        }
     }
 }

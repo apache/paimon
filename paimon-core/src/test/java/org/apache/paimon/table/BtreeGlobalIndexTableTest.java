@@ -22,28 +22,37 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.DataEvolutionBatchScan;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexCoverage;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
+import org.apache.paimon.globalindex.DataEvolutionIndexSchema;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.globalindex.btree.BTreeIndexOptions;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexTestUtils;
+import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
+import org.apache.paimon.io.CompactIncrement;
+import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.TopN;
+import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
@@ -58,14 +67,22 @@ import org.apache.logging.log4j.core.Logger;
 import org.apache.logging.log4j.core.appender.OutputStreamAppender;
 import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.apache.paimon.predicate.SortValue.NullOrdering.NULLS_LAST;
 import static org.apache.paimon.predicate.SortValue.SortDirection.ASCENDING;
@@ -75,6 +92,35 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 /** Test for BTree indexed batch scan. */
 public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
+
+    @Test
+    public void testSharedFieldOptionsUsedByBuildAndScan() throws Exception {
+        Schema schema = schemaDefault();
+        Map<String, String> options = new HashMap<>(schema.options());
+        options.put("global-index.btree.index-columns", "f1");
+        options.put("btree-index.block-size", "invalid table default");
+        options.put("btree-index.fallback-scan-max-size", "invalid table default");
+        options.put(
+                "fields.f1.index-options",
+                "{\"block-size\":\"4 kb\",\"fallback-scan-max-size\":\"1 mb\"}");
+        catalog.createTable(
+                identifier(),
+                new Schema(
+                        schema.fields(),
+                        schema.partitionKeys(),
+                        schema.primaryKeys(),
+                        options,
+                        schema.comment()),
+                false);
+        write(2);
+        createIndex("f1");
+
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier());
+        Predicate predicate =
+                new PredicateBuilder(table.rowType()).equal(1, BinaryString.fromString("a1"));
+        assertThat(globalIndexScan(table, predicate).toRangeList())
+                .containsExactly(new Range(1, 1));
+    }
 
     @Test
     public void testBTreeGlobalIndex() throws Exception {
@@ -151,6 +197,414 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
                         });
 
         assertThat(readF1).containsExactly("a200", "a300", "a400", "a56789");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"btree", "bitmap"})
+    public void testAdaptiveScalarIndexRangeLimit(String indexType) throws Exception {
+        createTableDefault();
+        // Leave a matching row outside index coverage.
+        appendRows(0, 1);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier());
+        BinaryString match = BinaryString.fromString("a0");
+        BinaryString other = BinaryString.fromString("other");
+        BatchWriteBuilder writes = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writes.newWrite();
+                BatchTableCommit commit = writes.newCommit()) {
+            for (int i = 1; i <= 6; i++) {
+                write.write(GenericRow.of(i, i % 2 == 0 ? match : other, other));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        createIndex("f1", Collections.singletonList(new Range(1, 6)), indexType);
+
+        String rangeLimit = CoreOptions.DATA_EVOLUTION_SCALAR_INDEX_MAX_SELECTION_RANGES.key();
+        FileStoreTable adaptive = table.copy(Collections.singletonMap(rangeLimit, "4"));
+        Predicate predicate = new PredicateBuilder(table.rowType()).equal(1, match);
+        assertThat(adaptive.newReadBuilder().withFilter(predicate).newScan().plan().splits())
+                .isNotEmpty()
+                .hasOnlyElementsOfType(IndexedSplit.class);
+
+        FileStoreTable limited = adaptive.copy(Collections.singletonMap(rangeLimit, "3"));
+        ReadBuilder read =
+                limited.newReadBuilder().withFilter(predicate).withProjection(new int[] {0});
+        TableScan.Plan plan = read.newScan().plan();
+        assertThat(plan.splits()).isNotEmpty().hasOnlyElementsOfType(DataSplit.class);
+        List<Integer> ids = new ArrayList<>();
+        read.newRead()
+                .executeFilter()
+                .createReader(plan)
+                .forEachRemaining(row -> ids.add(row.getInt(0)));
+        assertThat(ids).containsExactlyInAnyOrder(0, 2, 4, 6);
+
+        FileStoreTable fastAtLimit = tableWithSearchMode(limited, "fast");
+        assertThat(fastAtLimit.newReadBuilder().withFilter(predicate).newScan().plan().splits())
+                .isNotEmpty()
+                .hasOnlyElementsOfType(IndexedSplit.class);
+
+        FileStoreTable unlimited = limited.copy(Collections.singletonMap(rangeLimit, "0"));
+        assertThat(unlimited.newReadBuilder().withFilter(predicate).newScan().plan().splits())
+                .isNotEmpty()
+                .hasOnlyElementsOfType(IndexedSplit.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"btree", "bitmap"})
+    public void testAdaptiveScalarIndexFallsBackOnPinnedSnapshot(String indexType)
+            throws Exception {
+        createTableDefault();
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier());
+        int rowCount = 200_002;
+        BinaryString match = BinaryString.fromString("match");
+        BinaryString other = BinaryString.fromString("other");
+        BinaryString point = BinaryString.fromString("point");
+        BatchWriteBuilder writes = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writes.newWrite();
+                BatchTableCommit commit = writes.newCommit()) {
+            for (int i = 0; i < rowCount; i++) {
+                BinaryString value = i % 2 == 0 ? match : other;
+                write.write(GenericRow.of(i, value, other));
+            }
+            write.write(GenericRow.of(rowCount, point, other));
+            commit.commit(write.prepareCommit());
+        }
+        createIndex("f1", null, indexType);
+        long indexedSnapshot = table.snapshotManager().latestSnapshot().id();
+        try (BatchTableWrite write = writes.newWrite();
+                BatchTableCommit commit = writes.newCommit()) {
+            write.write(GenericRow.of(rowCount + 1, match, other));
+            commit.commit(write.prepareCommit());
+        }
+
+        Map<String, String> adaptiveOptions =
+                Collections.singletonMap(
+                        CoreOptions.DATA_EVOLUTION_SCALAR_INDEX_MAX_SELECTION_RANGES.key(),
+                        "100000");
+        FileStoreTable pinned =
+                table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.SCAN_SNAPSHOT_ID.key(),
+                                Long.toString(indexedSnapshot)));
+        FileStoreTable adaptive = pinned.copy(adaptiveOptions);
+        PredicateBuilder predicates = new PredicateBuilder(table.rowType());
+        Predicate predicate = predicates.equal(1, match);
+        assertThat(pinned.newReadBuilder().withFilter(predicate).newScan().plan().splits())
+                .isNotEmpty()
+                .hasOnlyElementsOfType(IndexedSplit.class);
+        List<Integer> expectedIds =
+                IntStream.range(0, rowCount / 2)
+                        .map(i -> 2 * i)
+                        .boxed()
+                        .collect(Collectors.toList());
+        for (String mode : Arrays.asList("full", "detail", "fast")) {
+            ReadBuilder read =
+                    tableWithSearchMode(adaptive, mode)
+                            .newReadBuilder()
+                            .withFilter(predicate)
+                            .withProjection(new int[] {0});
+            List<Split> splits = read.newScan().plan().splits();
+            assertThat(splits)
+                    .as("%s overflow", mode)
+                    .isNotEmpty()
+                    .allSatisfy(
+                            split ->
+                                    assertThat(split)
+                                            .isInstanceOfSatisfying(
+                                                    DataSplit.class,
+                                                    data ->
+                                                            assertThat(data.snapshotId())
+                                                                    .isEqualTo(indexedSnapshot)));
+            List<Integer> ids = readIds(read, splits);
+            Collections.sort(ids);
+            assertThat(ids).containsExactlyElementsOf(expectedIds);
+        }
+
+        assertThat(
+                        adaptive.newReadBuilder()
+                                .withFilter(predicates.equal(1, point))
+                                .newScan()
+                                .plan()
+                                .splits())
+                .isNotEmpty()
+                .hasOnlyElementsOfType(IndexedSplit.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"btree", "bitmap"})
+    public void testFastRangeOverflowUsesOrdinaryScan(String indexType) throws Exception {
+        createTableDefault();
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier());
+        BinaryString match = BinaryString.fromString("match");
+        BinaryString other = BinaryString.fromString("other");
+        BatchWriteBuilder writes = table.newBatchWriteBuilder();
+        for (int start = 0; start < 32; start += 8) {
+            try (BatchTableWrite write = writes.newWrite();
+                    BatchTableCommit commit = writes.newCommit()) {
+                for (int id = start; id < start + 8; id++) {
+                    int position = id % 8;
+                    write.write(
+                            GenericRow.of(
+                                    id,
+                                    position == 0 || position >= 4 && id % 2 == 0 ? match : other,
+                                    position <= 4 && id % 2 == 0 ? match : other));
+                }
+                commit.commit(write.prepareCommit());
+            }
+        }
+        createIndex("f1", Collections.singletonList(new Range(0, 15)), indexType);
+        createIndex("f2", Collections.singletonList(new Range(8, 23)), indexType);
+
+        FileStoreTable fast = tableWithSearchMode(table, "fast");
+        FileStoreTable capped =
+                fast.copy(
+                        Collections.singletonMap(
+                                CoreOptions.DATA_EVOLUTION_SCALAR_INDEX_MAX_SELECTION_RANGES.key(),
+                                "1"));
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate left =
+                PredicateBuilder.and(
+                        builder.greaterOrEqual(1, match),
+                        builder.lessThan(1, BinaryString.fromString("match-z")));
+        Predicate right = builder.equal(2, match);
+        assertFastOverflowUsesOrdinaryScan(
+                fast,
+                capped,
+                PredicateBuilder.or(left, right),
+                Arrays.asList(0, 4, 6, 8, 10, 12, 14, 16, 18, 20));
+        assertFastOverflowUsesOrdinaryScan(
+                fast, capped, PredicateBuilder.and(left, right), Arrays.asList(8, 12));
+        assertFastOverflowUsesOrdinaryScan(
+                fast,
+                capped.copy(
+                        Collections.singletonMap(
+                                CoreOptions.SOURCE_SPLIT_TARGET_SIZE.key(), "1 b")),
+                PredicateBuilder.and(builder.greaterThan(0, 3), PredicateBuilder.or(left, right)),
+                Arrays.asList(4, 6, 8, 10, 12, 14, 16, 18, 20));
+    }
+
+    private void assertFastOverflowUsesOrdinaryScan(
+            FileStoreTable fast,
+            FileStoreTable capped,
+            Predicate predicate,
+            List<Integer> expectedFast)
+            throws IOException {
+        ReadBuilder exact =
+                fast.newReadBuilder().withFilter(predicate).withProjection(new int[] {0});
+        List<Split> exactSplits = exact.newScan().plan().splits();
+        assertThat(exactSplits).isNotEmpty().hasOnlyElementsOfType(IndexedSplit.class);
+        assertThat(readIds(exact, exactSplits)).containsExactlyInAnyOrderElementsOf(expectedFast);
+
+        ReadBuilder ordinary =
+                capped.copy(
+                                Collections.singletonMap(
+                                        CoreOptions.GLOBAL_INDEX_ENABLED.key(), "false"))
+                        .newReadBuilder()
+                        .withFilter(predicate)
+                        .withProjection(new int[] {0});
+        List<Split> ordinarySplits = ordinary.newScan().plan().splits();
+
+        ReadBuilder limited =
+                capped.newReadBuilder().withFilter(predicate).withProjection(new int[] {0});
+        List<Split> planned = limited.newScan().plan().splits();
+        assertThat(planned)
+                .isNotEmpty()
+                .hasOnlyElementsOfType(DataSplit.class)
+                .containsExactlyInAnyOrderElementsOf(ordinarySplits);
+        assertThat(readIds(limited, planned))
+                .containsExactlyInAnyOrderElementsOf(readIds(ordinary, ordinarySplits));
+    }
+
+    private List<Integer> readIds(ReadBuilder read, List<Split> splits) throws IOException {
+        List<Integer> ids = new ArrayList<>();
+        for (Split split : splits) {
+            read.newRead()
+                    .executeFilter()
+                    .createReader(split)
+                    .forEachRemaining(row -> ids.add(row.getInt(0)));
+        }
+        return ids;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"btree", "bitmap"})
+    public void testAdaptiveScalarIndexKeepsGroupPruningWhenRangesOverflow(String indexType)
+            throws Exception {
+        createTableDefault();
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier());
+        int rowCount = 200_002;
+        BinaryString match = BinaryString.fromString("match");
+        BinaryString other = BinaryString.fromString("other");
+        BinaryString updated = BinaryString.fromString("updated");
+        BatchWriteBuilder writes = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writes.newWrite();
+                BatchTableCommit commit = writes.newCommit()) {
+            for (int i = 0; i < rowCount; i++) {
+                write.write(GenericRow.of(i, i % 2 == 0 ? match : other, other));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        try (BatchTableWrite write =
+                        writes.newWrite()
+                                .withWriteType(
+                                        table.rowType().project(Collections.singletonList("f2")));
+                BatchTableCommit commit = writes.newCommit()) {
+            for (int i = 0; i < rowCount; i++) {
+                write.write(GenericRow.of(updated));
+            }
+            List<CommitMessage> messages = write.prepareCommit();
+            setFirstRowId(messages, 0);
+            commit.commit(messages);
+        }
+        try (BatchTableWrite write = writes.newWrite();
+                BatchTableCommit commit = writes.newCommit()) {
+            // The column stats admit "match" in this group, but its index has no matching rows.
+            write.write(GenericRow.of(rowCount, BinaryString.fromString("a"), other));
+            write.write(GenericRow.of(rowCount + 1, BinaryString.fromString("z"), other));
+            commit.commit(write.prepareCommit());
+        }
+        createIndex("f1", null, indexType);
+        // In older groups the new column is implicitly null, even without file min/max stats.
+        catalog.alterTable(identifier(), SchemaChange.addColumn("f3", DataTypes.INT()), false);
+        table = (FileStoreTable) catalog.getTable(identifier());
+        writes = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writes.newWrite();
+                BatchTableCommit commit = writes.newCommit()) {
+            write.write(GenericRow.of(rowCount + 2, match, other, 1));
+            write.write(GenericRow.of(rowCount + 3, other, other, 1));
+            commit.commit(write.prepareCommit());
+        }
+
+        table =
+                table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.SOURCE_SPLIT_TARGET_SIZE.key(), "1 gb"));
+        PredicateBuilder predicates = new PredicateBuilder(table.rowType());
+        Predicate predicate = predicates.equal(1, match);
+        FileStoreTable withoutIndex =
+                table.copy(
+                        Collections.singletonMap(CoreOptions.GLOBAL_INDEX_ENABLED.key(), "false"));
+        TableScan.Plan beforePruning =
+                withoutIndex
+                        .newReadBuilder()
+                        .withFilter(predicate)
+                        .withProjection(new int[] {0, 2})
+                        .newScan()
+                        .plan();
+        assertThat(beforePruning.splits())
+                .singleElement()
+                .satisfies(
+                        split ->
+                                assertThat(((DataSplit) split).dataFiles())
+                                        .extracting(DataFileMeta::nonNullFirstRowId)
+                                        .containsExactlyInAnyOrder(
+                                                0L, 0L, (long) rowCount, rowCount + 2L));
+
+        FileStoreTable adaptive =
+                table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.DATA_EVOLUTION_SCALAR_INDEX_MAX_SELECTION_RANGES.key(),
+                                "100000"));
+        ReadBuilder read =
+                adaptive.newReadBuilder().withFilter(predicate).withProjection(new int[] {0, 2});
+        TableScan.Plan plan = read.newScan().plan();
+        assertThat(plan.splits())
+                .singleElement()
+                .satisfies(
+                        split ->
+                                assertThat(((DataSplit) split).dataFiles())
+                                        .extracting(DataFileMeta::nonNullFirstRowId)
+                                        .containsExactlyInAnyOrder(0L, 0L, rowCount + 2L));
+
+        List<Integer> ids = new ArrayList<>();
+        read.newRead()
+                .executeFilter()
+                .createReader(plan)
+                .forEachRemaining(
+                        row -> {
+                            int id = row.getInt(0);
+                            assertThat(row.getString(1)).isEqualTo(id < rowCount ? updated : other);
+                            ids.add(id);
+                        });
+        Collections.sort(ids);
+        assertThat(ids)
+                .containsExactlyElementsOf(
+                        IntStream.concat(
+                                        IntStream.range(0, rowCount / 2).map(i -> 2 * i),
+                                        IntStream.of(rowCount + 2))
+                                .boxed()
+                                .collect(Collectors.toList()));
+
+        Predicate compactFilter = predicates.in(1, Arrays.asList(match, other));
+        List<Split> compactSelection =
+                adaptive.newReadBuilder().withFilter(compactFilter).newScan().plan().splits();
+        assertThat(compactSelection)
+                .singleElement()
+                .isInstanceOfSatisfying(
+                        IndexedSplit.class,
+                        split ->
+                                assertThat(split.rowRanges())
+                                        .containsExactly(
+                                                new Range(0, rowCount - 1L),
+                                                new Range(rowCount + 2L, rowCount + 3L)));
+    }
+
+    @Test
+    public void testAllMatchSkipsIndexFilesAndPreservesCoverage() throws Exception {
+        createTableDefault();
+        appendDogRows(0, 20);
+        createIndex("f1");
+        createIndex("f0");
+        appendDogRows(20, 25);
+
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier());
+        int skippedFiles = 0;
+        for (IndexManifestEntry entry : table.store().newIndexFileHandler().scanEntries()) {
+            IndexFileMeta file = entry.indexFile();
+            if ("btree".equals(file.indexType())
+                    && file.globalIndexMeta().indexFieldId()
+                            == table.rowType().getField("f1").id()) {
+                // Any attempt to open the all-matching index must fail, including a cold scan.
+                assertThat(
+                                table.fileIO()
+                                        .delete(
+                                                table.store()
+                                                        .pathFactory()
+                                                        .globalIndexFileFactory()
+                                                        .toPath(file),
+                                                false))
+                        .isTrue();
+                skippedFiles++;
+            }
+        }
+        assertThat(skippedFiles).isPositive();
+
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate allMatch = builder.equal(1, BinaryString.fromString("dog"));
+        for (String mode : Arrays.asList("fast", "full", "detail")) {
+            FileStoreTable configured = tableWithSearchMode(table, mode);
+            assertThat(readF1(configured, allMatch))
+                    .containsExactlyElementsOf(
+                            Collections.nCopies(mode.equals("fast") ? 20 : 25, "dog"));
+
+            // An all-matching branch must not disable another column's selective index.
+            ReadBuilder readBuilder =
+                    configured
+                            .newReadBuilder()
+                            .withFilter(PredicateBuilder.and(allMatch, builder.equal(0, 7)));
+            TableScan.Plan plan = readBuilder.newScan().plan();
+            assertThat(readF1(readBuilder, plan)).containsExactly("dog");
+            if (mode.equals("fast")) {
+                assertThat(
+                                plan.splits().stream()
+                                        .map(IndexedSplit.class::cast)
+                                        .flatMap(split -> split.rowRanges().stream())
+                                        .collect(Collectors.toList()))
+                        .containsExactly(new Range(7, 7));
+            }
+            assertThat(readF1(configured, PredicateBuilder.or(allMatch, builder.equal(0, 7))))
+                    .containsExactlyElementsOf(
+                            Collections.nCopies(mode.equals("fast") ? 20 : 25, "dog"));
+        }
     }
 
     @Test
@@ -278,8 +732,7 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
         createIndex("f1");
         appendRows(100, 110);
 
-        FileStoreTable table =
-                tableWithSearchMode((FileStoreTable) catalog.getTable(identifier()), "full");
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier());
         TopN topN =
                 new TopN(
                         new FieldRef(1, "f1", table.rowType().getTypeAt(1)),
@@ -494,11 +947,11 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
             assertThat(logs)
                     .containsPattern(
                             "INFO Scan table '[^']+' with global index\\. "
-                                    + "searchMode='fast', total=\\d+ ms, metadata=\\d+ ms, "
+                                    + "searchMode='full', total=\\d+ ms, metadata=\\d+ ms, "
                                     + "lookup=\\d+ ms, coverage=\\d+ ms\\.")
                     .containsPattern(
                             "INFO Scan table '[^']+' with BTree global index TopN\\. "
-                                    + "searchMode='fast', topN='[^']+', total=\\d+ ms, "
+                                    + "searchMode='full', topN='[^']+', total=\\d+ ms, "
                                     + "metadata=\\d+ ms, lookup=\\d+ ms, coverage=\\d+ ms\\.")
                     .containsPattern(
                             "INFO Global index lookup table='[^']+', type='btree', "
@@ -513,13 +966,20 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
         }
     }
 
-    @Test
-    public void testBTreeGlobalIndexSearchModeControlsUnindexedData() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testBTreeGlobalIndexSearchModeControlsUnindexedData(boolean queryInReader)
+            throws Exception {
         write(500L);
         createIndex("f1");
         appendRows(500, 1000);
 
-        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier());
+        FileStoreTable table =
+                ((FileStoreTable) catalog.getTable(identifier()))
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.GLOBAL_INDEX_QUERY_IN_READER_ENABLED.key(),
+                                        Boolean.toString(queryInReader)));
         Predicate predicate =
                 new PredicateBuilder(table.rowType())
                         .in(
@@ -528,11 +988,15 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
                                         BinaryString.fromString("a100"),
                                         BinaryString.fromString("a700")));
 
-        // Default scalar-index.search-mode is 'fast': only indexed rows are
-        // returned, so the unindexed a700 is dropped.
-        assertThat(readF1(table, predicate)).containsExactly("a100");
+        assertThat(readF1(table, predicate)).containsExactlyInAnyOrder("a100", "a700");
 
         assertThat(readF1(tableWithSearchMode(table, "fast"), predicate)).containsExactly("a100");
+        FileStoreTable familyOverride =
+                tableWithSearchMode(table, "fast")
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), "full"));
+        assertThat(readF1(familyOverride, predicate)).containsExactly("a100", "a700");
         assertThat(readF1(tableWithSearchMode(table, "full"), predicate))
                 .containsExactly("a100", "a700");
         assertThat(readF1(tableWithSearchMode(table, "detail"), predicate))
@@ -544,8 +1008,7 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
                         builder.equal(1, BinaryString.fromString("a700")),
                         builder.equal(2, BinaryString.fromString("b700")));
 
-        // Default 'fast': a700 lives in the unindexed range, so it is dropped.
-        assertThat(readF1(table, andWithUnindexedField)).isEmpty();
+        assertThat(readF1(table, andWithUnindexedField)).containsExactly("a700");
         assertThat(readF1(tableWithSearchMode(table, "fast"), andWithUnindexedField)).isEmpty();
         assertThat(readF1(tableWithSearchMode(table, "full"), andWithUnindexedField))
                 .containsExactly("a700");
@@ -658,8 +1121,7 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
                         builder.equal(1, BinaryString.fromString("a700")),
                         builder.equal(2, BinaryString.fromString("b700")));
 
-        // Default 'fast': a700 is in the unindexed range, so it is dropped.
-        assertThat(readF1(table, andPredicate)).isEmpty();
+        assertThat(readF1(table, andPredicate)).containsExactly("a700");
         assertThat(readF1(tableWithSearchMode(table, "fast"), andPredicate)).isEmpty();
         assertThat(readF1(tableWithSearchMode(table, "full"), andPredicate))
                 .containsExactly("a700");
@@ -671,8 +1133,7 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
                         builder.equal(1, BinaryString.fromString("a700")),
                         builder.equal(2, BinaryString.fromString("b701")));
 
-        // Default 'fast': a700 is unindexed and dropped; a701 (f2 indexed) stays.
-        assertThat(readF1(table, orPredicate)).containsExactly("a701");
+        assertThat(readF1(table, orPredicate)).containsExactly("a700", "a701");
         assertThat(readF1(tableWithSearchMode(table, "fast"), orPredicate)).containsExactly("a701");
         assertThat(readF1(tableWithSearchMode(table, "full"), orPredicate))
                 .containsExactly("a700", "a701");
@@ -718,6 +1179,163 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
                         });
 
         assertThat(result).containsExactly("a200", "a56789");
+    }
+
+    @Test
+    public void testRebuildAcrossSchemaChangeWithMultipleGlobalIndexTypes() throws Exception {
+        write(8);
+        createIndex("f0");
+        createIndex("f0", null, "bitmap");
+        createIndex("f1", null, "bitmap");
+        FileStoreTable original = (FileStoreTable) catalog.getTable(identifier());
+        long originalSnapshotId = original.latestSnapshot().get().id();
+
+        catalog.alterTable(
+                identifier(), SchemaChange.updateColumnType("f0", DataTypes.BIGINT()), false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier());
+        Predicate idFilter = new PredicateBuilder(table.rowType()).equal(0, 7L);
+        assertThat(
+                        DataEvolutionGlobalIndexScanner.create(
+                                table, PartitionPredicate.ALWAYS_TRUE, idFilter))
+                .isEmpty();
+        assertThat(
+                        globalIndexScan(
+                                table,
+                                new PredicateBuilder(table.rowType())
+                                        .equal(1, BinaryString.fromString("a7"))))
+                .containsExactly(7L);
+
+        for (boolean queryInReader : new boolean[] {false, true}) {
+            FileStoreTable view =
+                    table.copy(
+                            Collections.singletonMap(
+                                    CoreOptions.GLOBAL_INDEX_QUERY_IN_READER_ENABLED.key(),
+                                    Boolean.toString(queryInReader)));
+            assertThat(readF1(view, idFilter)).containsExactly("a7");
+        }
+        TopN topN = new TopN(new FieldRef(0, "f0", DataTypes.BIGINT()), DESCENDING, NULLS_LAST, 1);
+        assertThat(
+                        DataEvolutionGlobalIndexScanner.createForTopN(
+                                table, PartitionPredicate.ALWAYS_TRUE, topN))
+                .isEmpty();
+        FileStoreTable historical =
+                table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.SCAN_SNAPSHOT_ID.key(),
+                                Long.toString(originalSnapshotId)));
+        assertThat(
+                        globalIndexScan(
+                                historical, new PredicateBuilder(historical.rowType()).equal(0, 7)))
+                .containsExactly(7L);
+
+        createIndexIncremental("f0", "btree");
+        createIndexIncremental("f0", "bitmap");
+        FileStoreTable rebuilt = (FileStoreTable) catalog.getTable(identifier());
+        assertThat(globalIndexScan(rebuilt, idFilter)).containsExactly(7L);
+        assertThat(rebuilt.store().newIndexFileHandler().scanEntries())
+                .hasSize(3)
+                .allSatisfy(
+                        entry -> {
+                            IndexFileMeta file = entry.indexFile();
+                            DataEvolutionIndexSourceMeta source =
+                                    DataEvolutionIndexSourceMeta.fromIndexFile(file);
+                            if (file.globalIndexMeta().indexFieldId()
+                                    == rebuilt.rowType().getField("f0").id()) {
+                                assertThat(source.sourceSchemaId())
+                                        .isEqualTo(rebuilt.schema().id());
+                                if ("btree".equals(file.indexType())) {
+                                    // This data snapshot still records the pre-ALTER schema.
+                                    assertThat(source.scanSnapshotId())
+                                            .isEqualTo(originalSnapshotId);
+                                }
+                            } else {
+                                assertThat(source.sourceSchemaId())
+                                        .isEqualTo(original.schema().id());
+                            }
+                        });
+    }
+
+    @Test
+    public void testIndexScanReadsHistoricalSchemaOnce() throws Exception {
+        write(1);
+        createIndex("f0");
+        FileStoreTable original = (FileStoreTable) catalog.getTable(identifier());
+        String historicalSchemaName = "schema-" + original.schema().id();
+        catalog.alterTable(
+                identifier(), SchemaChange.updateColumnComment("f0", "New comment"), false);
+
+        AtomicInteger historicalSchemaReads = new AtomicInteger();
+        LocalFileIO fileIO =
+                new LocalFileIO() {
+                    @Override
+                    public String readFileUtf8(Path path) throws IOException {
+                        if (historicalSchemaName.equals(path.getName())) {
+                            historicalSchemaReads.incrementAndGet();
+                        }
+                        return super.readFileUtf8(path);
+                    }
+                };
+        FileStoreTable evolved = FileStoreTableFactory.create(fileIO, original.location());
+        Predicate predicate = new PredicateBuilder(evolved.rowType()).equal(0, 0);
+        try (DataEvolutionGlobalIndexScanner scanner =
+                DataEvolutionGlobalIndexScanner.create(evolved, null, predicate).get()) {
+            assertThat(scanner.scan(predicate))
+                    .hasValueSatisfying(
+                            result -> assertThat(result.results().contains(0L)).isTrue());
+        }
+        assertThat(historicalSchemaReads.get()).isEqualTo(1);
+    }
+
+    @Test
+    public void testIndexSchemaCompatibilityUsesRecordedSchemaAndField() throws Exception {
+        write(1);
+        FileStoreTable original = (FileStoreTable) catalog.getTable(identifier());
+        long snapshotId = original.latestSnapshot().get().id();
+        catalog.alterTable(
+                identifier(), SchemaChange.updateColumnType("f0", DataTypes.BIGINT()), false);
+        FileStoreTable evolved = (FileStoreTable) catalog.getTable(identifier());
+        int changedField = evolved.rowType().getField("f0").id();
+        int unchangedField = evolved.rowType().getField("f1").id();
+        DataEvolutionIndexSchema schema = new DataEvolutionIndexSchema(evolved);
+        byte[] oldSource =
+                new DataEvolutionIndexSourceMeta(snapshotId, original.schema().id()).serialize();
+        byte[] newSource =
+                new DataEvolutionIndexSourceMeta(snapshotId, evolved.schema().id()).serialize();
+
+        assertThat(schema.isCompatible(indexFileWithSource("btree", changedField, oldSource)))
+                .isFalse();
+        assertThat(schema.isCompatible(indexFileWithSource("btree", unchangedField, oldSource)))
+                .isTrue();
+        assertThat(schema.isCompatible(indexFileWithSource("btree", changedField, newSource)))
+                .isTrue();
+        assertThat(schema.isCompatible(indexFileWithSource("btree", changedField, oldSource)))
+                .isFalse();
+        for (String indexType : Arrays.asList("full-text", "ivf-pq")) {
+            assertThat(schema.isCompatible(indexFileWithSource(indexType, changedField, oldSource)))
+                    .as("index type %s", indexType)
+                    .isTrue();
+        }
+
+        byte[] legacy =
+                ByteBuffer.allocate(16).putInt(0x44454958).putInt(1).putLong(snapshotId).array();
+        byte[] unknown = new DataEvolutionIndexSourceMeta(snapshotId).serialize();
+        for (byte[] source : Arrays.asList(null, legacy, unknown)) {
+            assertThat(schema.isCompatible(indexFileWithSource("btree", changedField, source)))
+                    .isTrue();
+            assertThat(schema.isCompatible(indexFileWithSource("btree", Integer.MAX_VALUE, source)))
+                    .isFalse();
+        }
+    }
+
+    private static IndexFileMeta indexFileWithSource(
+            String indexType, int fieldId, byte[] sourceMeta) {
+        return new IndexFileMeta(
+                indexType,
+                "index",
+                1,
+                1,
+                new GlobalIndexMeta(0, 0, fieldId, null, null, sourceMeta),
+                null);
     }
 
     @Test
@@ -794,9 +1412,14 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
     }
 
     private void createIndexIncremental(String fieldName) throws Exception {
+        createIndexIncremental(fieldName, "btree");
+    }
+
+    private void createIndexIncremental(String fieldName, String indexType) throws Exception {
         FileStoreTable table = (FileStoreTable) catalog.getTable(identifier());
         SortedGlobalIndexScanner builder =
-                new SortedGlobalIndexScanner(table, "btree").withIndexField(fieldName);
+                new SortedGlobalIndexScanner(table, indexType)
+                        .withIndexFields(Collections.singletonList(fieldName));
         ScanResult<DataSplit> scanResult =
                 builder.incrementalScan()
                         .orElseThrow(
@@ -807,7 +1430,17 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
         for (DataSplit dataSplit : scanResult.entries()) {
             commitMessages.addAll(
                     SortedGlobalIndexTestUtils.buildIndex(
-                            table, "btree", fieldName, dataSplit, scanResult.scanSnapshotId()));
+                            table, indexType, fieldName, dataSplit, scanResult.scanSnapshotId()));
+        }
+        for (IndexManifestEntry entry : scanResult.deletedIndexEntries()) {
+            commitMessages.add(
+                    new CommitMessageImpl(
+                            entry.partition(),
+                            entry.bucket(),
+                            null,
+                            DataIncrement.deleteIndexIncrement(
+                                    Collections.singletonList(entry.indexFile())),
+                            CompactIncrement.emptyIncrement()));
         }
         try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
             commit.commit(commitMessages);
@@ -819,9 +1452,15 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
     }
 
     private void createIndex(String fieldName, List<Range> rowRanges) throws Exception {
+        createIndex(fieldName, rowRanges, "btree");
+    }
+
+    private void createIndex(String fieldName, List<Range> rowRanges, String indexType)
+            throws Exception {
         FileStoreTable table = (FileStoreTable) catalog.getTable(identifier());
         SortedGlobalIndexScanner builder =
-                new SortedGlobalIndexScanner(table, "btree").withIndexField(fieldName);
+                new SortedGlobalIndexScanner(table, indexType)
+                        .withIndexFields(Collections.singletonList(fieldName));
         ScanResult<DataSplit> scanResult =
                 builder.scan()
                         .orElseThrow(
@@ -832,7 +1471,7 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
         for (DataSplit dataSplit : indexSplits(table, rowRanges, scanResult.entries())) {
             commitMessages.addAll(
                     SortedGlobalIndexTestUtils.buildIndex(
-                            table, "btree", fieldName, dataSplit, scanResult.scanSnapshotId()));
+                            table, indexType, fieldName, dataSplit, scanResult.scanSnapshotId()));
         }
         try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
             commit.commit(commitMessages);
@@ -870,6 +1509,22 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
     private FileStoreTable tableWithSearchMode(FileStoreTable table, String searchMode) {
         return table.copy(
                 Collections.singletonMap(CoreOptions.GLOBAL_INDEX_SEARCH_MODE.key(), searchMode));
+    }
+
+    private void appendDogRows(int fromInclusive, int toExclusive) throws Exception {
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier());
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            for (int i = fromInclusive; i < toExclusive; i++) {
+                write.write(
+                        GenericRow.of(
+                                i,
+                                BinaryString.fromString("dog"),
+                                BinaryString.fromString("b" + i)));
+            }
+            commit.commit(write.prepareCommit());
+        }
     }
 
     private void appendRows(int fromInclusive, int toExclusive) throws Exception {

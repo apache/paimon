@@ -117,7 +117,7 @@ public class BlobFileFormatTest {
         FormatReaderFactory readerFactory = format.createReaderFactory(null, rowType, null);
         FormatReaderContext context =
                 new FormatReaderContext(
-                        trackingFileIO, file, trackingFileIO.getFileSize(file), selection);
+                        trackingFileIO, file, trackingFileIO.getFileSize(file), selection, null);
 
         try (FileRecordReader<InternalRow> reader = readerFactory.createReader(context)) {
             TrackingSeekableInputStream stream = trackingFileIO.lastInputStream;
@@ -156,7 +156,8 @@ public class BlobFileFormatTest {
         TrackingLocalFileIO trackingFileIO = new TrackingLocalFileIO();
         FormatReaderFactory readerFactory = format.createReaderFactory(null, rowType, null);
         FormatReaderContext context =
-                new FormatReaderContext(trackingFileIO, file, trackingFileIO.getFileSize(file));
+                new FormatReaderContext(
+                        trackingFileIO, file, trackingFileIO.getFileSize(file), null, null);
         TrackingSeekableInputStream trackingInputStream;
         try (FileRecordReader<InternalRow> reader = readerFactory.createReader(context)) {
             trackingInputStream = trackingFileIO.lastInputStream;
@@ -214,7 +215,8 @@ public class BlobFileFormatTest {
         TrackingLocalFileIO trackingFileIO = new TrackingLocalFileIO();
         FormatReaderFactory readerFactory = format.createReaderFactory(null, rowType, null);
         FormatReaderContext context =
-                new FormatReaderContext(trackingFileIO, file, trackingFileIO.getFileSize(file));
+                new FormatReaderContext(
+                        trackingFileIO, file, trackingFileIO.getFileSize(file), null, null);
         TrackingSeekableInputStream trackingInputStream;
         try (FileRecordReader<InternalRow> reader = readerFactory.createReader(context)) {
             trackingInputStream = trackingFileIO.lastInputStream;
@@ -252,7 +254,8 @@ public class BlobFileFormatTest {
         RowType rowType = RowType.of(DataTypes.BLOB());
         FormatReaderFactory readerFactory = format.createReaderFactory(null, rowType, null);
         FormatReaderContext context =
-                new FormatReaderContext(trackingFileIO, file, trackingFileIO.getFileSize(file));
+                new FormatReaderContext(
+                        trackingFileIO, file, trackingFileIO.getFileSize(file), null, null);
 
         assertThatThrownBy(() -> readerFactory.createReader(context));
         assertThat(trackingFileIO.lastInputStream.closeCount).isOne();
@@ -294,7 +297,7 @@ public class BlobFileFormatTest {
 
         FormatReaderFactory readerFactory = format.createReaderFactory(null, rowType, null);
         FormatReaderContext context =
-                new FormatReaderContext(fileIO, file, fileIO.getFileSize(file));
+                new FormatReaderContext(fileIO, file, fileIO.getFileSize(file), null, null);
         List<InternalRow> rows = new ArrayList<>();
         readerFactory.createReader(context).forEachRemaining(rows::add);
 
@@ -318,7 +321,7 @@ public class BlobFileFormatTest {
 
         FormatReaderFactory readerFactory = format.createReaderFactory(null, rowType, null);
         FormatReaderContext context =
-                new FormatReaderContext(fileIO, file, fileIO.getFileSize(file));
+                new FormatReaderContext(fileIO, file, fileIO.getFileSize(file), null, null);
         List<InternalRow> rows = new ArrayList<>();
         readerFactory.createReader(context).forEachRemaining(rows::add);
 
@@ -605,7 +608,7 @@ public class BlobFileFormatTest {
                 new BlobFileFormat(false, BlobFormatWriter.DEFAULT_COPY_BUFFER_SIZE)
                         .createReaderFactory(null, rowType, null);
         FormatReaderContext context =
-                new FormatReaderContext(fileIO, file, fileIO.getFileSize(file));
+                new FormatReaderContext(fileIO, file, fileIO.getFileSize(file), null, null);
         try (FileRecordReader<InternalRow> reader = readerFactory.createReader(context)) {
             return reader.readBatch().next();
         }
@@ -652,7 +655,7 @@ public class BlobFileFormatTest {
 
         FormatReaderFactory readerFactory = format.createReaderFactory(null, rowType, null);
         FormatReaderContext context =
-                new FormatReaderContext(fileIO, file, fileIO.getFileSize(file));
+                new FormatReaderContext(fileIO, file, fileIO.getFileSize(file), null, null);
         assertThatThrownBy(
                         () -> {
                             try (FileRecordReader<InternalRow> reader =
@@ -662,6 +665,63 @@ public class BlobFileFormatTest {
                         })
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Invalid MAP<X, BLOB> payload: duplicate key.");
+    }
+
+    @Test
+    public void testMapDescriptorReadsCoalesceMetadata() throws IOException {
+        for (int entryCount : new int[] {32, 4097}) {
+            TrackingLocalFileIO trackingIO = new TrackingLocalFileIO();
+            RowType rowType = RowType.of(DataTypes.MAP(DataTypes.INT(), DataTypes.BLOB()));
+            Map<Object, Object> entries = new LinkedHashMap<>();
+            entries.put(null, null);
+            for (int i = 0; i < entryCount; i++) {
+                entries.put(i, new BlobData(i == 0 ? new byte[0] : new byte[] {1, 2, 3}));
+            }
+            Path mapFile = new Path(parent, UUID.randomUUID().toString());
+            BlobFileFormat format =
+                    new BlobFileFormat(true, BlobFormatWriter.DEFAULT_COPY_BUFFER_SIZE);
+            try (PositionOutputStream out = trackingIO.newOutputStream(mapFile, false)) {
+                FormatWriter writer = format.createWriterFactory(rowType).create(out, null);
+                writer.addElement(GenericRow.of(new GenericMap(entries)));
+                writer.close();
+            }
+
+            FormatReaderContext context =
+                    new FormatReaderContext(
+                            trackingIO, mapFile, trackingIO.getFileSize(mapFile), null, null);
+            List<InternalRow> rows = new ArrayList<>();
+            try (FileRecordReader<InternalRow> reader =
+                    format.createReaderFactory(null, rowType, null).createReader(context)) {
+                reader.forEachRemaining(rows::add);
+            }
+            GenericMap result = (GenericMap) rows.get(0).getMap(0);
+            assertThat(result.size()).isEqualTo(entryCount + 1);
+            assertThat(result.get(null)).isNull();
+            long valueStart = 4 + 9 + (long) entryCount * Integer.BYTES;
+            long valueEnd = valueStart + (entryCount - 1L) * 3;
+            for (int i = 0; i < entryCount; i++) {
+                Blob blob = (Blob) result.get(i);
+                assertThat(blob).isInstanceOf(BlobRef.class);
+                assertThat(blob.toDescriptor().offset())
+                        .isEqualTo(valueStart + Math.max(0, i - 1L) * 3);
+                assertThat(blob.toDescriptor().length()).isEqualTo(i == 0 ? 0 : 3);
+            }
+            List<long[]> ranges = trackingIO.lastInputStream.readRanges;
+            if (entryCount == 32) {
+                // File footer/index plus map header, lengths, combined indexes and keys.
+                assertThat(ranges).hasSize(6);
+            } else {
+                // Metadata larger than the buffer is read in bounded chunks, not per key.
+                assertThat(ranges.size()).isLessThan(20);
+            }
+            for (long[] range : ranges) {
+                assertThat(range[0] >= valueEnd || range[0] + range[1] <= valueStart)
+                        .as(
+                                "metadata range [%s, %s) must not read values",
+                                range[0], range[0] + range[1])
+                        .isTrue();
+            }
+        }
     }
 
     @Test
@@ -764,7 +824,8 @@ public class BlobFileFormatTest {
                     new BlobFileFormat(false, BlobFormatWriter.DEFAULT_COPY_BUFFER_SIZE)
                             .createReaderFactory(null, rowType, null);
             FormatReaderContext context =
-                    new FormatReaderContext(fileIO, mapFile, fileIO.getFileSize(mapFile));
+                    new FormatReaderContext(
+                            fileIO, mapFile, fileIO.getFileSize(mapFile), null, null);
             List<InternalRow> rows = new ArrayList<>();
             readerFactory.createReader(context).forEachRemaining(rows::add);
             GenericMap result = (GenericMap) rows.get(0).getMap(0);
@@ -829,7 +890,7 @@ public class BlobFileFormatTest {
         // read
         FormatReaderFactory readerFactory = format.createReaderFactory(null, rowType, null);
         FormatReaderContext context =
-                new FormatReaderContext(fileIO, file, fileIO.getFileSize(file));
+                new FormatReaderContext(fileIO, file, fileIO.getFileSize(file), null, null);
         List<Object> result = new ArrayList<>();
         readerFactory
                 .createReader(context)
@@ -862,7 +923,7 @@ public class BlobFileFormatTest {
         // read with selection
         RoaringBitmap32 selection = new RoaringBitmap32();
         selection.add(2);
-        context = new FormatReaderContext(fileIO, file, fileIO.getFileSize(file), selection);
+        context = new FormatReaderContext(fileIO, file, fileIO.getFileSize(file), selection, null);
         result.clear();
         readerFactory.createReader(context).forEachRemaining(row -> result.add(row.getBlob(0)));
 
@@ -898,7 +959,7 @@ public class BlobFileFormatTest {
 
         FormatReaderFactory readerFactory = format.createReaderFactory(null, rowType, null);
         FormatReaderContext context =
-                new FormatReaderContext(fileIO, file, fileIO.getFileSize(file));
+                new FormatReaderContext(fileIO, file, fileIO.getFileSize(file), null, null);
         assertThatThrownBy(
                         () -> {
                             try (FileRecordReader<InternalRow> reader =
@@ -946,7 +1007,7 @@ public class BlobFileFormatTest {
 
         FormatReaderFactory readerFactory = format.createReaderFactory(null, rowType, null);
         FormatReaderContext context =
-                new FormatReaderContext(fileIO, file, fileIO.getFileSize(file));
+                new FormatReaderContext(fileIO, file, fileIO.getFileSize(file), null, null);
         assertThatThrownBy(
                         () -> {
                             try (FileRecordReader<InternalRow> reader =
@@ -979,7 +1040,7 @@ public class BlobFileFormatTest {
         FormatReaderFactory readerFactory =
                 format.createReaderFactory(null, projectedRowType, null);
         FormatReaderContext context =
-                new FormatReaderContext(fileIO, file, fileIO.getFileSize(file));
+                new FormatReaderContext(fileIO, file, fileIO.getFileSize(file), null, null);
 
         List<InternalRow> rows = new ArrayList<>();
         readerFactory.createReader(context).forEachRemaining(rows::add);
@@ -1020,7 +1081,7 @@ public class BlobFileFormatTest {
 
         FormatReaderFactory readerFactory = format.createReaderFactory(null, rowType, null);
         FormatReaderContext context =
-                new FormatReaderContext(fileIO, file, fileIO.getFileSize(file));
+                new FormatReaderContext(fileIO, file, fileIO.getFileSize(file), null, null);
         List<Object> result = new ArrayList<>();
         readerFactory
                 .createReader(context)
@@ -1043,7 +1104,7 @@ public class BlobFileFormatTest {
 
         RoaringBitmap32 selection = new RoaringBitmap32();
         selection.add(0);
-        context = new FormatReaderContext(fileIO, file, fileIO.getFileSize(file), selection);
+        context = new FormatReaderContext(fileIO, file, fileIO.getFileSize(file), selection, null);
         result.clear();
         readerFactory
                 .createReader(context)
@@ -1076,7 +1137,7 @@ public class BlobFileFormatTest {
 
         FormatReaderFactory readerFactory = format.createReaderFactory(null, rowType, null);
         FormatReaderContext context =
-                new FormatReaderContext(fileIO, file, fileIO.getFileSize(file));
+                new FormatReaderContext(fileIO, file, fileIO.getFileSize(file), null, null);
         List<InternalRow> rows = new ArrayList<>();
         readerFactory.createReader(context).forEachRemaining(rows::add);
 
@@ -1093,7 +1154,7 @@ public class BlobFileFormatTest {
 
         RoaringBitmap32 selection = new RoaringBitmap32();
         selection.add(0);
-        context = new FormatReaderContext(fileIO, file, fileIO.getFileSize(file), selection);
+        context = new FormatReaderContext(fileIO, file, fileIO.getFileSize(file), selection, null);
         rows.clear();
         readerFactory.createReader(context).forEachRemaining(rows::add);
         assertThat(rows).hasSize(1);
@@ -1101,7 +1162,7 @@ public class BlobFileFormatTest {
 
         RowType projectedRowType = RowType.of(DataTypes.BIGINT(), rowType.getTypeAt(0));
         readerFactory = format.createReaderFactory(null, projectedRowType, null);
-        context = new FormatReaderContext(fileIO, file, fileIO.getFileSize(file));
+        context = new FormatReaderContext(fileIO, file, fileIO.getFileSize(file), null, null);
         rows.clear();
         readerFactory.createReader(context).forEachRemaining(rows::add);
         assertThat(rows.get(0).isNullAt(0)).isTrue();
@@ -1181,6 +1242,7 @@ public class BlobFileFormatTest {
         private int closeCount;
         private int readCount;
         private int seekCount;
+        private final List<long[]> readRanges = new ArrayList<>();
 
         private TrackingSeekableInputStream(SeekableInputStream delegate) {
             this.delegate = delegate;
@@ -1208,8 +1270,10 @@ public class BlobFileFormatTest {
 
         @Override
         public int read(byte[] bytes, int offset, int length) throws IOException {
+            long position = delegate.getPos();
             int read = delegate.read(bytes, offset, length);
             if (read > 0) {
+                readRanges.add(new long[] {position, read});
                 readCount += read;
             }
             return read;

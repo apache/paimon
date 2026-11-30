@@ -34,6 +34,7 @@ import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
@@ -96,7 +97,7 @@ public class LuminaVectorGlobalIndexScanTest {
 
         Path tablePath = new Path(tempDir.toString());
         fileIO = new LocalFileIO();
-        SchemaManager schemaManager = new SchemaManager(fileIO, tablePath);
+        SchemaManager schemaManager = new FileSystemSchemaManager(fileIO, tablePath);
 
         String similarityMetric = "l2";
         Schema schema =
@@ -155,7 +156,7 @@ public class LuminaVectorGlobalIndexScanTest {
     public void testVectorIndexScanWithDifferentMetrics() throws Exception {
         Path tablePath = new Path(tempDir.toString(), "inner_product");
         fileIO.mkdirs(tablePath);
-        SchemaManager schemaManager = new SchemaManager(fileIO, tablePath);
+        SchemaManager schemaManager = new FileSystemSchemaManager(fileIO, tablePath);
 
         Schema schema =
                 Schema.newBuilder()
@@ -198,14 +199,14 @@ public class LuminaVectorGlobalIndexScanTest {
         GlobalIndexFileWriter fileWriter =
                 new GlobalIndexFileWriter() {
                     @Override
-                    public String newFileName(String prefix) {
-                        return prefix + "-" + UUID.randomUUID();
+                    public String newFilePath(String prefix) {
+                        return new Path(indexDir, prefix + "-" + UUID.randomUUID()).toString();
                     }
 
                     @Override
-                    public PositionOutputStream newOutputStream(String fileName)
+                    public PositionOutputStream newOutputStream(String filePath)
                             throws IOException {
-                        return fileIO.newOutputStream(new Path(indexDir, fileName), false);
+                        return fileIO.newOutputStream(new Path(filePath), false);
                     }
                 };
 
@@ -221,14 +222,14 @@ public class LuminaVectorGlobalIndexScanTest {
         int fieldId = ipTable.rowType().getFieldIndex(vectorFieldName);
 
         for (ResultEntry entry : entries) {
-            long fileSize = fileIO.getFileSize(new Path(indexDir, entry.fileName()));
+            long fileSize = fileIO.getFileSize(new Path(entry.filePath()));
             GlobalIndexMeta globalMeta =
                     new GlobalIndexMeta(0, vectors.length - 1, fieldId, null, entry.meta());
 
             metas.add(
                     new IndexFileMeta(
                             LuminaVectorGlobalIndexerFactory.IDENTIFIER,
-                            entry.fileName(),
+                            new Path(entry.filePath()).getName(),
                             fileSize,
                             entry.rowCount(),
                             globalMeta,
@@ -288,14 +289,14 @@ public class LuminaVectorGlobalIndexScanTest {
         GlobalIndexFileWriter fileWriter =
                 new GlobalIndexFileWriter() {
                     @Override
-                    public String newFileName(String prefix) {
-                        return prefix + "-" + UUID.randomUUID();
+                    public String newFilePath(String prefix) {
+                        return new Path(indexDir, prefix + "-" + UUID.randomUUID()).toString();
                     }
 
                     @Override
-                    public PositionOutputStream newOutputStream(String fileName)
+                    public PositionOutputStream newOutputStream(String filePath)
                             throws IOException {
-                        return fileIO.newOutputStream(new Path(indexDir, fileName), false);
+                        return fileIO.newOutputStream(new Path(filePath), false);
                     }
                 };
 
@@ -312,14 +313,14 @@ public class LuminaVectorGlobalIndexScanTest {
         int fieldId = rowType.getFieldIndex(vectorFieldName);
 
         for (ResultEntry entry : entries) {
-            long fileSize = fileIO.getFileSize(new Path(indexDir, entry.fileName()));
+            long fileSize = fileIO.getFileSize(new Path(entry.filePath()));
             GlobalIndexMeta globalMeta =
                     new GlobalIndexMeta(0, vectors.length - 1, fieldId, null, entry.meta());
 
             metas.add(
                     new IndexFileMeta(
                             LuminaVectorGlobalIndexerFactory.IDENTIFIER,
-                            entry.fileName(),
+                            new Path(entry.filePath()).getName(),
                             fileSize,
                             entry.rowCount(),
                             globalMeta,

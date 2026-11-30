@@ -145,6 +145,82 @@ public class SchemaMergingUtilsTest {
     }
 
     @Test
+    public void testRejectTypeWideningOnPrimaryKeyColumn() {
+        // An INT primary key must not be widened to BIGINT by the automatic merge path: INT
+        // values hash into different buckets than their BIGINT counterparts, so the same logical
+        // key would end up in two buckets and bypass intra-bucket deduplication.
+        DataField a = new DataField(0, "a", new IntType());
+        DataField b = new DataField(1, "b", new VarCharType(VarCharType.MAX_LENGTH));
+        TableSchema current =
+                new TableSchema(
+                        0,
+                        Lists.newArrayList(a, b),
+                        1,
+                        new ArrayList<>(),
+                        Lists.newArrayList("a"),
+                        new HashMap<>(),
+                        "");
+
+        DataField aWidened = new DataField(-1, "a", new BigIntType());
+        RowType t = new RowType(Lists.newArrayList(aWidened, b));
+
+        assertThatThrownBy(() -> SchemaMergingUtils.mergeSchemas(current, t, true, false, true))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("Cannot update primary key type");
+    }
+
+    @Test
+    public void testRejectTypeWideningOnPartitionColumn() {
+        // Partition columns are equally encoded into the partition path; widening them would
+        // silently create a second partition layout for the same logical key. This uses a plain
+        // INT -> BIGINT widening with allowExplicitCast = false, so the rejection is exercised by
+        // the normal type-widening path and is independent of explicit-cast behavior.
+        DataField a = new DataField(0, "a", new IntType());
+        DataField b = new DataField(1, "b", new IntType());
+        TableSchema current =
+                new TableSchema(
+                        0,
+                        Lists.newArrayList(a, b),
+                        1,
+                        Lists.newArrayList("b"),
+                        new ArrayList<>(),
+                        new HashMap<>(),
+                        "");
+
+        DataField bWidened = new DataField(-1, "b", new BigIntType());
+        RowType t = new RowType(Lists.newArrayList(a, bWidened));
+
+        assertThatThrownBy(() -> SchemaMergingUtils.mergeSchemas(current, t, true, false, true))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("Cannot update partition column type");
+    }
+
+    @Test
+    public void testAllowTypeWideningOnNonKeyColumn() {
+        // Widening a non-key column is unaffected by the key-column guard.
+        DataField a = new DataField(0, "a", new IntType());
+        DataField b = new DataField(1, "b", new IntType());
+        TableSchema current =
+                new TableSchema(
+                        0,
+                        Lists.newArrayList(a, b),
+                        1,
+                        new ArrayList<>(),
+                        Lists.newArrayList("a"),
+                        new HashMap<>(),
+                        "");
+
+        DataField bWidened = new DataField(-1, "b", new BigIntType());
+        RowType t = new RowType(Lists.newArrayList(a, bWidened));
+
+        TableSchema merged = SchemaMergingUtils.mergeSchemas(current, t, true, false, true);
+        assertThat(merged.id()).isEqualTo(1);
+        assertThat(merged.primaryKeys()).containsExactly("a");
+        assertThat(merged.fields().get(0).type()).isEqualTo(new IntType());
+        assertThat(merged.fields().get(1).type()).isEqualTo(new BigIntType());
+    }
+
+    @Test
     public void testMergeSchemas() {
         // This will test both `mergeSchemas` and `merge` methods.
         // Init the source schema
@@ -475,6 +551,109 @@ public class SchemaMergingUtilsTest {
         assertThat(r3.isNullable()).isTrue();
         assertThat(r3.getKeyType() instanceof VarCharType).isTrue();
         assertThat(r3.getValueType() instanceof SmallIntType).isTrue();
+    }
+
+    @Test
+    public void testMergeMapTypesWithDifferentKeyTypes() {
+        AtomicInteger highestFieldId = new AtomicInteger(1);
+
+        // widening a map key must be rejected at merge time: the read layer cannot cast map
+        // keys (SchemaEvolutionUtil.createMapCastExecutor requires equal key types), so a
+        // widened key would make every pre-change file unreadable
+        DataType source = new MapType(new IntType(), new VarCharType(VarCharType.MAX_LENGTH));
+        DataType widenedKey =
+                new MapType(new BigIntType(), new VarCharType(VarCharType.MAX_LENGTH));
+        assertThatThrownBy(
+                        () ->
+                                SchemaMergingUtils.merge(
+                                        source, widenedKey, highestFieldId, true, false, true))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("different key types");
+
+        // same rejection when explicit casts are allowed: no cast can make old keys readable
+        assertThatThrownBy(
+                        () ->
+                                SchemaMergingUtils.merge(
+                                        source, widenedKey, highestFieldId, true, true, true))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("different key types");
+
+        // without type widening the key change is rejected too: the old behavior silently
+        // kept the base key type, deferring the same crash to the write-alignment/read layer
+        assertThatThrownBy(
+                        () ->
+                                SchemaMergingUtils.merge(
+                                        source, widenedKey, highestFieldId, false, false, true))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("different key types");
+
+        // a nullable map with equal keys still merges normally: nullability flows, the value
+        // widens, and the key check does not reject same-key merges
+        MapType nonNullableSource = new MapType(false, new IntType(), new IntType());
+        MapType nullableSameKey = new MapType(true, new IntType(), new BigIntType());
+        MapType merged =
+                (MapType)
+                        SchemaMergingUtils.merge(
+                                nonNullableSource,
+                                nullableSameKey,
+                                highestFieldId,
+                                true,
+                                false,
+                                true);
+        assertThat(merged.isNullable()).isFalse();
+        assertThat(merged.getKeyType() instanceof IntType).isTrue();
+        assertThat(merged.getValueType() instanceof BigIntType).isTrue();
+    }
+
+    @Test
+    public void testMergeMapKeysDifferingOnlyInNullabilityStillMerges() {
+        AtomicInteger highestFieldId = new AtomicInteger(1);
+
+        // a key that changes only nullability is not a key type change: merge ignores
+        // nullability and the read layer sees identical keys. Spark forces map keys to
+        // NOT NULL while core/Flink default to nullable, so this must stay a benign merge.
+        MapType nullableKey = new MapType(new IntType(), new IntType());
+        MapType nonNullKey = new MapType(new IntType(false), new BigIntType());
+        MapType merged =
+                (MapType)
+                        SchemaMergingUtils.merge(
+                                nullableKey, nonNullKey, highestFieldId, true, false, true);
+        // the base key's nullability flows to the result, so pre-change files stay readable
+        assertThat(merged.getKeyType() instanceof IntType).isTrue();
+        assertThat(merged.getKeyType().isNullable()).isTrue();
+        assertThat(merged.getValueType() instanceof BigIntType).isTrue();
+    }
+
+    @Test
+    public void testMergeMapKeyChangeNestedInRowIsRejected() {
+        AtomicInteger highestFieldId = new AtomicInteger(1);
+
+        // the guard must fire on the recursive path too: a map key change nested inside a
+        // row (how a real column evolves) is rejected the same as a top-level map
+        RowType base =
+                new RowType(
+                        Lists.newArrayList(
+                                new DataField(
+                                        0,
+                                        "m",
+                                        new MapType(
+                                                new IntType(),
+                                                new VarCharType(VarCharType.MAX_LENGTH)))));
+        RowType widenedKey =
+                new RowType(
+                        Lists.newArrayList(
+                                new DataField(
+                                        0,
+                                        "m",
+                                        new MapType(
+                                                new BigIntType(),
+                                                new VarCharType(VarCharType.MAX_LENGTH)))));
+        assertThatThrownBy(
+                        () ->
+                                SchemaMergingUtils.merge(
+                                        base, widenedKey, highestFieldId, true, false, true))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("different key types");
     }
 
     @Test

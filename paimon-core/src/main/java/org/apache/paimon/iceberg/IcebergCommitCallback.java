@@ -47,12 +47,14 @@ import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
+import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.schema.SchemaValidation;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitCallback;
@@ -279,6 +281,9 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
 
     @Override
     public void retry(ManifestCommittable committable) {
+        // a retry runs no pre-commit validation and may republish metadata as it stands
+        SchemaValidation.validateHistoricalIcebergTypes(
+                table.schemaManager()::listAll, table.coreOptions());
         SnapshotManager snapshotManager = table.snapshotManager();
         Snapshot snapshot =
                 snapshotManager
@@ -293,6 +298,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                                                         + commitUser
                                                         + " and identifier "
                                                         + committable.identifier()
+                                                        + " for table "
+                                                        + table.name()
                                                         + ". This is unexpected."));
         long snapshotId = snapshot.id();
         createMetadata(
@@ -339,6 +346,7 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
 
             String abandonedUuid = null;
             int abandonedLastColumnId = 0;
+            long abandonedNextRowId = 0;
             if (table.fileIO().exists(pathFactory.toMetadataPath(snapshotId))) {
                 if (metadataMatchesSnapshot(snapshotId, snapshot)) {
                     // a retry repairs hint, pointer and files only while this snapshot is
@@ -392,6 +400,9 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                 if (abandoned != null) {
                     abandonedUuid = abandoned.tableUuid();
                     abandonedLastColumnId = abandoned.lastColumnId();
+                    if (abandoned.nextRowId() != null) {
+                        abandonedNextRowId = abandoned.nextRowId();
+                    }
                 }
             }
             // steady-state commits skip the listing; anything suspicious lists the actual
@@ -414,6 +425,9 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                     }
                     abandonedLastColumnId =
                             Math.max(abandonedLastColumnId, surviving.lastColumnId());
+                    if (surviving.nextRowId() != null) {
+                        abandonedNextRowId = Math.max(abandonedNextRowId, surviving.nextRowId());
+                    }
                 }
             }
 
@@ -431,9 +445,11 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                                 .collect(Collectors.toList()),
                         snapshot,
                         baseMetadataPath,
-                        abandonedLastColumnId);
+                        abandonedLastColumnId,
+                        abandonedNextRowId);
             } else {
-                createMetadataWithoutBase(snapshotId, abandonedUuid, abandonedLastColumnId);
+                createMetadataWithoutBase(
+                        snapshotId, abandonedUuid, abandonedLastColumnId, abandonedNextRowId);
             }
 
             if (retireSuffix) {
@@ -454,16 +470,19 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
     // -------------------------------------------------------------------------------------
 
     private void createMetadataWithoutBase(long snapshotId) throws IOException {
-        createMetadataWithoutBase(snapshotId, null, 0);
+        createMetadataWithoutBase(snapshotId, null, 0, 0L);
     }
 
     private void createMetadataWithoutBase(long snapshotId, @Nullable String inheritUuid)
             throws IOException {
-        createMetadataWithoutBase(snapshotId, inheritUuid, 0);
+        createMetadataWithoutBase(snapshotId, inheritUuid, 0, 0L);
     }
 
     private void createMetadataWithoutBase(
-            long snapshotId, @Nullable String inheritUuid, int lastColumnIdFloor)
+            long snapshotId,
+            @Nullable String inheritUuid,
+            int lastColumnIdFloor,
+            long nextRowIdFloor)
             throws IOException {
         SnapshotReader snapshotReader = table.newSnapshotReader().withSnapshot(snapshotId);
         Snapshot paimonSnapshot = table.snapshotManager().snapshot(snapshotId);
@@ -525,6 +544,16 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         metrics.totalPositionDeletes = totalPositionDeleteRecords;
         metrics.totalEqualityDeletes = 0;
 
+        // a rebuild replaces metadata whose ids are already out with readers: never reuse them
+        Long snapshotFirstRowId = computeSnapshotFirstRowId(nextRowIdFloor);
+        ManifestRowIdAssignment rowIdAssignment =
+                assignManifestFirstRowIds(allManifestFileMetas, snapshotFirstRowId);
+        allManifestFileMetas = rowIdAssignment.manifests;
+        Long addedRows = snapshotFirstRowId == null ? null : rowIdAssignment.assignedRows;
+        Long nextRowId =
+                snapshotFirstRowId == null
+                        ? null
+                        : snapshotFirstRowId + rowIdAssignment.assignedRows;
         String manifestListFileName = manifestList.writeWithoutRolling(allManifestFileMetas);
 
         // current schema follows the latest; the snapshot entry records its own schema
@@ -548,8 +577,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                         snapshotSummary,
                         pathFactory.toManifestListPath(manifestListFileName).toString(),
                         snapshotSchemaId,
-                        null,
-                        null);
+                        snapshotFirstRowId,
+                        addedRows);
 
         // Tags can only be included in Iceberg if they point to an Iceberg snapshot that
         // exists. Otherwise, an Iceberg client fails to parse the metadata and all reads fail.
@@ -592,6 +621,7 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                                         IcebergPartitionField.FIRST_FIELD_ID - 1),
                         Collections.singletonList(snapshot),
                         (int) snapshotId,
+                        nextRowId,
                         refs);
 
         Path metadataPath = pathFactory.toMetadataPath(snapshotId);
@@ -606,7 +636,11 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         }
         if (!written && !metadataMatchesSnapshot(snapshotId, paimonSnapshot)) {
             // no twin published this snapshot's metadata; fail so the commit retries
-            throw new IllegalStateException("Failed to replace Iceberg metadata " + metadataPath);
+            throw new IllegalStateException(
+                    "Failed to replace Iceberg metadata "
+                            + metadataPath
+                            + " for table "
+                            + table.name());
         }
         // a delayed callback may still write its metadata (a newer commit extends it), but
         // only the current head may move the hint and the external catalog
@@ -709,7 +743,7 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         return result;
     }
 
-    /** VARIANT needs Iceberg row lineage, which Paimon Iceberg compatibility cannot publish. */
+    /** VARIANT is an Iceberg format-version-3 type; reject publishing it into v2 metadata. */
     static void checkVariantNotPublishable(RowType rowType) {
         Collection<String> variantFields = new LinkedHashSet<>();
         for (DataField field : rowType.getFields()) {
@@ -717,9 +751,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         }
         Preconditions.checkArgument(
                 variantFields.isEmpty(),
-                "Columns %s use the VARIANT type, which Paimon Iceberg compatibility cannot "
-                        + "publish: it is an Iceberg format-version-3 type that requires row "
-                        + "lineage.",
+                "Columns %s use the VARIANT type, which requires Iceberg format version 3. "
+                        + "Set 'metadata.iceberg.format-version' = '3' to publish this table.",
                 variantFields);
     }
 
@@ -910,10 +943,16 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
             List<IndexManifestEntry> indexFiles,
             Snapshot snapshot,
             Path baseMetadataPath,
-            int lastColumnIdFloor)
+            int lastColumnIdFloor,
+            long nextRowIdFloor)
             throws IOException {
         long snapshotId = snapshot.id();
         IcebergMetadata baseMetadata = IcebergMetadata.fromPath(table.fileIO(), baseMetadataPath);
+        // row ids handed out by the base or by abandoned metadata must never be reused
+        long rowIdFloor =
+                Math.max(
+                        nextRowIdFloor,
+                        baseMetadata.nextRowId() == null ? 0L : baseMetadata.nextRowId());
 
         // a base left on the abandoned timeline must be rebuilt, not extended
         if (table.snapshotManager().snapshotExists(snapshotId - 1)
@@ -928,14 +967,29 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
             createMetadataWithoutBase(
                     snapshotId,
                     baseMetadata.tableUuid(),
-                    Math.max(lastColumnIdFloor, baseMetadata.lastColumnId()));
+                    Math.max(lastColumnIdFloor, baseMetadata.lastColumnId()),
+                    rowIdFloor);
             return;
         }
 
         if (!isSameFormatVersion(baseMetadata.formatVersion())) {
             // we need to recreate iceberg metadata if format version changed
             createMetadataWithoutBase(
-                    snapshot.id(), null, Math.max(lastColumnIdFloor, baseMetadata.lastColumnId()));
+                    snapshot.id(),
+                    null,
+                    Math.max(lastColumnIdFloor, baseMetadata.lastColumnId()),
+                    rowIdFloor);
+            return;
+        }
+
+        if (formatVersion == IcebergMetadata.FORMAT_VERSION_V3
+                && baseMetadata.nextRowId() == null) {
+            // v3 base metadata written before Paimon emitted row lineage; recreate to self-heal
+            createMetadataWithoutBase(
+                    snapshot.id(),
+                    baseMetadata.tableUuid(),
+                    Math.max(lastColumnIdFloor, baseMetadata.lastColumnId()),
+                    rowIdFloor);
             return;
         }
 
@@ -959,7 +1013,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                 createMetadataWithoutBase(
                         snapshot.id(),
                         baseMetadata.tableUuid(),
-                        Math.max(lastColumnIdFloor, baseMetadata.lastColumnId()));
+                        Math.max(lastColumnIdFloor, baseMetadata.lastColumnId()),
+                        rowIdFloor);
                 return;
             }
         }
@@ -977,7 +1032,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                 createMetadataWithoutBase(
                         snapshot.id(),
                         baseMetadata.tableUuid(),
-                        Math.max(lastColumnIdFloor, baseMetadata.lastColumnId()));
+                        Math.max(lastColumnIdFloor, baseMetadata.lastColumnId()),
+                        rowIdFloor);
                 return;
             }
         }
@@ -1012,6 +1068,7 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         // In this case, if `baseMetadata` already contains this file, we should not add a
         // duplicate.
         List<IcebergManifestFileMeta> newDataManifestFileMetas;
+        List<IcebergDataFileMeta> deletedFiles = new ArrayList<>();
         String operation;
         if (isAddOnly) {
             // Fast case. We don't need to remove files from `baseMetadata`. We only need to append
@@ -1028,7 +1085,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                             modifiedPartitions,
                             baseDataManifestFileMetas,
                             snapshotId,
-                            snapshot.commitKind());
+                            snapshot.commitKind(),
+                            deletedFiles);
             newDataManifestFileMetas = result.getLeft();
             operation = result.getRight();
         }
@@ -1047,52 +1105,43 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         // compact data manifest file if needed
         newDataManifestFileMetas = compactMetadataIfNeeded(newDataManifestFileMetas, snapshotId);
 
-        String manifestListFileName =
-                manifestList.writeWithoutRolling(
-                        Stream.concat(
-                                        newDataManifestFileMetas.stream(),
-                                        newDVManifestFileMetas.stream())
-                                .collect(Collectors.toList()));
-
         SummaryMetrics metrics = new SummaryMetrics();
         metrics.addedDataFiles = addedFiles.size();
         metrics.addedRecords =
                 addedFiles.values().stream().mapToLong(p -> p.getRight().rowCount()).sum();
         metrics.addedFilesSize =
                 addedFiles.values().stream().mapToLong(p -> p.getRight().fileSize()).sum();
-        metrics.deletedDataFiles = removedFiles.size();
+        metrics.deletedDataFiles = deletedFiles.size();
         metrics.deletedRecords =
-                removedFiles.values().stream().mapToLong(p -> p.getRight().rowCount()).sum();
+                deletedFiles.stream().mapToLong(IcebergDataFileMeta::recordCount).sum();
         metrics.deletedFilesSize =
-                removedFiles.values().stream().mapToLong(p -> p.getRight().fileSize()).sum();
-        metrics.changedPartitionCount = modifiedPartitionsSet.size();
+                deletedFiles.stream().mapToLong(IcebergDataFileMeta::fileSizeInBytes).sum();
+        Set<BinaryRow> changedPartitions = new HashSet<>();
+        addedFiles.values().stream().map(Pair::getLeft).forEach(changedPartitions::add);
+        deletedFiles.stream()
+                .map(file -> removedFiles.get(file.filePath()).getLeft())
+                .forEach(changedPartitions::add);
+        if (needAddDvToIceberg && !indexFiles.isEmpty()) {
+            changedPartitions.addAll(
+                    partitionsWithChangedDeleteFiles(indexFiles, baseDVManifestFileMetas));
+        }
+        metrics.changedPartitionCount = changedPartitions.size();
 
+        metrics.totalDataFiles = computeLiveFileCount(newDataManifestFileMetas);
+        metrics.totalRecords = computeLiveRowCount(newDataManifestFileMetas);
+
+        // file sizes are not in the manifest list, so the previous total is reused when its
+        // file count matches the base manifests
         IcebergSnapshot baseSnapshot = baseMetadata.currentSnapshot();
-
-        Long previousTotalRecordsValue =
-                getSummaryLong(baseSnapshot, SNAPSHOT_SUMMARY_TOTAL_RECORDS);
-        long previousTotalRecords =
-                previousTotalRecordsValue != null
-                        ? previousTotalRecordsValue
-                        : computeLiveRowCount(baseDataManifestFileMetas);
-        metrics.totalRecords =
-                Math.max(0, previousTotalRecords + metrics.addedRecords - metrics.deletedRecords);
-
         Long previousTotalDataFilesValue =
                 getSummaryLong(baseSnapshot, SNAPSHOT_SUMMARY_TOTAL_DATA_FILES);
-        long previousTotalDataFiles =
-                previousTotalDataFilesValue != null
-                        ? previousTotalDataFilesValue
-                        : computeLiveFileCount(baseDataManifestFileMetas);
-        metrics.totalDataFiles =
-                Math.max(
-                        0,
-                        previousTotalDataFiles + metrics.addedDataFiles - metrics.deletedDataFiles);
-
         Long previousTotalFilesSizeValue =
                 getSummaryLong(baseSnapshot, SNAPSHOT_SUMMARY_TOTAL_FILES_SIZE);
         long previousTotalFilesSize =
                 previousTotalFilesSizeValue != null
+                                && previousTotalDataFilesValue != null
+                                && previousTotalDataFilesValue
+                                        == computeLiveFileCount(baseDataManifestFileMetas)
                         ? previousTotalFilesSizeValue
                         : computeTotalFilesSizeFromManifests(baseDataManifestFileMetas);
         metrics.totalFilesSize =
@@ -1103,6 +1152,24 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         metrics.totalDeleteFiles = computeLiveFileCount(newDVManifestFileMetas);
         metrics.totalPositionDeletes = computeLiveRowCount(newDVManifestFileMetas);
         metrics.totalEqualityDeletes = 0;
+
+        Long snapshotFirstRowId = computeSnapshotFirstRowId(rowIdFloor);
+
+        ManifestRowIdAssignment rowIdAssignment =
+                assignManifestFirstRowIds(
+                        Stream.concat(
+                                        newDataManifestFileMetas.stream(),
+                                        newDVManifestFileMetas.stream())
+                                .collect(Collectors.toList()),
+                        snapshotFirstRowId);
+        List<IcebergManifestFileMeta> newManifestFileMetasWithRowIds = rowIdAssignment.manifests;
+        Long addedRows = snapshotFirstRowId == null ? null : rowIdAssignment.assignedRows;
+        Long nextRowId =
+                snapshotFirstRowId == null
+                        ? null
+                        : snapshotFirstRowId + rowIdAssignment.assignedRows;
+        String manifestListFileName =
+                manifestList.writeWithoutRolling(newManifestFileMetasWithRowIds);
 
         IcebergSnapshotSummary snapshotSummary =
                 computeSnapshotSummary(operation, snapshot, metrics);
@@ -1134,8 +1201,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                         pathFactory.toManifestListPath(manifestListFileName).toString(),
                         // the snapshot's own schema, for time travel
                         snapshotSchemaId,
-                        null,
-                        null));
+                        snapshotFirstRowId,
+                        addedRows));
 
         // all snapshots in this list, except the last one, need to expire
         List<IcebergSnapshot> toExpireExceptLast = new ArrayList<>();
@@ -1153,13 +1220,17 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         // exists. Otherwise an Iceberg client fails to parse the metadata and all reads fail.
         Set<Long> snapshotIds =
                 snapshots.stream().map(IcebergSnapshot::snapshotId).collect(Collectors.toSet());
-        Map<String, IcebergRef> refs =
-                table.tagManager().tags().entrySet().stream()
-                        .filter(entry -> snapshotIds.contains(entry.getKey().id()))
-                        .collect(
-                                Collectors.toMap(
-                                        entry -> entry.getValue().get(0),
-                                        entry -> new IcebergRef(entry.getKey().id())));
+        // every tag of a snapshot becomes its own ref: dropping sibling tags would make
+        // them invisible in Iceberg and break VERSION AS OF for them
+        Map<String, IcebergRef> refs = new HashMap<>();
+        for (Map.Entry<Snapshot, List<String>> entry : table.tagManager().tags().entrySet()) {
+            long taggedSnapshotId = entry.getKey().id();
+            if (snapshotIds.contains(taggedSnapshotId)) {
+                for (String tagName : entry.getValue()) {
+                    refs.put(tagName, new IcebergRef(taggedSnapshotId));
+                }
+            }
+        }
 
         IcebergMetadata metadata =
                 new IcebergMetadata(
@@ -1180,6 +1251,7 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                         baseMetadata.lastPartitionId(),
                         snapshots,
                         (int) snapshotId,
+                        nextRowId,
                         refs);
 
         Path metadataPath = pathFactory.toMetadataPath(snapshotId);
@@ -1193,7 +1265,11 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         }
         if (!written && !metadataMatchesSnapshot(snapshotId, snapshot)) {
             // no twin published this snapshot's metadata; fail so the commit retries
-            throw new IllegalStateException("Failed to replace Iceberg metadata " + metadataPath);
+            throw new IllegalStateException(
+                    "Failed to replace Iceberg metadata "
+                            + metadataPath
+                            + " for table "
+                            + table.name());
         }
         // a delayed callback may still write its metadata (a newer commit extends it), but
         // only the current head may move the hint and the external catalog
@@ -1320,7 +1396,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
             List<BinaryRow> modifiedPartitions,
             List<IcebergManifestFileMeta> baseManifestFileMetas,
             long currentSnapshotId,
-            Snapshot.CommitKind commitKind)
+            Snapshot.CommitKind commitKind,
+            List<IcebergDataFileMeta> deletedFiles)
             throws IOException {
         String operation = IcebergSnapshotSummary.APPEND.operation();
         List<IcebergManifestFileMeta> newManifestFileMetas = new ArrayList<>();
@@ -1328,28 +1405,37 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         RowType partitionType = table.schema().logicalPartitionType();
         PartitionPredicate predicate =
                 PartitionPredicate.fromMultiple(partitionType, modifiedPartitions);
+        // the fields where a modified partition is NaN, which manifest bounds never cover
+        boolean[] modifiedNan = new boolean[partitionType.getFieldCount()];
+        for (BinaryRow partition : modifiedPartitions) {
+            for (int i = 0; i < modifiedNan.length; i++) {
+                modifiedNan[i] |= isNaN(partition, i, partitionType.getTypeAt(i));
+            }
+        }
 
         for (IcebergManifestFileMeta fileMeta : baseManifestFileMetas) {
             // use partition predicate to only check modified partitions
             int numFields = partitionType.getFieldCount();
             GenericRow minValues = new GenericRow(numFields);
             GenericRow maxValues = new GenericRow(numFields);
-            long[] nullCounts = new long[numFields];
+            Long[] nullCounts = new Long[numFields];
             for (int i = 0; i < numFields; i++) {
                 IcebergPartitionSummary summary = fileMeta.partitions().get(i);
                 DataType fieldType = partitionType.getTypeAt(i);
-                // an omitted bound means the value is unknown; keep the slot null
-                byte[] lowerBound = summary.lowerBound();
-                byte[] upperBound = summary.upperBound();
+                // an omitted bound means the value is unknown; keep the slot null. NaN is never
+                // in the bounds, so they cannot rule out a NaN partition of a summary that saw NaN
+                boolean boundsMissNan = modifiedNan[i] && summary.containsNan();
+                byte[] lowerBound = boundsMissNan ? null : summary.lowerBound();
+                byte[] upperBound = boundsMissNan ? null : summary.upperBound();
                 if (lowerBound != null) {
                     minValues.setField(i, IcebergConversions.toPaimonObject(fieldType, lowerBound));
                 }
                 if (upperBound != null) {
                     maxValues.setField(i, IcebergConversions.toPaimonObject(fieldType, upperBound));
                 }
-                // IcebergPartitionSummary only has `containsNull` field and does not have the
-                // exact number of nulls.
-                nullCounts[i] = summary.containsNull() ? 1 : 0;
+                // `contains_null` does not give the number of nulls, so the count is unknown;
+                // a count of 1 would make a manifest with one live row look all null
+                nullCounts[i] = summary.containsNull() ? null : 0L;
             }
 
             if (predicate == null
@@ -1384,10 +1470,15 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                             commitKind == Snapshot.CommitKind.COMPACT
                                     ? IcebergSnapshotSummary.REPLACE.operation()
                                     : IcebergSnapshotSummary.OVERWRITE.operation();
+                    List<IcebergManifestEntry> sourceEntries =
+                            materializeFirstRowIds(fileMeta, entries);
                     List<IcebergManifestEntry> newEntries = new ArrayList<>();
-                    for (IcebergManifestEntry entry : entries) {
+                    for (IcebergManifestEntry entry : sourceEntries) {
                         if (entry.isLive()) {
                             boolean removed = removedFiles.containsKey(entry.file().filePath());
+                            if (removed) {
+                                deletedFiles.add(entry.file());
+                            }
                             newEntries.add(
                                     new IcebergManifestEntry(
                                             removed
@@ -1414,6 +1505,20 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         newManifestFileMetas.addAll(
                 createNewlyAddedManifestFileMetas(addedFiles, currentSnapshotId));
         return Pair.of(newManifestFileMetas, operation);
+    }
+
+    private static boolean isNaN(BinaryRow row, int pos, DataType type) {
+        if (row.isNullAt(pos)) {
+            return false;
+        }
+        switch (type.getTypeRoot()) {
+            case FLOAT:
+                return Float.isNaN(row.getFloat(pos));
+            case DOUBLE:
+                return Double.isNaN(row.getDouble(pos));
+            default:
+                return false;
+        }
     }
 
     // -------------------------------------------------------------------------------------
@@ -1447,10 +1552,13 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
 
         Function<IcebergManifestFileMeta, List<IcebergManifestEntry>> processor =
                 meta -> {
+                    List<IcebergManifestEntry> sourceEntries =
+                            materializeFirstRowIds(
+                                    meta,
+                                    IcebergManifestFile.create(table, pathFactory)
+                                            .read(new Path(meta.manifestPath()).getName()));
                     List<IcebergManifestEntry> entries = new ArrayList<>();
-                    for (IcebergManifestEntry entry :
-                            IcebergManifestFile.create(table, pathFactory)
-                                    .read(new Path(meta.manifestPath()).getName())) {
+                    for (IcebergManifestEntry entry : sourceEntries) {
                         // a deletion made by this commit is recorded against the current
                         // snapshot but keeps the file sequence number of the older snapshot
                         // that added the file, so it has to be recognised by snapshot id
@@ -1511,9 +1619,14 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
     }
 
     private void expireManifestList(String toExpire, String next) {
-        Set<IcebergManifestFileMeta> metaInUse = new HashSet<>(manifestList.read(next));
+        // compare by physical path: a carried-over manifest may be re-listed with different
+        // list-level fields (e.g. an assigned first_row_id) while sharing the same file
+        Set<String> pathsInUse = new HashSet<>();
+        for (IcebergManifestFileMeta meta : manifestList.read(next)) {
+            pathsInUse.add(meta.manifestPath());
+        }
         for (IcebergManifestFileMeta meta : manifestList.read(toExpire)) {
-            if (metaInUse.contains(meta)) {
+            if (pathsInUse.contains(meta.manifestPath())) {
                 continue;
             }
             table.fileIO().deleteQuietly(new Path(meta.manifestPath()));
@@ -1538,6 +1651,13 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                     continue;
                 }
                 expiredManifestLists.add(listName);
+
+                // A retained metadata JSON can reference a list an earlier rebuild already
+                // deleted. Reading it must not fail: we only open it to delete what it
+                // points at, and that earlier pass already did so.
+                if (!table.fileIO().exists(listPath)) {
+                    continue;
+                }
 
                 for (IcebergManifestFileMeta meta : manifestList.read(listName)) {
                     String metaName = new Path(meta.manifestPath()).getName();
@@ -1645,6 +1765,7 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                             baseMetadata.lastPartitionId(),
                             baseMetadata.snapshots(),
                             baseMetadata.currentSnapshotId(),
+                            baseMetadata.nextRowId(),
                             baseMetadata.refs());
 
             /*
@@ -1661,7 +1782,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                     snapshotId);
 
         } catch (IOException e) {
-            throw new UncheckedIOException("Failed to create tag " + tagName, e);
+            throw new UncheckedIOException(
+                    "Failed to create tag " + tagName + " for table " + table.name(), e);
         }
     }
 
@@ -1703,6 +1825,7 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                             baseMetadata.lastPartitionId(),
                             baseMetadata.snapshots(),
                             baseMetadata.currentSnapshotId(),
+                            baseMetadata.nextRowId(),
                             baseMetadata.refs());
 
             /*
@@ -1718,7 +1841,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                     tagName);
 
         } catch (IOException e) {
-            throw new UncheckedIOException("Failed to create tag " + tagName, e);
+            throw new UncheckedIOException(
+                    "Failed to create tag " + tagName + " for table " + table.name(), e);
         }
     }
 
@@ -1790,6 +1914,40 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
 
         return manifestFile.rollingWrite(
                 icebergDvEntries.iterator(), snapshotId, IcebergManifestFileMeta.Content.DELETES);
+    }
+
+    private Set<BinaryRow> partitionsWithChangedDeleteFiles(
+            List<IndexManifestEntry> indexFiles,
+            List<IcebergManifestFileMeta> baseDvManifestFileMetas) {
+        Set<String> baseDeleteFiles = new HashSet<>();
+        for (IcebergManifestFileMeta meta : baseDvManifestFileMetas) {
+            for (IcebergManifestEntry entry :
+                    manifestFile.read(new Path(meta.manifestPath()).getName())) {
+                if (entry.isLive()) {
+                    baseDeleteFiles.add(entry.file().filePath());
+                }
+            }
+        }
+
+        Set<BinaryRow> partitions = new HashSet<>();
+        for (IndexManifestEntry entry : indexFiles) {
+            if (!DELETION_VECTORS_INDEX.equals(entry.indexFile().indexType())) {
+                continue;
+            }
+            boolean inBase = baseDeleteFiles.contains(indexFileHandler.filePath(entry).toString());
+            boolean changed;
+            if (entry.kind() == FileKind.ADD) {
+                // a retry passes every index file of the snapshot as ADD, unchanged ones included
+                LinkedHashMap<String, DeletionVectorMeta> dvRanges = entry.indexFile().dvRanges();
+                changed = !inBase && dvRanges != null && !dvRanges.isEmpty();
+            } else {
+                changed = inBase;
+            }
+            if (changed) {
+                partitions.add(entry.partition());
+            }
+        }
+        return partitions;
     }
 
     // -------------------------------------------------------------------------------------
@@ -1879,23 +2037,11 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
     }
 
     private long computeLiveFileCount(List<IcebergManifestFileMeta> manifestMetas) {
-        return manifestMetas.stream()
-                .mapToLong(
-                        meta ->
-                                meta.addedFilesCount()
-                                        + meta.existingFilesCount()
-                                        - meta.deletedFilesCount())
-                .sum();
+        return manifestMetas.stream().mapToLong(IcebergManifestFileMeta::liveFilesCount).sum();
     }
 
     private long computeLiveRowCount(List<IcebergManifestFileMeta> manifestMetas) {
-        return manifestMetas.stream()
-                .mapToLong(
-                        meta ->
-                                meta.addedRowsCount()
-                                        + meta.existingRowsCount()
-                                        - meta.deletedRowsCount())
-                .sum();
+        return manifestMetas.stream().mapToLong(IcebergManifestFileMeta::liveRowsCount).sum();
     }
 
     @Nullable
@@ -1955,9 +2101,109 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         return true;
     }
 
+    /**
+     * Row-lineage bookkeeping for a new snapshot, mandatory in Iceberg format version 3: the
+     * snapshot's first-row-id starts at the base metadata's next-row-id watermark. The snapshot's
+     * added-rows and the table's next-row-id are NOT derived here: they depend on how many rows
+     * {@link #assignManifestFirstRowIds} actually assigns (which can exceed this commit's added
+     * records when a carried-over manifest is assigned for the first time, e.g. a Layer-1-written
+     * manifest being upgraded), so callers must recompute them from the assignment's result. For
+     * format version 2 the field stays null so nothing is written.
+     */
+    @Nullable
+    private Long computeSnapshotFirstRowId(long baseNextRowId) {
+        return formatVersion >= IcebergMetadata.FORMAT_VERSION_V3 ? baseNextRowId : null;
+    }
+
+    /**
+     * Result of {@link #assignManifestFirstRowIds}: the manifests with first_row_id assigned, and
+     * the total number of rows actually consumed from the row-id space by that assignment (which
+     * may be larger than this commit's added-records count; see the class-level note there).
+     */
+    private static class ManifestRowIdAssignment {
+        private final List<IcebergManifestFileMeta> manifests;
+        private final long assignedRows;
+
+        private ManifestRowIdAssignment(
+                List<IcebergManifestFileMeta> manifests, long assignedRows) {
+            this.manifests = manifests;
+            this.assignedRows = assignedRows;
+        }
+    }
+
+    /**
+     * Iceberg v3: assign first_row_id (field 520) to data manifests that do not have one yet.
+     * Manifests carried over from base metadata that are already assigned keep their value; delete
+     * manifests stay null. The watermark starts at the snapshot's first-row-id and advances by each
+     * newly-assigned manifest's TRUE inheriting-rows count (see {@link #trueInheritingRowsCount}),
+     * returned as {@link ManifestRowIdAssignment#assignedRows}.
+     *
+     * <p>A manifest written entirely under manifest-level assignment satisfies "inheriting rows ==
+     * ADDED rows", so the bound is exact for it. A manifest carried over from before assignment
+     * existed may hold EXISTING entries whose field 142 is also still null; the bound covers them
+     * without reading the manifest, at the cost of spec-legal id gaps when some of those entries
+     * were already materialized. DELETED entries never inherit ids and are excluded. Callers MUST
+     * use {@code assignedRows} (not this commit's added-records count) to advance the snapshot's
+     * added-rows / table next-row-id, precisely because of that mismatch.
+     */
+    private ManifestRowIdAssignment assignManifestFirstRowIds(
+            List<IcebergManifestFileMeta> manifests, @Nullable Long snapshotFirstRowId) {
+        if (snapshotFirstRowId == null) {
+            return new ManifestRowIdAssignment(manifests, 0L);
+        }
+        List<IcebergManifestFileMeta> result = new ArrayList<>();
+        long watermark = snapshotFirstRowId;
+        for (IcebergManifestFileMeta meta : manifests) {
+            if (meta.content() == IcebergManifestFileMeta.Content.DATA
+                    && meta.firstRowId() == null) {
+                result.add(meta.withFirstRowId(watermark));
+                // spec-sanctioned upper bound: only ADDED and EXISTING rows can inherit
+                // ids from this manifest (readers never assign ids to DELETED entries).
+                // Rows whose field 142 is already materialized merely widen the reserved
+                // range, leaving legal id gaps - in exchange the commit path never has to
+                // read manifest contents.
+                watermark += meta.addedRowsCount() + meta.existingRowsCount();
+            } else {
+                result.add(meta);
+            }
+        }
+        return new ManifestRowIdAssignment(result, watermark - snapshotFirstRowId);
+    }
+
+    /**
+     * Iceberg v3 requires the inherited first_row_id to be written into file metadata when entries
+     * are copied into a rewritten manifest. Computes each entry's effective id in base manifest
+     * order (explicit field 142, or inherited from the manifest's first_row_id, skipping DELETED
+     * entries exactly like GA readers do) and returns entries with the id materialized. No-op for
+     * delete manifests and for base manifests without an assigned first_row_id (v2 metadata, or v3
+     * metadata written before manifest-level assignment existed — those stay in the spec's
+     * upgraded-table state).
+     */
+    private static List<IcebergManifestEntry> materializeFirstRowIds(
+            IcebergManifestFileMeta baseMeta, List<IcebergManifestEntry> entries) {
+        if (baseMeta.content() != IcebergManifestFileMeta.Content.DATA
+                || baseMeta.firstRowId() == null) {
+            return entries;
+        }
+        List<IcebergManifestEntry> result = new ArrayList<>();
+        long watermark = baseMeta.firstRowId();
+        for (IcebergManifestEntry entry : entries) {
+            if (entry.status() != IcebergManifestEntry.Status.DELETED
+                    && entry.file().firstRowId() == null) {
+                result.add(entry.withFile(entry.file().withFirstRowId(watermark)));
+                watermark += entry.file().recordCount();
+            } else {
+                // DELETED entries never inherit an id (GA readers skip them when
+                // assigning), so their field 142 stays null and the walk does not advance
+                result.add(entry);
+            }
+        }
+        return result;
+    }
+
     private class SchemaCache {
 
-        SchemaManager schemaManager = new SchemaManager(table.fileIO(), table.location());
+        SchemaManager schemaManager = table.schemaManager();
         Map<Long, IcebergSchema> schemas = new HashMap<>();
 
         private IcebergSchema get(long schemaId) {
@@ -1965,8 +2211,15 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                     schemaId,
                     id -> {
                         TableSchema schema = schemaManager.schema(id);
-                        // backstop: reject variant on each schema as it is emitted
-                        checkVariantNotPublishable(schema.logicalRowType());
+                        if (formatVersion < IcebergMetadata.FORMAT_VERSION_V3) {
+                            // VARIANT is an Iceberg format-version-3 type; v2 metadata cannot
+                            // represent it
+                            checkVariantNotPublishable(schema.logicalRowType());
+                        }
+                        SchemaValidation.validateIcebergGeospatialTypes(
+                                schema.logicalRowType(), table.coreOptions());
+                        SchemaValidation.validateIcebergTimestampPrecisions(
+                                schema.logicalRowType(), table.coreOptions());
                         return IcebergSchema.create(schema);
                     });
         }

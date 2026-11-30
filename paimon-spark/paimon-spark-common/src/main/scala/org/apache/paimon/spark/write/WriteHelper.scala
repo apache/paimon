@@ -33,6 +33,8 @@ import org.apache.spark.sql.connector.metric.CustomTaskMetric
 import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.execution.metric.SQLMetrics
 
+import java.util.Locale
+
 import scala.collection.JavaConverters._
 
 trait WriteHelper extends Logging {
@@ -49,10 +51,20 @@ trait WriteHelper extends Logging {
   def postDriverMetrics(commitMetrics: Array[CustomTaskMetric]): Unit = {
     val spark = PaimonSparkSession.active
     val executionId = spark.sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
+    if (executionId == null) {
+      logDebug("Skipping driver metrics because there is no SQL execution ID")
+      return
+    }
     val executionMetrics = Compatibility.getExecutionMetrics(spark, executionId.toLong).distinct
+    if (executionMetrics.isEmpty) {
+      logDebug(s"Skipping driver metrics because execution $executionId has no SQL metrics")
+      return
+    }
     val metricUpdates = executionMetrics.flatMap {
       m =>
-        commitMetrics.find(x => m.metricType.toLowerCase.contains(x.name.toLowerCase)) match {
+        commitMetrics.find(
+          x =>
+            m.metricType.toLowerCase(Locale.ROOT).contains(x.name.toLowerCase(Locale.ROOT))) match {
           case Some(customTaskMetric) => Some((m.accumulatorId, customTaskMetric.value()))
           case None => None
         }

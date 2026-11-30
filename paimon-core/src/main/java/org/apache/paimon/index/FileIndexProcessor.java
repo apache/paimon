@@ -28,6 +28,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileIndexWriter;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
+import org.apache.paimon.io.SpillableIndexOutputStream;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReader;
@@ -42,13 +43,12 @@ import org.apache.paimon.utils.FileStorePathFactory;
 
 import javax.annotation.Nullable;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -66,7 +66,7 @@ public class FileIndexProcessor {
     private final FileStorePathFactory pathFactory;
     private final DataFilePathFactories pathFactories;
     private final SchemaCache schemaInfoCache;
-    private final long sizeInMeta;
+    private final int sizeInMeta;
 
     public FileIndexProcessor(FileStoreTable table) {
         this.table = table;
@@ -74,9 +74,8 @@ public class FileIndexProcessor {
         this.fileIO = table.fileIO();
         this.pathFactory = table.store().pathFactory();
         this.pathFactories = new DataFilePathFactories(pathFactory);
-        this.schemaInfoCache =
-                new SchemaCache(fileIndexOptions, new SchemaManager(fileIO, table.location()));
-        this.sizeInMeta = table.coreOptions().fileIndexInManifestThreshold();
+        this.schemaInfoCache = new SchemaCache(fileIndexOptions, table.schemaManager());
+        this.sizeInMeta = Math.toIntExact(table.coreOptions().fileIndexInManifestThreshold());
     }
 
     public DataFileMeta process(BinaryRow partition, int bucket, ManifestEntry manifestEntry)
@@ -90,97 +89,113 @@ public class FileIndexProcessor {
                         .filter(name -> name.endsWith(DataFilePathFactory.INDEX_PATH_SUFFIX))
                         .collect(Collectors.toList());
         extras.removeAll(indexFiles);
-
         Path newIndexPath;
-        Map<String, Map<String, byte[]>> maintainers;
-        // load
+        FileIndexFormat.Reader sourceReader = null;
         if (!indexFiles.isEmpty()) {
-            String indexFile = indexFiles.get(0);
-            try (FileIndexFormat.Reader indexReader =
+            Path sourcePath = dataFilePathFactory.toAlignedPath(indexFiles.get(0), dataFileMeta);
+            long sourceLength = fileIO.getFileStatus(sourcePath).getLen();
+            sourceReader =
                     FileIndexFormat.createReader(
-                            fileIO.newInputStream(
-                                    dataFilePathFactory.toAlignedPath(indexFile, dataFileMeta)),
-                            schemaInfo.fileSchema)) {
-                maintainers = indexReader.readAll();
-            }
-            newIndexPath =
-                    createNewFileIndexFilePath(
-                            dataFilePathFactory.toAlignedPath(indexFile, dataFileMeta));
+                            fileIO.newInputStream(sourcePath), schemaInfo.fileSchema, sourceLength);
+            newIndexPath = createNewFileIndexFilePath(sourcePath);
         } else {
-            maintainers = new HashMap<>();
             newIndexPath = dataFileToFileIndexPath(dataFilePathFactory.toPath(dataFileMeta));
         }
 
-        // remove unnecessary
-        for (Map.Entry<String, Map<String, byte[]>> entry : new HashSet<>(maintainers.entrySet())) {
-            String name = entry.getKey();
-            if (!schemaInfo.projectedColFullNames.contains(name)) {
-                maintainers.remove(name);
-            } else {
-                Map<String, byte[]> indexTypeBytes = maintainers.get(name);
-                for (String indexType : entry.getValue().keySet()) {
-                    if (!indexTypeBytes.containsKey(indexType)) {
-                        indexTypeBytes.remove(indexType);
+        try (FileIndexFormat.Reader oldReader = sourceReader) {
+            Map<String, Map<String, FileIndexFormat.Payload>> entries = new HashMap<>();
+            if (oldReader != null) {
+                for (FileIndexFormat.FileIndexMeta meta : oldReader.indexMetas()) {
+                    String column = meta.columnName();
+                    String type = meta.indexType();
+                    if (schemaInfo.projectedColFullNames.contains(column)
+                            && schemaInfo
+                                    .projectedIndexTypes
+                                    .getOrDefault(column, Collections.emptySet())
+                                    .contains(type)) {
+                        entries.computeIfAbsent(column, ignored -> new HashMap<>())
+                                .put(
+                                        type,
+                                        meta.empty()
+                                                ? null
+                                                : output ->
+                                                        oldReader.copyPayload(
+                                                                column, type, output));
                     }
                 }
             }
-        }
 
-        // ignore close, do not close to write file, only collect serialized maintainers
-        @SuppressWarnings("resource")
-        DataFileIndexWriter dataFileIndexWriter =
-                DataFileIndexWriter.create(
-                        fileIO,
-                        newIndexPath,
-                        schemaInfo.fileSchema.project(schemaInfo.projectedIndexCols),
-                        fileIndexOptions,
-                        schemaInfo.colNameMapping);
-        if (dataFileIndexWriter != null) {
-            try (RecordReader<InternalRow> reader =
-                    table.newReadBuilder()
-                            .withProjection(schemaInfo.projectedIndexCols)
-                            .newRead()
-                            .createReader(
-                                    DataSplit.builder()
-                                            .withPartition(partition)
-                                            .withBucket(bucket)
-                                            .withBucketPath(
-                                                    pathFactory
-                                                            .bucketPath(partition, bucket)
-                                                            .toString())
-                                            .withTotalBuckets(manifestEntry.totalBuckets())
-                                            .withDataFiles(Collections.singletonList(dataFileMeta))
-                                            .rawConvertible(true)
-                                            .build())) {
-                reader.forEachRemaining(dataFileIndexWriter::write);
+            // Collect the new writers, not their serialized payloads.
+            @SuppressWarnings("resource")
+            DataFileIndexWriter newIndexes =
+                    DataFileIndexWriter.create(
+                            fileIO,
+                            newIndexPath,
+                            schemaInfo.fileSchema.project(schemaInfo.projectedIndexCols),
+                            fileIndexOptions,
+                            schemaInfo.colNameMapping);
+            if (newIndexes != null) {
+                // projectedIndexCols index into the file schema. withProjection would re-interpret
+                // them against the current table schema, so a schema change that shifts columns
+                // would rebuild the index over the wrong column.
+                RowType indexReadType =
+                        schemaInfo.fileSchema.project(schemaInfo.projectedIndexCols);
+                try (RecordReader<InternalRow> reader =
+                        table.newReadBuilder()
+                                .withReadType(indexReadType)
+                                .newRead()
+                                .createReader(
+                                        DataSplit.builder()
+                                                .withPartition(partition)
+                                                .withBucket(bucket)
+                                                .withBucketPath(
+                                                        pathFactory
+                                                                .bucketPath(partition, bucket)
+                                                                .toString())
+                                                .withTotalBuckets(manifestEntry.totalBuckets())
+                                                .withDataFiles(
+                                                        Collections.singletonList(dataFileMeta))
+                                                .rawConvertible(true)
+                                                .build())) {
+                    reader.forEachRemaining(newIndexes::write);
+                }
+                newIndexes.forEachIndex(
+                        (column, type, writer) ->
+                                entries.computeIfAbsent(column, ignored -> new HashMap<>())
+                                        .put(type, writer == null ? null : writer::writeTo));
             }
 
-            dataFileIndexWriter
-                    .serializeMaintainers()
-                    .forEach(
-                            (key, value) ->
-                                    maintainers
-                                            .computeIfAbsent(key, k -> new HashMap<>())
-                                            .putAll(value));
-        }
-
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        try (FileIndexFormat.Writer indexWriter = FileIndexFormat.createWriter(baos)) {
-            if (!maintainers.isEmpty()) {
-                indexWriter.writeColumnIndexes(maintainers);
+            if (entries.isEmpty()) {
+                return dataFileMeta.copy(extras).copy((byte[]) null);
             }
-        }
 
-        if (baos.size() > sizeInMeta) {
-            try (OutputStream outputStream = fileIO.newOutputStream(newIndexPath, true)) {
-                outputStream.write(baos.toByteArray());
+            SpillableIndexOutputStream output =
+                    new SpillableIndexOutputStream(fileIO, newIndexPath, sizeInMeta);
+            try {
+                try (FileIndexFormat.Writer writer =
+                        FileIndexFormat.createWriter(output, fileIndexOptions.formatVersion())) {
+                    for (Map.Entry<String, Map<String, FileIndexFormat.Payload>> column :
+                            entries.entrySet()) {
+                        for (Map.Entry<String, FileIndexFormat.Payload> index :
+                                column.getValue().entrySet()) {
+                            writer.writeIndex(column.getKey(), index.getKey(), index.getValue());
+                        }
+                    }
+                    writer.finish();
+                }
+                if (output.spilled()) {
+                    extras.add(newIndexPath.getName());
+                    return dataFileMeta.copy(extras).copy((byte[]) null);
+                }
+                return dataFileMeta.copy(extras).copy(output.embeddedBytes());
+            } catch (IOException | RuntimeException e) {
+                try {
+                    output.abort();
+                } catch (IOException cleanupFailure) {
+                    e.addSuppressed(cleanupFailure);
+                }
+                throw e;
             }
-            extras.add(newIndexPath.getName());
-            return dataFileMeta.copy(extras);
-        } else if (baos.size() == 0) {
-            return dataFileMeta.copy(extras);
-        } else {
-            return dataFileMeta.copy(baos.toByteArray());
         }
     }
 
@@ -212,8 +227,11 @@ public class FileIndexProcessor {
                                 : createIndexNameMapping(
                                         currentSchema.fields(), fileSchema.getFields());
 
-                List<String> projectedColNames = new ArrayList<>();
+                // several nested columns can share one top level map column, and the projection
+                // must not repeat it: RowType rejects duplicate field names
+                Set<String> projectedColNames = new LinkedHashSet<>();
                 Set<String> projectedColFullNames = new HashSet<>();
+                Map<String, Set<String>> projectedIndexTypes = new HashMap<>();
                 for (Map.Entry<FileIndexOptions.Column, Map<String, Options>> entry :
                         fileIndexOptions.entrySet()) {
                     FileIndexOptions.Column column = entry.getKey();
@@ -234,6 +252,9 @@ public class FileIndexProcessor {
                                             columnName, column.getNestedColumnName())
                                     : column.getColumnName();
                     projectedColFullNames.add(fullColumnName);
+                    projectedIndexTypes
+                            .computeIfAbsent(fullColumnName, ignored -> new HashSet<>())
+                            .addAll(entry.getValue().keySet());
                 }
 
                 schemaInfos.put(
@@ -244,7 +265,8 @@ public class FileIndexProcessor {
                                 projectedColNames.stream()
                                         .mapToInt(fileSchema::getFieldIndex)
                                         .toArray(),
-                                projectedColFullNames));
+                                projectedColFullNames,
+                                projectedIndexTypes));
                 fileSchemaIds.add(schemaId);
             }
 
@@ -276,16 +298,19 @@ public class FileIndexProcessor {
         private final Map<String, String> colNameMapping;
         private final int[] projectedIndexCols;
         private final Set<String> projectedColFullNames;
+        private final Map<String, Set<String>> projectedIndexTypes;
 
         private SchemaInfo(
                 RowType fileSchema,
                 Map<String, String> colNameMapping,
                 int[] projectedIndexCols,
-                Set<String> projectedColFullNames) {
+                Set<String> projectedColFullNames,
+                Map<String, Set<String>> projectedIndexTypes) {
             this.fileSchema = fileSchema;
             this.colNameMapping = colNameMapping;
             this.projectedIndexCols = projectedIndexCols;
             this.projectedColFullNames = projectedColFullNames;
+            this.projectedIndexTypes = projectedIndexTypes;
         }
     }
 }

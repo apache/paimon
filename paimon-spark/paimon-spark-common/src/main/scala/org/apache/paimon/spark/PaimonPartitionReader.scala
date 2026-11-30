@@ -26,6 +26,7 @@ import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.spark.util.SplitUtils
 import org.apache.paimon.table.source.{ReadBuilder, Split}
 import org.apache.paimon.types.RowType
+import org.apache.paimon.utils.{BlobDescriptorResolvingRow, ProjectedRow, UriReaderFactory}
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.metric.CustomTaskMetric
@@ -41,7 +42,10 @@ case class PaimonPartitionReader(
     readBuilder: ReadBuilder,
     partition: PaimonInputPartition,
     metadataColumns: Seq[PaimonMetadataColumn],
-    blobAsDescriptor: Boolean
+    blobAsDescriptor: Boolean,
+    uriReaderFactory: UriReaderFactory,
+    blobDescriptorFieldIndices: Array[Int],
+    dataProjection: Array[Int] = null
 ) extends PartitionReader[InternalRow] {
 
   private val splits: Iterator[Split] = partition.splits.toIterator
@@ -50,14 +54,27 @@ case class PaimonPartitionReader(
   private val ioManager: IOManager = createIOManager()
   @Nullable private var currentRecordReader = readSplit()
   private val sparkRow: SparkInternalRow = {
-    val dataFields = new JList(readBuilder.readType().getFields)
+    val outputType =
+      if (dataProjection == null) readBuilder.readType()
+      else readBuilder.readType().project(dataProjection)
+    val dataFields = new JList(outputType.getFields)
     dataFields.addAll(metadataColumns.map(_.toPaimonDataField).asJava)
     val rowType = new RowType(dataFields)
     SparkInternalRow.create(rowType, blobAsDescriptor)
   }
+  // Remove ordinary columns added for partition metadata. Metadata columns start after all
+  // fields in the expanded read type, so retain their positions in the joined row.
+  private lazy val outputProjection =
+    if (dataProjection == null) null
+    else {
+      ProjectedRow.from(
+        dataProjection ++ metadataColumns.indices.map(_ + readBuilder.readType().getFieldCount))
+    }
   private var totalReadBatchTimeMs: Long = 0L
 
   private lazy val read = readBuilder.newRead().withIOManager(ioManager)
+  private lazy val blobDescriptorResolvingRow =
+    new BlobDescriptorResolvingRow(uriReaderFactory, blobDescriptorFieldIndices)
 
   override def next(): Boolean = {
     if (currentRecordReader == null) {
@@ -73,7 +90,16 @@ case class PaimonPartitionReader(
       null
     } else {
       advanced = false
-      sparkRow.replace(currentRow)
+      val row = resolveBlobDescriptors(currentRow)
+      sparkRow.replace(if (outputProjection == null) row else outputProjection.replaceRow(row))
+    }
+  }
+
+  private def resolveBlobDescriptors(row: PaimonInternalRow): PaimonInternalRow = {
+    if (blobAsDescriptor || uriReaderFactory == null) {
+      row
+    } else {
+      blobDescriptorResolvingRow.replace(row)
     }
   }
 
@@ -91,8 +117,7 @@ case class PaimonPartitionReader(
         if (currentRow != null) {
           stop = true
         } else {
-          totalReadBatchTimeMs += currentRecordReader.readBatchTimeMs
-          currentRecordReader.close()
+          closeCurrentReader()
           currentRecordReader = readSplit()
           if (currentRecordReader == null) {
             stop = true
@@ -105,7 +130,11 @@ case class PaimonPartitionReader(
   private def readSplit(): PaimonRecordReaderIterator = {
     if (splits.hasNext) {
       val split = splits.next()
-      PaimonRecordReaderIterator(read.createReader(split), metadataColumns, split)
+      PaimonRecordReaderIterator(
+        read.createReader(split),
+        metadataColumns,
+        split,
+        readBuilder.readType())
     } else {
       null
     }
@@ -122,15 +151,24 @@ case class PaimonPartitionReader(
   }
 
   override def currentMetricsValues(): Array[CustomTaskMetric] = {
-    partitionMetrics ++ Array(PaimonReadBatchTimeTaskMetric(totalReadBatchTimeMs))
+    val currentReadBatchTimeMs =
+      if (currentRecordReader == null) 0L else currentRecordReader.readBatchTimeMs
+    partitionMetrics ++ Array(
+      PaimonReadBatchTimeTaskMetric(totalReadBatchTimeMs + currentReadBatchTimeMs))
+  }
+
+  private def closeCurrentReader(): Unit = {
+    if (currentRecordReader != null) {
+      val reader = currentRecordReader
+      reader.close()
+      totalReadBatchTimeMs += reader.readBatchTimeMs
+      currentRecordReader = null
+    }
   }
 
   override def close(): Unit = {
     try {
-      if (currentRecordReader != null) {
-        totalReadBatchTimeMs += currentRecordReader.readBatchTimeMs
-        currentRecordReader.close()
-      }
+      closeCurrentReader()
     } finally {
       ioManager.close()
     }

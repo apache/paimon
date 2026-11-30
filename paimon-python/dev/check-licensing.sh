@@ -48,7 +48,7 @@ if [ -z "${SOURCE_PACKAGE}" ]; then
     cd ${PROJECT_ROOT}
 
     # Sanity check to ensure that resolved paths are valid; a LICENSE file should always exist in project root
-    if [ ! -f ${PROJECT_ROOT}/setup.py ]; then
+    if [ ! -f ${PROJECT_ROOT}/pyproject.toml ]; then
         echo "Project root path ${PROJECT_ROOT} is not valid; script may be in the wrong directory."
         exit 1
     fi
@@ -79,6 +79,7 @@ else
         -e '.*entry_points[.]txt$'
         -e '.*requires[.]txt$'
         -e '.*top_level[.]txt$'
+        -e '.*_full_version$'
         -e '.*[.]jsonl$'
         -d "${PACKAGE_DIR}"
     )

@@ -23,11 +23,13 @@ import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.partition.PartitionPredicate.splitPartitionPredicatesAndDataPredicates
 import org.apache.paimon.predicate.{PartitionPredicateVisitor, Predicate, TopN, VectorSearch}
 import org.apache.paimon.predicate.FullTextSearch
-import org.apache.paimon.table.{SpecialFields, Table}
+import org.apache.paimon.spark.schema.PaimonMetadataColumn.BUCKET_COLUMN
+import org.apache.paimon.table.{FullTextSearchTable, HybridSearchTable, SpecialFields, Table, VectorSearchTable}
 import org.apache.paimon.types.RowType
 
 import org.apache.spark.sql.connector.expressions.filter.{Predicate => SparkPredicate}
 import org.apache.spark.sql.connector.read.{SupportsPushDownLimit, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters}
+import org.apache.spark.sql.paimon.shims.SparkShimLoader
 import org.apache.spark.sql.types.StructType
 
 import java.util.{List => JList}
@@ -51,6 +53,7 @@ abstract class PaimonBaseScanBuilder
 
   protected var pushedPartitionFilters: Array[PartitionPredicate] = Array.empty
   protected var pushedDataFilters: Array[Predicate] = Array.empty
+  protected var pushedBucketFilters: Array[Predicate] = Array.empty
   protected var pushedLimit: Option[Int] = None
   protected var pushedTopN: Option[TopN] = None
   protected var pushedVectorSearch: Option[VectorSearch] = None
@@ -67,6 +70,8 @@ abstract class PaimonBaseScanBuilder
     val pushablePartitionDataFilters = mutable.ArrayBuffer.empty[Predicate]
     val pushableDataFilters = mutable.ArrayBuffer.empty[Predicate]
     val postScan = mutable.ArrayBuffer.empty[SparkPredicate]
+    val bucketFilters = mutable.ArrayBuffer.empty[Predicate]
+    val bucketConverter = SparkV2FilterConverter(PhysicalBucketFilter.rowType)
 
     var newRowType = rowType
     if (
@@ -77,22 +82,58 @@ abstract class PaimonBaseScanBuilder
     }
     val converter = SparkV2FilterConverter(newRowType)
     val partitionPredicateVisitor = new PartitionPredicateVisitor(partitionKeys)
+    val canPushBucketFilters = PhysicalBucketFilter.supports(table)
     predicates.foreach {
       predicate =>
-        converter.convert(predicate) match {
+        val bucketPredicate =
+          if (
+            canPushBucketFilters &&
+            predicate.references().nonEmpty &&
+            predicate.references().forall(_.fieldNames().sameElements(Array(BUCKET_COLUMN)))
+          ) {
+            bucketConverter.convert(predicate)
+          } else {
+            None
+          }
+        bucketPredicate match {
           case Some(paimonPredicate) =>
+            bucketFilters.append(paimonPredicate)
             pushable.append(predicate)
-            if (paimonPredicate.visit(partitionPredicateVisitor)) {
-              pushablePartitionDataFilters.append(paimonPredicate)
-            } else {
-              pushableDataFilters.append(paimonPredicate)
-              postScan.append(predicate)
-            }
-          case None =>
+            // Keep the residual so aggregate and TopN shortcuts cannot bypass bucket filtering.
             postScan.append(predicate)
+          case None =>
+            converter.convert(predicate) match {
+              case Some(paimonPredicate)
+                  if coreOptions.queryAuthEnabled() && predicate.name() == "IS_NOT_NULL" &&
+                    paimonPredicate.visit(partitionPredicateVisitor) =>
+                // Spark infers null checks for joins. Masks can null partition keys, so evaluate
+                // these checks on visible rows instead of using them for physical pruning.
+                postScan.append(predicate)
+              case Some(paimonPredicate) =>
+                pushable.append(predicate)
+                if (paimonPredicate.visit(partitionPredicateVisitor)) {
+                  pushablePartitionDataFilters.append(paimonPredicate)
+                } else {
+                  pushableDataFilters.append(paimonPredicate)
+                  postScan.append(predicate)
+                }
+              case None =>
+                // An envelope match can only prune candidates for the exact spatial predicate.
+                if (coreOptions.dataEvolutionEnabled() && !coreOptions.queryAuthEnabled()) {
+                  val ranked = table.isInstanceOf[FullTextSearchTable] ||
+                    table.isInstanceOf[VectorSearchTable] || table.isInstanceOf[HybridSearchTable]
+                  SparkShimLoader.shim.spatialCandidate(predicate, newRowType, ranked).foreach {
+                    candidate =>
+                      pushableDataFilters.append(candidate)
+                      pushable.append(predicate)
+                  }
+                }
+                postScan.append(predicate)
+            }
         }
     }
 
+    this.pushedBucketFilters = bucketFilters.toArray
     if (pushable.nonEmpty) {
       this.pushedSparkPredicates = pushable.toArray
     }

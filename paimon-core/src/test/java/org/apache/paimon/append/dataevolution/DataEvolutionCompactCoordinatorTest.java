@@ -25,6 +25,8 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataInputDeserializer;
+import org.apache.paimon.io.DataOutputSerializer;
 import org.apache.paimon.io.ProjectedDataFileMeta;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.FileSource;
@@ -45,9 +47,13 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CloseableIterator;
+import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.SnapshotManager;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -62,6 +68,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongFunction;
 import java.util.stream.Collectors;
 
+import static org.apache.paimon.append.dataevolution.DataEvolutionCompactCoordinator.largeFileThreshold;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -72,6 +79,76 @@ import static org.mockito.Mockito.when;
 
 /** Tests for {@link DataEvolutionCompactCoordinator.CompactPlanner}. */
 public class DataEvolutionCompactCoordinatorTest {
+
+    @Test
+    public void testIncrementalSelectionKeepsAContinuousNewestPrefix() {
+        DataFileMeta base = createDataFileMeta("base.parquet", 0, 10, 1, 10000);
+        DataFileMeta old = createDataFileMeta("old.parquet", 0, 10, 2, 1000);
+        DataFileMeta middle = createDataFileMeta("middle.parquet", 0, 10, 3, 10);
+        DataFileMeta latest = createDataFileMeta("latest.parquet", 0, 10, 4, 10);
+        List<DataFileMeta> files = Arrays.asList(middle, base, latest, old);
+        assertThat(DataEvolutionIncrementalCompactPlanner.pickIncrementalFiles(files, 3, 1))
+                .containsExactly(latest, middle);
+        // A lower file-count limit must include the intervening large version, not skip it.
+        assertThat(DataEvolutionIncrementalCompactPlanner.pickIncrementalFiles(files, 2, 1))
+                .containsExactly(latest, middle, old);
+    }
+
+    @Test
+    public void testIncrementalSelectionPreservesSameVersionFilesAndRatioBoundary() {
+        DataFileMeta base = createDataFileMeta("base.parquet", 0, 10, 1, 10000);
+        DataFileMeta sameVersion = createDataFileMeta("same.parquet", 0, 10, 2, 1000);
+        DataFileMeta small = createDataFileMeta("small.parquet", 0, 10, 2, 1);
+        DataFileMeta latest = createDataFileMeta("latest.parquet", 0, 10, 3, 100);
+        assertThat(
+                        DataEvolutionIncrementalCompactPlanner.pickIncrementalFiles(
+                                Arrays.asList(base, sameVersion, small, latest), 3, 0))
+                .containsExactly(latest, sameVersion, small);
+        DataFileMeta boundary = createDataFileMeta("boundary.parquet", 0, 10, 2, 101);
+        assertThat(
+                        DataEvolutionIncrementalCompactPlanner.pickIncrementalFiles(
+                                Arrays.asList(base, boundary, latest), 3, 1))
+                .containsExactly(latest, boundary);
+        assertThat(
+                        DataEvolutionIncrementalCompactPlanner.pickIncrementalFiles(
+                                Arrays.asList(base, boundary, latest), 3, 0))
+                .isEmpty();
+    }
+
+    @Test
+    public void testIncrementalSelectionSkipsSingleOutputsAndAvoidsSizeOverflow() {
+        DataFileMeta base = createDataFileMeta("base.parquet", 0, 10, 1, Long.MAX_VALUE);
+        DataFileMeta latest = createDataFileMeta("latest.parquet", 0, 10, 2, 10);
+        assertThat(
+                        DataEvolutionIncrementalCompactPlanner.pickIncrementalFiles(
+                                Arrays.asList(base, latest), 2, 1))
+                .isEmpty();
+        assertThat(
+                        DataEvolutionIncrementalCompactPlanner.pickIncrementalFiles(
+                                Arrays.asList(base, latest), 3, 1))
+                .isEmpty();
+        DataFileMeta middle = createDataFileMeta("middle.parquet", 0, 10, 2, Long.MAX_VALUE);
+        latest = createDataFileMeta("latest.parquet", 0, 10, 3, Long.MAX_VALUE);
+        assertThat(
+                        DataEvolutionIncrementalCompactPlanner.pickIncrementalFiles(
+                                Arrays.asList(base, middle, latest), 3, 1))
+                .containsExactly(latest, middle, base);
+    }
+
+    @Test
+    public void testPartialNormalTaskRejectsAdjacentNormalRanges() {
+        assertThatThrownBy(
+                        () ->
+                                new DataEvolutionNormalCompactTask(
+                                        BinaryRow.EMPTY_ROW,
+                                        Arrays.asList(
+                                                createDataFileMeta("a.parquet", 0, 10, 1, 100),
+                                                createDataFileMeta("b.parquet", 10, 10, 2, 100)),
+                                        Collections.emptyList(),
+                                        true))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("identical row-ID ranges");
+    }
 
     @Test
     public void testRejectsRewriteRowIdsOption() {
@@ -90,18 +167,189 @@ public class DataEvolutionCompactCoordinatorTest {
     }
 
     @Test
+    public void testLargeFileRatioOptions() {
+        assertThat(new CoreOptions(new Options()).dataEvolutionCompactionLargeFileRatio())
+                .isEqualTo(2.0d);
+        for (double ratio : new double[] {1.0d, 1.15d, Double.MAX_VALUE}) {
+            Options options = new Options();
+            options.set(CoreOptions.DATA_EVOLUTION_COMPACTION_LARGE_FILE_RATIO, ratio);
+            assertThat(new CoreOptions(options).dataEvolutionCompactionLargeFileRatio())
+                    .isEqualTo(ratio);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            doubles = {
+                0.0d,
+                0.99d,
+                -1.0d,
+                Double.NaN,
+                Double.NEGATIVE_INFINITY,
+                Double.POSITIVE_INFINITY
+            })
+    public void testRejectsInvalidLargeFileRatio(double ratio) {
+        Options options = new Options();
+        options.set(CoreOptions.DATA_EVOLUTION_COMPACTION_LARGE_FILE_RATIO, ratio);
+        assertThatThrownBy(() -> new CoreOptions(options).dataEvolutionCompactionLargeFileRatio())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(CoreOptions.DATA_EVOLUTION_COMPACTION_LARGE_FILE_RATIO.key());
+    }
+
+    @Test
+    public void testLargeFileThresholdPreservesByteBoundaries() {
+        // Direct double multiplication rounds 100 * 1.15 below 115.
+        assertThat(largeFileThreshold(100L, 1.15d)).isEqualTo(115L);
+        assertThat(largeFileThreshold(3L, 1.5d)).isEqualTo(4L);
+        assertThat(largeFileThreshold((1L << 53) + 1, 1.0d)).isEqualTo((1L << 53) + 1);
+        assertThat(largeFileThreshold(Long.MAX_VALUE / 2, 2.0d)).isEqualTo(Long.MAX_VALUE - 1);
+        assertThat(largeFileThreshold(Long.MAX_VALUE / 2 + 1, 2.0d)).isEqualTo(Long.MAX_VALUE);
+        assertThat(largeFileThreshold(Long.MAX_VALUE, 1.0d)).isEqualTo(Long.MAX_VALUE);
+        assertThat(largeFileThreshold(100L, Double.MAX_VALUE)).isEqualTo(Long.MAX_VALUE);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1.0,100", "1.15,115", "1.5,150", "3.0,300"})
+    public void testCustomLargeFileRatioUsesIndividualPhysicalFileSize(
+            double ratio, long threshold) {
+        long versionSize = threshold * 3 / 4;
+        List<ManifestEntry> entries =
+                Arrays.asList(
+                        makeEntryWithSize("below.parquet", 0L, 10L, 0, threshold - 1),
+                        makeEntryWithSize("boundary.parquet", 10L, 10L, 0, threshold),
+                        makeEntryWithSize("base.parquet", 20L, 10L, 0, 10L),
+                        makeEntryWithSize("large-update.parquet", 20L, 10L, 1, threshold + 1),
+                        makeEntryWithSize("version1.parquet", 30L, 10L, 0, versionSize),
+                        makeEntryWithSize("version2.parquet", 30L, 10L, 1, versionSize),
+                        makeBlobEntry("large.blob", 0L, 10L, 1000L),
+                        makeVectorStoreEntry("large.vector.lance", 10L, 10L, 1000L));
+        DataEvolutionCompactCoordinator.CompactPlanner planner =
+                new DataEvolutionCompactCoordinator.CompactPlanner(
+                        false,
+                        false,
+                        largeFileThreshold(100L, ratio),
+                        100L,
+                        100L,
+                        1000L,
+                        10L,
+                        schemaId -> null,
+                        null,
+                        100L,
+                        null,
+                        null);
+
+        List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
+
+        assertThat(tasks).hasSize(1);
+        assertThat(tasks.get(0).compactBefore())
+                .containsExactly(entries.get(2).file(), entries.get(3).file());
+    }
+
+    @Test
     public void testCompactPlannerSingleFile() {
         // Single file should not produce compaction tasks
         List<ManifestEntry> entries = new ArrayList<>();
         entries.add(makeEntry("file1.parquet", 0L, 100L, 100));
 
         DataEvolutionCompactCoordinator.CompactPlanner planner =
-                new DataEvolutionCompactCoordinator.CompactPlanner(
-                        false, false, 128 * 1024 * 1024, 4 * 1024 * 1024, 2);
+                planner(false, false, 128 * 1024 * 1024, 4 * 1024 * 1024, 2);
 
         List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
 
         assertThat(tasks).isEmpty();
+    }
+
+    @Test
+    public void testSplitLargeFilesUsesPhysicalSizeAndIncludesColumnUpdates() {
+        List<ManifestEntry> entries =
+                Arrays.asList(
+                        makeEntryWithSize("below.parquet", 0L, 10L, 0, 199L),
+                        makeEntryWithSize("boundary.parquet", 10L, 10L, 0, 200L),
+                        makeEntryWithSize("large.parquet", 20L, 10L, 0, 201L),
+                        makeEntryWithSize("update.parquet", 20L, 10L, 1, 10L));
+        for (boolean enabled : new boolean[] {false, true}) {
+            DataEvolutionCompactCoordinator.CompactPlanner planner =
+                    new DataEvolutionCompactCoordinator.CompactPlanner(
+                            false,
+                            false,
+                            enabled ? 200L : Long.MAX_VALUE,
+                            100L,
+                            100L,
+                            1000L,
+                            10L,
+                            schemaId -> null,
+                            null,
+                            100L,
+                            null,
+                            null);
+            List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
+            if (enabled) {
+                assertThat(tasks).hasSize(1);
+                assertThat(tasks.get(0).compactBefore())
+                        .containsExactly(entries.get(2).file(), entries.get(3).file());
+            } else {
+                assertThat(tasks).isEmpty();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testDoNotSplitInsideDedicatedFile(boolean vector) {
+        List<ManifestEntry> entries =
+                Arrays.asList(
+                        makeEntryWithSize("large.parquet", 0L, 10L, 0, 1000L),
+                        vector
+                                ? makeVectorStoreEntry("whole.vector.lance", 0L, 10L, 10L)
+                                : makeBlobEntry("whole.blob", 0L, 10L, 10L));
+        DataEvolutionCompactCoordinator.CompactPlanner planner =
+                new DataEvolutionCompactCoordinator.CompactPlanner(
+                        false,
+                        false,
+                        200L,
+                        100L,
+                        100L,
+                        1L,
+                        2L,
+                        schemaId -> null,
+                        null,
+                        100L,
+                        null,
+                        null);
+
+        assertThat(planner.compactPlan(entries)).isEmpty();
+    }
+
+    @Test
+    public void testSplitLargeFilesAndMergeSmallFilesKeepDedicatedFiles() {
+        List<ManifestEntry> entries =
+                Arrays.asList(
+                        makeEntryWithSize("large.parquet", 0L, 10L, 0, 201L),
+                        makeEntryWithSize("small1.parquet", 10L, 10L, 0, 20L),
+                        makeEntryWithSize("small2.parquet", 20L, 10L, 0, 20L),
+                        makeBlobEntry("original.blob", 0L, 5L, 1000L),
+                        makeVectorStoreEntry("original.vector.lance", 5L, 5L, 1000L));
+        DataEvolutionCompactCoordinator.CompactPlanner planner =
+                new DataEvolutionCompactCoordinator.CompactPlanner(
+                        false,
+                        false,
+                        200L,
+                        100L,
+                        100L,
+                        1L,
+                        2L,
+                        schemaId -> null,
+                        null,
+                        100L,
+                        null,
+                        null);
+
+        List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
+
+        assertThat(tasks).hasSize(2);
+        assertThat(tasks.get(0).compactBefore()).containsExactly(entries.get(0).file());
+        assertThat(tasks.get(1).compactBefore())
+                .containsExactly(entries.get(1).file(), entries.get(2).file());
     }
 
     @Test
@@ -113,8 +361,7 @@ public class DataEvolutionCompactCoordinatorTest {
         entries.add(makeEntry("file3.parquet", 200L, 100L, 100));
 
         // Use small target file size to trigger compaction
-        DataEvolutionCompactCoordinator.CompactPlanner planner =
-                new DataEvolutionCompactCoordinator.CompactPlanner(false, false, 199, 1, 2);
+        DataEvolutionCompactCoordinator.CompactPlanner planner = planner(false, false, 199, 1, 2);
 
         List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
 
@@ -122,7 +369,7 @@ public class DataEvolutionCompactCoordinatorTest {
         assertThat(tasks.get(0).compactBefore())
                 .containsExactly(entries.get(0).file(), entries.get(1).file());
 
-        planner = new DataEvolutionCompactCoordinator.CompactPlanner(false, false, 200, 1, 2);
+        planner = planner(false, false, 200, 1, 2);
         tasks = planner.compactPlan(entries);
         assertThat(tasks).isNotEmpty();
         assertThat(tasks.get(0).compactBefore())
@@ -142,8 +389,7 @@ public class DataEvolutionCompactCoordinatorTest {
 
         // Use large target file size so compaction is triggered by gap, not size
         DataEvolutionCompactCoordinator.CompactPlanner planner =
-                new DataEvolutionCompactCoordinator.CompactPlanner(
-                        false, false, 128 * 1024 * 1024, 4 * 1024 * 1024, 2);
+                planner(false, false, 128 * 1024 * 1024, 4 * 1024 * 1024, 2);
 
         List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
 
@@ -172,8 +418,7 @@ public class DataEvolutionCompactCoordinatorTest {
         entries.add(makeEntry(BinaryRow.singleColumn(1), "file8.parquet", 900L, 100L, 100));
 
         DataEvolutionCompactCoordinator.CompactPlanner planner =
-                new DataEvolutionCompactCoordinator.CompactPlanner(
-                        false, false, 100 * 1024 * 1024, 4 * 1024 * 1024, 2);
+                planner(false, false, 100 * 1024 * 1024, 4 * 1024 * 1024, 2);
 
         List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
 
@@ -378,8 +623,125 @@ public class DataEvolutionCompactCoordinatorTest {
         assertThat(tasks).hasSize(2);
         assertThat(tasks.get(0).compactBefore())
                 .containsExactly(entries.get(0).file(), entries.get(2).file());
+        assertThat(tasks.get(1)).isInstanceOf(DataEvolutionVectorCompactTask.class);
         assertThat(tasks.get(1).compactBefore())
                 .containsExactly(entries.get(1).file(), entries.get(3).file());
+    }
+
+    @Test
+    public void testCompactPlannerCompactsVectorStoreFilesWithinOneDataFile() {
+        List<ManifestEntry> entries = new ArrayList<>();
+        entries.add(makeEntry("file1.parquet", 0L, 100L, 100));
+        entries.add(makeVectorStoreEntry("v1.vector.json", 0L, 50L, 10));
+        entries.add(makeVectorStoreEntry("v2.vector.json", 50L, 50L, 10));
+
+        List<DataEvolutionCompactTask> tasks =
+                vectorStorePlanner(1024, 1024, 2).compactPlan(entries);
+
+        assertThat(tasks).hasSize(1);
+        assertThat(tasks.get(0).type()).isEqualTo(DataEvolutionCompactTask.TaskType.VECTOR);
+        assertThat(tasks.get(0).compactBefore())
+                .containsExactly(entries.get(1).file(), entries.get(2).file());
+
+        tasks = vectorStorePlanner(1024, 1024, 3).compactPlan(entries);
+        assertThat(tasks).isEmpty();
+    }
+
+    @Test
+    public void testCompactPlannerSkipsCompactedVectorStoreFiles() {
+        // Rolled compaction output: non-overlapping files, only the last below the target size.
+        List<ManifestEntry> entries = new ArrayList<>();
+        entries.add(makeEntry("file1.parquet", 0L, 300L, 100));
+        entries.add(makeVectorStoreEntry("v1.vector.json", 0L, 100L, 1024));
+        entries.add(makeVectorStoreEntry("v2.vector.json", 100L, 100L, 1024));
+        entries.add(makeVectorStoreEntry("v3.vector.json", 200L, 100L, 10));
+        assertThat(vectorStorePlanner(1024, 1024, 2).compactPlan(entries)).isEmpty();
+
+        // Two small files are worth merging, and the task still takes every file of the range.
+        List<ManifestEntry> twoSmall = new ArrayList<>(entries);
+        twoSmall.set(2, makeVectorStoreEntry("v2.vector.json", 100L, 100L, 10));
+        List<DataEvolutionCompactTask> tasks =
+                vectorStorePlanner(1024, 1024, 2).compactPlan(twoSmall);
+        assertThat(tasks).hasSize(1);
+        assertThat(tasks.get(0).compactBefore())
+                .containsExactly(
+                        twoSmall.get(1).file(), twoSmall.get(2).file(), twoSmall.get(3).file());
+
+        // Overlapping files are always merged, regardless of their sizes.
+        List<ManifestEntry> overlapping = new ArrayList<>(entries);
+        overlapping.add(makeVectorStoreEntry("update.vector.json", 0L, 100L, 1024));
+        tasks = vectorStorePlanner(1024, 1024, 2).compactPlan(overlapping);
+        assertThat(tasks).hasSize(1);
+        assertThat(tasks.get(0).compactBefore()).hasSize(4);
+    }
+
+    @Test
+    public void testCompactPlannerSkipsCompletedVectorStoreFiles() {
+        // Estimated rolling sizes may leave several outputs below the target size.
+        List<ManifestEntry> entries = new ArrayList<>();
+        entries.add(makeEntry("file1.parquet", 0L, 200L, 100));
+        entries.add(makeVectorStoreEntry("out1.vector.json", 0L, 100L, 10));
+        entries.add(makeVectorStoreEntry("out2.vector.json", 100L, 100L, 10));
+        Set<String> completed =
+                new HashSet<>(Arrays.asList("out1.vector.json", "out2.vector.json"));
+        assertThat(vectorStorePlanner(1024, 1024, 2).compactPlan(entries)).hasSize(1);
+        assertThat(
+                        vectorStorePlanner(1024, 1024, 2)
+                                .withCompletedVectorFiles(completed)
+                                .compactPlan(entries))
+                .isEmpty();
+
+        // A new file in the range requires rewriting the completed outputs with it.
+        entries.add(makeVectorStoreEntry("update.vector.json", 0L, 100L, 10));
+        List<DataEvolutionCompactTask> tasks =
+                vectorStorePlanner(1024, 1024, 2)
+                        .withCompletedVectorFiles(completed)
+                        .compactPlan(entries);
+        assertThat(tasks).hasSize(1);
+        assertThat(tasks.get(0).compactBefore()).hasSize(3);
+    }
+
+    @Test
+    public void testCompactPlannerSkipsVectorFieldMissingForPartOfRange() {
+        List<ManifestEntry> entries = new ArrayList<>();
+        entries.add(makeEntry("file1.parquet", 0L, 100L, 100));
+        entries.add(makeVectorStoreEntry("v1.vector.json", 0L, 100L, 1, 10, Arrays.asList("vec")));
+        entries.add(makeVectorStoreEntry("v2.vector.json", 50L, 50L, 2, 10, Arrays.asList("vec2")));
+
+        assertThat(vectorStorePlanner(1024, 1024, 2).compactPlan(entries)).isEmpty();
+
+        entries.add(makeVectorStoreEntry("v3.vector.json", 0L, 50L, 3, 10, Arrays.asList("vec2")));
+        List<DataEvolutionCompactTask> tasks =
+                vectorStorePlanner(1024, 1024, 2).compactPlan(entries);
+        assertThat(tasks).hasSize(1);
+        assertThat(tasks.get(0).compactBefore())
+                .containsExactlyInAnyOrder(
+                        entries.get(1).file(), entries.get(2).file(), entries.get(3).file());
+    }
+
+    @Test
+    public void testCompactPlannerIgnoresDroppedVectorFieldCoverage() {
+        List<ManifestEntry> entries = new ArrayList<>();
+        entries.add(makeEntry("file1.parquet", 0L, 100L, 100));
+        entries.add(makeVectorStoreEntry("v1.vector.json", 0L, 100L, 1, 10, Arrays.asList("vec")));
+        entries.add(
+                makeVectorStoreEntry(
+                        "v2.vector.json", 50L, 50L, 2, 10, Arrays.asList("vec", "dropped")));
+
+        List<DataEvolutionCompactTask> tasks =
+                vectorStorePlanner(1024, 1024, 2).compactPlan(entries);
+        assertThat(tasks).hasSize(1);
+        assertThat(tasks.get(0).compactBefore())
+                .containsExactly(entries.get(1).file(), entries.get(2).file());
+
+        List<ManifestEntry> droppedOnly =
+                Arrays.asList(
+                        makeEntry("file1.parquet", 0L, 100L, 100),
+                        makeVectorStoreEntry(
+                                "v1.vector.json", 0L, 50L, 1, 10, Arrays.asList("dropped")),
+                        makeVectorStoreEntry(
+                                "v2.vector.json", 50L, 50L, 2, 10, Arrays.asList("dropped")));
+        assertThat(vectorStorePlanner(1024, 1024, 2).compactPlan(droppedOnly)).isEmpty();
     }
 
     @Test
@@ -568,6 +930,8 @@ public class DataEvolutionCompactCoordinatorTest {
                         null,
                         null,
                         null,
+                        null,
+                        null,
                         null);
         ManifestFileMeta metaWithRowId =
                 new ManifestFileMeta(
@@ -582,7 +946,9 @@ public class DataEvolutionCompactCoordinatorTest {
                         null,
                         null,
                         0L,
-                        199L);
+                        199L,
+                        null,
+                        null);
         List<ManifestFileMeta> metas = Arrays.asList(metaWithNullRowId, metaWithRowId);
         when(manifestsReader.read(snapshot, ScanMode.ALL))
                 .thenReturn(new ManifestsReader.Result(snapshot, metas, metas));
@@ -664,6 +1030,8 @@ public class DataEvolutionCompactCoordinatorTest {
                         0L,
                         StatsTestUtils.newEmptySimpleStats(),
                         0L,
+                        null,
+                        null,
                         null,
                         null,
                         null,
@@ -799,19 +1167,23 @@ public class DataEvolutionCompactCoordinatorTest {
 
     private ManifestEntry makeVectorStoreEntry(
             String fileName, long firstRowId, long rowCount, long fileSize) {
+        return makeVectorStoreEntry(
+                fileName, firstRowId, rowCount, 0, fileSize, Collections.singletonList("vec"));
+    }
+
+    private ManifestEntry makeVectorStoreEntry(
+            String fileName,
+            long firstRowId,
+            long rowCount,
+            long maxSeq,
+            long fileSize,
+            List<String> writeCols) {
         return ManifestEntry.create(
                 FileKind.ADD,
                 BinaryRow.EMPTY_ROW,
                 0,
                 0,
-                createDataFileMeta(
-                        fileName,
-                        firstRowId,
-                        rowCount,
-                        0,
-                        fileSize,
-                        0,
-                        Collections.singletonList("vec")));
+                createDataFileMeta(fileName, firstRowId, rowCount, maxSeq, fileSize, 0, writeCols));
     }
 
     private DataFileMeta createDataFileMeta(
@@ -857,7 +1229,32 @@ public class DataEvolutionCompactCoordinatorTest {
                 null,
                 null,
                 firstRowId,
-                writeCols);
+                writeCols,
+                null);
+    }
+
+    private DataEvolutionCompactCoordinator.CompactPlanner planner(
+            boolean compactBlob,
+            boolean compactVector,
+            long targetFileSize,
+            long openFileCost,
+            long compactMinFileNum) {
+        return new DataEvolutionCompactCoordinator.CompactPlanner(
+                compactBlob,
+                compactVector,
+                Long.MAX_VALUE,
+                targetFileSize,
+                targetFileSize,
+                openFileCost,
+                compactMinFileNum,
+                schemaId -> {
+                    throw new IllegalStateException(
+                            "Schema fetcher is required for blob compaction.");
+                },
+                null,
+                targetFileSize,
+                null,
+                null);
     }
 
     private DataEvolutionCompactCoordinator.CompactPlanner blobPlanner(
@@ -875,18 +1272,41 @@ public class DataEvolutionCompactCoordinatorTest {
         return new DataEvolutionCompactCoordinator.CompactPlanner(
                 true,
                 false,
+                Long.MAX_VALUE,
                 targetFileSize,
                 targetFileSize,
                 openFileCost,
                 compactMinFileNum,
                 schemaFetcher,
-                fieldIds(currentRowType));
+                fieldIds(currentRowType),
+                targetFileSize,
+                null,
+                null);
     }
 
     private DataEvolutionCompactCoordinator.CompactPlanner vectorStorePlanner(
             long targetFileSize, long openFileCost, long compactMinFileNum) {
+        RowType rowType =
+                new RowType(
+                        Arrays.asList(
+                                new DataField(0, "id", DataTypes.INT()),
+                                new DataField(1, "vec", DataTypes.VECTOR(2, DataTypes.FLOAT())),
+                                new DataField(2, "vec2", DataTypes.VECTOR(2, DataTypes.FLOAT())),
+                                new DataField(
+                                        3, "dropped", DataTypes.VECTOR(2, DataTypes.FLOAT()))));
         return new DataEvolutionCompactCoordinator.CompactPlanner(
-                false, true, targetFileSize, openFileCost, compactMinFileNum);
+                false,
+                true,
+                Long.MAX_VALUE,
+                targetFileSize,
+                targetFileSize,
+                openFileCost,
+                compactMinFileNum,
+                schemaId -> rowType,
+                null,
+                targetFileSize,
+                new HashSet<>(Arrays.asList(1, 2)),
+                null);
     }
 
     private RowType rowType(DataField... fields) {
@@ -901,23 +1321,83 @@ public class DataEvolutionCompactCoordinatorTest {
         return fieldIds;
     }
 
-    @Test
-    public void testSerializerBasic() throws IOException {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSerializerBasic(boolean partialRewrite) throws IOException {
         DataEvolutionCompactTaskSerializer serializer = new DataEvolutionCompactTaskSerializer();
 
         List<DataFileMeta> files =
                 Arrays.asList(
                         createDataFileMeta("file1.parquet", 0L, 100L, 0, 1024),
-                        createDataFileMeta("file2.parquet", 100L, 100L, 0, 1024));
+                        createDataFileMeta(
+                                "file2.parquet", partialRewrite ? 0L : 100L, 100L, 1, 1024));
 
-        DataEvolutionCompactTask task =
-                new DataEvolutionNormalCompactTask(BinaryRow.EMPTY_ROW, files);
+        DataEvolutionNormalCompactTask task =
+                new DataEvolutionNormalCompactTask(
+                        BinaryRow.EMPTY_ROW,
+                        files,
+                        Arrays.asList(new Range(0L, 49L), new Range(50L, 99L)),
+                        partialRewrite);
 
         byte[] bytes = serializer.serialize(task);
         DataEvolutionCompactTask deserialized =
                 serializer.deserialize(serializer.getVersion(), bytes);
 
         assertThat(deserialized).isEqualTo(task);
+        assertThat(deserialized.type()).isEqualTo(DataEvolutionCompactTask.TaskType.NORMAL);
+        assertThat(((DataEvolutionNormalCompactTask) deserialized).partialRewrite())
+                .isEqualTo(partialRewrite);
+    }
+
+    @Test
+    public void testSerializerMixedTaskModes() throws IOException {
+        List<DataFileMeta> normalFiles =
+                Arrays.asList(
+                        createDataFileMeta("first.parquet", 0, 10, 1, 100),
+                        createDataFileMeta("second.parquet", 0, 10, 2, 100));
+        List<DataEvolutionCompactTask> tasks =
+                Arrays.asList(
+                        new DataEvolutionNormalCompactTask(
+                                BinaryRow.EMPTY_ROW,
+                                normalFiles,
+                                Collections.singletonList(new Range(0, 4)),
+                                false),
+                        new DataEvolutionNormalCompactTask(
+                                BinaryRow.EMPTY_ROW, normalFiles, Collections.emptyList(), true),
+                        new DataEvolutionBlobCompactTask(
+                                BinaryRow.EMPTY_ROW,
+                                Arrays.asList(
+                                        createDataFileMeta("first.blob", 0, 10, 1, 100),
+                                        createDataFileMeta("second.blob", 0, 10, 2, 100))),
+                        new DataEvolutionVectorCompactTask(
+                                BinaryRow.EMPTY_ROW,
+                                Arrays.asList(
+                                        createDataFileMeta("first.vector.json", 0, 10, 1, 100),
+                                        createDataFileMeta("second.vector.json", 0, 10, 2, 100))));
+        DataEvolutionCompactTaskSerializer serializer = new DataEvolutionCompactTaskSerializer();
+        DataOutputSerializer output = new DataOutputSerializer(128);
+        serializer.serializeList(tasks, output);
+        List<DataEvolutionCompactTask> restored =
+                serializer.deserializeList(
+                        serializer.getVersion(),
+                        new DataInputDeserializer(output.getCopyOfBuffer()));
+        assertThat(restored).containsExactlyElementsOf(tasks);
+    }
+
+    @Test
+    public void testPartialRewriteIsPartOfNormalTaskIdentity() {
+        List<DataFileMeta> files =
+                Arrays.asList(
+                        createDataFileMeta("base.parquet", 0, 10, 1, 100),
+                        createDataFileMeta("update.parquet", 0, 10, 2, 100));
+        DataEvolutionNormalCompactTask full =
+                new DataEvolutionNormalCompactTask(
+                        BinaryRow.EMPTY_ROW, files, Collections.emptyList(), false);
+        DataEvolutionNormalCompactTask partial =
+                new DataEvolutionNormalCompactTask(
+                        BinaryRow.EMPTY_ROW, files, Collections.emptyList(), true);
+        assertThat(full).isNotEqualTo(partial);
+        assertThat(partial).isNotEqualTo(full);
     }
 
     @Test
@@ -941,6 +1421,38 @@ public class DataEvolutionCompactCoordinatorTest {
     }
 
     @Test
+    public void testSerializerVectorTask() throws IOException {
+        DataEvolutionCompactTaskSerializer serializer = new DataEvolutionCompactTaskSerializer();
+
+        List<DataFileMeta> files =
+                Arrays.asList(
+                        createDataFileMeta("file1.vector.json", 0L, 100L, 0, 1024),
+                        createDataFileMeta("file2.vector.json", 100L, 100L, 0, 1024));
+
+        DataEvolutionCompactTask task =
+                new DataEvolutionVectorCompactTask(BinaryRow.EMPTY_ROW, files);
+
+        byte[] bytes = serializer.serialize(task);
+        DataEvolutionCompactTask deserialized =
+                serializer.deserialize(serializer.getVersion(), bytes);
+
+        assertThat(deserialized).isEqualTo(task);
+        assertThat(deserialized.type()).isEqualTo(DataEvolutionCompactTask.TaskType.VECTOR);
+    }
+
+    @Test
+    public void testVectorCompactTaskRejectsNonVectorFiles() {
+        List<DataFileMeta> files =
+                Arrays.asList(
+                        createDataFileMeta("file1.vector.json", 0L, 10L, 0, 1024),
+                        createDataFileMeta("file2.parquet", 10L, 10L, 0, 1024));
+
+        assertThatThrownBy(() -> new DataEvolutionVectorCompactTask(BinaryRow.EMPTY_ROW, files))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("only contain vector-store files");
+    }
+
+    @Test
     public void testSerializerWithPartition() throws IOException {
         DataEvolutionCompactTaskSerializer serializer = new DataEvolutionCompactTaskSerializer();
 
@@ -950,7 +1462,9 @@ public class DataEvolutionCompactCoordinatorTest {
                         createDataFileMeta("file2.parquet", 100L, 100L, 0, 1024));
 
         BinaryRow partition = BinaryRow.singleColumn(42);
-        DataEvolutionCompactTask task = new DataEvolutionNormalCompactTask(partition, files);
+        DataEvolutionCompactTask task =
+                new DataEvolutionNormalCompactTask(
+                        partition, files, Collections.emptyList(), false);
 
         byte[] bytes = serializer.serialize(task);
         DataEvolutionCompactTask deserialized =
@@ -967,9 +1481,86 @@ public class DataEvolutionCompactCoordinatorTest {
                         createDataFileMeta("file1.parquet", 0L, 10L, 0, 1024),
                         createDataFileMeta("file2.parquet", 20L, 10L, 0, 1024));
 
-        assertThatThrownBy(() -> new DataEvolutionNormalCompactTask(BinaryRow.EMPTY_ROW, files))
+        assertThatThrownBy(
+                        () ->
+                                new DataEvolutionNormalCompactTask(
+                                        BinaryRow.EMPTY_ROW, files, Collections.emptyList(), false))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("contiguous row range");
+    }
+
+    @Test
+    public void testPlanNormalOutputRangesAtDedicatedBoundaries() {
+        List<DataFileMeta> files =
+                Collections.singletonList(createDataFileMeta("file.parquet", 100, 10, 0, 1000));
+        DataEvolutionNormalCompactTask task =
+                new DataEvolutionNormalCompactTask(
+                        BinaryRow.EMPTY_ROW, files, Collections.emptyList(), false);
+        assertThat(task.planOutputRanges(400))
+                .containsExactly(new Range(100, 103), new Range(104, 107), new Range(108, 109));
+
+        task =
+                new DataEvolutionNormalCompactTask(
+                        BinaryRow.EMPTY_ROW,
+                        files,
+                        Arrays.asList(
+                                new Range(105, 107), new Range(103, 106), new Range(108, 109)),
+                        false);
+        // A cut after 103 lies inside overlapping dedicated files and moves to 107.
+        // The adjacent dedicated file starting at 108 must not prevent this boundary.
+        assertThat(task.planOutputRanges(400))
+                .containsExactly(new Range(100, 107), new Range(108, 109));
+        // A cut immediately before a dedicated file is also safe.
+        assertThat(task.planOutputRanges(300))
+                .containsExactly(new Range(100, 102), new Range(103, 107), new Range(108, 109));
+    }
+
+    @Test
+    public void testPlanNormalOutputRangesUsesLogicalRowCountAcrossVersions() {
+        DataEvolutionNormalCompactTask task =
+                new DataEvolutionNormalCompactTask(
+                        BinaryRow.EMPTY_ROW,
+                        Arrays.asList(
+                                createDataFileMeta("base.parquet", 100, 10, 0, 400),
+                                createDataFileMeta("update.parquet", 100, 10, 1, 600)),
+                        Collections.emptyList(),
+                        false);
+        assertThat(task.planOutputRanges(500))
+                .containsExactly(new Range(100, 104), new Range(105, 109));
+    }
+
+    @Test
+    public void testPlanNormalOutputRangesAvoidsSizeAndRowIdOverflow() {
+        DataEvolutionNormalCompactTask task =
+                new DataEvolutionNormalCompactTask(
+                        BinaryRow.EMPTY_ROW,
+                        Arrays.asList(
+                                createDataFileMeta(
+                                        "base.parquet", Long.MAX_VALUE - 10, 10, 0, Long.MAX_VALUE),
+                                createDataFileMeta(
+                                        "update.parquet",
+                                        Long.MAX_VALUE - 10,
+                                        10,
+                                        1,
+                                        Long.MAX_VALUE)),
+                        Collections.emptyList(),
+                        false);
+        assertThat(task.planOutputRanges(Long.MAX_VALUE))
+                .containsExactly(
+                        new Range(Long.MAX_VALUE - 10, Long.MAX_VALUE - 6),
+                        new Range(Long.MAX_VALUE - 5, Long.MAX_VALUE - 1));
+        task =
+                new DataEvolutionNormalCompactTask(
+                        BinaryRow.EMPTY_ROW,
+                        Collections.singletonList(
+                                createDataFileMeta(
+                                        "last.parquet", Long.MAX_VALUE - 9, 10, 0, Long.MAX_VALUE)),
+                        Collections.emptyList(),
+                        false);
+        assertThat(task.planOutputRanges(Long.MAX_VALUE / 2))
+                .containsExactly(
+                        new Range(Long.MAX_VALUE - 9, Long.MAX_VALUE - 5),
+                        new Range(Long.MAX_VALUE - 4, Long.MAX_VALUE));
     }
 
     @Test

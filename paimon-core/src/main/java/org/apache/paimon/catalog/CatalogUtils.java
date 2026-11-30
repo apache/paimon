@@ -32,6 +32,7 @@ import org.apache.paimon.partition.Partition;
 import org.apache.paimon.rest.exceptions.NotImplementedException;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.schema.SchemaValidation;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FileStoreTable;
@@ -61,6 +62,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -152,6 +154,22 @@ public class CatalogUtils {
         }
     }
 
+    /**
+     * Rejects the operation on a lake-stream table: its identifier is what resolves the
+     * corresponding table in the Lakestream Store, and the store may still hold data that has not
+     * been tiered into Paimon.
+     */
+    public static void checkNotLakeStreamTable(Table table, Identifier identifier, String method) {
+        if (Options.fromMap(table.options()).get(CoreOptions.LAKE_STREAM_ENABLED)) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Cannot '%s' for lake-stream table '%s', the table identifier is used "
+                                    + "to resolve the corresponding table in the Lakestream Store. "
+                                    + "Please set '%s' to false first.",
+                            method, identifier, CoreOptions.LAKE_STREAM_ENABLED.key()));
+        }
+    }
+
     public static void validateCreateTable(Schema schema, boolean dataTokenEnabled) {
         Options options = Options.fromMap(schema.options());
         checkArgument(
@@ -168,7 +186,12 @@ public class CatalogUtils {
         if (tableType.equals(TableType.FORMAT_TABLE)) {
             validateFormatTableOptions(options, dataTokenEnabled);
         }
+        SchemaValidation.validateQueryAuthTableType(
+                tableType, options.get(CoreOptions.QUERY_AUTH_ENABLED));
         for (DataField field : schema.fields()) {
+            checkArgument(
+                    field.generationExpression() == null || tableType == TableType.TABLE,
+                    "Generated columns are only supported for native Paimon tables.");
             validateDefaultValue(field.type(), field.defaultValue());
         }
     }
@@ -405,7 +428,7 @@ public class CatalogUtils {
 
     private static Table createGlobalSystemTable(String tableName, Catalog catalog)
             throws Catalog.TableNotExistException {
-        switch (tableName.toLowerCase()) {
+        switch (tableName.toLowerCase(Locale.ROOT)) {
             case ALL_TABLE_OPTIONS:
                 List<Table> tables = listAllTables(catalog);
                 Map<Identifier, Map<String, String>> allOptions = new HashMap<>();
@@ -437,9 +460,13 @@ public class CatalogUtils {
         for (String database : catalog.listDatabases()) {
             try {
                 for (String name : catalog.listTables(database)) {
-                    tables.add(catalog.getTable(Identifier.create(database, name)));
+                    try {
+                        tables.add(catalog.getTable(Identifier.create(database, name)));
+                    } catch (Catalog.TableNotExistException ignored) {
+                        // The table may have been renamed or dropped since it was listed.
+                    }
                 }
-            } catch (Catalog.DatabaseNotExistException | Catalog.TableNotExistException ignored) {
+            } catch (Catalog.DatabaseNotExistException ignored) {
             }
         }
         return tables;

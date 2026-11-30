@@ -38,10 +38,12 @@ import org.apache.paimon.jdbc.JdbcUtils.JdbcViewConflictKind;
 import org.apache.paimon.operation.Lock;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.Table;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Preconditions;
@@ -79,11 +81,12 @@ import java.util.stream.Collectors;
 import static org.apache.paimon.CoreOptions.PATH;
 import static org.apache.paimon.CoreOptions.TYPE;
 import static org.apache.paimon.catalog.CatalogUtils.checkNotBranch;
+import static org.apache.paimon.catalog.CatalogUtils.checkNotLakeStreamTable;
 import static org.apache.paimon.catalog.CatalogUtils.checkNotSystemDatabase;
 import static org.apache.paimon.catalog.CatalogUtils.checkNotSystemTable;
 import static org.apache.paimon.catalog.CatalogUtils.validateCreateTable;
-import static org.apache.paimon.jdbc.JdbcCatalogLock.acquireTimeout;
-import static org.apache.paimon.jdbc.JdbcCatalogLock.checkMaxSleep;
+import static org.apache.paimon.jdbc.JdbcCatalogOptions.LOCK_ENABLED;
+import static org.apache.paimon.jdbc.JdbcCatalogOptions.LOCK_TYPE;
 import static org.apache.paimon.jdbc.JdbcUtils.deleteProperties;
 import static org.apache.paimon.jdbc.JdbcUtils.execute;
 import static org.apache.paimon.jdbc.JdbcUtils.insertProperties;
@@ -605,14 +608,16 @@ public class JdbcCatalog extends AbstractCatalog {
                         // concurrent createView / renameView / createTable targeting the same
                         // identifier (tables and views are stored in separate JDBC tables
                         // without a shared uniqueness constraint).
+                        Table table;
                         try {
-                            getTable(fromTable);
+                            table = getTable(fromTable);
                         } catch (TableNotExistException e) {
                             if (ignoreIfNotExists) {
                                 return null;
                             }
                             throw new TableNotExistException(fromTable);
                         }
+                        checkNotLakeStreamTable(table, fromTable, "renameTable");
 
                         requireDatabaseExistsForWrite(toTable);
 
@@ -668,7 +673,7 @@ public class JdbcCatalog extends AbstractCatalog {
             }
 
             Path fromPath = getTableLocation(fromTable);
-            if (!new SchemaManager(fileIO, fromPath).listAllIds().isEmpty()) {
+            if (!new FileSystemSchemaManager(fileIO, fromPath).listAllIds().isEmpty()) {
                 // Rename the file system's table directory. Maintain consistency between tables in
                 // the file system and tables in the Hive Metastore.
                 Path toPath = getTableLocation(toTable);
@@ -758,6 +763,20 @@ public class JdbcCatalog extends AbstractCatalog {
     }
 
     @Override
+    public Optional<CatalogLockFactory> lockFactory() {
+        if (!lockEnabled()) {
+            return Optional.empty();
+        }
+        String type = options.get(LOCK_TYPE);
+        return type == null ? defaultLockFactory() : Optional.of(CatalogLockFactory.discover(type));
+    }
+
+    @Override
+    protected boolean lockEnabled() {
+        return options.getOptional(LOCK_ENABLED).orElse(fileIO.isObjectStore());
+    }
+
+    @Override
     public Optional<CatalogLockFactory> defaultLockFactory() {
         return Optional.of(new JdbcCatalogLockFactory());
     }
@@ -774,17 +793,8 @@ public class JdbcCatalog extends AbstractCatalog {
         // check-then-act.
         java.util.concurrent.locks.Lock localLock = LOCAL_LOCKS.get(lockKey(identifier));
         localLock.lock();
-        try {
-            if (!lockEnabled()) {
-                return callable.call();
-            }
-            JdbcCatalogLock lock =
-                    new JdbcCatalogLock(
-                            connections,
-                            catalogKey,
-                            checkMaxSleep(options.toMap()),
-                            acquireTimeout(options.toMap()));
-            return Lock.fromCatalog(lock, identifier).runWithLock(callable);
+        try (Lock lock = createLock(identifier, null, null, new Options())) {
+            return lock.runWithLock(callable);
         } finally {
             localLock.unlock();
         }
@@ -797,15 +807,31 @@ public class JdbcCatalog extends AbstractCatalog {
             return runWithLock(firstIdentifier, callable);
         }
 
-        Identifier firstLock = firstIdentifier;
-        Identifier secondLock = secondIdentifier;
-        if (lockKey(firstIdentifier).compareTo(lockKey(secondIdentifier)) > 0) {
-            firstLock = secondIdentifier;
-            secondLock = firstIdentifier;
+        // Logical key order does not order stripes when different identifiers hash to the same
+        // locks. Acquire the local stripes first, retaining key order for distributed locks.
+        List<java.util.concurrent.locks.Lock> localLocks =
+                Lists.newArrayList(
+                        LOCAL_LOCKS.bulkGet(
+                                Lists.newArrayList(
+                                        lockKey(firstIdentifier), lockKey(secondIdentifier))));
+        for (java.util.concurrent.locks.Lock localLock : localLocks) {
+            localLock.lock();
         }
+        try {
+            Identifier firstLock = firstIdentifier;
+            Identifier secondLock = secondIdentifier;
+            if (lockKey(firstIdentifier).compareTo(lockKey(secondIdentifier)) > 0) {
+                firstLock = secondIdentifier;
+                secondLock = firstIdentifier;
+            }
 
-        Identifier nestedLock = secondLock;
-        return runWithLock(firstLock, () -> runWithLock(nestedLock, callable));
+            Identifier nestedLock = secondLock;
+            return runWithLock(firstLock, () -> runWithLock(nestedLock, callable));
+        } finally {
+            for (int i = localLocks.size() - 1; i >= 0; i--) {
+                localLocks.get(i).unlock();
+            }
+        }
     }
 
     private String lockKey(Identifier identifier) {
@@ -975,7 +1001,7 @@ public class JdbcCatalog extends AbstractCatalog {
     }
 
     private SchemaManager getSchemaManager(Identifier identifier) {
-        return new SchemaManager(fileIO, getTableLocation(identifier));
+        return new FileSystemSchemaManager(fileIO, getTableLocation(identifier));
     }
 
     private Map<String, String> fetchProperties(String databaseName) {

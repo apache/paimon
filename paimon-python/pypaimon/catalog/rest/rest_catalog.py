@@ -16,9 +16,15 @@
 # under the License.
 
 import logging
+from copy import deepcopy
 from typing import Any, Callable, Dict, List, Optional, Union
-from pypaimon.api.api_response import GetTableResponse, PagedList, ErrorResponse
+from pypaimon.api.api_response import (
+    ErrorResponse, GetSemanticViewResponse, GetTableResponse, GetTagResponse, PagedList, Partition,
+)
+from pypaimon.api.model import CreateModelRequest
 from pypaimon.api.rest_api import RESTApi
+from pypaimon.api.rest_permission_management import RESTPermissionManagement
+from pypaimon.api.rest_policy_management import RESTPolicyManagement
 from pypaimon.catalog.catalog_exception import IllegalArgumentError, IllegalStateError
 from pypaimon.api.rest_exception import (NoSuchResourceException, AlreadyExistsException,
                                          ForbiddenException, BadRequestException,
@@ -26,33 +32,47 @@ from pypaimon.api.rest_exception import (NoSuchResourceException, AlreadyExistsE
 from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
+from pypaimon.catalog.catalog_utils import check_not_branch, check_not_system_database, check_not_system_table
 from pypaimon.catalog.catalog_exception import (
+    ColumnAlreadyExistException, ColumnNotExistException,
     TableNotExistException, DatabaseAlreadyExistException,
     TableAlreadyExistException, DatabaseNotExistException,
     TableNoPermissionException, DatabaseNoPermissionException,
+    TableIdNotExistException, TableIdNoPermissionException,
     FunctionNotExistException, FunctionAlreadyExistException,
+    ModelNotExistException, ModelAlreadyExistException,
     DefinitionAlreadyExistException, DefinitionNotExistException,
     TagNotExistException, TagAlreadyExistException,
     BranchNotExistException, BranchAlreadyExistException,
 )
 from pypaimon.catalog.database import Database
+from pypaimon.catalog.model import Model, ModelDefinition
 from pypaimon.catalog.rest.property_change import PropertyChange
 from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
 from pypaimon.catalog.rest.table_metadata import TableMetadata
+from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.options.config import CatalogOptions, FuseOptions
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.file_io import FileIO
 from pypaimon.filesystem.caching_file_io import CachingFileIO
 from pypaimon.common.identifier import Identifier
+from pypaimon.common.json_util import JSON
+from pypaimon.management.permission_management import PermissionManagement
+from pypaimon.management.policy_management import PolicyManagement
 from pypaimon.schema.schema import Schema
+from pypaimon.schema.schema_manager import SchemaManager
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
+from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table.file_store_table import FileStoreTable
 from pypaimon.table.format.format_table import FormatTable, Format
 from pypaimon.table.iceberg.iceberg_table import IcebergTable
+from pypaimon.table.instant import Instant
 from pypaimon.table.object.object_table import ObjectTable
+from pypaimon.table.table import Table
+
 
 logger = logging.getLogger(__name__)
 
@@ -65,8 +85,7 @@ class RESTCatalog(Catalog):
     def __init__(self, context: CatalogContext, config_required: Optional[bool] = True):
         self.warehouse = context.options.get(CatalogOptions.WAREHOUSE)
         self.rest_api = RESTApi(context.options, config_required)
-        self.context = CatalogContext.create(self.rest_api.options, context.hadoop_conf,
-                                             context.prefer_io_loader, context.fallback_io_loader)
+        self.context = context.with_options(self.rest_api.options)
         self.data_token_enabled = self.rest_api.options.get(CatalogOptions.DATA_TOKEN_ENABLED)
         self._cache_manager = CachingFileIO.create_cache_manager(self.context.options)
 
@@ -86,6 +105,12 @@ class RESTCatalog(Catalog):
         """
         from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
         return RESTCatalogLoader(self.context)
+
+    def permission_management(self) -> PermissionManagement:
+        return RESTPermissionManagement(self.rest_api)
+
+    def policy_management(self) -> PolicyManagement:
+        return RESTPolicyManagement(self.rest_api)
 
     def supports_version_management(self) -> bool:
         """
@@ -144,7 +169,9 @@ class RESTCatalog(Catalog):
                              database_name_pattern: Optional[str] = None) -> PagedList[str]:
         return self.rest_api.list_databases_paged(max_results, page_token, database_name_pattern)
 
-    def create_database(self, name: str, ignore_if_exists: bool, properties: Dict[str, str] = None):
+    def create_database(self, name: str, ignore_if_exists: bool,
+                        properties: Optional[Dict[str, str]] = None) -> None:
+        check_not_system_database(name)
         try:
             self.rest_api.create_database(name, properties)
         except AlreadyExistsException as e:
@@ -167,7 +194,8 @@ class RESTCatalog(Catalog):
         except ForbiddenException as e:
             raise DatabaseNoPermissionException(name) from e
 
-    def drop_database(self, name: str, ignore_if_not_exists: bool = False, cascade: bool = False):
+    def drop_database(self, name: str, ignore_if_not_exists: bool = False, cascade: bool = False) -> None:
+        check_not_system_database(name)
         if not cascade:
             try:
                 tables = self.list_tables(name)
@@ -189,7 +217,8 @@ class RESTCatalog(Catalog):
         except ForbiddenException as e:
             raise DatabaseNoPermissionException(name) from e
 
-    def alter_database(self, name: str, changes: List[PropertyChange]):
+    def alter_database(self, name: str, changes: List[PropertyChange]) -> None:
+        check_not_system_database(name)
         try:
             set_properties, remove_keys = PropertyChange.get_set_properties_to_remove_keys(changes)
             self.rest_api.alter_database(name, list(remove_keys), set_properties)
@@ -227,14 +256,30 @@ class RESTCatalog(Catalog):
         except ForbiddenException as e:
             raise DatabaseNoPermissionException(database_name) from e
 
-    def get_table(self, identifier: Union[str, Identifier]):
+    def get_table(self, identifier: Union[str, Identifier]) -> Table:
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         if identifier.is_system_table():
             return self._load_system_table(identifier)
         return self._load_data_table(identifier)
 
-    def _load_data_table(self, identifier: Identifier):
+    def get_table_by_id(self, table_id: str) -> Table:
+        try:
+            response = self.rest_api.get_table_by_id(table_id)
+        except NoSuchResourceException as e:
+            raise TableIdNotExistException(table_id) from e
+        except ForbiddenException as e:
+            raise TableIdNoPermissionException(table_id) from e
+        database = response.get_database()
+        identifier = Identifier.create(database, response.get_name())
+        return self.load_table(
+            identifier,
+            lambda path: self.file_io_for_data(path, identifier),
+            self.file_io_from_options,
+            lambda _: self.to_table_metadata(database, response),
+        )
+
+    def _load_data_table(self, identifier: Identifier) -> Union[FormatTable, IcebergTable, ObjectTable, FileStoreTable]:
         return self.load_table(
             identifier,
             lambda path: self.file_io_for_data(path, identifier),
@@ -242,7 +287,7 @@ class RESTCatalog(Catalog):
             self.load_table_metadata,
         )
 
-    def _load_system_table(self, identifier: Identifier):
+    def _load_system_table(self, identifier: Identifier) -> Table:
         from pypaimon.table.system import system_table_loader
 
         base_identifier = Identifier.create(
@@ -258,20 +303,48 @@ class RESTCatalog(Catalog):
             raise TableNotExistException(identifier)
         return sys_table
 
-    def create_table(self, identifier: Union[str, Identifier], schema: Schema, ignore_if_exists: bool):
+    def create_table(self, identifier: Union[str, Identifier], schema: Schema, ignore_if_exists: bool) -> None:
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
+        check_not_branch(identifier, "create_table")
+        check_not_system_table(identifier, "create_table")
         try:
+            if schema is not None:
+                schema = self._infer_schema_if_external_paimon_table(schema)
             self.rest_api.create_table(identifier, schema)
         except AlreadyExistsException as e:
             if not ignore_if_exists:
                 raise TableAlreadyExistException(identifier) from e
+        except NoSuchResourceException as e:
+            raise DatabaseNotExistException(identifier.get_database_name()) from e
 
-    def rename_table(self, source_identifier: Union[str, Identifier], target_identifier: Union[str, Identifier]):
+    def _infer_schema_if_external_paimon_table(self, schema: Schema) -> Schema:
+        table_type = schema.options.get(CoreOptions.TYPE.key(), 'table').strip().lower()
+        path = schema.options.get(CoreOptions.PATH.key())
+        if table_type != 'table' or path is None:
+            return schema
+
+        latest = SchemaManager(self.file_io_from_options(path), path).latest()
+        if latest is None:
+            return schema
+
+        existing = deepcopy(latest).to_schema()
+        SchemaManager.check_schema_for_external_table(existing, schema)
+        if schema.options.get(self.OWNER_PROP) is not None:
+            existing.options[self.OWNER_PROP] = schema.options[self.OWNER_PROP]
+        existing.options[CoreOptions.PATH.key()] = path
+        return existing
+
+    def rename_table(self, source_identifier: Union[str, Identifier],
+                     target_identifier: Union[str, Identifier]) -> None:
         if not isinstance(source_identifier, Identifier):
             source_identifier = Identifier.from_string(source_identifier)
         if not isinstance(target_identifier, Identifier):
             target_identifier = Identifier.from_string(target_identifier)
+        check_not_branch(source_identifier, "rename_table")
+        check_not_branch(target_identifier, "rename_table")
+        check_not_system_table(source_identifier, "rename_table")
+        check_not_system_table(target_identifier, "rename_table")
         try:
             self.rest_api.rename_table(source_identifier, target_identifier)
         except NoSuchResourceException as e:
@@ -281,9 +354,11 @@ class RESTCatalog(Catalog):
         except ForbiddenException as e:
             raise TableNoPermissionException(source_identifier) from e
 
-    def drop_table(self, identifier: Union[str, Identifier], ignore_if_not_exists: bool = False):
+    def drop_table(self, identifier: Union[str, Identifier], ignore_if_not_exists: bool = False) -> None:
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
+        check_not_branch(identifier, "drop_table")
+        check_not_system_table(identifier, "drop_table")
         try:
             self.rest_api.drop_table(identifier)
         except NoSuchResourceException as e:
@@ -342,7 +417,7 @@ class RESTCatalog(Catalog):
             max_results: Optional[int] = None,
             page_token: Optional[str] = None,
             partition_name_pattern: Optional[str] = None,
-    ):
+    ) -> PagedList[Partition]:
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         try:
@@ -356,24 +431,54 @@ class RESTCatalog(Catalog):
             raise TableNotExistException(identifier) from e
         except ForbiddenException as e:
             raise TableNoPermissionException(identifier) from e
+        except NotImplementedException:
+            # The server does not implement the partition-listing endpoint.
+            # Mirror Java RESTCatalog#listPartitionsPaged and fall back to
+            # computing partitions from the table's own metadata.
+            #
+            # Scope: this Python fallback reads Paimon manifests, so it only
+            # supports data tables (FileStoreTable). Java re-raises solely for
+            # catalog-managed-partition tables (a FormatTable whose
+            # partitionManager is set) and otherwise scans the table's file
+            # system, including an unmanaged format table's directory layout
+            # (CatalogUtils.listPartitionsFromFileSystem). PyPaimon does not
+            # scan format/object tables here yet, so those still surface the
+            # server's NotImplemented error rather than being listed.
+            from pypaimon.catalog.catalog_utils import (
+                list_partitions_from_file_system)
+
+            table = self.get_table(identifier)
+            if not isinstance(table, FileStoreTable):
+                raise
+            return list_partitions_from_file_system(
+                table, max_results, page_token, partition_name_pattern)
 
     def alter_table(
         self,
         identifier: Union[str, Identifier],
         changes: List[SchemaChange],
         ignore_if_not_exists: bool = False
-    ):
+    ) -> None:
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
+        check_not_system_table(identifier, "alter_table")
         try:
             self.rest_api.alter_table(identifier, changes)
         except NoSuchResourceException as e:
             if not ignore_if_not_exists:
+                if e.resource_type == ErrorResponse.RESOURCE_TYPE_COLUMN:
+                    raise ColumnNotExistException(e.resource_name) from e
                 raise TableNotExistException(identifier) from e
+        except AlreadyExistsException as e:
+            if e.resource_type == ErrorResponse.RESOURCE_TYPE_COLUMN:
+                raise ColumnAlreadyExistException(e.resource_name) from e
+            raise
         except ForbiddenException as e:
             raise TableNoPermissionException(identifier) from e
 
-    def rollback_to(self, identifier, instant, from_snapshot=None):
+    def rollback_to(self, identifier: Union[str, Identifier], instant: Instant,
+                    from_snapshot: Optional[int] = None, *,
+                    table_uuid: Optional[str] = None) -> None:
         """Rollback table by the given identifier and instant.
 
         Args:
@@ -381,6 +486,7 @@ class RESTCatalog(Catalog):
             instant: The Instant (SnapshotInstant or TagInstant) to rollback to.
             from_snapshot: Optional snapshot ID. Success only occurs when the
                 latest snapshot is this snapshot.
+            table_uuid: Expected table or branch UUID from the loaded table view.
 
         Raises:
             TableNotExistException: If the table does not exist.
@@ -389,7 +495,8 @@ class RESTCatalog(Catalog):
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         try:
-            self.rest_api.rollback_to(identifier, instant, from_snapshot)
+            self.rest_api.rollback_to(
+                identifier, instant, from_snapshot, table_uuid=table_uuid)
         except NoSuchResourceException as e:
             if e.resource_type == ErrorResponse.RESOURCE_TYPE_SNAPSHOT:
                 raise ValueError(
@@ -401,7 +508,7 @@ class RESTCatalog(Catalog):
         except ForbiddenException as e:
             raise TableNoPermissionException(identifier) from e
 
-    def load_snapshot(self, identifier: Union[str, Identifier]) -> Optional['TableSnapshot']:
+    def load_snapshot(self, identifier: Union[str, Identifier]) -> Optional[TableSnapshot]:
         """Load the latest snapshot for table.
 
         Args:
@@ -524,6 +631,91 @@ class RESTCatalog(Catalog):
         except NoSuchResourceException as e:
             raise DatabaseNotExistException(database_name) from e
 
+    def get_semantic_view(self, identifier: Union[str, Identifier]) -> GetSemanticViewResponse:
+        """Read the name and complete stored definition of a semantic view."""
+        if not isinstance(identifier, Identifier):
+            identifier = Identifier.from_string(identifier)
+        return self.rest_api.get_semantic_view(identifier)
+
+    def list_semantic_views_paged(
+            self,
+            database_name: str,
+            max_results: Optional[int] = None,
+            page_token: Optional[str] = None,
+    ) -> PagedList[str]:
+        """List one page of visible semantic view names and its continuation token."""
+        return self.rest_api.list_semantic_views_paged(database_name, max_results, page_token)
+
+    def create_model(
+            self,
+            identifier: Union[str, Identifier],
+            definition: Union[ModelDefinition, Dict[str, Any]],
+            comment: Optional[str] = None,
+            ignore_if_exists: bool = False,
+    ) -> Model:
+        if not isinstance(identifier, Identifier):
+            identifier = Identifier.from_string(identifier)
+        request = CreateModelRequest(
+            name=identifier.get_object_name(),
+            definition=definition,
+            comment=comment,
+        )
+        try:
+            response = self.rest_api.create_model(identifier, request)
+            return response.to_model(identifier.get_database_name())
+        except AlreadyExistsException as e:
+            if ignore_if_exists:
+                return self.get_model(identifier)
+            raise ModelAlreadyExistException(identifier) from e
+        except NoSuchResourceException as e:
+            raise DatabaseNotExistException(identifier.get_database_name()) from e
+        except NotImplementedException as e:
+            raise NotImplementedError("REST Catalog does not support models") from e
+
+    def get_model(self, identifier: Union[str, Identifier]) -> Model:
+        if not isinstance(identifier, Identifier):
+            identifier = Identifier.from_string(identifier)
+        try:
+            response = self.rest_api.get_model(identifier)
+            return response.to_model(identifier.get_database_name())
+        except NoSuchResourceException as e:
+            if e.resource_type == ErrorResponse.RESOURCE_TYPE_DATABASE:
+                raise DatabaseNotExistException(identifier.get_database_name()) from e
+            raise ModelNotExistException(identifier) from e
+        except NotImplementedException as e:
+            raise NotImplementedError("REST Catalog does not support models") from e
+
+    def list_models(self, database_name: str) -> List[Model]:
+        try:
+            return [
+                response.to_model(database_name)
+                for response in self.rest_api.list_models(database_name)
+            ]
+        except NoSuchResourceException as e:
+            raise DatabaseNotExistException(database_name) from e
+        except NotImplementedException as e:
+            raise NotImplementedError("REST Catalog does not support models") from e
+
+    def drop_model(
+            self,
+            identifier: Union[str, Identifier],
+            ignore_if_not_exists: bool = False,
+    ) -> None:
+        if not isinstance(identifier, Identifier):
+            identifier = Identifier.from_string(identifier)
+        try:
+            self.rest_api.drop_model(identifier)
+        except NoSuchResourceException as e:
+            if e.resource_type == ErrorResponse.RESOURCE_TYPE_DATABASE:
+                raise DatabaseNotExistException(identifier.get_database_name()) from e
+            if e.resource_type == ErrorResponse.RESOURCE_TYPE_MODEL:
+                if ignore_if_not_exists:
+                    return
+                raise ModelNotExistException(identifier) from e
+            raise
+        except NotImplementedException as e:
+            raise NotImplementedError("REST Catalog does not support models") from e
+
     # Tag CRUD: mirrors Java RESTCatalog tag handlers.
     def create_tag(self, identifier: Union[str, Identifier], tag_name: str,
                    snapshot_id: Optional[int] = None,
@@ -547,7 +739,7 @@ class RESTCatalog(Catalog):
         except BadRequestException as e:
             raise IllegalArgumentError(str(e)) from e
 
-    def get_tag(self, identifier: Union[str, Identifier], tag_name: str):
+    def get_tag(self, identifier: Union[str, Identifier], tag_name: str) -> GetTagResponse:
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         try:
@@ -585,6 +777,24 @@ class RESTCatalog(Catalog):
         except ForbiddenException as e:
             raise TableNoPermissionException(identifier) from e
 
+    def rename_tag(self, identifier: Union[str, Identifier], tag_name: str,
+                   target_tag_name: str) -> None:
+        # The REST API has create, get, list, and delete only. Renaming the
+        # tag file through FileStoreTable would leave the server registry
+        # pointing at a name whose file is gone.
+        raise NotImplementedError(
+            "REST catalog does not support rename_tag. "
+            "The REST API has no rename endpoint."
+        )
+
+    def replace_tag(self, identifier: Union[str, Identifier], tag_name: str,
+                    snapshot_id: Optional[int] = None,
+                    time_retained: Optional[str] = None) -> None:
+        raise NotImplementedError(
+            "REST catalog does not support replace_tag. "
+            "The REST API has no replace endpoint."
+        )
+
     # Branch CRUD: mirrors Java RESTCatalog branch handlers.
     def create_branch(self, identifier: Union[str, Identifier], branch_name: str,
                       tag_name: Optional[str] = None) -> None:
@@ -595,7 +805,9 @@ class RESTCatalog(Catalog):
         except NoSuchResourceException as e:
             if e.resource_type == ErrorResponse.RESOURCE_TYPE_TAG:
                 raise TagNotExistException(tag_name) from e
-            raise TableNotExistException(identifier) from e
+            if e.resource_type == ErrorResponse.RESOURCE_TYPE_TABLE:
+                raise TableNotExistException(identifier) from e
+            raise
         except AlreadyExistsException as e:
             raise BranchAlreadyExistException(branch_name) from e
         except ForbiddenException as e:
@@ -615,16 +827,7 @@ class RESTCatalog(Catalog):
 
     def rename_branch(self, identifier: Union[str, Identifier], from_branch: str,
                       to_branch: str) -> None:
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
-        try:
-            self.rest_api.rename_branch(identifier, from_branch, to_branch)
-        except NoSuchResourceException as e:
-            raise BranchNotExistException(from_branch) from e
-        except AlreadyExistsException as e:
-            raise BranchAlreadyExistException(to_branch) from e
-        except ForbiddenException as e:
-            raise TableNoPermissionException(identifier) from e
+        raise NotImplementedError('REST branch rename is not supported, matching Java RESTCatalog.')
 
     def fast_forward(self, identifier: Union[str, Identifier], branch_name: str) -> None:
         if not isinstance(identifier, Identifier):
@@ -664,7 +867,8 @@ class RESTCatalog(Catalog):
         return TableMetadata(
             schema=schema.copy(options),
             is_external=response.get_is_external(),
-            uuid=response.get_id()
+            uuid=response.get_id(),
+            rest_table_response=JSON.to_json(response)
         )
 
     def file_io_from_options(self, table_path: str) -> FileIO:
@@ -695,7 +899,7 @@ class RESTCatalog(Catalog):
                    internal_file_io: Callable[[str], Any],
                    external_file_io: Callable[[str], Any],
                    metadata_loader: Callable[[Identifier], TableMetadata],
-                   ):
+                   ) -> Union[FormatTable, IcebergTable, ObjectTable, FileStoreTable]:
         metadata = metadata_loader(identifier)
         schema = metadata.schema
         table_type = schema.options.get(CoreOptions.TYPE.key(), "").strip().lower()
@@ -709,8 +913,10 @@ class RESTCatalog(Catalog):
         catalog_env = CatalogEnvironment(
             identifier=identifier,
             uuid=metadata.uuid,
-            catalog_loader=self.catalog_loader(),
-            supports_version_management=True  # REST catalogs support version management
+            catalog_loader=None if metadata.is_external else self.catalog_loader(),
+            supports_version_management=True,
+            rest_table_response=getattr(metadata, 'rest_table_response', None),
+            catalog_context=self.context
         )
         # Use the path from server response directly (do not trim scheme)
         table_path = schema.options.get(CoreOptions.PATH.key())
@@ -788,8 +994,8 @@ class RESTCatalog(Catalog):
         """Create FileStoreTable with dynamic options and catalog environment"""
         return FileStoreTable(file_io, catalog_environment.identifier, table_path, table_schema, catalog_environment)
 
-    def auth_table_query(self, identifier, select=None):
-        from pypaimon.catalog.table_query_auth import TableQueryAuthResult
+    def auth_table_query(self, identifier: Identifier,
+                         select: Optional[List[str]] = None) -> TableQueryAuthResult:
         try:
             response = self.rest_api.auth_table_query(identifier, select)
             return TableQueryAuthResult(response.filter, response.column_masking)

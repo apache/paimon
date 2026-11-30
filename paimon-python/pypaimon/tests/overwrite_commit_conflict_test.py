@@ -21,6 +21,7 @@ The first attempt full-scans the changed partitions; later retries reuse that
 base and read only the incremental changes since (read_incremental_changes).
 """
 
+from pypaimon.write.backend_dispatch import python_commit
 import os
 import shutil
 import tempfile
@@ -28,8 +29,10 @@ import unittest
 
 import pandas as pd
 import pyarrow as pa
+import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.write.commit_message import CommitMessage
 
 
 class OverwriteCommitConflictTest(unittest.TestCase):
@@ -79,12 +82,45 @@ class OverwriteCommitConflictTest(unittest.TestCase):
         w = wb.new_write()
         tc = wb.new_commit()
         w.write_pandas(pd.DataFrame({'f0': [1], 'f1': [f1_val]}))
-        cfsc = tc.file_store_commit
+        cfsc = python_commit(tc).file_store_commit
         orig_try = cfsc._try_commit
         cfsc._try_commit = lambda commit_kind, *a, **k: orig_try("COMPACT", *a, **k)
         tc.commit(w.prepare_commit())
         w.close()
         tc.close()
+
+    @pytest.mark.python_commit
+    def test_repeated_file_delete_reports_partition_and_bucket(self):
+        builder = self.table.new_batch_write_builder()
+        writer, commit = builder.new_write(), builder.new_commit()
+        try:
+            writer.write_pandas(pd.DataFrame({'f0': [3], 'f1': ['delete-me']}))
+            messages = writer.prepare_commit()
+            commit.commit(messages)
+        finally:
+            writer.close()
+            commit.close()
+
+        self.assertEqual(len(messages), 1)
+        original = messages[0]
+        deletion = CommitMessage(
+            original.partition, original.bucket, [], deleted_files=original.new_files)
+        first = builder.new_commit()
+        try:
+            first.commit([deletion])
+        finally:
+            first.close()
+
+        second = builder.new_commit()
+        try:
+            with self.assertRaises(RuntimeError) as raised:
+                second.commit([deletion])
+            message = str(raised.exception)
+            self.assertIn("File deletion conflicts detected", message)
+            self.assertIn(original.new_files[0].file_name, message)
+            self.assertIn("partition=f0=3, bucket={}".format(original.bucket), message)
+        finally:
+            second.close()
 
     def test_conflict_scan_runs_once_not_once_per_retry(self):
         K = 3
@@ -95,7 +131,7 @@ class OverwriteCommitConflictTest(unittest.TestCase):
         w.write_pandas(pd.DataFrame({'f0': [1], 'f1': ['new']}))
         messages = w.prepare_commit()
 
-        fsc = c.file_store_commit
+        fsc = python_commit(c).file_store_commit
         counts = {'full_scan': 0, 'incremental': 0}
         orig_full = fsc.commit_scanner.read_all_entries_from_changed_partitions
         orig_incr = fsc.commit_scanner.read_incremental_changes
@@ -150,7 +186,7 @@ class OverwriteCommitConflictTest(unittest.TestCase):
         w.write_pandas(pd.DataFrame({'f0': [1], 'f1': ['new']}))
         messages = w.prepare_commit()
 
-        fsc = c.file_store_commit
+        fsc = python_commit(c).file_store_commit
         full_scans = {'n': 0}
         incr_lengths = []
         captured = []
@@ -209,9 +245,9 @@ class OverwriteCommitConflictTest(unittest.TestCase):
         self.assertEqual(sorted(actual[actual['f0'] == 1]['f1'].tolist()), ['new'])
         self.assertEqual(sorted(actual[actual['f0'] == 2]['f1'].tolist()), ['c'])
 
-    def test_falls_back_to_full_scan_when_intermediate_snapshot_missing(self):
-        # A missing intermediate snapshot -> read_incremental_changes returns None
-        # and the retry falls back to a full scan.
+    def test_fails_when_intermediate_snapshot_missing(self):
+        # Match Java SnapshotManager.snapshot: duplicate detection cannot skip
+        # an unavailable snapshot in the retry history.
         K = 1
         missing_id = self.table.snapshot_manager().get_latest_snapshot().id + 1
 
@@ -221,7 +257,7 @@ class OverwriteCommitConflictTest(unittest.TestCase):
         w.write_pandas(pd.DataFrame({'f0': [1], 'f1': ['new']}))
         messages = w.prepare_commit()
 
-        fsc = c.file_store_commit
+        fsc = python_commit(c).file_store_commit
         full_scans = {'n': 0}
         incr_results = []
         orig_full = fsc.commit_scanner.read_all_entries_from_changed_partitions
@@ -239,8 +275,8 @@ class OverwriteCommitConflictTest(unittest.TestCase):
         fsc.commit_scanner.read_all_entries_from_changed_partitions = spy_full
         fsc.commit_scanner.read_incremental_changes = spy_incr
 
-        # Only the scanner's lookups see missing_id as absent; the commit's own
-        # manager (bound earlier) is untouched.
+        # Both duplicate detection and incremental conflict scanning observe
+        # the expired snapshot.
         real_mgr = fsc.commit_scanner.table.snapshot_manager()
 
         class _Wrap:
@@ -250,7 +286,9 @@ class OverwriteCommitConflictTest(unittest.TestCase):
             def get_snapshot_by_id(self, i):
                 return None if i == missing_id else real_mgr.get_snapshot_by_id(i)
 
-        fsc.commit_scanner.table.snapshot_manager = lambda: _Wrap()
+        wrapped_mgr = _Wrap()
+        fsc.snapshot_manager = wrapped_mgr
+        fsc.commit_scanner.table.snapshot_manager = lambda: wrapped_mgr
 
         orig_cas = fsc.snapshot_commit.commit
         cas = {'fails': 0}
@@ -264,22 +302,27 @@ class OverwriteCommitConflictTest(unittest.TestCase):
 
         fsc.snapshot_commit.commit = patched_cas
 
-        c.commit(messages)
+        with self.assertRaisesRegex(
+                RuntimeError,
+                "snapshot {} cannot be found".format(missing_id)):
+            c.commit(messages)
         c.close()
 
         self.assertEqual(cas['fails'], K, "expected exactly K forced conflicts")
-        self.assertIn(None, incr_results)          # incremental bailed on missing
-        self.assertEqual(full_scans['n'], 2)       # first attempt + fallback
+        self.assertEqual([], incr_results)
+        self.assertEqual(full_scans['n'], 1)
 
-    def test_incremental_merge_across_non_append_snapshot(self):
-        self._assert_merge_equals_full_scan(self._overwrite_target)
+    def test_full_scan_across_empty_delta_overwrite_snapshot(self):
+        self._assert_merge_equals_full_scan(
+            self._overwrite_target, hide_overwrite_delta=True)
 
     def test_incremental_merge_across_compact_snapshot(self):
         self._assert_merge_equals_full_scan(self._compact_target)
 
-    def _assert_merge_equals_full_scan(self, concurrent_fn):
-        # A non-APPEND snapshot (OVERWRITE/COMPACT, delta = ADD+DELETE) lands
-        # between retries; the merged base must still equal a fresh full scan.
+    def _assert_merge_equals_full_scan(self, concurrent_fn,
+                                       hide_overwrite_delta=False):
+        # A non-APPEND snapshot lands between retries; the conflict base must
+        # still equal a fresh full scan.
         K = 2
 
         wb = self.table.new_batch_write_builder().overwrite({'f0': 1})
@@ -288,10 +331,22 @@ class OverwriteCommitConflictTest(unittest.TestCase):
         w.write_pandas(pd.DataFrame({'f0': [1], 'f1': ['new']}))
         messages = w.prepare_commit()
 
-        fsc = c.file_store_commit
+        fsc = python_commit(c).file_store_commit
         captured = []
         orig_check = fsc.conflict_detection.check_conflicts
         orig_full = fsc.commit_scanner.read_all_entries_from_changed_partitions
+
+        if hide_overwrite_delta:
+            orig_read_delta = fsc.commit_scanner.manifest_list_manager.read_delta
+
+            def read_delta(snapshot):
+                # Row-id reassignment replaces the base manifests in an
+                # OVERWRITE snapshot while deliberately writing an empty delta.
+                if snapshot.commit_kind == "OVERWRITE":
+                    return []
+                return orig_read_delta(snapshot)
+
+            fsc.commit_scanner.manifest_list_manager.read_delta = read_delta
 
         def spy_check(latest_snapshot, base_entries, delta_entries, *a, **k):
             captured.append((latest_snapshot, list(base_entries), list(delta_entries)))
@@ -310,6 +365,14 @@ class OverwriteCommitConflictTest(unittest.TestCase):
             return orig_cas(base_snapshot_uuid, snapshot, statistics)
 
         fsc.snapshot_commit.commit = patched_cas
+
+        if hide_overwrite_delta:
+            with self.assertRaisesRegex(
+                    RuntimeError, "File deletion conflicts detected"):
+                c.commit(messages)
+            c.close()
+            self.assertEqual(cas['fails'], 1)
+            return
 
         c.commit(messages)
         c.close()

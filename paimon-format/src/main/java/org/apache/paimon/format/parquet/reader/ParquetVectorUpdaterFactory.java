@@ -45,6 +45,8 @@ import org.apache.paimon.types.DateType;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.DoubleType;
 import org.apache.paimon.types.FloatType;
+import org.apache.paimon.types.GeographyType;
+import org.apache.paimon.types.GeometryType;
 import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.MapType;
@@ -83,6 +85,24 @@ public class ParquetVectorUpdaterFactory {
     public static ParquetVectorUpdater getUpdater(
             ColumnDescriptor descriptor, DataType paimonType) {
         return paimonType.accept(UpdaterFactoryVisitor.INSTANCE).apply(descriptor);
+    }
+
+    /**
+     * Whether the INT64 values of a timestamp column are stored in the unit that Paimon's compact
+     * timestamp vector holds (milliseconds for precision up to 3, microseconds otherwise). If not,
+     * the raw values must be converted and therefore cannot be lazily decoded from the dictionary.
+     */
+    static boolean isNativeTimestampUnit(ColumnDescriptor descriptor, int precision) {
+        LogicalTypeAnnotation annotation = descriptor.getPrimitiveType().getLogicalTypeAnnotation();
+        if (!(annotation instanceof LogicalTypeAnnotation.TimestampLogicalTypeAnnotation)) {
+            return true;
+        }
+        LogicalTypeAnnotation.TimeUnit nativeUnit =
+                precision <= 3
+                        ? LogicalTypeAnnotation.TimeUnit.MILLIS
+                        : LogicalTypeAnnotation.TimeUnit.MICROS;
+        return ((LogicalTypeAnnotation.TimestampLogicalTypeAnnotation) annotation).getUnit()
+                == nativeUnit;
     }
 
     interface UpdaterFactory extends Function<ColumnDescriptor, ParquetVectorUpdater> {}
@@ -127,6 +147,16 @@ public class ParquetVectorUpdaterFactory {
                 }
                 return new BinaryUpdater();
             };
+        }
+
+        @Override
+        public UpdaterFactory visit(GeometryType geometryType) {
+            return c -> new BinaryUpdater();
+        }
+
+        @Override
+        public UpdaterFactory visit(GeographyType geographyType) {
+            return c -> new BinaryUpdater();
         }
 
         @Override
@@ -599,9 +629,7 @@ public class ParquetVectorUpdaterFactory {
                 int offset,
                 WritableLongVector values,
                 VectorizedValuesReader valuesReader) {
-            for (int i = 0; i < total; i++) {
-                values.setLong(offset + i, valuesReader.readInteger());
-            }
+            valuesReader.readIntegersAsLongs(total, values, offset);
         }
 
         @Override
@@ -987,9 +1015,7 @@ public class ParquetVectorUpdaterFactory {
                 int offset,
                 WritableDoubleVector values,
                 VectorizedValuesReader valuesReader) {
-            for (int i = 0; i < total; i++) {
-                values.setDouble(offset + i, valuesReader.readFloat());
-            }
+            valuesReader.readFloatsAsDoubles(total, values, offset);
         }
 
         @Override
@@ -1059,9 +1085,7 @@ public class ParquetVectorUpdaterFactory {
                 int offset,
                 WritableBytesVector values,
                 VectorizedValuesReader valuesReader) {
-            for (int i = 0; i < total; i++) {
-                readValue(offset + i, values, valuesReader);
-            }
+            valuesReader.readFixedLenByteArray(total, arrayLen, values, offset);
         }
 
         @Override
@@ -1215,8 +1239,10 @@ public class ParquetVectorUpdaterFactory {
         @Override
         public void readValue(
                 int offset, WritableColumnVector values, VectorizedValuesReader valuesReader) {
-            valuesReader.readBinary(1, bytesVector, offset);
-            BigInteger value = new BigInteger(bytesVector.getBytes(offset).getBytes());
+            // The scratch vector has capacity 1: always read at index 0, never at the
+            // target row offset.
+            valuesReader.readBinary(1, bytesVector, 0);
+            BigInteger value = new BigInteger(bytesVector.getBytes(0).getBytes());
             BigDecimal decimal = new BigDecimal(value, parquetScale);
             putDecimal(values, offset, decimal);
         }

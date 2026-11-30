@@ -36,8 +36,10 @@ import org.mockito.Mockito;
 import javax.annotation.Nullable;
 
 import java.io.File;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -72,6 +74,75 @@ public class SnapshotManagerTest {
     }
 
     @Test
+    public void testFromPathRetriesMissingAndIncompleteFile() throws IOException {
+        FileIO fileIO = Mockito.mock(FileIO.class);
+        Path path = new Path(tempDir.toString(), "snapshot-1");
+        Snapshot snapshot = createSnapshotWithMillis(1, 1000);
+        Mockito.when(fileIO.readFileUtf8(path))
+                .thenThrow(new FileNotFoundException(path.toString()))
+                .thenReturn("", snapshot.toJson());
+
+        assertThat(SnapshotManager.fromPath(fileIO, path)).isEqualTo(snapshot);
+        Mockito.verify(fileIO, Mockito.times(3)).readFileUtf8(path);
+    }
+
+    @Test
+    public void testFromPathFailsWhenFileNotFoundAfterRetries() throws IOException {
+        FileIO fileIO = Mockito.mock(FileIO.class);
+        Path path = new Path(tempDir.toString(), "snapshot-1");
+        FileNotFoundException failure = new FileNotFoundException(path.toString());
+        Mockito.when(fileIO.readFileUtf8(path)).thenThrow(failure);
+
+        assertThatThrownBy(() -> SnapshotManager.fromPath(fileIO, path))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("Snapshot file " + path + " does not exist.")
+                .hasCause(failure);
+        Mockito.verify(fileIO, Mockito.times(3)).readFileUtf8(path);
+    }
+
+    @Test
+    public void testTryFromPathDoesNotRetryMissingFile() throws IOException {
+        FileIO fileIO = Mockito.mock(FileIO.class);
+        Path path = new Path(tempDir.toString(), "snapshot-1");
+        FileNotFoundException failure = new FileNotFoundException(path.toString());
+        Mockito.when(fileIO.readFileUtf8(path)).thenThrow(failure);
+
+        assertThatThrownBy(() -> SnapshotManager.tryFromPath(fileIO, path)).isSameAs(failure);
+        Mockito.verify(fileIO).readFileUtf8(path);
+    }
+
+    @Test
+    public void testFromPathDoesNotRetryOtherIOException() throws IOException {
+        FileIO fileIO = Mockito.mock(FileIO.class);
+        Path path = new Path(tempDir.toString(), "snapshot-1");
+        IOException failure = new IOException("Read failure");
+        Mockito.when(fileIO.readFileUtf8(path)).thenThrow(failure);
+
+        assertThatThrownBy(() -> SnapshotManager.fromPath(fileIO, path))
+                .hasMessageContaining("Fails to read snapshot from path " + path)
+                .hasCause(failure);
+        Mockito.verify(fileIO).readFileUtf8(path);
+    }
+
+    @Test
+    public void testFromPathRestoresInterruptedStatus() throws IOException {
+        FileIO fileIO = Mockito.mock(FileIO.class);
+        Path path = new Path(tempDir.toString(), "snapshot-1");
+        Mockito.when(fileIO.readFileUtf8(path))
+                .thenThrow(new FileNotFoundException(path.toString()));
+
+        Thread.currentThread().interrupt();
+        try {
+            assertThatThrownBy(() -> SnapshotManager.fromPath(fileIO, path))
+                    .hasCauseInstanceOf(InterruptedException.class);
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+            Mockito.verify(fileIO).readFileUtf8(path);
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
     public void testSnapshotPath() {
         SnapshotManager snapshotManager =
                 newSnapshotManager(LocalFileIO.create(), new Path(tempDir.toString()));
@@ -79,6 +150,85 @@ public class SnapshotManagerTest {
             assertThat(snapshotManager.snapshotPath(i))
                     .isEqualTo(new Path(tempDir.toString() + "/snapshot/snapshot-" + i));
         }
+    }
+
+    @Test
+    public void testSnapshotsWithIdSkipsExpiredSnapshot() throws Exception {
+        FileIO fileIO = Mockito.mock(FileIO.class);
+        Mockito.when(fileIO.exists(Mockito.any(Path.class))).thenReturn(true);
+        Mockito.when(fileIO.readFileUtf8(Mockito.any(Path.class)))
+                .thenThrow(new FileNotFoundException());
+        SnapshotManager snapshotManager = newSnapshotManager(fileIO, new Path(tempDir.toString()));
+
+        assertThat(snapshotManager.snapshotsWithId(Collections.singletonList(1L)).hasNext())
+                .isFalse();
+        Mockito.verify(fileIO).readFileUtf8(snapshotManager.snapshotPath(1L));
+    }
+
+    @Test
+    public void testSnapshotExistsRetriesAfterIOException() throws IOException {
+        FileIO fileIO = Mockito.mock(FileIO.class);
+        Mockito.when(fileIO.exists(Mockito.any(Path.class)))
+                .thenThrow(new IOException("Temporary failure"))
+                .thenReturn(true);
+        SnapshotManager snapshotManager = newSnapshotManager(fileIO, new Path(tempDir.toString()));
+
+        assertThat(snapshotManager.snapshotExists(2)).isTrue();
+        Mockito.verify(fileIO, Mockito.times(2)).exists(Mockito.any(Path.class));
+    }
+
+    @Test
+    public void testSnapshotExistsFailsAfterMaxAttempts() throws IOException {
+        FileIO fileIO = Mockito.mock(FileIO.class);
+        Mockito.when(fileIO.exists(Mockito.any(Path.class)))
+                .thenThrow(new IOException("Persistent failure"));
+        SnapshotManager snapshotManager = newSnapshotManager(fileIO, new Path(tempDir.toString()));
+
+        assertThatThrownBy(() -> snapshotManager.snapshotExists(2))
+                .hasMessageContaining("Failed to check whether snapshot #2 exists")
+                .hasMessageContaining("after 3 attempts")
+                .hasRootCauseMessage("Persistent failure");
+        Mockito.verify(fileIO, Mockito.times(3)).exists(Mockito.any(Path.class));
+    }
+
+    @Test
+    public void testSnapshotExistsRestoresInterruptedStatus() throws IOException {
+        FileIO fileIO = Mockito.mock(FileIO.class);
+        Mockito.when(fileIO.exists(Mockito.any(Path.class)))
+                .thenThrow(new IOException("Temporary failure"));
+        SnapshotManager snapshotManager = newSnapshotManager(fileIO, new Path(tempDir.toString()));
+
+        Thread.currentThread().interrupt();
+        try {
+            assertThatThrownBy(() -> snapshotManager.snapshotExists(2))
+                    .hasMessageContaining("Interrupted while checking whether snapshot #2 exists")
+                    .hasCauseInstanceOf(InterruptedException.class);
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+            Mockito.verify(fileIO).exists(Mockito.any(Path.class));
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    public void testLatestSnapshotOfUserStopsAtSnapshotDeletedDuringRead() throws IOException {
+        FileIO fileIO = Mockito.spy(LocalFileIO.create());
+        SnapshotManager snapshotManager = newSnapshotManager(fileIO, new Path(tempDir.toString()));
+        for (long id = 1; id <= 3; id++) {
+            fileIO.tryToWriteAtomic(
+                    snapshotManager.snapshotPath(id),
+                    createSnapshotWithMillis(id, id * 1000).toJson());
+        }
+        Path expiring = snapshotManager.snapshotPath(1);
+        Mockito.doAnswer(
+                        invocation -> {
+                            fileIO.deleteQuietly(expiring);
+                            throw new IOException("404 Not Found");
+                        })
+                .when(fileIO)
+                .newInputStream(expiring);
+
+        assertThat(snapshotManager.latestSnapshotOfUser("currentCommitUser")).isEmpty();
     }
 
     @ParameterizedTest
@@ -95,6 +245,29 @@ public class SnapshotManagerTest {
         }
 
         assertThat(snapshotManager.earliestSnapshot().id()).isEqualTo(isRaceCondition ? 1 : 0);
+    }
+
+    @Test
+    public void testLatestSnapshotWithConcurrentExpiration() throws IOException {
+        long millis = 1684726826L;
+        FileIO localFileIO = LocalFileIO.create();
+        SnapshotManager snapshotManager =
+                new LatestSnapshotRaceManager(localFileIO, new Path(tempDir.toString()), millis);
+        Snapshot snapshot = createSnapshotWithMillis(0, millis);
+        localFileIO.tryToWriteAtomic(snapshotManager.snapshotPath(0), snapshot.toJson());
+
+        assertThat(snapshotManager.latestSnapshotFromFileSystem().id()).isEqualTo(1);
+    }
+
+    @Test
+    public void testLatestSnapshotStillFailsWhenNoNewerSnapshotExists() {
+        SnapshotManager snapshotManager =
+                Mockito.spy(newSnapshotManager(LocalFileIO.create(), new Path(tempDir.toString())));
+        Mockito.doReturn(1L).when(snapshotManager).latestSnapshotIdFromFileSystem();
+
+        assertThatThrownBy(snapshotManager::latestSnapshotFromFileSystem)
+                .hasMessageContaining("Snapshot file")
+                .hasMessageContaining("does not exist");
     }
 
     @Test
@@ -414,6 +587,7 @@ public class SnapshotManagerTest {
                 null,
                 null,
                 null,
+                null,
                 0L,
                 Snapshot.CommitKind.APPEND,
                 millis,
@@ -431,6 +605,7 @@ public class SnapshotManagerTest {
         return new Snapshot(
                 id,
                 0L,
+                null,
                 null,
                 null,
                 null,
@@ -473,6 +648,7 @@ public class SnapshotManagerTest {
                         null,
                         null,
                         null,
+                        null,
                         0L,
                         Snapshot.CommitKind.APPEND,
                         millis,
@@ -505,6 +681,7 @@ public class SnapshotManagerTest {
                             null,
                             null,
                             "lastCommitUser",
+                            null,
                             0L,
                             Snapshot.CommitKind.APPEND,
                             i * 1000,
@@ -551,6 +728,7 @@ public class SnapshotManagerTest {
                     new Snapshot(
                             i,
                             0L,
+                            null,
                             null,
                             null,
                             null,
@@ -748,6 +926,60 @@ public class SnapshotManagerTest {
     }
 
     @Test
+    public void testLaterOrEqualWatermarkWithRepeatedWatermarks() throws IOException {
+        FileIO localFileIO = LocalFileIO.create();
+        SnapshotManager snapshotManager =
+                newSnapshotManager(localFileIO, new Path(tempDir.toString()));
+        // a plateau of identical watermarks: snapshots 1, 2, 3 all carry 1000. Repeated
+        // watermarks are normal because the commit watermark takes the maximum.
+        Map<Long, Long> watermarks = watermarkMap(0, 500, 1, 1000, 2, 1000, 3, 1000, 4, 2000);
+        for (long i = 0; i < 5; i++) {
+            Snapshot snapshot = createSnapshotWithMillis(i, 1000 + i * 1000, watermarks.get(i));
+            localFileIO.tryToWriteAtomic(snapshotManager.snapshotPath(i), snapshot.toJson());
+        }
+
+        // lower bound: the first snapshot of the plateau, not the binary-search midpoint
+        assertThat(snapshotManager.laterOrEqualWatermark(1000).id()).isEqualTo(1);
+        // a value inside the gap still resolves to the start of the next plateau
+        assertThat(snapshotManager.laterOrEqualWatermark(501).id()).isEqualTo(1);
+        // non-repeated watermarks are unaffected
+        assertThat(snapshotManager.laterOrEqualWatermark(2000).id()).isEqualTo(4);
+        assertThat(snapshotManager.laterOrEqualWatermark(500).id()).isEqualTo(0);
+    }
+
+    @Test
+    public void testLaterOrEqualWatermarkWithPlateauAtTheEarliestSnapshot() throws IOException {
+        FileIO localFileIO = LocalFileIO.create();
+        SnapshotManager snapshotManager =
+                newSnapshotManager(localFileIO, new Path(tempDir.toString()));
+        // the plateau starts at the earliest snapshot, so the left walk must stop there
+        Map<Long, Long> watermarks = watermarkMap(0, 1000, 1, 1000, 2, 1000, 3, 2000);
+        for (long i = 0; i < 4; i++) {
+            Snapshot snapshot = createSnapshotWithMillis(i, 1000 + i * 1000, watermarks.get(i));
+            localFileIO.tryToWriteAtomic(snapshotManager.snapshotPath(i), snapshot.toJson());
+        }
+
+        assertThat(snapshotManager.laterOrEqualWatermark(1000).id()).isEqualTo(0);
+    }
+
+    @Test
+    public void testLaterOrEqualWatermarkWithRepeatedWatermarksAndNullWatermarks()
+            throws IOException {
+        FileIO localFileIO = LocalFileIO.create();
+        SnapshotManager snapshotManager =
+                newSnapshotManager(localFileIO, new Path(tempDir.toString()));
+        // snapshots 2 and 4 carry no watermark and sit inside a plateau of 1000s
+        Map<Long, Long> watermarks = watermarkMap(0, 500, 1, 1000, 3, 1000, 5, 1000, 6, 2000);
+        for (long i = 0; i < 7; i++) {
+            Snapshot snapshot = createSnapshotWithMillis(i, 1000 + i * 1000, watermarks.get(i));
+            localFileIO.tryToWriteAtomic(snapshotManager.snapshotPath(i), snapshot.toJson());
+        }
+
+        // null-watermark snapshots must not shadow the real start of the plateau
+        assertThat(snapshotManager.laterOrEqualWatermark(1000).id()).isEqualTo(1);
+    }
+
+    @Test
     public void testEarlierOrEqualWatermarkBelowMinimum() throws IOException {
         FileIO localFileIO = LocalFileIO.create();
         SnapshotManager snapshotManager =
@@ -760,6 +992,60 @@ public class SnapshotManagerTest {
 
         // smaller than the smallest watermark returns null
         assertThat(snapshotManager.earlierOrEqualWatermark(50)).isNull();
+    }
+
+    @Test
+    public void testEarlierOrEqualWatermarkWithRepeatedWatermarks() throws IOException {
+        FileIO localFileIO = LocalFileIO.create();
+        SnapshotManager snapshotManager =
+                newSnapshotManager(localFileIO, new Path(tempDir.toString()));
+        // a plateau of identical watermarks: snapshots 1, 2, 3 all carry 1000. Repeated
+        // watermarks are normal because the commit watermark takes the maximum.
+        Map<Long, Long> watermarks = watermarkMap(0, 500, 1, 1000, 2, 1000, 3, 1000, 4, 2000);
+        for (long i = 0; i < 5; i++) {
+            Snapshot snapshot = createSnapshotWithMillis(i, 1000 + i * 1000, watermarks.get(i));
+            localFileIO.tryToWriteAtomic(snapshotManager.snapshotPath(i), snapshot.toJson());
+        }
+
+        // upper bound: the last snapshot of the plateau, not the binary-search midpoint
+        assertThat(snapshotManager.earlierOrEqualWatermark(1000).id()).isEqualTo(3);
+        // a value inside the gap still resolves to the end of the previous plateau
+        assertThat(snapshotManager.earlierOrEqualWatermark(1999).id()).isEqualTo(3);
+        // non-repeated watermarks are unaffected
+        assertThat(snapshotManager.earlierOrEqualWatermark(2000).id()).isEqualTo(4);
+        assertThat(snapshotManager.earlierOrEqualWatermark(500).id()).isEqualTo(0);
+    }
+
+    @Test
+    public void testEarlierOrEqualWatermarkWithPlateauAtTheLatestSnapshot() throws IOException {
+        FileIO localFileIO = LocalFileIO.create();
+        SnapshotManager snapshotManager =
+                newSnapshotManager(localFileIO, new Path(tempDir.toString()));
+        // the plateau ends at the latest snapshot, so the right walk must stop there
+        Map<Long, Long> watermarks = watermarkMap(0, 500, 1, 1000, 2, 1000, 3, 1000);
+        for (long i = 0; i < 4; i++) {
+            Snapshot snapshot = createSnapshotWithMillis(i, 1000 + i * 1000, watermarks.get(i));
+            localFileIO.tryToWriteAtomic(snapshotManager.snapshotPath(i), snapshot.toJson());
+        }
+
+        assertThat(snapshotManager.earlierOrEqualWatermark(1000).id()).isEqualTo(3);
+    }
+
+    @Test
+    public void testEarlierOrEqualWatermarkWithRepeatedWatermarksAndNullWatermarks()
+            throws IOException {
+        FileIO localFileIO = LocalFileIO.create();
+        SnapshotManager snapshotManager =
+                newSnapshotManager(localFileIO, new Path(tempDir.toString()));
+        // snapshots 2 and 4 carry no watermark and sit inside a plateau of 1000s
+        Map<Long, Long> watermarks = watermarkMap(0, 500, 1, 1000, 3, 1000, 5, 1000, 6, 2000);
+        for (long i = 0; i < 7; i++) {
+            Snapshot snapshot = createSnapshotWithMillis(i, 1000 + i * 1000, watermarks.get(i));
+            localFileIO.tryToWriteAtomic(snapshotManager.snapshotPath(i), snapshot.toJson());
+        }
+
+        // null-watermark snapshots must not shadow the real end of the plateau
+        assertThat(snapshotManager.earlierOrEqualWatermark(1000).id()).isEqualTo(5);
     }
 
     @Test
@@ -881,6 +1167,34 @@ public class SnapshotManagerTest {
                     throw new RuntimeException(e);
                 }
                 deleteEarliestSnapshot = true;
+            }
+            return snapshotId;
+        }
+    }
+
+    /** Simulates a commit and expiration between finding and reading the latest snapshot. */
+    private static class LatestSnapshotRaceManager extends SnapshotManager {
+        private final long millis;
+        private boolean expireLatestSnapshot = true;
+
+        private LatestSnapshotRaceManager(FileIO fileIO, Path tablePath, long millis) {
+            super(fileIO, tablePath, DEFAULT_MAIN_BRANCH, null, null);
+            this.millis = millis;
+        }
+
+        @Override
+        public @Nullable Long latestSnapshotIdFromFileSystem() {
+            Long snapshotId = super.latestSnapshotIdFromFileSystem();
+            if (snapshotId != null && expireLatestSnapshot) {
+                Snapshot nextSnapshot = createSnapshotWithMillis(snapshotId + 1, millis + 1000);
+                try {
+                    fileIO().tryToWriteAtomic(
+                                    snapshotPath(nextSnapshot.id()), nextSnapshot.toJson());
+                    fileIO().delete(snapshotPath(snapshotId), true);
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+                expireLatestSnapshot = false;
             }
             return snapshotId;
         }

@@ -23,6 +23,8 @@ import org.apache.paimon.arrow.ArrowFieldTypeConversion;
 import org.apache.paimon.arrow.converter.Arrow2PaimonVectorConverter;
 import org.apache.paimon.arrow.reader.ArrowBatchReader;
 import org.apache.paimon.arrow.writer.ArrowFieldWriterFactoryVisitor;
+import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.BinaryRowWriter;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.BinaryVector;
 import org.apache.paimon.data.Decimal;
@@ -34,15 +36,26 @@ import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.data.columnar.AllNullColumnVector;
+import org.apache.paimon.data.columnar.ColumnVector;
 import org.apache.paimon.data.columnar.ColumnarRow;
+import org.apache.paimon.data.columnar.heap.HeapArrayVector;
+import org.apache.paimon.data.columnar.heap.HeapBytesVector;
+import org.apache.paimon.data.columnar.heap.HeapIntVector;
+import org.apache.paimon.data.columnar.heap.HeapRowVector;
+import org.apache.paimon.data.serializer.InternalArraySerializer;
+import org.apache.paimon.data.serializer.InternalMapSerializer;
 import org.apache.paimon.data.variant.GenericVariant;
 import org.apache.paimon.data.variant.PaimonShreddingUtils;
 import org.apache.paimon.data.variant.Variant;
+import org.apache.paimon.data.variant.VariantCastArgs;
+import org.apache.paimon.data.variant.VariantSchema;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VectorType;
 import org.apache.paimon.utils.StringUtils;
+import org.apache.paimon.utils.VectorMappingUtils;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.OutOfMemoryException;
@@ -53,6 +66,8 @@ import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.TimeMicroVector;
 import org.apache.arrow.vector.TimeNanoVector;
 import org.apache.arrow.vector.TimeSecVector;
+import org.apache.arrow.vector.TimeStampNanoTZVector;
+import org.apache.arrow.vector.TimeStampNanoVector;
 import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -66,8 +81,12 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -154,6 +173,26 @@ public class ArrowFormatWriterTest {
     }
 
     @Test
+    public void testWritePreEpochSecondPrecisionTimestamp() {
+        RowType rowType =
+                RowType.of(DataTypes.TIMESTAMP(0), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(0));
+        try (ArrowFormatWriter writer = new ArrowFormatWriter(rowType, 16, true)) {
+            // 1969-12-31T23:59:59.500, i.e. 500 millis before the epoch
+            Timestamp preEpoch = Timestamp.fromEpochMillis(-500);
+            writer.write(GenericRow.of(preEpoch, preEpoch));
+            writer.flush();
+
+            VectorSchemaRoot vectorSchemaRoot = writer.getVectorSchemaRoot();
+            ArrowBatchReader arrowBatchReader = new ArrowBatchReader(rowType, true);
+            InternalRow row = arrowBatchReader.readBatch(vectorSchemaRoot).iterator().next();
+
+            // sub-second millis must be truncated towards negative infinity, not towards zero
+            assertThat(row.getTimestamp(0, 0).toString()).isEqualTo("1969-12-31T23:59:59");
+            assertThat(row.getTimestamp(1, 0).toString()).isEqualTo("1969-12-31T23:59:59");
+        }
+    }
+
+    @Test
     public void testMissingMapColumnVectorizedRoundTrip() {
         RowType inputRowType = RowType.builder().field("id", DataTypes.INT()).build();
         RowType projectedRowType =
@@ -215,6 +254,170 @@ public class ArrowFormatWriterTest {
             assertThat(array.isNullAt(1)).isTrue();
             assertThat(array.isNullAt(2)).isFalse();
             assertThat(array.getInt(2)).isEqualTo(3);
+        }
+    }
+
+    @Test
+    public void testWriteNestedArrayWithDescendingChildOffsets() {
+        // nested collections can carry descending physical child offsets, e.g. the outer array
+        // points row 0 to child 1 and row 1 to child 0
+        RowType rowType = RowType.of(DataTypes.ARRAY(DataTypes.ARRAY(DataTypes.INT())));
+        try (ArrowFormatWriter writer = new ArrowFormatWriter(rowType, 16, true)) {
+            HeapArrayVector inner = new HeapArrayVector(2, new HeapIntVector(0));
+            inner.putOffsetLength(0, 0, 0);
+            inner.putOffsetLength(1, 0, 0);
+            HeapArrayVector outer = new HeapArrayVector(2, inner);
+            outer.putOffsetLength(0, 1, 1);
+            outer.putOffsetLength(1, 0, 1);
+
+            writer.write(new ColumnVector[] {outer}, null, 0, 2);
+            writer.flush();
+
+            VectorSchemaRoot vectorSchemaRoot = writer.getVectorSchemaRoot();
+            assertThat(vectorSchemaRoot.getRowCount()).isEqualTo(2);
+            ListVector listVector = (ListVector) vectorSchemaRoot.getFieldVectors().get(0);
+            for (int i = 0; i < 2; i++) {
+                assertThat(listVector.isNull(i)).isFalse();
+                List<?> row = (List<?>) listVector.getObject(i);
+                assertThat(row).hasSize(1);
+                assertThat((List<?>) row.get(0)).isEmpty();
+            }
+        }
+    }
+
+    @Test
+    public void testWriteNestedArrayWithDuplicatedChildOffsets() {
+        // two outer rows can reference the same inner array slot, so the child picks are repeated
+        RowType rowType = RowType.of(DataTypes.ARRAY(DataTypes.ARRAY(DataTypes.INT())));
+        try (ArrowFormatWriter writer = new ArrowFormatWriter(rowType, 16, true)) {
+            HeapIntVector data = new HeapIntVector(1);
+            data.setInt(0, 42);
+            HeapArrayVector inner = new HeapArrayVector(1, data);
+            inner.putOffsetLength(0, 0, 1);
+            HeapArrayVector outer = new HeapArrayVector(2, inner);
+            outer.putOffsetLength(0, 0, 1);
+            outer.putOffsetLength(1, 0, 1);
+
+            writer.write(new ColumnVector[] {outer}, null, 0, 2);
+            writer.flush();
+
+            VectorSchemaRoot vectorSchemaRoot = writer.getVectorSchemaRoot();
+            assertThat(vectorSchemaRoot.getRowCount()).isEqualTo(2);
+            ListVector listVector = (ListVector) vectorSchemaRoot.getFieldVectors().get(0);
+            for (int i = 0; i < 2; i++) {
+                List<?> row = (List<?>) listVector.getObject(i);
+                assertThat(row).hasSize(1);
+                List<?> innerArray = (List<?>) row.get(0);
+                assertThat(innerArray).hasSize(1);
+                assertThat(innerArray.get(0)).isEqualTo(42);
+            }
+        }
+    }
+
+    @Test
+    public void testWriteNullArrayWithoutChildVector() {
+        // the fixed partition vectors don't expose their child vector, so an all-null batch must
+        // not look it up
+        RowType rowType = RowType.of(DataTypes.ARRAY(DataTypes.INT()));
+        BinaryRow partition = new BinaryRow(1);
+        BinaryRowWriter partitionWriter = new BinaryRowWriter(partition);
+        partitionWriter.setNullAt(0);
+        partitionWriter.complete();
+        ColumnVector fixed =
+                VectorMappingUtils.createFixedVector(rowType.getTypeAt(0), partition, 0);
+
+        try (ArrowFormatWriter writer = new ArrowFormatWriter(rowType, 16, true)) {
+            writer.write(new ColumnVector[] {fixed}, null, 0, 2);
+            writer.flush();
+
+            ListVector listVector =
+                    (ListVector) writer.getVectorSchemaRoot().getFieldVectors().get(0);
+            assertThat(listVector.isNull(0)).isTrue();
+            assertThat(listVector.isNull(1)).isTrue();
+        }
+
+        // an all-empty array batch must not look it up either
+        BinaryRow emptyPartition = new BinaryRow(1);
+        BinaryRowWriter emptyPartitionWriter = new BinaryRowWriter(emptyPartition);
+        emptyPartitionWriter.writeArray(
+                0, new GenericArray(new Object[0]), new InternalArraySerializer(DataTypes.INT()));
+        emptyPartitionWriter.complete();
+        ColumnVector emptyFixed =
+                VectorMappingUtils.createFixedVector(rowType.getTypeAt(0), emptyPartition, 0);
+        try (ArrowFormatWriter writer = new ArrowFormatWriter(rowType, 16, true)) {
+            writer.write(new ColumnVector[] {emptyFixed}, null, 0, 2);
+            writer.flush();
+
+            ListVector listVector =
+                    (ListVector) writer.getVectorSchemaRoot().getFieldVectors().get(0);
+            assertThat(listVector.isNull(0)).isFalse();
+            assertThat((List<?>) listVector.getObject(0)).isEmpty();
+            assertThat(listVector.isNull(1)).isFalse();
+            assertThat((List<?>) listVector.getObject(1)).isEmpty();
+        }
+
+        // the same when a selection is supplied but none of the picked arrays has children
+        try (ArrowFormatWriter writer = new ArrowFormatWriter(rowType, 16, true)) {
+            writer.write(new ColumnVector[] {fixed}, new int[] {0, 0}, 0, 2);
+            writer.flush();
+
+            ListVector listVector =
+                    (ListVector) writer.getVectorSchemaRoot().getFieldVectors().get(0);
+            assertThat(listVector.isNull(0)).isTrue();
+            assertThat(listVector.isNull(1)).isTrue();
+        }
+    }
+
+    @Test
+    public void testWriteNullMapWithoutChildVector() {
+        // the fixed partition vectors don't expose their children, so an all-null batch must not
+        // look them up
+        RowType rowType = RowType.of(DataTypes.MAP(DataTypes.INT(), DataTypes.INT()));
+        BinaryRow partition = new BinaryRow(1);
+        BinaryRowWriter partitionWriter = new BinaryRowWriter(partition);
+        partitionWriter.setNullAt(0);
+        partitionWriter.complete();
+        ColumnVector fixed =
+                VectorMappingUtils.createFixedVector(rowType.getTypeAt(0), partition, 0);
+
+        try (ArrowFormatWriter writer = new ArrowFormatWriter(rowType, 16, true)) {
+            writer.write(new ColumnVector[] {fixed}, null, 0, 2);
+            writer.flush();
+
+            MapVector mapVector = (MapVector) writer.getVectorSchemaRoot().getFieldVectors().get(0);
+            assertThat(mapVector.isNull(0)).isTrue();
+            assertThat(mapVector.isNull(1)).isTrue();
+        }
+
+        // an all-empty map batch must not look it up either
+        BinaryRow emptyPartition = new BinaryRow(1);
+        BinaryRowWriter emptyPartitionWriter = new BinaryRowWriter(emptyPartition);
+        emptyPartitionWriter.writeMap(
+                0,
+                new GenericMap(Collections.emptyMap()),
+                new InternalMapSerializer(DataTypes.INT(), DataTypes.INT()));
+        emptyPartitionWriter.complete();
+        ColumnVector emptyFixed =
+                VectorMappingUtils.createFixedVector(rowType.getTypeAt(0), emptyPartition, 0);
+        try (ArrowFormatWriter writer = new ArrowFormatWriter(rowType, 16, true)) {
+            writer.write(new ColumnVector[] {emptyFixed}, null, 0, 2);
+            writer.flush();
+
+            MapVector mapVector = (MapVector) writer.getVectorSchemaRoot().getFieldVectors().get(0);
+            assertThat(mapVector.isNull(0)).isFalse();
+            assertThat((List<?>) mapVector.getObject(0)).isEmpty();
+            assertThat(mapVector.isNull(1)).isFalse();
+            assertThat((List<?>) mapVector.getObject(1)).isEmpty();
+        }
+
+        // the same when a selection is supplied but none of the picked maps has entries
+        try (ArrowFormatWriter writer = new ArrowFormatWriter(rowType, 16, true)) {
+            writer.write(new ColumnVector[] {fixed}, new int[] {0, 0}, 0, 2);
+            writer.flush();
+
+            MapVector mapVector = (MapVector) writer.getVectorSchemaRoot().getFieldVectors().get(0);
+            assertThat(mapVector.isNull(0)).isTrue();
+            assertThat(mapVector.isNull(1)).isTrue();
         }
     }
 
@@ -363,7 +566,8 @@ public class ArrowFormatWriterTest {
     @Test
     public void testWriteVariant() {
         RowType rowType = new RowType(Arrays.asList(new DataField(0, "v", DataTypes.VARIANT())));
-        GenericVariant variant = GenericVariant.fromJson("{\"a\": 1, \"b\": \"x\"}");
+        GenericVariant expected = GenericVariant.fromJson("{\"a\": 1, \"b\": \"x\"}");
+        Variant variant = new BufferOnlyVariant(expected);
         try (ArrowFormatWriter writer = new ArrowFormatWriter(rowType, 16, true)) {
             writer.write(GenericRow.of(variant));
             writer.flush();
@@ -373,8 +577,202 @@ public class ArrowFormatWriterTest {
             VarBinaryVector valueVector = (VarBinaryVector) variantVector.getChild(Variant.VALUE);
             VarBinaryVector metadataVector =
                     (VarBinaryVector) variantVector.getChild(Variant.METADATA);
-            assertThat(valueVector.getObject(0)).isEqualTo(variant.value());
-            assertThat(metadataVector.getObject(0)).isEqualTo(variant.metadata());
+            assertThat(valueVector.getObject(0)).isEqualTo(expected.value());
+            assertThat(metadataVector.getObject(0)).isEqualTo(expected.metadata());
+        }
+    }
+
+    @Test
+    public void testReadVariantUsesArrowBuffers() {
+        RowType rowType = new RowType(Arrays.asList(new DataField(0, "v", DataTypes.VARIANT())));
+        GenericVariant prefix = GenericVariant.fromJson("null");
+        GenericVariant expected = GenericVariant.fromJson("{\"a\": 1, \"b\": \"x\"}");
+        try (ArrowFormatWriter writer = new ArrowFormatWriter(rowType, 16, true)) {
+            writer.write(GenericRow.of(prefix));
+            writer.write(GenericRow.of(expected));
+            writer.flush();
+
+            Iterator<InternalRow> rows =
+                    new ArrowBatchReader(rowType, true)
+                            .readBatch(writer.getVectorSchemaRoot())
+                            .iterator();
+            rows.next();
+            Variant actual = rows.next().getVariant(0);
+
+            assertThat(actual).isInstanceOf(GenericVariant.class);
+            assertThat(actual.valueBuffer().isDirect()).isTrue();
+            assertThat(actual.metadataBuffer().isDirect()).isTrue();
+            assertThat(actual.value()).isEqualTo(expected.value());
+            assertThat(actual.metadata()).isEqualTo(expected.metadata());
+        }
+    }
+
+    @Test
+    public void testWriteColumnarInput() {
+        RowType rowType = new RowType(Arrays.asList(new DataField(0, "v", DataTypes.VARIANT())));
+        GenericVariant variant = GenericVariant.fromJson("{\"a\": 1, \"b\": \"x\"}");
+        GenericVariant prefix = GenericVariant.fromJson("null");
+        HeapBytesVector values = new HeapBytesVector(2);
+        values.appendByteArray(prefix.value(), 0, prefix.value().length);
+        values.appendByteArray(variant.value(), 0, variant.value().length);
+        HeapBytesVector metadata = new HeapBytesVector(2);
+        metadata.appendByteArray(prefix.metadata(), 0, prefix.metadata().length);
+        metadata.appendByteArray(variant.metadata(), 0, variant.metadata().length);
+        HeapRowVector columnarVariant = new HeapRowVector(2, values, metadata);
+        columnarVariant.appendRow();
+        columnarVariant.appendRow();
+
+        try (ArrowFormatWriter writer = new ArrowFormatWriter(rowType, 16, true)) {
+            writer.write(new ColumnVector[] {columnarVariant}, null, 1, 1);
+            writer.flush();
+
+            StructVector variantVector = (StructVector) writer.getVectorSchemaRoot().getVector("v");
+            assertThat(variantVector.isNull(0)).isFalse();
+            assertThat(((VarBinaryVector) variantVector.getChild(Variant.VALUE)).getObject(0))
+                    .isEqualTo(variant.value());
+            assertThat(((VarBinaryVector) variantVector.getChild(Variant.METADATA)).getObject(0))
+                    .isEqualTo(variant.metadata());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testColumnStringSlicesAvoidMaterializingByteArrays(boolean selected) {
+        HeapBytesVector values =
+                new HeapBytesVector(5) {
+                    @Override
+                    public Bytes getBytes(int row) {
+                        Bytes bytes = super.getBytes(row);
+                        return new Bytes(bytes.data, bytes.offset, bytes.len) {
+                            @Override
+                            public byte[] getBytes() {
+                                throw new AssertionError("String slices must not be materialized");
+                            }
+                        };
+                    }
+                };
+        String[] strings = {"prefix", "alpha", null, "gamma", ""};
+        for (int i = 0; i < strings.length; i++) {
+            if (strings[i] == null) {
+                values.setNullAt(i);
+            } else {
+                byte[] bytes = strings[i].getBytes(StandardCharsets.UTF_8);
+                values.putByteArray(i, bytes, 0, bytes.length);
+            }
+        }
+        RowType rowType = RowType.builder().field("s", DataTypes.STRING()).build();
+        try (ArrowFormatWriter writer = new ArrowFormatWriter(rowType, 16, true)) {
+            writer.write(
+                    new ColumnVector[] {values},
+                    selected ? new int[] {0, 3, 1, 3, 2, 4} : null,
+                    1,
+                    selected ? 5 : 4);
+            writer.flush();
+            List<String> actual = new ArrayList<>();
+            for (InternalRow row :
+                    new ArrowBatchReader(rowType, true).readBatch(writer.getVectorSchemaRoot())) {
+                actual.add(row.isNullAt(0) ? null : row.getString(0).toString());
+            }
+            if (selected) {
+                assertThat(actual).containsExactly("gamma", "alpha", "gamma", null, "");
+            } else {
+                assertThat(actual).containsExactly("alpha", null, "gamma", "");
+            }
+        }
+    }
+
+    @Test
+    public void testWriteColumnarInputWithTwoFieldShreddingSchema() {
+        RowType rowType = new RowType(Arrays.asList(new DataField(0, "v", DataTypes.VARIANT())));
+        RowType shreddingSchemas =
+                new RowType(
+                        Arrays.asList(
+                                new DataField(
+                                        0,
+                                        "v",
+                                        PaimonShreddingUtils.variantShreddingSchema(
+                                                DataTypes.VARIANT()))));
+        GenericVariant expected = GenericVariant.fromJson("{\"a\": 1, \"b\": \"x\"}");
+        HeapBytesVector values = new HeapBytesVector(1);
+        values.appendByteArray(expected.value(), 0, expected.value().length);
+        HeapBytesVector metadata = new HeapBytesVector(1);
+        metadata.appendByteArray(expected.metadata(), 0, expected.metadata().length);
+        HeapRowVector columnarVariant = new HeapRowVector(1, values, metadata);
+        columnarVariant.appendRow();
+
+        try (ArrowFormatWriter writer =
+                new ArrowFormatWriter(rowType, 16, true, null, shreddingSchemas)) {
+            writer.write(new ColumnVector[] {columnarVariant}, null, 0, 1);
+            writer.flush();
+
+            RowType physicalVariantType = (RowType) shreddingSchemas.getTypeAt(0);
+            VariantSchema variantSchema =
+                    PaimonShreddingUtils.buildVariantSchema(physicalVariantType);
+            Iterator<InternalRow> physicalRows =
+                    new ArrowBatchReader(shreddingSchemas, true)
+                            .readBatch(writer.getVectorSchemaRoot())
+                            .iterator();
+            Variant actual =
+                    PaimonShreddingUtils.assembleVariant(
+                            physicalRows.next().getRow(0, physicalVariantType.getFieldCount()),
+                            variantSchema);
+            assertThat(actual.toJson()).isEqualTo(expected.toJson());
+
+            assertThatThrownBy(
+                            () ->
+                                    new ArrowBatchReader(rowType, true)
+                                            .readBatch(writer.getVectorSchemaRoot()))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("raw Variant Arrow layout");
+        }
+    }
+
+    private static class BufferOnlyVariant implements Variant {
+
+        private final GenericVariant delegate;
+
+        private BufferOnlyVariant(GenericVariant delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public byte[] metadata() {
+            throw new AssertionError("Arrow writer should consume metadataBuffer");
+        }
+
+        @Override
+        public ByteBuffer metadataBuffer() {
+            return delegate.metadataBuffer();
+        }
+
+        @Override
+        public byte[] value() {
+            throw new AssertionError("Arrow writer should consume valueBuffer");
+        }
+
+        @Override
+        public ByteBuffer valueBuffer() {
+            return delegate.valueBuffer();
+        }
+
+        @Override
+        public String toJson(ZoneId zoneId) {
+            return delegate.toJson(zoneId);
+        }
+
+        @Override
+        public Object variantGet(String path, DataType dataType, VariantCastArgs castArgs) {
+            return delegate.variantGet(path, dataType, castArgs);
+        }
+
+        @Override
+        public long sizeInBytes() {
+            return delegate.sizeInBytes();
+        }
+
+        @Override
+        public Variant copy() {
+            return delegate.copy();
         }
     }
 
@@ -393,17 +791,50 @@ public class ArrowFormatWriterTest {
                                         "v",
                                         PaimonShreddingUtils.variantShreddingSchema(
                                                 expectedSchema))));
-        GenericVariant variant = GenericVariant.fromJson("{\"a\": 1, \"b\": \"x\"}");
+        GenericVariant mixed = GenericVariant.fromJson("{\"a\":1,\"b\":\"x\",\"c\":3}");
+        GenericVariant fullyTyped = GenericVariant.fromJson("{\"a\":2,\"b\":\"y\"}");
 
         try (ArrowFormatWriter writer =
                 new ArrowFormatWriter(rowType, 16, true, null, shreddingSchemas)) {
-            writer.write(GenericRow.of(variant));
+            writer.write(GenericRow.of(new BufferOnlyVariant(mixed)));
+            writer.write(GenericRow.of(new BufferOnlyVariant(fullyTyped)));
             writer.flush();
 
             StructVector variantVector = (StructVector) writer.getVectorSchemaRoot().getVector("v");
             assertThat(variantVector.isNull(0)).isFalse();
             assertThat(variantVector.getChild(PaimonShreddingUtils.TYPED_VALUE_FIELD_NAME))
                     .isNotNull();
+
+            RowType physicalVariantType = (RowType) shreddingSchemas.getTypeAt(0);
+            VariantSchema variantSchema =
+                    PaimonShreddingUtils.buildVariantSchema(physicalVariantType);
+            ArrowBatchReader reader = new ArrowBatchReader(shreddingSchemas, true);
+            Iterator<InternalRow> rows = reader.readBatch(writer.getVectorSchemaRoot()).iterator();
+            assertThat(
+                            PaimonShreddingUtils.assembleVariant(
+                                            rows.next()
+                                                    .getRow(0, physicalVariantType.getFieldCount()),
+                                            variantSchema)
+                                    .toJson())
+                    .isEqualTo(mixed.toJson());
+            assertThat(
+                            PaimonShreddingUtils.assembleVariant(
+                                            rows.next()
+                                                    .getRow(0, physicalVariantType.getFieldCount()),
+                                            variantSchema)
+                                    .toJson())
+                    .isEqualTo(fullyTyped.toJson());
+
+            ArrowBatchReader readerWithoutShreddingSchema = new ArrowBatchReader(rowType, true);
+            assertThatThrownBy(
+                            () ->
+                                    readerWithoutShreddingSchema
+                                            .readBatch(writer.getVectorSchemaRoot())
+                                            .iterator()
+                                            .next()
+                                            .getVariant(0))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("shredding read plan");
         }
     }
 
@@ -583,6 +1014,43 @@ public class ArrowFormatWriterTest {
                 assertThat(row.getInt(1)).isEqualTo(12345);
                 assertThat(row.getInt(2)).isEqualTo(12345);
                 assertThat(row.getBinary(3)).containsExactly(binary);
+            }
+        }
+    }
+
+    @Test
+    public void testArrowBundleRecordsWithPreEpochNanoTimestamps() {
+        RowType rowType =
+                RowType.of(
+                        new DataField(0, "ts_nano", DataTypes.TIMESTAMP(9)),
+                        new DataField(
+                                1, "ts_ltz_nano", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(9)));
+
+        // 1969-12-31T23:59:59.999999999, i.e. one nanosecond before the epoch
+        long nanos = -1L;
+
+        try (RootAllocator allocator = new RootAllocator()) {
+            TimeStampNanoVector tsVector = new TimeStampNanoVector("ts_nano", allocator);
+            tsVector.allocateNew(1);
+            tsVector.setSafe(0, nanos);
+            tsVector.setValueCount(1);
+
+            TimeStampNanoTZVector tsLtzVector =
+                    new TimeStampNanoTZVector("ts_ltz_nano", allocator, "UTC");
+            tsLtzVector.allocateNew(1);
+            tsLtzVector.setSafe(0, nanos);
+            tsLtzVector.setValueCount(1);
+
+            List<FieldVector> vectors = Arrays.asList(tsVector, tsLtzVector);
+            try (VectorSchemaRoot vectorSchemaRoot = new VectorSchemaRoot(vectors)) {
+                vectorSchemaRoot.setRowCount(1);
+
+                Iterator<InternalRow> iterator =
+                        new ArrowBundleRecords(vectorSchemaRoot, rowType, true).iterator();
+                InternalRow row = iterator.next();
+                Timestamp expected = Timestamp.fromEpochMillis(-1, 999_999);
+                assertThat(row.getTimestamp(0, 9)).isEqualTo(expected);
+                assertThat(row.getTimestamp(1, 9)).isEqualTo(expected);
             }
         }
     }

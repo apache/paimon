@@ -18,12 +18,17 @@
 
 package org.apache.paimon.globalindex.sorted;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.InternalRow.FieldGetter;
+import org.apache.paimon.globalindex.GlobalIndexFileReadWrite;
+import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexWriter;
+import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.ResultEntry;
+import org.apache.paimon.globalindex.SortedGlobalIndexer;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
@@ -40,10 +45,10 @@ import org.apache.paimon.utils.Range;
 import java.io.IOException;
 import java.io.Serializable;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 
+import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.createGlobalIndexFileReadWrite;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.createIndexWriter;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.toIndexFileMetas;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
@@ -58,9 +63,11 @@ public class SortedGlobalIndexWriter implements Serializable {
     private final FileStoreTable table;
     private final RowType rowType;
     private final Options options;
-    private final long recordsPerRange;
+    private Options indexOptions;
 
-    private DataField indexField;
+    private List<DataField> indexFields;
+    private GlobalIndexKeyExtractor keyExtractor;
+    private transient GlobalIndexFileReadWrite fileReadWrite;
 
     public SortedGlobalIndexWriter(Table table, String indexType) {
         this(table, indexType, ((FileStoreTable) table).coreOptions().toConfiguration());
@@ -71,30 +78,49 @@ public class SortedGlobalIndexWriter implements Serializable {
         this.table = (FileStoreTable) table;
         this.rowType = this.table.rowType();
         this.options = options;
-        this.recordsPerRange =
-                (long) (options.get(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_RANGE) * FLOATING);
+        this.indexOptions = options;
     }
 
-    public SortedGlobalIndexWriter withIndexField(String indexField) {
+    public SortedGlobalIndexWriter withIndexFields(List<String> fieldNames) {
+        checkArgument(!fieldNames.isEmpty(), "At least one index column is required.");
+        this.indexFields = new ArrayList<>();
+        for (String name : fieldNames) {
+            checkArgument(
+                    rowType.containsField(name),
+                    "Column '%s' does not exist in table '%s'.",
+                    name,
+                    table.fullName());
+            indexFields.add(rowType.getField(name));
+        }
+        this.indexOptions =
+                new CoreOptions(options).globalIndexOptions(indexType, indexFields.get(0).name());
+        GlobalIndexer indexer = GlobalIndexer.create(indexType, indexFields, indexOptions);
         checkArgument(
-                rowType.containsField(indexField),
-                "Column '%s' does not exist in table '%s'.",
-                indexField,
-                table.fullName());
-        this.indexField = rowType.getField(indexField);
+                indexer instanceof SortedGlobalIndexer,
+                "Index algorithm %s does not expose sorted index keys.",
+                indexType);
+        this.keyExtractor = ((SortedGlobalIndexer) indexer).keyExtractor();
         return this;
     }
 
+    public GlobalIndexKeyExtractor keyExtractor() {
+        return keyExtractor;
+    }
+
     public long recordsPerRange() {
-        return recordsPerRange;
+        return (long)
+                (indexOptions.get(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE) * FLOATING);
+    }
+
+    public Options indexOptions() {
+        return indexOptions;
     }
 
     public List<CommitMessage> buildForSinglePartition(
             Range rowRange, BinaryRow partition, Iterator<InternalRow> data, long scanSnapshotId)
             throws IOException {
-        FieldGetter indexFieldGetter = InternalRow.createFieldGetter(indexField.type(), 0);
-        try (SortedSingleColumnIndexWriter writer =
-                new SortedSingleColumnIndexWriter(recordsPerRange, this::createWriter)) {
+        FieldGetter indexFieldGetter = InternalRow.createFieldGetter(keyExtractor.keyType(), 0);
+        try (SortedSingleColumnIndexWriter writer = createTaskWriter(rowRange)) {
             while (data.hasNext()) {
                 InternalRow row = data.next();
                 long localRowId = row.getLong(1) - rowRange.from;
@@ -109,8 +135,20 @@ public class SortedGlobalIndexWriter implements Serializable {
         }
     }
 
+    /** Creates a task writer which owns file rotation and source-row coverage semantics. */
+    public SortedSingleColumnIndexWriter createTaskWriter(Range rowRange) throws IOException {
+        if (keyExtractor.isIdentity()) {
+            return new SortedSingleColumnIndexWriter(recordsPerRange(), this::createWriter);
+        }
+        return SortedSingleColumnIndexWriter.forSourceRowCount(rowRange.count(), createWriter());
+    }
+
     public GlobalIndexSingleColumnWriter createWriter() throws IOException {
-        GlobalIndexWriter indexWriter = createIndexWriter(table, indexType, indexField, options);
+        if (fileReadWrite == null) {
+            fileReadWrite = createGlobalIndexFileReadWrite(table);
+        }
+        GlobalIndexWriter indexWriter =
+                createIndexWriter(fileReadWrite, indexType, indexFields, indexOptions);
         if (!(indexWriter instanceof GlobalIndexSingleColumnWriter)) {
             throw new RuntimeException(
                     "Unexpected implementation, the index writer of "
@@ -127,14 +165,14 @@ public class SortedGlobalIndexWriter implements Serializable {
             BinaryRow partition,
             long scanSnapshotId)
             throws IOException {
-        byte[] sourceMeta = new DataEvolutionIndexSourceMeta(scanSnapshotId).serialize();
+        byte[] sourceMeta =
+                new DataEvolutionIndexSourceMeta(scanSnapshotId, table.schema().id()).serialize();
         List<IndexFileMeta> indexFileMetas =
                 toIndexFileMetas(
                         table.fileIO(),
-                        table.store().pathFactory().globalIndexFileFactory(),
                         table.coreOptions(),
                         rowRange,
-                        Collections.singletonList(indexField),
+                        indexFields,
                         indexType,
                         resultEntries,
                         sourceMeta);

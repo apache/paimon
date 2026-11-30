@@ -22,6 +22,7 @@ import pyarrow as pa
 
 from pypaimon.common.options import Options
 from pypaimon.catalog.catalog_context import CatalogContext
+from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon import CatalogFactory
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.catalog.rest.rest_catalog import RESTCatalog
@@ -33,6 +34,12 @@ import ray
 
 
 class RESTTableReadWriteTest(RESTBaseTest):
+
+    @staticmethod
+    def _avro_field_names(data):
+        return data.rename_columns([
+            'long_dt' if name == 'long-dt' else name for name in data.schema.names
+        ])
 
     def test_overwrite(self):
         simple_pa_schema = pa.schema([
@@ -201,24 +208,15 @@ class RESTTableReadWriteTest(RESTBaseTest):
         self.assertEqual(actual, self.expected)
 
     def test_avro_ao_reader(self):
-        schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'], options={'file.format': 'avro'})
+        expected = self._avro_field_names(self.expected)
+        schema = Schema.from_pyarrow_schema(expected.schema, partition_keys=['dt'], options={'file.format': 'avro'})
         self.rest_catalog.create_table('default.test_append_only_avro', schema, False)
         table = self.rest_catalog.get_table('default.test_append_only_avro')
-        self._write_test_table(table)
+        self._write_test_table(table, expected)
 
         read_builder = table.new_read_builder()
         actual = self._read_test_table(read_builder).sort_by('user_id')
-        self.assertEqual(actual, self.expected)
-
-    def test_lance_ao_reader(self):
-        schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'], options={'file.format': 'lance'})
-        self.rest_catalog.create_table('default.test_append_only_lance', schema, False)
-        table = self.rest_catalog.get_table('default.test_append_only_lance')
-        self._write_test_table(table)
-
-        read_builder = table.new_read_builder()
-        actual = self._read_test_table(read_builder).sort_by('user_id')
-        self.assertEqual(actual, self.expected)
+        self.assertEqual(actual, expected)
 
     def test_ao_reader_with_filter(self):
         schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'])
@@ -286,15 +284,15 @@ class RESTTableReadWriteTest(RESTBaseTest):
         self.assertEqual(actual, expected)
 
     def test_avro_ao_reader_with_projection(self):
-        schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'], options={'file.format': 'avro'})
+        expected = self._avro_field_names(self.expected)
+        schema = Schema.from_pyarrow_schema(expected.schema, partition_keys=['dt'], options={'file.format': 'avro'})
         self.rest_catalog.create_table('default.test_avro_append_only_projection', schema, False)
         table = self.rest_catalog.get_table('default.test_avro_append_only_projection')
-        self._write_test_table(table)
+        self._write_test_table(table, expected)
 
         read_builder = table.new_read_builder().with_projection(['dt', 'user_id'])
         actual = self._read_test_table(read_builder).sort_by('user_id')
-        expected = self.expected.select(['dt', 'user_id'])
-        self.assertEqual(actual, expected)
+        self.assertEqual(actual, expected.select(['dt', 'user_id']))
 
     def test_ao_reader_with_limit(self):
         schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'])
@@ -320,7 +318,7 @@ class RESTTableReadWriteTest(RESTBaseTest):
 
         read_builder = table.new_read_builder()
         actual = self._read_test_table(read_builder).sort_by('user_id')
-        self.assertEqual(actual, self.pk_expected)
+        self.assertEqual(actual, self.pk_expected.cast(read_arrow_schema(table.fields)))
 
     def test_pk_orc_reader(self):
         schema = Schema.from_pyarrow_schema(self.pa_schema,
@@ -344,7 +342,8 @@ class RESTTableReadWriteTest(RESTBaseTest):
             self.assertEqual(col_a, col_b)
 
     def test_pk_avro_reader(self):
-        schema = Schema.from_pyarrow_schema(self.pa_schema,
+        expected = self._avro_field_names(self.pk_expected)
+        schema = Schema.from_pyarrow_schema(expected.schema,
                                             partition_keys=['dt'],
                                             primary_keys=['user_id', 'dt'],
                                             options={
@@ -353,96 +352,11 @@ class RESTTableReadWriteTest(RESTBaseTest):
                                             })
         self.rest_catalog.create_table('default.test_pk_avro', schema, False)
         table = self.rest_catalog.get_table('default.test_pk_avro')
-        self._write_test_table(table)
+        self._write_test_table(table, expected)
 
         read_builder = table.new_read_builder()
         actual = self._read_test_table(read_builder).sort_by('user_id')
-        self.assertEqual(actual, self.pk_expected)
-
-    def test_pk_lance_reader(self):
-        schema = Schema.from_pyarrow_schema(self.pa_schema,
-                                            partition_keys=['dt'],
-                                            primary_keys=['user_id', 'dt'],
-                                            options={
-                                                'bucket': '2',
-                                                'file.format': 'lance'
-                                            })
-        self.rest_catalog.drop_table('default.test_pk_lance', True)
-        self.rest_catalog.create_table('default.test_pk_lance', schema, False)
-        table = self.rest_catalog.get_table('default.test_pk_lance')
-        # Use table's schema for writing to ensure schema consistency
-        from pypaimon.schema.data_types import PyarrowFieldParser
-        table_pa_schema = PyarrowFieldParser.from_paimon_schema(table.table_schema.fields)
-        self._write_test_table_with_schema(table, table_pa_schema)
-
-        read_builder = table.new_read_builder()
-        actual = self._read_test_table(read_builder).sort_by('user_id')
-        self.assertEqual(actual, self.pk_expected)
-
-    def test_lance_ao_reader_with_filter(self):
-        schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'], options={'file.format': 'lance'})
-        self.rest_catalog.create_table('default.test_append_only_lance_filter', schema, False)
-        table = self.rest_catalog.get_table('default.test_append_only_lance_filter')
-        self._write_test_table(table)
-
-        predicate_builder = table.new_read_builder().new_predicate_builder()
-        p1 = predicate_builder.less_than('user_id', 7)
-        p2 = predicate_builder.greater_or_equal('user_id', 2)
-        p3 = predicate_builder.between('user_id', 0, 6)
-        p4 = predicate_builder.is_not_in('behavior', ['b', 'e'])
-        p5 = predicate_builder.is_in('dt', ['p1'])
-        p6 = predicate_builder.is_not_null('behavior')
-        g1 = predicate_builder.and_predicates([p1, p2, p3, p4, p5, p6])
-        read_builder = table.new_read_builder().with_filter(g1)
-        actual = self._read_test_table(read_builder)
-        expected = pa.concat_tables([
-            self.expected.slice(5, 1)  # 6/f
-        ])
-        self.assertEqual(actual.sort_by('user_id'), expected)
-
-    def test_pk_lance_reader_with_filter(self):
-        schema = Schema.from_pyarrow_schema(self.pa_schema,
-                                            partition_keys=['dt'],
-                                            primary_keys=['user_id', 'dt'],
-                                            options={
-                                                'bucket': '2',
-                                                'file.format': 'lance'
-                                            })
-        self.rest_catalog.create_table('default.test_pk_lance_filter', schema, False)
-        table = self.rest_catalog.get_table('default.test_pk_lance_filter')
-        from pypaimon.schema.data_types import PyarrowFieldParser
-        table_pa_schema = PyarrowFieldParser.from_paimon_schema(table.table_schema.fields)
-        self._write_test_table_with_schema(table, table_pa_schema)
-
-        predicate_builder = table.new_read_builder().new_predicate_builder()
-        p1 = predicate_builder.is_in('dt', ['p1'])
-        p2 = predicate_builder.between('user_id', 2, 7)
-        p3 = predicate_builder.is_not_null('behavior')
-        g1 = predicate_builder.and_predicates([p1, p2, p3])
-        read_builder = table.new_read_builder().with_filter(g1)
-        actual = self._read_test_table(read_builder).sort_by('user_id')
-        expected = pa.concat_tables([
-            self.pk_expected.slice(1, 1),  # 2/b
-            self.pk_expected.slice(5, 1)  # 7/g
-        ])
-        self.assertEqual(actual, expected)
-
-    def test_pk_lance_reader_no_bucket(self):
-        """Test Lance format with PrimaryKey table without specifying bucket."""
-        schema = Schema.from_pyarrow_schema(self.pa_schema,
-                                            partition_keys=['dt'],
-                                            primary_keys=['user_id', 'dt'],
-                                            options={'file.format': 'lance'})
-        self.rest_catalog.drop_table('default.test_pk_lance_no_bucket', True)
-        self.rest_catalog.create_table('default.test_pk_lance_no_bucket', schema, False)
-        table = self.rest_catalog.get_table('default.test_pk_lance_no_bucket')
-        from pypaimon.schema.data_types import PyarrowFieldParser
-        table_pa_schema = PyarrowFieldParser.from_paimon_schema(table.table_schema.fields)
-        self._write_test_table_with_schema(table, table_pa_schema)
-
-        read_builder = table.new_read_builder()
-        actual = self._read_test_table(read_builder).sort_by('user_id')
-        self.assertEqual(actual, self.pk_expected)
+        self.assertEqual(actual, expected.cast(read_arrow_schema(table.fields)))
 
     def test_pk_reader_with_filter(self):
         schema = Schema.from_pyarrow_schema(self.pa_schema,
@@ -464,7 +378,7 @@ class RESTTableReadWriteTest(RESTBaseTest):
             self.pk_expected.slice(1, 1),  # 2/b
             self.pk_expected.slice(5, 1)  # 7/g
         ])
-        self.assertEqual(actual, expected)
+        self.assertEqual(actual, expected.cast(read_arrow_schema(table.fields)))
 
     def test_pk_reader_with_projection(self):
         schema = Schema.from_pyarrow_schema(self.pa_schema,
@@ -477,7 +391,7 @@ class RESTTableReadWriteTest(RESTBaseTest):
 
         read_builder = table.new_read_builder().with_projection(['dt', 'user_id', 'behavior'])
         actual = self._read_test_table(read_builder).sort_by('user_id')
-        expected = self.pk_expected.select(['dt', 'user_id', 'behavior'])
+        expected = self.pk_expected.cast(read_arrow_schema(table.fields)).select(['dt', 'user_id', 'behavior'])
         self.assertEqual(actual, expected)
 
     def test_write_wrong_schema(self):
@@ -538,10 +452,8 @@ class RESTTableReadWriteTest(RESTBaseTest):
         self.assertIsNotNone(ray_dataset, "Ray dataset should not be None")
         self.assertEqual(ray_dataset.count(), 8, "Should have 8 rows")
 
-        df = ray_dataset.to_pandas()
-        expect = pd.DataFrame(self.raw_data)
-        pd.testing.assert_frame_equal(df.sort_values(by='user_id').reset_index(drop=True),
-                                      expect.sort_values(by='user_id').reset_index(drop=True))
+        actual = pa.concat_tables(ray.get(ray_dataset.to_arrow_refs()))
+        self.assertEqual(actual.sort_by('user_id'), self.expected.sort_by('user_id'))
 
     def test_ray_data_write_and_read(self):
         if not ray.is_initialized():
@@ -579,15 +491,8 @@ class RESTTableReadWriteTest(RESTBaseTest):
         self.assertIsNotNone(ray_dataset, "Ray dataset should not be None")
         self.assertEqual(ray_dataset.count(), 3, "Should have 3 rows")
 
-        df = ray_dataset.to_pandas()
-        expected_df = pd.DataFrame({
-            'id': [1, 2, 3],
-            'name': ['Alice', 'Bob', 'Charlie'],
-            'value': [100, 200, 300],
-        })
-        expected_df['id'] = expected_df['id'].astype('int32')
-        pd.testing.assert_frame_equal(df.sort_values(by='id').reset_index(drop=True),
-                                      expected_df.sort_values(by='id').reset_index(drop=True))
+        actual = pa.concat_tables(ray.get(ray_dataset.to_arrow_refs()))
+        self.assertEqual(actual.sort_by('id'), test_data.sort_by('id'))
 
     def test_write_wide_table_large_data(self):
         logging.basicConfig(level=logging.INFO)

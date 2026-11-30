@@ -37,7 +37,7 @@ class PrimaryKeySortedIndexOptionsTest {
         CoreOptions options =
                 new CoreOptions(Collections.singletonMap("pk-btree.index.columns", " name,  age "));
 
-        assertThat(options.primaryKeyBTreeIndexColumns()).containsExactly("name", "age");
+        assertThat(options.btreeIndexColumns()).containsExactly("name", "age");
     }
 
     @Test
@@ -46,12 +46,40 @@ class PrimaryKeySortedIndexOptionsTest {
                 new CoreOptions(
                         Collections.singletonMap("pk-bitmap.index.columns", " status,  region "));
 
-        assertThat(options.primaryKeyBitmapIndexColumns()).containsExactly("status", "region");
+        assertThat(options.bitmapIndexColumns()).containsExactly("status", "region");
+    }
+
+    @Test
+    void testResolvesMultiValueIndexColumns() {
+        CoreOptions options =
+                new CoreOptions(
+                        Collections.singletonMap(
+                                "pk-multivalue.index.columns", " tags,  categories "));
+
+        assertThat(options.multiValueIndexColumns()).containsExactly("tags", "categories");
+    }
+
+    @Test
+    void testResolvesFMIndexColumnsAndOptions() {
+        Map<String, String> values = new HashMap<>();
+        values.put("pk-fm.index.columns", " content,  description ");
+        values.put(
+                "fields.content.pk-fm.index.options",
+                "{\"partition-row-count\":\"2000\",\"fm-index.sa-sample-rate\":\"16\"}");
+
+        CoreOptions coreOptions = new CoreOptions(values);
+        Options options = coreOptions.fmIndexOptions("content");
+
+        assertThat(coreOptions.fmIndexEnabled()).isTrue();
+        assertThat(coreOptions.fmIndexColumns()).containsExactly("content", "description");
+        assertThat(options.get("fm-index.partition-row-count")).isEqualTo("2000");
+        assertThat(options.get("fm-index.sa-sample-rate")).isEqualTo("16");
     }
 
     @Test
     void testResolvesBTreeIndexAndSortOptions() {
         Map<String, String> values = new HashMap<>();
+        values.put("sorted-index.records-per-file", "20");
         values.put("sorted-index.records-per-range", "10");
         values.put("write-buffer-size", "8 mb");
         values.put("page-size", "32 kb");
@@ -60,7 +88,7 @@ class PrimaryKeySortedIndexOptionsTest {
         values.put("write-buffer-spill.max-disk-size", "1 gb");
         values.put("fields.name.pk-btree.index.options", "{\"block-size\":\"4 kb\"}");
 
-        Options options = new CoreOptions(values).primaryKeyBTreeIndexOptions("name");
+        Options options = new CoreOptions(values).btreeIndexOptions("name");
 
         assertThat(options.get("btree-index.block-size")).isEqualTo("4 kb");
         assertThat(options.get("write-buffer-size")).isEqualTo("8 mb");
@@ -68,6 +96,7 @@ class PrimaryKeySortedIndexOptionsTest {
         assertThat(options.get("local-sort.max-num-file-handles")).isEqualTo("16");
         assertThat(options.get("spill-compression")).isEqualTo("lz4");
         assertThat(options.get("write-buffer-spill.max-disk-size")).isEqualTo("1 gb");
+        assertThat(options.get("sorted-index.records-per-file")).isNull();
         assertThat(options.get("sorted-index.records-per-range")).isNull();
     }
 
@@ -76,8 +105,19 @@ class PrimaryKeySortedIndexOptionsTest {
         Map<String, String> values = new HashMap<>();
         values.put("fields.status.pk-bitmap.index.options", "{\"dictionary-block-size\":\"8 kb\"}");
 
-        Options options = new CoreOptions(values).primaryKeyBitmapIndexOptions("status");
+        Options options = new CoreOptions(values).bitmapIndexOptions("status");
 
         assertThat(options.get("bitmap-index.dictionary-block-size")).isEqualTo("8 kb");
+    }
+
+    @Test
+    void testResolvesMultiValueIndexOptions() {
+        Map<String, String> values = new HashMap<>();
+        values.put(
+                "fields.tags.pk-multivalue.index.options", "{\"dictionary-block-size\":\"8 kb\"}");
+
+        Options options = new CoreOptions(values).multiValueIndexOptions("tags");
+
+        assertThat(options.get("multivalue-index.dictionary-block-size")).isEqualTo("8 kb");
     }
 }

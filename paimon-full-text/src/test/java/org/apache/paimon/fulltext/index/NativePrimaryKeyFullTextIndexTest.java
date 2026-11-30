@@ -128,7 +128,8 @@ class NativePrimaryKeyFullTextIndexTest {
         deletionVector.delete(2);
         Map<String, DeletionVector> deletionVectors =
                 Collections.singletonMap(dataFile.fileName(), deletionVector);
-        GlobalIndexer indexer = GlobalIndexer.create("full-text", TEXT_FIELD, options);
+        GlobalIndexer indexer =
+                GlobalIndexer.create("full-text", Collections.singletonList(TEXT_FIELD), options);
         PrimaryKeyFullTextBucketSearch search =
                 new PrimaryKeyFullTextBucketSearch(
                         (payload, totalRowCount) ->
@@ -136,6 +137,7 @@ class NativePrimaryKeyFullTextIndexTest {
                                         fileReader(),
                                         Collections.singletonList(toIOMeta(payload)),
                                         totalRowCount,
+                                        null,
                                         newDirectExecutorService()));
 
         List<List<PrimaryKeySearchPosition>> rankings =
@@ -168,7 +170,8 @@ class NativePrimaryKeyFullTextIndexTest {
     }
 
     private IndexFileMeta buildArchive(List<BinaryString> texts, Options options) throws Exception {
-        GlobalIndexer indexer = GlobalIndexer.create("full-text", TEXT_FIELD, options);
+        GlobalIndexer indexer =
+                GlobalIndexer.create("full-text", Collections.singletonList(TEXT_FIELD), options);
         GlobalIndexSingleColumnWriter writer =
                 (GlobalIndexSingleColumnWriter) indexer.createWriter(fileWriter());
         for (int i = 0; i < texts.size(); i++) {
@@ -177,10 +180,10 @@ class NativePrimaryKeyFullTextIndexTest {
         List<ResultEntry> results = writer.finish();
         assertThat(results).hasSize(1);
         ResultEntry result = results.get(0);
-        Path path = new Path(indexPath, result.fileName());
+        Path path = new Path(result.filePath());
         return new IndexFileMeta(
                 "full-text",
-                result.fileName(),
+                new Path(result.filePath()).getName(),
                 fileIO.getFileSize(path),
                 result.rowCount(),
                 new GlobalIndexMeta(
@@ -198,13 +201,13 @@ class NativePrimaryKeyFullTextIndexTest {
     private GlobalIndexFileWriter fileWriter() {
         return new GlobalIndexFileWriter() {
             @Override
-            public String newFileName(String prefix) {
-                return prefix + "-" + UUID.randomUUID();
+            public String newFilePath(String prefix) {
+                return new Path(indexPath, prefix + "-" + UUID.randomUUID()).toString();
             }
 
             @Override
-            public PositionOutputStream newOutputStream(String fileName) throws IOException {
-                return fileIO.newOutputStream(new Path(indexPath, fileName), false);
+            public PositionOutputStream newOutputStream(String filePath) throws IOException {
+                return fileIO.newOutputStream(new Path(filePath), false);
             }
         };
     }

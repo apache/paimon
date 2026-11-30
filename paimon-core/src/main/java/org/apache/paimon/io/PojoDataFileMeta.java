@@ -78,6 +78,8 @@ public class PojoDataFileMeta implements DataFileMeta {
 
     private final @Nullable List<String> writeCols;
 
+    private final @Nullable long[] writeColsSequences;
+
     public PojoDataFileMeta(
             String fileName,
             long fileSize,
@@ -98,7 +100,8 @@ public class PojoDataFileMeta implements DataFileMeta {
             @Nullable List<String> valueStatsCols,
             @Nullable String externalPath,
             @Nullable Long firstRowId,
-            @Nullable List<String> writeCols) {
+            @Nullable List<String> writeCols,
+            @Nullable long[] writeColsSequences) {
         this.fileName = fileName;
         this.fileSize = fileSize;
 
@@ -123,6 +126,7 @@ public class PojoDataFileMeta implements DataFileMeta {
         this.externalPath = externalPath;
         this.firstRowId = firstRowId;
         this.writeCols = writeCols;
+        this.writeColsSequences = writeColsSequences == null ? null : writeColsSequences.clone();
     }
 
     @Override
@@ -239,6 +243,12 @@ public class PojoDataFileMeta implements DataFileMeta {
         return writeCols;
     }
 
+    @Nullable
+    @Override
+    public long[] writeColsSequences() {
+        return writeColsSequences == null ? null : writeColsSequences.clone();
+    }
+
     @Override
     public PojoDataFileMeta upgrade(int newLevel) {
         checkArgument(newLevel > this.level);
@@ -262,7 +272,8 @@ public class PojoDataFileMeta implements DataFileMeta {
                 valueStatsCols,
                 externalPath,
                 firstRowId,
-                writeCols);
+                writeCols,
+                writeColsSequences);
     }
 
     @Override
@@ -288,7 +299,8 @@ public class PojoDataFileMeta implements DataFileMeta {
                 valueStatsCols,
                 newExternalPath,
                 firstRowId,
-                writeCols);
+                writeCols,
+                writeColsSequences);
     }
 
     @Override
@@ -313,7 +325,8 @@ public class PojoDataFileMeta implements DataFileMeta {
                 Collections.emptyList(),
                 externalPath,
                 firstRowId,
-                writeCols);
+                writeCols,
+                writeColsSequences);
     }
 
     @Override
@@ -338,7 +351,60 @@ public class PojoDataFileMeta implements DataFileMeta {
                 valueStatsCols,
                 externalPath,
                 firstRowId,
-                writeCols);
+                writeCols,
+                writeColsSequences);
+    }
+
+    @Override
+    public PojoDataFileMeta withWriteColsSequences(long[] writeColsSequences) {
+        return new PojoDataFileMeta(
+                fileName,
+                fileSize,
+                rowCount,
+                minKey,
+                maxKey,
+                keyStats,
+                valueStats,
+                minSequenceNumber,
+                maxSequenceNumber,
+                schemaId,
+                level,
+                extraFiles,
+                creationTime,
+                deleteRowCount,
+                embeddedIndex,
+                fileSource,
+                valueStatsCols,
+                externalPath,
+                firstRowId,
+                writeCols,
+                writeColsSequences);
+    }
+
+    @Override
+    public PojoDataFileMeta assignFileSource(FileSource fileSource) {
+        return new PojoDataFileMeta(
+                fileName,
+                fileSize,
+                rowCount,
+                minKey,
+                maxKey,
+                keyStats,
+                valueStats,
+                minSequenceNumber,
+                maxSequenceNumber,
+                schemaId,
+                level,
+                extraFiles,
+                creationTime,
+                deleteRowCount,
+                embeddedIndex,
+                fileSource,
+                valueStatsCols,
+                externalPath,
+                firstRowId,
+                writeCols,
+                writeColsSequences);
     }
 
     @Override
@@ -363,7 +429,8 @@ public class PojoDataFileMeta implements DataFileMeta {
                 valueStatsCols,
                 externalPath,
                 firstRowId,
-                writeCols);
+                writeCols,
+                writeColsSequences);
     }
 
     @Override
@@ -388,7 +455,8 @@ public class PojoDataFileMeta implements DataFileMeta {
                 valueStatsCols,
                 externalPath,
                 newFirstRowId,
-                writeCols);
+                writeCols,
+                writeColsSequences);
     }
 
     @Override
@@ -413,7 +481,8 @@ public class PojoDataFileMeta implements DataFileMeta {
                 valueStatsCols,
                 externalPath,
                 firstRowId,
-                writeCols);
+                writeCols,
+                writeColsSequences);
     }
 
     @Override
@@ -438,7 +507,8 @@ public class PojoDataFileMeta implements DataFileMeta {
                 valueStatsCols,
                 newExternalPath,
                 firstRowId,
-                writeCols);
+                writeCols,
+                writeColsSequences);
     }
 
     @Override
@@ -463,7 +533,8 @@ public class PojoDataFileMeta implements DataFileMeta {
                 valueStatsCols,
                 externalPath,
                 firstRowId,
-                writeCols);
+                writeCols,
+                writeColsSequences);
     }
 
     @Override
@@ -494,7 +565,8 @@ public class PojoDataFileMeta implements DataFileMeta {
                 && Objects.equals(valueStatsCols, that.valueStatsCols())
                 && Objects.equals(externalPath, that.externalPath().orElse(null))
                 && Objects.equals(firstRowId, that.firstRowId())
-                && Objects.equals(writeCols, that.writeCols());
+                && Objects.equals(writeCols, that.writeCols())
+                && Arrays.equals(writeColsSequences, that.writeColsSequences());
     }
 
     @Override
@@ -519,7 +591,8 @@ public class PojoDataFileMeta implements DataFileMeta {
                 valueStatsCols,
                 externalPath,
                 firstRowId,
-                writeCols);
+                writeCols,
+                Arrays.hashCode(writeColsSequences));
     }
 
     @Override
@@ -529,7 +602,8 @@ public class PojoDataFileMeta implements DataFileMeta {
                         + "minKey: %s, maxKey: %s, keyStats: %s, valueStats: %s, "
                         + "minSequenceNumber: %d, maxSequenceNumber: %d, "
                         + "schemaId: %d, level: %d, extraFiles: %s, creationTime: %s, "
-                        + "deleteRowCount: %d, fileSource: %s, valueStatsCols: %s, externalPath: %s, firstRowId: %s, writeCols: %s}",
+                        + "deleteRowCount: %d, fileSource: %s, valueStatsCols: %s, externalPath: %s, "
+                        + "firstRowId: %s, writeCols: %s, writeColsSequences: %s}",
                 fileName,
                 fileSize,
                 rowCount,
@@ -549,6 +623,7 @@ public class PojoDataFileMeta implements DataFileMeta {
                 valueStatsCols,
                 externalPath,
                 firstRowId,
-                writeCols);
+                writeCols,
+                Arrays.toString(writeColsSequences));
     }
 }

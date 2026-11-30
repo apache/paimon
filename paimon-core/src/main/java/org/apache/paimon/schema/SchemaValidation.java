@@ -20,18 +20,23 @@ package org.apache.paimon.schema;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.CoreOptions.ChangelogProducer;
+import org.apache.paimon.CoreOptions.ExternalPathStrategy;
 import org.apache.paimon.CoreOptions.MapStorageLayout;
 import org.apache.paimon.CoreOptions.MergeEngine;
 import org.apache.paimon.TableType;
+import org.apache.paimon.bucket.BucketFunction;
 import org.apache.paimon.data.shredding.MapSharedShreddingUtils;
 import org.apache.paimon.factories.FactoryUtil;
 import org.apache.paimon.fileindex.FileIndexOptions;
 import org.apache.paimon.fileindex.FileIndexerFactory;
 import org.apache.paimon.fileindex.FileIndexerFactoryUtils;
 import org.apache.paimon.format.FileFormat;
-import org.apache.paimon.globalindex.GlobalIndexer;
-import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
-import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
+import org.apache.paimon.format.csv.CsvOptions;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.TemplateEntropyInjectExternalPathProvider;
+import org.apache.paimon.iceberg.IcebergOptions;
+import org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction;
+import org.apache.paimon.mergetree.compact.aggregate.AggregateMergeFunction;
 import org.apache.paimon.mergetree.compact.aggregate.FieldAggregator;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldAggregatorFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldLastValueAggFactory;
@@ -43,17 +48,23 @@ import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeRoot;
+import org.apache.paimon.types.GeographyType;
+import org.apache.paimon.types.GeometryType;
 import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.TimeType;
 import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.VariantType;
 import org.apache.paimon.types.VectorType;
+import org.apache.paimon.utils.GeneratedColumn;
 import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.SetUtils;
 import org.apache.paimon.utils.StringUtils;
+
+import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -65,6 +76,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.BUCKET_KEY;
@@ -97,6 +109,8 @@ import static org.apache.paimon.CoreOptions.STREAMING_READ_OVERWRITE;
 import static org.apache.paimon.format.FileFormat.vectorFileFormat;
 import static org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction.isSequenceGroupOption;
 import static org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction.isSequenceGroupOptionCandidate;
+import static org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction.isSequenceGroupSortOrderOption;
+import static org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction.parseSequenceGroupSortOrders;
 import static org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction.sequenceGroupOrderingFields;
 import static org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction.sequenceGroupProtectedFields;
 import static org.apache.paimon.schema.TableSchema.PAIMON_07_VERSION;
@@ -118,6 +132,19 @@ import static org.apache.paimon.utils.Preconditions.checkState;
 /** Validation utilities for {@link TableSchema}. */
 public class SchemaValidation {
 
+    /** The ceiling {@code IcebergDataField} converts. */
+    private static final int MAX_ICEBERG_TIME_PRECISION = 3;
+
+    /**
+     * The timestamp precisions the mirror can publish, narrower than the 3 to 9 {@code
+     * IcebergDataField} names a type for.
+     */
+    private static final int MIN_ICEBERG_TIMESTAMP_PRECISION = 3;
+
+    private static final int MAX_ICEBERG_TIMESTAMP_PRECISION = 6;
+
+    private static final int MIN_ICEBERG_VARIANT_FORMAT_VERSION = 3;
+
     public static final List<Class<? extends DataType>> PRIMARY_KEY_UNSUPPORTED_LOGICAL_TYPES =
             Arrays.asList(
                     MapType.class,
@@ -125,7 +152,9 @@ public class SchemaValidation {
                     RowType.class,
                     MultisetType.class,
                     VectorType.class,
-                    VariantType.class);
+                    VariantType.class,
+                    GeometryType.class,
+                    GeographyType.class);
 
     /**
      * Validate the {@link TableSchema} and {@link CoreOptions}.
@@ -147,8 +176,15 @@ public class SchemaValidation {
     public static void validateTableSchema(TableSchema schema, Set<String> dynamicOptionKeys) {
         CoreOptions options = new CoreOptions(schema.options());
 
+        validateGeneratedColumns(schema, options);
+
         validateOnlyContainPrimitiveType(schema.fields(), schema.primaryKeys(), "primary key");
         validateOnlyContainPrimitiveType(schema.fields(), schema.partitionKeys(), "partition");
+        // reject here rather than only at create time, so ALTER cannot turn the option on for a
+        // table type that ignores it
+        validateQueryAuthTableType(options.type(), options.queryAuthEnabled());
+        validateCsvSkipEmptyLines(options);
+
         if (options.primaryKeyNullable() && schema.primaryKeys().isEmpty()) {
             throw new IllegalArgumentException(
                     String.format(
@@ -165,6 +201,8 @@ public class SchemaValidation {
         validateSequenceField(schema, options);
 
         validateSequenceGroupOrderingFields(schema, options);
+
+        validateSequenceGroupSortOrder(schema, options);
 
         validateMergeFunction(schema);
 
@@ -226,10 +264,16 @@ public class SchemaValidation {
         FileFormat fileFormat =
                 FileFormat.fromIdentifier(options.formatType(), new Options(schema.options()));
         RowType tableRowType = new RowType(schema.fields());
+        validateIcebergGeospatialTypes(tableRowType, options);
+        validateIcebergTimestampPrecisions(tableRowType, options);
+        validateIcebergTimePrecisions(tableRowType, options);
+        validateIcebergPublishableTypes(tableRowType, options);
         validateBlobFields(tableRowType, options);
         Set<String> blobDescriptorFields = validateBlobDescriptorFields(tableRowType, options);
         Set<String> blobViewFields =
                 validateBlobViewFields(tableRowType, options, blobDescriptorFields);
+        validateVideoFrameFields(
+                schema, tableRowType, options, blobDescriptorFields, blobViewFields);
         validatePrimaryKeyBlobKeyConfiguration(schema, options);
         validatePrimaryKeyBlobConfiguration(schema, options);
         Set<String> blobInlineFields = new HashSet<>(blobDescriptorFields);
@@ -349,7 +393,7 @@ public class SchemaValidation {
         }
 
         // vector field names must point to vector type
-        Set<String> fieldNamesSpecifiedAsVector = options.vectorField();
+        Set<String> fieldNamesSpecifiedAsVector = options.vectorField(schema.fieldNames());
         schema.fields()
                 .forEach(
                         f ->
@@ -366,10 +410,7 @@ public class SchemaValidation {
                 fieldNamesSpecifiedAsVector.isEmpty(),
                 "Some of the columns specified as vector-field are unknown.");
 
-        validatePrimaryKeyIndexColumns(options);
-        validatePrimaryKeySortedIndexes(schema, options);
-        validatePrimaryKeyVectorIndex(schema, options);
-        validatePrimaryKeyFullTextIndex(schema, options);
+        options.primaryKeyIndexBuildParallelism();
 
         validateMergeFunctionFactory(schema);
 
@@ -380,6 +421,24 @@ public class SchemaValidation {
 
         validateRowTracking(schema, options);
 
+        List<String> geospatialClusteringColumns =
+                schema.fields().stream()
+                        .filter(field -> options.clusteringColumns().contains(field.name()))
+                        .filter(
+                                field ->
+                                        containsType(
+                                                field.type(),
+                                                type ->
+                                                        type.isAnyOf(
+                                                                DataTypeRoot.GEOMETRY,
+                                                                DataTypeRoot.GEOGRAPHY)))
+                        .map(DataField::name)
+                        .collect(Collectors.toList());
+        checkArgument(
+                geospatialClusteringColumns.isEmpty(),
+                "Geometry and geography columns cannot be clustering columns: %s.",
+                geospatialClusteringColumns);
+
         validateIncrementalClustering(schema, options);
 
         validateChainTable(schema, options);
@@ -389,6 +448,73 @@ public class SchemaValidation {
         validatePkClusteringOverride(options);
 
         validateManifestSort(schema, options);
+
+        validateExternalPathTemplate(options);
+    }
+
+    public static void validateExternalPathStrategyChange(
+            @Nullable String previous, @Nullable String next) {
+        String template = ExternalPathStrategy.ENTROPY_INJECT_TEMPLATE.toString();
+        if (template.equalsIgnoreCase(previous) != template.equalsIgnoreCase(next)) {
+            throw new UnsupportedOperationException(
+                    "Switching to or from " + template + " is not supported.");
+        }
+    }
+
+    private static void validateExternalPathTemplate(CoreOptions options) {
+        if (options.externalPathStrategy() != ExternalPathStrategy.ENTROPY_INJECT_TEMPLATE) {
+            return;
+        }
+
+        checkArgument(
+                !options.isChainTable(),
+                "Chain tables do not support the '%s' external path strategy.",
+                ExternalPathStrategy.ENTROPY_INJECT_TEMPLATE);
+        String externalPaths = options.dataFileExternalPaths();
+        checkArgument(
+                externalPaths != null && !externalPaths.trim().isEmpty(),
+                "'%s' requires a non-empty template when '%s' is '%s'.",
+                CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(),
+                CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(),
+                ExternalPathStrategy.ENTROPY_INJECT_TEMPLATE);
+        String[] paths = externalPaths.split(",", -1);
+        checkArgument(
+                paths.length == 1,
+                "'%s' only accepts a single path when '%s' is '%s', but got %s.",
+                CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(),
+                CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(),
+                ExternalPathStrategy.ENTROPY_INJECT_TEMPLATE,
+                paths.length);
+        TemplateEntropyInjectExternalPathProvider.checkTemplate(new Path(paths[0].trim()));
+    }
+
+    /**
+     * Skipping empty lines drops rows at read time, while the data files of a table still record
+     * the number of rows that were written. Readers that answer COUNT(*) from that metadata would
+     * then disagree with a normal scan, so the option is only allowed for format tables, whose
+     * splits do not report row counts.
+     */
+    private static void validateCsvSkipEmptyLines(CoreOptions options) {
+        checkArgument(
+                options.type() == TableType.FORMAT_TABLE
+                        || !options.toConfiguration().get(CsvOptions.SKIP_EMPTY_LINES),
+                "%s is only supported for format tables, but the table type is %s.",
+                CsvOptions.SKIP_EMPTY_LINES.key(),
+                options.type());
+    }
+
+    /**
+     * Only a file-store table reads through the auth reader; anywhere else the rules would be
+     * accepted and then silently not applied.
+     */
+    public static void validateQueryAuthTableType(TableType tableType, boolean queryAuthEnabled) {
+        checkArgument(
+                !queryAuthEnabled
+                        || tableType == TableType.TABLE
+                        || tableType == TableType.MATERIALIZED_TABLE,
+                "%s is not supported on a %s: its read does not apply row filters or column masks.",
+                CoreOptions.QUERY_AUTH_ENABLED.key(),
+                tableType);
     }
 
     public static void validateFallbackBranch(SchemaManager schemaManager, TableSchema schema) {
@@ -446,6 +572,152 @@ public class SchemaValidation {
                                     fieldName));
                 }
             }
+        }
+    }
+
+    /**
+     * Refuses the timestamp precisions the Iceberg mirror cannot publish. A higher precision is
+     * written as Parquet INT96, which Iceberg reads as a microsecond zoned timestamp rather than
+     * the nanoseconds the column declares, so the two disagree about the data. The refusal belongs
+     * here rather than in the type mapping, which does not know who writes the files.
+     */
+    public static void validateIcebergTimestampPrecisions(DataType dataType, CoreOptions options) {
+        if (options.toConfiguration().get(IcebergOptions.METADATA_ICEBERG_STORAGE)
+                == IcebergOptions.StorageType.DISABLED) {
+            return;
+        }
+        checkArgument(
+                !containsType(dataType, SchemaValidation::isUnpublishableTimestamp),
+                "Timestamp columns must have a precision from %s to %s when Iceberg metadata is "
+                        + "enabled, the only precisions Iceberg compatibility can publish. Use a "
+                        + "precision from %s to %s, or disable '%s'.",
+                MIN_ICEBERG_TIMESTAMP_PRECISION,
+                MAX_ICEBERG_TIMESTAMP_PRECISION,
+                MIN_ICEBERG_TIMESTAMP_PRECISION,
+                MAX_ICEBERG_TIMESTAMP_PRECISION,
+                IcebergOptions.METADATA_ICEBERG_STORAGE.key());
+    }
+
+    /**
+     * Refuses the time precisions the mirror cannot publish: it writes whole milliseconds into
+     * Iceberg's microsecond time values, and the conversion enforcing that would only fail once the
+     * snapshot is durable.
+     */
+    public static void validateIcebergTimePrecisions(DataType dataType, CoreOptions options) {
+        if (options.toConfiguration().get(IcebergOptions.METADATA_ICEBERG_STORAGE)
+                == IcebergOptions.StorageType.DISABLED) {
+            return;
+        }
+        checkArgument(
+                !containsType(dataType, SchemaValidation::isUnpublishableTime),
+                "Time columns must have a precision of %s or less when Iceberg metadata is "
+                        + "enabled, the only precisions Iceberg compatibility can publish. Use a "
+                        + "precision of %s or less, or disable '%s'.",
+                MAX_ICEBERG_TIME_PRECISION,
+                MAX_ICEBERG_TIME_PRECISION,
+                IcebergOptions.METADATA_ICEBERG_STORAGE.key());
+    }
+
+    private static boolean isUnpublishableTime(DataType dataType) {
+        return dataType instanceof TimeType
+                && ((TimeType) dataType).getPrecision() > MAX_ICEBERG_TIME_PRECISION;
+    }
+
+    private static boolean isUnpublishableTimestamp(DataType dataType) {
+        if (dataType instanceof TimestampType) {
+            return isUnpublishablePrecision(((TimestampType) dataType).getPrecision());
+        }
+        return dataType instanceof LocalZonedTimestampType
+                && isUnpublishablePrecision(((LocalZonedTimestampType) dataType).getPrecision());
+    }
+
+    private static boolean isUnpublishablePrecision(int precision) {
+        return precision < MIN_ICEBERG_TIMESTAMP_PRECISION
+                || precision > MAX_ICEBERG_TIMESTAMP_PRECISION;
+    }
+
+    /**
+     * The mirror emits historical schemas too, so enabling it has to judge all of them. The history
+     * is read lazily, so a disabled mirror costs no listing.
+     */
+    public static void validateHistoricalIcebergTypes(
+            Supplier<List<TableSchema>> history, CoreOptions options) {
+        if (options.toConfiguration().get(IcebergOptions.METADATA_ICEBERG_STORAGE)
+                == IcebergOptions.StorageType.DISABLED) {
+            return;
+        }
+        for (TableSchema schema : history.get()) {
+            validateIcebergGeospatialTypes(schema.logicalRowType(), options);
+            validateIcebergTimestampPrecisions(schema.logicalRowType(), options);
+            validateIcebergTimePrecisions(schema.logicalRowType(), options);
+            validateIcebergPublishableTypes(schema.logicalRowType(), options);
+        }
+    }
+
+    /**
+     * Refuses the types the mirror cannot publish: the conversion that would catch them only runs
+     * once the snapshot is durable.
+     */
+    public static void validateIcebergPublishableTypes(DataType dataType, CoreOptions options) {
+        if (options.toConfiguration().get(IcebergOptions.METADATA_ICEBERG_STORAGE)
+                == IcebergOptions.StorageType.DISABLED) {
+            return;
+        }
+        checkArgument(
+                !containsType(dataType, SchemaValidation::isUnpublishableType),
+                "Columns of type %s or %s cannot be published as Iceberg metadata. The schema "
+                        + "history counts too, so dropping such a column does not make an existing "
+                        + "table publishable; disable '%s' instead.",
+                DataTypeRoot.BLOB,
+                DataTypeRoot.VECTOR,
+                IcebergOptions.METADATA_ICEBERG_STORAGE.key());
+        checkArgument(
+                options.toConfiguration().get(IcebergOptions.FORMAT_VERSION)
+                                >= MIN_ICEBERG_VARIANT_FORMAT_VERSION
+                        || !containsType(dataType, type -> type.is(DataTypeRoot.VARIANT)),
+                "Columns of type %s require Iceberg format version %s. Set '%s' = '%s', or remove "
+                        + "them.",
+                DataTypeRoot.VARIANT,
+                MIN_ICEBERG_VARIANT_FORMAT_VERSION,
+                IcebergOptions.FORMAT_VERSION.key(),
+                MIN_ICEBERG_VARIANT_FORMAT_VERSION);
+        checkArgument(
+                options.toConfiguration().get(IcebergOptions.METADATA_ICEBERG_STORAGE)
+                                != IcebergOptions.StorageType.REST_CATALOG
+                        || !containsType(dataType, type -> type.is(DataTypeRoot.VARIANT)),
+                "Variant columns do not support '%s'='%s' because the bundled Iceberg REST client "
+                        + "cannot parse the Iceberg variant type.",
+                IcebergOptions.METADATA_ICEBERG_STORAGE.key(),
+                IcebergOptions.StorageType.REST_CATALOG);
+    }
+
+    private static boolean isUnpublishableType(DataType dataType) {
+        return dataType.isAnyOf(DataTypeRoot.BLOB, DataTypeRoot.VECTOR);
+    }
+
+    /** Validate geospatial types in a schema that will be published as Iceberg metadata. */
+    public static void validateIcebergGeospatialTypes(DataType dataType, CoreOptions options) {
+        boolean hasGeospatial =
+                containsType(
+                        dataType,
+                        type -> type.isAnyOf(DataTypeRoot.GEOMETRY, DataTypeRoot.GEOGRAPHY));
+        if (!hasGeospatial) {
+            return;
+        }
+
+        IcebergOptions.StorageType icebergStorage =
+                options.toConfiguration().get(IcebergOptions.METADATA_ICEBERG_STORAGE);
+        if (icebergStorage != IcebergOptions.StorageType.DISABLED) {
+            checkArgument(
+                    options.toConfiguration().get(IcebergOptions.FORMAT_VERSION) == 3,
+                    "Geometry and geography columns require '%s'='3' when Iceberg metadata is enabled.",
+                    IcebergOptions.FORMAT_VERSION.key());
+            checkArgument(
+                    icebergStorage != IcebergOptions.StorageType.REST_CATALOG,
+                    "Geometry and geography columns do not support '%s'='%s' because the bundled Iceberg REST client cannot parse Iceberg v3 geospatial types.",
+                    IcebergOptions.METADATA_ICEBERG_STORAGE.key(),
+                    IcebergOptions.StorageType.REST_CATALOG);
+            validateIcebergGeographyCrs(dataType);
         }
     }
 
@@ -630,8 +902,13 @@ public class SchemaValidation {
                                 // PAIMON-6471: dot paths into a ROW field's members
                                 // (e.g. fields.row.inner.aggregate-function) are silently
                                 // dropped today and produce wrong results. This check
-                                // rejects them.
-                                if (segments.length > 3 && fields.length == 1) {
+                                // rejects them, except for the top-level sequence-group.sort-order
+                                // option, whose suffix itself contains a dot.
+                                boolean sequenceGroupSortOrder =
+                                        segments.length == 4 && isSequenceGroupSortOrderOption(k);
+                                if (segments.length > 3
+                                        && fields.length == 1
+                                        && !sequenceGroupSortOrder) {
                                     String parent = fields[0];
                                     schema.fields().stream()
                                             .filter(f -> f.name().equals(parent))
@@ -646,6 +923,17 @@ public class SchemaValidation {
                                 }
                             }
                         });
+    }
+
+    private static void validateSequenceGroupSortOrder(TableSchema schema, CoreOptions options) {
+        if (options.toMap().keySet().stream()
+                .anyMatch(optionKey -> isSequenceGroupSortOrderOption(optionKey))) {
+            checkArgument(
+                    !schema.primaryKeys().isEmpty()
+                            && options.mergeEngine() == MergeEngine.PARTIAL_UPDATE,
+                    "Sequence group sort-order options are only supported by primary-key tables with the partial-update merge engine.");
+            parseSequenceGroupSortOrders(options.toConfiguration());
+        }
     }
 
     private static void validateMergeFunction(TableSchema schema) {
@@ -812,6 +1100,30 @@ public class SchemaValidation {
         return false;
     }
 
+    private static void validateIcebergGeographyCrs(DataType dataType) {
+        if (dataType.is(DataTypeRoot.GEOGRAPHY)) {
+            String crs = ((GeographyType) dataType).getCrs();
+            checkArgument(
+                    !crs.contains(","),
+                    "Geography CRS '%s' cannot contain ',' when Iceberg metadata is enabled.",
+                    crs);
+        } else if (dataType instanceof RowType) {
+            for (DataField field : ((RowType) dataType).getFields()) {
+                validateIcebergGeographyCrs(field.type());
+            }
+        } else if (dataType instanceof ArrayType) {
+            validateIcebergGeographyCrs(((ArrayType) dataType).getElementType());
+        } else if (dataType instanceof MultisetType) {
+            validateIcebergGeographyCrs(((MultisetType) dataType).getElementType());
+        } else if (dataType instanceof MapType) {
+            MapType mapType = (MapType) dataType;
+            validateIcebergGeographyCrs(mapType.getKeyType());
+            validateIcebergGeographyCrs(mapType.getValueType());
+        } else if (dataType instanceof VectorType) {
+            validateIcebergGeographyCrs(((VectorType) dataType).getElementType());
+        }
+    }
+
     private static void validateMapSharedShreddingFileFormats(CoreOptions options) {
         validateMapSharedShreddingFileFormat(
                 CoreOptions.FILE_FORMAT.key(), options.fileFormatString());
@@ -971,217 +1283,6 @@ public class SchemaValidation {
         }
     }
 
-    private static void validatePrimaryKeyVectorIndex(TableSchema schema, CoreOptions options) {
-        if (!options.primaryKeyVectorIndexEnabled()) {
-            return;
-        }
-
-        List<String> indexColumns = options.primaryKeyVectorIndexColumns();
-        checkArgument(
-                new HashSet<>(indexColumns).size() == indexColumns.size(),
-                "pk-vector.index.columns must not contain duplicate columns, but is %s.",
-                indexColumns);
-        checkArgument(
-                indexColumns.size() == 1,
-                "pk-vector.index.columns must contain exactly one column in the first release, but is %s.",
-                indexColumns);
-        String indexColumn = indexColumns.get(0);
-        String indexType = options.primaryKeyVectorIndexType(indexColumn);
-        checkArgument(
-                !StringUtils.isNullOrWhitespaceOnly(indexColumn),
-                "pk-vector.index.columns must contain a non-empty column.");
-        checkArgument(
-                !StringUtils.isNullOrWhitespaceOnly(indexType),
-                "fields.%s.pk-vector.index.type must be configured when a primary-key vector index is defined.",
-                indexColumn);
-        checkArgument(
-                !schema.primaryKeys().isEmpty(),
-                "Primary-key vector index requires a primary-key table.");
-        checkArgument(
-                options.mergeEngine() == MergeEngine.FIRST_ROW || options.deletionVectorsEnabled(),
-                "Primary-key vector index requires deletion-vectors.enabled = true.");
-        checkArgument(
-                !options.deletionVectorsEnabled() || !options.deletionVectorsMergeOnRead(),
-                "Primary-key vector index with merge-engine = %s requires deletion-vectors.merge-on-read = false.",
-                options.mergeEngine());
-        checkArgument(
-                options.bucket() > 0 || options.bucket() == BucketMode.POSTPONE_BUCKET,
-                "Primary-key vector index requires fixed or postpone bucket mode "
-                        + "(bucket > 0 or bucket = -2), but bucket is %s.",
-                options.bucket());
-        checkArgument(
-                !options.pkClusteringOverride(),
-                "Primary-key vector index does not support pk-clustering-override.");
-        options.primaryKeyVectorIndexOptions(indexColumn);
-
-        DataField vectorField =
-                schema.fields().stream()
-                        .filter(field -> field.name().equals(indexColumn))
-                        .findFirst()
-                        .orElse(null);
-        checkArgument(
-                vectorField != null && vectorField.type().getTypeRoot() == VECTOR,
-                "pk-vector.index.columns entry '%s' must reference a VECTOR column.",
-                indexColumn);
-        checkArgument(
-                ((VectorType) vectorField.type()).getElementType().getTypeRoot()
-                        == DataTypeRoot.FLOAT,
-                "pk-vector.index.columns entry '%s' must use FLOAT elements.",
-                indexColumn);
-        checkArgument(
-                Arrays.asList("l2", "cosine", "inner_product")
-                        .contains(options.primaryKeyVectorDistanceMetric(indexColumn)),
-                "fields.%s.pk-vector.distance.metric must be one of l2, cosine, inner_product, but is %s.",
-                indexColumn,
-                options.primaryKeyVectorDistanceMetric(indexColumn));
-    }
-
-    private static void validatePrimaryKeyFullTextIndex(TableSchema schema, CoreOptions options) {
-        if (!options.primaryKeyFullTextIndexEnabled()) {
-            return;
-        }
-
-        List<String> indexColumns = options.primaryKeyFullTextIndexColumns();
-        checkArgument(
-                indexColumns.size() == 1,
-                "%s must contain exactly one column in the first release, but is %s.",
-                CoreOptions.PK_FULL_TEXT_INDEX_COLUMNS.key(),
-                indexColumns);
-        String indexColumn = indexColumns.get(0);
-        checkArgument(
-                !StringUtils.isNullOrWhitespaceOnly(indexColumn),
-                "%s must contain a non-empty column.",
-                CoreOptions.PK_FULL_TEXT_INDEX_COLUMNS.key());
-        checkArgument(
-                !schema.primaryKeys().isEmpty(),
-                "Primary-key full-text index requires a primary-key table.");
-        checkArgument(
-                options.mergeEngine() == MergeEngine.FIRST_ROW || options.deletionVectorsEnabled(),
-                "Primary-key full-text index requires deletion-vectors.enabled = true.");
-        checkArgument(
-                !options.deletionVectorsEnabled() || !options.deletionVectorsMergeOnRead(),
-                "Primary-key full-text index requires deletion-vectors.merge-on-read = false.");
-        checkArgument(
-                options.bucket() > 0 || options.bucket() == BucketMode.POSTPONE_BUCKET,
-                "Primary-key full-text index requires fixed or postpone bucket mode "
-                        + "(bucket > 0 or bucket = -2), but bucket is %s.",
-                options.bucket());
-        checkArgument(
-                !options.pkClusteringOverride(),
-                "Primary-key full-text index does not support pk-clustering-override.");
-        checkArgument(
-                schema.nameToFieldMap().containsKey(indexColumn),
-                "%s entry '%s' must reference an existing column.",
-                CoreOptions.PK_FULL_TEXT_INDEX_COLUMNS.key(),
-                indexColumn);
-        DataTypeRoot typeRoot = schema.nameToFieldMap().get(indexColumn).type().getTypeRoot();
-        checkArgument(
-                typeRoot == DataTypeRoot.CHAR || typeRoot == DataTypeRoot.VARCHAR,
-                "%s entry '%s' must reference a CHAR/VARCHAR/STRING column.",
-                CoreOptions.PK_FULL_TEXT_INDEX_COLUMNS.key(),
-                indexColumn);
-        options.primaryKeyFullTextIndexOptions(indexColumn);
-    }
-
-    private static void validatePrimaryKeyIndexColumns(CoreOptions options) {
-        List<String> vectorColumns = options.primaryKeyVectorIndexColumns();
-        List<String> btreeColumns = options.primaryKeyBTreeIndexColumns();
-        List<String> bitmapColumns = options.primaryKeyBitmapIndexColumns();
-        List<String> fullTextColumns = options.primaryKeyFullTextIndexColumns();
-        validateNoDuplicatePrimaryKeyIndexColumns(
-                vectorColumns, CoreOptions.PK_VECTOR_INDEX_COLUMNS.key());
-        validateNoDuplicatePrimaryKeyIndexColumns(
-                btreeColumns, CoreOptions.PK_BTREE_INDEX_COLUMNS.key());
-        validateNoDuplicatePrimaryKeyIndexColumns(
-                bitmapColumns, CoreOptions.PK_BITMAP_INDEX_COLUMNS.key());
-        validateNoDuplicatePrimaryKeyIndexColumns(
-                fullTextColumns, CoreOptions.PK_FULL_TEXT_INDEX_COLUMNS.key());
-
-        Set<String> indexedColumns = new HashSet<>();
-        validateUniquePrimaryKeyIndexColumns(indexedColumns, vectorColumns);
-        validateUniquePrimaryKeyIndexColumns(indexedColumns, btreeColumns);
-        validateUniquePrimaryKeyIndexColumns(indexedColumns, bitmapColumns);
-        validateUniquePrimaryKeyIndexColumns(indexedColumns, fullTextColumns);
-    }
-
-    private static void validateNoDuplicatePrimaryKeyIndexColumns(
-            List<String> columns, String optionKey) {
-        checkArgument(
-                new HashSet<>(columns).size() == columns.size(),
-                "%s must not contain duplicate columns, but is %s.",
-                optionKey,
-                columns);
-    }
-
-    private static void validateUniquePrimaryKeyIndexColumns(
-            Set<String> indexedColumns, List<String> columns) {
-        for (String column : columns) {
-            checkArgument(
-                    indexedColumns.add(column),
-                    "Column '%s' can own at most one primary-key index.",
-                    column);
-        }
-    }
-
-    private static void validatePrimaryKeySortedIndexes(TableSchema schema, CoreOptions options) {
-        if (options.primaryKeyBTreeIndexColumns().isEmpty()
-                && options.primaryKeyBitmapIndexColumns().isEmpty()) {
-            return;
-        }
-
-        checkArgument(
-                options.deletionVectorsEnabled(),
-                "Primary-key BTree and Bitmap indexes require deletion-vectors.enabled = true.");
-        checkArgument(
-                !schema.primaryKeys().isEmpty(),
-                "Primary-key BTree and Bitmap indexes require a primary-key table.");
-        checkArgument(
-                options.bucket() > 0 || options.bucket() == BucketMode.POSTPONE_BUCKET,
-                "Primary-key BTree and Bitmap indexes require fixed or postpone bucket mode "
-                        + "(bucket > 0 or bucket = -2), but bucket is %s.",
-                options.bucket());
-        checkArgument(
-                !options.deletionVectorsMergeOnRead(),
-                "Primary-key BTree and Bitmap indexes require deletion-vectors.merge-on-read = false.");
-        checkArgument(
-                !options.pkClusteringOverride(),
-                "Primary-key BTree and Bitmap indexes do not support pk-clustering-override.");
-
-        validatePrimaryKeySortedIndexColumns(
-                schema,
-                options.primaryKeyBTreeIndexColumns(),
-                CoreOptions.PK_BTREE_INDEX_COLUMNS.key());
-        validatePrimaryKeySortedIndexColumns(
-                schema,
-                options.primaryKeyBitmapIndexColumns(),
-                CoreOptions.PK_BITMAP_INDEX_COLUMNS.key());
-
-        Map<String, DataField> fields = schema.nameToFieldMap();
-        for (String column : options.primaryKeyBTreeIndexColumns()) {
-            GlobalIndexer.create(
-                    BTreeGlobalIndexerFactory.IDENTIFIER,
-                    fields.get(column),
-                    options.primaryKeyBTreeIndexOptions(column));
-        }
-        for (String column : options.primaryKeyBitmapIndexColumns()) {
-            GlobalIndexer.create(
-                    BitmapGlobalIndexerFactory.IDENTIFIER,
-                    fields.get(column),
-                    options.primaryKeyBitmapIndexOptions(column));
-        }
-    }
-
-    private static void validatePrimaryKeySortedIndexColumns(
-            TableSchema schema, List<String> columns, String optionKey) {
-        for (String column : columns) {
-            checkArgument(
-                    schema.fieldNames().contains(column),
-                    "%s entry '%s' must reference an existing column.",
-                    optionKey,
-                    column);
-        }
-    }
-
     private static void validateSequenceField(TableSchema schema, CoreOptions options) {
         List<String> sequenceField = options.sequenceField();
         if (!sequenceField.isEmpty()) {
@@ -1220,10 +1321,33 @@ public class SchemaValidation {
                                 schema.primaryKeys(), schema.partitionKeys()));
             }
         }
+
+        Set<String> geospatialSequenceFields =
+                schema.fields().stream()
+                        .filter(field -> sequenceField.contains(field.name()))
+                        .filter(
+                                field ->
+                                        field.type()
+                                                .isAnyOf(
+                                                        DataTypeRoot.GEOMETRY,
+                                                        DataTypeRoot.GEOGRAPHY))
+                        .map(DataField::name)
+                        .collect(Collectors.toSet());
+        checkArgument(
+                geospatialSequenceFields.isEmpty(),
+                "Geometry and geography columns cannot be sequence fields: %s.",
+                geospatialSequenceFields);
     }
 
     private static void validateBucket(TableSchema schema, CoreOptions options) {
         int bucket = options.bucket();
+        if (options.bucketFunctionProvider().isPresent()) {
+            checkArgument(
+                    bucket > 0,
+                    "A custom bucket-function.provider requires a fixed positive bucket count.");
+            // Validate provider discovery and bucket-key compatibility before creating the table.
+            BucketFunction.create(options, schema.logicalBucketKeyType());
+        }
         if (bucket == -1) {
             if (options.toMap().get(BUCKET_KEY.key()) != null) {
                 throw new IllegalArgumentException(
@@ -1267,6 +1391,22 @@ public class SchemaValidation {
                 }
             }
         }
+
+        Set<String> geospatialBucketKeys =
+                schema.fields().stream()
+                        .filter(field -> schema.bucketKeys().contains(field.name()))
+                        .filter(
+                                field ->
+                                        field.type()
+                                                .isAnyOf(
+                                                        DataTypeRoot.GEOMETRY,
+                                                        DataTypeRoot.GEOGRAPHY))
+                        .map(DataField::name)
+                        .collect(Collectors.toSet());
+        checkArgument(
+                geospatialBucketKeys.isEmpty(),
+                "Geometry and geography columns cannot be bucket keys: %s.",
+                geospatialBucketKeys);
     }
 
     private static boolean isPostponeBucketTable(TableSchema schema, int bucket) {
@@ -1298,6 +1438,146 @@ public class SchemaValidation {
         }
     }
 
+    /**
+     * Rejects type-incompatible aggregation functions (e.g. 'collect' on a non-array column) when
+     * the schema is committed. Only called on the schema commit path, not when loading tables.
+     */
+    public static void validateAggregationFunctionTypes(TableSchema schema) {
+        if (schema.primaryKeys().isEmpty()) {
+            return;
+        }
+        CoreOptions options = new CoreOptions(schema.options());
+        switch (options.mergeEngine()) {
+            case DEDUPLICATE:
+            case FIRST_ROW:
+                return;
+            default:
+        }
+
+        RowType rowType = schema.logicalRowType();
+        List<String> primaryKeys = schema.primaryKeys();
+        List<String> sequenceFields = options.sequenceField();
+        List<String> orderingFields = new ArrayList<>();
+        List<String> protectedFields = new ArrayList<>();
+        for (Map.Entry<String, String> entry : options.toMap().entrySet()) {
+            if (isSequenceGroupOption(entry.getKey())) {
+                orderingFields.addAll(sequenceGroupOrderingFields(entry.getKey()));
+                protectedFields.addAll(sequenceGroupProtectedFields(entry.getValue()));
+            }
+        }
+
+        for (int i = 0; i < rowType.getFieldNames().size(); i++) {
+            String fieldName = rowType.getFieldNames().get(i);
+            String aggFuncName =
+                    resolveAggFuncName(
+                            options,
+                            fieldName,
+                            primaryKeys,
+                            sequenceFields,
+                            orderingFields,
+                            protectedFields);
+            if (aggFuncName == null) {
+                continue;
+            }
+            FieldAggregatorFactory.create(
+                    rowType.getFieldTypes().get(i), fieldName, aggFuncName, options);
+        }
+    }
+
+    /** Mirrors how each merge engine resolves the aggregation function of a field. */
+    @Nullable
+    private static String resolveAggFuncName(
+            CoreOptions options,
+            String fieldName,
+            List<String> primaryKeys,
+            List<String> sequenceFields,
+            List<String> orderingFields,
+            List<String> protectedFields) {
+        if (options.mergeEngine() == MergeEngine.AGGREGATE) {
+            return AggregateMergeFunction.getAggFuncName(
+                    fieldName, options, primaryKeys, sequenceFields);
+        }
+
+        // partial-update only excludes sequence-group ordering fields from aggregation; a
+        // sequence.field column can still be configured with an aggregate function.
+        return PartialUpdateMergeFunction.getAggFuncName(
+                fieldName, options, primaryKeys, orderingFields, protectedFields);
+    }
+
+    /** Rejects changes which invalidate stored generated values or their dependencies. */
+    public static void validateGeneratedColumnEvolution(TableSchema previous, TableSchema next) {
+        for (DataField field : previous.fields()) {
+            if (field.generationExpression() == null) {
+                continue;
+            }
+            DataField target = next.idToFieldMap().get(field.id());
+            checkArgument(
+                    target != null
+                            && field.name().equals(target.name())
+                            && field.type().equals(target.type())
+                            && field.generationExpression().equals(target.generationExpression()),
+                    "Cannot change generated column '%s'.",
+                    field.name());
+            GeneratedColumn expression = GeneratedColumn.create(previous.logicalRowType(), field);
+            for (String sourceName : expression.sourceNames()) {
+                DataField source = previous.logicalRowType().getField(sourceName);
+                DataField newSource = next.idToFieldMap().get(source.id());
+                checkArgument(
+                        newSource != null
+                                && source.name().equals(newSource.name())
+                                && source.type().equals(newSource.type()),
+                        "Cannot rename, drop or change the type of column '%s' referenced by generated column '%s'.",
+                        source.name(),
+                        field.name());
+            }
+        }
+        for (DataField field : next.fields()) {
+            if (field.generationExpression() != null) {
+                DataField old = previous.idToFieldMap().get(field.id());
+                checkArgument(
+                        old != null && old.generationExpression() != null,
+                        "Generated columns can only be defined when creating a table.");
+            }
+        }
+    }
+
+    private static void validateGeneratedColumns(TableSchema schema, CoreOptions options) {
+        RowType rowType = schema.logicalRowType();
+        for (DataField field : schema.fields()) {
+            validateNoNestedGeneratedColumns(field.type());
+            if (field.generationExpression() == null) {
+                continue;
+            }
+            checkArgument(
+                    field.defaultValue() == null,
+                    "Generated column '%s' cannot have a default value.",
+                    field.name());
+            checkArgument(
+                    !options.rowkindField().filter(field.name()::equals).isPresent(),
+                    "Generated column '%s' cannot be used as rowkind.field.",
+                    field.name());
+            GeneratedColumn.create(rowType, field);
+        }
+    }
+
+    private static void validateNoNestedGeneratedColumns(DataType type) {
+        if (type instanceof RowType) {
+            for (DataField nested : ((RowType) type).getFields()) {
+                checkArgument(
+                        nested.generationExpression() == null,
+                        "Generated columns must be top-level columns.");
+                validateNoNestedGeneratedColumns(nested.type());
+            }
+        } else if (type instanceof ArrayType) {
+            validateNoNestedGeneratedColumns(((ArrayType) type).getElementType());
+        } else if (type instanceof MultisetType) {
+            validateNoNestedGeneratedColumns(((MultisetType) type).getElementType());
+        } else if (type instanceof MapType) {
+            validateNoNestedGeneratedColumns(((MapType) type).getKeyType());
+            validateNoNestedGeneratedColumns(((MapType) type).getValueType());
+        }
+    }
+
     private static void validateRowTracking(TableSchema schema, CoreOptions options) {
         boolean rowTrackingEnabled = options.rowTrackingEnabled();
         if (rowTrackingEnabled) {
@@ -1318,6 +1598,14 @@ public class SchemaValidation {
             checkArgument(
                     !options.clusteringIncrementalEnabled(),
                     "Data evolution config must disabled with clustering.incremental");
+        }
+
+        if (options.dataEvolutionNestedFieldEnabled()) {
+            checkArgument(
+                    options.dataEvolutionEnabled(),
+                    "%s requires %s=true.",
+                    CoreOptions.DATA_EVOLUTION_NESTED_FIELD_ENABLED.key(),
+                    CoreOptions.DATA_EVOLUTION_ENABLED.key());
         }
 
         List<DataField> fields = schema.fields();
@@ -1438,6 +1726,40 @@ public class SchemaValidation {
                     CoreOptions.BLOB_DESCRIPTOR_FIELD.key());
         }
         return configured;
+    }
+
+    private static void validateVideoFrameFields(
+            TableSchema schema,
+            RowType rowType,
+            CoreOptions options,
+            Set<String> blobDescriptorFields,
+            Set<String> blobViewFields) {
+        Set<String> configured = options.videoFrameFields();
+        for (String field : configured) {
+            checkArgument(
+                    rowType.containsField(field)
+                            && rowType.getTypeAt(rowType.getFieldIndex(field)).getTypeRoot()
+                                    == DataTypeRoot.BLOB,
+                    "Field '%s' in '%s' must be a scalar BLOB field in table schema.",
+                    field,
+                    CoreOptions.VIDEO_FRAME_FIELD.key());
+            checkArgument(
+                    !blobDescriptorFields.contains(field),
+                    "Field '%s' in '%s' can not also be in '%s'.",
+                    field,
+                    CoreOptions.VIDEO_FRAME_FIELD.key(),
+                    CoreOptions.BLOB_DESCRIPTOR_FIELD.key());
+            checkArgument(
+                    !blobViewFields.contains(field),
+                    "Field '%s' in '%s' can not also be in '%s'.",
+                    field,
+                    CoreOptions.VIDEO_FRAME_FIELD.key(),
+                    CoreOptions.BLOB_VIEW_FIELD.key());
+        }
+        checkArgument(
+                configured.isEmpty() || schema.primaryKeys().isEmpty(),
+                "'%s' only supports append-only tables.",
+                CoreOptions.VIDEO_FRAME_FIELD.key());
     }
 
     private static void validatePrimaryKeyBlobConfiguration(
@@ -1709,8 +2031,10 @@ public class SchemaValidation {
         if (options.manifestSortEnabled()) {
             if (!options.dataEvolutionEnabled()) {
                 checkArgument(
-                        !schema.partitionKeys().isEmpty(),
-                        "Cannot enable '%s' for non-partition table.",
+                        !schema.partitionKeys().isEmpty()
+                                || options.bucket() > 0
+                                || options.bucket() == BucketMode.POSTPONE_BUCKET,
+                        "Cannot enable '%s' for non-partition table without fixed or postponed buckets or data evolution.",
                         CoreOptions.MANIFEST_SORT_ENABLED.key());
             }
             String sortPartitionField = options.manifestSortPartitionField();

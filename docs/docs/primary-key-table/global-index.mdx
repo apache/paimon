@@ -27,68 +27,45 @@ under the License.
 
 # Primary-Key Indexes
 
-Primary-key tables can maintain Vector, Full Text, BTree, and Bitmap indexes together with compact
-data files. These indexes are bucket-local and source-backed: every index group records its source data
-files and maps matches back to physical row positions. Deletion vectors are applied when indexed
-rows are read, so updates and deletes remain exact.
+Primary-key tables can maintain Vector, Full Text, FM, BTree, Bitmap, and Multivalue indexes together
+with compact data files. These indexes are bucket-local and source-backed: every index group records
+its source data files and maps matches back to physical row positions. Deletion vectors are applied
+when indexed rows are read, so updates and deletes remain exact.
 
 Primary-key indexes differ from indexes created with `create_global_index`. A regular
 [Global Index](../multimodal-table/global-index) addresses table-wide row IDs and is built
 independently for a Data Evolution table. A primary-key index follows the write and compaction
 lifecycle of a primary-key table and addresses rows inside its compact data files.
 
+For a first setup, choose an index family below, check [Requirements](#requirements), and follow
+[Create a Table](#create-a-table). Before using search results in production, review
+[Maintenance and Coverage](#maintenance-and-coverage): the default Vector and Full Text search
+modes omit files without active index coverage.
+
 ## Choose an Index
 
-<Tabs groupId="primary-key-index-family">
+| Index family | Use for | Query path |
+| --- | --- | --- |
+| [BTree](../multimodal-table/global-index/btree) | Selective scalar equality, `IN`, ranges, and null checks | Ordinary batch predicates |
+| [Bitmap](../multimodal-table/global-index/bitmap) | Indexed values such as enum-like dimensions | Ordinary batch predicates |
+| [Multivalue](../multimodal-table/global-index/multivalue) | Element membership in `ARRAY` columns | Supported array predicates |
+| [FM](../multimodal-table/global-index/fm) | Exact substring matches on character columns | A predicate converted to Paimon's `CONTAINS` |
+| [Vector](../multimodal-table/global-index/vector) | Approximate nearest neighbors in `VECTOR<FLOAT>` columns | [Vector Search](#vector-search) |
+| Full Text | Ranked text search on character columns | [Full-Text Search](#full-text-search) |
 
-<TabItem value="btree" label="BTree">
+Scalar and array indexes are used after the connector converts the query expression to a
+supported Paimon predicate. BTree and Bitmap support equality, comparisons, null checks, complement
+predicates, and supported string predicates. Multivalue supports `ARRAY_CONTAINS`, `ARRAYS_OVERLAP`,
+and `ARRAY_CONTAINS_ALL`; null arrays and empty arrays produce no element postings, and array null
+checks use the ordinary scan path.
 
-Use BTree for selective scalar predicates such as equality, `IN`, comparisons, ranges, and null
-checks. Normal Flink, Spark, and Java batch scans apply it automatically; no index-specific query
-API is required.
+FM performs exact substring matching without a configured gram size and accepts needles of any
+byte length. Vector and Full Text expose dedicated ranked-search APIs in Spark, Flink, and Java.
+Full Text uses the fixed `full-text` implementation; Vector uses the configured ANN implementation.
 
-See [BTree Index](../multimodal-table/global-index/btree) for the built-in format and supported
-data types.
-
-</TabItem>
-
-<TabItem value="bitmap" label="Bitmap">
-
-Use Bitmap for enum-like dimensions, tags, and other columns where compressed bitmaps can evaluate
-equality, `IN`, null checks, complement predicates, and supported string predicates efficiently.
-Normal batch scans apply it automatically.
-
-See [Bitmap Index](../multimodal-table/global-index/bitmap) for predicate and format details.
-
-</TabItem>
-
-<TabItem value="vector" label="Vector">
-
-Use Vector for approximate nearest-neighbor (ANN) Top-K search on embeddings that are updated with
-the primary-key table. The index implementation and distance metric are configured per field, and
-search is exposed through Spark SQL, a Flink procedure, and the Java API.
-
-For an append-only or Data Evolution table whose vector index is built independently, see
-[Global Vector Index](../multimodal-table/global-index/vector).
-
-</TabItem>
-
-<TabItem value="full-text" label="Full Text">
-
-Use Full Text for native ranked search on `CHAR`, `VARCHAR`, or `STRING` content that can be
-updated or deleted with the primary-key table. The fixed `full-text` implementation is selected
-automatically. Search is exposed through Spark SQL, a Flink procedure, and the Java API.
-
-For an append-only or Data Evolution table whose full-text index is built independently, see
-[Global Index](../multimodal-table/global-index).
-
-</TabItem>
-
-</Tabs>
-
-Different columns in one table can use different index families. One column can occur in at most
-one of `pk-vector.index.columns`, `pk-full-text.index.columns`, `pk-btree.index.columns`, and
-`pk-bitmap.index.columns`.
+Different columns in one table can use different index families. A primary-key table column can
+occur in at most one `global-index.<type>.index-columns` declaration, including declarations
+for different ANN implementations.
 
 ## Requirements
 
@@ -99,21 +76,23 @@ All primary-key indexes require:
 - `pk-clustering-override = false`.
 - An indexed column supported by the selected index implementation.
 
-Dynamic-bucket tables, append-only tables, compound indexes, and custom index families are not
-supported by this configuration.
+Primary-key index maintenance does not support dynamic-bucket tables, compound indexes, or
+custom index families. Data Evolution append tables share the configuration names and use
+their independent [global-index build lifecycle](../multimodal-table/global-index).
 
 <Tabs groupId="primary-key-index-requirements">
 
-<TabItem value="scalar" label="BTree and Bitmap">
+<TabItem value="sorted" label="BTree, Bitmap, Multivalue, and FM">
 
-BTree and Bitmap additionally require:
+BTree, Bitmap, Multivalue, and FM additionally require:
 
 - `deletion-vectors.enabled = true`.
 - `deletion-vectors.merge-on-read = false`.
-- A supported scalar column type.
+- A supported scalar column type for BTree and Bitmap, or an `ARRAY` of supported scalar elements
+  for Multivalue. FM requires a `CHAR`, `VARCHAR`, or `STRING` column.
 
-Each entry creates an independent single-column index. Multiple BTree and Bitmap columns are
-supported as long as a column is not listed by another primary-key index family.
+Each entry creates an independent single-column index. Multiple columns are supported as long as a
+column is not listed by another primary-key index family.
 
 </TabItem>
 
@@ -149,8 +128,61 @@ Exactly one full-text column is currently supported per table.
 
 ## Create a Table
 
-The following table uses all four families on different columns: Vector for `embedding`, Full
-Text for `content`, BTree for `amount`, and Bitmap for `status`.
+### Start with One Index
+
+This example uses a BTree index to accelerate selective filters on `amount`.
+
+<Tabs groupId="primary-key-index-quick-start">
+<TabItem value="flink-sql" label="Flink SQL">
+
+```sql
+CREATE TABLE indexed_orders (
+    id BIGINT,
+    amount DECIMAL(12, 2),
+    PRIMARY KEY (id) NOT ENFORCED
+) WITH (
+    'bucket' = '8',
+    'deletion-vectors.enabled' = 'true',
+    'global-index.btree.index-columns' = 'amount'
+);
+```
+
+</TabItem>
+<TabItem value="spark-sql" label="Spark SQL">
+
+```sql
+CREATE TABLE indexed_orders (
+    id BIGINT,
+    amount DECIMAL(12, 2)
+) USING paimon
+TBLPROPERTIES (
+    'primary-key' = 'id',
+    'bucket' = '8',
+    'deletion-vectors.enabled' = 'true',
+    'global-index.btree.index-columns' = 'amount'
+);
+```
+
+</TabItem>
+</Tabs>
+
+Query it with an ordinary predicate:
+
+```sql
+SELECT id, amount FROM indexed_orders WHERE amount BETWEEN 100.00 AND 200.00;
+```
+
+Indexes are built from eligible compacted data. Uncovered files selected by this batch scan
+follow the ordinary data path; see [Maintenance and Coverage](#maintenance-and-coverage).
+
+### Combine Index Families
+
+<details>
+<summary>Example: configure all six index families on different columns</summary>
+
+The following table uses all six families on different columns: Vector for `embedding`, Full Text
+for `content`, FM for `raw_text`, BTree for `amount`, Bitmap for `status`, and Multivalue for
+`tags`.
 
 <Tabs groupId="primary-key-index-create-table">
 
@@ -161,22 +193,27 @@ CREATE TABLE items (
     id BIGINT,
     status STRING,
     amount DECIMAL(12, 2),
+    tags ARRAY<STRING>,
     content STRING,
+    raw_text STRING,
     embedding ARRAY<FLOAT> COMMENT '__VECTOR_FIELD;3',
     PRIMARY KEY (id) NOT ENFORCED
 ) WITH (
     'bucket' = '8',
     'deletion-vectors.enabled' = 'true',
-    'pk-vector.index.columns' = 'embedding',
-    'fields.embedding.pk-vector.index.type' = 'ivf-flat',
-    'fields.embedding.pk-vector.distance.metric' = 'cosine',
-    'fields.embedding.pk-vector.index.options' = '{"nlist":"256"}',
-    'pk-full-text.index.columns' = 'content',
-    'fields.content.pk-full-text.index.options' = '{"tokenizer":"jieba"}',
-    'pk-btree.index.columns' = 'amount',
-    'fields.amount.pk-btree.index.options' = '{"block-size":"64 kb"}',
-    'pk-bitmap.index.columns' = 'status',
-    'fields.status.pk-bitmap.index.options' = '{"dictionary-block-size":"16 kb"}'
+    'global-index.ivf-flat.index-columns' = 'embedding',
+    'ivf-flat.distance.metric' = 'cosine',
+    'fields.embedding.index-options' = '{"nlist":"256"}',
+    'global-index.full-text.index-columns' = 'content',
+    'fields.content.index-options' = '{"tokenizer":"jieba"}',
+    'global-index.fm.index-columns' = 'raw_text',
+    'fields.raw_text.index-options' = '{"partition-row-count":"100000"}',
+    'global-index.btree.index-columns' = 'amount',
+    'fields.amount.index-options' = '{"block-size":"64 kb"}',
+    'global-index.bitmap.index-columns' = 'status',
+    'fields.status.index-options' = '{"dictionary-block-size":"16 kb"}',
+    'global-index.multivalue.index-columns' = 'tags',
+    'fields.tags.index-options' = '{"dictionary-block-size":"16 kb"}'
 );
 ```
 
@@ -193,23 +230,28 @@ CREATE TABLE items (
     id BIGINT,
     status STRING,
     amount DECIMAL(12, 2),
+    tags ARRAY<STRING>,
     content STRING,
+    raw_text STRING,
     embedding ARRAY<FLOAT> COMMENT '__VECTOR_FIELD;3'
 ) USING paimon
 TBLPROPERTIES (
     'primary-key' = 'id',
     'bucket' = '8',
     'deletion-vectors.enabled' = 'true',
-    'pk-vector.index.columns' = 'embedding',
-    'fields.embedding.pk-vector.index.type' = 'ivf-flat',
-    'fields.embedding.pk-vector.distance.metric' = 'cosine',
-    'fields.embedding.pk-vector.index.options' = '{"nlist":"256"}',
-    'pk-full-text.index.columns' = 'content',
-    'fields.content.pk-full-text.index.options' = '{"tokenizer":"jieba"}',
-    'pk-btree.index.columns' = 'amount',
-    'fields.amount.pk-btree.index.options' = '{"block-size":"64 kb"}',
-    'pk-bitmap.index.columns' = 'status',
-    'fields.status.pk-bitmap.index.options' = '{"dictionary-block-size":"16 kb"}'
+    'global-index.ivf-flat.index-columns' = 'embedding',
+    'ivf-flat.distance.metric' = 'cosine',
+    'fields.embedding.index-options' = '{"nlist":"256"}',
+    'global-index.full-text.index-columns' = 'content',
+    'fields.content.index-options' = '{"tokenizer":"jieba"}',
+    'global-index.fm.index-columns' = 'raw_text',
+    'fields.raw_text.index-options' = '{"partition-row-count":"100000"}',
+    'global-index.btree.index-columns' = 'amount',
+    'fields.amount.index-options' = '{"block-size":"64 kb"}',
+    'global-index.bitmap.index-columns' = 'status',
+    'fields.status.index-options' = '{"dictionary-block-size":"16 kb"}',
+    'global-index.multivalue.index-columns' = 'tags',
+    'fields.tags.index-options' = '{"dictionary-block-size":"16 kb"}'
 );
 ```
 
@@ -217,34 +259,86 @@ TBLPROPERTIES (
 
 </Tabs>
 
-Duplicate, empty, unknown, unsupported, or cross-family duplicate columns are rejected during
-schema validation.
+</details>
+
+### Index Multiple Vector Columns
+
+List the vector columns in `global-index.<type>.index-columns` and configure field overrides
+with `fields.<column>.index-options`. For example, this Flink table indexes image and text
+embeddings independently:
+
+```sql
+CREATE TABLE multimodal_items (
+    id BIGINT,
+    image_embedding ARRAY<FLOAT> COMMENT '__VECTOR_FIELD;512',
+    text_embedding ARRAY<FLOAT> COMMENT '__VECTOR_FIELD;768',
+    PRIMARY KEY (id) NOT ENFORCED
+) WITH (
+    'bucket' = '8',
+    'deletion-vectors.enabled' = 'true',
+    'global-index.ivf-flat.index-columns' = 'image_embedding,text_embedding',
+    'fields.image_embedding.index-options' = '{"nlist":256,"distance.metric":"cosine"}',
+    'fields.text_embedding.index-options' = '{"nlist":512,"distance.metric":"inner_product"}'
+);
+```
+
+Each vector search selects one column and uses that column's index, dimension, and distance
+metric. Listing multiple columns does not combine their vectors or define a fused ranking.
+Index coverage is tracked separately for each column, so an index on `image_embedding` does
+not cover a query on `text_embedding`. VECTOR columns outside the index list remain unindexed.
 
 ### Options
 
 | Option | Default | Description |
 |---|---|---|
-| `pk-vector.index.columns` | Not set | Vector column to index. Exactly one vector column is currently supported. |
-| `fields.<column>.pk-vector.index.type` | Required | ANN implementation, such as `ivf-flat`, `ivf-pq`, `ivf-sq`, `ivf-rq`, or `diskann`. |
-| `fields.<column>.pk-vector.distance.metric` | `inner_product` | Distance metric: `l2`, `cosine`, or `inner_product`. |
-| `fields.<column>.pk-vector.index.options` | Not set | JSON object containing build options for the selected ANN implementation. |
-| `pk-full-text.index.columns` | Not set | Character column to index. Exactly one full-text column is currently supported. |
-| `fields.<column>.pk-full-text.index.options` | Not set | JSON object containing native analyzer options. Unqualified keys are scoped to `full-text`. |
-| `pk-btree.index.columns` | Not set | Comma-separated columns which own independent BTree indexes. |
-| `fields.<column>.pk-btree.index.options` | Not set | JSON object containing BTree build options. Unqualified keys are scoped to `btree-index`. |
-| `pk-bitmap.index.columns` | Not set | Comma-separated columns which own independent Bitmap indexes. |
-| `fields.<column>.pk-bitmap.index.options` | Not set | JSON object containing Bitmap build options. Unqualified keys are scoped to `bitmap-index`. |
+| `pk-index.build.parallelism` | `1` | Maximum concurrent primary-key index build tasks per writer instance. Must be positive. |
+| `global-index.<type>.index-columns` | Not set | Comma-separated columns, each owning an independent index. Types include `btree`, `bitmap`, `multivalue`, `fm`, `full-text`, and actual ANN implementations such as `ivf-flat`, `ivf-pq`, `ivf-sq`, `ivf-rq`, or `diskann`. |
+| `fields.<column>.index-options` | Not set | JSON object of field overrides. Short keys are scoped to the selected implementation; for example, `{"nlist":64,"distance.metric":"cosine"}` for IVF-PQ. |
+| `<type>.dimension` | Implementation default | Vector dimension for the selected ANN implementation. A fixed-length `VECTOR` column also carries its dimension in the schema. |
+| `<type>.distance.metric` | `inner_product` | Vector distance metric: `l2`, `cosine`, or `inner_product`. Field overrides take precedence. |
+| `multivalue-index.dictionary-block-size` | `16 kb` | Target dictionary block size. |
+| `multivalue-index.compression` | `none` | Dictionary-block compression algorithm. |
+| `multivalue-index.compression-level` | `1` | Dictionary-block compression level. |
 | `global-index.search-mode` | Not set | Legacy fallback search mode. Family-specific options take precedence. |
 | `vector-index.search-mode` | `fast` | Search mode for primary-key Vector queries. `full` and `detail` search uncovered files exactly. |
 | `full-text-index.search-mode` | `fast` | Search mode for primary-key Full Text queries. Only `fast` is currently supported. |
 
+The plural `index-columns` spelling takes precedence over the singular
+`global-index.<type>.index-column` alias. Both take precedence over legacy
+`pk-<family>.index.columns` declarations. For legacy Vector configurations,
+`pk-vector.index.columns` and `fields.<column>.pk-vector.index.type` remain supported;
+a declaration such as `global-index.ivf-pq.index-columns` supplies the implementation
+directly and takes precedence over the legacy Vector declaration.
+
+Legacy `fields.<column>.pk-<family>.index.options` and
+`fields.<column>.pk-vector.distance.metric` remain supported. When present,
+`fields.<column>.index-options` replaces the legacy JSON option object. Its values
+override existing field parameters such as `fields.embedding.nlist`, then
+implementation-level defaults such as `ivf-pq.nlist`. Short JSON keys use
+`btree-index.`, `bitmap-index.`, `multivalue-index.`, `fm-index.`,
+`full-text.`, or the actual ANN implementation prefix.
+
 For algorithm-specific options, see the corresponding
 [BTree](../multimodal-table/global-index/btree),
-[Bitmap](../multimodal-table/global-index/bitmap), or
+[Bitmap](../multimodal-table/global-index/bitmap),
+[Multivalue](../multimodal-table/global-index/multivalue),
+[FM](../multimodal-table/global-index/fm), or
 [Vector](../multimodal-table/global-index/vector) index page. Full-text analyzer options are listed
 in the [`paimon-full-text` README](https://github.com/apache/paimon/blob/master/paimon-full-text/README.md).
 
 ## Maintenance and Coverage
+
+Set `pk-index.build.parallelism` to `2`, for example, to allow two primary-key index build tasks
+to run concurrently within one writer instance. The default is `1`. Vector, Full Text, BTree,
+Bitmap, Multivalue, and FM indexes share this limit across that writer's columns and buckets.
+It is not the Flink or Spark job parallelism.
+
+Blocking commits start all configured indexes before waiting for their results. Non-blocking
+commits start builds and collect finished results without waiting; outstanding builds are
+collected by later commits. If an index fails during preparation, the coordinator rolls back
+that preparation, cancels outstanding builds, and cleans up uncommitted outputs. Previously
+committed snapshots remain valid. More concurrent builds can increase memory and I/O usage;
+each index implementation may also use its own internal threads.
 
 Paimon builds primary-key indexes from complete `COMPACT` data files above Level 0. An index group
 stores the source file names and row counts required to map index results back to physical rows.
@@ -261,42 +355,81 @@ output; simply assigning or upgrading a pending file does not make it an index s
 
 ### Data-Level Maintenance
 
-Each indexed column maintains one immutable index payload for the complete eligible source-file
-set in every non-zero data level. When data compaction changes a level, Paimon rebuilds that whole
-level payload, including files in the target level which were not direct compaction inputs. A
-level payload is used only when its ordered source names and row counts exactly match the current
-data level; partial, duplicate, stale, and cross-level payloads are rejected.
+Each indexed column maintains one immutable index group for the complete eligible source-file set
+in every non-zero data level. Each group writes one payload file; an FM payload can contain several
+independently readable internal partitions. When data compaction changes a level, Paimon rebuilds
+that whole level group, including files in the target level which were not direct compaction
+inputs. A level group is used only when its ordered source names and row counts exactly match the
+current data level; stale payloads and cross-level payloads are rejected.
 
-A rebuild atomically replaces the old payload after the complete new payload is ready. Unrelated
+A rebuild atomically replaces the old group after the complete new group is ready. Unrelated
 data levels retain their existing payloads.
 
 Index construction can execute asynchronously inside the writer. A writer which waits for
 compaction also waits for active index maintenance; a non-blocking writer can complete maintenance
 in a later commit. Coverage can therefore be temporarily partial.
 
-Coverage behavior depends on the index family and search mode. `vector-index.search-mode` and
-`full-text-index.search-mode` default to `fast`. In `fast` mode, primary-key Vector and Full Text
-queries search only data covered by an active index group. Uncovered files are not searched, so
-partial coverage can make results incomplete.
+### Query Behavior with Partial Coverage
 
-- BTree and Bitmap scans always read uncovered files through the ordinary data path. Partial
-  coverage affects their acceleration, not result completeness. The original scalar predicate and
-  deletion vectors are applied after index pruning.
-- Vector search in `full` or `detail` mode evaluates files without an active ANN group exactly and
-  merges those results with ANN candidates. In the default `fast` mode, those files are omitted.
+Coverage is separate from data visibility: first determine which data files the selected batch
+scan can read, then check which of those files have an active index group.
 
-Primary-key Full Text currently supports only `full-text-index.search-mode = fast`. It searches
-persistent archives and ignores uncovered files; `full` and `detail` are rejected because a
-merge-aware logical-row fallback is not implemented. Consequently, newly appended Level-0 rows
-become full-text searchable only after compaction publishes an eligible data file and archive.
+| Query | Indexed files | Files without an active index group |
+| --- | --- | --- |
+| BTree, Bitmap, Multivalue, or FM predicate | Prune using the index; apply predicates and deletion vectors | Read through the ordinary data path |
+| Vector, `fast` (default) | Search the ANN index | Omitted |
+| Vector, `full` or `detail` | Search the ANN index | Evaluate vectors exactly and merge the candidates |
+| Full Text, `fast` (default and only supported mode) | Search the persistent text index | Omitted |
 
-## BTree and Bitmap Queries
+![For files visible to a batch scan, scalar indexes fall back to scanning uncovered files, Vector fast and Full Text omit them, and Vector full or detail evaluates them exactly.](/img/primary-key-index-coverage.svg)
 
-BTree and Bitmap indexes are applied automatically to snapshot-scoped batch scans. They can
-accelerate equality, `IN`, null checks, comparisons and ranges, complement predicates, and
-supported string predicates.
+For ordinary scalar and array predicates, partial coverage affects performance rather than result
+completeness. The original predicate and deletion vectors still apply.
 
-Paimon combines indexed scalar results as follows:
+For Vector and Full Text, `fast` can omit matching rows when coverage is incomplete. Vector's
+`full` and `detail` modes cover unindexed files with exact evaluation, but indexed files still use
+ANN search; these modes do not promise an exact global Top-K.
+
+Full Text rejects `full` and `detail` because a merge-aware logical-row fallback is not implemented.
+New Level-0 rows become full-text searchable only after compaction publishes eligible data and its
+persistent text index. A metadata-only level upgrade is not enough.
+
+## BTree, Bitmap, Multivalue, and FM Queries
+
+BTree, Bitmap, Multivalue, and FM indexes are applied automatically to snapshot-scoped Core batch
+scans after a supported predicate reaches Paimon. BTree and Bitmap can accelerate equality, `IN`,
+null checks, comparisons and ranges, complement predicates, and supported string predicates.
+Multivalue accelerates `ARRAY_CONTAINS`, `ARRAYS_OVERLAP`, and `ARRAY_CONTAINS_ALL` predicates.
+FM accelerates exact `CONTAINS` predicates. For example, Spark converts the following literal
+substring filter to Paimon's `CONTAINS` predicate:
+
+```sql
+SELECT id, raw_text
+FROM items
+WHERE raw_text LIKE '%needle%';
+```
+
+The FM result is exact for indexed files. Paimon reads uncovered files normally and reapplies the
+original predicate and deletion vectors, so partial index coverage affects performance rather than
+result completeness.
+
+The Java/Core predicate can be constructed directly:
+
+```java
+Predicate predicate = new PredicateBuilder(rowType)
+        .arraysOverlap(
+                tagsFieldIndex,
+                Arrays.asList(
+                        BinaryString.fromString("blue"),
+                        BinaryString.fromString("green")));
+ReadBuilder readBuilder = table.newReadBuilder().withFilter(predicate);
+TableScan.Plan plan = readBuilder.newScan().plan();
+```
+
+SQL engines need a connector-specific expression conversion before their array-membership
+function reaches the corresponding Core predicate.
+
+Paimon combines indexed predicate results as follows:
 
 - For `AND`, any usable indexed child can narrow a source file; unindexed children remain residual
   filters.
@@ -513,7 +646,10 @@ create a table with the desired definition and migrate the data.
 
 ## Limitations
 
-- BTree and Bitmap definitions are single-column indexes.
+- BTree, Bitmap, Multivalue, and FM definitions are single-column indexes.
+- Multivalue supports arrays of scalar element types accepted by the global-index key serializer.
+  Null elements are not indexed. Higher array and element cardinality increases the expanded-sort
+  I/O and index-file size.
 - Exactly one vector index column is currently supported per table.
 - Exactly one full-text index column is currently supported per table.
 - Only `FLOAT` vectors are supported.
@@ -524,6 +660,8 @@ create a table with the desired definition and migrate the data.
 - FAST is the default search mode and excludes uncovered files from primary-key Vector and Full
   Text results. Vector supports exact fallback for uncovered files in FULL and DETAIL modes;
   primary-key Full Text supports only FAST until compaction creates persistent archives.
-- Full Text routes support partition pruning but not arbitrary row predicates before Top-K.
+- Primary-key Full Text routes support partition pruning but not arbitrary row predicates
+  before Top-K. Row filters on full-text search are supported for Data Evolution tables only; see
+  [Row Filters](../multimodal-table/global-index/full-text#row-filters).
 - Hybrid search cannot mix source-backed physical routes with global row-ID routes.
 - Online replacement between two definitions on the same column is not supported.

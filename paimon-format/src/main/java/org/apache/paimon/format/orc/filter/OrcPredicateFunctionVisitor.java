@@ -73,7 +73,17 @@ public class OrcPredicateFunctionVisitor
     }
 
     @Override
+    public Optional<OrcFilters.Predicate> visitNotStartsWith(FieldRef fieldRef, Object literal) {
+        return Optional.empty();
+    }
+
+    @Override
     public Optional<OrcFilters.Predicate> visitEndsWith(FieldRef fieldRef, Object literal) {
+        return Optional.empty();
+    }
+
+    @Override
+    public Optional<OrcFilters.Predicate> visitNotEndsWith(FieldRef fieldRef, Object literal) {
         return Optional.empty();
     }
 
@@ -83,7 +93,42 @@ public class OrcPredicateFunctionVisitor
     }
 
     @Override
+    public Optional<OrcFilters.Predicate> visitBBoxIntersects(
+            FieldRef fieldRef, double minX, double minY, double maxX, double maxY) {
+        return Optional.empty();
+    }
+
+    @Override
+    public Optional<OrcFilters.Predicate> visitNotContains(FieldRef fieldRef, Object literal) {
+        return Optional.empty();
+    }
+
+    @Override
+    public Optional<OrcFilters.Predicate> visitArrayContains(FieldRef fieldRef, Object literal) {
+        return Optional.empty();
+    }
+
+    @Override
+    public Optional<OrcFilters.Predicate> visitArraysOverlap(
+            FieldRef fieldRef, List<Object> literals) {
+        return Optional.empty();
+    }
+
+    @Override
+    public Optional<OrcFilters.Predicate> visitArrayContainsAll(
+            FieldRef fieldRef, List<Object> literals) {
+        return Optional.empty();
+    }
+
+    @Override
     public Optional<OrcFilters.Predicate> visitLike(FieldRef fieldRef, Object literal) {
+        return Optional.empty();
+    }
+
+    @Override
+    public Optional<OrcFilters.Predicate> visitNotLike(FieldRef fieldRef, Object literal) {
+        // ORC SearchArgument has no not-like leaf, so skip push-down and let the engine
+        // evaluate the filter (consistent with the Parquet path).
         return Optional.empty();
     }
 
@@ -135,9 +180,21 @@ public class OrcPredicateFunctionVisitor
 
     @Override
     public Optional<OrcFilters.Predicate> visitIn(FieldRef fieldRef, List<Object> literals) {
+        if (literals.isEmpty()) {
+            // An IN predicate builder can legitimately produce an empty (always-false) leaf, but
+            // Hive's SearchArgument.Builder.in(...) rejects an empty set outright. Decline the
+            // pushdown; residual evaluation upstream still applies the correct semantics.
+            return Optional.empty();
+        }
+
         PredicateLeaf.Type colType = toOrcType(fieldRef.type());
         if (colType == null) {
             return Optional.empty();
+        }
+        for (Object literal : literals) {
+            if (signedZeroPushdown(colType, literal)) {
+                return Optional.empty();
+            }
         }
 
         Object[] orcLiterals = new Object[literals.size()];
@@ -192,7 +249,7 @@ public class OrcPredicateFunctionVisitor
             Object literal,
             TriFunction<String, PredicateLeaf.Type, Serializable, OrcFilters.Predicate> func) {
         PredicateLeaf.Type litType = toOrcType(fieldRef.type());
-        if (litType == null) {
+        if (litType == null || signedZeroPushdown(litType, literal)) {
             return Optional.empty();
         }
         // fetch literal and ensure it is serializable
@@ -201,6 +258,27 @@ public class OrcPredicateFunctionVisitor
         return orcObj instanceof Serializable
                 ? Optional.of(func.apply(fieldRef.name(), litType, (Serializable) orcObj))
                 : Optional.empty();
+    }
+
+    /**
+     * ORC SearchArgument uses primitive comparisons, so {@code -0.0} and {@code +0.0} compare equal
+     * and a row group can be dropped while it still holds the other zero. Leave the predicate for
+     * the engine.
+     */
+    private static boolean signedZeroPushdown(PredicateLeaf.Type litType, Object literal) {
+        if (litType != PredicateLeaf.Type.FLOAT || literal == null) {
+            return false;
+        }
+        if (literal instanceof Double) {
+            long bits = Double.doubleToRawLongBits((Double) literal);
+            return bits == Double.doubleToRawLongBits(0.0d)
+                    || bits == Double.doubleToRawLongBits(-0.0d);
+        }
+        if (literal instanceof Float) {
+            int bits = Float.floatToRawIntBits((Float) literal);
+            return bits == Float.floatToRawIntBits(0.0f) || bits == Float.floatToRawIntBits(-0.0f);
+        }
+        return false;
     }
 
     @Nullable

@@ -23,17 +23,20 @@ import org.apache.paimon.CoreOptions.StartupMode;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.source.ChainSplit;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.InnerTableRead;
 import org.apache.paimon.table.source.Split;
+import org.apache.paimon.table.source.Splits;
 import org.apache.paimon.table.source.StreamDataTableScan;
 import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.types.RowType;
 
 import java.io.IOException;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -105,7 +108,7 @@ public class ChainTableFileStoreTable extends FallbackReadFileStoreTable {
                 }
                 return "from-timestamp";
             default:
-                return effectiveMode.name().toLowerCase().replace('_', '-');
+                return effectiveMode.name().toLowerCase(Locale.ROOT).replace('_', '-');
         }
     }
 
@@ -125,6 +128,12 @@ public class ChainTableFileStoreTable extends FallbackReadFileStoreTable {
         return new ChainTableFileStoreTable(
                 wrapped.copy(newTableSchema),
                 other().copy(newTableSchema.copy(rewriteOtherOptions(newTableSchema.options()))));
+    }
+
+    @Override
+    public FileStoreTable copyWithoutQueryAuth() {
+        return new ChainTableFileStoreTable(
+                wrapped.copyWithoutQueryAuth(), other().copyWithoutQueryAuth());
     }
 
     @Override
@@ -204,12 +213,21 @@ public class ChainTableFileStoreTable extends FallbackReadFileStoreTable {
         }
 
         @Override
+        public InnerTableRead withReadBatchSizer(ReadBatchSizer sizer) {
+            chainGroupRead.withReadBatchSizer(sizer);
+            fallbackRead.withReadBatchSizer(sizer);
+            return this;
+        }
+
+        @Override
         public RecordReader<InternalRow> createReader(Split split) throws IOException {
             if (split instanceof FallbackSplit) {
                 // FallbackSplit (including FallbackDataSplit): use inherited fallback read logic
                 return fallbackRead.createReader(split);
             }
-            if (split instanceof ChainSplit || split instanceof DataSplit) {
+            // Route on what the wrapper carries, so the wrapper still reaches the read.
+            Split inner = Splits.underlying(split);
+            if (inner instanceof ChainSplit || inner instanceof DataSplit) {
                 return chainGroupRead.createReader(split);
             }
             // Other split types: use inherited fallback read logic

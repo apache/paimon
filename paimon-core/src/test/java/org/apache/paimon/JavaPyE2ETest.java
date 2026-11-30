@@ -37,8 +37,11 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.data.variant.GenericVariant;
+import org.apache.paimon.data.variant.GenericVariantBuilder;
+import org.apache.paimon.data.variant.GenericVariantUtil.Type;
 import org.apache.paimon.deletionvectors.BitmapDeletionVector;
 import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer;
@@ -61,8 +64,8 @@ import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
-import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.SchemaUtils;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
@@ -83,6 +86,7 @@ import org.apache.paimon.table.source.EndOfScanException;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableRead;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
@@ -102,6 +106,11 @@ import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -173,13 +182,73 @@ public class JavaPyE2ETest {
             FileStoreTable fileStoreTable = (FileStoreTable) table;
             List<Split> splits =
                     new ArrayList<>(fileStoreTable.newSnapshotReader().read().dataSplits());
-            TableRead read = fileStoreTable.newRead();
             List<String> res =
                     getResult(
-                            read,
+                            fileStoreTable.newRead(),
                             splits,
                             row -> DataFormatTestUtil.toStringNoRowKind(row, table.rowType()));
+            assertThat(res).hasSize(6);
+            for (String prefix :
+                    Arrays.asList(
+                            "1, Apple, Fruit, 1.5, ",
+                            "2, Banana, Fruit, 0.8, ",
+                            "3, Carrot, Vegetable, 0.6, ",
+                            "4, Broccoli, Vegetable, 1.2, ",
+                            "5, Chicken, Meat, 5.0, ",
+                            "6, Beef, Meat, 8.0, ")) {
+                assertThat(res).anySatisfy(row -> assertThat(row).startsWith(prefix));
+            }
             LOG.info("Read append table: {} row(s)", res.size());
+        }
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "run.e2e.tests", matches = "true")
+    public void testJavaWriteReadAppendTable() throws Exception {
+        for (String format : Arrays.asList("parquet", "orc", "avro")) {
+            Identifier identifier = identifier("mixed_test_append_tablej_" + format);
+            Schema schema =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT())
+                            .column("name", DataTypes.STRING())
+                            .column("category", DataTypes.STRING())
+                            .column("value", DataTypes.DOUBLE())
+                            .partitionKeys("category")
+                            .option("file.format", format)
+                            .build();
+            catalog.dropTable(identifier, true);
+            catalog.createTable(identifier, schema, false);
+            FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+            String[] names = {"Apple", "Banana", "Carrot", "Broccoli", "Chicken", "Beef"};
+            String[] categories = {"Fruit", "Fruit", "Vegetable", "Vegetable", "Meat", "Meat"};
+            double[] values = {1.5, 0.8, 0.6, 1.2, 5.0, 8.0};
+            try (StreamTableWrite write = table.newWrite(commitUser);
+                    InnerTableCommit commit = table.newCommit(commitUser)) {
+                for (int i = 0; i < names.length; i++) {
+                    write.write(
+                            GenericRow.of(
+                                    i + 1,
+                                    BinaryString.fromString(names[i]),
+                                    BinaryString.fromString(categories[i]),
+                                    values[i]));
+                }
+                commit.commit(0, write.prepareCommit(true, 0));
+            }
+            List<Split> splits = new ArrayList<>(table.newSnapshotReader().read().dataSplits());
+            assertThat(
+                            getResult(
+                                    table.newRead(),
+                                    splits,
+                                    row ->
+                                            DataFormatTestUtil.toStringNoRowKind(
+                                                    row, table.rowType())))
+                    .containsExactlyInAnyOrder(
+                            "1, Apple, Fruit, 1.5",
+                            "2, Banana, Fruit, 0.8",
+                            "3, Carrot, Vegetable, 0.6",
+                            "4, Broccoli, Vegetable, 1.2",
+                            "5, Chicken, Meat, 5.0",
+                            "6, Beef, Meat, 8.0");
         }
     }
 
@@ -574,6 +643,95 @@ public class JavaPyE2ETest {
 
     @Test
     @EnabledIfSystemProperty(named = "run.e2e.tests", matches = "true")
+    public void testReadPythonFloatingSequence() throws Exception {
+        for (String type : Arrays.asList("float", "double")) {
+            for (String order : Arrays.asList("ascending", "descending")) {
+                for (String grouping : Arrays.asList("batch", "commits")) {
+                    FileStoreTable table =
+                            (FileStoreTable)
+                                    catalog.getTable(
+                                            identifier(
+                                                    "floating_sequence_"
+                                                            + type
+                                                            + "_"
+                                                            + order
+                                                            + "_"
+                                                            + grouping));
+                    List<String> result =
+                            getResult(
+                                    table.newRead(),
+                                    table.newScan().plan().splits(),
+                                    row -> {
+                                        String sequence =
+                                                row.isNullAt(1)
+                                                        ? "null"
+                                                        : "float".equals(type)
+                                                                ? Float.toString(row.getFloat(1))
+                                                                : Double.toString(row.getDouble(1));
+                                        return row.getInt(0)
+                                                + ":"
+                                                + row.getString(2)
+                                                + ":"
+                                                + sequence;
+                                    });
+                    List<String> expected =
+                            new ArrayList<>(
+                                    Arrays.asList(
+                                            "5:nan:NaN",
+                                            "6:nan:NaN",
+                                            "8:nan-last:NaN",
+                                            "10:null-last:null"));
+                    if ("ascending".equals(order)) {
+                        expected.addAll(
+                                Arrays.asList(
+                                        "1:nan:NaN",
+                                        "2:nan:NaN",
+                                        "3:positive-zero:0.0",
+                                        "4:positive-zero:0.0",
+                                        "7:nan:NaN",
+                                        "9:finite:1.0"));
+                    } else {
+                        expected.addAll(
+                                Arrays.asList(
+                                        "1:finite:1.0",
+                                        "2:finite:1.0",
+                                        "3:negative-zero:-0.0",
+                                        "4:negative-zero:-0.0",
+                                        "7:infinity:Infinity",
+                                        "9:negative-infinity:-Infinity"));
+                    }
+                    assertThat(result)
+                            .as("%s sequence, %s, Python %s", type, order, grouping)
+                            .containsExactlyInAnyOrderElementsOf(expected);
+                }
+            }
+        }
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "run.e2e.tests", matches = "true")
+    public void testReadPythonBucketedAppendOrder() throws Exception {
+        FileStoreTable table =
+                (FileStoreTable)
+                        catalog.getTable(identifier("bucketed_append_order_python_to_java"));
+        // The bucket already holds six files, so this write compacts it.
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            write.write(GenericRow.of(1, 6));
+            commit.commit(write.prepareCommit());
+        }
+
+        List<String> result =
+                getResult(
+                        table.newRead(),
+                        table.newScan().plan().splits(),
+                        row -> String.valueOf(row.getInt(1)));
+        assertThat(result).containsExactly("0", "1", "2", "3", "4", "5", "6");
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "run.e2e.tests", matches = "true")
     public void testReadPythonDynamicBucketHashIndex() throws Exception {
         Identifier identifier = identifier("dynamic_hash_python_to_java");
         FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
@@ -597,6 +755,72 @@ public class JavaPyE2ETest {
         assertThat(result)
                 .containsExactlyInAnyOrder(
                         "hello-java, 42, java-new", "python-only, 7, python-only");
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "run.e2e.tests", matches = "true")
+    public void testReadPythonColumnDefaultValues() throws Exception {
+        FileStoreTable table =
+                (FileStoreTable) catalog.getTable(identifier("column_defaults_python_to_java"));
+        assertThat(table.rowType().getFields())
+                .extracting(DataField::defaultValue)
+                .containsExactly(
+                        null,
+                        "12:30+01",
+                        "2024-02-31 24:00:00",
+                        "+12345-01-01",
+                        "2024-01-01T24:00",
+                        "0e-2147483645",
+                        "12345678901",
+                        "1700000000000",
+                        "''",
+                        "١.٢");
+
+        // Opening the writer casts every default; null fields take their default.
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(1, null, null, null, null, null, null, null, null, null));
+            commit.commit(write.prepareCommit());
+        }
+
+        List<String> result =
+                getResult(
+                        table.newRead(),
+                        table.newScan().plan().splits(),
+                        row ->
+                                row.getInt(0)
+                                        + ", "
+                                        + row.getInt(1)
+                                        + ", "
+                                        + row.getTimestamp(2, 3)
+                                        + ", "
+                                        + row.getTimestamp(3, 3)
+                                        + ", "
+                                        + row.getTimestamp(4, 3)
+                                        + ", "
+                                        + row.getDecimal(5, 10, 2)
+                                        + ", "
+                                        + row.isNullAt(6)
+                                        + ", "
+                                        + row.getTimestamp(7, 3)
+                                        + ", ["
+                                        + row.getString(8)
+                                        + "], "
+                                        + row.getDecimal(9, 10, 2));
+        Timestamp nextLocalMidnight =
+                Timestamp.fromInstant(
+                        LocalDateTime.of(2024, 1, 2, 0, 0)
+                                .atZone(ZoneId.systemDefault())
+                                .toInstant());
+        // parseTime adds a '+hh' offset to the hour, so 12:30+01 is 13:30.
+        assertThat(result)
+                .containsExactly(
+                        "1, "
+                                + (13 * 3600 + 30 * 60) * 1000
+                                + ", 2024-03-01T00:00, +12345-01-01T00:00, "
+                                + nextLocalMidnight
+                                + ", 0.00, true, 2023-11-14T22:13:20, [], 1.20");
     }
 
     private int assignDynamicBucket(FileStoreTable table, InternalRow row) {
@@ -649,7 +873,7 @@ public class JavaPyE2ETest {
         options.set(GLOBAL_INDEX_ENABLED, true);
         TableSchema tableSchema =
                 SchemaUtils.forceCommit(
-                        new SchemaManager(LocalFileIO.create(), tablePath),
+                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath),
                         new Schema(
                                 rowType.getFields(),
                                 Collections.emptyList(),
@@ -710,7 +934,7 @@ public class JavaPyE2ETest {
         options.set(GLOBAL_INDEX_ENABLED, true);
         TableSchema tableSchema =
                 SchemaUtils.forceCommit(
-                        new SchemaManager(LocalFileIO.create(), tablePath),
+                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath),
                         new Schema(
                                 rowType.getFields(),
                                 Collections.emptyList(),
@@ -808,7 +1032,7 @@ public class JavaPyE2ETest {
         options.set(GLOBAL_INDEX_ENABLED, true);
         TableSchema tableSchema =
                 SchemaUtils.forceCommit(
-                        new SchemaManager(LocalFileIO.create(), tablePath),
+                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath),
                         new Schema(
                                 rowType.getFields(),
                                 Collections.emptyList(),
@@ -877,7 +1101,7 @@ public class JavaPyE2ETest {
 
         TableSchema tableSchema =
                 SchemaUtils.forceCommit(
-                        new SchemaManager(LocalFileIO.create(), tablePath),
+                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath),
                         new Schema(
                                 rowType.getFields(),
                                 Collections.emptyList(),
@@ -944,7 +1168,7 @@ public class JavaPyE2ETest {
         options.set(BTREE_INDEX_COMPRESSION, "zstd");
         TableSchema tableSchema =
                 SchemaUtils.forceCommit(
-                        new SchemaManager(LocalFileIO.create(), tablePath),
+                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath),
                         new Schema(
                                 rowType.getFields(),
                                 Collections.emptyList(),
@@ -1010,7 +1234,7 @@ public class JavaPyE2ETest {
         options.set(GLOBAL_INDEX_ENABLED, true);
         TableSchema tableSchema =
                 SchemaUtils.forceCommit(
-                        new SchemaManager(LocalFileIO.create(), tablePath),
+                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath),
                         new Schema(
                                 rowType.getFields(),
                                 Collections.emptyList(),
@@ -1252,7 +1476,7 @@ public class JavaPyE2ETest {
         configure.accept(options);
         TableSchema tableSchema =
                 SchemaUtils.forceCommit(
-                        new SchemaManager(LocalFileIO.create(), tablePath),
+                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath),
                         new Schema(
                                 rowType.getFields(),
                                 Collections.singletonList("pt"),
@@ -1561,6 +1785,120 @@ public class JavaPyE2ETest {
         assertAdditionalMapBlobKeyTypes(table, "python");
     }
 
+    /** Java writes shared-shredding MAP columns for Python to read. */
+    @Test
+    @EnabledIfSystemProperty(named = "run.e2e.tests", matches = "true")
+    public void testJavaWriteSharedShreddingMapTable() throws Exception {
+        for (String format : Arrays.asList("parquet", "orc")) {
+            Identifier identifier = identifier("shared_shredding_map_java_test_" + format);
+            catalog.dropTable(identifier, true);
+            Schema schema =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT())
+                            .column(
+                                    "metrics",
+                                    DataTypes.MAP(DataTypes.STRING().notNull(), DataTypes.BIGINT()))
+                            .option(BUCKET.key(), "-1")
+                            .option(CoreOptions.FILE_FORMAT.key(), format)
+                            .option(CoreOptions.WRITE_ONLY.key(), "true")
+                            .option("fields.metrics.map.storage-layout", "shared-shredding")
+                            .option("fields.metrics.map.shared-shredding.max-columns", "2")
+                            .build();
+            catalog.createTable(identifier, schema, false);
+
+            Map<Object, Object> first = new LinkedHashMap<>();
+            first.put(BinaryString.fromString("hot"), 10L);
+            first.put(BinaryString.fromString("warm"), 20L);
+            first.put(BinaryString.fromString("overflow"), 30L);
+            Map<Object, Object> second = new LinkedHashMap<>();
+            second.put(BinaryString.fromString("hot"), null);
+            second.put(BinaryString.fromString("new"), 40L);
+
+            FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+            BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write = writeBuilder.newWrite();
+                    BatchTableCommit commit = writeBuilder.newCommit()) {
+                write.write(GenericRow.of(1, new GenericMap(first)));
+                write.write(GenericRow.of(2, new GenericMap(second)));
+                write.write(GenericRow.of(3, new GenericMap(Collections.emptyMap())));
+                write.write(GenericRow.of(4, null));
+                commit.commit(write.prepareCommit());
+            }
+
+            Map<Object, Object> later = new LinkedHashMap<>();
+            later.put(BinaryString.fromString("late"), 50L);
+            later.put(BinaryString.fromString("hot"), 60L);
+            table = (FileStoreTable) catalog.getTable(identifier);
+            writeBuilder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write = writeBuilder.newWrite();
+                    BatchTableCommit commit = writeBuilder.newCommit()) {
+                write.write(GenericRow.of(5, new GenericMap(later)));
+                commit.commit(write.prepareCommit());
+            }
+        }
+    }
+
+    /** Java reads shared-shredding MAP columns written by Python. */
+    @Test
+    @EnabledIfSystemProperty(named = "run.e2e.tests", matches = "true")
+    public void testJavaReadSharedShreddingMapTable() throws Exception {
+        FileStoreTable table =
+                (FileStoreTable)
+                        catalog.getTable(identifier("shared_shredding_map_python_test_parquet"));
+        Map<Integer, Map<String, Long>> rows = new HashMap<>();
+        List<Split> splits = new ArrayList<>(table.newSnapshotReader().read().dataSplits());
+        try (org.apache.paimon.reader.RecordReader<InternalRow> reader =
+                table.newRead().createReader(splits)) {
+            reader.forEachRemaining(
+                    row -> {
+                        int id = row.getInt(0);
+                        for (int column = 2; column <= 3; column++) {
+                            if (id == 3) {
+                                assertThat(row.isNullAt(column)).isTrue();
+                            } else {
+                                InternalMap required = row.getMap(column);
+                                assertThat(required.size()).isEqualTo(id == 2 ? 0 : 1);
+                                if (id != 2) {
+                                    InternalArray values = required.valueArray();
+                                    long value =
+                                            column == 2
+                                                    ? values.getLong(0)
+                                                    : values.getRow(0, 1).getLong(0);
+                                    assertThat(value).isEqualTo(id == 1 ? 1L : 2L);
+                                }
+                            }
+                        }
+                        if (row.isNullAt(1)) {
+                            rows.put(id, null);
+                            return;
+                        }
+                        InternalMap map = row.getMap(1);
+                        InternalArray keys = map.keyArray();
+                        InternalArray values = map.valueArray();
+                        Map<String, Long> converted = new LinkedHashMap<>();
+                        for (int i = 0; i < map.size(); i++) {
+                            converted.put(
+                                    keys.getString(i).toString(),
+                                    values.isNullAt(i) ? null : values.getLong(i));
+                        }
+                        rows.put(id, converted);
+                    });
+        }
+
+        assertThat(rows).containsOnlyKeys(1, 2, 3, 4);
+        assertThat(rows.get(1))
+                .containsOnlyKeys("hot", "warm", "overflow")
+                .containsEntry("hot", 10L)
+                .containsEntry("warm", 20L)
+                .containsEntry("overflow", 30L);
+        assertThat(rows.get(2))
+                .containsOnlyKeys("hot", "new")
+                .containsEntry("hot", null)
+                .containsEntry("new", 40L);
+        assertThat(rows.get(3)).isEmpty();
+        assertThat(rows.get(4)).isNull();
+    }
+
     private Map<Integer, Map<Integer, byte[]>> readMapBlobRows(FileStoreTable table)
             throws Exception {
         Map<Integer, Map<Integer, byte[]>> rows = new HashMap<>();
@@ -1695,6 +2033,28 @@ public class JavaPyE2ETest {
                             3,
                             BinaryString.fromString("Carol"),
                             GenericVariant.fromJson("[1,2,3]")));
+
+            // Scalar DATE/TIMESTAMP/TIMESTAMP_NTZ/UUID values for cross-language compatibility.
+            GenericVariantBuilder b = new GenericVariantBuilder(false);
+            b.appendDate((int) LocalDate.of(2024, 1, 15).toEpochDay());
+            GenericVariant v = b.result();
+            write.write(GenericRow.of(4, BinaryString.fromString("Dave"), v));
+
+            b = new GenericVariantBuilder(false);
+            b.appendTimestampNtz(
+                    toEpochMicros(LocalDateTime.of(2024, 1, 15, 12, 30, 45, 123456000)));
+            v = b.result();
+            write.write(GenericRow.of(5, BinaryString.fromString("Eve"), v));
+
+            b = new GenericVariantBuilder(false);
+            b.appendTimestamp(toEpochMicros(Instant.parse("2024-01-15T12:30:45.123456Z")));
+            v = b.result();
+            write.write(GenericRow.of(6, BinaryString.fromString("Frank"), v));
+
+            b = new GenericVariantBuilder(false);
+            b.appendUuid(UUID.fromString("12345678-1234-5678-1234-567812345678"));
+            v = b.result();
+            write.write(GenericRow.of(7, BinaryString.fromString("Grace"), v));
             commit.commit(write.prepareCommit());
         }
 
@@ -1704,7 +2064,7 @@ public class JavaPyE2ETest {
         TableRead read = readTable.newRead();
         List<String> res =
                 getResult(read, splits, row -> internalRowToString(row, readTable.rowType()));
-        assertThat(res).hasSize(3);
+        assertThat(res).hasSize(7);
         LOG.info("testJavaWriteVariantTable: wrote and read back {} VARIANT rows", res.size());
 
         // Also write a shredded VARIANT table for Python to read (variant_shredded_test).
@@ -1775,7 +2135,7 @@ public class JavaPyE2ETest {
         TableRead read = table.newRead();
         List<String> res =
                 getResult(read, splits, row -> internalRowToString(row, table.rowType()));
-        assertThat(res).hasSize(4);
+        assertThat(res).hasSize(7);
 
         // Verify the VARIANT column is present in the schema
         assertThat(table.rowType().getFieldNames()).contains("payload");
@@ -1794,8 +2154,29 @@ public class JavaPyE2ETest {
                             assertThat(row.isNullAt(2)).isTrue();
                         } else {
                             assertThat(row.isNullAt(2)).isFalse();
-                            org.apache.paimon.data.variant.Variant v = row.getVariant(2);
+                            GenericVariant v = (GenericVariant) row.getVariant(2);
                             assertThat(v).isNotNull();
+                            if (id == 5) {
+                                // DATE '2024-01-15'
+                                assertThat(v.getType()).isEqualTo(Type.DATE);
+                                assertThat(v.getLong())
+                                        .isEqualTo(LocalDate.of(2024, 1, 15).toEpochDay());
+                            } else if (id == 6) {
+                                // TIMESTAMP_NTZ '2024-01-15 12:30:45.123456'
+                                assertThat(v.getType()).isEqualTo(Type.TIMESTAMP_NTZ);
+                                long expectedMicros =
+                                        toEpochMicros(
+                                                LocalDateTime.of(
+                                                        2024, 1, 15, 12, 30, 45, 123456000));
+                                assertThat(v.getLong()).isEqualTo(expectedMicros);
+                            } else if (id == 7) {
+                                // UUID '12345678-1234-5678-1234-567812345678'
+                                assertThat(v.getType()).isEqualTo(Type.UUID);
+                                assertThat(v.getUuid())
+                                        .isEqualTo(
+                                                UUID.fromString(
+                                                        "12345678-1234-5678-1234-567812345678"));
+                            }
                         }
                     });
         }
@@ -1841,6 +2222,15 @@ public class JavaPyE2ETest {
         LOG.info(
                 "testJavaReadVariantTable: Java read {} shredded VARIANT rows written by Python",
                 shreddedRes.size());
+    }
+
+    private static long toEpochMicros(LocalDateTime dateTime) {
+        return dateTime.toInstant(ZoneOffset.UTC).getEpochSecond() * 1_000_000L
+                + dateTime.getNano() / 1000L;
+    }
+
+    private static long toEpochMicros(Instant instant) {
+        return instant.getEpochSecond() * 1_000_000L + instant.getNano() / 1000L;
     }
 
     /** Step 1: Write 5 base files for compact conflict test. */
@@ -2133,7 +2523,8 @@ public class JavaPyE2ETest {
     private List<CommitMessage> buildSortedIndex(
             FileStoreTable table, String indexType, String indexFieldName) throws Exception {
         SortedGlobalIndexScanner scanner =
-                new SortedGlobalIndexScanner(table, indexType).withIndexField(indexFieldName);
+                new SortedGlobalIndexScanner(table, indexType)
+                        .withIndexFields(Collections.singletonList(indexFieldName));
         ScanResult<DataSplit> scanResult =
                 scanner.scan()
                         .orElseThrow(

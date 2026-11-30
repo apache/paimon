@@ -18,18 +18,22 @@
 
 package org.apache.paimon.table;
 
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.sink.FixedBucketRowKeyExtractor;
 import org.apache.paimon.table.sink.FixedBucketWriteSelector;
+import org.apache.paimon.table.sink.KeyAndBucketExtractor;
 import org.apache.paimon.table.sink.PartitionBucketMapping;
 import org.apache.paimon.table.sink.RowKeyExtractor;
 import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.table.sink.WriteSelector;
+import org.apache.paimon.types.RowType;
 
 import javax.annotation.Nullable;
 
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
 
 /**
  * A table wrapper for overwrite operations which routes rows using the target schema bucket count.
@@ -63,13 +67,22 @@ public class OverwriteFileStoreTable extends DelegatedFileStoreTable {
 
     @Override
     public TableWriteImpl<?> newWrite(String commitUser, @Nullable Integer writeId) {
-        return wrapped().newWrite(commitUser, writeId, createRowKeyExtractor());
+        return wrapped()
+                .newWrite(
+                        commitUser,
+                        writeId,
+                        writeType ->
+                                new FixedBucketRowKeyExtractor(
+                                        schema().copy(writeType.getFields()),
+                                        targetBucketMapping()));
     }
 
     @Override
     public TableWriteImpl<?> newWrite(
-            String commitUser, @Nullable Integer writeId, RowKeyExtractor rowKeyExtractor) {
-        return wrapped().newWrite(commitUser, writeId, rowKeyExtractor);
+            String commitUser,
+            @Nullable Integer writeId,
+            Function<RowType, KeyAndBucketExtractor<InternalRow>> keyAndBucketExtractorFactory) {
+        return wrapped().newWrite(commitUser, writeId, keyAndBucketExtractorFactory);
     }
 
     @Override
@@ -80,6 +93,11 @@ public class OverwriteFileStoreTable extends DelegatedFileStoreTable {
     @Override
     public FileStoreTable copy(TableSchema newTableSchema) {
         return new OverwriteFileStoreTable(wrapped().copy(newTableSchema));
+    }
+
+    @Override
+    public FileStoreTable copyWithoutQueryAuth() {
+        return new OverwriteFileStoreTable(wrapped().copyWithoutQueryAuth());
     }
 
     @Override

@@ -42,4 +42,13 @@ public interface CommitMessage extends Serializable {
     /** Total number of buckets in this partition. */
     @Nullable
     Integer totalBuckets();
+
+    /**
+     * Writer's base snapshot, or the operation's read snapshot for a Data Evolution row-id conflict
+     * check.
+     */
+    @Nullable
+    default Long checkFromSnapshot() {
+        return null;
+    }
 }

@@ -64,6 +64,7 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
     private final MergeEngine mergeEngine;
     private final ChangelogProducer changelogProducer;
     private final boolean fileIndexReadEnabled;
+    private final boolean fileIndexReadIgnoreUnknownType;
 
     private Predicate keyFilter;
     private Predicate valueFilter;
@@ -90,14 +91,17 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
             boolean deletionVectorsEnabled,
             MergeEngine mergeEngine,
             ChangelogProducer changelogProducer,
-            boolean fileIndexReadEnabled) {
+            boolean fileIndexReadEnabled,
+            boolean fileIndexReadIgnoreUnknownType,
+            String tableName) {
         super(
                 manifestsReader,
                 snapshotManager,
                 schemaManager,
                 schema,
                 manifestFileFactory,
-                scanManifestParallelism);
+                scanManifestParallelism,
+                tableName);
         this.bucketSelectConverter = bucketSelectConverter;
         // NOTE: don't add key prefix to field names because fieldKeyStatsConverters is used for
         // filter conversion
@@ -112,6 +116,7 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
         this.mergeEngine = mergeEngine;
         this.changelogProducer = changelogProducer;
         this.fileIndexReadEnabled = fileIndexReadEnabled;
+        this.fileIndexReadIgnoreUnknownType = fileIndexReadIgnoreUnknownType;
     }
 
     public KeyValueFileStoreScan withKeyFilter(Predicate predicate) {
@@ -186,7 +191,7 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
                             id ->
                                     fieldValueStatsConverters.tryDevolveFilter(
                                             entry.file().schemaId(), valueFilter));
-            return predicate.evaluate(dataPredicate).remain();
+            return predicate.evaluate(dataPredicate, fileIndexReadIgnoreUnknownType).remain();
         } catch (IOException e) {
             throw new RuntimeException("Exception happens while checking fileIndex predicate.", e);
         }

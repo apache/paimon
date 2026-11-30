@@ -37,12 +37,15 @@ import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ManifestList;
 import org.apache.paimon.mergetree.compact.DeduplicateMergeFunction;
 import org.apache.paimon.options.ExpireConfig;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.StatsFileHandler;
 import org.apache.paimon.table.ExpireSnapshots;
 import org.apache.paimon.table.ExpireSnapshotsImpl;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.ChangelogManager;
 import org.apache.paimon.utils.FileStorePathFactory;
@@ -55,6 +58,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+
+import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -70,6 +75,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.apache.paimon.CoreOptions.SNAPSHOT_CLEAN_EMPTY_DIRECTORIES;
 import static org.apache.paimon.operation.FileStoreTestUtils.assertNFilesExists;
@@ -386,9 +392,14 @@ public class FileDeletionTest {
         assertPathExists(fileIO, pathFactory.toManifestListPath(tag1.deltaManifestList()));
     }
 
-    @Test
-    public void testDeleteTagWithSnapshot() throws Exception {
-        TestFileStore store = createStore(TestKeyValueGenerator.GeneratorMode.NON_PARTITIONED, 3);
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testDeleteTagWithSnapshot(boolean deleteAllTags) throws Exception {
+        TestFileStore store =
+                createStore(
+                        TestKeyValueGenerator.GeneratorMode.NON_PARTITIONED,
+                        3,
+                        CoreOptions.ChangelogProducer.NONE);
         tagManager = new TagManager(fileIO, store.options().path());
         SnapshotManager snapshotManager = store.snapshotManager();
         TestKeyValueGenerator gen =
@@ -414,14 +425,14 @@ public class FileDeletionTest {
         ManifestList manifestList = store.manifestListFactory().create();
         Snapshot snapshot1 = snapshotManager.snapshot(1);
         List<ManifestFileMeta> snapshot1Data = manifestList.readDataManifests(snapshot1);
-        Snapshot snapshot3 = snapshotManager.snapshot(3);
-        List<ManifestFileMeta> snapshot3Data = manifestList.readDataManifests(snapshot3);
-
         List<String> manifestLists =
                 Arrays.asList(snapshot1.baseManifestList(), snapshot1.deltaManifestList());
 
         // create tag1
         createTag(snapshot1, "tag1", store.options().tagDefaultTimeRetained());
+        if (deleteAllTags) {
+            createTag(snapshot1, "tag1-copy", store.options().tagDefaultTimeRetained());
+        }
 
         // expire snapshot 1, 2
         store.newExpire(1, 1, Long.MAX_VALUE).expire();
@@ -438,25 +449,71 @@ public class FileDeletionTest {
             assertPathExists(fileIO, pathFactory.toManifestListPath(manifestListName));
         }
 
-        tagManager.deleteTag(
-                "tag1", store.newTagDeletion(), snapshotManager, Collections.emptyList());
+        Set<java.nio.file.Path> retainedFiles = tableFiles();
+        retainedFiles.remove(Paths.get(tagManager.tagPath("tag1").toString()));
+        if (deleteAllTags) {
+            retainedFiles.remove(Paths.get(tagManager.tagPath("tag1-copy").toString()));
+            tagManager.deleteAllTagsOfOneSnapshot(Arrays.asList("tag1", "tag1-copy"));
+            assertThat(tagManager.tagExists("tag1-copy")).isFalse();
+        } else {
+            tagManager.deleteTag("tag1", Collections.emptyList());
+        }
+        assertThat(tagManager.tagExists("tag1")).isFalse();
+        assertThat(tableFiles()).containsExactlyInAnyOrderElementsOf(retainedFiles);
 
         // check data files
-        assertPathNotExists(fileIO, pathFactory.bucketPath(partition, 0));
+        assertPathExists(fileIO, pathFactory.bucketPath(partition, 0));
         assertPathExists(fileIO, pathFactory.bucketPath(partition, 1));
         assertPathExists(fileIO, pathFactory.bucketPath(partition, 2));
 
         // check manifests
         for (ManifestFileMeta manifestFileMeta : snapshot1Data) {
             Path path = pathFactory.toManifestFilePath(manifestFileMeta.fileName());
-            if (snapshot3Data.contains(manifestFileMeta)) {
-                assertPathExists(fileIO, path);
-            } else {
-                assertPathNotExists(fileIO, path);
-            }
+            assertPathExists(fileIO, path);
         }
         for (String manifestListName : manifestLists) {
+            assertPathExists(fileIO, pathFactory.toManifestListPath(manifestListName));
+        }
+
+        FileStoreTable table = FileStoreTableFactory.create(fileIO, store.options().path());
+        assertThat(new LocalOrphanFilesClean(table).clean().getDeletedFilesPath()).isEmpty();
+        assertThat(tableFiles()).containsExactlyInAnyOrderElementsOf(retainedFiles);
+        List<Path> orphanDataFiles =
+                Arrays.stream(fileIO.listStatus(pathFactory.bucketPath(partition, 0)))
+                        .map(status -> status.getPath())
+                        .filter(path -> path.getName().startsWith("data-"))
+                        .collect(Collectors.toList());
+        assertThat(orphanDataFiles).isNotEmpty();
+
+        // Remove obsolete entries from the retained manifests so the old data is unreferenced.
+        try (FileStoreCommitImpl commit = store.newCommit()) {
+            commit.compactManifest();
+        }
+        store.newExpire(1, 1, Long.MAX_VALUE).expire();
+        for (Path path : orphanDataFiles) {
+            assertPathExists(fileIO, path);
+        }
+
+        List<Path> deleted =
+                new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000)
+                        .clean()
+                        .getDeletedFilesPath();
+        assertThat(deleted).containsAll(orphanDataFiles);
+        assertThat(deleted.stream().map(path -> path.toUri().getPath()))
+                .contains(
+                        pathFactory
+                                .toManifestListPath(snapshot1.deltaManifestList())
+                                .toUri()
+                                .getPath());
+        assertPathNotExists(fileIO, pathFactory.bucketPath(partition, 0));
+        assertPathExists(fileIO, pathFactory.bucketPath(partition, 1));
+        assertPathExists(fileIO, pathFactory.bucketPath(partition, 2));
+        for (String manifestListName : manifestLists) {
             assertPathNotExists(fileIO, pathFactory.toManifestListPath(manifestListName));
+        }
+        for (ManifestFileMeta meta :
+                manifestList.readDataManifests(snapshotManager.latestSnapshot())) {
+            assertPathExists(fileIO, pathFactory.toManifestFilePath(meta.fileName()));
         }
     }
 
@@ -515,29 +572,21 @@ public class FileDeletionTest {
             assertPathExists(fileIO, pathFactory.toManifestListPath(manifestListName));
         }
 
-        tagManager.deleteTag(
-                "tag2", store.newTagDeletion(), snapshotManager, Collections.emptyList());
+        tagManager.deleteTag("tag2", Collections.emptyList());
+        assertThat(tagManager.tagExists("tag2")).isFalse();
 
         // check data files
         assertPathExists(fileIO, pathFactory.bucketPath(partition, 0));
-        assertPathNotExists(fileIO, pathFactory.bucketPath(partition, 1));
+        assertPathExists(fileIO, pathFactory.bucketPath(partition, 1));
 
         // check manifests
-        Snapshot tag1 = tagManager.getOrThrow("tag1");
-        Snapshot tag3 = tagManager.getOrThrow("tag3");
-        List<ManifestFileMeta> existing = manifestList.readDataManifests(tag1);
-        existing.addAll(manifestList.readDataManifests(tag3));
         for (ManifestFileMeta manifestFileMeta : snapshot2Data) {
             Path path = pathFactory.toManifestFilePath(manifestFileMeta.fileName());
-            if (existing.contains(manifestFileMeta)) {
-                assertPathExists(fileIO, path);
-            } else {
-                assertPathNotExists(fileIO, path);
-            }
+            assertPathExists(fileIO, path);
         }
 
         for (String manifestListName : manifestLists) {
-            assertPathNotExists(fileIO, pathFactory.toManifestListPath(manifestListName));
+            assertPathExists(fileIO, pathFactory.toManifestListPath(manifestListName));
         }
     }
 
@@ -680,7 +729,11 @@ public class FileDeletionTest {
         // result: exist A & B (because of tag2)
         ExpireSnapshots expireSnapshots =
                 new ExpireSnapshotsImpl(
-                        snapshotManager, changelogManager, store.newSnapshotDeletion(), tagManager);
+                        snapshotManager,
+                        changelogManager,
+                        store.newSnapshotDeletion(),
+                        tagManager,
+                        store.options().scanManifestParallelism());
         expireSnapshots
                 .config(
                         ExpireConfig.builder()
@@ -689,8 +742,7 @@ public class FileDeletionTest {
                                 .snapshotTimeRetain(Duration.ofMillis(Long.MAX_VALUE))
                                 .build())
                 .expire();
-        tagManager.deleteTag(
-                "tag1", store.newTagDeletion(), snapshotManager, Collections.emptyList());
+        tagManager.deleteTag("tag1", Collections.emptyList());
         expireSnapshots
                 .config(
                         ExpireConfig.builder()
@@ -748,11 +800,16 @@ public class FileDeletionTest {
                         store.newStatsFileHandler(),
                         store.options().changelogProducer() != CoreOptions.ChangelogProducer.NONE,
                         store.options().cleanEmptyDirectories(),
-                        store.options().fileOperationThreadNum());
+                        store.options().fileOperationThreadNum(),
+                        store.options().scanManifestParallelism());
 
         ExpireSnapshots expireSnapshots =
                 new ExpireSnapshotsImpl(
-                        snapshotManager, changelogManager, snapshotDeletion, tagManager);
+                        snapshotManager,
+                        changelogManager,
+                        snapshotDeletion,
+                        tagManager,
+                        store.options().scanManifestParallelism());
         snapshotDeletion.readMergedDataFilesThrowException = true;
         expireSnapshots
                 .config(
@@ -813,10 +870,15 @@ public class FileDeletionTest {
                         store.newStatsFileHandler(),
                         store.options().changelogProducer() != CoreOptions.ChangelogProducer.NONE,
                         store.options().cleanEmptyDirectories(),
-                        store.options().fileOperationThreadNum());
+                        store.options().fileOperationThreadNum(),
+                        store.options().scanManifestParallelism());
         ExpireSnapshots expireSnapshots =
                 new ExpireSnapshotsImpl(
-                        snapshotManager, changelogManager, snapshotDeletion, tagManager);
+                        snapshotManager,
+                        changelogManager,
+                        snapshotDeletion,
+                        tagManager,
+                        store.options().scanManifestParallelism());
         snapshotDeletion.manifestSkippingSetThrowException = true;
         expireSnapshots
                 .config(
@@ -834,17 +896,27 @@ public class FileDeletionTest {
         return createStore(mode, 2);
     }
 
+    private Set<java.nio.file.Path> tableFiles() throws IOException {
+        try (Stream<java.nio.file.Path> files = Files.walk(tempDir)) {
+            return files.filter(Files::isRegularFile).collect(Collectors.toSet());
+        }
+    }
+
     private TestFileStore createStore(TestKeyValueGenerator.GeneratorMode mode, int buckets)
             throws Exception {
-        ThreadLocalRandom random = ThreadLocalRandom.current();
+        return createStore(
+                mode,
+                buckets,
+                ThreadLocalRandom.current().nextBoolean()
+                        ? CoreOptions.ChangelogProducer.INPUT
+                        : CoreOptions.ChangelogProducer.NONE);
+    }
 
-        CoreOptions.ChangelogProducer changelogProducer;
-        if (random.nextBoolean()) {
-            changelogProducer = CoreOptions.ChangelogProducer.INPUT;
-        } else {
-            changelogProducer = CoreOptions.ChangelogProducer.NONE;
-        }
-
+    private TestFileStore createStore(
+            TestKeyValueGenerator.GeneratorMode mode,
+            int buckets,
+            CoreOptions.ChangelogProducer changelogProducer)
+            throws Exception {
         RowType rowType, partitionType;
         switch (mode) {
             case NON_PARTITIONED:
@@ -863,7 +935,7 @@ public class FileDeletionTest {
                 throw new UnsupportedOperationException("Unsupported generator mode: " + mode);
         }
 
-        SchemaManager schemaManager = new SchemaManager(fileIO, new Path(root));
+        SchemaManager schemaManager = new FileSystemSchemaManager(fileIO, new Path(root));
 
         TableSchema tableSchema =
                 schemaManager.createTable(
@@ -901,7 +973,8 @@ public class FileDeletionTest {
     }
 
     // clean given bucket and generate a new snapshot
-    private void cleanBucket(TestFileStore store, BinaryRow partition, int bucket) {
+    private void cleanBucket(TestFileStore store, BinaryRow partition, int bucket)
+            throws Exception {
         // manually make delete ManifestEntry
         List<ManifestEntry> bucketEntries =
                 store.newScan().withPartitionBucket(partition, bucket).plan().files();
@@ -952,7 +1025,8 @@ public class FileDeletionTest {
                 StatsFileHandler statsFileHandler,
                 boolean produceChangelog,
                 boolean cleanEmptyDirectories,
-                int deleteFileThreadNum) {
+                int deleteFileThreadNum,
+                @Nullable Integer scanManifestParallelism) {
             super(
                     fileIO,
                     pathFactory,
@@ -962,7 +1036,8 @@ public class FileDeletionTest {
                     statsFileHandler,
                     produceChangelog,
                     cleanEmptyDirectories,
-                    deleteFileThreadNum);
+                    deleteFileThreadNum,
+                    scanManifestParallelism);
         }
 
         @Override

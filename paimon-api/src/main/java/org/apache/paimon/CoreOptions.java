@@ -30,6 +30,7 @@ import org.apache.paimon.options.ConfigOptions;
 import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.options.VectorIndexOptions;
 import org.apache.paimon.options.description.DescribedEnum;
 import org.apache.paimon.options.description.Description;
 import org.apache.paimon.options.description.InlineElement;
@@ -38,8 +39,11 @@ import org.apache.paimon.utils.MathUtils;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.StringUtils;
 
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.JsonNode;
+
 import javax.annotation.Nullable;
 
+import java.io.IOException;
 import java.io.Serializable;
 import java.lang.reflect.Field;
 import java.time.Duration;
@@ -49,13 +53,14 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -94,6 +99,8 @@ public class CoreOptions implements Serializable {
     public static final String LIST_AGG_DELIMITER = "list-agg-delimiter";
 
     public static final String MERGE_MAP_TS_FIELD = "ts-field";
+
+    public static final String MERGE_MAP_OVERWRITE_ON_EQUAL_TS = "overwrite-on-equal-ts";
 
     public static final String MAP_STORAGE_LAYOUT = "map.storage-layout";
 
@@ -161,6 +168,17 @@ public class CoreOptions implements Serializable {
                     .enumType(BucketFunctionType.class)
                     .defaultValue(BucketFunctionType.DEFAULT)
                     .withDescription("The bucket function for paimon bucket.");
+
+    @Immutable
+    public static final ConfigOption<String> BUCKET_FUNCTION_PROVIDER =
+            key("bucket-function.provider")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Optional identifier of a BucketFunctionFactory discovered from the "
+                                    + "classpath. When configured, the provider is used by both "
+                                    + "writers and bucket predicate pruning and takes precedence "
+                                    + "over bucket-function.type.");
 
     /** Paimon bucket function type. */
     public enum BucketFunctionType implements DescribedEnum {
@@ -266,6 +284,18 @@ public class CoreOptions implements Serializable {
     @ExcludeFromDocumentation("Avoid using deprecated options")
     public static final ConfigOption<String> BRANCH =
             key("branch").stringType().defaultValue("main").withDescription("Specify branch name.");
+
+    public static final ConfigOption<Boolean> LAKE_STREAM_ENABLED =
+            key("lakestream.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to enable lake-stream mode. When enabled, regular writes are "
+                                    + "routed to the Lakestream Store. The Lakestream Store's tiering "
+                                    + "service asynchronously writes data to Paimon. Reads from the "
+                                    + "original table name access only Paimon, while reads from the "
+                                    + "'$rt'-suffixed table name combine Paimon and Lakestream Store "
+                                    + "data.");
 
     public static final ConfigOption<Boolean> CHAIN_TABLE_ENABLED =
             key("chain-table.enabled")
@@ -425,13 +455,32 @@ public class CoreOptions implements Serializable {
                     .memoryType()
                     .noDefaultValue()
                     .withDescription(
-                            "File block size of format, default value of orc stripe is 64 MB, and parquet row group is 128 MB.");
+                            "File block size of format, default value of orc stripe is 64 MB, parquet row group is 128 MB, "
+                                    + "and avro block is 64 KB.");
 
     public static final ConfigOption<MemorySize> FILE_INDEX_IN_MANIFEST_THRESHOLD =
             key("file-index.in-manifest-threshold")
                     .memoryType()
                     .defaultValue(MemorySize.parse("500 B"))
-                    .withDescription("The threshold to store file index bytes in manifest.");
+                    .withDescription(
+                            "The threshold to store file index bytes in manifest. Valid range: 0 to 2,147,483,647 bytes.");
+
+    public static final ConfigOption<Integer> FILE_INDEX_FORMAT_VERSION =
+            key("file-index.format.version")
+                    .intType()
+                    .defaultValue(1)
+                    .withDescription(
+                            "File index container version to write (1 or 2). Version 2 supports 64-bit payload positions and lengths.");
+
+    public static final ConfigOption<Boolean> FILE_INDEX_READ_IGNORE_UNKNOWN_TYPE =
+            key("file-index.read.ignore-unknown-type")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to ignore unregistered file index types when reading. "
+                                    + "If true, skip these indexes with a warning and retain all rows "
+                                    + "for them. Other indexes can still filter rows. "
+                                    + "If false, fail when reading an unregistered non-empty index.");
 
     public static final ConfigOption<Boolean> FILE_INDEX_READ_ENABLED =
             key("file-index.read.enabled")
@@ -521,12 +570,28 @@ public class CoreOptions implements Serializable {
                     .defaultValue(MemorySize.ofMebiBytes(8))
                     .withDescription("Suggested file size of a manifest file.");
 
+    public static final ConfigOption<Boolean> MANIFEST_SIDECAR_ENABLED =
+            key("manifest.sidecar.enabled")
+                    .booleanType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Whether to enable manifest sidecars with independent partition, row-id and bucket coverage. Defaults to manifest-sort.enabled when unset.");
+
     public static final ConfigOption<MemorySize> MANIFEST_FULL_COMPACTION_FILE_SIZE =
             key("manifest.full-compaction-threshold-size")
                     .memoryType()
                     .defaultValue(MemorySize.ofMebiBytes(16))
                     .withDescription(
                             "The size threshold for triggering full compaction of manifest.");
+
+    public static final ConfigOption<Boolean> MANIFEST_MERGE_SKIP_ON_WRITE_ONLY =
+            key("manifest.merge.skip-on-write-only")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to skip automatic manifest merging during commit when write-only is true."
+                                    + " This also skips automatic manifest sort rewrite."
+                                    + " Explicit manifest compaction is not affected.");
 
     public static final ConfigOption<Integer> MANIFEST_MERGE_MIN_COUNT =
             key("manifest.merge-min-count")
@@ -558,7 +623,12 @@ public class CoreOptions implements Serializable {
                     .defaultValue(false)
                     .withDescription(
                             Description.builder()
-                                    .text("Whether to invoke manifest sort rewrite during commit.")
+                                    .text(
+                                            "Whether to invoke manifest sort rewrite during commit."
+                                                    + " Non-partitioned tables can sort by bucket"
+                                                    + " with fixed or postponed buckets, or by RowID"
+                                                    + " for data evolution tables when all input"
+                                                    + " manifests contain RowID ranges.")
                                     .linebreak()
                                     .text(
                                             "Note: enabling this changes the semantics of '"
@@ -577,7 +647,9 @@ public class CoreOptions implements Serializable {
                     .noDefaultValue()
                     .withDescription(
                             "Partition field name to sort manifest entries by. Validated by"
-                                    + " schema validation, if not configured, defaults to the first partition field.");
+                                    + " schema validation; must be unset for non-partitioned tables."
+                                    + " If not configured, defaults to the first partition field,"
+                                    + " or all partition fields for data evolution RowID sorting.");
 
     public static final ConfigOption<MemorySize> MANIFEST_SORT_MAX_REWRITE_SIZE =
             key("manifest-sort.max-rewrite-size")
@@ -588,6 +660,15 @@ public class CoreOptions implements Serializable {
                                     + " sort rewrite pass. Sections exceeding this limit are"
                                     + " skipped. Set to a larger value to allow more aggressive"
                                     + " sort rewriting. The cap only limits the sorted rewrite portion and full/minor cleanup may still happen beyond it.");
+
+    public static final ConfigOption<Boolean> MANIFEST_MERGE_OPTIMIZE_ENABLED =
+            key("manifest.merge-optimize.enabled")
+                    .booleanType()
+                    .defaultValue(true)
+                    .withDescription(
+                            "Whether to enable block-aware ordinary manifest merging. When"
+                                    + " disabled, ordinary manifest compaction uses the legacy"
+                                    + " full-entry merger.");
 
     public static final ConfigOption<String> PARTITION_DEFAULT_NAME =
             key("partition.default-name")
@@ -761,7 +842,8 @@ public class CoreOptions implements Serializable {
                     .withFallbackKeys("write.compaction-skip")
                     .withDescription(
                             "If set to true, compactions and snapshot expiration will be skipped. "
-                                    + "This option is used along with dedicated compact jobs.");
+                                    + "This option is used along with dedicated compact jobs. "
+                                    + "Automatic manifest merging is also skipped when manifest.merge.skip-on-write-only is true.");
 
     public static final ConfigOption<MemorySize> SOURCE_SPLIT_TARGET_SIZE =
             key("source.split.target-size")
@@ -855,7 +937,8 @@ public class CoreOptions implements Serializable {
                                     + "Enforced at bundle granularity, so a bundled write may exceed it "
                                     + "by up to one bundle. Only constrains files at write time: "
                                     + "compaction is size-based and may merge into larger files, and "
-                                    + "data-evolution compaction still produces a single file. Bounds "
+                                    + "data-evolution compaction produces a single file unless "
+                                    + "data-evolution.compaction.split-large-files is enabled. Bounds "
                                     + "per-file rows for wide columns to avoid data-evolution OOM. "
                                     + "PyPaimon supports this for data-evolution append tables; its "
                                     + "primary-key, blob and vector writers still fail fast when it "
@@ -937,11 +1020,38 @@ public class CoreOptions implements Serializable {
                             "Specify how to initialize the next sequence number for primary key "
                                     + "table writers.");
 
+    public static final ConfigOption<Boolean> REST_COMMIT_LOCK_ENABLED =
+            key("rest.commit.lock-enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Enable the REST catalog's server-side table commit lease capability. "
+                                    + "Writers acquire a lease only when rest.commit.retry-acquire-lock is enabled.");
+
+    public static final ConfigOption<Boolean> REST_COMMIT_RETRY_ACQUIRE_LOCK =
+            key("rest.commit.retry-acquire-lock")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether this writer acquires a REST commit lease when retrying a conflicting publication. "
+                                    + "The first attempt is optimistic for retryable operations. Rollback as latest and "
+                                    + "manifest repair acquire the lease before preparing their single attempt. Can be set dynamically for a writer and requires "
+                                    + "rest.commit.lock-enabled on the server-side table.");
+
     public static final ConfigOption<Duration> COMMIT_TIMEOUT =
             key("commit.timeout")
                     .durationType()
                     .noDefaultValue()
                     .withDescription("Timeout duration of retry when commit failed.");
+
+    public static final ConfigOption<Boolean> COMMIT_AUTO_ROLLBACK_ENABLED =
+            key("commit.auto-rollback.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Allow Java writers to roll back compaction on write conflicts. "
+                                    + "May delete snapshots and tags. Does not affect explicit rollback "
+                                    + "or Python writers.");
 
     public static final ConfigOption<Integer> COMMIT_MAX_RETRIES =
             key("commit.max-retries")
@@ -967,7 +1077,10 @@ public class CoreOptions implements Serializable {
                     .defaultValue(200)
                     .withDescription(
                             "The size amplification is defined as the amount (in percentage) of additional storage "
-                                    + "needed to store a single byte of data in the merge tree for changelog mode table.");
+                                    + "needed to store a single byte of data in the merge tree for changelog mode table. "
+                                    + "For incremental data-evolution compaction, this limits fully superseded "
+                                    + "file bytes relative to files still supplying current columns. "
+                                    + "Files with row-level fallbacks count as live.");
 
     public static final ConfigOption<Boolean> COMPACTION_FORCE_UP_LEVEL_0 =
             key("compaction.force-up-level-0")
@@ -983,7 +1096,8 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "Percentage flexibility while comparing sorted run size for changelog mode table. If the candidate sorted run(s) "
                                     + "size is 1% smaller than the next sorted run's size, then include next sorted run "
-                                    + "into this candidate set.");
+                                    + "into this candidate set. Also applies to newest-first column-file "
+                                    + "version selection in incremental data-evolution compaction.");
 
     public static final ConfigOption<Integer> COMPACT_OFFPEAK_START_HOUR =
             key("compaction.offpeak.start.hour")
@@ -1074,6 +1188,24 @@ public class CoreOptions implements Serializable {
                                     + "This changelog file keeps the details of data changes, "
                                     + "it can be read directly during stream reads. This can be applied to tables with primary keys. ");
 
+    public static final ConfigOption<Boolean> CHANGELOG_PRODUCER_IGNORE_UPDATE_BEFORE =
+            key("changelog-producer.ignore-update-before")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to ignore update-before records in the changelog. "
+                                    + "When set to true, UPDATE_BEFORE (-U) records will not be written to changelog files. "
+                                    + "This configuration is only valid for the changelog-producer is lookup or full-compaction.");
+
+    public static final ConfigOption<Boolean> CHANGELOG_PRODUCER_IGNORE_DELETE =
+            key("changelog-producer.ignore-delete")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to ignore delete records in the changelog. "
+                                    + "When set to true, DELETE (-D) records will not be written to changelog files. "
+                                    + "This configuration is only valid for the changelog-producer is lookup or full-compaction.");
+
     public static final ConfigOption<Boolean> CHANGELOG_PRODUCER_ROW_DEDUPLICATE =
             key("changelog-producer.row-deduplicate")
                     .booleanType()
@@ -1144,7 +1276,11 @@ public class CoreOptions implements Serializable {
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Whether to remove the whole row in aggregation engine when -D records are received.");
+                            "Whether to remove the whole row in aggregation engine when -D records are received. "
+                                    + "Records after a -D start a new aggregate only if the -D is merged together "
+                                    + "with the older records of the same key. If the -D and later records are "
+                                    + "merged without them first, for example when written in the same commit, "
+                                    + "the older aggregate is kept.");
 
     @Immutable
     public static final ConfigOption<Boolean> PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE =
@@ -1367,6 +1503,17 @@ public class CoreOptions implements Serializable {
                     .intType()
                     .defaultValue(100)
                     .withDescription("The default deleted num of partition expiration.");
+
+    public static final ConfigOption<Boolean> PARTITION_EXPIRATION_RETAIN_LATEST =
+            key("partition.expiration-retain-latest")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to retain the latest partition when all partitions are expired. "
+                                    + "The latest partition is determined by the parsed partition time for values-time "
+                                    + "or the last file creation time for update-time. Retains one partition for the whole table. "
+                                    + "Supported by the built-in expiration strategies on normal tables. "
+                                    + "Explicit partition deletion and truncation are not affected.");
 
     public static final ConfigOption<Integer> PARTITION_EXPIRATION_BATCH_SIZE =
             key("partition.expiration-batch-size")
@@ -1627,6 +1774,20 @@ public class CoreOptions implements Serializable {
                             "Only used to force TableScan to construct suitable 'StartingUpScanner' and 'FollowUpScanner' "
                                     + "dedicated internal streaming scan.");
 
+    public static final ConfigOption<CompactionInitialScanMode>
+            CONTINUOUS_COMPACTION_INITIAL_SCAN_MODE =
+                    key("continuous-compaction.initial-scan-mode")
+                            .enumType(CompactionInitialScanMode.class)
+                            .defaultValue(CompactionInitialScanMode.EARLIEST)
+                            .withDescription(
+                                    "Initial snapshot mode for dedicated streaming compaction. "
+                                            + "When set to 'earliest' (the default), compaction starts from the earliest available snapshot "
+                                            + "if no COMPACT snapshot exists; when a COMPACT snapshot exists, compaction always resumes from the snapshot after it. "
+                                            + "When set to 'latest', the latest snapshot is read in ALL mode "
+                                            + "as the initial baseline and subsequent scans start from the next snapshot. "
+                                            + "The 'latest' mode skips historical snapshot changes and should only be used when historical "
+                                            + "changelog replay is not required.");
+
     @ExcludeFromDocumentation("Internal use only")
     public static final ConfigOption<BatchScanMode> BATCH_SCAN_MODE =
             key("batch-scan-mode")
@@ -1673,6 +1834,8 @@ public class CoreOptions implements Serializable {
                             "If the bucket is -1, for primary key table, is dynamic bucket mode, "
                                     + "this option controls the target row number for one bucket.");
 
+    public static final int MAX_DYNAMIC_BUCKETS = Short.MAX_VALUE + 1;
+
     @Immutable
     public static final ConfigOption<Integer> DYNAMIC_BUCKET_INITIAL_BUCKETS =
             key("dynamic-bucket.initial-buckets")
@@ -1687,7 +1850,9 @@ public class CoreOptions implements Serializable {
                     .defaultValue(-1)
                     .withDescription(
                             "Max buckets for a partition in dynamic bucket mode, It should "
-                                    + "either be equal to -1 (unlimited), or it must be greater than 0 (fixed upper bound).");
+                                    + "either be equal to -1 (unlimited), or it must be between 1 and "
+                                    + MAX_DYNAMIC_BUCKETS
+                                    + " (fixed upper bound).");
 
     public static final ConfigOption<Integer> DYNAMIC_BUCKET_ASSIGNER_PARALLELISM =
             key("dynamic-bucket.assigner-parallelism")
@@ -2258,6 +2423,17 @@ public class CoreOptions implements Serializable {
                                     + "falls through to the current branch, which can mask data issues. "
                                     + "Set this to true to surface fallback branch errors to the caller instead.");
 
+    public static final ConfigOption<Boolean> SCAN_FALLBACK_BRANCH_ALLOW_EARLIEST_SNAPSHOT =
+            key("scan.fallback-branch.allow-earliest-snapshot")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to allow reading the earliest available snapshot of a fallback or primary branch "
+                                    + "when no snapshot exists at or before the current branch's requested snapshot time. "
+                                    + "This applies to snapshot-ID time travel, including numeric scan.version. "
+                                    + "By default, such reads fail unless the other branch has no snapshots. "
+                                    + "Enabling this option may read data committed after the requested time.");
+
     public static final ConfigOption<String> SCAN_PRIMARY_BRANCH =
             key("scan.primary-branch")
                     .stringType()
@@ -2410,15 +2586,34 @@ public class CoreOptions implements Serializable {
                                     + "instead of at the end of the schema. "
                                     + "This only takes effect for partitioned tables.");
 
+    public static final ConfigOption<Long> COMMIT_LAST_SAFE_SNAPSHOT =
+            ConfigOptions.key("commit.last-safe-snapshot")
+                    .longType()
+                    .noDefaultValue()
+                    .withFallbackKeys("commit.strict-mode.last-safe-snapshot")
+                    .withDescription(
+                            "Snapshot preceding the earliest snapshot to inspect when committing. "
+                                    + "Only later snapshots are searched for this commit user's previous commits. "
+                                    + "This also provides the starting point for strict-mode checks when enabled. "
+                                    + "Keep this bound unchanged across retries and recovery.");
+
+    public static final ConfigOption<Boolean> COMMIT_STRICT_MODE_ENABLED =
+            ConfigOptions.key("commit.strict-mode.enabled")
+                    .booleanType()
+                    .defaultValue(true)
+                    .withDescription(
+                            "Whether to check concurrent snapshot changes after commit.last-safe-snapshot, "
+                                    + "when that bound is configured. Rejects COMPACT or OVERWRITE changes "
+                                    + "in the same partition, and fixed-bucket APPEND changes when committing OVERWRITE. "
+                                    + "Disabling this does not disable regular conflict detection or the history search bound.");
+
+    /** @deprecated Use {@link #COMMIT_LAST_SAFE_SNAPSHOT}. */
+    @Deprecated
     public static final ConfigOption<Long> COMMIT_STRICT_MODE_LAST_SAFE_SNAPSHOT =
             ConfigOptions.key("commit.strict-mode.last-safe-snapshot")
                     .longType()
                     .noDefaultValue()
-                    .withDescription(
-                            "If set, committer will check if there are other commit user's snapshot starting from the "
-                                    + "snapshot after this one. If found a COMPACT / OVERWRITE snapshot, or found a "
-                                    + "APPEND snapshot which committed files to fixed bucket, commit will be aborted."
-                                    + "If the value of this option is -1, committer will not check for its first commit.");
+                    .withDescription("Deprecated alias for commit.last-safe-snapshot.");
 
     public static final ConfigOption<String> CLUSTERING_COLUMNS =
             key("clustering.columns")
@@ -2439,7 +2634,7 @@ public class CoreOptions implements Serializable {
                             "Specifies the comparison algorithm used for range partitioning, including 'zorder', 'hilbert', and 'order', "
                                     + "corresponding to the z-order curve algorithm, hilbert curve algorithm, and basic type comparison algorithm, "
                                     + "respectively. When not configured, it will automatically determine the algorithm based on the number of columns "
-                                    + "in 'clustering.by-columns'. 'order' is used for 1 column, 'zorder' for less than 5 columns, "
+                                    + "in 'clustering.columns'. 'order' is used for 1 column, 'zorder' for less than 5 columns, "
                                     + "and 'hilbert' for 5 or more columns.");
 
     public static final ConfigOption<Boolean> CLUSTERING_INCREMENTAL =
@@ -2510,10 +2705,41 @@ public class CoreOptions implements Serializable {
                     .defaultValue(false)
                     .withDescription("Whether enable data evolution for row tracking table.");
 
+    public static final ConfigOption<Boolean> DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED =
+            key("data-evolution.write-cols-optimization.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to omit write columns from data file metadata when a data "
+                                    + "evolution file contains all non-dedicated columns. Readers "
+                                    + "always support the omitted metadata, but writing it is "
+                                    + "disabled by default for compatibility with older readers.");
+
+    public static final ConfigOption<Boolean> DATA_EVOLUTION_NESTED_FIELD_ENABLED =
+            key("data-evolution.nested-field.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to enable sub-field-level data evolution for nested (struct) "
+                                    + "columns. When enabled, an update that only touches some "
+                                    + "sub-fields of a nested column writes an incremental file "
+                                    + "containing just those sub-fields (aligned by row id); when "
+                                    + "disabled, the whole top-level column is rewritten. Requires "
+                                    + "data-evolution.enabled=true. Mixed-version compatibility "
+                                    + "warning: once a file's write columns record a nested "
+                                    + "sub-field path (e.g. 'nest.a'), a reader, writer, compactor, "
+                                    + "or other maintenance job on an older version cannot "
+                                    + "reconstruct it. Every such component reading or writing this "
+                                    + "table must be upgraded before enabling this option, and "
+                                    + "downgrading the binary is unsafe once such files have been "
+                                    + "committed. This option may only be enabled through a persisted "
+                                    + "table-option change; dynamic overrides and disabling or removing "
+                                    + "the option after it has been enabled are not supported.");
+
     public static final ConfigOption<Long> DATA_EVOLUTION_REASSIGN_SKIP_CONTIGUOUS_ROW_COUNT =
             key("data-evolution.reassign.skip-contiguous-row-count")
                     .longType()
-                    .defaultValue(1_000_000_000L)
+                    .defaultValue(20_000_000_000L)
                     .withDescription(
                             "Strictly contiguous same-partition logical row-id runs containing "
                                     + "more than this number of rows are excluded from row-id "
@@ -2559,6 +2785,33 @@ public class CoreOptions implements Serializable {
                                     + "selected row count is no more than "
                                     + "data-evolution.row-sidecar.max-selected-rows.");
 
+    public static final ConfigOption<Boolean> DATA_EVOLUTION_DATA_FILE_DV_PUSHDOWN_ENABLED =
+            key("data-evolution.data-file-dv-pushdown.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to prune a contiguous deletion span from data file reads. "
+                                    + "When the deletions of a Parquet data file form one "
+                                    + "contiguous span of physical rows covering at least half "
+                                    + "of the file, the scan skips that span and reads the "
+                                    + "remaining rows as ranges. This applies only when the "
+                                    + "scan has no other row-range or file-index selection; "
+                                    + "scattered deletions also keep the regular read path. "
+                                    + "The deletion vector is still applied on top, so results "
+                                    + "never change.");
+
+    public static final ConfigOption<Boolean> DATA_EVOLUTION_MERGED_READ_STATS_PUSHDOWN_ENABLED =
+            key("data-evolution.merged-read.stats-pushdown.enabled")
+                    .booleanType()
+                    .defaultValue(true)
+                    .withDescription(
+                            "Whether to push filters down into a row-id range whose columns are "
+                                    + "merged from several data files. The rows which may match "
+                                    + "are computed from the file statistics and page indexes of "
+                                    + "the files holding the latest values of the filtered "
+                                    + "columns, then every file of the range reads only these "
+                                    + "rows. Only Parquet files are supported.");
+
     public static final ConfigOption<Boolean> DATA_EVOLUTION_MERGE_INTO_FILE_PRUNING =
             key("data-evolution.merge-into.file-pruning")
                     .booleanType()
@@ -2576,6 +2829,68 @@ public class CoreOptions implements Serializable {
                     .defaultValue(false)
                     .withDescription(
                             "Whether to persist source when process merge into action on data evolution table.");
+
+    public static final ConfigOption<Boolean> DATA_EVOLUTION_MERGE_INTO_JOIN_REUSE =
+            key("data-evolution.merge-into.join-reuse")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to reuse a disk-persisted match result between deterministic "
+                                    + "UPDATE and INSERT actions on data evolution tables without "
+                                    + "DELETE actions or dedicated BLOB/VECTOR columns. This replaces "
+                                    + "the two action joins with a full outer join and trades repeated "
+                                    + "target scans for shuffle and executor-local disk storage. "
+                                    + "Requires Spark adaptive query execution and adaptive partition "
+                                    + "coalescing; otherwise the original join path is used.");
+
+    public static final ConfigOption<Boolean> DATA_EVOLUTION_COMPACTION_SPLIT_LARGE_FILES =
+            key("data-evolution.compaction.split-large-files")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether data-evolution compaction selects normal data files larger than "
+                                    + "data-evolution.compaction.large-file-ratio times target-file-size, "
+                                    + "even below compaction.min.file-num when dedicated-file ranges allow splitting. "
+                                    + "Normal output ranges are estimated from input file sizes and row counts "
+                                    + "toward target-file-size, then adjusted to avoid cutting through any "
+                                    + "BLOB or VECTOR file range. Actual output sizes may differ from the target. "
+                                    + "Row IDs and logical deletions are preserved, and associated "
+                                    + "BLOB and VECTOR files are not rewritten by this option.");
+
+    public static final ConfigOption<Boolean> DATA_EVOLUTION_COMPACTION_INCREMENTAL_ENABLED =
+            key("data-evolution.compaction.incremental.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Compact a newest-first prefix of column-file versions within "
+                                    + "one row-ID range, writing only their columns and retaining "
+                                    + "older files. Applies to normal, BLOB and VECTOR files when their "
+                                    + "compaction is enabled. Uses compaction.min.file-num for normal/VECTOR "
+                                    + "files and the existing two-file trigger for BLOB files, plus "
+                                    + "compaction.size-ratio and compaction.max-size-amplification-percent. "
+                                    + "Nested ROW columns are projected by written leaf field IDs. "
+                                    + "Partial normal rewrites keep their complete row-ID range. Eligible "
+                                    + "oversized normal files select all normal versions for splitting.");
+
+    public static final ConfigOption<Boolean> DATA_EVOLUTION_COMPACTION_DISCARD_CONFLICTING_TASKS =
+            key("data-evolution.compaction.discard-conflicting-tasks")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Skip complete data-evolution compaction tasks with row-range conflicts. "
+                                    + "Skipped inputs remain live for later compaction. Applies only to "
+                                    + "data-only compaction messages without row-id validation baselines.");
+
+    public static final ConfigOption<Double> DATA_EVOLUTION_COMPACTION_LARGE_FILE_RATIO =
+            key("data-evolution.compaction.large-file-ratio")
+                    .doubleType()
+                    .defaultValue(2.0d)
+                    .withDescription(
+                            "Size multiplier relative to target-file-size for selecting large normal "
+                                    + "files when data-evolution.compaction.split-large-files is enabled. "
+                                    + "An individual file must strictly exceed this threshold. The value "
+                                    + "must be finite and at least 1.0. This does not change the target "
+                                    + "size of compacted output files.");
 
     public static final ConfigOption<Boolean> DATA_EVOLUTION_COMPACTION_REWRITE_ROW_IDS =
             key("data-evolution.compaction.rewrite-row-ids")
@@ -2609,12 +2924,14 @@ public class CoreOptions implements Serializable {
                     .defaultValue(false)
                     .withDescription("Whether index file in data file directory.");
 
-    public static final ConfigOption<String> GLOBAL_INDEX_EXTERNAL_PATH =
-            key("global-index.external-path")
+    public static final ConfigOption<String> GLOBAL_INDEX_EXTERNAL_PATHS =
+            key("global-index.external-paths")
                     .stringType()
                     .noDefaultValue()
                     .withDescription(
-                            "Global index root directory, if not set, the global index files will be stored under the <table-root-directory>/index.");
+                            "Comma-separated global index root directories. "
+                                    + "New index files are distributed in round-robin order. "
+                                    + "An empty value uses <table-root-directory>/index.");
 
     public static final ConfigOption<GlobalIndexColumnUpdateAction>
             GLOBAL_INDEX_COLUMN_UPDATE_ACTION =
@@ -2656,11 +2973,43 @@ public class CoreOptions implements Serializable {
                     .withFallbackKeys(FILE_COMPRESSION.key())
                     .withDescription("Format table file compression.");
 
+    public static final ConfigOption<Boolean> FORMAT_TABLE_FILE_SUFFIX_ENABLED =
+            key("format-table.file.suffix.enabled")
+                    .booleanType()
+                    .defaultValue(true)
+                    .withDescription(
+                            "Whether to include the file format suffix in data file names written "
+                                    + "by the Paimon implementation of a format table. Compression "
+                                    + "suffixes are unaffected.");
+
     public static final ConfigOption<String> FORMAT_TABLE_COMMIT_HIVE_SYNC_URI =
             ConfigOptions.key("format-table.commit-hive-sync-url")
                     .stringType()
                     .noDefaultValue()
                     .withDescription("Format table commit hive sync uri.");
+
+    public static final ConfigOption<Integer> FORMAT_TABLE_COMMIT_CLEANUP_THREAD_NUM =
+            key("format-table.commit.cleanup-thread-num")
+                    .intType()
+                    .defaultValue(64)
+                    .withDescription(
+                            "The maximum number of concurrent deletions of old data files during "
+                                    + "overwrite commits for an internal Format Table with "
+                                    + "catalog-managed partitions. Supported values are 1 through "
+                                    + "64. Other Format Tables use serial cleanup. This limit uses "
+                                    + "a separate thread pool and is independent of "
+                                    + "file-operation.thread-num, so the total file-operation "
+                                    + "concurrency in one process may be the sum of both limits.");
+
+    public static final ConfigOption<Integer> FORMAT_TABLE_COMMIT_PUBLISH_THREAD_NUM =
+            key("format-table.commit.publish-thread-num")
+                    .intType()
+                    .defaultValue(64)
+                    .withDescription(
+                            "The maximum number of concurrent file publications during commits "
+                                    + "for a partitioned Format Table with catalog-managed "
+                                    + "partitions. Supported values are 1 through 64. Other Format "
+                                    + "Tables publish serially.");
 
     @Immutable
     public static final ConfigOption<String> BLOB_FIELD =
@@ -2670,8 +3019,23 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "Specifies column names that should be stored as blob type. "
                                     + "This is used when you want to treat a BYTES column as a BLOB. "
-                                    + "Fields listed in blob-descriptor-field or blob-view-field "
-                                    + "are also treated as BLOB fields.");
+                                    + "Fields listed in blob-descriptor-field, blob-view-field, "
+                                    + "or video-frame-field are also treated as BLOB fields.");
+
+    @Immutable
+    public static final ConfigOption<String> VIDEO_FRAME_FIELD =
+            key("video-frame-field")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Specifies comma-separated scalar BLOB fields whose logical rows are "
+                                    + "video frames. "
+                                    + "Complete encoded videos and embedded frame-run indexes are "
+                                    + "packed into '.video' files. Payload boundaries may be "
+                                    + "nested across fields, but every change must occur at a "
+                                    + "logical episode boundary. The "
+                                    + "first version supports append-only data-evolution tables "
+                                    + "and exact VideoFrameDescriptor input.");
 
     @Immutable
     public static final ConfigOption<String> BLOB_DESCRIPTOR_FIELD =
@@ -2742,6 +3106,14 @@ public class CoreOptions implements Serializable {
                                     + "(e.g. invalid URI or HTTP errors other than 404). "
                                     + "HTTP 404 is handled by 'blob-write-null-on-missing-file'. "
                                     + "When false, the write fails when the descriptor is read.");
+
+    public static final ConfigOption<Boolean> BLOB_TRANSFER_METRICS_ENABLED =
+            key("blob-transfer-metrics.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Collect additional Blob copy duration, failed-copy payload bytes and "
+                                    + "terminal HTTP 503 metrics when a metric registry is provided.");
 
     public static final ConfigOption<Boolean> COMMIT_DISCARD_DUPLICATE_FILES =
             key("commit.discard-duplicate-files")
@@ -2825,6 +3197,14 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "The max parallelism of Flink/Spark for building global index.");
 
+    public static final ConfigOption<Boolean> GLOBAL_INDEX_QUERY_IN_READER_ENABLED =
+            key("global-index.query-in-reader.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Query supported scalar global indexes per data split in readers "
+                                    + "instead of materializing index results during scan planning.");
+
     public static final ConfigOption<Boolean> GLOBAL_INDEX_ENABLED =
             key("global-index.enabled")
                     .booleanType()
@@ -2840,8 +3220,32 @@ public class CoreOptions implements Serializable {
     public static final ConfigOption<GlobalIndexSearchMode> SCALAR_INDEX_SEARCH_MODE =
             key("scalar-index.search-mode")
                     .enumType(GlobalIndexSearchMode.class)
+                    .defaultValue(GlobalIndexSearchMode.FULL)
+                    .withDescription(
+                            "Search mode for ordinary Data Evolution scalar batch scans. An explicit "
+                                    + "setting also serves as a fallback for scalar prefilters.");
+
+    public static final ConfigOption<Integer> DATA_EVOLUTION_SCALAR_INDEX_MAX_SELECTION_RANGES =
+            key("data-evolution.scalar-index.max-selection-ranges")
+                    .intType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Maximum number of disjoint candidate row-ID ranges when scalar global index "
+                                    + "results are evaluated during planning for Data Evolution batch scans. "
+                                    + "If the selection exceeds the limit, use ordinary data splits. "
+                                    + "Full and detail can prune file groups after building the ordinary scan plan. "
+                                    + "Fast uses the original scan, which can include matching rows outside index coverage. "
+                                    + "Start with 100000 when fragmented candidate ranges slow planning. "
+                                    + "An unset value or 0 disables the limit.");
+
+    public static final ConfigOption<GlobalIndexSearchMode> SCALAR_INDEX_PREFILTER_SEARCH_MODE =
+            key("scalar-index.prefilter.search-mode")
+                    .enumType(GlobalIndexSearchMode.class)
                     .defaultValue(GlobalIndexSearchMode.FAST)
-                    .withDescription("Search mode for scalar index queries.");
+                    .withDescription(
+                            "Search mode for scalar prefilters in vector and full-text search. If "
+                                    + "unset, use an explicit scalar-index.search-mode, then an "
+                                    + "explicit global-index.search-mode, then fast.");
 
     public static final ConfigOption<GlobalIndexSearchMode> VECTOR_INDEX_SEARCH_MODE =
             key("vector-index.search-mode")
@@ -2854,6 +3258,33 @@ public class CoreOptions implements Serializable {
                     .enumType(GlobalIndexSearchMode.class)
                     .defaultValue(GlobalIndexSearchMode.FAST)
                     .withDescription("Search mode for full-text index queries.");
+
+    public static final ConfigOption<Integer> VECTOR_INDEX_POST_FILTER_CANDIDATES_FACTOR =
+            key("vector-index.post-filter.candidates-factor")
+                    .intType()
+                    .defaultValue(10)
+                    .withDescription(
+                            "Positive multiplier of the original Top-K for a single ANN query "
+                                    + "when scalar indexes cannot evaluate a DE vector search filter. "
+                                    + "The candidate count is at least the reranking limit and capped by "
+                                    + "the shard size and integer limit. Candidates are checked against "
+                                    + "the pinned data; fewer than Top-K matches are returned without retry "
+                                    + "or raw scoring of indexed ranges.");
+
+    public static final ConfigOption<Boolean> GLOBAL_INDEX_FILTER_REFINE_FROM_DATA =
+            key("global-index.filter.refine-from-data")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether a vector, hybrid or full-text search may read the filter "
+                                    + "columns of candidate rows to verify a row filter that the "
+                                    + "scalar global index can only answer with a superset, such "
+                                    + "as contains, ends-with or like on a BTree index or a "
+                                    + "conjunction with a member no index can evaluate. When "
+                                    + "false, such candidates are excluded from the search, which "
+                                    + "never returns a non-matching row but may return fewer than "
+                                    + "the requested top-k. When true, the read runs on the caller "
+                                    + "and may cover every candidate row.");
 
     public static final ConfigOption<Integer> GLOBAL_INDEX_THREAD_NUM =
             key("global-index.thread-num")
@@ -2921,6 +3352,13 @@ public class CoreOptions implements Serializable {
                                                     + " Default is the same as TARGET_FILE_SIZE.")
                                     .build());
 
+    public static final ConfigOption<Boolean> VECTOR_COMPACTION_ENABLED =
+            key("vector-compaction.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to compact vector-store files when compacting a data evolution table.");
+
     public static final ConfigOption<Boolean> VECTOR_SEARCH_DISTRIBUTE_ENABLED =
             key("vector-search.distribute.enabled")
                     .booleanType()
@@ -2935,38 +3373,54 @@ public class CoreOptions implements Serializable {
                             "The batch size for lateral vector search. Each batch executes vector "
                                     + "topK search and table lookup for multiple query vectors.");
 
-    public static final ConfigOption<String> PK_VECTOR_INDEX_COLUMNS =
-            key("pk-vector.index.columns")
-                    .stringType()
-                    .noDefaultValue()
+    public static final ConfigOption<Integer> PK_INDEX_BUILD_PARALLELISM =
+            key("pk-index.build.parallelism")
+                    .intType()
+                    .defaultValue(1)
                     .withDescription(
-                            "Comma-separated VECTOR columns indexed by primary-key vector indexes. "
-                                    + "Each column owns one index and must define "
-                                    + "fields.<column>.pk-vector.index.type. Index options and distance "
-                                    + "metric are also field-scoped. The first release supports exactly "
-                                    + "one column.");
+                            "The maximum number of concurrent primary-key index build tasks per "
+                                    + "writer instance, shared by its index columns and buckets. "
+                                    + "Must be greater than zero. Increasing this value may increase "
+                                    + "memory and I/O usage.");
 
-    public static final ConfigOption<String> PK_BTREE_INDEX_COLUMNS =
-            key("pk-btree.index.columns")
+    public static final ConfigOption<String> GLOBAL_INDEX_BTREE_INDEX_COLUMNS =
+            key("global-index.btree.index-columns")
                     .stringType()
                     .noDefaultValue()
-                    .withDescription(
-                            "Comma-separated columns indexed by primary-key BTree indexes.");
+                    .withFallbackKeys("global-index.btree.index-column", "pk-btree.index.columns")
+                    .withDescription("Comma-separated columns to index with BTree indexes.");
 
-    public static final ConfigOption<String> PK_BITMAP_INDEX_COLUMNS =
-            key("pk-bitmap.index.columns")
+    public static final ConfigOption<String> GLOBAL_INDEX_BITMAP_INDEX_COLUMNS =
+            key("global-index.bitmap.index-columns")
                     .stringType()
                     .noDefaultValue()
-                    .withDescription(
-                            "Comma-separated columns indexed by primary-key Bitmap indexes.");
+                    .withFallbackKeys("global-index.bitmap.index-column", "pk-bitmap.index.columns")
+                    .withDescription("Comma-separated columns to index with Bitmap indexes.");
 
-    public static final ConfigOption<String> PK_FULL_TEXT_INDEX_COLUMNS =
-            key("pk-full-text.index.columns")
+    public static final ConfigOption<String> GLOBAL_INDEX_MULTIVALUE_INDEX_COLUMNS =
+            key("global-index.multivalue.index-columns")
                     .stringType()
                     .noDefaultValue()
+                    .withFallbackKeys(
+                            "global-index.multivalue.index-column", "pk-multivalue.index.columns")
                     .withDescription(
-                            "Comma-separated character columns indexed by primary-key full-text indexes. "
-                                    + "The first release supports exactly one column.");
+                            "Comma-separated ARRAY columns to index with Multivalue indexes.");
+
+    public static final ConfigOption<String> GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS =
+            key("global-index.full-text.index-columns")
+                    .stringType()
+                    .noDefaultValue()
+                    .withFallbackKeys(
+                            "global-index.full-text.index-column", "pk-full-text.index.columns")
+                    .withDescription(
+                            "Comma-separated character columns to index with full-text indexes.");
+
+    public static final ConfigOption<String> GLOBAL_INDEX_FM_INDEX_COLUMNS =
+            key("global-index.fm.index-columns")
+                    .stringType()
+                    .noDefaultValue()
+                    .withFallbackKeys("global-index.fm.index-column", "pk-fm.index.columns")
+                    .withDescription("Comma-separated character columns to index with FM indexes.");
 
     @Immutable
     public static final ConfigOption<Boolean> PK_CLUSTERING_OVERRIDE =
@@ -3006,6 +3460,10 @@ public class CoreOptions implements Serializable {
 
     public BucketFunctionType bucketFunctionType() {
         return options.get(BUCKET_FUNCTION_TYPE);
+    }
+
+    public Optional<String> bucketFunctionProvider() {
+        return options.getOptional(BUCKET_FUNCTION_PROVIDER);
     }
 
     public Path path() {
@@ -3066,6 +3524,10 @@ public class CoreOptions implements Serializable {
         return options.get(MANIFEST_TARGET_FILE_SIZE);
     }
 
+    public boolean manifestSidecarEnabled() {
+        return options.getOptional(MANIFEST_SIDECAR_ENABLED).orElseGet(this::manifestSortEnabled);
+    }
+
     public MemorySize manifestFullCompactionThresholdSize() {
         return options.get(MANIFEST_FULL_COMPACTION_FILE_SIZE);
     }
@@ -3081,6 +3543,10 @@ public class CoreOptions implements Serializable {
 
     public long manifestSortMaxRewriteSize() {
         return options.get(MANIFEST_SORT_MAX_REWRITE_SIZE).getBytes();
+    }
+
+    public boolean manifestMergeOptimizeEnabled() {
+        return options.get(MANIFEST_MERGE_OPTIMIZE_ENABLED);
     }
 
     public String partitionDefaultName() {
@@ -3125,7 +3591,7 @@ public class CoreOptions implements Serializable {
     }
 
     public static String normalizeFileFormat(String fileFormat) {
-        return StringUtils.isEmpty(fileFormat) ? fileFormat : fileFormat.toLowerCase();
+        return StringUtils.isEmpty(fileFormat) ? fileFormat : fileFormat.toLowerCase(Locale.ROOT);
     }
 
     public String dataFilePrefix() {
@@ -3211,6 +3677,20 @@ public class CoreOptions implements Serializable {
                         .defaultValue(false));
     }
 
+    public boolean fieldSumAggFailOnOverflow(String fieldName) {
+        return options.get(
+                key(FIELDS_PREFIX + "." + fieldName + ".sum.fail-on-overflow")
+                        .booleanType()
+                        .defaultValue(false));
+    }
+
+    public boolean fieldProductAggFailOnOverflow(String fieldName) {
+        return options.get(
+                key(FIELDS_PREFIX + "." + fieldName + ".product.fail-on-overflow")
+                        .booleanType()
+                        .defaultValue(false));
+    }
+
     public List<String> fieldNestedUpdateAggNestedKey(String fieldName) {
         String keyString =
                 options.get(
@@ -3256,6 +3736,13 @@ public class CoreOptions implements Serializable {
                         .defaultValue(false));
     }
 
+    public int fieldCollectAggCountLimit(String fieldName) {
+        return options.get(
+                key(FIELDS_PREFIX + "." + fieldName + "." + COUNT_LIMIT)
+                        .intType()
+                        .defaultValue(Integer.MAX_VALUE));
+    }
+
     public String fieldListAggDelimiter(String fieldName) {
         return options.get(
                 key(FIELDS_PREFIX + "." + fieldName + "." + LIST_AGG_DELIMITER)
@@ -3297,6 +3784,26 @@ public class CoreOptions implements Serializable {
 
     public String formatTableCommitSyncPartitionHiveUri() {
         return options.get(FORMAT_TABLE_COMMIT_HIVE_SYNC_URI);
+    }
+
+    public int formatTableCommitCleanupThreadNum() {
+        int threadNum = options.get(FORMAT_TABLE_COMMIT_CLEANUP_THREAD_NUM);
+        checkArgument(
+                threadNum >= 1 && threadNum <= 64,
+                "Option %s must be between 1 and 64, but was %s.",
+                FORMAT_TABLE_COMMIT_CLEANUP_THREAD_NUM.key(),
+                threadNum);
+        return threadNum;
+    }
+
+    public int formatTableCommitPublishThreadNum() {
+        int threadNum = options.get(FORMAT_TABLE_COMMIT_PUBLISH_THREAD_NUM);
+        checkArgument(
+                threadNum >= 1 && threadNum <= 64,
+                "Option %s must be between 1 and 64, but was %s.",
+                FORMAT_TABLE_COMMIT_PUBLISH_THREAD_NUM.key(),
+                threadNum);
+        return threadNum;
     }
 
     public MemorySize fileReaderAsyncThreshold() {
@@ -3369,6 +3876,10 @@ public class CoreOptions implements Serializable {
                 .changelogMaxDeletes(snapshotExpireLimit())
                 .consumerChangelogOnly(consumerChangelogOnly())
                 .build();
+    }
+
+    public boolean manifestMergeSkipOnWriteOnly() {
+        return options.get(MANIFEST_MERGE_SKIP_ON_WRITE_ONLY);
     }
 
     public int manifestMergeMinCount() {
@@ -3532,6 +4043,27 @@ public class CoreOptions implements Serializable {
         return parseCommaSeparatedSet(BLOB_DESCRIPTOR_FIELD);
     }
 
+    /** Resolve scalar BLOB fields stored as frame runs in video pack files. */
+    public Set<String> videoFrameFields() {
+        return parseCommaSeparatedSet(VIDEO_FRAME_FIELD);
+    }
+
+    /**
+     * Resolve the sole scalar BLOB field stored as frame runs in video pack files.
+     *
+     * @deprecated Use {@link #videoFrameFields()}.
+     */
+    @Deprecated
+    public Optional<String> videoFrameField() {
+        Set<String> fields = videoFrameFields();
+        checkArgument(
+                fields.size() <= 1,
+                "'%s' configures multiple fields %s; use videoFrameFields().",
+                VIDEO_FRAME_FIELD.key(),
+                fields);
+        return fields.stream().findFirst();
+    }
+
     /**
      * Resolve blob fields that should be stored as serialized view metadata in data files.
      *
@@ -3552,17 +4084,6 @@ public class CoreOptions implements Serializable {
         Set<String> fields = new HashSet<>(blobDescriptorField());
         fields.addAll(blobViewField());
         return fields;
-    }
-
-    /**
-     * Returns the set of BLOB fields that support partial updates (e.g. via MERGE INTO).
-     *
-     * <p>Currently, only descriptor-based BLOB fields (configured via {@link
-     * #BLOB_DESCRIPTOR_FIELD}) are updatable. Raw-data BLOB fields are not updatable because the
-     * update cost is too high.
-     */
-    public Set<String> updatableBlobFields() {
-        return blobInlineField();
     }
 
     private Set<String> parseCommaSeparatedSet(ConfigOption<String> option) {
@@ -3626,6 +4147,14 @@ public class CoreOptions implements Serializable {
 
     public SequenceNumberInitMode writeSequenceNumberInitMode() {
         return options.get(WRITE_SEQUENCE_NUMBER_INIT_MODE);
+    }
+
+    public boolean restCommitLockEnabled() {
+        return options.get(REST_COMMIT_LOCK_ENABLED);
+    }
+
+    public boolean restCommitRetryAcquireLock() {
+        return options.get(REST_COMMIT_RETRY_ACQUIRE_LOCK);
     }
 
     public long commitTimeout() {
@@ -3722,21 +4251,32 @@ public class CoreOptions implements Serializable {
         return options.get(INDEX_FILE_IN_DATA_FILE_DIR);
     }
 
-    public Path globalIndexExternalPath() {
-        String pathString = options.get(GLOBAL_INDEX_EXTERNAL_PATH);
+    public List<Path> globalIndexExternalPaths() {
+        boolean multiple = options.contains(GLOBAL_INDEX_EXTERNAL_PATHS);
+        String pathString =
+                multiple
+                        ? options.get(GLOBAL_INDEX_EXTERNAL_PATHS)
+                        : options.get("global-index.external-path");
         if (pathString == null || pathString.isEmpty()) {
-            return null;
+            return Collections.emptyList();
         }
-        Path path = new Path(pathString);
-        String scheme = path.toUri().getScheme();
-        if (scheme == null) {
-            throw new IllegalArgumentException("scheme should not be null: " + path);
+        String[] values = multiple ? pathString.split(",") : new String[] {pathString};
+        List<Path> paths = new ArrayList<>();
+        for (String value : values) {
+            Path path = new Path(multiple ? value.trim() : value);
+            checkArgument(path.toUri().getScheme() != null, "scheme should not be null: %s", path);
+            paths.add(path);
         }
-        return path;
+        checkArgument(!paths.isEmpty(), "global index external paths is empty");
+        return paths;
     }
 
     public GlobalIndexColumnUpdateAction globalIndexColumnUpdateAction() {
         return options.get(GLOBAL_INDEX_COLUMN_UPDATE_ACTION);
+    }
+
+    public boolean ignoreIndexColumnUpdate() {
+        return globalIndexColumnUpdateAction() == GlobalIndexColumnUpdateAction.IGNORE;
     }
 
     public LookupStrategy lookupStrategy() {
@@ -3747,13 +4287,25 @@ public class CoreOptions implements Serializable {
                 options.get(FORCE_LOOKUP));
     }
 
+    public boolean changelogProducerIgnoreUpdateBefore() {
+        return options.get(CHANGELOG_PRODUCER_IGNORE_UPDATE_BEFORE);
+    }
+
+    public boolean changelogProducerIgnoreDelete() {
+        return options.get(CHANGELOG_PRODUCER_IGNORE_DELETE);
+    }
+
     public boolean changelogRowDeduplicate() {
         return options.get(CHANGELOG_PRODUCER_ROW_DEDUPLICATE);
     }
 
     public List<String> changelogRowDeduplicateIgnoreFields() {
         return options.getOptional(CHANGELOG_PRODUCER_ROW_DEDUPLICATE_IGNORE_FIELDS)
-                .map(s -> Arrays.asList(s.split(",")))
+                .map(
+                        s ->
+                                Arrays.stream(s.split(","))
+                                        .map(String::trim)
+                                        .collect(Collectors.toList()))
                 .orElse(Collections.emptyList());
     }
 
@@ -3904,12 +4456,20 @@ public class CoreOptions implements Serializable {
     }
 
     public static List<String> blobField(Map<String, String> options) {
-        String string = options.get(BLOB_FIELD.key());
-        if (string == null) {
-            return Collections.emptyList();
-        }
+        Set<String> fields = new LinkedHashSet<>();
+        addCommaSeparatedFields(fields, options.get(BLOB_FIELD.key()));
+        addCommaSeparatedFields(fields, options.get(VIDEO_FRAME_FIELD.key()));
+        return new ArrayList<>(fields);
+    }
 
-        return Arrays.stream(string.split(",")).map(String::trim).collect(Collectors.toList());
+    private static void addCommaSeparatedFields(Set<String> fields, @Nullable String configured) {
+        if (configured == null) {
+            return;
+        }
+        Arrays.stream(configured.split(","))
+                .map(String::trim)
+                .filter(field -> !field.isEmpty())
+                .forEach(fields::add);
     }
 
     public static List<String> blobViewField(Map<String, String> options) {
@@ -3961,6 +4521,10 @@ public class CoreOptions implements Serializable {
         return options.get(PARTITION_EXPIRATION_MAX_NUM);
     }
 
+    public boolean partitionExpireRetainLatest() {
+        return options.get(PARTITION_EXPIRATION_RETAIN_LATEST);
+    }
+
     public int partitionExpireBatchSize() {
         return options.getOptional(PARTITION_EXPIRATION_BATCH_SIZE)
                 .orElse(options.get(PARTITION_EXPIRATION_MAX_NUM));
@@ -3977,6 +4541,49 @@ public class CoreOptions implements Serializable {
     @Nullable
     public String dataFileExternalPaths() {
         return options.get(DATA_FILE_EXTERNAL_PATHS);
+    }
+
+    /** Returns all configured external data paths without applying the write strategy. */
+    public List<Path> dataFileExternalPathList() {
+        String externalPaths = dataFileExternalPaths();
+        if (externalPaths == null || externalPaths.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<Path> paths = new ArrayList<>();
+        for (String pathString : externalPaths.split(",")) {
+            paths.add(new Path(pathString.trim()));
+        }
+        return paths;
+    }
+
+    /** Returns external data paths eligible for writing under the configured strategy. */
+    public List<Path> createExternalPaths() {
+        String externalPaths = dataFileExternalPaths();
+        ExternalPathStrategy strategy = externalPathStrategy();
+        if (externalPaths == null
+                || externalPaths.isEmpty()
+                || strategy == ExternalPathStrategy.NONE) {
+            return Collections.emptyList();
+        }
+
+        String specificFS = externalSpecificFS();
+        List<Path> paths = new ArrayList<>();
+        for (Path path : dataFileExternalPathList()) {
+            String scheme = path.toUri().getScheme();
+            checkArgument(scheme != null, "scheme should not be null: %s", path);
+            if (strategy == ExternalPathStrategy.SPECIFIC_FS) {
+                checkArgument(
+                        specificFS != null,
+                        "External path specificFS should not be null when strategy is specificFS.");
+                if (scheme.equalsIgnoreCase(specificFS)) {
+                    paths.add(path);
+                }
+            } else {
+                paths.add(path);
+            }
+        }
+        checkArgument(!paths.isEmpty(), "External paths should not be empty");
+        return paths;
     }
 
     public ExternalPathStrategy externalPathStrategy() {
@@ -4033,7 +4640,11 @@ public class CoreOptions implements Serializable {
 
     public Set<PartitionMarkDoneAction> partitionMarkDoneActions() {
         return Arrays.stream(options.get(PARTITION_MARK_DONE_ACTION).split(","))
-                .map(x -> PartitionMarkDoneAction.valueOf(x.replace('-', '_').toUpperCase()))
+                .map(String::trim)
+                .map(
+                        x ->
+                                PartitionMarkDoneAction.valueOf(
+                                        x.replace('-', '_').toUpperCase(Locale.ROOT)))
                 .collect(Collectors.toCollection(HashSet::new));
     }
 
@@ -4224,6 +4835,23 @@ public class CoreOptions implements Serializable {
         return options.get(DELETION_VECTOR_BITMAP64);
     }
 
+    public boolean dataEvolutionCompactionSplitLargeFiles() {
+        return options.get(DATA_EVOLUTION_COMPACTION_SPLIT_LARGE_FILES);
+    }
+
+    public boolean dataEvolutionCompactionIncrementalEnabled() {
+        return options.get(DATA_EVOLUTION_COMPACTION_INCREMENTAL_ENABLED);
+    }
+
+    public double dataEvolutionCompactionLargeFileRatio() {
+        double ratio = options.get(DATA_EVOLUTION_COMPACTION_LARGE_FILE_RATIO);
+        checkArgument(
+                Double.isFinite(ratio) && ratio >= 1.0d,
+                "The option %s must be finite and at least 1.0.",
+                DATA_EVOLUTION_COMPACTION_LARGE_FILE_RATIO.key());
+        return ratio;
+    }
+
     public boolean dataEvolutionCompactionRewriteRowIds() {
         return options.get(DATA_EVOLUTION_COMPACTION_REWRITE_ROW_IDS);
     }
@@ -4232,8 +4860,27 @@ public class CoreOptions implements Serializable {
         return new FileIndexOptions(this);
     }
 
+    public int fileIndexFormatVersion() {
+        int version = options.get(FILE_INDEX_FORMAT_VERSION);
+        if (version != 1 && version != 2) {
+            throw new IllegalArgumentException("file-index.format.version must be 1 or 2");
+        }
+        return version;
+    }
+
     public long fileIndexInManifestThreshold() {
-        return options.get(FILE_INDEX_IN_MANIFEST_THRESHOLD).getBytes();
+        long bytes = options.get(FILE_INDEX_IN_MANIFEST_THRESHOLD).getBytes();
+        checkArgument(
+                bytes >= 0 && bytes <= Integer.MAX_VALUE,
+                "'%s' must be between 0 and %s bytes, but was %s bytes.",
+                FILE_INDEX_IN_MANIFEST_THRESHOLD.key(),
+                Integer.MAX_VALUE,
+                bytes);
+        return bytes;
+    }
+
+    public boolean fileIndexReadIgnoreUnknownType() {
+        return options.get(FILE_INDEX_READ_IGNORE_UNKNOWN_TYPE);
     }
 
     public boolean fileIndexReadEnabled() {
@@ -4266,6 +4913,14 @@ public class CoreOptions implements Serializable {
         return options.get(DATA_EVOLUTION_ENABLED);
     }
 
+    public boolean dataEvolutionWriteColsOptimizationEnabled() {
+        return options.get(DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED);
+    }
+
+    public boolean dataEvolutionNestedFieldEnabled() {
+        return options.get(DATA_EVOLUTION_NESTED_FIELD_ENABLED);
+    }
+
     public long dataEvolutionReassignSkipContiguousRowCount() {
         long threshold = options.get(DATA_EVOLUTION_REASSIGN_SKIP_CONTIGUOUS_ROW_COUNT);
         checkArgument(
@@ -4292,6 +4947,10 @@ public class CoreOptions implements Serializable {
         return maxSelectedRows;
     }
 
+    public boolean dataEvolutionMergedReadStatsPushdownEnabled() {
+        return options.get(DATA_EVOLUTION_MERGED_READ_STATS_PUSHDOWN_ENABLED);
+    }
+
     public double dataEvolutionRowSidecarMaxSelectionRatio() {
         double maxSelectionRatio = options.get(DATA_EVOLUTION_ROW_SIDECAR_MAX_SELECTION_RATIO);
         checkArgument(
@@ -4301,12 +4960,20 @@ public class CoreOptions implements Serializable {
         return maxSelectionRatio;
     }
 
+    public boolean dataEvolutionDataFileDvPushdownEnabled() {
+        return options.get(DATA_EVOLUTION_DATA_FILE_DV_PUSHDOWN_ENABLED);
+    }
+
     public boolean dataEvolutionMergeIntoFilePruning() {
         return options.get(DATA_EVOLUTION_MERGE_INTO_FILE_PRUNING);
     }
 
     public boolean dataEvolutionMergeIntoSourcePersist() {
         return options.get(DATA_EVOLUTION_MERGE_INTO_SOURCE_PERSIST);
+    }
+
+    public boolean dataEvolutionMergeIntoJoinReuse() {
+        return options.get(DATA_EVOLUTION_MERGE_INTO_JOIN_REUSE);
     }
 
     public boolean blobCompactionEnabled() {
@@ -4353,8 +5020,18 @@ public class CoreOptions implements Serializable {
         return options.get(AGGREGATION_REMOVE_RECORD_ON_DELETE);
     }
 
+    public Optional<Long> commitLastSafeSnapshot() {
+        return options.getOptional(COMMIT_LAST_SAFE_SNAPSHOT);
+    }
+
+    public boolean commitStrictModeEnabled() {
+        return options.get(COMMIT_STRICT_MODE_ENABLED);
+    }
+
+    /** @deprecated Use {@link #commitLastSafeSnapshot()}. */
+    @Deprecated
     public Optional<Long> commitStrictModeLastSafeSnapshot() {
-        return options.getOptional(COMMIT_STRICT_MODE_LAST_SAFE_SNAPSHOT);
+        return commitLastSafeSnapshot();
     }
 
     public List<String> clusteringColumns() {
@@ -4519,7 +5196,24 @@ public class CoreOptions implements Serializable {
     }
 
     public GlobalIndexSearchMode scalarIndexSearchMode() {
+        return indexSearchMode(SCALAR_INDEX_SEARCH_MODE, GlobalIndexSearchMode.FAST);
+    }
+
+    public GlobalIndexSearchMode scalarScanSearchMode() {
         return indexSearchMode(SCALAR_INDEX_SEARCH_MODE);
+    }
+
+    public GlobalIndexSearchMode scalarPrefilterSearchMode() {
+        return options.getOptional(SCALAR_INDEX_PREFILTER_SEARCH_MODE)
+                .orElseGet(
+                        () ->
+                                indexSearchMode(
+                                        SCALAR_INDEX_SEARCH_MODE,
+                                        SCALAR_INDEX_PREFILTER_SEARCH_MODE.defaultValue()));
+    }
+
+    public boolean globalIndexFilterRefineFromData() {
+        return options.get(GLOBAL_INDEX_FILTER_REFINE_FROM_DATA);
     }
 
     public GlobalIndexSearchMode vectorIndexSearchMode() {
@@ -4532,11 +5226,14 @@ public class CoreOptions implements Serializable {
 
     private GlobalIndexSearchMode indexSearchMode(
             ConfigOption<GlobalIndexSearchMode> familySearchMode) {
-        if (options.contains(familySearchMode)) {
-            return options.get(familySearchMode);
-        }
-        return options.getOptional(GLOBAL_INDEX_SEARCH_MODE)
-                .orElseGet(() -> options.get(familySearchMode));
+        return indexSearchMode(familySearchMode, familySearchMode.defaultValue());
+    }
+
+    private GlobalIndexSearchMode indexSearchMode(
+            ConfigOption<GlobalIndexSearchMode> familySearchMode,
+            GlobalIndexSearchMode defaultMode) {
+        return options.getOptional(familySearchMode)
+                .orElseGet(() -> options.getOptional(GLOBAL_INDEX_SEARCH_MODE).orElse(defaultMode));
     }
 
     public Integer globalIndexThreadNum() {
@@ -4567,6 +5264,12 @@ public class CoreOptions implements Serializable {
         return options.contains(VECTOR_FILE_FORMAT);
     }
 
+    /**
+     * Returns {@link #VECTOR_FIELD} names without trimming each name.
+     *
+     * @deprecated Use {@link #vectorField(List)}.
+     */
+    @Deprecated
     public Set<String> vectorField() {
         String vectorFields = options.get(CoreOptions.VECTOR_FIELD);
         if (vectorFields == null || vectorFields.trim().isEmpty()) {
@@ -4575,6 +5278,12 @@ public class CoreOptions implements Serializable {
         return Arrays.stream(vectorFields.trim().split(",")).collect(Collectors.toSet());
     }
 
+    /**
+     * Returns {@link #VECTOR_FIELD} names without trimming each name.
+     *
+     * @deprecated Use {@link #vectorField(Map, List)}.
+     */
+    @Deprecated
     public static Set<String> vectorField(Map<String, String> options) {
         String vectorFields = options.getOrDefault(CoreOptions.VECTOR_FIELD.key(), null);
         if (vectorFields == null || vectorFields.trim().isEmpty()) {
@@ -4583,10 +5292,57 @@ public class CoreOptions implements Serializable {
         return Arrays.stream(vectorFields.trim().split(",")).collect(Collectors.toSet());
     }
 
+    /** Resolves {@link #VECTOR_FIELD} against the given field names. */
+    public Set<String> vectorField(List<String> fieldNames) {
+        return new HashSet<>(resolveVectorFields(options.get(VECTOR_FIELD), fieldNames));
+    }
+
+    /** Resolves {@link #VECTOR_FIELD} against the given field names. */
+    public static Set<String> vectorField(Map<String, String> options, List<String> fieldNames) {
+        return new HashSet<>(resolveVectorFields(options.get(VECTOR_FIELD.key()), fieldNames));
+    }
+
+    /**
+     * Rewrites a {@link #VECTOR_FIELD} value as the field names it resolves to, so that adding a
+     * field later cannot change which fields the stored value refers to. A value that names unknown
+     * fields, or that would refer to other fields once rewritten, is returned unchanged.
+     */
+    public static String normalizeVectorField(String vectorFields, List<String> fieldNames) {
+        List<String> names = resolveVectorFields(vectorFields, fieldNames);
+        String normalized = String.join(",", names);
+        return fieldNames.containsAll(names)
+                        && resolveVectorFields(normalized, fieldNames).equals(names)
+                ? normalized
+                : vectorFields;
+    }
+
+    /**
+     * Uses a name exactly as written when a field has that name, which keeps existing tables with
+     * spaces in field names working, and its trimmed form otherwise.
+     */
+    private static List<String> resolveVectorFields(
+            @Nullable String vectorFields, List<String> fieldNames) {
+        List<String> fields = new ArrayList<>();
+        if (vectorFields == null) {
+            return fields;
+        }
+        for (String field : vectorFields.trim().split(",")) {
+            String name = fieldNames.contains(field) ? field : field.trim();
+            if (!name.isEmpty()) {
+                fields.add(name);
+            }
+        }
+        return fields;
+    }
+
     public long vectorTargetFileSize() {
         return options.getOptional(VECTOR_TARGET_FILE_SIZE)
                 .map(MemorySize::getBytes)
                 .orElse(targetFileSize(false));
+    }
+
+    public boolean vectorCompactionEnabled() {
+        return options.get(VECTOR_COMPACTION_ENABLED);
     }
 
     public boolean vectorSearchDistributeEnabled() {
@@ -4597,216 +5353,236 @@ public class CoreOptions implements Serializable {
         return options.get(VECTOR_SEARCH_LATERAL_JOIN_BATCH_SIZE);
     }
 
-    public boolean primaryKeyVectorIndexEnabled() {
-        return options.getOptional(PK_VECTOR_INDEX_COLUMNS).isPresent();
+    public int primaryKeyIndexBuildParallelism() {
+        int parallelism = options.get(PK_INDEX_BUILD_PARALLELISM);
+        checkArgument(
+                parallelism > 0,
+                "%s must be greater than zero, but is %s.",
+                PK_INDEX_BUILD_PARALLELISM.key(),
+                parallelism);
+        return parallelism;
     }
 
-    public boolean primaryKeyFullTextIndexEnabled() {
-        return options.getOptional(PK_FULL_TEXT_INDEX_COLUMNS).isPresent();
+    public boolean fullTextIndexEnabled() {
+        return !fullTextIndexColumns().isEmpty();
     }
 
-    public List<String> primaryKeyVectorIndexColumns() {
-        return primaryKeyIndexColumns(PK_VECTOR_INDEX_COLUMNS);
+    public boolean fmIndexEnabled() {
+        return !fmIndexColumns().isEmpty();
     }
 
-    public List<String> primaryKeyBTreeIndexColumns() {
-        return primaryKeyIndexColumns(PK_BTREE_INDEX_COLUMNS);
+    /**
+     * Whether any source-backed primary-key index (vector, full-text, FM, BTree, bitmap,
+     * multivalue) is configured.
+     */
+    public boolean primaryKeyIndexEnabled() {
+        return !VectorIndexOptions.columns(options).isEmpty()
+                || fullTextIndexEnabled()
+                || fmIndexEnabled()
+                || !btreeIndexColumns().isEmpty()
+                || !bitmapIndexColumns().isEmpty()
+                || !multiValueIndexColumns().isEmpty();
     }
 
-    public List<String> primaryKeyBitmapIndexColumns() {
-        return primaryKeyIndexColumns(PK_BITMAP_INDEX_COLUMNS);
+    public List<String> btreeIndexColumns() {
+        return globalIndexColumns("btree");
     }
 
-    public List<String> primaryKeyFullTextIndexColumns() {
-        return primaryKeyIndexColumns(PK_FULL_TEXT_INDEX_COLUMNS);
+    public List<String> bitmapIndexColumns() {
+        return globalIndexColumns("bitmap");
     }
 
-    private List<String> primaryKeyIndexColumns(ConfigOption<String> option) {
-        String columns = options.get(option);
+    public List<String> multiValueIndexColumns() {
+        return globalIndexColumns("multivalue");
+    }
+
+    public List<String> fullTextIndexColumns() {
+        return globalIndexColumns("full-text");
+    }
+
+    public List<String> fmIndexColumns() {
+        return globalIndexColumns("fm");
+    }
+
+    public List<String> vectorIndexColumns(String type) {
+        return VectorIndexOptions.columns(options, type);
+    }
+
+    /** Index implementation identifiers declared with {@code global-index.<type>.index-columns}. */
+    public List<String> globalIndexTypes() {
+        String prefix = "global-index.";
+        return options.toMap().keySet().stream()
+                .filter(
+                        k ->
+                                k.startsWith(prefix)
+                                        && k.lastIndexOf('.') >= prefix.length()
+                                        && (k.endsWith(".index-columns")
+                                                || k.endsWith(".index-column")))
+                .map(k -> k.substring(prefix.length(), k.lastIndexOf('.')))
+                .distinct()
+                .sorted()
+                .collect(Collectors.toList());
+    }
+
+    public static boolean isVectorIndexType(String type) {
+        return !Arrays.asList("btree", "bitmap", "multivalue", "full-text", "fm", "rtree")
+                .contains(type);
+    }
+
+    public List<String> globalIndexColumns(String type) {
+        String columns = options.get("global-index." + type + ".index-columns");
         if (columns == null) {
-            return Collections.emptyList();
+            columns = options.get("global-index." + type + ".index-column");
         }
-        return Arrays.stream(columns.split(",", -1)).map(String::trim).collect(Collectors.toList());
+        if (columns == null) {
+            columns = options.get("pk-" + type + ".index.columns");
+        }
+        return indexColumns(columns);
     }
 
-    public Options primaryKeyBTreeIndexOptions(String column) {
-        return primaryKeySortedIndexOptions(column, "pk-btree", "btree-index.");
+    private static List<String> indexColumns(@Nullable String columns) {
+        return columns == null
+                ? Collections.emptyList()
+                : Arrays.stream(columns.split(",", -1))
+                        .map(String::trim)
+                        .collect(Collectors.toList());
     }
 
-    public Options primaryKeyBitmapIndexOptions(String column) {
-        return primaryKeySortedIndexOptions(column, "pk-bitmap", "bitmap-index.");
-    }
-
-    public Options primaryKeyFullTextIndexOptions(String column) {
-        String optionKey = "fields." + column + ".pk-full-text.index.options";
-        TreeMap<String, String> resolved = new TreeMap<>();
-        for (Map.Entry<String, String> entry : toConfiguration().toMap().entrySet()) {
-            if (entry.getKey().startsWith("full-text.")) {
-                resolved.put(entry.getKey(), entry.getValue());
+    public String globalIndexColumnsOptionKey(String type) {
+        for (String suffix : Arrays.asList(".index-columns", ".index-column")) {
+            String key = "global-index." + type + suffix;
+            if (options.get(key) != null) {
+                return key;
             }
         }
-
-        String serialized = options.get(optionKey);
-        if (serialized == null || serialized.trim().isEmpty()) {
-            return new Options(resolved);
-        }
-
-        LinkedHashMap<String, String> parsed;
-        try {
-            parsed = JsonSerdeUtil.parseJsonMap(serialized, String.class);
-        } catch (RuntimeException e) {
-            throw new IllegalArgumentException(
-                    optionKey + " must be a JSON object of option key-value pairs.", e);
-        }
-
-        for (Map.Entry<String, String> entry : parsed.entrySet()) {
-            String key = entry.getKey();
-            String value = entry.getValue();
-            checkArgument(
-                    key != null && !key.trim().isEmpty(),
-                    "%s contains an empty option key.",
-                    optionKey);
-            checkArgument(value != null, "%s value for key %s must not be null.", optionKey, key);
-            String qualifiedKey = key.startsWith("full-text.") ? key : "full-text." + key;
-            String previous = resolved.put(qualifiedKey, value);
-            checkArgument(
-                    previous == null || previous.equals(value),
-                    "%s defines conflicting values for %s.",
-                    optionKey,
-                    qualifiedKey);
-        }
-        return new Options(resolved);
+        String legacy = "pk-" + type + ".index.columns";
+        return options.get(legacy) != null ? legacy : "global-index." + type + ".index-columns";
     }
 
-    private Options primaryKeySortedIndexOptions(
-            String column, String optionFamily, String algorithmPrefix) {
-        Options resolved = new Options(toConfiguration().toMap());
-        resolved.remove("sorted-index.records-per-range");
-        String optionKey = "fields." + column + "." + optionFamily + ".index.options";
-        String serialized = options.get(optionKey);
-        if (serialized == null || serialized.trim().isEmpty()) {
+    /**
+     * Resolves implementation defaults and field overrides for either table mode.
+     *
+     * <p>The shared field JSON object takes precedence over the legacy JSON object. Short keys are
+     * qualified with the implementation's existing option prefix.
+     */
+    public Options globalIndexOptions(@Nullable String type, String column) {
+        Options resolved = new Options(options.toMap(), options);
+        if (type == null) {
             return resolved;
         }
-
-        LinkedHashMap<String, String> parsed;
-        try {
-            parsed = JsonSerdeUtil.parseJsonMap(serialized, String.class);
-        } catch (RuntimeException e) {
-            throw new IllegalArgumentException(
-                    optionKey + " must be a JSON object of option key-value pairs.", e);
-        }
-
-        for (Map.Entry<String, String> entry : parsed.entrySet()) {
-            String key = entry.getKey();
-            String value = entry.getValue();
-            checkArgument(
-                    key != null && !key.trim().isEmpty(),
-                    "%s contains an empty option key.",
-                    optionKey);
-            checkArgument(value != null, "%s value for key %s must not be null.", optionKey, key);
-            String qualifiedKey =
-                    key.startsWith(algorithmPrefix) || key.startsWith("fields.")
-                            ? key
-                            : algorithmPrefix + key;
-            String previous = resolved.get(qualifiedKey);
-            checkArgument(
-                    previous == null || previous.equals(value),
-                    "%s defines conflicting values for %s.",
-                    optionKey,
-                    qualifiedKey);
-            resolved.setString(qualifiedKey, value);
-        }
-        return resolved;
-    }
-
-    public String primaryKeyVectorIndexColumn() {
-        List<String> columns = primaryKeyVectorIndexColumns();
-        checkArgument(
-                columns.size() == 1,
-                "pk-vector.index.columns must contain exactly one column in the first release, but is %s.",
-                columns);
-        return columns.get(0);
-    }
-
-    @Nullable
-    public String primaryKeyVectorIndexType(String column) {
-        return options.get("fields." + column + ".pk-vector.index.type");
-    }
-
-    @Nullable
-    private String primaryKeyVectorIndexOptionsJson(String column) {
-        return options.get("fields." + column + ".pk-vector.index.options");
-    }
-
-    public Options primaryKeyVectorIndexOptions(String column) {
-        Options resolved = new Options(toConfiguration().toMap());
-        for (Map.Entry<String, String> option :
-                primaryKeyVectorAlgorithmOptions(column).entrySet()) {
-            resolved.setString(option.getKey(), option.getValue());
-        }
-        return resolved;
-    }
-
-    private Map<String, String> primaryKeyVectorAlgorithmOptions(String column) {
-        String indexTypeKey = "fields." + column + ".pk-vector.index.type";
-        String indexOptionsKey = "fields." + column + ".pk-vector.index.options";
-        String algorithm = primaryKeyVectorIndexType(column);
-        checkArgument(
-                algorithm != null && !algorithm.trim().isEmpty(),
-                "%s must be configured before resolving index options.",
-                indexTypeKey);
-        TreeMap<String, String> algorithmOptions = new TreeMap<>();
-        String algorithmPrefix = algorithm + ".";
+        boolean vector = isVectorIndexType(type);
+        String prefix = vector || "full-text".equals(type) ? type + "." : type + "-index.";
         String fieldPrefix = "fields." + column + ".";
-        for (Map.Entry<String, String> entry : toConfiguration().toMap().entrySet()) {
-            if (entry.getKey().startsWith(algorithmPrefix)
-                    || (entry.getKey().startsWith(fieldPrefix)
-                            && !entry.getKey().startsWith(fieldPrefix + "pk-vector."))) {
-                algorithmOptions.put(entry.getKey(), entry.getValue());
-            }
-        }
-        String serialized = primaryKeyVectorIndexOptionsJson(column);
+        String sharedKey = fieldPrefix + "index-options";
+        boolean shared = options.get(sharedKey) != null;
+        String optionKey =
+                shared
+                        ? sharedKey
+                        : fieldPrefix + "pk-" + (vector ? "vector" : type) + ".index.options";
+        String serialized = options.get(optionKey);
         if (serialized != null && !serialized.trim().isEmpty()) {
-            LinkedHashMap<String, String> parsed;
-            try {
-                parsed = JsonSerdeUtil.parseJsonMap(serialized, String.class);
-            } catch (RuntimeException e) {
-                throw new IllegalArgumentException(
-                        indexOptionsKey + " must be a JSON object of option key-value pairs.", e);
-            }
-            for (Map.Entry<String, String> entry : parsed.entrySet()) {
+            for (Map.Entry<String, String> entry :
+                    parseIndexOptions(serialized, optionKey, type).entrySet()) {
                 String key = entry.getKey();
                 String value = entry.getValue();
                 checkArgument(
                         key != null && !key.trim().isEmpty(),
                         "%s contains an empty option key.",
-                        indexOptionsKey);
+                        optionKey);
                 checkArgument(
-                        value != null,
-                        "%s value for key %s must not be null.",
-                        indexOptionsKey,
-                        key);
-                String qualifiedKey =
-                        key.startsWith(algorithmPrefix) || key.startsWith("fields.")
-                                ? key
-                                : algorithmPrefix + key;
-                String previous = algorithmOptions.put(qualifiedKey, value);
+                        value != null, "%s value for key %s must not be null.", optionKey, key);
+                String qualified =
+                        key.startsWith(prefix) || key.startsWith("fields.") ? key : prefix + key;
+                String previous = resolved.get(qualified);
                 checkArgument(
-                        previous == null || previous.equals(value),
+                        shared || previous == null || previous.equals(value),
                         "%s defines conflicting values for %s.",
-                        indexOptionsKey,
-                        qualifiedKey);
+                        optionKey,
+                        qualified);
+                resolved.setString(qualified, value);
+                if (vector && qualified.startsWith(prefix)) {
+                    String shortKey = qualified.substring(prefix.length());
+                    if (shared) {
+                        // Native vector implementations also accept the flat field syntax.
+                        resolved.setString(fieldPrefix + shortKey, value);
+                    }
+                }
             }
         }
-        algorithmOptions.put(algorithmPrefix + "metric", primaryKeyVectorDistanceMetric(column));
-        return algorithmOptions;
+        return resolved;
     }
 
-    public String primaryKeyVectorDistanceMetric(String column) {
-        String metric = options.get("fields." + column + ".pk-vector.distance.metric");
-        return (metric == null ? "inner_product" : metric)
-                .toLowerCase(Locale.ROOT)
-                .replace('-', '_');
+    private static LinkedHashMap<String, String> parseIndexOptions(
+            String serialized, String optionKey, String type) {
+        if (!optionKey.endsWith(".index-options")) {
+            try {
+                return JsonSerdeUtil.parseJsonMap(serialized, String.class);
+            } catch (RuntimeException e) {
+                throw new IllegalArgumentException(
+                        optionKey + " must be a JSON object of option key-value pairs.", e);
+            }
+        }
+        try {
+            JsonNode root = JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.readTree(serialized);
+            checkArgument(
+                    root != null && root.isObject(),
+                    "%s must be a JSON object of option key-value pairs.",
+                    optionKey);
+            LinkedHashMap<String, String> parsed = new LinkedHashMap<>();
+            Iterator<Map.Entry<String, JsonNode>> fields = root.fields();
+            while (fields.hasNext()) {
+                Map.Entry<String, JsonNode> entry = fields.next();
+                checkArgument(
+                        !entry.getValue().isNull(),
+                        "%s value for key %s must not be null.",
+                        optionKey,
+                        entry.getKey());
+                if ("full-text".equals(type) && entry.getValue().isArray()) {
+                    List<String> values = new ArrayList<>();
+                    entry.getValue().forEach(value -> values.add(value.asText()));
+                    parsed.put(entry.getKey(), String.join(";", values));
+                } else {
+                    parsed.put(
+                            entry.getKey(),
+                            entry.getValue().isValueNode()
+                                    ? entry.getValue().asText()
+                                    : entry.getValue().toString());
+                }
+            }
+            return parsed;
+        } catch (IOException e) {
+            throw new IllegalArgumentException(
+                    optionKey + " must be a JSON object of option key-value pairs.", e);
+        }
+    }
+
+    public Options btreeIndexOptions(String column) {
+        return sortedIndexOptions(column, "btree");
+    }
+
+    public Options bitmapIndexOptions(String column) {
+        return sortedIndexOptions(column, "bitmap");
+    }
+
+    public Options multiValueIndexOptions(String column) {
+        return sortedIndexOptions(column, "multivalue");
+    }
+
+    public Options fmIndexOptions(String column) {
+        return sortedIndexOptions(column, "fm");
+    }
+
+    public Options fullTextIndexOptions(String column) {
+        Map<String, String> resolved = globalIndexOptions("full-text", column).toMap();
+        resolved.keySet().removeIf(key -> !key.startsWith("full-text."));
+        return new Options(resolved);
+    }
+
+    private Options sortedIndexOptions(String column, String type) {
+        Options resolved = globalIndexOptions(type, column);
+        resolved.remove("sorted-index.records-per-file");
+        resolved.remove("sorted-index.records-per-range");
+        return resolved;
     }
 
     /** Specifies the merge engine for table with primary key. */
@@ -5000,6 +5776,30 @@ public class CoreOptions implements Serializable {
         private final String description;
 
         ChangelogProducer(String value, String description) {
+            this.value = value;
+            this.description = description;
+        }
+
+        @Override
+        public String toString() {
+            return value;
+        }
+
+        @Override
+        public InlineElement getDescription() {
+            return text(description);
+        }
+    }
+
+    /** Initial snapshot mode for dedicated streaming compaction. */
+    public enum CompactionInitialScanMode implements DescribedEnum {
+        EARLIEST("earliest", "Read snapshots from the earliest available snapshot."),
+        LATEST("latest", "Read the latest snapshot as the initial full baseline.");
+
+        private final String value;
+        private final String description;
+
+        CompactionInitialScanMode(String value, String description) {
             this.value = value;
             this.description = description;
         }
@@ -5351,6 +6151,13 @@ public class CoreOptions implements Serializable {
                 "entropy-inject",
                 "When writing a new file, a path is chosen based on the hash value of the file's content."),
 
+        ENTROPY_INJECT_TEMPLATE(
+                "entropy-inject-template",
+                "Uses a single path template in data-file.external-paths containing a '{hash}' placeholder. "
+                        + "The placeholder is replaced in place by hash directories computed from the file name. "
+                        + "Place '{hash}' before the database and table directories to share object storage prefixes across tables. "
+                        + "This strategy cannot be enabled or disabled on an existing table."),
+
         WEIGHTED(
                 "weight-robin",
                 "When writing a new file, a path is chosen based on configured weights.");
@@ -5545,6 +6352,17 @@ public class CoreOptions implements Serializable {
                 key(FIELDS_PREFIX + "." + fieldName + "." + MERGE_MAP_TS_FIELD)
                         .stringType()
                         .noDefaultValue());
+    }
+
+    public boolean fieldMergeMapOverwriteOnEqualTs(String fieldName) {
+        return options.get(
+                key(FIELDS_PREFIX + "." + fieldName + "." + MERGE_MAP_OVERWRITE_ON_EQUAL_TS)
+                        .booleanType()
+                        .defaultValue(false)
+                        .withDescription(
+                                "For merge_map_with_keytime, overwrite the accumulated ROW with "
+                                        + "the input ROW when their timestamps are equal. "
+                                        + "This follows merge order, not wall-clock arrival order."));
     }
 
     public MapStorageLayout mapStorageLayout(String fieldName) {

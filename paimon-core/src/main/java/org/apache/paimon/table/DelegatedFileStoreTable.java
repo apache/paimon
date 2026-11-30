@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.FileStore;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.consumer.ConsumerManager;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.manifest.IndexManifestEntry;
@@ -31,6 +32,7 @@ import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.table.query.LocalTableQuery;
+import org.apache.paimon.table.sink.KeyAndBucketExtractor;
 import org.apache.paimon.table.sink.RowKeyExtractor;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.sink.TableWriteImpl;
@@ -40,6 +42,7 @@ import org.apache.paimon.table.source.InnerTableRead;
 import org.apache.paimon.table.source.StreamDataTableScan;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.tag.TagAutoManager;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.BranchManager;
 import org.apache.paimon.utils.ChangelogManager;
 import org.apache.paimon.utils.DVMetaCache;
@@ -55,6 +58,7 @@ import javax.annotation.Nullable;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Function;
 
 /** Delegated {@link FileStoreTable}. */
 public abstract class DelegatedFileStoreTable implements FileStoreTable {
@@ -143,6 +147,17 @@ public abstract class DelegatedFileStoreTable implements FileStoreTable {
     @Override
     public SegmentsCache<Path> getManifestCache() {
         return wrapped.getManifestCache();
+    }
+
+    @Override
+    public void setManifestSidecarCache(SegmentsCache<Path> manifestSidecarCache) {
+        wrapped.setManifestSidecarCache(manifestSidecarCache);
+    }
+
+    @Nullable
+    @Override
+    public SegmentsCache<Path> getManifestSidecarCache() {
+        return wrapped.getManifestSidecarCache();
     }
 
     @Override
@@ -347,8 +362,10 @@ public abstract class DelegatedFileStoreTable implements FileStoreTable {
 
     @Override
     public TableWriteImpl<?> newWrite(
-            String commitUser, @Nullable Integer writeId, RowKeyExtractor rowKeyExtractor) {
-        return wrapped.newWrite(commitUser, writeId, rowKeyExtractor);
+            String commitUser,
+            @Nullable Integer writeId,
+            Function<RowType, KeyAndBucketExtractor<InternalRow>> keyAndBucketExtractorFactory) {
+        return wrapped.newWrite(commitUser, writeId, keyAndBucketExtractorFactory);
     }
 
     @Override

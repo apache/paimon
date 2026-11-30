@@ -19,8 +19,7 @@
 package org.apache.spark.sql.execution.shim
 
 import org.apache.paimon.Snapshot
-import org.apache.paimon.spark.SparkCatalog
-import org.apache.paimon.spark.catalog.FormatTableCatalog
+import org.apache.paimon.spark.{SparkCatalog, SparkGenericCatalog}
 import org.apache.paimon.spark.write.PaimonWriteOptions
 
 import org.apache.spark.sql.{SparkSession, Strategy}
@@ -28,7 +27,7 @@ import org.apache.spark.sql.catalyst.analysis.ResolvedDBObjectName
 import org.apache.spark.sql.catalyst.plans.logical.{CreateTableAsSelect, LogicalPlan, TableSpec}
 import org.apache.spark.sql.execution.{PaimonTableAsSelectHelper, SparkPlan}
 import org.apache.spark.sql.execution.PaimonTableAsSelectHelper._
-import org.apache.spark.sql.execution.datasources.v2.CreateTableAsSelectExec
+import org.apache.spark.sql.execution.datasources.v2.{CreateTableAsSelectExec, DataSourceV2Strategy, PaimonTableAsSelectWriteExec}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 import scala.collection.JavaConverters._
@@ -51,32 +50,36 @@ case class PaimonCreateTableAsSelectStrategy(spark: SparkSession)
         splitTableAndWriteOptions(options)
       val qualifiedSpec = qualifyTableSpec(tableSpec, tableOptions)
 
-      val isPartitionedFormatTable = {
-        catalog match {
-          case formatCatalog: FormatTableCatalog =>
-            formatCatalog.isFormatTable(qualifiedSpec.provider.orNull) && parts.nonEmpty
-          case _ => false
-        }
-      }
-
-      if (isPartitionedFormatTable) {
-        throw new UnsupportedOperationException(
-          "Using CTAS with partitioned format table is not supported yet.")
-      }
-
-      CreateTableAsSelectExec(
-        catalog.asTableCatalog,
+      catalog.checkPartitionedFormatTableCtas(
         ident.asIdentifier,
-        parts,
-        query,
-        planLater(query),
-        qualifiedSpec,
-        new CaseInsensitiveStringMap(
-          (writeOptions +
-            (PaimonWriteOptions.OPERATION_OPTION -> Snapshot.Operation.CREATE_TABLE_AS_SELECT
-              .name())).asJava),
-        ifNotExists
-      ) :: Nil
+        qualifiedSpec.provider.orNull,
+        parts.nonEmpty,
+        qualifiedSpec.properties.asJava)
+
+      PaimonTableAsSelectWriteExec.prepare(
+        CreateTableAsSelectExec(
+          catalog.asTableCatalog,
+          ident.asIdentifier,
+          parts,
+          query,
+          planLater(query),
+          qualifiedSpec,
+          new CaseInsensitiveStringMap(
+            (writeOptions +
+              (PaimonWriteOptions.OPERATION_OPTION -> Snapshot.Operation.CREATE_TABLE_AS_SELECT
+                .name())).asJava),
+          ifNotExists
+        )) :: Nil
+    case create @ CreateTableAsSelect(
+          ResolvedDBObjectName(catalog: SparkGenericCatalog, _),
+          _,
+          _,
+          tableSpec: TableSpec,
+          _,
+          _) if supportsCatalog(catalog, tableSpec.provider.orNull) =>
+      new DataSourceV2Strategy(spark)
+        .apply(create)
+        .map(exec => PaimonTableAsSelectWriteExec.prepare(exec))
     case _ => Nil
   }
 }

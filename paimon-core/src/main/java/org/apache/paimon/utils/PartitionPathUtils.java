@@ -42,6 +42,7 @@ import java.util.BitSet;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -163,6 +164,46 @@ public class PartitionPathUtils {
     /** Conservatively validate a spec when the physical partition layout is unknown. */
     public static void validatePartitionSpecForPath(Map<String, String> partitionSpec) {
         validatePartitionSpecForPath(partitionSpec, true);
+    }
+
+    /**
+     * Write-side guard for the value-only partition layout.
+     *
+     * <p>Scans treat any value-only directory whose name starts with {@code '_'} or {@code '.'} as
+     * a hidden staging or metadata directory (see {@link #isHiddenName}) and skip it, so a
+     * partition written under such a value and all of its data would silently disappear from every
+     * read with no error at write or scan time. Validating the value here turns that silent data
+     * loss into a loud write-time failure.
+     *
+     * <p>The configured default partition name stays allowed because scans deliberately un-hide
+     * exactly that name (see {@link #isHiddenFile}). Callers only reach this for the value-only
+     * layout; the key-value layout writes {@code pt=<value>} directories whose leading {@code '_'}
+     * or {@code '.'} is contributed by the column name, not the value, and is therefore never
+     * hidden.
+     */
+    public static void validatePartitionValueForWrite(
+            String value, boolean onlyValueInPath, @Nullable String defaultPartValue) {
+        validatePartitionValueForPath(value, onlyValueInPath);
+        if (onlyValueInPath && !value.equals(defaultPartValue) && isHiddenName(value)) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Partition value '%s' cannot be written in a value-only partition "
+                                    + "layout: scans treat a directory whose name starts with '_' or "
+                                    + "'.' as hidden and would silently drop this partition and all "
+                                    + "of its data. Use a partition value that does not start with "
+                                    + "'_' or '.', or switch to the key-value partition layout.",
+                            value));
+        }
+    }
+
+    /** Validate every value of a partition spec against the write-side value-only rules. */
+    public static void validatePartitionSpecForWrite(
+            Iterable<String> partitionValues,
+            boolean onlyValueInPath,
+            @Nullable String defaultPartValue) {
+        for (String value : partitionValues) {
+            validatePartitionValueForWrite(value, onlyValueInPath, defaultPartValue);
+        }
     }
 
     /**
@@ -302,7 +343,7 @@ public class PartitionPathUtils {
         if (c < 16) {
             sb.append('0');
         }
-        sb.append(Integer.toHexString(c).toUpperCase());
+        sb.append(Integer.toHexString(c).toUpperCase(Locale.ROOT));
     }
 
     public static String unescapePathName(String path) {
@@ -683,10 +724,23 @@ public class PartitionPathUtils {
     private static boolean isHiddenFile(
             Path path, boolean onlyValueInPath, @Nullable String defaultPartValue) {
         String name = path.getName();
-        if (onlyValueInPath && defaultPartValue != null && defaultPartValue.equals(name)) {
+        if (onlyValueInPath && name.equals(defaultPartitionDirName(defaultPartValue))) {
             return false;
         }
         return isHiddenName(name);
+    }
+
+    /**
+     * The directory name of the default partition, which the writer escapes as every value. In the
+     * value-only layout, scans and cleanups do not hide it although it may start with {@code '_'}
+     * or {@code '.'}. Null when there is no default partition name or it is empty, which names no
+     * directory.
+     */
+    @Nullable
+    public static String defaultPartitionDirName(@Nullable String defaultPartValue) {
+        return defaultPartValue == null || defaultPartValue.isEmpty()
+                ? null
+                : escapePathName(defaultPartValue);
     }
 
     /** Whether a single path component is hidden by the {@code '_'} / {@code '.'} convention. */

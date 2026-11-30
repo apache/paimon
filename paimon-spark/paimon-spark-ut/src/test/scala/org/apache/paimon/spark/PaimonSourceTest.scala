@@ -18,17 +18,36 @@
 
 package org.apache.paimon.spark
 
-import org.apache.paimon.spark.sources.PaimonSourceOffset
+import org.apache.paimon.CoreOptions
+import org.apache.paimon.schema.{SchemaManager, TableSchema}
+import org.apache.paimon.spark.sources.{PaimonMicroBatchStream, PaimonSourceOffset}
+import org.apache.paimon.table.DataTable
+import org.apache.paimon.utils.InstantiationUtil
 
-import org.apache.spark.sql.Row
-import org.apache.spark.sql.streaming.{StreamingQueryException, StreamTest, Trigger}
+import org.apache.spark.sql.{Dataset, Row}
+import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, StreamTest, Trigger}
 import org.junit.jupiter.api.Assertions
+import org.mockito.Mockito.{mock, times, verify, when}
 
-import java.util.concurrent.TimeUnit
+import java.lang.{Long => JLong}
+import java.util.{Collections, List => JList, Optional}
+import java.util.concurrent.{atomic, TimeUnit}
+
+import scala.collection.JavaConverters._
 
 class PaimonSourceTest extends PaimonSparkTestBase with StreamTest {
 
   import testImplicits._
+
+  private def testMetadata(
+      writtenColumnIds: => Optional[JList[Integer]]): PaimonMicroBatchMetadata =
+    new PaimonMicroBatchMetadata("source", "start", "end", 0, () => writtenColumnIds)
+
+  private def withStartedQuery(query: => StreamingQuery)(body: StreamingQuery => Unit): Unit = {
+    val started = query
+    try body(started)
+    finally started.stop()
+  }
 
   test("Paimon Source: EQUAL_NULL_SAFE") {
     withTempDir {
@@ -45,6 +64,327 @@ class PaimonSourceTest extends PaimonSparkTestBase with StreamTest {
           val nullDF = spark.sql("SELECT * FROM T WHERE b <=> null")
           checkAnswer(nullDF, Seq(Row(1, null), Row(2, null), Row(4, null)))
         }
+    }
+  }
+
+  test("Paimon Source: keep micro-batch metadata on the driver") {
+    val metadata = testMetadata(Optional.of(Collections.singletonList(Integer.valueOf(1))))
+    val partition = PaimonMicroBatchInputPartition(Seq.empty, metadata)
+
+    val restored = InstantiationUtil.clone(partition)
+
+    assert(restored.splits.isEmpty)
+    assert(restored.metadata == null)
+  }
+
+  test("Paimon Source: lazily memoize micro-batch written columns") {
+    val evaluations = new atomic.AtomicInteger()
+    val expected = Collections.singletonList(Integer.valueOf(1))
+    val metadata = testMetadata {
+      evaluations.incrementAndGet()
+      Optional.of(expected)
+    }
+
+    assert(evaluations.get() == 0)
+    assert(metadata.writtenColumnIds == Optional.of(expected))
+    assert(metadata.writtenColumnIds == Optional.of(expected))
+    assert(evaluations.get() == 1)
+
+    val equivalent = testMetadata {
+      throw new AssertionError("Equality must not evaluate the thunk.")
+    }
+    assert(metadata == equivalent)
+    assert(metadata.hashCode() == equivalent.hashCode())
+  }
+
+  test("Paimon Source: cache schemas for the stream lifetime") {
+    val table = mock(classOf[DataTable])
+    val schemaManager = mock(classOf[SchemaManager])
+    val initialSchema = mock(classOf[TableSchema])
+    val evolvedSchema = mock(classOf[TableSchema])
+    when(table.options()).thenReturn(Collections.emptyMap[String, String]())
+    when(table.schemaManager()).thenReturn(schemaManager)
+    when(schemaManager.schema(1L)).thenReturn(initialSchema)
+    when(schemaManager.schema(2L)).thenReturn(evolvedSchema)
+
+    val stream = new PaimonMicroBatchStream(table, null, "checkpoint")
+
+    assert(stream.schemaLoader.apply(JLong.valueOf(1L)) eq initialSchema)
+    assert(stream.schemaLoader.apply(JLong.valueOf(1L)) eq initialSchema)
+    assert(stream.schemaLoader.apply(JLong.valueOf(2L)) eq evolvedSchema)
+    assert(stream.schemaLoader.apply(JLong.valueOf(2L)) eq evolvedSchema)
+    verify(schemaManager, times(1)).schema(1L)
+    verify(schemaManager, times(1)).schema(2L)
+  }
+
+  test("Paimon Source: expose written columns to raw foreachBatch") {
+    withTempDir {
+      checkpointDir =>
+        val TableSnapshotState(_, location, snapshotData, _, _) =
+          prepareTableAndGetLocation(1, hasPk = true)
+        val expectedFieldIds =
+          loadTable("T").schema().fields().asScala.map(field => Integer.valueOf(field.id())).sorted
+        @volatile var writtenColumnIds: JList[Integer] = null
+        @volatile var metadataLookupStartedNoSparkJob = false
+        @volatile var rowCount = 0L
+
+        withStartedQuery(
+          spark.readStream
+            .format("paimon")
+            .load(location)
+            .select("a")
+            .writeStream
+            .option("checkpointLocation", checkpointDir.getCanonicalPath)
+            .foreachBatch {
+              (batch: Dataset[Row], _: Long) =>
+                val jobGroup = s"written-columns-metadata-${System.nanoTime()}"
+                val previousJobGroup = spark.sparkContext.getLocalProperty("spark.jobGroup.id")
+                spark.sparkContext.setLocalProperty("spark.jobGroup.id", jobGroup)
+                val metadata =
+                  try {
+                    PaimonSparkMicroBatchMetadata.writtenColumnIds(batch)
+                  } finally {
+                    metadataLookupStartedNoSparkJob =
+                      spark.sparkContext.statusTracker.getJobIdsForGroup(jobGroup).isEmpty
+                    spark.sparkContext.setLocalProperty("spark.jobGroup.id", previousJobGroup)
+                  }
+                if (metadata.isPresent) {
+                  writtenColumnIds = metadata.get()
+                }
+                rowCount += batch.count()
+                ()
+            }
+            .start()) {
+          query =>
+            query.processAllAvailable()
+            assert(writtenColumnIds == expectedFieldIds.asJava)
+            assert(metadataLookupStartedNoSparkJob)
+            assert(rowCount == snapshotData.size)
+        }
+    }
+  }
+
+  test("Paimon Source: expose exact offset ranges for split full snapshots") {
+    withTempDir {
+      checkpointDir =>
+        val TableSnapshotState(_, location, snapshotData, _, _) =
+          prepareTableAndGetLocation(3, hasPk = true)
+        @volatile var ranges = Vector.empty[(Long, String, String)]
+        @volatile var rowCount = 0L
+
+        withStartedQuery(
+          spark.readStream
+            .format("paimon")
+            .option(CoreOptions.CONSUMER_ID.key(), "offset-range-test")
+            .option("scan.mode", "latest-full")
+            .option("read.stream.maxFilesPerTrigger", "1")
+            .load(location)
+            .writeStream
+            .option("checkpointLocation", checkpointDir.getCanonicalPath)
+            .foreachBatch {
+              (batch: Dataset[Row], batchId: Long) =>
+                val range = PaimonSparkMicroBatchMetadata.offsetRange(batch, batchId)
+                assert(range.isPresent)
+                assert(!PaimonSparkMicroBatchMetadata.offsetRange(batch, batchId + 1).isPresent)
+                ranges :+= ((batchId, range.get().startOffset, range.get().endOffset))
+                rowCount += batch.count()
+                ()
+            }
+            .start()) {
+          query =>
+            query.processAllAvailable()
+            assert(ranges.size >= 2)
+            assert(rowCount == snapshotData.size)
+            assert(ranges.map(_._1) == ranges.indices.map(_.toLong))
+            assert(ranges.sliding(2).forall(pair => pair.size < 2 || pair.head._3 == pair(1)._2))
+            val firstEnd = PaimonSourceOffset(ranges.head._3)
+            val lastEnd = PaimonSourceOffset(ranges.last._3)
+            assert(firstEnd.scanSnapshot)
+            assert(firstEnd.totalSplits.exists(_ > 1L))
+            assert(firstEnd.index < firstEnd.totalSplits.get - 1L)
+            assert(lastEnd.snapshotCompleted)
+        }
+    }
+  }
+
+  test("Paimon Source: expose the offset range of an empty full snapshot") {
+    withTempDir {
+      checkpointDir =>
+        spark.sql(
+          "CREATE TABLE T (a INT, b STRING) TBLPROPERTIES ('primary-key'='a', 'bucket'='2')")
+        val location = loadTable("T").location().toString
+        spark.sql("INSERT INTO T VALUES (1, 'before')")
+        spark.sql("INSERT OVERWRITE T SELECT * FROM T WHERE false")
+        val emptySnapshotId = loadTable("T").snapshotManager().latestSnapshotId()
+        @volatile var ranges = Vector.empty[(String, String)]
+
+        withStartedQuery(
+          spark.readStream
+            .format("paimon")
+            .option(CoreOptions.CONSUMER_ID.key(), "empty-offset-range-test")
+            .load(location)
+            .writeStream
+            .option("checkpointLocation", checkpointDir.getCanonicalPath)
+            .foreachBatch {
+              (batch: Dataset[Row], batchId: Long) =>
+                val range = PaimonSparkMicroBatchMetadata.offsetRange(batch, batchId)
+                assert(range.isPresent)
+                if (batchId == 0) {
+                  assert(!PaimonSparkMicroBatchMetadata.writtenColumnIds(batch).isPresent)
+                  assert(batch.count() == 0L)
+                }
+                assert(!PaimonSparkMicroBatchMetadata.offsetRange(batch, batchId + 1).isPresent)
+                ranges :+= ((range.get().startOffset, range.get().endOffset))
+                ()
+            }
+            .start()) {
+          query =>
+            query.processAllAvailable()
+            assert(ranges.size == 1)
+            val start = PaimonSourceOffset(ranges.head._1)
+            val end = PaimonSourceOffset(ranges.head._2)
+            assert(start.snapshotId == emptySnapshotId)
+            assert(start.scanSnapshot)
+            assert(end.snapshotId == emptySnapshotId + 1L)
+            assert(end.emptySnapshotCompleted)
+
+            spark.sql("INSERT INTO T VALUES (2, 'after')")
+            query.processAllAvailable()
+            assert(ranges.size == 2)
+            assert(ranges(1)._1 == ranges.head._2)
+            assert(PaimonSourceOffset(ranges(1)._2).snapshotId == emptySnapshotId + 1L)
+        }
+    }
+  }
+
+  test("Paimon Source: expose written columns for a self-union") {
+    withTempDir {
+      checkpointDir =>
+        val TableSnapshotState(_, location, _, _, _) =
+          prepareTableAndGetLocation(1, hasPk = true)
+        val expectedFieldIds =
+          loadTable("T").schema().fields().asScala.map(field => Integer.valueOf(field.id())).sorted
+        @volatile var writtenColumnIds: JList[Integer] = null
+
+        val source = spark.readStream
+          .format("paimon")
+          .load(location)
+        withStartedQuery(
+          source
+            .union(source)
+            .writeStream
+            .option("checkpointLocation", checkpointDir.getCanonicalPath)
+            .foreachBatch {
+              (batch: Dataset[Row], _: Long) =>
+                val metadata = PaimonSparkMicroBatchMetadata.writtenColumnIds(batch)
+                if (metadata.isPresent) {
+                  writtenColumnIds = metadata.get()
+                }
+                batch.count()
+                ()
+            }
+            .start()) {
+          query =>
+            query.processAllAvailable()
+            assert(writtenColumnIds == expectedFieldIds.asJava)
+        }
+    }
+  }
+
+  test("Paimon Source: written columns metadata is ambiguous with an empty second source") {
+    withTable("written_columns_source_1", "written_columns_source_2") {
+      withTempDir {
+        checkpointDir =>
+          spark.sql("CREATE TABLE written_columns_source_1 (id INT)")
+          spark.sql("CREATE TABLE written_columns_source_2 (id INT)")
+          spark.sql("INSERT INTO written_columns_source_1 VALUES (1)")
+          spark.sql("INSERT INTO written_columns_source_2 VALUES (2)")
+
+          val source1 = spark.readStream
+            .table("written_columns_source_1")
+          val source2 = spark.readStream
+            .table("written_columns_source_2")
+          @volatile var nonEmptyBatchMetadataPresent = Seq.empty[Boolean]
+
+          withStartedQuery(
+            source1
+              .union(source2)
+              .writeStream
+              .option("checkpointLocation", checkpointDir.getCanonicalPath)
+              .foreachBatch {
+                (batch: Dataset[Row], batchId: Long) =>
+                  val metadataPresent =
+                    PaimonSparkMicroBatchMetadata.writtenColumnIds(batch).isPresent
+                  assert(!PaimonSparkMicroBatchMetadata.offsetRange(batch, batchId).isPresent)
+                  if (batch.count() > 0) {
+                    nonEmptyBatchMetadataPresent = nonEmptyBatchMetadataPresent :+ metadataPresent
+                  }
+                  ()
+              }
+              .start()) {
+            query =>
+              query.processAllAvailable()
+              nonEmptyBatchMetadataPresent = Seq.empty
+
+              spark.sql("INSERT INTO written_columns_source_1 VALUES (3)")
+              query.processAllAvailable()
+
+              assert(nonEmptyBatchMetadataPresent == Seq(false))
+          }
+      }
+    }
+  }
+
+  test("Paimon Source: expose partial data evolution written columns") {
+    withSparkSQLConf("spark.paimon.write.use-v2-write" -> "false") {
+      withTable("T") {
+        withTempDir {
+          checkpointDir =>
+            spark.sql(
+              "CREATE TABLE T (id INT, b INT, c INT) " +
+                "TBLPROPERTIES ('row-tracking.enabled' = 'true', " +
+                "'data-evolution.enabled' = 'true')")
+            spark.sql("INSERT INTO T VALUES (1, 10, 100), (2, 20, 200)")
+            val fieldIds =
+              loadTable("T")
+                .schema()
+                .fields()
+                .asScala
+                .map(field => field.name() -> field.id())
+                .toMap
+            @volatile var nonEmptyBatchColumns = Seq.empty[JList[Integer]]
+
+            withStartedQuery(
+              spark.readStream
+                .option(SparkConnectorOptions.MAX_FILES_PER_TRIGGER.key(), 1)
+                .option("scan.mode", "latest")
+                .table("`T$row_tracking`")
+                .writeStream
+                .option("checkpointLocation", checkpointDir.getCanonicalPath)
+                .foreachBatch {
+                  (batch: Dataset[Row], _: Long) =>
+                    val metadata = PaimonSparkMicroBatchMetadata.writtenColumnIds(batch)
+                    if (batch.count() > 0 && metadata.isPresent) {
+                      nonEmptyBatchColumns = nonEmptyBatchColumns :+ metadata.get()
+                    }
+                    ()
+                }
+                .start()) {
+              query =>
+                query.processAllAvailable()
+                spark.sql("UPDATE T SET b = 22 WHERE id = 2")
+                spark.sql("UPDATE T SET c = NULL WHERE id = 1")
+                query.processAllAvailable()
+
+                assert(nonEmptyBatchColumns.size >= 2)
+                val partialBatchColumns = nonEmptyBatchColumns.takeRight(2)
+                assert(
+                  partialBatchColumns == Seq(
+                    Seq(Integer.valueOf(fieldIds("b"))).asJava,
+                    Seq(Integer.valueOf(fieldIds("c"))).asJava))
+            }
+        }
+      }
     }
   }
 
@@ -187,8 +527,8 @@ class PaimonSourceTest extends PaimonSparkTestBase with StreamTest {
         val ts1 = System.currentTimeMillis()
         val TableSnapshotState(_, location, snapshotData, latestChanges, _) =
           prepareTableAndGetLocation(3, true)
-        // timestamp that is after this table is created and data is written.
-        val ts2 = System.currentTimeMillis()
+        // Streaming reads include snapshots at the start timestamp, so exclude the last snapshot.
+        val ts2 = loadTable("T").snapshotManager().latestSnapshot().timeMillis() + 1
 
         val query1 = spark.readStream
           .format("paimon")
@@ -288,6 +628,88 @@ class PaimonSourceTest extends PaimonSparkTestBase with StreamTest {
         } finally {
           query1.stop()
           query2.stop()
+        }
+    }
+  }
+
+  test("Paimon Source: advance past an empty initial full snapshot") {
+    withTempDir {
+      checkpointDir =>
+        spark.sql("""
+                    |CREATE TABLE T (a INT, b STRING)
+                    |TBLPROPERTIES ('primary-key'='a', 'bucket'='2', 'file.format'='parquet')
+                    |""".stripMargin)
+        val location = loadTable("T").location().toString
+        spark.sql("INSERT INTO T VALUES (1, 'before')")
+        spark.sql("INSERT OVERWRITE T SELECT * FROM T WHERE false")
+
+        val query = spark.readStream
+          .format("paimon")
+          .load(location)
+          .writeStream
+          .format("memory")
+          .option("checkpointLocation", checkpointDir.getCanonicalPath)
+          .queryName("empty_full_snapshot")
+          .outputMode("append")
+          .start()
+
+        try {
+          query.processAllAvailable()
+          checkAnswer(spark.sql("SELECT * FROM empty_full_snapshot"), Seq.empty)
+
+          spark.sql("INSERT INTO T VALUES (2, 'after')")
+          query.processAllAvailable()
+          checkAnswer(spark.sql("SELECT * FROM empty_full_snapshot"), Seq(Row(2, "after")))
+        } finally {
+          query.stop()
+        }
+    }
+  }
+
+  test("Paimon Source: resume past an empty initial full snapshot after restart") {
+    withTempDir {
+      checkpointDir =>
+        spark.sql("DROP TABLE IF EXISTS T")
+        spark.sql("""
+                    |CREATE TABLE T (a INT, b STRING)
+                    |TBLPROPERTIES ('primary-key'='a', 'bucket'='2', 'file.format'='parquet')
+                    |""".stripMargin)
+        val location = loadTable("T").location().toString
+        spark.sql("INSERT INTO T VALUES (1, 'before')")
+        spark.sql("INSERT OVERWRITE T SELECT * FROM T WHERE false")
+
+        val targetLocation = prepareTableAndGetLocation(0, false, tableName = "T2").location
+
+        val df = spark.readStream
+          .format("paimon")
+          .load(location)
+          .writeStream
+          .format("paimon")
+          .option("checkpointLocation", checkpointDir.getCanonicalPath)
+
+        val emptySnapshotId = loadTable("T").snapshotManager().latestSnapshotId()
+        val firstQuery = df.start(targetLocation)
+        try {
+          firstQuery.processAllAvailable()
+          checkAnswer(spark.sql("SELECT * FROM T2"), Seq.empty)
+          val endOffset = PaimonSourceOffset(firstQuery.lastProgress.sources(0).endOffset)
+          assert(endOffset.snapshotId == emptySnapshotId + 1L)
+          assert(endOffset.index == PaimonSourceOffset.INIT_OFFSET_INDEX)
+          assert(!endOffset.scanSnapshot)
+          assert(endOffset.totalSplits.isEmpty)
+        } finally {
+          firstQuery.stop()
+        }
+
+        spark.sql("INSERT INTO T VALUES (2, 'after')")
+
+        val restartedQuery = df.start(targetLocation)
+
+        try {
+          restartedQuery.processAllAvailable()
+          checkAnswer(spark.sql("SELECT * FROM T2"), Seq(Row(2, "after")))
+        } finally {
+          restartedQuery.stop()
         }
     }
   }
@@ -667,10 +1089,10 @@ class PaimonSourceTest extends PaimonSparkTestBase with StreamTest {
   test("Paimon Source: with error options") {
     withTempDir {
       checkpointDir =>
-        val TableSnapshotState(_, location, snapshotData, latestChanges, _) =
+        val TableSnapshotState(_, location, _, _, _) =
           prepareTableAndGetLocation(3, true)
 
-        assertThrows[IllegalArgumentException] {
+        withStartedQuery(
           spark.readStream
             .format("paimon")
             .option("scan.snapshot-id", 3)
@@ -682,7 +1104,19 @@ class PaimonSourceTest extends PaimonSparkTestBase with StreamTest {
             .queryName("mem_table")
             .outputMode("append")
             .trigger(Trigger.ProcessingTime(5, TimeUnit.SECONDS))
-            .start()
+            .start()) {
+          query =>
+            val error = intercept[StreamingQueryException] {
+              query.processAllAvailable()
+            }
+            val cause = Iterator
+              .iterate(error: Throwable)(_.getCause)
+              .takeWhile(_ != null)
+              .collectFirst { case cause: IllegalArgumentException => cause }
+              .getOrElse(fail("Expected an IllegalArgumentException in the cause chain", error))
+            assert(cause.getMessage.contains("scan.snapshot-id"))
+            assert(cause.getMessage.contains("scan.timestamp-millis"))
+            assert(cause.getMessage.contains("must be null when you set"))
         }
     }
   }

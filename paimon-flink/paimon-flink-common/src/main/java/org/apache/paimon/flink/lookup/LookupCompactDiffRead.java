@@ -23,6 +23,7 @@ import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.operation.MergeFileSplitRead;
 import org.apache.paimon.operation.SplitRead;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.source.AbstractDataTableRead;
@@ -44,6 +45,9 @@ public class LookupCompactDiffRead extends AbstractDataTableRead {
     public LookupCompactDiffRead(MergeFileSplitRead mergeRead, TableSchema schema) {
         super(schema);
         this.incrementalDiffRead = new IncrementalCompactDiffSplitRead(mergeRead);
+        // deleted rows must reach the lookup cache as DELETE records, both when compaction keeps
+        // the delete record and when it drops the row and the row is only in the files before
+        this.incrementalDiffRead.forceKeepDelete();
         this.fullPhaseMergeRead =
                 SplitRead.convert(
                         mergeRead,
@@ -85,6 +89,14 @@ public class LookupCompactDiffRead extends AbstractDataTableRead {
     public TableRead withIOManager(IOManager ioManager) {
         fullPhaseMergeRead.withIOManager(ioManager);
         incrementalDiffRead.withIOManager(ioManager);
+        return this;
+    }
+
+    @Override
+    public InnerTableRead withReadBatchSizer(ReadBatchSizer sizer) {
+        // Both lookup phases can reach physical files and must share memory control.
+        fullPhaseMergeRead.withReadBatchSizer(sizer);
+        incrementalDiffRead.withReadBatchSizer(sizer);
         return this;
     }
 }

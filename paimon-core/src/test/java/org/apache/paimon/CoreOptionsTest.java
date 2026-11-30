@@ -18,16 +18,212 @@
 
 package org.apache.paimon;
 
+import org.apache.paimon.fs.Path;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+
+import java.util.Arrays;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link org.apache.paimon.CoreOptions}. */
 public class CoreOptionsTest {
+
+    @Test
+    void testBlobTransferMetricsAreOptIn() {
+        Options options = new Options();
+        assertThat(options.get(CoreOptions.BLOB_TRANSFER_METRICS_ENABLED)).isFalse();
+        options.set(CoreOptions.BLOB_TRANSFER_METRICS_ENABLED, true);
+        assertThat(
+                        new CoreOptions(options)
+                                .toConfiguration()
+                                .get(CoreOptions.BLOB_TRANSFER_METRICS_ENABLED))
+                .isTrue();
+    }
+
+    @Test
+    void testDataFileExternalPathList() {
+        Options options = new Options();
+        CoreOptions core = new CoreOptions(options);
+        assertThat(core.dataFileExternalPaths()).isNull();
+        assertThat(core.dataFileExternalPathList()).isEmpty();
+        options.set(CoreOptions.DATA_FILE_EXTERNAL_PATHS, "");
+        assertThat(core.dataFileExternalPathList()).isEmpty();
+        for (String value :
+                new String[] {"file:///a", " file:///a/ ", "file:///a,", "file:///a,,"}) {
+            options.set(CoreOptions.DATA_FILE_EXTERNAL_PATHS, value);
+            assertThat(core.dataFileExternalPaths()).isEqualTo(value);
+            assertThat(core.dataFileExternalPathList()).containsExactly(new Path("file:///a"));
+        }
+        for (String value :
+                new String[] {
+                    "file:///a,s3://bucket/b",
+                    " file:///a , s3://bucket/b ",
+                    "file:///a,s3://bucket/b,",
+                    "file:///a,s3://bucket/b,,"
+                }) {
+            options.set(CoreOptions.DATA_FILE_EXTERNAL_PATHS, value);
+            assertThat(core.dataFileExternalPaths()).isEqualTo(value);
+            assertThat(core.dataFileExternalPathList())
+                    .containsExactly(new Path("file:///a"), new Path("s3://bucket/b"));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(CoreOptions.ExternalPathStrategy.class)
+    void testCreateExternalPaths(CoreOptions.ExternalPathStrategy strategy) {
+        Options options = new Options();
+        options.set(CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY, strategy);
+        CoreOptions core = new CoreOptions(options);
+        assertThat(core.createExternalPaths()).isEmpty();
+        options.set(CoreOptions.DATA_FILE_EXTERNAL_PATHS, "");
+        assertThat(core.createExternalPaths()).isEmpty();
+
+        options.set(CoreOptions.DATA_FILE_EXTERNAL_PATHS, " file:///a , s3://bucket/b ,file:///c,");
+        options.set(CoreOptions.DATA_FILE_EXTERNAL_PATHS_SPECIFIC_FS, "FILE");
+        assertThat(core.dataFileExternalPathList())
+                .containsExactly(
+                        new Path("file:///a"), new Path("s3://bucket/b"), new Path("file:///c"));
+        if (strategy == CoreOptions.ExternalPathStrategy.NONE) {
+            assertThat(core.createExternalPaths()).isEmpty();
+        } else if (strategy == CoreOptions.ExternalPathStrategy.SPECIFIC_FS) {
+            assertThat(core.createExternalPaths())
+                    .containsExactly(new Path("file:///a"), new Path("file:///c"));
+        } else {
+            assertThat(core.createExternalPaths()).isEqualTo(core.dataFileExternalPathList());
+        }
+    }
+
+    @Test
+    void testGlobalIndexExternalPaths() {
+        Options options = new Options();
+        CoreOptions core = new CoreOptions(options);
+        assertThat(core.globalIndexExternalPaths()).isEmpty();
+        options.set(CoreOptions.GLOBAL_INDEX_EXTERNAL_PATHS, "");
+        assertThat(core.globalIndexExternalPaths()).isEmpty();
+        for (String value :
+                new String[] {"file:///a", " file:///a/ ", "file:///a,", "file:///a,,"}) {
+            options.set(CoreOptions.GLOBAL_INDEX_EXTERNAL_PATHS, value);
+            assertThat(core.globalIndexExternalPaths())
+                    .as("global-index.external-paths=%s", value)
+                    .containsExactly(new Path("file:///a"));
+        }
+        for (String value :
+                new String[] {
+                    "file:///a, file:///b", "file:///a,file:///b,", "file:///a,file:///b,,"
+                }) {
+            options.set(CoreOptions.GLOBAL_INDEX_EXTERNAL_PATHS, value);
+            assertThat(core.globalIndexExternalPaths())
+                    .as("global-index.external-paths=%s", value)
+                    .containsExactly(new Path("file:///a"), new Path("file:///b"));
+        }
+        for (String value :
+                new String[] {
+                    ",",
+                    ",,",
+                    " ",
+                    "a",
+                    ",file:///a",
+                    "file:///a,,file:///b",
+                    ",file:///a,,file:///b,",
+                    "file:///a, ",
+                    "file:///a,/b",
+                    "file:///a, ,file:///b"
+                }) {
+            options.set(CoreOptions.GLOBAL_INDEX_EXTERNAL_PATHS, value);
+            assertThatThrownBy(core::globalIndexExternalPaths)
+                    .as("global-index.external-paths=%s", value)
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
+    void testLegacyGlobalIndexExternalPath() {
+        Options options = new Options();
+        CoreOptions core = new CoreOptions(options);
+        options.set("global-index.external-path", "");
+        assertThat(core.globalIndexExternalPaths()).isEmpty();
+        for (String value :
+                new String[] {"file:///a", "file:///index,archive", "file:///a,", "file:///a,,"}) {
+            options.set("global-index.external-path", value);
+            assertThat(core.globalIndexExternalPaths()).containsExactly(new Path(value));
+        }
+    }
+
+    @Test
+    void testGlobalIndexExternalPathsPrecedence() {
+        Options options = new Options();
+        CoreOptions core = new CoreOptions(options);
+        Path legacy = new Path("file:///index,archive");
+        options.set("global-index.external-path", legacy.toString());
+        options.set(CoreOptions.GLOBAL_INDEX_EXTERNAL_PATHS, "file:///a, file:///b");
+        assertThat(core.globalIndexExternalPaths())
+                .containsExactly(new Path("file:///a"), new Path("file:///b"));
+
+        options.set(CoreOptions.GLOBAL_INDEX_EXTERNAL_PATHS, "");
+        assertThat(core.globalIndexExternalPaths()).isEmpty();
+        options.set(CoreOptions.GLOBAL_INDEX_EXTERNAL_PATHS, "file:///a,,file:///b");
+        assertThatThrownBy(core::globalIndexExternalPaths)
+                .isInstanceOf(IllegalArgumentException.class);
+        options.remove(CoreOptions.GLOBAL_INDEX_EXTERNAL_PATHS);
+        assertThat(core.globalIndexExternalPaths()).containsExactly(legacy);
+    }
+
+    @Test
+    void testCommitLastSafeSnapshotAndStrictMode() {
+        Options options = new Options();
+        CoreOptions core = new CoreOptions(options);
+        assertThat(core.commitLastSafeSnapshot()).isEmpty();
+        assertThat(core.commitStrictModeEnabled()).isTrue();
+
+        options.setString("commit.strict-mode.last-safe-snapshot", "7");
+        assertThat(core.commitLastSafeSnapshot()).contains(7L);
+        assertThat(core.commitStrictModeEnabled()).isTrue();
+
+        options.set(CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT, 11L);
+        assertThat(core.commitLastSafeSnapshot()).contains(11L);
+
+        options.set(CoreOptions.COMMIT_STRICT_MODE_ENABLED, false);
+        assertThat(core.commitStrictModeEnabled()).isFalse();
+        assertThat(core.commitLastSafeSnapshot()).contains(11L);
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void testLegacyCommitLastSafeSnapshotApi() {
+        Options options = new Options();
+        options.set(CoreOptions.COMMIT_STRICT_MODE_LAST_SAFE_SNAPSHOT, 7L);
+        CoreOptions core = new CoreOptions(options);
+        assertThat(core.commitLastSafeSnapshot()).contains(7L);
+        assertThat(core.commitStrictModeLastSafeSnapshot()).contains(7L);
+
+        options.set(CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT, 11L);
+        assertThat(core.commitStrictModeLastSafeSnapshot()).contains(11L);
+    }
+
+    @Test
+    void testManifestSidecarDefaultsToManifestSort() {
+        assertThat(CoreOptions.MANIFEST_SIDECAR_ENABLED.defaultValue()).isNull();
+        for (Boolean sort : new Boolean[] {null, false, true}) {
+            for (Boolean configured : new Boolean[] {null, false, true}) {
+                Options options = new Options();
+                if (sort != null) {
+                    options.set(CoreOptions.MANIFEST_SORT_ENABLED, sort);
+                }
+                if (configured != null) {
+                    options.set(CoreOptions.MANIFEST_SIDECAR_ENABLED, configured);
+                }
+                assertThat(new CoreOptions(options).manifestSidecarEnabled())
+                        .isEqualTo(configured == null ? Boolean.TRUE.equals(sort) : configured);
+            }
+        }
+    }
 
     @Test
     public void testDefaultStartupMode() {
@@ -117,12 +313,70 @@ public class CoreOptionsTest {
     }
 
     @Test
+    public void testChangelogRowDeduplicateIgnoreFieldsTrim() {
+        Options conf = new Options();
+        conf.set(CoreOptions.CHANGELOG_PRODUCER_ROW_DEDUPLICATE_IGNORE_FIELDS, " f1 ,f2 ,  f3  ");
+
+        CoreOptions options = new CoreOptions(conf);
+        assertThat(options.changelogRowDeduplicateIgnoreFields()).containsExactly("f1", "f2", "f3");
+    }
+
+    @Test
+    public void testPartitionMarkDoneActionTrim() {
+        Options conf = new Options();
+        conf.set(CoreOptions.PARTITION_MARK_DONE_ACTION, " success-file , done-partition ");
+
+        CoreOptions options = new CoreOptions(conf);
+        assertThat(options.partitionMarkDoneActions())
+                .containsExactlyInAnyOrder(
+                        CoreOptions.PartitionMarkDoneAction.SUCCESS_FILE,
+                        CoreOptions.PartitionMarkDoneAction.DONE_PARTITION);
+    }
+
+    @Test
+    public void testVectorFieldTrim() {
+        Options conf = new Options();
+        conf.set(CoreOptions.VECTOR_FIELD, " v1 , v2, v3 ");
+        // An exact field name such as " v3" wins over its trimmed form.
+        List<String> fieldNames = Arrays.asList("v1", "v2", " v3");
+
+        assertThat(new CoreOptions(conf).vectorField(fieldNames))
+                .containsExactlyInAnyOrder("v1", "v2", " v3");
+        assertThat(CoreOptions.vectorField(conf.toMap(), fieldNames))
+                .containsExactlyInAnyOrder("v1", "v2", " v3");
+    }
+
+    @Test
+    public void testNormalizeVectorField() {
+        List<String> fieldNames = Arrays.asList("v1", "v2", " v3");
+
+        assertThat(CoreOptions.normalizeVectorField(" v1 , v2 ", fieldNames)).isEqualTo("v1,v2");
+        // An exact field name such as " v3" is kept as written.
+        assertThat(CoreOptions.normalizeVectorField("v1, v3", fieldNames)).isEqualTo("v1, v3");
+        // Unknown names are kept as written, so validation reports them.
+        assertThat(CoreOptions.normalizeVectorField("v1, v4", fieldNames)).isEqualTo("v1, v4");
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testLegacyVectorField() {
+        Options conf = new Options();
+        conf.set(CoreOptions.VECTOR_FIELD, "v1, v2");
+
+        assertThat(new CoreOptions(conf).vectorField()).containsExactlyInAnyOrder("v1", " v2");
+        assertThat(CoreOptions.vectorField(conf.toMap())).containsExactlyInAnyOrder("v1", " v2");
+    }
+
+    @Test
     public void testIgnoreGlobalIndexColumnUpdateAction() {
         Options conf = new Options();
         conf.setString(CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION.key(), "IGNORE");
 
-        assertThat(new CoreOptions(conf).globalIndexColumnUpdateAction())
+        CoreOptions options = new CoreOptions(conf);
+        assertThat(options.globalIndexColumnUpdateAction())
                 .isEqualTo(CoreOptions.GlobalIndexColumnUpdateAction.IGNORE);
+        assertThat(options.ignoreIndexColumnUpdate()).isTrue();
+        assertThat(new CoreOptions(new Options()).ignoreIndexColumnUpdate()).isFalse();
     }
 
     @Test
@@ -130,6 +384,12 @@ public class CoreOptionsTest {
         Options conf = new Options();
         CoreOptions options = new CoreOptions(conf);
         assertThat(options.globalIndexSearchMode()).isNull();
+        assertThat(CoreOptions.SCALAR_INDEX_SEARCH_MODE.defaultValue())
+                .isEqualTo(CoreOptions.GlobalIndexSearchMode.FULL);
+        assertThat(options.scalarScanSearchMode())
+                .isEqualTo(CoreOptions.GlobalIndexSearchMode.FULL);
+        assertThat(options.scalarPrefilterSearchMode())
+                .isEqualTo(CoreOptions.GlobalIndexSearchMode.FAST);
         assertThat(options.scalarIndexSearchMode())
                 .isEqualTo(CoreOptions.GlobalIndexSearchMode.FAST);
         assertThat(options.vectorIndexSearchMode())
@@ -139,6 +399,10 @@ public class CoreOptionsTest {
 
         conf.set(CoreOptions.GLOBAL_INDEX_SEARCH_MODE, CoreOptions.GlobalIndexSearchMode.DETAIL);
         options = new CoreOptions(conf);
+        assertThat(options.scalarScanSearchMode())
+                .isEqualTo(CoreOptions.GlobalIndexSearchMode.DETAIL);
+        assertThat(options.scalarPrefilterSearchMode())
+                .isEqualTo(CoreOptions.GlobalIndexSearchMode.DETAIL);
         assertThat(options.scalarIndexSearchMode())
                 .isEqualTo(CoreOptions.GlobalIndexSearchMode.DETAIL);
         assertThat(options.vectorIndexSearchMode())
@@ -150,12 +414,25 @@ public class CoreOptionsTest {
         conf.set(CoreOptions.VECTOR_INDEX_SEARCH_MODE, CoreOptions.GlobalIndexSearchMode.FULL);
         conf.set(CoreOptions.FULL_TEXT_INDEX_SEARCH_MODE, CoreOptions.GlobalIndexSearchMode.FULL);
         options = new CoreOptions(conf);
+        assertThat(options.scalarScanSearchMode())
+                .isEqualTo(CoreOptions.GlobalIndexSearchMode.FAST);
+        assertThat(options.scalarPrefilterSearchMode())
+                .isEqualTo(CoreOptions.GlobalIndexSearchMode.FAST);
         assertThat(options.scalarIndexSearchMode())
                 .isEqualTo(CoreOptions.GlobalIndexSearchMode.FAST);
         assertThat(options.vectorIndexSearchMode())
                 .isEqualTo(CoreOptions.GlobalIndexSearchMode.FULL);
         assertThat(options.fullTextIndexSearchMode())
                 .isEqualTo(CoreOptions.GlobalIndexSearchMode.FULL);
+
+        conf.set(
+                CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE,
+                CoreOptions.GlobalIndexSearchMode.FULL);
+        options = new CoreOptions(conf);
+        assertThat(options.scalarPrefilterSearchMode())
+                .isEqualTo(CoreOptions.GlobalIndexSearchMode.FULL);
+        assertThat(options.scalarScanSearchMode())
+                .isEqualTo(CoreOptions.GlobalIndexSearchMode.FAST);
     }
 
     @Test
@@ -268,6 +545,20 @@ public class CoreOptionsTest {
     }
 
     @Test
+    public void testVideoFrameFieldIsRecognizedAsBlobField() {
+        Options options = new Options();
+        options.set(CoreOptions.BLOB_FIELD, "image");
+        options.set(CoreOptions.VIDEO_FRAME_FIELD, "camera_a, camera_b");
+
+        assertThat(CoreOptions.blobField(options.toMap()))
+                .containsExactly("image", "camera_a", "camera_b");
+        assertThat(new CoreOptions(options).videoFrameFields())
+                .containsExactly("camera_a", "camera_b");
+        assertThatThrownBy(() -> new CoreOptions(options).videoFrameField())
+                .hasMessageContaining("use videoFrameFields()");
+    }
+
+    @Test
     public void testLocalKvDbBlockSize() {
         Options conf = new Options();
         assertThat(new CoreOptions(conf).localKvDbBlockSize()).isEqualTo(4 * 1024);
@@ -284,5 +575,73 @@ public class CoreOptionsTest {
         assertThatThrownBy(() -> new CoreOptions(conf).localKvDbBlockSize())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("local-kv-db.block-size");
+    }
+
+    @Test
+    public void testFileIndexInManifestThreshold() {
+        Options conf = new Options();
+        conf.set(CoreOptions.FILE_INDEX_IN_MANIFEST_THRESHOLD, MemorySize.parse("0 bytes"));
+        assertThat(new CoreOptions(conf).fileIndexInManifestThreshold()).isZero();
+
+        conf.set(
+                CoreOptions.FILE_INDEX_IN_MANIFEST_THRESHOLD, MemorySize.parse("2147483647 bytes"));
+        assertThat(new CoreOptions(conf).fileIndexInManifestThreshold())
+                .isEqualTo((long) Integer.MAX_VALUE);
+
+        conf.set(
+                CoreOptions.FILE_INDEX_IN_MANIFEST_THRESHOLD, MemorySize.parse("2147483648 bytes"));
+        assertThatThrownBy(() -> new CoreOptions(conf).fileIndexInManifestThreshold())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(CoreOptions.FILE_INDEX_IN_MANIFEST_THRESHOLD.key());
+    }
+
+    @Test
+    public void testFormatTableCommitCleanupThreadNumDefaultsTo64AndAcceptsBounds() {
+        Options conf = new Options();
+        assertThat(new CoreOptions(conf).formatTableCommitCleanupThreadNum()).isEqualTo(64);
+
+        conf.set(CoreOptions.FORMAT_TABLE_COMMIT_CLEANUP_THREAD_NUM, 1);
+        assertThat(new CoreOptions(conf).formatTableCommitCleanupThreadNum()).isEqualTo(1);
+
+        conf.set(CoreOptions.FORMAT_TABLE_COMMIT_CLEANUP_THREAD_NUM, 64);
+        assertThat(new CoreOptions(conf).formatTableCommitCleanupThreadNum()).isEqualTo(64);
+    }
+
+    @Test
+    public void testFormatTableCommitCleanupThreadNumRejectsValuesOutsideSupportedRange() {
+        for (int invalid : new int[] {0, -1, 65}) {
+            Options conf = new Options();
+            conf.set(CoreOptions.FORMAT_TABLE_COMMIT_CLEANUP_THREAD_NUM, invalid);
+            assertThatThrownBy(() -> new CoreOptions(conf).formatTableCommitCleanupThreadNum())
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("format-table.commit.cleanup-thread-num")
+                    .hasMessageContaining("1")
+                    .hasMessageContaining("64");
+        }
+    }
+
+    @Test
+    public void testFormatTableCommitPublishThreadNumDefaultsTo64AndAcceptsBounds() {
+        Options conf = new Options();
+        assertThat(new CoreOptions(conf).formatTableCommitPublishThreadNum()).isEqualTo(64);
+
+        conf.set(CoreOptions.FORMAT_TABLE_COMMIT_PUBLISH_THREAD_NUM, 1);
+        assertThat(new CoreOptions(conf).formatTableCommitPublishThreadNum()).isEqualTo(1);
+
+        conf.set(CoreOptions.FORMAT_TABLE_COMMIT_PUBLISH_THREAD_NUM, 64);
+        assertThat(new CoreOptions(conf).formatTableCommitPublishThreadNum()).isEqualTo(64);
+    }
+
+    @Test
+    public void testFormatTableCommitPublishThreadNumRejectsValuesOutsideSupportedRange() {
+        for (int invalid : new int[] {0, -1, 65}) {
+            Options conf = new Options();
+            conf.set(CoreOptions.FORMAT_TABLE_COMMIT_PUBLISH_THREAD_NUM, invalid);
+            assertThatThrownBy(() -> new CoreOptions(conf).formatTableCommitPublishThreadNum())
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("format-table.commit.publish-thread-num")
+                    .hasMessageContaining("1")
+                    .hasMessageContaining("64");
+        }
     }
 }

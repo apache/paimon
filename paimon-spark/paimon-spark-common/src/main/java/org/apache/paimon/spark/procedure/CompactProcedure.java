@@ -58,6 +58,7 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.EndOfScanException;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.utils.Pair;
+import org.apache.paimon.utils.ParameterUtils;
 import org.apache.paimon.utils.ProcedureUtils;
 import org.apache.paimon.utils.SerializationUtils;
 import org.apache.paimon.utils.StringUtils;
@@ -71,6 +72,7 @@ import org.apache.spark.sql.PaimonUtils;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.InternalRow;
+import org.apache.spark.sql.catalyst.util.MapData;
 import org.apache.spark.sql.connector.catalog.Identifier;
 import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation;
@@ -91,11 +93,13 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -104,7 +108,9 @@ import scala.collection.JavaConverters;
 import scala.collection.Seq;
 
 import static org.apache.paimon.CoreOptions.createCommitUser;
+import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.spark.utils.SparkProcedureUtils.readParallelism;
+import static org.apache.paimon.types.VectorType.isVectorStoreFile;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.spark.sql.types.DataTypes.StringType;
 
@@ -112,7 +118,16 @@ import static org.apache.spark.sql.types.DataTypes.StringType;
  * Compact procedure. Usage:
  *
  * <pre><code>
- *  CALL sys.compact(table => 'tableId', [partitions => 'p1=0,p2=0;p1=0,p2=1'], [order_strategy => 'xxx'], [order_by => 'xxx'], [where => 'p1>0'])
+ *  CALL sys.compact(
+ *      table => 'tableId',
+ *      [partitions => 'p1=0,p2=0;p1=0,p2=1'],
+ *      [order_strategy => 'xxx'],
+ *      [order_by => 'xxx'],
+ *      [where => 'p1>0'],
+ *      [buckets => '0-99,200-299'])
+ *
+ *  -- Buckets support a single id, comma-separated ids, and closed ranges.
+ *  CALL sys.compact(table => 'tableId', compact_strategy => 'full', buckets => '0-99,200-299')
  * </code></pre>
  */
 public class CompactProcedure extends BaseProcedure {
@@ -129,6 +144,9 @@ public class CompactProcedure extends BaseProcedure {
                 ProcedureParameter.optional("where", StringType),
                 ProcedureParameter.optional("options", StringType),
                 ProcedureParameter.optional("partition_idle_time", StringType),
+                ProcedureParameter.optional("buckets", StringType),
+                ProcedureParameter.optional(
+                        "options_map", DataTypes.createMapType(StringType, StringType)),
             };
 
     private static final StructType OUTPUT_TYPE =
@@ -168,6 +186,8 @@ public class CompactProcedure extends BaseProcedure {
         String options = args.isNullAt(6) ? null : args.getString(6);
         Duration partitionIdleTime =
                 blank(args, 7) ? null : TimeUtils.parseDuration(args.getString(7));
+        String buckets = blank(args, 8) ? null : args.getString(8);
+        MapData optionsMap = args.isNullAt(9) ? null : args.getMap(9);
         if (OrderType.NONE.name().equals(sortType) && !sortColumns.isEmpty()) {
             throw new IllegalArgumentException(
                     "order_strategy \"none\" cannot work with order_by columns.");
@@ -219,6 +239,13 @@ public class CompactProcedure extends BaseProcedure {
                     ProcedureUtils.putIfNotEmpty(
                             dynamicOptions, CoreOptions.WRITE_ONLY.key(), "false");
                     ProcedureUtils.putAllOptions(dynamicOptions, options);
+                    if (optionsMap != null) {
+                        for (int i = 0; i < optionsMap.numElements(); i++) {
+                            dynamicOptions.put(
+                                    optionsMap.keyArray().getUTF8String(i).toString(),
+                                    optionsMap.valueArray().getUTF8String(i).toString());
+                        }
+                    }
                     table = table.copy(dynamicOptions);
                     if (coreOptions.clusteringIncrementalEnabled()
                             && (!OrderType.NONE.name().equals(sortType))) {
@@ -235,7 +262,8 @@ public class CompactProcedure extends BaseProcedure {
                                             sortColumns,
                                             relation,
                                             partitionPredicate,
-                                            partitionIdleTime));
+                                            partitionIdleTime,
+                                            buckets));
                     return new InternalRow[] {internalRow};
                 });
     }
@@ -256,9 +284,26 @@ public class CompactProcedure extends BaseProcedure {
             List<String> sortColumns,
             DataSourceV2Relation relation,
             @Nullable PartitionPredicate partitionPredicate,
-            @Nullable Duration partitionIdleTime) {
+            @Nullable Duration partitionIdleTime,
+            @Nullable String buckets) {
         BucketMode bucketMode = table.bucketMode();
         OrderType orderType = OrderType.of(sortType);
+        final Set<Integer> bucketSet;
+        if (buckets == null) {
+            bucketSet = null;
+        } else {
+            checkArgument(
+                    bucketMode == BucketMode.HASH_FIXED,
+                    "Specifying buckets is only supported for fixed-bucket tables, but the table bucket mode is %s.",
+                    bucketMode);
+            checkArgument(
+                    orderType == OrderType.NONE,
+                    "Specifying buckets is not supported for sort compact.");
+            bucketSet =
+                    new HashSet<>(
+                            ParameterUtils.parseIntegerRanges(
+                                    buckets, table.coreOptions().bucket()));
+        }
 
         boolean clusterIncrementalEnabled = table.coreOptions().clusteringIncrementalEnabled();
         if (compactStrategy == null) {
@@ -290,6 +335,7 @@ public class CompactProcedure extends BaseProcedure {
                             fullCompact,
                             partitionPredicate,
                             partitionIdleTime,
+                            bucketSet,
                             javaSparkContext);
                     break;
                 case BUCKET_UNAWARE:
@@ -343,6 +389,7 @@ public class CompactProcedure extends BaseProcedure {
             boolean fullCompact,
             @Nullable PartitionPredicate partitionPredicate,
             @Nullable Duration partitionIdleTime,
+            @Nullable Set<Integer> bucketSet,
             JavaSparkContext javaSparkContext) {
         SnapshotReader snapshotReader = table.newSnapshotReader();
         if (partitionPredicate != null) {
@@ -356,6 +403,7 @@ public class CompactProcedure extends BaseProcedure {
                 snapshotReader.bucketEntries().stream()
                         .map(entry -> Pair.of(entry.partition(), entry.bucket()))
                         .distinct()
+                        .filter(pair -> bucketSet == null || bucketSet.contains(pair.getRight()))
                         .filter(
                                 pair ->
                                         !filterByPartitionIdleTime
@@ -631,7 +679,9 @@ public class CompactProcedure extends BaseProcedure {
             return;
         }
         AtomicReference<DataEvolutionCompactCoordinator> coordinatorRef = new AtomicReference<>();
-        Function<Snapshot, List<DataEvolutionCompactTask>> taskPlanner =
+        Set<String> completedNormalFiles = new HashSet<>();
+        Set<String> completedVectorFiles = new HashSet<>();
+        Function<Snapshot, DataEvolutionRewriteExecutor.PlanResult> taskPlanner =
                 planningSnapshot -> {
                     DataEvolutionCompactCoordinator coordinator = coordinatorRef.get();
                     if (coordinator == null
@@ -642,20 +692,53 @@ public class CompactProcedure extends BaseProcedure {
                                                 table,
                                                 partitionPredicate,
                                                 table.coreOptions().blobCompactionEnabled(),
-                                                false,
+                                                table.coreOptions().vectorCompactionEnabled(),
                                                 planningSnapshot)
                                         : new DataEvolutionCompactCoordinator(
                                                 table,
                                                 partitionPredicate,
                                                 table.coreOptions().blobCompactionEnabled(),
-                                                false,
+                                                table.coreOptions().vectorCompactionEnabled(),
                                                 planningSnapshot,
                                                 candidateFilesPerBatch);
+                        coordinator
+                                .withCompletedNormalFiles(completedNormalFiles)
+                                .withCompletedVectorFiles(completedVectorFiles);
                         coordinatorRef.set(coordinator);
                     }
-                    return filterIdlePartitions(
-                            coordinator.plan(), table, partitionPredicate, partitionIdleTime);
+                    List<DataEvolutionCompactTask> tasks =
+                            filterIdlePartitions(
+                                    coordinator.plan(),
+                                    table,
+                                    partitionPredicate,
+                                    partitionIdleTime);
+                    return new DataEvolutionRewriteExecutor.PlanResult(
+                            tasks, coordinator.isScanFinished());
                 };
+        boolean trackNormalFiles = table.coreOptions().dataEvolutionCompactionSplitLargeFiles();
+        boolean trackVectorFiles = table.coreOptions().vectorCompactionEnabled();
+        Consumer<List<CommitMessage>> commitObserver = null;
+        if (trackNormalFiles || trackVectorFiles) {
+            commitObserver =
+                    messages -> {
+                        // Output sizes can still trigger splitting or small-file merging.
+                        // Skip bins and vector groups containing only this invocation's outputs.
+                        for (CommitMessage message : messages) {
+                            for (DataFileMeta file :
+                                    ((CommitMessageImpl) message)
+                                            .compactIncrement()
+                                            .compactAfter()) {
+                                if (isVectorStoreFile(file.fileName())) {
+                                    if (trackVectorFiles) {
+                                        completedVectorFiles.add(file.fileName());
+                                    }
+                                } else if (trackNormalFiles && !isBlobFile(file.fileName())) {
+                                    completedNormalFiles.add(file.fileName());
+                                }
+                            }
+                        }
+                    };
+        }
         DataEvolutionRewriteExecutor.execute(
                 table,
                 snapshot,
@@ -665,7 +748,8 @@ public class CompactProcedure extends BaseProcedure {
                 commitConfigurer,
                 relation == null
                         ? null
-                        : new DataEvolutionCompactMergeConflictRewriter(table, relation)::rewrite);
+                        : new DataEvolutionCompactMergeConflictRewriter(table, relation)::rewrite,
+                commitObserver);
     }
 
     private static List<DataEvolutionCompactTask> filterIdlePartitions(

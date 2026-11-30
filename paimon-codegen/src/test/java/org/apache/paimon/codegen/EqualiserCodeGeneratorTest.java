@@ -28,6 +28,7 @@ import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.data.serializer.InternalArraySerializer;
 import org.apache.paimon.data.serializer.InternalMapSerializer;
@@ -36,10 +37,12 @@ import org.apache.paimon.data.serializer.InternalSerializers;
 import org.apache.paimon.data.serializer.InternalVectorSerializer;
 import org.apache.paimon.data.serializer.Serializer;
 import org.apache.paimon.data.variant.GenericVariant;
+import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.IntType;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarCharType;
 import org.apache.paimon.utils.Pair;
 
@@ -47,13 +50,16 @@ import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Function;
+import java.util.stream.Stream;
 
 import static org.apache.paimon.utils.TypeUtils.castFromString;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -82,6 +88,14 @@ public class EqualiserCodeGeneratorTest {
         TEST_DATA.put(
                 DataTypeRoot.VARBINARY,
                 new GeneratedData(DataTypes.VARBINARY(1), Pair.of("7".getBytes(), "8".getBytes())));
+        TEST_DATA.put(
+                DataTypeRoot.GEOMETRY,
+                new GeneratedData(
+                        DataTypes.GEOMETRY(), Pair.of("geom-1".getBytes(), "geom-2".getBytes())));
+        TEST_DATA.put(
+                DataTypeRoot.GEOGRAPHY,
+                new GeneratedData(
+                        DataTypes.GEOGRAPHY(), Pair.of("geog-1".getBytes(), "geog-2".getBytes())));
         TEST_DATA.put(
                 DataTypeRoot.DECIMAL,
                 new GeneratedData(
@@ -410,6 +424,305 @@ public class EqualiserCodeGeneratorTest {
         assertThat(equaliser.equals(toBinaryRow.apply(left), toBinaryRow.apply(right)))
                 .as("equals(binary %s, binary %s)", left, right)
                 .isEqualTo(equal);
+        // Binary field values in generic rows, as aggregators compare collected elements.
+        InternalRow.FieldGetter getter = InternalRow.createFieldGetter(dataType, 0);
+        Function<Object, GenericRow> binaryField =
+                value -> GenericRow.of(getter.getFieldOrNull(toBinaryRow.apply(value)));
+        assertThat(equaliser.equals(binaryField.apply(left), binaryField.apply(right)))
+                .as("equals(binary field %s, binary field %s)", left, right)
+                .isEqualTo(equal);
+    }
+
+    @Test
+    public void testBinaryKeyMapEqualiser() {
+        DataType mapType = DataTypes.MAP(DataTypes.BYTES(), DataTypes.INT());
+        RecordEqualiser equaliser =
+                new EqualiserCodeGenerator(new DataType[] {mapType})
+                        .generateRecordEqualiser("binaryKeyMapFieldEquals")
+                        .newInstance(Thread.currentThread().getContextClassLoader());
+
+        // byte[] keys with equal content but distinct identity must compare equal
+        assertMapEqualiser(
+                equaliser,
+                mapType,
+                new GenericMap(singletonMap("k1".getBytes(), 1)),
+                new GenericMap(singletonMap("k1".getBytes(), 1)),
+                true);
+        assertMapEqualiser(
+                equaliser,
+                mapType,
+                new GenericMap(singletonMap("k1".getBytes(), 1)),
+                new GenericMap(singletonMap("k2".getBytes(), 1)),
+                false);
+        assertMapEqualiser(
+                equaliser,
+                mapType,
+                new GenericMap(singletonMap("k1".getBytes(), 1)),
+                new GenericMap(singletonMap("k1".getBytes(), 2)),
+                false);
+
+        Map<Object, Object> leftMap = new LinkedHashMap<>();
+        leftMap.put("k1".getBytes(), 1);
+        leftMap.put("k2".getBytes(), 2);
+        Map<Object, Object> rightMap = new LinkedHashMap<>();
+        rightMap.put("k1".getBytes(), 1);
+        rightMap.put("k2".getBytes(), 2);
+        assertMapEqualiser(
+                equaliser, mapType, new GenericMap(leftMap), new GenericMap(rightMap), true);
+
+        // entry order must not matter
+        Map<Object, Object> reversedMap = new LinkedHashMap<>();
+        reversedMap.put("k2".getBytes(), 2);
+        reversedMap.put("k1".getBytes(), 1);
+        assertMapEqualiser(
+                equaliser, mapType, new GenericMap(leftMap), new GenericMap(reversedMap), true);
+
+        Map<Object, Object> differentValueMap = new LinkedHashMap<>();
+        differentValueMap.put("k1".getBytes(), 1);
+        differentValueMap.put("k2".getBytes(), 3);
+        assertMapEqualiser(
+                equaliser,
+                mapType,
+                new GenericMap(leftMap),
+                new GenericMap(differentValueMap),
+                false);
+    }
+
+    @Test
+    public void testBinaryElementMultisetEqualiser() {
+        DataType multisetType = DataTypes.MULTISET(DataTypes.BYTES());
+        RecordEqualiser equaliser =
+                new EqualiserCodeGenerator(new DataType[] {multisetType})
+                        .generateRecordEqualiser("binaryMultisetFieldEquals")
+                        .newInstance(Thread.currentThread().getContextClassLoader());
+
+        assertMapEqualiser(
+                equaliser,
+                multisetType,
+                new GenericMap(singletonMap("e1".getBytes(), 2)),
+                new GenericMap(singletonMap("e1".getBytes(), 2)),
+                true);
+        assertMapEqualiser(
+                equaliser,
+                multisetType,
+                new GenericMap(singletonMap("e1".getBytes(), 2)),
+                new GenericMap(singletonMap("e2".getBytes(), 2)),
+                false);
+        assertMapEqualiser(
+                equaliser,
+                multisetType,
+                new GenericMap(singletonMap("e1".getBytes(), 2)),
+                new GenericMap(singletonMap("e1".getBytes(), 3)),
+                false);
+    }
+
+    @Test
+    public void testRowKeyMapEqualiserAcrossRowRepresentations() {
+        DataType mapType = DataTypes.MAP(DataTypes.ROW(DataTypes.INT()), DataTypes.INT());
+        RecordEqualiser equaliser =
+                new EqualiserCodeGenerator(new DataType[] {mapType})
+                        .generateRecordEqualiser("rowKeyMapFieldEquals")
+                        .newInstance(Thread.currentThread().getContextClassLoader());
+
+        // a binary side yields NestedRow keys while the generic side yields GenericRow keys
+        assertMapEqualiser(
+                equaliser,
+                mapType,
+                new GenericMap(singletonMap(GenericRow.of(1), 10)),
+                new GenericMap(singletonMap(GenericRow.of(1), 10)),
+                true);
+        assertMapEqualiser(
+                equaliser,
+                mapType,
+                new GenericMap(singletonMap(GenericRow.of(1), 10)),
+                new GenericMap(singletonMap(GenericRow.of(2), 10)),
+                false);
+        assertMapEqualiser(
+                equaliser,
+                mapType,
+                new GenericMap(singletonMap(GenericRow.of(1), 10)),
+                new GenericMap(singletonMap(GenericRow.of(1), 11)),
+                false);
+    }
+
+    @Test
+    public void testIntKeyMapEqualiserIgnoresEntryOrder() {
+        DataType mapType = DataTypes.MAP(DataTypes.INT(), DataTypes.INT());
+        RecordEqualiser equaliser =
+                new EqualiserCodeGenerator(new DataType[] {mapType})
+                        .generateRecordEqualiser("intKeyMapFieldEquals")
+                        .newInstance(Thread.currentThread().getContextClassLoader());
+
+        Map<Object, Object> leftMap = new LinkedHashMap<>();
+        leftMap.put(1, 10);
+        leftMap.put(2, 20);
+        Map<Object, Object> reversedMap = new LinkedHashMap<>();
+        reversedMap.put(2, 20);
+        reversedMap.put(1, 10);
+        assertMapEqualiser(
+                equaliser, mapType, new GenericMap(leftMap), new GenericMap(reversedMap), true);
+        assertMapEqualiser(
+                equaliser, mapType, new GenericMap(leftMap), new GenericMap(leftMap), true);
+
+        Map<Object, Object> differentValueMap = new LinkedHashMap<>();
+        differentValueMap.put(1, 10);
+        differentValueMap.put(2, 21);
+        assertMapEqualiser(
+                equaliser,
+                mapType,
+                new GenericMap(leftMap),
+                new GenericMap(differentValueMap),
+                false);
+    }
+
+    private static Stream<DataType> nestedMapTypes() {
+        DataType mapType = DataTypes.MAP(DataTypes.INT(), DataTypes.INT());
+        DataType multisetType = DataTypes.MULTISET(DataTypes.INT());
+        return Stream.of(
+                DataTypes.ARRAY(mapType),
+                DataTypes.ARRAY(DataTypes.ARRAY(mapType)),
+                DataTypes.ROW(mapType),
+                DataTypes.ARRAY(DataTypes.ROW(mapType)),
+                multisetType,
+                DataTypes.ARRAY(multisetType));
+    }
+
+    @ParameterizedTest
+    @MethodSource("nestedMapTypes")
+    public void testNestedMapEqualiserIgnoresEntryOrderInEveryRepresentation(DataType nestedType) {
+        Map<Object, Object> map = new LinkedHashMap<>();
+        map.put(1, 10);
+        map.put(2, 20);
+        Map<Object, Object> reversedMap = new LinkedHashMap<>();
+        reversedMap.put(2, 20);
+        reversedMap.put(1, 10);
+        Map<Object, Object> otherMap = new LinkedHashMap<>();
+        otherMap.put(1, 10);
+        otherMap.put(2, 21);
+
+        RecordEqualiser equaliser =
+                new EqualiserCodeGenerator(new DataType[] {nestedType})
+                        .generateRecordEqualiser("nestedMapFieldEquals")
+                        .newInstance(Thread.currentThread().getContextClassLoader());
+        assertFloatingPointEqualiser(
+                equaliser, nestedType, nest(nestedType, map), nest(nestedType, reversedMap), true);
+        assertFloatingPointEqualiser(
+                equaliser, nestedType, nest(nestedType, map), nest(nestedType, otherMap), false);
+    }
+
+    /** {@code map} wrapped to match {@code type}; for a multiset the values are the counts. */
+    private static Object nest(DataType type, Map<Object, Object> map) {
+        switch (type.getTypeRoot()) {
+            case ARRAY:
+                return new GenericArray(
+                        new Object[] {nest(((ArrayType) type).getElementType(), map)});
+            case ROW:
+                return GenericRow.of(nest(((RowType) type).getTypeAt(0), map));
+            default:
+                return new GenericMap(map);
+        }
+    }
+
+    @Test
+    public void testArrayEqualiserTreatsNullElementsAsEqual() {
+        DataType intArrayType = DataTypes.ARRAY(DataTypes.INT());
+        RecordEqualiser intArrayEqualiser =
+                new EqualiserCodeGenerator(new DataType[] {intArrayType})
+                        .generateRecordEqualiser("nullElementIntArrayFieldEquals")
+                        .newInstance(Thread.currentThread().getContextClassLoader());
+        assertFloatingPointEqualiser(
+                intArrayEqualiser,
+                intArrayType,
+                new GenericArray(new Object[] {1, null}),
+                new GenericArray(new Object[] {1, null}),
+                true);
+        assertFloatingPointEqualiser(
+                intArrayEqualiser,
+                intArrayType,
+                new GenericArray(new Object[] {1, null}),
+                new GenericArray(new Object[] {1, 2}),
+                false);
+
+        DataType doubleArrayType = DataTypes.ARRAY(DataTypes.DOUBLE());
+        RecordEqualiser doubleArrayEqualiser =
+                new EqualiserCodeGenerator(new DataType[] {doubleArrayType})
+                        .generateRecordEqualiser("nullElementDoubleArrayFieldEquals")
+                        .newInstance(Thread.currentThread().getContextClassLoader());
+        assertFloatingPointEqualiser(
+                doubleArrayEqualiser,
+                doubleArrayType,
+                new GenericArray(new Object[] {1.0d, null}),
+                new GenericArray(new Object[] {1.0d, null}),
+                true);
+
+        DataType rowArrayType = DataTypes.ARRAY(DataTypes.ROW(DataTypes.INT()));
+        RecordEqualiser rowArrayEqualiser =
+                new EqualiserCodeGenerator(new DataType[] {rowArrayType})
+                        .generateRecordEqualiser("nullElementRowArrayFieldEquals")
+                        .newInstance(Thread.currentThread().getContextClassLoader());
+        assertFloatingPointEqualiser(
+                rowArrayEqualiser,
+                rowArrayType,
+                new GenericArray(new Object[] {null}),
+                new GenericArray(new Object[] {null}),
+                true);
+    }
+
+    @Test
+    public void testMapEqualiserTreatsNullValuesAsEqual() {
+        DataType intKeyMapType = DataTypes.MAP(DataTypes.INT(), DataTypes.INT());
+        RecordEqualiser intKeyMapEqualiser =
+                new EqualiserCodeGenerator(new DataType[] {intKeyMapType})
+                        .generateRecordEqualiser("nullValueIntKeyMapFieldEquals")
+                        .newInstance(Thread.currentThread().getContextClassLoader());
+        assertMapEqualiser(
+                intKeyMapEqualiser,
+                intKeyMapType,
+                new GenericMap(singletonMap(1, null)),
+                new GenericMap(singletonMap(1, null)),
+                true);
+        assertMapEqualiser(
+                intKeyMapEqualiser,
+                intKeyMapType,
+                new GenericMap(singletonMap(1, null)),
+                new GenericMap(singletonMap(1, 2)),
+                false);
+
+        DataType binaryKeyMapType = DataTypes.MAP(DataTypes.BYTES(), DataTypes.INT());
+        RecordEqualiser binaryKeyMapEqualiser =
+                new EqualiserCodeGenerator(new DataType[] {binaryKeyMapType})
+                        .generateRecordEqualiser("nullValueBinaryKeyMapFieldEquals")
+                        .newInstance(Thread.currentThread().getContextClassLoader());
+        assertMapEqualiser(
+                binaryKeyMapEqualiser,
+                binaryKeyMapType,
+                new GenericMap(singletonMap("k".getBytes(), null)),
+                new GenericMap(singletonMap("k".getBytes(), null)),
+                true);
+    }
+
+    private static Map<Object, Object> singletonMap(Object key, Object value) {
+        Map<Object, Object> map = new HashMap<>();
+        map.put(key, value);
+        return map;
+    }
+
+    private static void assertMapEqualiser(
+            RecordEqualiser equaliser,
+            DataType mapType,
+            GenericMap left,
+            GenericMap right,
+            boolean equal) {
+        Serializer<?> serializer = InternalSerializers.create(mapType);
+        Function<GenericMap, BinaryRow> toBinaryRow =
+                value -> {
+                    BinaryRow row = new BinaryRow(1);
+                    BinaryRowWriter writer = new BinaryRowWriter(row);
+                    BinaryWriter.write(writer, 0, value, mapType, serializer);
+                    writer.complete();
+                    return row;
+                };
+        assertBoolean(equaliser, toBinaryRow, left, right, equal);
     }
 
     @RepeatedTest(100)

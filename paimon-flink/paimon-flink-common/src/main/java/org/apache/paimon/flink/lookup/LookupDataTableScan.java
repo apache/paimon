@@ -64,6 +64,7 @@ public class LookupDataTableScan extends DataTableStreamScan {
             LookupStreamScanMode lookupScanMode) {
         super(
                 table.schema(),
+                table.schemaManager(),
                 table.coreOptions(),
                 snapshotReader,
                 table.snapshotManager(),
@@ -81,6 +82,13 @@ public class LookupDataTableScan extends DataTableStreamScan {
         if (options.bucket() == BucketMode.POSTPONE_BUCKET) {
             snapshotReader.onlyReadRealBuckets();
         }
+    }
+
+    @Override
+    public boolean readRetainedChangelog() {
+        // Lookup scans may need data manifests for file monitoring or overwrite detection.
+        // Keep their existing discovery rule instead of enabling automatic changelog discovery.
+        return options().changelogLifecycleDecoupled();
     }
 
     public void setScanPartitions(List<BinaryRow> scanPartitions) {

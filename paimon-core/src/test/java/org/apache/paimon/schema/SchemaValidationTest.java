@@ -19,6 +19,7 @@
 package org.apache.paimon.schema;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.iceberg.IcebergOptions;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
@@ -26,6 +27,9 @@ import org.apache.paimon.types.DataTypes;
 
 import org.assertj.core.api.ThrowableAssert;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -42,6 +46,7 @@ import static org.apache.paimon.CoreOptions.PRIMARY_KEY_NULLABLE;
 import static org.apache.paimon.CoreOptions.SCAN_SNAPSHOT_ID;
 import static org.apache.paimon.CoreOptions.VECTOR_FIELD;
 import static org.apache.paimon.CoreOptions.VECTOR_FILE_FORMAT;
+import static org.apache.paimon.schema.SchemaValidation.validateAggregationFunctionTypes;
 import static org.apache.paimon.schema.SchemaValidation.validateTableSchema;
 import static org.apache.paimon.schema.TableSchema.CURRENT_VERSION;
 import static org.apache.paimon.schema.TableSchema.PAIMON_07_VERSION;
@@ -71,7 +76,190 @@ class SchemaValidationTest {
                         "Option 'primary-key.nullable' can only be enabled for a table with primary keys.");
     }
 
+    @Test
+    public void testPartialUpdateSequenceGroupOrderingFieldSkipped() {
+        // A sequence-group ordering field never gets an aggregator, so an incompatible
+        // aggregate-function configured on it must not be rejected at DDL time.
+        Map<String, String> options = new HashMap<>();
+        options.put("merge-engine", "partial-update");
+        options.put("fields.f2.sequence-group", "f3");
+        // 'collect' on the INT ordering field would be invalid if it were checked.
+        options.put("fields.f2.aggregate-function", "collect");
+        assertThatNoException().isThrownBy(() -> validateTableSchemaExec(options));
+    }
+
+    @Test
+    public void testPartialUpdateGlobalSequenceFieldStillValidated() {
+        // A global sequence.field column is not a sequence-group ordering field, so it still
+        // takes part in aggregation resolution and must be validated.
+        Map<String, String> options = new HashMap<>();
+        options.put("merge-engine", "partial-update");
+        options.put("sequence.field", "f2");
+        options.put("fields.default-aggregate-function", "collect");
+        options.put(BUCKET.key(), String.valueOf(-1));
+        TableSchema schema =
+                new TableSchema(
+                        1,
+                        Arrays.asList(
+                                new DataField(0, "f0", DataTypes.INT()),
+                                new DataField(2, "f2", DataTypes.BIGINT())),
+                        10,
+                        emptyList(),
+                        singletonList("f0"),
+                        options,
+                        "");
+
+        assertThatThrownBy(() -> validateTableSchema(schema))
+                .hasMessageContaining(
+                        "Must use sequence group for aggregation functions but not found for field f2");
+    }
+
+    @Test
+    public void testAggregateFunctionTypeMismatch() {
+        Map<String, String> options = new HashMap<>();
+        options.put("merge-engine", "aggregation");
+        options.put("fields.f3.aggregate-function", "collect");
+        assertThatThrownBy(() -> validateAggregationFunctionExec(options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(
+                        "Data type for collect column must be 'Array' but was 'STRING'");
+
+        options.put("fields.f3.aggregate-function", "sum");
+        assertThatThrownBy(() -> validateAggregationFunctionExec(options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Data type for sum column must be 'NumericType'");
+    }
+
+    @Test
+    public void testPartialUpdateAggregateFunctionTypeMismatch() {
+        Map<String, String> options = new HashMap<>();
+        options.put("merge-engine", "partial-update");
+        options.put("fields.f2.sequence-group", "f3");
+        options.put("fields.f3.aggregate-function", "collect");
+        assertThatThrownBy(() -> validateAggregationFunctionExec(options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(
+                        "Data type for collect column must be 'Array' but was 'STRING'");
+
+        options.put("fields.f3.aggregate-function", "sum");
+        assertThatThrownBy(() -> validateAggregationFunctionExec(options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Data type for sum column must be 'NumericType'");
+    }
+
+    @Test
+    public void testAggregateFunctionTypeCheckOnlyOnSchemaCommit() {
+        // A stored schema (possibly combined with current options by time travel) must stay
+        // readable, so loading a table only checks the function name, not the field type.
+        Map<String, String> options = new HashMap<>();
+        options.put("merge-engine", "aggregation");
+        options.put("fields.f3.aggregate-function", "collect");
+        assertThatNoException().isThrownBy(() -> validateTableSchemaExec(options));
+    }
+
+    @Test
+    public void testAggregateFunctionCompatibleTypePasses() {
+        Map<String, String> options = new HashMap<>(2);
+        options.put("merge-engine", "aggregation");
+        options.put("fields.f2.aggregate-function", "sum");
+        assertThatCode(() -> validateAggregationFunctionExec(options)).doesNotThrowAnyException();
+    }
+
+    @Test
+    public void testPartialUpdateAggregateFunctionCompatibleTypePasses() {
+        Map<String, String> options = new HashMap<>();
+        options.put("merge-engine", "partial-update");
+        options.put("fields.f2.sequence-group", "f3");
+        options.put("fields.f3.aggregate-function", "collect");
+        options.put(BUCKET.key(), String.valueOf(-1));
+
+        List<DataField> fields =
+                Arrays.asList(
+                        new DataField(0, "f0", DataTypes.INT()),
+                        new DataField(1, "f1", DataTypes.INT()),
+                        new DataField(2, "f2", DataTypes.INT()),
+                        new DataField(3, "f3", DataTypes.ARRAY(DataTypes.STRING())));
+        TableSchema schema =
+                new TableSchema(1, fields, 10, emptyList(), singletonList("f1"), options, "");
+
+        assertThatNoException().isThrownBy(() -> validateTableSchema(schema));
+    }
+
+    @Test
+    public void testSequenceGroupSortOrderValidation() {
+        Map<String, String> options = new HashMap<>();
+        options.put("merge-engine", "partial-update");
+        options.put("fields.f2.sequence-group", "f3");
+        options.put("fields.f2.sequence-group.sort-order", "descending");
+        assertThatCode(() -> validateTableSchemaExec(options)).doesNotThrowAnyException();
+        options.put("fields.f2.sequence-group.sort-order", "invalid");
+        assertThatThrownBy(() -> validateTableSchemaExec(options))
+                .hasMessageContaining("Could not parse value 'invalid'");
+        options.put("fields.f2.sequence-group.sort-order", "descending");
+        options.remove("fields.f2.sequence-group");
+        assertThatThrownBy(() -> validateTableSchemaExec(options))
+                .hasMessageContaining("without defining corresponding sequence group");
+        options.put("fields.f2.sequence-group", "f3");
+        options.put("merge-engine", "deduplicate");
+        assertThatThrownBy(() -> validateTableSchemaExec(options))
+                .hasMessageContaining(
+                        "only supported by primary-key tables with the partial-update merge engine");
+        options.put("merge-engine", "partial-update");
+        TableSchema appendSchema =
+                new TableSchema(
+                        1,
+                        Arrays.asList(
+                                new DataField(0, "f2", DataTypes.INT()),
+                                new DataField(1, "f3", DataTypes.STRING())),
+                        1,
+                        emptyList(),
+                        emptyList(),
+                        options,
+                        "");
+        assertThatThrownBy(() -> validateTableSchema(appendSchema))
+                .hasMessageContaining(
+                        "only supported by primary-key tables with the partial-update merge engine");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "ascending", "descending"})
+    public void testRowSequenceGroupSortOrder(String sortOrder) {
+        Map<String, String> options = new HashMap<>();
+        options.put("merge-engine", "partial-update");
+        options.put("fields.seq.sequence-group", "payload");
+        if (!sortOrder.isEmpty()) {
+            options.put("fields.seq.sequence-group.sort-order", sortOrder);
+        }
+        TableSchema schema =
+                new TableSchema(
+                        1,
+                        Arrays.asList(
+                                new DataField(0, "id", DataTypes.INT().notNull()),
+                                new DataField(1, "payload", DataTypes.STRING()),
+                                new DataField(
+                                        2,
+                                        "seq",
+                                        DataTypes.ROW(
+                                                DataTypes.FIELD(3, "version", DataTypes.INT())))),
+                        3,
+                        emptyList(),
+                        singletonList("id"),
+                        options,
+                        "");
+        assertThatCode(() -> validateTableSchema(schema)).doesNotThrowAnyException();
+    }
+
     private void validateTableSchemaExec(Map<String, String> options) {
+        validateTableSchema(schemaForAggregation(options));
+    }
+
+    private void validateAggregationFunctionExec(Map<String, String> options) {
+        TableSchema schema = schemaForAggregation(options);
+        validateTableSchema(schema);
+        validateAggregationFunctionTypes(schema);
+    }
+
+    private TableSchema schemaForAggregation(Map<String, String> options) {
         List<DataField> fields =
                 Arrays.asList(
                         new DataField(0, "f0", DataTypes.INT()),
@@ -81,8 +269,7 @@ class SchemaValidationTest {
         List<String> partitionKeys = singletonList("f0");
         List<String> primaryKeys = singletonList("f1");
         options.put(BUCKET.key(), String.valueOf(-1));
-        validateTableSchema(
-                new TableSchema(1, fields, 10, partitionKeys, primaryKeys, options, ""));
+        return new TableSchema(1, fields, 10, partitionKeys, primaryKeys, options, "");
     }
 
     private void validateBlobSchema(Map<String, String> options, List<String> partitions) {
@@ -459,6 +646,59 @@ class SchemaValidationTest {
     }
 
     @Test
+    public void testVideoFrameFieldValidation() {
+        List<DataField> fields =
+                Arrays.asList(
+                        new DataField(0, "id", DataTypes.INT()),
+                        new DataField(1, "video", DataTypes.BLOB()),
+                        new DataField(2, "other_video", DataTypes.BLOB()));
+        Map<String, String> options = new HashMap<>();
+        options.put(BUCKET.key(), "-1");
+        options.put(CoreOptions.ROW_TRACKING_ENABLED.key(), "true");
+        options.put(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true");
+        options.put(CoreOptions.VIDEO_FRAME_FIELD.key(), "video");
+
+        TableSchema schema = new TableSchema(1, fields, 10, emptyList(), emptyList(), options, "");
+        assertThatCode(() -> validateTableSchema(schema)).doesNotThrowAnyException();
+
+        options.put(CoreOptions.VIDEO_FRAME_FIELD.key(), "video,other_video");
+        assertThatCode(() -> validateTableSchema(schema)).doesNotThrowAnyException();
+
+        options.put(CoreOptions.VIDEO_FRAME_FIELD.key(), "video");
+        options.put(CoreOptions.BLOB_DESCRIPTOR_FIELD.key(), "video");
+        assertThatThrownBy(() -> validateTableSchema(schema))
+                .hasMessageContaining("video-frame-field")
+                .hasMessageContaining("blob-descriptor-field");
+    }
+
+    @Test
+    public void testVideoFrameRejectsNestedAndPrimaryKeyFields() {
+        Map<String, String> options = new HashMap<>();
+        options.put(BUCKET.key(), "-1");
+        options.put(CoreOptions.ROW_TRACKING_ENABLED.key(), "true");
+        options.put(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true");
+        options.put(CoreOptions.VIDEO_FRAME_FIELD.key(), "video");
+        List<DataField> nestedFields =
+                Arrays.asList(
+                        new DataField(0, "id", DataTypes.INT()),
+                        new DataField(1, "video", DataTypes.ARRAY(DataTypes.BLOB())));
+        TableSchema nested =
+                new TableSchema(1, nestedFields, 10, emptyList(), emptyList(), options, "");
+        assertThatThrownBy(() -> validateTableSchema(nested))
+                .hasMessageContaining("must be a scalar BLOB field");
+
+        options.put(BUCKET.key(), "1");
+        List<DataField> scalarFields =
+                Arrays.asList(
+                        new DataField(0, "id", DataTypes.INT()),
+                        new DataField(1, "video", DataTypes.BLOB()));
+        TableSchema primaryKey =
+                new TableSchema(1, scalarFields, 10, emptyList(), singletonList("id"), options, "");
+        assertThatThrownBy(() -> validateTableSchema(primaryKey))
+                .hasMessageContaining("only supports append-only tables");
+    }
+
+    @Test
     public void testPrimaryKeyInlineBlobDoesNotTriggerManagedRestrictions() {
         // Partial-update supports scalar blob-descriptor-field, managed blob-field, and
         // blob-view-field on primary-key tables.
@@ -645,6 +885,30 @@ class SchemaValidationTest {
     }
 
     @Test
+    public void testPartialUpdateRejectsOverlappingSequenceGroupOrderingFields() {
+        List<DataField> fields =
+                Arrays.asList(
+                        new DataField(0, "id", DataTypes.INT()),
+                        new DataField(1, "a", DataTypes.INT()),
+                        new DataField(2, "b", DataTypes.INT()),
+                        new DataField(3, "s", DataTypes.INT()),
+                        new DataField(4, "t", DataTypes.INT()));
+        Map<String, String> options = new HashMap<>();
+        options.put(BUCKET.key(), "1");
+        options.put(CoreOptions.MERGE_ENGINE.key(), "partial-update");
+        options.put("fields.s.sequence-group", "a");
+        options.put("fields.t,s.sequence-group", "b");
+        TableSchema schema =
+                new TableSchema(1, fields, 10, emptyList(), singletonList("id"), options, "");
+
+        assertThatThrownBy(() -> validateTableSchema(schema))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Sequence field 's' is shared by sequence groups")
+                .hasMessageContaining("fields.s.sequence-group")
+                .hasMessageContaining("fields.t,s.sequence-group");
+    }
+
+    @Test
     public void testPrimaryKeyBlobViewCoexistsWithManagedBlob() {
         List<DataField> fields =
                 Arrays.asList(
@@ -768,6 +1032,35 @@ class SchemaValidationTest {
                         "Primary-key managed BLOB tables do not support 'pk-clustering-override'.");
     }
 
+    @Test
+    public void testQueryAuthOnlyOnFileStoreTables() {
+        for (String type : Arrays.asList("format-table", "object-table")) {
+            Map<String, String> options = new HashMap<>();
+            options.put(CoreOptions.QUERY_AUTH_ENABLED.key(), "true");
+            options.put(CoreOptions.TYPE.key(), type);
+            assertThatThrownBy(() -> validateTableSchema(queryAuthSchema(options)))
+                    .hasMessageContaining(CoreOptions.QUERY_AUTH_ENABLED.key());
+        }
+
+        for (String type : Arrays.asList("table", "materialized-table")) {
+            Map<String, String> options = new HashMap<>();
+            options.put(CoreOptions.QUERY_AUTH_ENABLED.key(), "true");
+            options.put(CoreOptions.TYPE.key(), type);
+            validateTableSchema(queryAuthSchema(options));
+        }
+    }
+
+    private TableSchema queryAuthSchema(Map<String, String> options) {
+        return new TableSchema(
+                1,
+                singletonList(new DataField(0, "id", DataTypes.INT())),
+                10,
+                emptyList(),
+                emptyList(),
+                options,
+                "");
+    }
+
     private TableSchema primaryKeyBlobSchema(
             Map<String, String> options, List<String> primaryKeys, List<String> partitionKeys) {
         return new TableSchema(
@@ -795,8 +1088,49 @@ class SchemaValidationTest {
         assertThatCode(() -> validateTableSchemaExec(options)).doesNotThrowAnyException();
     }
 
-    @Test
-    public void testNestedRowAggregateOptionRejected() {
+    @ParameterizedTest
+    @CsvSource({"aggregation, k1", "aggregation, k2", "partial-update, k1", "partial-update, k2"})
+    void testPrimaryKeyIgnoreRetract(String mergeEngine, String primaryKey) {
+        Map<String, String> options = new HashMap<>();
+        options.put("merge-engine", mergeEngine);
+        options.put("fields.v.aggregate-function", "last_non_null_value");
+        options.put("fields.v.ignore-retract", "true");
+        TableSchema schema =
+                new TableSchema(
+                        1,
+                        Arrays.asList(
+                                new DataField(0, "k1", DataTypes.INT()),
+                                new DataField(1, "k2", DataTypes.INT()),
+                                new DataField(2, "v", DataTypes.INT())),
+                        2,
+                        singletonList("k1"),
+                        Arrays.asList("k1", "k2"),
+                        options,
+                        "");
+
+        assertThatCode(() -> validateTableSchema(schema)).doesNotThrowAnyException();
+
+        String option = "fields." + primaryKey + ".ignore-retract";
+        options.put(option, "true");
+        assertThatThrownBy(() -> validateTableSchema(schema.copy(options)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage(
+                        "Primary key field '"
+                                + primaryKey
+                                + "' cannot be configured with '"
+                                + option
+                                + "=true'.");
+
+        options.put(option, "false");
+        assertThatCode(() -> validateTableSchema(schema.copy(options))).doesNotThrowAnyException();
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "aggregation, fields.data.num.aggregate-function, sum",
+        "partial-update, fields.data.num.sequence-group.sort-order, descending"
+    })
+    public void testNestedRowOptionRejected(String mergeEngine, String optionKey, String value) {
         // PAIMON-6471: nested-path agg config was silently ignored, leaving the parent ROW
         // on the default aggregator and producing wrong results without any error.
         List<DataField> fields =
@@ -810,8 +1144,8 @@ class SchemaValidationTest {
                                         DataTypes.FIELD(3, "info", DataTypes.STRING()))));
 
         Map<String, String> options = new HashMap<>();
-        options.put("merge-engine", "aggregation");
-        options.put("fields.data.num.aggregate-function", "sum");
+        options.put("merge-engine", mergeEngine);
+        options.put(optionKey, value);
         options.put("fields.data.sequence-group", "data");
         options.put(BUCKET.key(), "1");
 
@@ -820,7 +1154,7 @@ class SchemaValidationTest {
 
         assertThatThrownBy(() -> validateTableSchema(schema))
                 .hasMessageContaining("Nested-field path is not supported on ROW field 'data'")
-                .hasMessageContaining("fields.data.num.aggregate-function");
+                .hasMessageContaining(optionKey);
     }
 
     @Test
@@ -1232,6 +1566,35 @@ class SchemaValidationTest {
     }
 
     @Test
+    public void testVectorFieldWithSpaces() {
+        Map<String, String> options = new HashMap<>();
+        options.put(BUCKET.key(), String.valueOf(-1));
+        options.put(CoreOptions.ROW_TRACKING_ENABLED.key(), "true");
+        options.put(DATA_EVOLUTION_ENABLED.key(), "true");
+        options.put(CoreOptions.FILE_FORMAT.key(), "avro");
+        options.put(VECTOR_FILE_FORMAT.key(), "json");
+        options.put(VECTOR_FIELD.key(), "v1, v2");
+
+        List<DataField> fields =
+                Arrays.asList(
+                        new DataField(0, "f0", DataTypes.INT()),
+                        new DataField(1, "v1", DataTypes.VECTOR(6, DataTypes.FLOAT())),
+                        new DataField(2, "v2", DataTypes.VECTOR(6, DataTypes.FLOAT())));
+        assertThatCode(
+                        () ->
+                                validateTableSchema(
+                                        new TableSchema(
+                                                1,
+                                                fields,
+                                                10,
+                                                emptyList(),
+                                                emptyList(),
+                                                options,
+                                                "")))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
     public void testVectorStoreContainsNonVectorColumn() {
         Map<String, String> options = new HashMap<>();
         options.put(BUCKET.key(), String.valueOf(-1));
@@ -1357,6 +1720,32 @@ class SchemaValidationTest {
                                                 options,
                                                 "")))
                 .hasMessageContaining("primary-key");
+    }
+
+    @Test
+    void testNestedFieldDataEvolutionRequiresDataEvolution() {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.ROW_TRACKING_ENABLED.key(), "true");
+        options.put(CoreOptions.DATA_EVOLUTION_NESTED_FIELD_ENABLED.key(), "true");
+        options.put(BUCKET.key(), String.valueOf(-1));
+
+        List<DataField> fields =
+                Arrays.asList(
+                        new DataField(0, "f0", DataTypes.INT()),
+                        new DataField(
+                                1,
+                                "nest",
+                                DataTypes.ROW(
+                                        DataTypes.FIELD(2, "a", DataTypes.INT()),
+                                        DataTypes.FIELD(3, "b", DataTypes.STRING()))));
+        TableSchema schema = new TableSchema(1, fields, 10, emptyList(), emptyList(), options, "");
+
+        assertThatThrownBy(() -> validateTableSchema(schema))
+                .hasMessageContaining(CoreOptions.DATA_EVOLUTION_NESTED_FIELD_ENABLED.key())
+                .hasMessageContaining(CoreOptions.DATA_EVOLUTION_ENABLED.key());
+
+        options.put(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true");
+        assertThatCode(() -> validateTableSchema(schema)).doesNotThrowAnyException();
     }
 
     @Test
@@ -1622,13 +2011,244 @@ class SchemaValidationTest {
     }
 
     @Test
+    public void testGeospatialTypeValidation() {
+        List<DataField> fields =
+                Arrays.asList(
+                        new DataField(0, "id", DataTypes.INT()),
+                        new DataField(1, "geom", DataTypes.GEOMETRY()),
+                        new DataField(2, "geog", DataTypes.GEOGRAPHY()));
+
+        assertThatNoException()
+                .isThrownBy(
+                        () ->
+                                validateTableSchema(
+                                        geospatialSchema(
+                                                fields,
+                                                emptyList(),
+                                                emptyList(),
+                                                new HashMap<>())));
+
+        for (String format : Arrays.asList("parquet", "row")) {
+            Map<String, String> options = new HashMap<>();
+            options.put(CoreOptions.FILE_FORMAT.key(), format);
+            options.put(CoreOptions.FILE_FORMAT_PER_LEVEL.key(), "0:orc,1:avro");
+            options.put(CoreOptions.CHANGELOG_FILE_FORMAT.key(), "orc");
+            assertThatNoException()
+                    .isThrownBy(
+                            () ->
+                                    validateTableSchema(
+                                            geospatialSchema(
+                                                    fields, emptyList(), emptyList(), options)));
+        }
+
+        Map<String, String> icebergV2Options = new HashMap<>();
+        icebergV2Options.put(IcebergOptions.METADATA_ICEBERG_STORAGE.key(), "table-location");
+        assertThatThrownBy(
+                        () ->
+                                validateTableSchema(
+                                        geospatialSchema(
+                                                fields,
+                                                emptyList(),
+                                                emptyList(),
+                                                icebergV2Options)))
+                .hasMessageContaining("require 'metadata.iceberg.format-version'='3'");
+
+        icebergV2Options.put(IcebergOptions.FORMAT_VERSION.key(), "3");
+        assertThatNoException()
+                .isThrownBy(
+                        () ->
+                                validateTableSchema(
+                                        geospatialSchema(
+                                                fields,
+                                                emptyList(),
+                                                emptyList(),
+                                                icebergV2Options)));
+
+        Map<String, String> icebergRestOptions = new HashMap<>();
+        icebergRestOptions.put(IcebergOptions.METADATA_ICEBERG_STORAGE.key(), "rest-catalog");
+        icebergRestOptions.put(IcebergOptions.FORMAT_VERSION.key(), "3");
+        assertThatThrownBy(
+                        () ->
+                                validateTableSchema(
+                                        geospatialSchema(
+                                                fields,
+                                                emptyList(),
+                                                emptyList(),
+                                                icebergRestOptions)))
+                .hasMessageContaining("do not support 'metadata.iceberg.storage'='rest-catalog'")
+                .hasMessageContaining("REST client");
+
+        List<DataField> customCrsFields =
+                Arrays.asList(
+                        new DataField(0, "id", DataTypes.INT()),
+                        new DataField(
+                                1,
+                                "geographies",
+                                DataTypes.ARRAY(DataTypes.GEOGRAPHY("custom, definition"))));
+        assertThatThrownBy(
+                        () ->
+                                validateTableSchema(
+                                        geospatialSchema(
+                                                customCrsFields,
+                                                emptyList(),
+                                                emptyList(),
+                                                icebergV2Options)))
+                .hasMessageContaining("Geography CRS")
+                .hasMessageContaining("custom, definition")
+                .hasMessageContaining("Iceberg metadata");
+    }
+
+    @Test
+    public void testGeospatialTypeRejectsKeyAndOrderingSemantics() {
+        List<DataField> fields =
+                Arrays.asList(
+                        new DataField(0, "id", DataTypes.INT()),
+                        new DataField(1, "geom", DataTypes.GEOMETRY()),
+                        new DataField(2, "geog", DataTypes.GEOGRAPHY()));
+
+        assertThatThrownBy(
+                        () ->
+                                validateTableSchema(
+                                        geospatialSchema(
+                                                fields,
+                                                singletonList("geom"),
+                                                emptyList(),
+                                                new HashMap<>())))
+                .hasMessage("The type GeometryType in partition field geom is unsupported");
+
+        assertThatThrownBy(
+                        () ->
+                                validateTableSchema(
+                                        geospatialSchema(
+                                                fields,
+                                                emptyList(),
+                                                singletonList("geog"),
+                                                new HashMap<>())))
+                .hasMessage("The type GeographyType in primary key field geog is unsupported");
+
+        Map<String, String> bucketOptions = new HashMap<>();
+        bucketOptions.put(CoreOptions.BUCKET_KEY.key(), "geom");
+        bucketOptions.put(BUCKET.key(), "1");
+        assertThatThrownBy(
+                        () ->
+                                validateTableSchema(
+                                        geospatialSchema(
+                                                fields, emptyList(), emptyList(), bucketOptions)))
+                .hasMessage("Geometry and geography columns cannot be bucket keys: [geom].");
+
+        Map<String, String> sequenceOptions = new HashMap<>();
+        sequenceOptions.put(CoreOptions.SEQUENCE_FIELD.key(), "geog");
+        assertThatThrownBy(
+                        () ->
+                                validateTableSchema(
+                                        geospatialSchema(
+                                                fields,
+                                                emptyList(),
+                                                singletonList("id"),
+                                                sequenceOptions)))
+                .hasMessage("Geometry and geography columns cannot be sequence fields: [geog].");
+
+        Map<String, String> clusteringOptions = new HashMap<>();
+        clusteringOptions.put(CoreOptions.CLUSTERING_COLUMNS.key(), "geom");
+        assertThatThrownBy(
+                        () ->
+                                validateTableSchema(
+                                        geospatialSchema(
+                                                fields,
+                                                emptyList(),
+                                                emptyList(),
+                                                clusteringOptions)))
+                .hasMessage("Geometry and geography columns cannot be clustering columns: [geom].");
+
+        List<DataField> nestedFields =
+                Arrays.asList(
+                        new DataField(0, "id", DataTypes.INT()),
+                        new DataField(
+                                1,
+                                "nested",
+                                DataTypes.ROW(DataTypes.FIELD(2, "geog", DataTypes.GEOGRAPHY()))));
+        Map<String, String> nestedClusteringOptions = new HashMap<>();
+        nestedClusteringOptions.put(CoreOptions.CLUSTERING_COLUMNS.key(), "nested");
+        assertThatThrownBy(
+                        () ->
+                                validateTableSchema(
+                                        geospatialSchema(
+                                                nestedFields,
+                                                emptyList(),
+                                                emptyList(),
+                                                nestedClusteringOptions)))
+                .hasMessage(
+                        "Geometry and geography columns cannot be clustering columns: [nested].");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"parquet", "row"})
+    public void testVariantTypeValidation(String format) {
+        List<DataField> fields =
+                Arrays.asList(
+                        new DataField(0, "id", DataTypes.INT()),
+                        new DataField(1, "v", DataTypes.VARIANT()),
+                        new DataField(
+                                2,
+                                "nested",
+                                DataTypes.ROW(DataTypes.FIELD(3, "inner", DataTypes.VARIANT()))));
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.FILE_FORMAT.key(), format);
+        options.put(CoreOptions.FILE_FORMAT_PER_LEVEL.key(), "0:orc,1:avro");
+        options.put(CoreOptions.CHANGELOG_PRODUCER.key(), "input");
+        options.put(CoreOptions.CHANGELOG_FILE_FORMAT.key(), "avro");
+        assertThatNoException()
+                .isThrownBy(
+                        () ->
+                                validateTableSchema(
+                                        geospatialSchema(
+                                                fields,
+                                                emptyList(),
+                                                singletonList("id"),
+                                                options)));
+    }
+
+    private TableSchema geospatialSchema(
+            List<DataField> fields,
+            List<String> partitionKeys,
+            List<String> primaryKeys,
+            Map<String, String> options) {
+        options.putIfAbsent(BUCKET.key(), "-1");
+        return new TableSchema(
+                1, fields, 10, partitionKeys, primaryKeys, options, "geospatial test");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 4, -2})
+    void testManifestSortForNonPartitionBucketedTable(int bucket) {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.MANIFEST_SORT_ENABLED.key(), "true");
+        options.put(BUCKET.key(), String.valueOf(bucket));
+        TableSchema schema =
+                new TableSchema(
+                        1,
+                        singletonList(new DataField(0, "f0", DataTypes.INT())),
+                        10,
+                        emptyList(),
+                        singletonList("f0"),
+                        options,
+                        "");
+        assertThatNoException().isThrownBy(() -> validateTableSchema(schema));
+
+        options.put(CoreOptions.MANIFEST_SORT_PARTITION_FIELD.key(), "f0");
+        assertThatThrownBy(() -> validateTableSchema(schema.copy(options)))
+                .hasMessageContaining(
+                        "'manifest-sort.partition-field' = 'f0' is not a partition field");
+    }
+
+    @Test
     void testManifestSortValidation() {
         List<DataField> fields =
                 Arrays.asList(
                         new DataField(0, "f0", DataTypes.INT()),
                         new DataField(1, "f1", DataTypes.INT()));
 
-        // Test 1: manifest-sort.enabled on non-partition table should fail
+        // Test 1: non-partition tables without bucket or RowID sorting should fail
         Map<String, String> options1 = new HashMap<>();
         options1.put(CoreOptions.MANIFEST_SORT_ENABLED.key(), "true");
         options1.put(BUCKET.key(), String.valueOf(-1));
@@ -1644,7 +2264,7 @@ class SchemaValidationTest {
                                                 options1,
                                                 "")))
                 .hasMessageContaining(
-                        "Cannot enable 'manifest-sort.enabled' for non-partition table.");
+                        "Cannot enable 'manifest-sort.enabled' for non-partition table without fixed or postponed buckets or data evolution.");
 
         // Test 2: manifest-sort-partition-field not in partition keys should fail
         Map<String, String> options2 = new HashMap<>();

@@ -27,6 +27,18 @@ under the License.
     </thead>
     <tbody>
         <tr>
+            <td><h5>format-table.repair.collect-statistics</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Whether MSCK REPAIR TABLE on a Format Table also measures the partitions it finds. Off by default: measuring lists the files inside every partition, not only the partition directories.</td>
+        </tr>
+        <tr>
+            <td><h5>format-table.statistics.parallelism</h5></td>
+            <td style="word-wrap: break-word;">8</td>
+            <td>Integer</td>
+            <td>How many requests MSCK REPAIR TABLE and ANALYZE TABLE use at once to measure Format Table partitions, so that a large table does not burst them at storage.</td>
+        </tr>
+        <tr>
             <td><h5>legacy-timestamp-mapping.enabled</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
@@ -43,6 +55,12 @@ under the License.
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
             <td>Whether to read row in the form of changelog (add rowkind column in row to represent its change type).</td>
+        </tr>
+        <tr>
+            <td><h5>read.repartition-large-blob-scan.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Whether to insert a shuffle after a batch scan of a table with BLOB columns (including ARRAY&lt;BLOB&gt; and MAP values of BLOB) when any input partition exceeds twice filesMaxPartitionBytes. The shuffle partition count is the total input bytes divided by filesMaxPartitionBytes, rounded up. Skips the shuffle if this count is no greater than the existing input partition count. Does not change the number of scan tasks.</td>
         </tr>
         <tr>
             <td><h5>read.stream.maxBytesPerTrigger</h5></td>
@@ -81,6 +99,12 @@ under the License.
             <td>Whether to verify SparkSession is initialized with required configurations.</td>
         </tr>
         <tr>
+            <td><h5>scan.preserve-data-grouping</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Whether batch scans preserve bucket grouping for Spark to use the table's distribution and ordering. Requires Spark V2 bucketing to be enabled. If false, scans use regular split packing and report no bucket distribution or ordering. If true, Spark may group multiple read units into one task per bucket, or use them separately for a partially clustered join. Set as a table/read option or with spark.paimon.scan.preserve-data-grouping. The choice is fixed when the scan is created.</td>
+        </tr>
+        <tr>
             <td><h5>source.split.target-size-with-column-pruning</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
@@ -105,6 +129,12 @@ under the License.
             <td>Wait time in milliseconds between retry attempts for Spark V1 UPDATE on data-evolution tables after row-id range update conflicts.</td>
         </tr>
         <tr>
+            <td><h5>write.hive-style-dynamic-partition.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>If true, positional SQL inserts with explicit dynamic partitions use Hive's column order, with non-dynamic columns followed by dynamic partition columns. If false, the query output follows the table schema order.</td>
+        </tr>
+        <tr>
             <td><h5>write.merge-schema</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
@@ -124,9 +154,9 @@ under the License.
         </tr>
         <tr>
             <td><h5>write.use-v2-write</h5></td>
-            <td style="word-wrap: break-word;">false</td>
+            <td style="word-wrap: break-word;">true</td>
             <td>Boolean</td>
-            <td>If true, v2 write will be used. Currently, only HASH_FIXED and BUCKET_UNAWARE bucket modes are supported. Will fall back to v1 write for other bucket modes. Currently, Spark V2 write does not support TableCapability.STREAMING_WRITE.</td>
+            <td>If true, use DataSource V2 for batch writes. Path-based writes without a catalog and unsupported table configurations fall back to V1. Supports table, session and DataSource write options with the standard option precedence. Set to false to use V1 batch writes. Streaming writes use V1.</td>
         </tr>
     </tbody>
 </table>

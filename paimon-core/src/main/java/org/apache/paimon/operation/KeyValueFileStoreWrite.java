@@ -37,6 +37,7 @@ import org.apache.paimon.io.KeyValueFileReaderFactory;
 import org.apache.paimon.io.KeyValueFileWriterFactory;
 import org.apache.paimon.io.RecordLevelExpire;
 import org.apache.paimon.mergetree.MergeTreeWriter;
+import org.apache.paimon.mergetree.compact.CompactRewriterFactory;
 import org.apache.paimon.mergetree.compact.KvCompactionManagerFactory;
 import org.apache.paimon.mergetree.compact.LookupMergeFunction;
 import org.apache.paimon.mergetree.compact.MergeFunctionFactory;
@@ -48,6 +49,7 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CommitIncrement;
 import org.apache.paimon.utils.FieldsComparator;
 import org.apache.paimon.utils.FileStorePathFactory;
+import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.UserDefinedSeqComparator;
 
@@ -155,14 +157,6 @@ public class KeyValueFileStoreWrite extends MemoryFileStoreWrite<KeyValue> {
                         schema,
                         recordLevelExpire,
                         cacheManager);
-        if (options.writeOnly()
-                && options.writeSequenceNumberInitMode()
-                        == CoreOptions.SequenceNumberInitMode.SNAPSHOT) {
-            super.withIgnorePreviousFiles(true);
-            LOG.info(
-                    "Enable ignoring previous files for write-only snapshot sequence number initialization of table {}.",
-                    tableName);
-        }
     }
 
     @Override
@@ -171,13 +165,22 @@ public class KeyValueFileStoreWrite extends MemoryFileStoreWrite<KeyValue> {
             int bucket,
             @Nullable Snapshot latestSnapshot,
             boolean ignorePreviousFiles) {
+        if (ignorePreviousFiles) {
+            return true;
+        }
         if (options.writeOnly()
                 && options.writeSequenceNumberInitMode()
                         == CoreOptions.SequenceNumberInitMode.SNAPSHOT) {
             return latestSnapshot == null
                     || SequenceSnapshotProperties.maxSequenceNumber(latestSnapshot).isPresent();
         }
-        return ignorePreviousFiles;
+        return false;
+    }
+
+    @Override
+    public KeyValueFileStoreWrite withCompactRewriterFactory(CompactRewriterFactory factory) {
+        compactManagerFactory.withCompactRewriterFactory(factory);
+        return this;
     }
 
     @Override
@@ -245,13 +248,17 @@ public class KeyValueFileStoreWrite extends MemoryFileStoreWrite<KeyValue> {
     }
 
     @Override
+    protected boolean requiresCompactionBaseline() {
+        return options.deletionVectorsEnabled() && !options.writeOnly();
+    }
+
+    @Override
     protected Function<WriterContainer<KeyValue>, Boolean> createWriterCleanChecker() {
         return createConflictAwareWriterCleanChecker(commitUser, restore);
     }
 
     @Override
     public void close() throws Exception {
-        super.close();
-        compactManagerFactory.close();
+        IOUtils.closeAll(super::close, compactManagerFactory::close);
     }
 }

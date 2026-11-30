@@ -24,7 +24,7 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.options.Options;
-import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.utils.ChainTableUtils;
 import org.apache.paimon.utils.StringUtils;
@@ -63,7 +63,7 @@ public class FileStoreTableFactory {
         Path tablePath = CoreOptions.path(options);
         String branchName = CoreOptions.branch(options.toMap());
         TableSchema tableSchema =
-                new SchemaManager(fileIO, tablePath, branchName)
+                new FileSystemSchemaManager(fileIO, tablePath, branchName)
                         .latest()
                         .orElseThrow(
                                 () ->
@@ -98,25 +98,34 @@ public class FileStoreTableFactory {
                         fileIO, tablePath, tableSchema, dynamicOptions, catalogEnvironment);
 
         Options options = new Options(table.options());
+        Options branchReadOptions = new Options(dynamicOptions.toMap());
+        // Reuse the resolved selector, including persisted options and numeric scan.version.
+        if (options.contains(CoreOptions.SCAN_SNAPSHOT_ID)) {
+            branchReadOptions.set(
+                    CoreOptions.SCAN_SNAPSHOT_ID, options.get(CoreOptions.SCAN_SNAPSHOT_ID));
+            branchReadOptions.set(CoreOptions.SCAN_VERSION.key(), null);
+        }
         String fallbackBranch = options.get(CoreOptions.SCAN_FALLBACK_BRANCH);
         String primaryBranch = options.get(CoreOptions.SCAN_PRIMARY_BRANCH);
         if (ChainTableUtils.isChainTable(options.toMap())) {
             table = createChainTable(table, fileIO, tablePath, dynamicOptions, catalogEnvironment);
         } else if (!StringUtils.isNullOrWhitespaceOnly(fallbackBranch)) {
             FileStoreTable otherTable =
-                    createOtherBranchTable(
-                            fileIO, tablePath, fallbackBranch, dynamicOptions, catalogEnvironment);
+                    createOtherBranchTable(fileIO, tablePath, fallbackBranch, catalogEnvironment);
             if (otherTable != null) {
-                table = new FallbackReadFileStoreTable(table, otherTable, true);
+                table =
+                        new FallbackReadFileStoreTable(table, otherTable, true)
+                                .copy(branchReadOptions.toMap());
             } else {
                 LOG.error("Fallback branch {} not found for table {}", fallbackBranch, tablePath);
             }
         } else if (!StringUtils.isNullOrWhitespaceOnly(primaryBranch)) {
             FileStoreTable otherTable =
-                    createOtherBranchTable(
-                            fileIO, tablePath, primaryBranch, dynamicOptions, catalogEnvironment);
+                    createOtherBranchTable(fileIO, tablePath, primaryBranch, catalogEnvironment);
             if (otherTable != null) {
-                table = new FallbackReadFileStoreTable(table, otherTable, false);
+                table =
+                        new FallbackReadFileStoreTable(table, otherTable, false)
+                                .copy(branchReadOptions.toMap());
             } else {
                 LOG.error("Primary branch {} not found for table {}", primaryBranch, tablePath);
             }
@@ -158,7 +167,7 @@ public class FileStoreTableFactory {
         Options snapshotBranchOptions = new Options(dynamicOptions.toMap());
         snapshotBranchOptions.set(CoreOptions.BRANCH, scanFallbackSnapshotBranch);
         Optional<TableSchema> snapshotSchema =
-                new SchemaManager(fileIO, tablePath, scanFallbackSnapshotBranch).latest();
+                new FileSystemSchemaManager(fileIO, tablePath, scanFallbackSnapshotBranch).latest();
         AbstractFileStoreTable snapshotTable =
                 (AbstractFileStoreTable)
                         createWithoutFallbackBranch(
@@ -166,11 +175,12 @@ public class FileStoreTableFactory {
                                 tablePath,
                                 snapshotSchema.get(),
                                 snapshotBranchOptions,
-                                catalogEnvironment);
+                                branchCatalogEnvironment(
+                                        catalogEnvironment, scanFallbackSnapshotBranch));
         Options deltaBranchOptions = new Options(dynamicOptions.toMap());
         deltaBranchOptions.set(CoreOptions.BRANCH, scanFallbackDeltaBranch);
         Optional<TableSchema> deltaSchema =
-                new SchemaManager(fileIO, tablePath, scanFallbackDeltaBranch).latest();
+                new FileSystemSchemaManager(fileIO, tablePath, scanFallbackDeltaBranch).latest();
         AbstractFileStoreTable deltaTable =
                 (AbstractFileStoreTable)
                         createWithoutFallbackBranch(
@@ -178,7 +188,8 @@ public class FileStoreTableFactory {
                                 tablePath,
                                 deltaSchema.get(),
                                 deltaBranchOptions,
-                                catalogEnvironment);
+                                branchCatalogEnvironment(
+                                        catalogEnvironment, scanFallbackDeltaBranch));
         FileStoreTable chainGroupFileStoreTable =
                 new ChainGroupReadTable(snapshotTable, deltaTable);
         return new ChainTableFileStoreTable(table, chainGroupFileStoreTable);
@@ -188,11 +199,12 @@ public class FileStoreTableFactory {
             FileIO fileIO,
             Path tablePath,
             String branchName,
-            Options dynamicOptions,
             CatalogEnvironment catalogEnvironment) {
-        Options branchOptions = new Options(dynamicOptions.toMap());
+        // Apply dynamic options after wrapping so snapshot IDs are aligned across branches.
+        Options branchOptions = new Options();
         branchOptions.set(CoreOptions.BRANCH, branchName);
-        Optional<TableSchema> schema = new SchemaManager(fileIO, tablePath, branchName).latest();
+        Optional<TableSchema> schema =
+                new FileSystemSchemaManager(fileIO, tablePath, branchName).latest();
         if (schema.isPresent()) {
             Identifier identifier = catalogEnvironment.identifier();
             CatalogEnvironment branchCatalogEnvironment = catalogEnvironment;
@@ -208,6 +220,18 @@ public class FileStoreTableFactory {
                     fileIO, tablePath, schema.get(), branchOptions, branchCatalogEnvironment);
         }
         return null;
+    }
+
+    private static CatalogEnvironment branchCatalogEnvironment(
+            CatalogEnvironment catalogEnvironment, String branchName) {
+        Identifier identifier = catalogEnvironment.identifier();
+        if (identifier == null) {
+            return catalogEnvironment;
+        }
+        // Catalog snapshot reads must use the same branch as the table options.
+        return catalogEnvironment.copy(
+                new Identifier(
+                        identifier.getDatabaseName(), identifier.getTableName(), branchName));
     }
 
     public static FileStoreTable createWithoutFallbackBranch(

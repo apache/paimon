@@ -25,10 +25,13 @@ import org.apache.paimon.options.Options;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.Mockito;
 
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
@@ -36,8 +39,10 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
@@ -45,11 +50,113 @@ import java.util.concurrent.locks.ReentrantLock;
 import static org.apache.paimon.utils.Preconditions.checkState;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 /** Test static methods and methods with default implementations of {@link FileIO}. */
 public class FileIOTest {
 
     @TempDir java.nio.file.Path tempDir;
+
+    @Test
+    public void testReadFileUtf8PropagatesInterruptedRead() throws IOException {
+        FileIO fileIO = Mockito.spy(LocalFileIO.create());
+        Path file = new Path(tempDir.resolve("file").toUri());
+        fileIO.writeFile(file, "content", false);
+        InterruptedIOException interrupted = new InterruptedIOException("Interrupted");
+        Mockito.doAnswer(
+                        invocation -> {
+                            fileIO.deleteQuietly(file);
+                            throw interrupted;
+                        })
+                .when(fileIO)
+                .newInputStream(file);
+        Mockito.clearInvocations(fileIO);
+
+        assertThatThrownBy(() -> fileIO.readFileUtf8(file)).isSameAs(interrupted);
+        Mockito.verify(fileIO, Mockito.never()).exists(file);
+
+        Path closed = new Path(tempDir.resolve("closed").toUri());
+        fileIO.writeFile(closed, "content", false);
+        ClosedByInterruptException closedByInterrupt = new ClosedByInterruptException();
+        Mockito.doAnswer(
+                        invocation -> {
+                            fileIO.deleteQuietly(closed);
+                            throw closedByInterrupt;
+                        })
+                .when(fileIO)
+                .newInputStream(closed);
+
+        assertThatThrownBy(() -> fileIO.readFileUtf8(closed)).isSameAs(closedByInterrupt);
+    }
+
+    @Test
+    public void testReadFileUtf8KeepsReadFailureReusedByExistenceCheck() throws IOException {
+        FileIO fileIO = Mockito.spy(LocalFileIO.create());
+        Path file = new Path(tempDir.resolve("file").toUri());
+        fileIO.writeFile(file, "content", false);
+        IOException failure = new IOException("Cached failure");
+        Mockito.doThrow(failure).when(fileIO).newInputStream(file);
+        Mockito.doThrow(failure).when(fileIO).exists(file);
+
+        assertThatThrownBy(() -> fileIO.readFileUtf8(file))
+                .isSameAs(failure)
+                .satisfies(e -> assertThat(e.getSuppressed()).isEmpty());
+    }
+
+    @Test
+    public void testReadFileUtf8ReportsFileDeletedDuringReadAsNotFound() throws IOException {
+        FileIO fileIO = Mockito.spy(LocalFileIO.create());
+        Path file = new Path(tempDir.resolve("file").toUri());
+        fileIO.writeFile(file, "content", false);
+        IOException readFailure = new IOException("404 Not Found");
+        Mockito.doAnswer(
+                        invocation -> {
+                            fileIO.deleteQuietly(file);
+                            throw readFailure;
+                        })
+                .when(fileIO)
+                .newInputStream(file);
+
+        assertThatThrownBy(() -> fileIO.readFileUtf8(file))
+                .isInstanceOf(FileNotFoundException.class)
+                .hasCause(readFailure);
+    }
+
+    @Test
+    public void testReadFileUtf8KeepsReadFailureOfExistingFile() throws IOException {
+        FileIO fileIO = Mockito.spy(LocalFileIO.create());
+        Path file = new Path(tempDir.resolve("file").toUri());
+        fileIO.writeFile(file, "content", false);
+        IOException readFailure = new IOException("Read failure");
+        Mockito.doThrow(readFailure).when(fileIO).newInputStream(file);
+
+        assertThatThrownBy(() -> fileIO.readFileUtf8(file)).isSameAs(readFailure);
+    }
+
+    @Test
+    public void testReadFileUtf8KeepsReadFailureWhenExistenceCheckFails() throws IOException {
+        FileIO fileIO = Mockito.spy(LocalFileIO.create());
+        Path file = new Path(tempDir.resolve("file").toUri());
+        fileIO.writeFile(file, "content", false);
+        IOException readFailure = new IOException("Read failure");
+        Mockito.doThrow(readFailure).when(fileIO).newInputStream(file);
+        IOException checkFailure = new IOException("Exists failure");
+        Mockito.doThrow(checkFailure).when(fileIO).exists(file);
+
+        assertThatThrownBy(() -> fileIO.readFileUtf8(file))
+                .isSameAs(readFailure)
+                .satisfies(e -> assertThat(e.getSuppressed()).containsExactly(checkFailure));
+
+        IOException secondReadFailure = new IOException("Read failure");
+        Mockito.doThrow(secondReadFailure).when(fileIO).newInputStream(file);
+        RuntimeException uncheckedCheckFailure = new RuntimeException("Exists failure");
+        Mockito.doThrow(uncheckedCheckFailure).when(fileIO).exists(file);
+
+        assertThatThrownBy(() -> fileIO.readFileUtf8(file))
+                .isSameAs(secondReadFailure)
+                .satisfies(
+                        e -> assertThat(e.getSuppressed()).containsExactly(uncheckedCheckFailure));
+    }
 
     @Test
     public void testRequireOptions() throws IOException {
@@ -72,6 +179,34 @@ public class FileIOTest {
                         new Path("require-options://" + tempDir.toString()),
                         CatalogContext.create(options));
         assertThat(fileIO).isInstanceOf(RequireOptionsFileIOLoader.MyFileIO.class);
+    }
+
+    @Test
+    public void testGetKeepsUncheckedFailuresOfLoaders() {
+        RuntimeException preferFailure =
+                new RuntimeException(
+                        new ClassNotFoundException(
+                                "Class org.apache.hadoop.fs.s3a.S3AFileSystem not found"));
+        IOException fallbackFailure = new IOException("The specified bucket does not exist");
+        CatalogContext context =
+                CatalogContext.create(
+                        new Options(),
+                        new FailingFileIOLoader(preferFailure),
+                        new FailingFileIOLoader(fallbackFailure));
+
+        assertThatThrownBy(() -> FileIO.get(new Path("failing-scheme://bucket/path"), context))
+                .isInstanceOf(UnsupportedSchemeException.class)
+                .hasMessageContaining(
+                        "First error: java.lang.ClassNotFoundException: "
+                                + "Class org.apache.hadoop.fs.s3a.S3AFileSystem not found")
+                .satisfies(
+                        e -> {
+                            assertThat(e.getSuppressed()[0])
+                                    .isInstanceOf(IOException.class)
+                                    .hasMessageContaining("FailingFileIOLoader cannot access path")
+                                    .hasCause(preferFailure);
+                            assertThat(e.getSuppressed()).contains(fallbackFailure);
+                        });
     }
 
     @Test
@@ -136,6 +271,23 @@ public class FileIOTest {
         readThread.join();
 
         assertThat(exception.get()).isNull();
+    }
+
+    @Test
+    public void testListStatusIterative() throws IOException {
+        Files.createFile(tempDir.resolve("file"));
+        Files.createFile(Files.createDirectory(tempDir.resolve("dir")).resolve("nested"));
+
+        RemoteIterator<FileStatus> entries =
+                LocalFileIO.create().listStatusIterative(new Path(tempDir.toUri()));
+        List<FileStatus> statuses = new ArrayList<>();
+        while (entries.hasNext()) {
+            statuses.add(entries.next());
+        }
+        assertThat(statuses)
+                .extracting(
+                        s -> s.getPath().getName(), FileStatus::isDir, FileStatus::getStorageClass)
+                .containsExactlyInAnyOrder(tuple("file", false, null), tuple("dir", true, null));
     }
 
     @Test
@@ -339,6 +491,36 @@ public class FileIOTest {
             }
 
             return new File(localPath);
+        }
+    }
+
+    /** A {@link FileIOLoader} whose {@link FileIO} fails the access check with a given failure. */
+    private static class FailingFileIOLoader implements FileIOLoader {
+
+        private static final long serialVersionUID = 1L;
+
+        private final Exception failure;
+
+        private FailingFileIOLoader(Exception failure) {
+            this.failure = failure;
+        }
+
+        @Override
+        public String getScheme() {
+            return "failing-scheme";
+        }
+
+        @Override
+        public FileIO load(Path path) {
+            return new LocalFileIO() {
+                @Override
+                public boolean exists(Path path) throws IOException {
+                    if (failure instanceof IOException) {
+                        throw (IOException) failure;
+                    }
+                    throw (RuntimeException) failure;
+                }
+            };
         }
     }
 }

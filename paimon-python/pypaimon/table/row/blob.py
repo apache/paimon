@@ -28,6 +28,8 @@ from pypaimon.common.uri_reader import UriReader, FileUriReader
 class BlobDescriptor:
     CURRENT_VERSION = 2
     MAGIC = 0x424C4F4244455343  # "BLOBDESC"
+    # v1 wire: version (1) + uri_length (4) + offset (8) + length (8)
+    _V1_MIN_WIRE_SIZE = 1 + 4 + 16
 
     def __init__(self, uri: str, offset: int, length: int):
         self._version = self.CURRENT_VERSION
@@ -54,17 +56,23 @@ class BlobDescriptor:
     def serialize(self) -> bytes:
         uri_bytes = self._uri.encode('utf-8')
         uri_length = len(uri_bytes)
-        data = struct.pack('<B', self._version)  # version (1 byte)
-        if self._version > 1:
-            data += struct.pack('<Q', self.MAGIC)  # magic (8 bytes, unsigned)
-        data += struct.pack('<I', uri_length)  # uri length (4 bytes)
-        data += uri_bytes  # uri bytes
-        data += struct.pack('<q', self._offset)  # offset (8 bytes, signed)
-        data += struct.pack('<q', self._length)  # length (8 bytes, signed)
+        # Always write CURRENT_VERSION with magic, matching Java BlobDescriptor.serialize().
+        data = struct.pack('<B', self.CURRENT_VERSION)
+        data += struct.pack('<Q', self.MAGIC)
+        data += struct.pack('<i', uri_length)
+        data += uri_bytes
+        data += struct.pack('<q', self._offset)
+        data += struct.pack('<q', self._length)
         return data
 
     @classmethod
     def deserialize(cls, data: bytes) -> 'BlobDescriptor':
+        if cls is BlobDescriptor:
+            return BlobDescriptorSerde.deserialize(data)
+        return cls._deserialize(data)
+
+    @classmethod
+    def _deserialize(cls, data: bytes) -> 'BlobDescriptor':
         if len(data) < 5:
             raise ValueError("Invalid BlobDescriptor data: too short")
 
@@ -94,8 +102,12 @@ class BlobDescriptor:
         # Read URI length
         if offset + 4 > len(data):
             raise ValueError("Invalid BlobDescriptor data: too short")
-        uri_length = struct.unpack('<I', data[offset:offset + 4])[0]
+        uri_length = struct.unpack('<i', data[offset:offset + 4])[0]
         offset += 4
+        if uri_length < 0:
+            raise ValueError(
+                f"Invalid BlobDescriptor data: negative URI length: {uri_length}"
+            )
 
         # Read URI bytes
         if offset + uri_length > len(data):
@@ -117,6 +129,51 @@ class BlobDescriptor:
         descriptor = cls(uri, blob_offset, blob_length)
         descriptor._version = version
         return descriptor
+
+    @classmethod
+    def parse_if_serialized(cls, data: bytes) -> Optional['BlobDescriptor']:
+        """Parse when data is exactly a serialized descriptor (no trailing bytes).
+
+        Dispatches through :class:`BlobDescriptorSerde` so an exact
+        :class:`VideoFrameDescriptor` is accepted before the ordinary v1/v2
+        BlobDescriptor length check. Unlike :meth:`is_blob_descriptor` (v2
+        magic header only), this accepts v1 descriptors without a magic
+        prefix. Unlike ordinary :meth:`deserialize`, the encoded length must
+        match the buffer exactly. Still heuristic: arbitrary inline blob
+        bytes could theoretically match.
+        """
+        if not isinstance(data, (bytes, bytearray)):
+            return None
+        return BlobDescriptorSerde.parse_if_serialized(bytes(data))
+
+    @classmethod
+    def _parse_ordinary_if_serialized(cls, raw: bytes) -> Optional['BlobDescriptor']:
+        if len(raw) < cls._V1_MIN_WIRE_SIZE:
+            return None
+        try:
+            offset = 0
+            version = raw[offset]
+            offset += 1
+            if version < 1 or version > cls.CURRENT_VERSION:
+                return None
+            if version > 1:
+                if offset + 8 > len(raw):
+                    return None
+                magic = struct.unpack('<Q', raw[offset:offset + 8])[0]
+                if magic != cls.MAGIC:
+                    return None
+                offset += 8
+            if offset + 4 > len(raw):
+                return None
+            uri_length = struct.unpack('<i', raw[offset:offset + 4])[0]
+            if uri_length < 0:
+                return None
+            total = offset + 4 + uri_length + 16
+            if total != len(raw):
+                return None
+            return cls._deserialize(raw)
+        except (ValueError, struct.error, UnicodeDecodeError):
+            return None
 
     @classmethod
     def is_blob_descriptor(cls, data: bytes) -> bool:
@@ -163,18 +220,241 @@ class BlobDescriptor:
         return self.__str__()
 
 
+class VideoFrameDescriptor(BlobDescriptor):
+    """Descriptor for one logical frame in an encoded video payload.
+
+    The URI range identifies the complete encoded video. ``frame_index`` is a
+    zero-based presentation-order frame ordinal interpreted by the decoder.
+    """
+
+    CURRENT_VERSION = 1
+    MAGIC = 0x564944454F46524D  # "VIDEOFRM"
+    _FIXED_LENGTH = 1 + 8 + 4 + 5 * 8
+
+    def __init__(self, uri: str, offset: int, length: int, frame_index: int,
+                 moov_offset: int = 0, moov_length: int = 0):
+        if isinstance(frame_index, bool) or not isinstance(frame_index, int):
+            raise TypeError("Video frame index must be an int.")
+        if frame_index < 0:
+            raise ValueError(
+                "Video frame index must be non-negative, but was %s."
+                % frame_index
+            )
+        super().__init__(uri, offset, length)
+        if any(isinstance(v, bool) or not isinstance(v, int)
+               for v in (moov_offset, moov_length)):
+            raise TypeError("Moov offset and length must be integers.")
+        if (moov_offset < 0 or moov_length < 0
+                or (moov_length == 0 and moov_offset != 0)
+                or (moov_length > 0 and (length < 0 or moov_offset > length
+                                         or moov_length > length - moov_offset))):
+            raise ValueError("Moov range must be within the video payload.")
+        self.moov_offset = moov_offset
+        self.moov_length = moov_length
+        self._frame_index = frame_index
+
+    @property
+    def video_descriptor(self):
+        """Frame-independent decoder cache key retaining the moov hint."""
+        return VideoFrameDescriptor(self.uri, self.offset, self.length, 0,
+                                    self.moov_offset, self.moov_length)
+
+    @property
+    def frame_index(self) -> int:
+        return self._frame_index
+
+    @property
+    def payload_descriptor(self) -> BlobDescriptor:
+        """Physical video identity without the logical frame locator."""
+        return BlobDescriptor(self.uri, self.offset, self.length)
+
+    def serialize(self) -> bytes:
+        uri_bytes = self.uri.encode('utf-8')
+        return (
+            struct.pack('<BQI', self.CURRENT_VERSION, self.MAGIC, len(uri_bytes))
+            + uri_bytes
+            + struct.pack(
+                '<qqqqq', self.offset, self.length, self.frame_index,
+                self.moov_offset, self.moov_length
+            )
+        )
+
+    @classmethod
+    def deserialize(cls, data: bytes) -> 'VideoFrameDescriptor':
+        if not isinstance(data, (bytes, bytearray)):
+            raise TypeError(
+                "VideoFrameDescriptor.deserialize expects bytes, got %s"
+                % type(data)
+            )
+        raw = bytes(data)
+        if len(raw) < cls._FIXED_LENGTH:
+            raise ValueError("Invalid VideoFrameDescriptor data: too short")
+
+        version, magic, uri_length = struct.unpack('<BQI', raw[:13])
+        if version != cls.CURRENT_VERSION:
+            raise ValueError(
+                "Expecting VideoFrameDescriptor version to be %s, but found %s."
+                % (cls.CURRENT_VERSION, version)
+            )
+        if magic != cls.MAGIC:
+            raise ValueError(
+                "Invalid VideoFrameDescriptor data: missing magic header"
+            )
+        expected_length = cls._FIXED_LENGTH + uri_length
+        if len(raw) != expected_length:
+            message = (
+                "trailing bytes"
+                if len(raw) > expected_length
+                else "invalid URI length: %s" % uri_length
+            )
+            raise ValueError("Invalid VideoFrameDescriptor data: " + message)
+
+        uri_end = 13 + uri_length
+        uri = raw[13:uri_end].decode('utf-8')
+        offset, length, frame_index, moov_offset, moov_length = struct.unpack(
+            '<qqqqq', raw[uri_end:uri_end + 40]
+        )
+        try:
+            return cls(uri, offset, length, frame_index, moov_offset, moov_length)
+        except ValueError as error:
+            raise ValueError(
+                "Invalid VideoFrameDescriptor data: %s" % error
+            ) from error
+
+    @classmethod
+    def is_video_frame_descriptor(cls, data: bytes) -> bool:
+        if not isinstance(data, (bytes, bytearray)) or len(data) < 9:
+            return False
+        raw = bytes(data)
+        return (
+            raw[0] == cls.CURRENT_VERSION
+            and struct.unpack('<Q', raw[1:9])[0] == cls.MAGIC
+        )
+
+    def __eq__(self, other) -> bool:
+        return (
+            isinstance(other, VideoFrameDescriptor)
+            and self.payload_descriptor == other.payload_descriptor
+            and self.frame_index == other.frame_index
+            and self.moov_offset == other.moov_offset
+            and self.moov_length == other.moov_length
+        )
+
+    def __hash__(self) -> int:
+        return hash((self.payload_descriptor, self.frame_index,
+                     self.moov_offset, self.moov_length))
+
+    def __str__(self) -> str:
+        return (
+            "VideoFrameDescriptor(payload=%s, frame_index=%s)"
+            % (self.payload_descriptor, self.frame_index)
+        )
+
+
+class BlobDescriptorSerde:
+    """Single dispatch point for persisted BlobDescriptor wire types."""
+
+    @staticmethod
+    def is_descriptor(data: bytes) -> bool:
+        return (
+            VideoFrameDescriptor.is_video_frame_descriptor(data)
+            or BlobDescriptor.is_blob_descriptor(data)
+        )
+
+    @staticmethod
+    def deserialize(data: bytes) -> BlobDescriptor:
+        if VideoFrameDescriptor.is_video_frame_descriptor(data):
+            return VideoFrameDescriptor.deserialize(data)
+        return BlobDescriptor._deserialize(data)
+
+    @staticmethod
+    def parse_if_serialized(data: bytes) -> Optional[BlobDescriptor]:
+        """Exact-length parse for any persisted BlobDescriptor wire type."""
+        if not isinstance(data, (bytes, bytearray)):
+            return None
+        raw = bytes(data)
+        if VideoFrameDescriptor.is_video_frame_descriptor(raw):
+            try:
+                return VideoFrameDescriptor.deserialize(raw)
+            except (ValueError, struct.error, UnicodeDecodeError):
+                return None
+        return BlobDescriptor._parse_ordinary_if_serialized(raw)
+
+
 class BlobViewStruct:
     CURRENT_VERSION = 1
     MAGIC = 0x424C4F4256494557  # "BLOBVIEW"
 
     def __init__(self, identifier: Union[Identifier, str], field_id: int, row_id: int):
-        if isinstance(identifier, str):
-            identifier = Identifier.from_string(identifier)
-        if not isinstance(identifier, Identifier):
-            raise TypeError("BlobViewStruct identifier must be Identifier or str.")
-        self._identifier = identifier
+        self._identifier = self._coerce_identifier(identifier)
         self._field_id = field_id
         self._row_id = row_id
+
+    @staticmethod
+    def _coerce_identifier(identifier: Union[Identifier, str]) -> Identifier:
+        if isinstance(identifier, str):
+            return Identifier.from_string(identifier)
+        if not isinstance(identifier, Identifier):
+            raise TypeError("BlobViewStruct identifier must be Identifier or str.")
+        return identifier
+
+    @staticmethod
+    def _extract_fields(upstream):
+        if hasattr(upstream, 'fields') and upstream.fields is not None:
+            return upstream.fields
+        if hasattr(upstream, 'table_schema') and getattr(upstream.table_schema, 'fields', None) is not None:
+            return upstream.table_schema.fields
+        if isinstance(upstream, (list, tuple)):
+            return upstream
+        raise TypeError("Expected Table, TableSchema, RowType, or sequence of DataField.")
+
+    @classmethod
+    def resolve_blob_field_id(
+            cls,
+            identifier: Union[Identifier, str],
+            upstream,
+            field_name: str,
+    ) -> int:
+        from pypaimon.schema.data_types import is_blob_type
+
+        identifier = cls._coerce_identifier(identifier)
+        if not isinstance(field_name, str):
+            raise TypeError("BlobViewStruct field_name must be a str.")
+        fields = cls._extract_fields(upstream)
+        matched_field = None
+        for field in fields:
+            if field.name == field_name:
+                matched_field = field
+                break
+        if matched_field is None:
+            raise ValueError(
+                f"Cannot find blob field {field_name} in upstream table {identifier.get_full_name()}."
+            )
+        if not is_blob_type(matched_field.type):
+            raise ValueError(
+                f"Field {field_name} in upstream table {identifier.get_full_name()} is not a BLOB field."
+            )
+        return matched_field.id
+
+    @classmethod
+    def of(cls, *args) -> 'BlobViewStruct':
+        if len(args) == 3:
+            upstream_table, field_name, row_id = args
+            if not hasattr(upstream_table, 'identifier'):
+                raise TypeError(
+                    "3-argument BlobViewStruct.of expects an upstream Table with an identifier."
+                )
+            identifier = upstream_table.identifier
+            field_id = cls.resolve_blob_field_id(identifier, upstream_table, field_name)
+            return cls(identifier, field_id, row_id)
+        if len(args) == 4:
+            identifier, upstream, field_name, row_id = args
+            field_id = cls.resolve_blob_field_id(identifier, upstream, field_name)
+            return cls(identifier, field_id, row_id)
+        raise TypeError(
+            "BlobViewStruct.of expects (upstream_table, field_name, row_id) or "
+            "(identifier, upstream_schema, field_name, row_id)."
+        )
 
     @property
     def identifier(self) -> Identifier:
@@ -352,6 +632,11 @@ class Blob(ABC):
     def new_input_stream(self) -> BinaryIO:
         pass
 
+    def to_presigned_url(self, file_io, table_root: str, validity) -> str:
+        """Create a temporary URL for this descriptor-backed BLOB."""
+        return file_io.create_blob_presigned_url(
+            table_root, self.to_descriptor(), validity)
+
     @staticmethod
     def from_data(data: bytes) -> 'Blob':
         return BlobData(data)
@@ -387,8 +672,71 @@ class Blob(ABC):
         return BlobRef(uri_reader, descriptor)
 
     @staticmethod
-    def from_view(view_struct: BlobViewStruct) -> 'BlobView':
-        return BlobView(view_struct)
+    def _blob_ref_from_descriptor(
+            descriptor: 'BlobDescriptor', file_io=None, uri_reader_factory=None,
+    ) -> 'BlobRef':
+        if uri_reader_factory is None:
+            if file_io is None:
+                raise ValueError("file_io is required to resolve BlobDescriptor bytes")
+            uri_reader = UriReader.from_file(file_io)
+        else:
+            uri_reader = uri_reader_factory.create(descriptor.uri)
+        return BlobRef(uri_reader, descriptor)
+
+    @staticmethod
+    def from_descriptor_bytes(
+            data: Optional[bytes], file_io=None, uri_reader_factory=None,
+    ) -> Optional['Blob']:
+        """Build a Blob from bytes known to contain a descriptor.
+
+        Version 1 descriptors have no magic header, so they cannot be
+        distinguished safely from arbitrary payload bytes. Callers which know
+        from schema or storage context that a value is a descriptor must use
+        this method instead of the heuristic :meth:`from_bytes` entry point.
+
+        Parsing uses :meth:`BlobDescriptor.deserialize`, matching Java: a
+        valid v1/v2 prefix is accepted and trailing bytes after that prefix
+        are ignored. This is not a detector; garbage that happens to look
+        like a v1 prefix can produce a BlobRef with a nonsense URI.
+        Bytes that are not a parseable prefix raise :class:`ValueError`.
+        """
+        if data is None:
+            return None
+        if not isinstance(data, (bytes, bytearray)):
+            raise TypeError(
+                f"Blob.from_descriptor_bytes expects bytes, got {type(data)}")
+
+        try:
+            descriptor = BlobDescriptor.deserialize(bytes(data))
+        except (ValueError, struct.error, UnicodeDecodeError) as exc:
+            raise ValueError(
+                "Expected BlobDescriptor bytes, got raw bytes") from exc
+        return Blob._blob_ref_from_descriptor(
+            descriptor, file_io=file_io, uri_reader_factory=uri_reader_factory)
+
+    @staticmethod
+    def from_view(*args, view_struct: Optional[BlobViewStruct] = None) -> 'BlobView':
+        # Case 1: Keyword argument form (backward compatible)
+        if view_struct is not None:
+            if len(args) > 0:
+                raise ValueError("Cannot provide both view_struct keyword argument and positional arguments")
+            return BlobView(view_struct)
+        # Case 2: Positional argument forms
+        if len(args) == 1 and isinstance(args[0], BlobViewStruct):
+            return BlobView(args[0])
+        if len(args) == 3:
+            target, field, row_id = args
+            if isinstance(field, int) and not isinstance(field, bool):
+                return BlobView(BlobViewStruct(target, field, row_id))
+            if isinstance(field, str):
+                return BlobView(BlobViewStruct.of(target, field, row_id))
+        if len(args) == 4:
+            return BlobView(BlobViewStruct.of(*args))
+        raise TypeError(
+            "Blob.from_view expects (BlobViewStruct), (identifier, field_id, row_id), "
+            "(upstream_table, field_name, row_id), or "
+            "(identifier, upstream_schema, field_name, row_id)."
+        )
 
     @staticmethod
     def from_bytes(
@@ -401,20 +749,16 @@ class Blob(ABC):
         data = bytes(data)
         if BlobViewStruct.is_blob_view_struct(data):
             return Blob.from_view(BlobViewStruct.deserialize(data))
-        is_descriptor = BlobDescriptor.is_blob_descriptor(data)
-        if not allow_blob_data and not is_descriptor:
-            raise ValueError(
-                "Expected BlobDescriptor bytes, got raw bytes (allow_blob_data=False)"
-            )
-        if is_descriptor:
-            descriptor = BlobDescriptor.deserialize(data)
-            if uri_reader_factory is None:
-                if file_io is None:
-                    raise ValueError("file_io is required to resolve BlobDescriptor bytes")
-                uri_reader = UriReader.from_file(file_io)
-            else:
-                uri_reader = uri_reader_factory.create(descriptor.uri)
-            return BlobRef(uri_reader, descriptor)
+        if BlobDescriptorSerde.is_descriptor(data) or not allow_blob_data:
+            try:
+                descriptor = BlobDescriptor.deserialize(data)
+            except (ValueError, struct.error, UnicodeDecodeError) as exc:
+                raise ValueError(
+                    "Expected BlobDescriptor bytes, got raw bytes"
+                    + ("" if allow_blob_data else " (allow_blob_data=False)")
+                ) from exc
+            return Blob._blob_ref_from_descriptor(
+                descriptor, file_io=file_io, uri_reader_factory=uri_reader_factory)
         return BlobData(data)
 
 
@@ -503,6 +847,11 @@ class BlobRef(Blob):
     def to_descriptor(self) -> BlobDescriptor:
         return self._descriptor
 
+    @property
+    def uri_reader(self) -> UriReader:
+        """UriReader used to fetch this blob's payload."""
+        return self._uri_reader
+
     def new_input_stream(self) -> BinaryIO:
         uri = self._descriptor.uri
         offset = self._descriptor.offset
@@ -521,6 +870,26 @@ class BlobRef(Blob):
 
     def __hash__(self) -> int:
         return hash(self._descriptor)
+
+
+def video_payload_descriptor(value) -> Optional[BlobDescriptor]:
+    """Return the physical payload identity represented by a video frame value."""
+    if hasattr(value, 'as_py'):
+        value = value.as_py()
+    if value is None or value is Blob.PLACE_HOLDER:
+        return None
+    if type(value) is BlobRef:
+        descriptor = value.to_descriptor()
+        return (
+            descriptor.payload_descriptor
+            if isinstance(descriptor, VideoFrameDescriptor)
+            else None
+        )
+    if isinstance(value, (bytes, bytearray)):
+        raw = bytes(value)
+        if VideoFrameDescriptor.is_video_frame_descriptor(raw):
+            return VideoFrameDescriptor.deserialize(raw).payload_descriptor
+    return None
 
 
 BlobConsumer = Callable[[str, Optional[BlobDescriptor]], bool]

@@ -1,5 +1,5 @@
 ---
-title: "Blob Storage"
+title: "BLOB Storage"
 sidebar_position: 7
 ---
 <!--
@@ -21,12 +21,14 @@ specific language governing permissions and limitations
 under the License.
 -->
 
-# Blob Storage in pypaimon
+# BLOB Storage
 
 For Paimon's Blob storage concepts (storage modes, table options, SQL usage,
 Java API), see [Blob Storage](../multimodal-table/blob).
 
 This page covers the Python API for reading and writing BLOB columns.
+
+![A descriptor keeps a BLOB payload lazy until FileIO reads its byte range.](../../static/img/pypaimon/blob-reads.svg)
 
 ## Creating a Table
 
@@ -64,24 +66,50 @@ to dedicated `.blob` files automatically.
 table = catalog.get_table('my_db.image_table')
 write_builder = table.new_batch_write_builder()
 writer = write_builder.new_write()
-
-with open('cat.jpg', 'rb') as f1, open('dog.jpg', 'rb') as f2:
-    writer.write_arrow(pa.Table.from_pydict({
-        'id': [1, 2],
-        'name': ['cat', 'dog'],
-        'image': [f1.read(), f2.read()],
-    }, schema=pa_schema))
-
-write_builder.new_commit().commit(writer.prepare_commit())
-writer.close()
+commit = write_builder.new_commit()
+try:
+    with open('cat.jpg', 'rb') as f1, open('dog.jpg', 'rb') as f2:
+        writer.write_arrow(pa.Table.from_pydict({
+            'id': [1, 2],
+            'name': ['cat', 'dog'],
+            'image': [f1.read(), f2.read()],
+        }, schema=pa_schema))
+    commit.commit(writer.prepare_commit())
+finally:
+    writer.close()
+    commit.close()
 ```
+
+For frame tables, configure `video-frame-field`. The high-level multimodal
+API creates `VideoFrameDescriptor` values, packs multiple complete videos in
+`.video` files, keeps frame ordinals out of the normal data file, and provides
+`add_video` / `add_videos` / `replace_video` for physical video writes.
+Ordinary frame-column updates and all reads continue to use the existing table
+and BLOB APIs. See
+[Video Frame Storage](./video#video-frame-storage).
 
 ## Reading Blob Data
 
 ### Batch reading (recommended)
 
-Use `to_arrow_batch_reader` to read blob data in batches. Set
-`blob_parallelism` to enable concurrent blob reads within each batch:
+Use `to_arrow_batch_reader` to read blob data in batches. When
+`blob_parallelism` is omitted, native reads use the Rust reader's default
+(currently 8 concurrent BLOB range reads per active split group) when the installed
+extension supports HTTP BLOB retries. Older extensions retain a default of 1,
+so upgrading PyPaimon alone does not introduce failures on throttled HTTP origins.
+Python reads, including native preparation fallback, also default to 1. Set
+`blob_parallelism=1` explicitly to keep BLOB reads serial within each split.
+
+Native execution that materializes BLOB payloads caps the combined range-read
+concurrency at 64 per read and reduces per-group concurrency when needed. BLOB
+reads with a LIMIT retain a single split group and check the row quota before
+materializing output payloads. Python parallel reads reduce per-split BLOB concurrency toward a total budget of 64,
+but keep at least one read per split worker: 65 split workers can therefore
+issue 65 concurrent reads. This is not a hard Python request limit. These rules
+apply to both `to_arrow_batch_reader` and `to_arrow`; row-by-row reading is unchanged.
+
+Set a positive `blob_parallelism` to override the per-group default within the
+backend's concurrency budget:
 
 ```python
 read_builder = table.new_read_builder()
@@ -98,6 +126,16 @@ Or read all data into a single Arrow Table:
 ```python
 arrow_table = read.to_arrow(splits, blob_parallelism=16)
 ```
+
+For a concurrency-limited HTTP origin, explicitly reduce BLOB concurrency.
+The multimodal scan API also accepts this override:
+
+```python
+arrow_table = multimodal_table.scan().to_arrow(blob_parallelism=1)
+```
+
+This limits reads within each split; multiple active splits or independent
+queries can still send requests concurrently.
 
 ### Row-by-row reading
 
@@ -160,8 +198,18 @@ blob = Blob.from_bytes(descriptor_bytes, file_io)
 data = blob.to_data()
 ```
 
-The factory auto-dispatches based on the bytes content (BLOBDESC magic
-header). This mirrors Java's `Blob.fromBytes(...)`.
+The factory auto-dispatches based on the bytes content (`BLOBDESC`,
+`VIDEOFRM`, or blob-view magic header). This mirrors Java's
+`Blob.fromBytes(...)`.
+
+## Python BLOB index cache
+
+Set `cache.blob-index.max-size` in Catalog options to limit parsed indexes per
+Catalog context (default: `64 mb`; `0 b` disables). The cache is process-local
+and only used by the Python BLOB reader.
+With caching enabled, concurrent readers of the same file share one in-flight
+index load. Failed loads can be retried; indexes exceeding the budget are shared
+only with current waiters and are not retained.
 
 ## See Also
 
@@ -169,3 +217,5 @@ header). This mirrors Java's `Blob.fromBytes(...)`.
   SQL/Java API
 - [Data Evolution](./data-evolution) — required for
   blob tables
+- [Multimodal video frames](./video#video-frame-storage) —
+  `.video` pack writing and PyTorch DataLoader decoding

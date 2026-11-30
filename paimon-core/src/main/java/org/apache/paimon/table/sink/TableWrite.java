@@ -25,6 +25,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.io.BundleRecords;
 import org.apache.paimon.memory.MemoryPoolFactory;
+import org.apache.paimon.mergetree.compact.CompactRewriterFactory;
 import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.types.RowType;
@@ -40,7 +41,13 @@ public interface TableWrite extends AutoCloseable {
     /** With {@link IOManager}, this is needed if 'write-buffer-spillable' is set to true. */
     TableWrite withIOManager(IOManager ioManager);
 
-    /** Specified the write rowType. */
+    /**
+     * Specifies the write row type. If all ordinary columns are supplied, omitted generated columns
+     * are materialized before routing and writing. Otherwise, the underlying writer's
+     * partial-column write behavior applies, without generating omitted columns. Supplied generated
+     * values, including nulls, are preserved without evaluating or checking the generation
+     * expression.
+     */
     TableWrite withWriteType(RowType writeType);
 
     /** With a shared {@link MemoryPoolFactory} for the current table write. */
@@ -52,6 +59,16 @@ public interface TableWrite extends AutoCloseable {
      * deleted in case of exceptions. Please delete them yourself.
      */
     TableWrite withBlobConsumer(BlobConsumer blobConsumer);
+
+    /**
+     * Installs a rewriter factory for primary-key merge-tree compaction. Configure this before
+     * writing, restoring, or compacting any bucket, and configure it again on each recovered
+     * writer. Paimon retains compaction scheduling and commit coordination. Append and clustering
+     * writers do not support this hook; write-only writers never invoke it.
+     */
+    default TableWrite withCompactRewriterFactory(CompactRewriterFactory factory) {
+        throw new UnsupportedOperationException("Custom compaction rewriters are not supported.");
+    }
 
     /** Calculate which partition {@code row} belongs to. */
     BinaryRow getPartition(InternalRow row);

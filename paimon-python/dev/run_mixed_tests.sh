@@ -98,8 +98,11 @@ run_batched_java_write_tests() {
     local result=0
 
     local core_tests="org.apache.paimon.JavaPyE2ETest#testJavaWriteReadPkTable"
+    core_tests="${core_tests}+testJavaWriteReadAppendTable"
     core_tests="${core_tests}+testJavaWriteDynamicBucketHashIndex"
     core_tests="${core_tests}+testPKDeletionVectorWrite"
+    core_tests="${core_tests}+testPKDeletionVectorWriteMultiBatch"
+    core_tests="${core_tests}+testPKDeletionVectorWriteMultiBatchRawConvertable"
     core_tests="${core_tests}+testBtreeIndexWrite"
     core_tests="${core_tests}+testBtreeRawFallbackWrite"
     core_tests="${core_tests}+testBitmapIndexWrite"
@@ -111,6 +114,7 @@ run_batched_java_write_tests() {
     core_tests="${core_tests}+testBlobWriteAlterCompact"
     core_tests="${core_tests}+testJavaWriteArrayBlobTable"
     core_tests="${core_tests}+testJavaWriteMapBlobTable"
+    core_tests="${core_tests}+testJavaWriteSharedShreddingMapTable"
     core_tests="${core_tests}+testDataEvolutionWrite"
     core_tests="${core_tests}+testJavaWriteRowAppendTable"
     if [[ "$PYTHON_MINOR" -ge 7 ]]; then
@@ -120,13 +124,11 @@ run_batched_java_write_tests() {
         result=1
     fi
 
-    # lance has no Python wheel on <3.8; its readers are all skipped there.
-    if [[ "$PYTHON_MINOR" -ge 8 ]]; then
-        local lance_tests="org.apache.paimon.JavaPyLanceE2ETest#testJavaWriteReadPkTableLance"
-        lance_tests="${lance_tests}+testDataEvolutionWriteLance"
-        if ! run_maven_test_batch "paimon-lance Java write tests" "paimon-lance" "$lance_tests" -q; then
-            result=1
-        fi
+    # Retain Java-only Lance write/read coverage; PyPaimon no longer reads Lance files.
+    local lance_tests="org.apache.paimon.JavaPyLanceE2ETest#testJavaWriteReadPkTableLance"
+    lance_tests="${lance_tests}+testJavaWriteReadAppendTableLance"
+    if ! run_maven_test_batch "paimon-lance Java write/read tests" "paimon-lance" "$lance_tests" -q; then
+        result=1
     fi
 
     if [[ "$PYTHON_MINOR" -ge 11 ]]; then
@@ -186,7 +188,7 @@ run_java_write_test() {
     echo "Running Maven test for JavaPyE2ETest.testJavaWriteReadPkTable (Parquet/Orc/Avro)..."
     echo "Note: Maven may download dependencies on first run, this may take a while..."
     local parquet_result=0
-    if mvn test -Dtest=org.apache.paimon.JavaPyE2ETest#testJavaWriteReadPkTable+testJavaWriteDynamicBucketHashIndex -pl paimon-core -Drun.e2e.tests=true; then
+    if mvn test -Dtest=org.apache.paimon.JavaPyE2ETest#testJavaWriteReadPkTable+testJavaWriteReadAppendTable+testJavaWriteDynamicBucketHashIndex -pl paimon-core -Drun.e2e.tests=true; then
         echo -e "${GREEN}✓ Java write Parquet/Orc/Avro test completed successfully${NC}"
     else
         echo -e "${RED}✗ Java write Parquet/Orc/Avro test failed${NC}"
@@ -195,17 +197,14 @@ run_java_write_test() {
 
     echo ""
 
-    # Run the Java test method for lance format (readers skipped on <3.8).
+    # These Lance tests write and read with Java, independently of Python support.
     local lance_result=0
-    if [[ "$PYTHON_MINOR" -ge 8 ]]; then
-        echo "Running Maven test for JavaPyLanceE2ETest.testJavaWriteReadPkTableLance (Lance)..."
-        echo "Note: Maven may download dependencies on first run, this may take a while..."
-        if mvn test -Dtest=org.apache.paimon.JavaPyLanceE2ETest#testJavaWriteReadPkTableLance -pl paimon-lance -Drun.e2e.tests=true; then
-            echo -e "${GREEN}✓ Java write lance test completed successfully${NC}"
-        else
-            echo -e "${RED}✗ Java write lance test failed${NC}"
-            lance_result=1
-        fi
+    echo "Running Maven test for JavaPyLanceE2ETest Java write/read checks (Lance)..."
+    if mvn test -Dtest=org.apache.paimon.JavaPyLanceE2ETest#testJavaWriteReadPkTableLance+testJavaWriteReadAppendTableLance -pl paimon-lance -Drun.e2e.tests=true; then
+        echo -e "${GREEN}✓ Java write/read lance test completed successfully${NC}"
+    else
+        echo -e "${RED}✗ Java write/read lance test failed${NC}"
+        lance_result=1
     fi
 
     if [[ $parquet_result -eq 0 && $lance_result -eq 0 ]]; then
@@ -222,9 +221,9 @@ run_python_read_test() {
 
     cd "$PAIMON_PYTHON_DIR"
 
-    # Run the parameterized Python test method (runs for both Parquet/Orc/Avro and Lance)
+    # Run the parameterized Python test method (runs for Parquet/Orc/Avro)
     echo "Running Python test for JavaPyReadWriteTest.test_read_pk_table..."
-    if python -m pytest java_py_read_write_test.py::JavaPyReadWriteTest -k "test_read_pk_table or test_read_java_dynamic_bucket_hash_index" -v; then
+    if python -m pytest java_py_read_write_test.py::JavaPyReadWriteTest -k "test_read_pk_table or test_read_append_table or test_read_java_dynamic_bucket_hash_index" -v; then
         echo -e "${GREEN}✓ Python test completed successfully${NC}"
 #        source deactivate
         return 0
@@ -243,7 +242,7 @@ run_python_write_test() {
 
     # Run the parameterized Python test method for writing data (pk table, includes bucket num assertion)
     echo "Running Python test for JavaPyReadWriteTest (test_py_write_read_pk_table)..."
-    if python -m pytest java_py_read_write_test.py::JavaPyReadWriteTest -k "test_py_write_read_pk_table or test_py_write_dynamic_bucket_hash_index" -v; then
+    if python -m pytest java_py_read_write_test.py::JavaPyReadWriteTest -k "test_py_write_read_pk_table or test_py_write_read_append_table or test_py_write_dynamic_bucket_hash_index or test_py_write_floating_sequence or test_py_write_bucketed_append_sequence or test_py_write_column_default_values" -v; then
         echo -e "${GREEN}✓ Python write test completed successfully${NC}"
         return 0
     else
@@ -254,7 +253,7 @@ run_python_write_test() {
 
 # Function to run Java Read test for Python-Write-Java-Read scenario
 run_java_read_test() {
-    echo -e "${YELLOW}=== Step 4: Running Java Read Test (testReadPkTable, testReadPkTableLance) ===${NC}"
+    echo -e "${YELLOW}=== Step 4: Running Java Read Test (testReadPkTable) ===${NC}"
 
     cd "$PROJECT_ROOT"
 
@@ -262,7 +261,7 @@ run_java_read_test() {
     echo "Running Maven test for JavaPyE2ETest.testReadPkTable (Java Read Parquet/Orc/Avro)..."
     echo "Note: Maven may download dependencies on first run, this may take a while..."
     local parquet_result=0
-    if mvn test -Dtest=org.apache.paimon.JavaPyE2ETest#testReadPkTable+testReadPythonDynamicBucketHashIndex -pl paimon-core -Drun.e2e.tests=true -Dpython.version="$PYTHON_VERSION"; then
+    if mvn test -Dtest=org.apache.paimon.JavaPyE2ETest#testReadPkTable+testReadAppendTable+testReadPythonDynamicBucketHashIndex+testReadPythonFloatingSequence+testReadPythonBucketedAppendOrder+testReadPythonColumnDefaultValues -pl paimon-core -Drun.e2e.tests=true -Dpython.version="$PYTHON_VERSION"; then
         echo -e "${GREEN}✓ Java read Parquet/Orc/Avro test completed successfully${NC}"
     else
         echo -e "${RED}✗ Java read Parquet/Orc/Avro test failed${NC}"
@@ -271,22 +270,7 @@ run_java_read_test() {
 
     echo ""
 
-    # Java read Lance reads a Python-written table; Python skips lance on <3.8.
-    local lance_result=0
-    if [[ "$PYTHON_MINOR" -ge 8 ]]; then
-        echo "Running Maven test for JavaPyLanceE2ETest.testReadPkTableLance (Java Read Lance)..."
-        echo "Note: Maven may download dependencies on first run, this may take a while..."
-        if mvn test -Dtest=org.apache.paimon.JavaPyLanceE2ETest#testReadPkTableLance -pl paimon-lance -Drun.e2e.tests=true -Dpython.version="$PYTHON_VERSION"; then
-            echo -e "${GREEN}✓ Java read lance test completed successfully${NC}"
-        else
-            echo -e "${RED}✗ Java read lance test failed${NC}"
-            lance_result=1
-        fi
-    else
-        echo -e "${YELLOW}⏭ Skipping Java read Lance (lance needs Python >= 3.8, current: $PYTHON_VERSION)${NC}"
-    fi
-
-    if [[ $parquet_result -eq 0 && $lance_result -eq 0 ]]; then
+    if [[ $parquet_result -eq 0 ]]; then
         return 0
     else
         return 1
@@ -301,7 +285,7 @@ run_pk_dv_test() {
 
         # Run the specific Java test method
         echo "Running Maven test for JavaPyE2ETest.testPKDeletionVectorWrite..."
-        if mvn test -Dtest=org.apache.paimon.JavaPyE2ETest#testPKDeletionVectorWrite -pl paimon-core -q -Drun.e2e.tests=true; then
+        if mvn test -Dtest=org.apache.paimon.JavaPyE2ETest#testPKDeletionVectorWrite+testPKDeletionVectorWriteMultiBatch+testPKDeletionVectorWriteMultiBatchRawConvertable -pl paimon-core -q -Drun.e2e.tests=true; then
             echo -e "${GREEN}✓ Java test completed successfully${NC}"
         else
             echo -e "${RED}✗ Java test failed${NC}"
@@ -311,7 +295,7 @@ run_pk_dv_test() {
     cd "$PAIMON_PYTHON_DIR"
     # Run the specific Python test method
     echo "Running Python test for JavaPyReadWriteTest.test_pk_dv_read..."
-    if python -m pytest java_py_read_write_test.py::JavaPyReadWriteTest::test_pk_dv_read -v; then
+    if python -m pytest java_py_read_write_test.py::JavaPyReadWriteTest -k "test_pk_dv_read" -v; then
         echo -e "${GREEN}✓ Python test completed successfully${NC}"
         return 0
     else
@@ -659,29 +643,8 @@ ensure_paimon_vindex() {
         return 0
     fi
 
-    echo "Installing Python paimon-vindex dependency..."
-    if python -m pip install 'paimon-vindex==0.3.0'; then
-        return 0
-    fi
-
-    echo -e "${YELLOW}Direct pip install failed; installing paimon-vindex into a temporary target directory...${NC}"
-    local target_dir="${TMPDIR:-/tmp}/paimon-vindex-site"
-    rm -rf "$target_dir"
-    if python -m pip install --target "$target_dir" 'paimon-vindex==0.3.0'; then
-        export PYTHONPATH="$target_dir:${PYTHONPATH:-}"
-        return 0
-    fi
-
-    if python -c "import numpy" >/dev/null 2>&1; then
-        echo -e "${YELLOW}Dependency install failed but numpy is already available; retrying paimon-vindex without dependencies...${NC}"
-        rm -rf "$target_dir"
-        if python -m pip install --target "$target_dir" --no-deps 'paimon-vindex==0.3.0'; then
-            export PYTHONPATH="$target_dir:${PYTHONPATH:-}"
-            return 0
-        fi
-    fi
-
-    echo -e "${RED}✗ Failed to install paimon-vindex${NC}"
+    echo -e "${RED}Missing paimon-vindex; install the Python dev dependency group first.${NC}"
+    echo "From paimon-python: python -m pip install -e . --group dev"
     return 1
 }
 
@@ -800,7 +763,6 @@ run_data_evolution_test() {
     echo -e "${YELLOW}=== Running Data Evolution Test (Java Write, Python Read) ===${NC}"
 
     local core_result=0
-    local lance_result=0
 
     if ! skip_batched_java_write; then
         cd "$PROJECT_ROOT"
@@ -812,17 +774,6 @@ run_data_evolution_test() {
         else
             echo -e "${RED}✗ Java data evolution write (parquet/orc/avro) failed${NC}"
             core_result=1
-        fi
-
-        # Java write data evolution table (lance) -- only read back on >=3.8.
-        if [[ "$PYTHON_MINOR" -ge 8 ]]; then
-            echo "Running Maven test for JavaPyLanceE2ETest.testDataEvolutionWriteLance..."
-            if mvn test -Dtest=org.apache.paimon.JavaPyLanceE2ETest#testDataEvolutionWriteLance -pl paimon-lance -q -Drun.e2e.tests=true; then
-                echo -e "${GREEN}✓ Java data evolution write (lance) completed successfully${NC}"
-            else
-                echo -e "${RED}✗ Java data evolution write (lance) failed${NC}"
-                lance_result=1
-            fi
         fi
     fi
 
@@ -836,7 +787,7 @@ run_data_evolution_test() {
         return 1
     fi
 
-    if [[ $core_result -ne 0 || $lance_result -ne 0 ]]; then
+    if [[ $core_result -ne 0 ]]; then
         return 1
     fi
     return 0
@@ -892,21 +843,7 @@ run_data_evolution_py_write_test() {
         core_result=1
     fi
 
-    # Java read Lance reads a Python-written table; Python skips lance on <3.8.
-    local lance_result=0
-    if [[ "$PYTHON_MINOR" -ge 8 ]]; then
-        echo "Running Maven test for JavaPyLanceE2ETest.testReadDataEvolutionTableLance..."
-        if mvn test -Dtest=org.apache.paimon.JavaPyLanceE2ETest#testReadDataEvolutionTableLance -pl paimon-lance -q -Drun.e2e.tests=true -Dpython.version="$PYTHON_VERSION"; then
-            echo -e "${GREEN}✓ Java data evolution read (lance) completed successfully${NC}"
-        else
-            echo -e "${RED}✗ Java data evolution read (lance) failed${NC}"
-            lance_result=1
-        fi
-    else
-        echo -e "${YELLOW}⏭ Skipping Java data evolution read Lance (lance needs Python >= 3.8, current: $PYTHON_VERSION)${NC}"
-    fi
-
-    if [[ $core_result -ne 0 || $lance_result -ne 0 ]]; then
+    if [[ $core_result -ne 0 ]]; then
         return 1
     fi
     return 0
@@ -1009,6 +946,44 @@ run_map_blob_interop_test() {
         return 1
     fi
     echo -e "${GREEN}✓ Java MAP<K, BLOB> read test completed successfully${NC}"
+}
+
+run_shared_shredding_map_test() {
+    echo -e "${YELLOW}=== Running shared-shredding MAP Test (Java Write → Python Read) ===${NC}"
+
+    if ! skip_batched_java_write; then
+        cd "$PROJECT_ROOT"
+        echo "Running Maven test for JavaPyE2ETest.testJavaWriteSharedShreddingMapTable..."
+        if ! mvn test -Dtest=org.apache.paimon.JavaPyE2ETest#testJavaWriteSharedShreddingMapTable -pl paimon-core -q -Drun.e2e.tests=true; then
+            echo -e "${RED}✗ Java shared-shredding MAP write test failed${NC}"
+            return 1
+        fi
+        echo -e "${GREEN}✓ Java shared-shredding MAP write test completed successfully${NC}"
+    fi
+
+    cd "$PAIMON_PYTHON_DIR"
+    echo "Running Python shared-shredding MAP read test..."
+    if ! python -m pytest java_py_read_write_test.py::JavaPyReadWriteTest \
+        -k "test_read_shared_shredding_map_written_by_java or test_read_selected_shared_shredding_keys_written_by_java" -v; then
+        echo -e "${RED}✗ Python shared-shredding MAP read test failed${NC}"
+        return 1
+    fi
+    echo -e "${GREEN}✓ Python shared-shredding MAP read test completed successfully${NC}"
+
+    echo "Running Python shared-shredding MAP write test..."
+    if ! python -m pytest java_py_read_write_test.py::JavaPyReadWriteTest::test_write_shared_shredding_map_for_java -v; then
+        echo -e "${RED}✗ Python shared-shredding MAP write test failed${NC}"
+        return 1
+    fi
+    echo -e "${GREEN}✓ Python shared-shredding MAP write test completed successfully${NC}"
+
+    cd "$PROJECT_ROOT"
+    echo "Running Maven test for JavaPyE2ETest.testJavaReadSharedShreddingMapTable..."
+    if ! mvn test -Dtest=org.apache.paimon.JavaPyE2ETest#testJavaReadSharedShreddingMapTable -pl paimon-core -q -Drun.e2e.tests=true; then
+        echo -e "${RED}✗ Java shared-shredding MAP read test failed${NC}"
+        return 1
+    fi
+    echo -e "${GREEN}✓ Java shared-shredding MAP read test completed successfully${NC}"
 }
 
 # Function to run VARIANT test (Java write, Python read)
@@ -1129,6 +1104,7 @@ main() {
     local blob_alter_compact_result=0
     local array_blob_interop_result=0
     local map_blob_interop_result=0
+    local shared_shredding_map_result=0
     local data_evolution_result=0
     local data_evolution_deletion_vector_result=0
     local data_evolution_py_write_result=0
@@ -1190,7 +1166,7 @@ main() {
         echo ""
     fi
 
-    # Run Java read test (handles both Parquet/Orc/Avro and Lance)
+    # Run Java read test (handles Parquet/Orc/Avro)
     if ! run_java_read_test; then
         java_read_result=1
     fi
@@ -1373,8 +1349,13 @@ main() {
 
     echo ""
 
-    # Run data evolution test (Java write, Python read). Lance variant skips
-    # itself on <3.8 (get_file_format_params + gated Java lance read).
+    if ! run_shared_shredding_map_test; then
+        shared_shredding_map_result=1
+    fi
+
+    echo ""
+
+    # Run data evolution test (Java write, Python read).
     if ! run_data_evolution_test; then
         data_evolution_result=1
     fi
@@ -1442,9 +1423,9 @@ main() {
     fi
 
     if [[ $java_read_result -eq 0 ]]; then
-        echo -e "${GREEN}✓ Java Read Test (Parquet/Orc/Avro + Lance): PASSED${NC}"
+        echo -e "${GREEN}✓ Java Read Test (Parquet/Orc/Avro): PASSED${NC}"
     else
-        echo -e "${RED}✗ Java Read Test (Parquet/Orc/Avro + Lance): FAILED${NC}"
+        echo -e "${RED}✗ Java Read Test (Parquet/Orc/Avro): FAILED${NC}"
     fi
 
     if [[ $pk_dv_result -eq 0 ]]; then
@@ -1573,6 +1554,12 @@ main() {
         echo -e "${RED}✗ MAP<K, BLOB> Interoperability Test (Java ↔ Python): FAILED${NC}"
     fi
 
+    if [[ $shared_shredding_map_result -eq 0 ]]; then
+        echo -e "${GREEN}✓ Shared-shredding MAP Test (Java Write → Python Read): PASSED${NC}"
+    else
+        echo -e "${RED}✗ Shared-shredding MAP Test (Java Write → Python Read): FAILED${NC}"
+    fi
+
     if [[ $data_evolution_result -eq 0 ]]; then
         echo -e "${GREEN}✓ Data Evolution Test (Java Write, Python Read): PASSED${NC}"
     else
@@ -1614,7 +1601,7 @@ main() {
     # Clean up warehouse directory after all tests
     cleanup_warehouse
 
-    if [[ $java_write_result -eq 0 && $python_read_result -eq 0 && $python_write_result -eq 0 && $java_read_result -eq 0 && $pk_dv_result -eq 0 && $btree_index_result -eq 0 && $btree_raw_fallback_result -eq 0 && $bitmap_index_result -eq 0 && $compressed_global_index_result -eq 0 && $compressed_text_result -eq 0 && $native_fulltext_result -eq 0 && $lumina_vector_result -eq 0 && $lumina_vector_btree_result -eq 0 && $vindex_vector_result -eq 0 && $vindex_vector_raw_fallback_result -eq 0 && $compact_conflict_result -eq 0 && $blob_compact_conflict_result -eq 0 && $blob_alter_compact_result -eq 0 && $array_blob_interop_result -eq 0 && $map_blob_interop_result -eq 0 && $data_evolution_result -eq 0 && $data_evolution_deletion_vector_result -eq 0 && $data_evolution_py_write_result -eq 0 && $java_variant_write_py_read_result -eq 0 && $py_variant_write_java_read_result -eq 0 && $vector_append_table_result -eq 0 && $vector_dedicated_java_write_result -eq 0 && $vector_dedicated_py_write_result -eq 0 && $multi_vector_dedicated_java_write_result -eq 0 && $multi_vector_dedicated_py_write_result -eq 0 && $row_format_result -eq 0 ]]; then
+    if [[ $java_write_result -eq 0 && $python_read_result -eq 0 && $python_write_result -eq 0 && $java_read_result -eq 0 && $pk_dv_result -eq 0 && $btree_index_result -eq 0 && $btree_raw_fallback_result -eq 0 && $bitmap_index_result -eq 0 && $compressed_global_index_result -eq 0 && $compressed_text_result -eq 0 && $native_fulltext_result -eq 0 && $lumina_vector_result -eq 0 && $lumina_vector_btree_result -eq 0 && $vindex_vector_result -eq 0 && $vindex_vector_raw_fallback_result -eq 0 && $compact_conflict_result -eq 0 && $blob_compact_conflict_result -eq 0 && $blob_alter_compact_result -eq 0 && $array_blob_interop_result -eq 0 && $map_blob_interop_result -eq 0 && $shared_shredding_map_result -eq 0 && $data_evolution_result -eq 0 && $data_evolution_deletion_vector_result -eq 0 && $data_evolution_py_write_result -eq 0 && $java_variant_write_py_read_result -eq 0 && $py_variant_write_java_read_result -eq 0 && $vector_append_table_result -eq 0 && $vector_dedicated_java_write_result -eq 0 && $vector_dedicated_py_write_result -eq 0 && $multi_vector_dedicated_java_write_result -eq 0 && $multi_vector_dedicated_py_write_result -eq 0 && $row_format_result -eq 0 ]]; then
         echo -e "${GREEN}🎉 All tests passed! Java-Python interoperability verified.${NC}"
         return 0
     else

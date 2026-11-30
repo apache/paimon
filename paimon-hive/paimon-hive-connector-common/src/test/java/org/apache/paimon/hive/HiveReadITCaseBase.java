@@ -23,6 +23,7 @@ import org.apache.paimon.catalog.AbstractCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Decimal;
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -34,6 +35,7 @@ import org.apache.paimon.hive.mapred.PaimonRecordReader;
 import org.apache.paimon.hive.objectinspector.PaimonObjectInspectorFactory;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
@@ -499,6 +501,40 @@ public abstract class HiveReadITCaseBase extends HiveTestBase {
         assertThat(actual).isEqualTo(expected);
     }
 
+    @Test
+    public void testArraySubscriptOutsideBounds() throws Exception {
+        Options conf = getBasicConf();
+        conf.set(CoreOptions.FILE_FORMAT, CoreOptions.FILE_FORMAT_AVRO);
+        conf.set(CoreOptions.BUCKET, -1);
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.ARRAY(DataTypes.INT())},
+                        new String[] {"id", "arr"});
+        Table table =
+                FileStoreTestUtils.createFileStoreTable(
+                        conf,
+                        rowType,
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        identifier);
+        writeData(
+                table,
+                Arrays.asList(
+                        GenericRow.of(1, new GenericArray(new Integer[] {10, null, 30})),
+                        GenericRow.of(2, new GenericArray(new int[0])),
+                        GenericRow.of(3, null)));
+        createExternalTable();
+
+        assertThat(
+                        hiveShell.executeQuery(
+                                "SELECT id, arr[-1], arr[0], arr[1], arr[2], arr[3], arr[4] FROM "
+                                        + externalTable))
+                .containsExactlyInAnyOrder(
+                        "1\tNULL\t10\tNULL\t30\tNULL\tNULL",
+                        "2\tNULL\tNULL\tNULL\tNULL\tNULL\tNULL",
+                        "3\tNULL\tNULL\tNULL\tNULL\tNULL\tNULL");
+    }
+
     private void writeData(Table table, List<InternalRow> data) throws Exception {
         StreamWriteBuilder streamWriteBuilder = table.newStreamWriteBuilder();
         StreamTableWrite write = streamWriteBuilder.newWrite();
@@ -703,6 +739,54 @@ public abstract class HiveReadITCaseBase extends HiveTestBase {
                 .containsExactly("NULL", "NULL");
         assertThat(hiveShell.executeQuery("SELECT * FROM test_table WHERE a IS NOT NULL"))
                 .containsExactly("1", "2", "3", "4", "5", "6");
+    }
+
+    @Test
+    public void testPredicatePushDownWithLiteralsNotRepresentableInColumnType() throws Exception {
+        Options conf = getBasicConf();
+        conf.set(CoreOptions.FILE_FORMAT, CoreOptions.FILE_FORMAT_AVRO);
+        Table table =
+                FileStoreTestUtils.createFileStoreTable(
+                        conf,
+                        RowType.of(
+                                new DataType[] {
+                                    DataTypes.DECIMAL(5, 2), DataTypes.TINYINT(), DataTypes.INT()
+                                },
+                                new String[] {"c", "t", "i"}),
+                        Collections.emptyList(),
+                        Collections.emptyList());
+
+        // one data file per row, so that file pruning by statistics is observable
+        StreamWriteBuilder streamWriteBuilder = table.newStreamWriteBuilder();
+        StreamTableWrite write = streamWriteBuilder.newWrite();
+        StreamTableCommit commit = streamWriteBuilder.newCommit();
+        write.write(GenericRow.of(decimal("1.00"), (byte) 5, 5));
+        commit.commit(0, write.prepareCommit(true, 0));
+        write.write(GenericRow.of(decimal("1.01"), (byte) 100, 100));
+        commit.commit(1, write.prepareCommit(true, 1));
+        write.write(GenericRow.of(decimal("999.99"), (byte) 120, 2000000000));
+        commit.commit(2, write.prepareCommit(true, 2));
+        write.close();
+        commit.close();
+        createExternalTable();
+
+        String select = "SELECT t FROM " + externalTable + " WHERE ";
+        assertThat(hiveShell.executeQuery(select + "c < 1000"))
+                .containsExactlyInAnyOrder("5", "100", "120");
+        assertThat(hiveShell.executeQuery(select + "c BETWEEN 0 AND 1000"))
+                .containsExactlyInAnyOrder("5", "100", "120");
+        assertThat(hiveShell.executeQuery(select + "c > 1.005"))
+                .containsExactlyInAnyOrder("100", "120");
+        assertThat(hiveShell.executeQuery(select + "c < 1.004")).containsExactly("5");
+        assertThat(hiveShell.executeQuery(select + "t < 200"))
+                .containsExactlyInAnyOrder("5", "100", "120");
+        assertThat(hiveShell.executeQuery(select + "i < 3000000000"))
+                .containsExactlyInAnyOrder("5", "100", "120");
+        assertThat(hiveShell.executeQuery(select + "c < 1.01")).containsExactly("5");
+    }
+
+    private static Decimal decimal(String value) {
+        return Decimal.fromBigDecimal(new BigDecimal(value), 5, 2);
     }
 
     @Test
@@ -976,7 +1060,7 @@ public abstract class HiveReadITCaseBase extends HiveTestBase {
                         "");
         Identifier identifier = Identifier.create(DATABASE_TEST, tableName);
         Path tablePath = AbstractCatalog.newTableLocation(path, identifier);
-        new SchemaManager(LocalFileIO.create(), tablePath).createTable(schema);
+        new FileSystemSchemaManager(LocalFileIO.create(), tablePath).createTable(schema);
 
         // Create hive external table
         String hiveSql =
@@ -1058,7 +1142,7 @@ public abstract class HiveReadITCaseBase extends HiveTestBase {
 
         // add column, do some ddl which will generate a new version schema-n file.
         Path tablePath = AbstractCatalog.newTableLocation(path, identifier);
-        SchemaManager schemaManager = new SchemaManager(LocalFileIO.create(), tablePath);
+        SchemaManager schemaManager = new FileSystemSchemaManager(LocalFileIO.create(), tablePath);
         schemaManager.commitChanges(SchemaChange.addColumn("N1", DataTypes.STRING()));
 
         // Create hive external table

@@ -67,6 +67,9 @@ public class SnapshotManager implements Serializable {
 
     public static final int EARLIEST_SNAPSHOT_DEFAULT_RETRY_NUM = 300;
 
+    private static final int SNAPSHOT_EXISTS_MAX_ATTEMPTS = 3;
+    private static final long SNAPSHOT_EXISTS_RETRY_INTERVAL_MILLIS = 1_000L;
+
     private final FileIO fileIO;
     private final Path tablePath;
     private final String branch;
@@ -147,13 +150,44 @@ public class SnapshotManager implements Serializable {
 
     public boolean snapshotExists(long snapshotId) {
         Path path = snapshotPath(snapshotId);
-        try {
-            return fileIO.exists(path);
-        } catch (IOException e) {
-            throw new RuntimeException(
-                    "Failed to determine if snapshot #" + snapshotId + " exists in path " + path,
-                    e);
+        IOException failure = null;
+        for (int attempt = 1; attempt <= SNAPSHOT_EXISTS_MAX_ATTEMPTS; attempt++) {
+            try {
+                return fileIO.exists(path);
+            } catch (IOException e) {
+                failure = e;
+                if (attempt == SNAPSHOT_EXISTS_MAX_ATTEMPTS) {
+                    break;
+                }
+                LOG.warn(
+                        "Failed to check whether snapshot #{} exists at {} (attempt {}/{}). Retrying.",
+                        snapshotId,
+                        path,
+                        attempt,
+                        SNAPSHOT_EXISTS_MAX_ATTEMPTS,
+                        e);
+                try {
+                    Thread.sleep(SNAPSHOT_EXISTS_RETRY_INTERVAL_MILLIS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(
+                            "Interrupted while checking whether snapshot #"
+                                    + snapshotId
+                                    + " exists at "
+                                    + path,
+                            ie);
+                }
+            }
         }
+        throw new RuntimeException(
+                "Failed to check whether snapshot #"
+                        + snapshotId
+                        + " exists at "
+                        + path
+                        + " after "
+                        + SNAPSHOT_EXISTS_MAX_ATTEMPTS
+                        + " attempts.",
+                failure);
     }
 
     public void deleteSnapshot(long snapshotId) {
@@ -185,7 +219,20 @@ public class SnapshotManager implements Serializable {
 
     public @Nullable Snapshot latestSnapshotFromFileSystem() {
         Long snapshotId = latestSnapshotIdFromFileSystem();
-        return snapshotId == null ? null : snapshot(snapshotId);
+        while (snapshotId != null) {
+            try {
+                return tryGetSnapshot(snapshotId);
+            } catch (FileNotFoundException e) {
+                Long newSnapshotId = latestSnapshotIdFromFileSystem();
+                if (snapshotId.equals(newSnapshotId)) {
+                    // Retry once to preserve the existing exception when the latest snapshot is
+                    // genuinely missing instead of being concurrently expired.
+                    return snapshot(snapshotId);
+                }
+                snapshotId = newSnapshotId;
+            }
+        }
+        return null;
     }
 
     public @Nullable Long latestSnapshotId() {
@@ -450,12 +497,12 @@ public class SnapshotManager implements Serializable {
             } else {
                 if (commitWatermark > watermark) {
                     latest = pos - 1; // Search in the left half
-                } else if (commitWatermark < watermark) {
+                } else {
+                    // Upper bound: an exact match is a candidate, but a later snapshot may carry
+                    // the same watermark. Watermarks repeat because the commit watermark takes the
+                    // maximum, so stopping here would return the middle of such a run.
                     earliest = mid + 1; // Search in the right half
                     finalSnapshot = snapshot;
-                } else {
-                    finalSnapshot = snapshot; // Found the exact match
-                    break;
                 }
             }
         }
@@ -511,8 +558,11 @@ public class SnapshotManager implements Serializable {
                 } else if (commitWatermark < watermark) {
                     earliest = mid + 1; // Search in the right half
                 } else {
-                    finalSnapshot = snapshot; // Found the exact match
-                    break;
+                    // Lower bound: an exact match is a candidate, but an earlier snapshot may
+                    // carry the same watermark. Watermarks repeat because the commit watermark
+                    // takes the maximum, so stopping here would return the middle of such a run.
+                    finalSnapshot = snapshot;
+                    latest = pos - 1; // Keep searching the left half
                 }
             }
         }
@@ -550,14 +600,24 @@ public class SnapshotManager implements Serializable {
     }
 
     public Iterator<Snapshot> snapshotsWithId(List<Long> snapshotIds) {
-        return snapshotIds.stream()
-                .map(this::snapshot)
-                .sorted(Comparator.comparingLong(Snapshot::id))
-                .iterator();
+        List<Snapshot> snapshots = new ArrayList<>();
+        for (long snapshotId : snapshotIds) {
+            try {
+                snapshots.add(tryGetSnapshot(snapshotId));
+            } catch (FileNotFoundException ignored) {
+            }
+        }
+        snapshots.sort(Comparator.comparingLong(Snapshot::id));
+        return snapshots.iterator();
     }
 
     public Iterator<Snapshot> snapshotsWithinRange(
             Optional<Long> optionalMaxSnapshotId, Optional<Long> optionalMinSnapshotId) {
+        if (optionalMaxSnapshotId.isPresent()
+                && optionalMaxSnapshotId.equals(optionalMinSnapshotId)) {
+            return snapshotsWithId(Collections.singletonList(optionalMaxSnapshotId.get()));
+        }
+
         Long lowerBoundSnapshotId = earliestSnapshotId();
         Long upperBoundSnapshotId = latestSnapshotId();
         Long lowerId;
@@ -571,10 +631,8 @@ public class SnapshotManager implements Serializable {
         if (optionalMaxSnapshotId.isPresent()) {
             upperId = optionalMaxSnapshotId.get();
             if (upperId < lowerBoundSnapshotId) {
-                throw new RuntimeException(
-                        String.format(
-                                "snapshot upper id:%s should not greater than earliestSnapshotId:%s",
-                                upperId, lowerBoundSnapshotId));
+                // no snapshot id in [earliest, latest] falls in the range
+                return Collections.emptyIterator();
             }
             upperBoundSnapshotId = upperId < upperBoundSnapshotId ? upperId : upperBoundSnapshotId;
         }
@@ -582,10 +640,8 @@ public class SnapshotManager implements Serializable {
         if (optionalMinSnapshotId.isPresent()) {
             lowerId = optionalMinSnapshotId.get();
             if (lowerId > upperBoundSnapshotId) {
-                throw new RuntimeException(
-                        String.format(
-                                "snapshot upper id:%s should not greater than latestSnapshotId:%s",
-                                lowerId, upperBoundSnapshotId));
+                // no snapshot id in [earliest, latest] falls in the range
+                return Collections.emptyIterator();
             }
             lowerBoundSnapshotId = lowerId > lowerBoundSnapshotId ? lowerId : lowerBoundSnapshotId;
         }
@@ -788,18 +844,31 @@ public class SnapshotManager implements Serializable {
     }
 
     public static Snapshot fromPath(FileIO fileIO, Path path) {
-        try {
-            return tryFromPath(fileIO, path);
-        } catch (FileNotFoundException e) {
-            String errorMessage =
-                    String.format(
-                            "Snapshot file %s does not exist. "
-                                    + "It might have been expired by other jobs operating on this table. "
-                                    + "In this case, you can avoid concurrent modification issues by configuring "
-                                    + "write-only = true and use a dedicated compaction job, or configuring "
-                                    + "different expiration thresholds for different jobs.",
-                            path);
-            throw new RuntimeException(errorMessage, e);
+        int retryNumber = 0;
+        while (true) {
+            try {
+                return tryFromPath(fileIO, path);
+            } catch (FileNotFoundException e) {
+                if (++retryNumber < SNAPSHOT_EXISTS_MAX_ATTEMPTS) {
+                    // Catalog metadata may become visible before the snapshot file is published.
+                    try {
+                        Thread.sleep(300);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException(ie);
+                    }
+                    continue;
+                }
+                String errorMessage =
+                        String.format(
+                                "Snapshot file %s does not exist. "
+                                        + "It might have been expired by other jobs operating on this table. "
+                                        + "In this case, you can avoid concurrent modification issues by configuring "
+                                        + "write-only = true and use a dedicated compaction job, or configuring "
+                                        + "different expiration thresholds for different jobs.",
+                                path);
+                throw new RuntimeException(errorMessage, e);
+            }
         }
     }
 

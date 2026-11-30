@@ -19,19 +19,24 @@
 package org.apache.paimon.table;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.FileStore;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.iceberg.IcebergCommitCallback;
+import org.apache.paimon.iceberg.IcebergOptions;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.operation.FileStoreScan;
+import org.apache.paimon.options.ConfigOption;
 import org.apache.paimon.options.ExpireConfig;
+import org.apache.paimon.options.FallbackKey;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.SchemaValidation;
 import org.apache.paimon.schema.TableSchema;
@@ -53,6 +58,7 @@ import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.table.source.snapshot.SnapshotReaderImpl;
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.tag.TagAutoManager;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.BranchManager;
 import org.apache.paimon.utils.BranchMergeHandler;
 import org.apache.paimon.utils.CatalogBranchManager;
@@ -75,16 +81,21 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.SortedMap;
 import java.util.function.BiConsumer;
 import java.util.function.LongConsumer;
 
 import static org.apache.paimon.CoreOptions.PATH;
+import static org.apache.paimon.CoreOptions.QUERY_AUTH_ENABLED;
 
 /** Abstract {@link FileStoreTable}. */
 abstract class AbstractFileStoreTable implements FileStoreTable {
@@ -96,7 +107,15 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
     protected final TableSchema tableSchema;
     protected final CatalogEnvironment catalogEnvironment;
 
+    // Track explicit copy() keys, including removals, separately from persisted schema options.
+    @Nullable private Set<String> appliedDynamicOptionKeys;
+
+    // Runtime option mutations, like the store, do not survive table serialization.
+    @Nullable private transient volatile CoreOptions lazyOptions;
+    private transient volatile FileStore<?> lazyStore;
+
     @Nullable protected transient SegmentsCache<Path> manifestCache;
+    @Nullable protected transient SegmentsCache<Path> manifestSidecarCache;
     @Nullable protected transient Cache<Path, Snapshot> snapshotCache;
     @Nullable protected transient Cache<String, Statistics> statsCache;
     @Nullable protected transient DVMetaCache dvmetaCache;
@@ -123,9 +142,11 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
     }
 
     @Override
-    public void setManifestCache(SegmentsCache<Path> manifestCache) {
+    public synchronized void setManifestCache(SegmentsCache<Path> manifestCache) {
         this.manifestCache = manifestCache;
-        store().setManifestCache(manifestCache);
+        if (lazyStore != null) {
+            lazyStore.setManifestCache(manifestCache);
+        }
     }
 
     @Nullable
@@ -135,9 +156,25 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
     }
 
     @Override
-    public void setSnapshotCache(Cache<Path, Snapshot> cache) {
+    public synchronized void setManifestSidecarCache(SegmentsCache<Path> manifestSidecarCache) {
+        this.manifestSidecarCache = manifestSidecarCache;
+        if (lazyStore != null) {
+            lazyStore.setManifestSidecarCache(manifestSidecarCache);
+        }
+    }
+
+    @Nullable
+    @Override
+    public SegmentsCache<Path> getManifestSidecarCache() {
+        return manifestSidecarCache;
+    }
+
+    @Override
+    public synchronized void setSnapshotCache(Cache<Path, Snapshot> cache) {
         this.snapshotCache = cache;
-        store().setSnapshotCache(cache);
+        if (lazyStore != null) {
+            lazyStore.setSnapshotCache(cache);
+        }
     }
 
     @Override
@@ -257,17 +294,31 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
     }
 
     public RowKeyExtractor createRowKeyExtractor() {
+        return createRowKeyExtractor(rowType());
+    }
+
+    /** Creates a {@link RowKeyExtractor} for records in the field order of {@code writeType}. */
+    protected RowKeyExtractor createRowKeyExtractor(RowType writeType) {
+        List<String> keys = new ArrayList<>(schema().partitionKeys());
+        keys.addAll(schema().primaryKeys());
+        keys.addAll(schema().bucketKeys());
+        Preconditions.checkArgument(
+                writeType.getFieldNames().containsAll(keys),
+                "Write type %s must contain partition, primary and bucket keys %s.",
+                writeType.getFieldNames(),
+                keys);
+        TableSchema schema = schema().copy(writeType.getFields());
         switch (bucketMode()) {
             case HASH_FIXED:
                 return new FixedBucketRowKeyExtractor(
-                        schema(), PartitionBucketMapping.loadFromTable(this));
+                        schema, PartitionBucketMapping.loadFromTable(this));
             case HASH_DYNAMIC:
             case KEY_DYNAMIC:
-                return new DynamicBucketRowKeyExtractor(schema());
+                return new DynamicBucketRowKeyExtractor(schema);
             case BUCKET_UNAWARE:
-                return new AppendTableRowKeyExtractor(schema());
+                return new AppendTableRowKeyExtractor(schema);
             case POSTPONE_MODE:
-                return new PostponeBucketRowKeyExtractor(schema());
+                return new PostponeBucketRowKeyExtractor(schema);
             default:
                 throw new UnsupportedOperationException("Unsupported mode: " + bucketMode());
         }
@@ -294,6 +345,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         DataTableStreamScan scan =
                 new DataTableStreamScan(
                         tableSchema,
+                        schemaManager(),
                         coreOptions(),
                         newSnapshotReader(),
                         snapshotManager(),
@@ -312,10 +364,50 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
 
     protected abstract BiConsumer<FileStoreScan, Predicate> nonPartitionFilterConsumer();
 
+    /** Validate the captured schema and install caches before publishing the runtime store. */
+    protected final FileStore<?> runtimeStore() {
+        FileStore<?> store = lazyStore;
+        if (store == null) {
+            synchronized (this) {
+                store = lazyStore;
+                if (store == null) {
+                    CoreOptions options = coreOptions();
+                    TableSchema runtimeSchema = tableSchema.copy(options.toMap());
+                    Set<String> dynamicOptionKeys =
+                            new HashSet<>(options.toConfiguration().dynamicOptions().keySet());
+                    if (appliedDynamicOptionKeys != null) {
+                        dynamicOptionKeys.addAll(appliedDynamicOptionKeys);
+                    }
+                    SchemaValidation.validateTableSchema(
+                            withoutIcebergMirror(runtimeSchema), dynamicOptionKeys);
+                    store = createStore(runtimeSchema);
+                    if (manifestCache != null) {
+                        store.setManifestCache(manifestCache);
+                    }
+                    if (manifestSidecarCache != null) {
+                        store.setManifestSidecarCache(manifestSidecarCache);
+                    }
+                    if (snapshotCache != null) {
+                        store.setSnapshotCache(snapshotCache);
+                    }
+                    lazyStore = store;
+                }
+            }
+        }
+        return store;
+    }
+
+    protected abstract FileStore<?> createStore(TableSchema runtimeSchema);
+
     @Override
     public FileStoreTable copy(Map<String, String> dynamicOptions) {
         checkImmutability(dynamicOptions);
         return copyInternal(dynamicOptions, true);
+    }
+
+    @Override
+    public FileStoreTable copyWithoutQueryAuth() {
+        return copyInternal(new Options().set(QUERY_AUTH_ENABLED, false).toMap(), true);
     }
 
     @Override
@@ -329,6 +421,13 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         // check option is not immutable
         dynamicOptions.forEach(
                 (k, newValue) -> {
+                    if (QUERY_AUTH_ENABLED.key().equals(k)
+                            && CoreOptions.fromMap(oldOptions).queryAuthEnabled()) {
+                        Preconditions.checkArgument(
+                                Boolean.parseBoolean(newValue),
+                                "Option '%s' is not allowed to be disabled dynamically",
+                                k);
+                    }
                     String oldValue = oldOptions.get(k);
                     if (!Objects.equals(oldValue, newValue)
                             && !SchemaManager.isUnchangedNormalizedKey(
@@ -364,15 +463,32 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         // copy a new table schema to contain dynamic options
         TableSchema newTableSchema = tableSchema.copy(newOptions.toMap());
 
-        if (tryTimeTravel) {
-            // see if merged options contain time travel option
-            newTableSchema = tryTimeTravel(newOptions).orElse(newTableSchema);
+        Set<String> mergedDynamicOptionKeys = new HashSet<>(dynamicOptions.keySet());
+        if (appliedDynamicOptionKeys != null) {
+            mergedDynamicOptionKeys.addAll(appliedDynamicOptionKeys);
         }
 
-        // validate schema with new options
-        SchemaValidation.validateTableSchema(newTableSchema, dynamicOptions.keySet());
+        if (tryTimeTravel) {
+            // see if merged options contain time travel option
+            newTableSchema =
+                    tryTimeTravel(newOptions, mergedDynamicOptionKeys).orElse(newTableSchema);
+        }
 
-        return copy(newTableSchema);
+        if (new CoreOptions(tableSchema.options())
+                        .toConfiguration()
+                        .get(IcebergOptions.METADATA_ICEBERG_STORAGE)
+                == IcebergOptions.StorageType.DISABLED) {
+            // turning the mirror on here publishes the schemas already on disk, which no commit
+            // has judged under these options
+            SchemaValidation.validateHistoricalIcebergTypes(
+                    () -> schemaManager().listAll(), new CoreOptions(newTableSchema.options()));
+        }
+
+        FileStoreTable copied = copy(newTableSchema);
+        if (copied instanceof AbstractFileStoreTable) {
+            ((AbstractFileStoreTable) copied).appliedDynamicOptionKeys = mergedDynamicOptionKeys;
+        }
+        return copied;
     }
 
     @Override
@@ -383,11 +499,17 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
             Map<String, String> mergedOptions = new HashMap<>(latestSchema.options());
             mergedOptions.putAll(tableSchema.options());
             TableSchema newTableSchema = latestSchema.copy(mergedOptions);
-            SchemaValidation.validateTableSchema(newTableSchema);
             return copy(newTableSchema);
         } else {
             return this;
         }
+    }
+
+    /** Tables the mirror cannot publish must still load; every commit still checks them. */
+    private static TableSchema withoutIcebergMirror(TableSchema schema) {
+        Map<String, String> options = new HashMap<>(schema.options());
+        options.remove(IcebergOptions.METADATA_ICEBERG_STORAGE.key());
+        return schema.copy(options);
     }
 
     @Override
@@ -398,26 +520,61 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                                 fileIO, path, newTableSchema, catalogEnvironment)
                         : new PrimaryKeyFileStoreTable(
                                 fileIO, path, newTableSchema, catalogEnvironment);
+        copied.appliedDynamicOptionKeys = appliedDynamicOptionKeys;
         if (snapshotCache != null) {
             copied.setSnapshotCache(snapshotCache);
         }
         if (manifestCache != null) {
             copied.setManifestCache(manifestCache);
         }
+        if (manifestSidecarCache != null) {
+            copied.setManifestSidecarCache(manifestSidecarCache);
+        }
         if (statsCache != null) {
             copied.setStatsCache(statsCache);
+        }
+        if (dvmetaCache != null) {
+            copied.setDVMetaCache(dvmetaCache);
         }
         return copied;
     }
 
     @Override
     public SchemaManager schemaManager() {
-        return new SchemaManager(fileIO(), path, currentBranch());
+        return new FileSystemSchemaManager(fileIO(), path, currentBranch());
     }
 
     @Override
     public CoreOptions coreOptions() {
-        return store().options();
+        CoreOptions options = lazyOptions;
+        if (options == null) {
+            synchronized (this) {
+                options = lazyOptions;
+                if (options == null) {
+                    options = new CoreOptions(tableSchema.options());
+                    lazyOptions = options;
+                }
+            }
+        }
+        return options;
+    }
+
+    @Override
+    public BucketMode bucketMode() {
+        int bucket = coreOptions().bucket();
+        if (tableSchema.primaryKeys().isEmpty()) {
+            return bucket == -1 ? BucketMode.BUCKET_UNAWARE : BucketMode.HASH_FIXED;
+        }
+        switch (bucket) {
+            case -2:
+                return BucketMode.POSTPONE_MODE;
+            case -1:
+                return tableSchema.crossPartitionUpdate()
+                        ? BucketMode.KEY_DYNAMIC
+                        : BucketMode.HASH_DYNAMIC;
+            default:
+                return BucketMode.HASH_FIXED;
+        }
     }
 
     @Override
@@ -437,12 +594,19 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
 
     @Override
     public SnapshotManager snapshotManager() {
-        return store().snapshotManager();
+        CoreOptions options = coreOptions();
+        return new SnapshotManager(
+                fileIO,
+                options.path(),
+                options.branch(),
+                catalogEnvironment.snapshotLoader(),
+                snapshotCache);
     }
 
     @Override
     public ChangelogManager changelogManager() {
-        return store().changelogManager();
+        CoreOptions options = coreOptions();
+        return new ChangelogManager(fileIO, options.path(), options.branch());
     }
 
     @Override
@@ -451,7 +615,8 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                 snapshotManager(),
                 changelogManager(),
                 store().newSnapshotDeletion(),
-                store().newTagManager());
+                store().newTagManager(),
+                store().options().scanManifestParallelism());
     }
 
     @Override
@@ -506,7 +671,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         return snapshotExpire;
     }
 
-    private Optional<TableSchema> tryTimeTravel(Options options) {
+    private Optional<TableSchema> tryTimeTravel(Options options, Set<String> dynamicOptionKeys) {
         Snapshot snapshot;
         try {
             snapshot =
@@ -518,7 +683,47 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         if (snapshot == null) {
             return Optional.empty();
         }
-        return Optional.of(schemaManager().schema(snapshot.schemaId()).copy(options.toMap()));
+        TableSchema historicalSchema = schemaManager().schema(snapshot.schemaId());
+        return Optional.of(
+                historicalSchema.copy(
+                        excludeCurrentSchemaFieldOptions(
+                                historicalSchema, options, dynamicOptionKeys)));
+    }
+
+    /** Prevents current column declarations from overriding a historical schema's field options. */
+    private static Map<String, String> excludeCurrentSchemaFieldOptions(
+            TableSchema historicalSchema, Options options, Set<String> dynamicOptionKeys) {
+        // Keep scan and runtime options. These column storage declarations
+        // must follow the historical schema, since columns may have been added or dropped.
+        Map<String, String> historicalOptions = new HashMap<>(options.toMap());
+        for (ConfigOption<String> option :
+                Arrays.asList(
+                        CoreOptions.VECTOR_FIELD,
+                        CoreOptions.BLOB_FIELD,
+                        CoreOptions.BLOB_DESCRIPTOR_FIELD,
+                        CoreOptions.BLOB_VIEW_FIELD,
+                        CoreOptions.VIDEO_FRAME_FIELD)) {
+            // Restore the canonical key and aliases together, or a stale alias may take effect
+            // when the historical schema has no canonical value.
+            List<String> keys = new ArrayList<>();
+            keys.add(option.key());
+            for (FallbackKey fallback : option.fallbackKeys()) {
+                keys.add(fallback.getKey());
+            }
+            if (keys.stream().anyMatch(dynamicOptionKeys::contains)) {
+                // Preserve explicit overrides; invalid values must still fail schema validation.
+                continue;
+            }
+            for (String key : keys) {
+                String value = historicalSchema.options().get(key);
+                if (value == null) {
+                    historicalOptions.remove(key);
+                } else {
+                    historicalOptions.put(key, value);
+                }
+            }
+        }
+        return historicalOptions;
     }
 
     @Override
@@ -673,12 +878,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
 
     @Override
     public void deleteTag(String tagName) {
-        tagManager()
-                .deleteTag(
-                        tagName,
-                        store().newTagDeletion(),
-                        snapshotManager(),
-                        store().createTagCallbacks(this));
+        tagManager().deleteTag(tagName, store().createTagCallbacks(this));
     }
 
     @Override
@@ -759,7 +959,8 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                 snapshotManager(),
                 tagManager(),
                 schemaManager(),
-                new BranchMergeHandler(this::switchToBranch));
+                new BranchMergeHandler(this::switchToBranch),
+                () -> catalogEnvironment.snapshotCommit(snapshotManager(), coreOptions(), null));
     }
 
     @Override
@@ -771,7 +972,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         }
 
         Optional<TableSchema> optionalSchema =
-                new SchemaManager(fileIO(), location(), targetBranch).latest();
+                new FileSystemSchemaManager(fileIO(), location(), targetBranch).latest();
         Preconditions.checkArgument(
                 optionalSchema.isPresent(), "Branch " + targetBranch + " does not exist");
 

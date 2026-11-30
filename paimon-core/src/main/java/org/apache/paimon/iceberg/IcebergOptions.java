@@ -40,6 +40,8 @@ public class IcebergOptions {
 
     public static final String REST_CONFIG_PREFIX = "metadata.iceberg.rest.";
 
+    public static final String TABLE_PROPERTIES_PREFIX = "metadata.iceberg.table-properties.";
+
     public static final ConfigOption<StorageType> METADATA_ICEBERG_STORAGE =
             key("metadata.iceberg.storage")
                     .enumType(StorageType.class)
@@ -92,6 +94,20 @@ public class IcebergOptions {
                     .withDescription(
                             "The number of old metadata files to keep after each table commit. "
                                     + "For rest-catalog, it will keep 1 old metadata at least.");
+
+    public static final ConfigOption<Integer> UNKNOWN_HOST_RETRY_MAX_RETRIES =
+            key("metadata.iceberg.unknown-host-retry.max-retries")
+                    .intType()
+                    .defaultValue(5)
+                    .withDescription(
+                            "Maximum number of retries after an Iceberg REST catalog DNS lookup failure. Set to 0 to disable retries.");
+
+    public static final ConfigOption<Long> UNKNOWN_HOST_RETRY_INITIAL_DELAY_MILLIS =
+            key("metadata.iceberg.unknown-host-retry.initial-delay-ms")
+                    .longType()
+                    .defaultValue(1_000L)
+                    .withDescription(
+                            "Initial delay in milliseconds before retrying an Iceberg REST catalog DNS lookup failure. The delay doubles after each failure.");
 
     public static final ConfigOption<String> URI =
             key("metadata.iceberg.uri")
@@ -186,6 +202,24 @@ public class IcebergOptions {
                             }
                         });
         return restConfig;
+    }
+
+    public Map<String, String> icebergTableProperties() {
+        Map<String, String> tableProperties = new HashMap<>();
+        options.keySet()
+                .forEach(
+                        key -> {
+                            if (key.startsWith(TABLE_PROPERTIES_PREFIX)) {
+                                String propertyKey =
+                                        key.substring(TABLE_PROPERTIES_PREFIX.length());
+                                Preconditions.checkArgument(
+                                        !propertyKey.isEmpty(),
+                                        "config key '%s' for iceberg table property is empty!",
+                                        key);
+                                tableProperties.put(propertyKey, options.get(key));
+                            }
+                        });
+        return tableProperties;
     }
 
     public boolean deleteAfterCommitEnabled() {

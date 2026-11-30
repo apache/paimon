@@ -31,8 +31,8 @@ import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
-import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.SchemaUtils;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
@@ -149,7 +149,7 @@ public class JavaPyNativeFullTextE2ETest {
 
         TableSchema tableSchema =
                 SchemaUtils.forceCommit(
-                        new SchemaManager(fileIO, tablePath),
+                        new FileSystemSchemaManager(fileIO, tablePath),
                         new Schema(
                                 rowType.getFields(),
                                 Collections.emptyList(),
@@ -190,7 +190,7 @@ public class JavaPyNativeFullTextE2ETest {
                         GlobalIndexBuilderUtils.createIndexWriter(
                                 table,
                                 NativeFullTextGlobalIndexerFactory.IDENTIFIER,
-                                contentField,
+                                Collections.singletonList(contentField),
                                 indexOptions);
 
         // Write the same text data to the index.
@@ -220,7 +220,6 @@ public class JavaPyNativeFullTextE2ETest {
         List<IndexFileMeta> indexFiles =
                 GlobalIndexBuilderUtils.toIndexFileMetas(
                         table.fileIO(),
-                        table.store().pathFactory().globalIndexFileFactory(),
                         table.coreOptions(),
                         rowRange,
                         contentField.id(),

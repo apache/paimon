@@ -35,16 +35,19 @@ import org.apache.paimon.client.ClientPool;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.hive.pool.CachedClientPool;
+import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.operation.Lock;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.options.OptionsUtils;
 import org.apache.paimon.partition.PartitionStatistics;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.CatalogTableType;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FormatTable;
 import org.apache.paimon.types.DataField;
@@ -92,6 +95,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -100,7 +104,6 @@ import java.util.concurrent.Callable;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
-import static org.apache.hadoop.hive.conf.HiveConf.ConfVars.METASTOREWAREHOUSE;
 import static org.apache.hadoop.hive.serde.serdeConstants.FIELD_DELIM;
 import static org.apache.paimon.CoreOptions.DATA_FILE_PATH_DIRECTORY;
 import static org.apache.paimon.CoreOptions.FILE_FORMAT;
@@ -121,6 +124,8 @@ import static org.apache.paimon.hive.HiveCatalogOptions.HIVE_CONF_DIR;
 import static org.apache.paimon.hive.HiveCatalogOptions.HIVE_SKIP_UPDATE_STATS;
 import static org.apache.paimon.hive.HiveCatalogOptions.IDENTIFIER;
 import static org.apache.paimon.hive.HiveCatalogOptions.LOCATION_IN_PROPERTIES;
+import static org.apache.paimon.hive.HiveCatalogOptions.LOCK_ENABLED;
+import static org.apache.paimon.hive.HiveCatalogOptions.LOCK_TYPE;
 import static org.apache.paimon.hive.HiveTableUtils.tryToFormatSchema;
 import static org.apache.paimon.options.CatalogOptions.CASE_SENSITIVE;
 import static org.apache.paimon.options.CatalogOptions.FORMAT_TABLE_ENABLED;
@@ -188,7 +193,7 @@ public class HiveCatalog extends AbstractCatalog {
             locationHelper = new TBPropertiesLocationHelper();
         } else {
             // set the warehouse location to the hiveConf
-            hiveConf.set(HiveConf.ConfVars.METASTOREWAREHOUSE.varname, warehouse);
+            hiveConf.set("hive.metastore.warehouse.dir", warehouse);
             locationHelper = new StorageLocationHelper();
         }
     }
@@ -209,6 +214,20 @@ public class HiveCatalog extends AbstractCatalog {
 
     private boolean formatTableDisabled() {
         return !options.get(FORMAT_TABLE_ENABLED);
+    }
+
+    @Override
+    public Optional<CatalogLockFactory> lockFactory() {
+        if (!lockEnabled()) {
+            return Optional.empty();
+        }
+        String type = options.get(LOCK_TYPE);
+        return type == null ? defaultLockFactory() : Optional.of(CatalogLockFactory.discover(type));
+    }
+
+    @Override
+    protected boolean lockEnabled() {
+        return options.getOptional(LOCK_ENABLED).orElse(fileIO.isObjectStore());
     }
 
     @Override
@@ -315,7 +334,15 @@ public class HiveCatalog extends AbstractCatalog {
                                             client.tableExists(
                                                     identifier.getDatabaseName(),
                                                     identifier.getTableName()));
-            return inHms || super.tableExists(identifier);
+            if (inHms) {
+                return true;
+            }
+            // The table location is derived from the database location, which cannot be
+            // resolved when the database does not exist.
+            if (!databaseExists(identifier.getDatabaseName())) {
+                return false;
+            }
+            return super.tableExists(identifier);
         } catch (TException e) {
             throw new RuntimeException(
                     "Cannot determine if table " + identifier.getFullName() + " exists.", e);
@@ -323,6 +350,15 @@ public class HiveCatalog extends AbstractCatalog {
             Thread.currentThread().interrupt();
             throw new RuntimeException(
                     "Interrupted in call to tableExists " + identifier.getFullName(), e);
+        }
+    }
+
+    private boolean databaseExists(String databaseName) {
+        try {
+            getDatabase(databaseName);
+            return true;
+        } catch (DatabaseNotExistException e) {
+            return false;
         }
     }
 
@@ -439,8 +475,13 @@ public class HiveCatalog extends AbstractCatalog {
         int currentTime = (int) (System.currentTimeMillis() / 1000);
         StorageDescriptor sd = hmsTable.getSd();
         String dataFilePath = getDataFilePath(tableIdentifier, hmsTable);
+        List<String> partitionKeys =
+                hmsTable.getPartitionKeys().stream()
+                        .map(FieldSchema::getName)
+                        .collect(Collectors.toList());
         List<Partition> hivePartitions = new ArrayList<>();
-        for (Map<String, String> partitionSpec : partitions) {
+        for (Map<String, String> spec : partitions) {
+            Map<String, String> partitionSpec = orderByPartitionKeys(partitionKeys, spec);
             Partition hivePartition = new Partition();
             StorageDescriptor newSd = new StorageDescriptor(sd);
             hivePartition.setDbName(tableIdentifier.getDatabaseName());
@@ -465,33 +506,72 @@ public class HiveCatalog extends AbstractCatalog {
     public void dropPartitions(Identifier identifier, List<Map<String, String>> partitions)
             throws TableNotExistException {
         TableSchema schema = this.loadTableSchema(identifier);
-        CoreOptions options = CoreOptions.fromMap(schema.options());
-        boolean tagToPart = options.tagToPartitionField() != null;
-        if (metastorePartitioned(schema)) {
-            List<Map<String, String>> metaPartitions =
+        boolean tagToPart = CoreOptions.fromMap(schema.options()).tagToPartitionField() != null;
+        boolean metastorePartitioned = metastorePartitioned(schema);
+        if (metastorePartitioned) {
+            dropPartitionsFromMetastore(
+                    identifier,
                     tagToPart
                             ? partitions
-                            : removePartitionsExistsInOtherBranches(identifier, partitions);
-            for (Map<String, String> part : metaPartitions) {
-                List<String> partitionValues = new ArrayList<>(part.values());
-                try {
-                    clients()
-                            .execute(
-                                    client ->
-                                            client.dropPartition(
-                                                    identifier.getDatabaseName(),
-                                                    identifier.getTableName(),
-                                                    partitionValues,
-                                                    false));
-                } catch (NoSuchObjectException e) {
-                    // do nothing if the partition not exists
-                } catch (Exception e) {
-                    throw new RuntimeException(e);
-                }
-            }
+                            : removePartitionsStillInUse(identifier, partitions, false),
+                    schema);
         }
         if (!tagToPart) {
             super.dropPartitions(identifier, partitions);
+            if (metastorePartitioned) {
+                dropDonePartitions(identifier, partitions, schema);
+            }
+        }
+    }
+
+    private void dropDonePartitions(
+            Identifier identifier, List<Map<String, String>> partitions, TableSchema schema)
+            throws TableNotExistException {
+        List<Map<String, String>> donePartitions = new ArrayList<>(partitions.size());
+        String lastKey = schema.partitionKeys().get(schema.partitionKeys().size() - 1);
+        for (Map<String, String> partition : partitions) {
+            Map<String, String> donePartition = new LinkedHashMap<>(partition);
+            donePartition.put(lastKey, partition.get(lastKey) + ".done");
+            donePartitions.add(donePartition);
+        }
+
+        // HMS partition names are shared by all branches. A marker is still needed if a branch
+        // owns its ordinary partition or a real STRING partition with the same literal spec.
+        Set<Map<String, String>> specsToCheck = new HashSet<>(partitions);
+        specsToCheck.addAll(donePartitions);
+        Set<Map<String, String>> removable =
+                new HashSet<>(
+                        removePartitionsStillInUse(
+                                identifier, new ArrayList<>(specsToCheck), true));
+        List<Map<String, String>> markersToDrop = new ArrayList<>();
+        for (int i = 0; i < partitions.size(); i++) {
+            if (removable.contains(partitions.get(i))
+                    && removable.contains(donePartitions.get(i))) {
+                markersToDrop.add(donePartitions.get(i));
+            }
+        }
+        dropPartitionsFromMetastore(identifier, markersToDrop, schema);
+    }
+
+    private void dropPartitionsFromMetastore(
+            Identifier identifier, List<Map<String, String>> partitions, TableSchema schema) {
+        for (Map<String, String> part : partitions) {
+            List<String> partitionValues =
+                    new ArrayList<>(orderByPartitionKeys(schema.partitionKeys(), part).values());
+            try {
+                clients()
+                        .execute(
+                                client ->
+                                        client.dropPartition(
+                                                identifier.getDatabaseName(),
+                                                identifier.getTableName(),
+                                                partitionValues,
+                                                false));
+            } catch (NoSuchObjectException e) {
+                // do nothing if the partition not exists
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
         }
     }
 
@@ -510,6 +590,22 @@ public class HiveCatalog extends AbstractCatalog {
                 + Path.SEPARATOR
                 + PartitionPathUtils.generatePartitionPathUtil(
                         new LinkedHashMap<>(partitionSpec), onlyValue);
+    }
+
+    /**
+     * Hive metastore matches partition values to partition keys by position, so reorder the spec by
+     * the partition keys. The spec is returned unchanged if its keys differ from them.
+     */
+    private static Map<String, String> orderByPartitionKeys(
+            List<String> partitionKeys, Map<String, String> spec) {
+        if (partitionKeys.size() != spec.size() || !spec.keySet().containsAll(partitionKeys)) {
+            return spec;
+        }
+        Map<String, String> ordered = new LinkedHashMap<>();
+        for (String key : partitionKeys) {
+            ordered.put(key, spec.get(key));
+        }
+        return ordered;
     }
 
     @Override
@@ -545,7 +641,7 @@ public class HiveCatalog extends AbstractCatalog {
                                             client ->
                                                     client.getPartition(
                                                             identifier.getDatabaseName(),
-                                                            identifier.getObjectName(),
+                                                            identifier.getTableName(),
                                                             partitionValues));
                     hivePartition.setValues(partitionValues);
                     hivePartition.setLastAccessTime(
@@ -556,7 +652,7 @@ public class HiveCatalog extends AbstractCatalog {
                                     client ->
                                             client.alter_partition(
                                                     identifier.getDatabaseName(),
-                                                    identifier.getObjectName(),
+                                                    identifier.getTableName(),
                                                     hivePartition));
                 } catch (NoSuchObjectException e) {
                     // do nothing if the partition not exists
@@ -712,26 +808,23 @@ public class HiveCatalog extends AbstractCatalog {
                                         Short.MAX_VALUE));
     }
 
-    private List<Map<String, String>> removePartitionsExistsInOtherBranches(
-            Identifier identifier, List<Map<String, String>> inputs) throws TableNotExistException {
+    private List<Map<String, String>> removePartitionsStillInUse(
+            Identifier identifier, List<Map<String, String>> inputs, boolean syntheticPartitions)
+            throws TableNotExistException {
         FileStoreTable mainTable =
                 (FileStoreTable)
                         getTable(
                                 new Identifier(
                                         identifier.getDatabaseName(), identifier.getTableName()));
 
-        InternalRowPartitionComputer partitionComputer =
-                new InternalRowPartitionComputer(
-                        mainTable.coreOptions().partitionDefaultName(),
-                        mainTable.rowType().project(mainTable.partitionKeys()),
-                        mainTable.partitionKeys().toArray(new String[0]),
-                        mainTable.coreOptions().legacyPartitionName());
         List<String> branchNames = new ArrayList<>(mainTable.branchManager().branches());
         branchNames.add(DEFAULT_MAIN_BRANCH);
 
         Set<Map<String, String>> inputsToRemove = new HashSet<>(inputs);
         for (String branchName : branchNames) {
-            if (branchName.equals(identifier.getBranchNameOrDefault())) {
+            // Ordinary partitions are checked before their data is dropped. Marker cleanup runs
+            // afterwards and must also protect real, colliding partitions on the current branch.
+            if (!syntheticPartitions && branchName.equals(identifier.getBranchNameOrDefault())) {
                 continue;
             }
 
@@ -741,13 +834,44 @@ public class HiveCatalog extends AbstractCatalog {
                 continue;
             }
 
-            mainTable.switchToBranch(branchName).newScan()
-                    .withPartitionsFilter(new ArrayList<>(inputsToRemove)).listPartitions().stream()
+            FileStoreTable branchTable = branchTableForPartitionExistence(mainTable, branchName);
+            InternalRowPartitionComputer partitionComputer =
+                    new InternalRowPartitionComputer(
+                            branchTable.coreOptions().partitionDefaultName(),
+                            branchTable.rowType().project(branchTable.partitionKeys()),
+                            branchTable.partitionKeys().toArray(new String[0]),
+                            branchTable.coreOptions().legacyPartitionName());
+            // Ownership depends on the latest physical snapshot. A table batch scan may instead
+            // follow persisted query selectors such as scan.snapshot-id or scan.tag-name.
+            FileStoreScan scan = branchTable.store().newScan();
+            if (!syntheticPartitions) {
+                scan.withPartitionsFilter(new ArrayList<>(inputsToRemove));
+            }
+            // Synthetic values need not fit the partition type. Compare their literal specs with
+            // actual branch partitions, including real STRING values that collide with markers.
+            scan.listPartitions().stream()
                     .map(partitionComputer::generatePartValues)
                     .forEach(inputsToRemove::remove);
         }
 
         return new ArrayList<>(inputsToRemove);
+    }
+
+    /**
+     * Returns the physical table of {@code branchName} without fallback read.
+     *
+     * <p>{@link FallbackReadFileStoreTable#switchToBranch(String)} keeps the original fallback
+     * (snapshot/delta for chain tables). Listing partitions through that scan would treat fallback
+     * data as still present on the target branch, so Hive metastore partitions would never be
+     * dropped.
+     */
+    private FileStoreTable branchTableForPartitionExistence(
+            FileStoreTable table, String branchName) {
+        FileStoreTable branchTable = table.switchToBranch(branchName);
+        if (branchTable instanceof FallbackReadFileStoreTable) {
+            return ((FallbackReadFileStoreTable) branchTable).wrapped();
+        }
+        return branchTable;
     }
 
     @Override
@@ -1152,8 +1276,8 @@ public class HiveCatalog extends AbstractCatalog {
 
         String externalPropValue =
                 tableOptions.getOrDefault(
-                        HIVE_EXTERNAL_TABLE_PROP.toLowerCase(),
-                        tableOptions.get(HIVE_EXTERNAL_TABLE_PROP.toUpperCase()));
+                        HIVE_EXTERNAL_TABLE_PROP.toLowerCase(Locale.ROOT),
+                        tableOptions.get(HIVE_EXTERNAL_TABLE_PROP.toUpperCase(Locale.ROOT)));
         return CatalogTableType.EXTERNAL.equals(tableType)
                 || "TRUE".equalsIgnoreCase(externalPropValue);
     }
@@ -1319,7 +1443,7 @@ public class HiveCatalog extends AbstractCatalog {
             FileIO fileIO = fileIO(fromPath);
             if (!isExternalTable(table)
                     && !fromPath.equals(toPath)
-                    && !new SchemaManager(fileIO, fromPath).listAllIds().isEmpty()) {
+                    && !new FileSystemSchemaManager(fileIO, fromPath).listAllIds().isEmpty()) {
                 // Rename the file system's table directory. Maintain consistency between tables in
                 // the file system and tables in the Hive Metastore.
                 try {
@@ -1687,7 +1811,7 @@ public class HiveCatalog extends AbstractCatalog {
         } else {
             // format table
             table.getParameters().put(TABLE_TYPE_PROP, provider.name());
-            table.getParameters().put(FILE_FORMAT.key(), provider.name().toLowerCase());
+            table.getParameters().put(FILE_FORMAT.key(), provider.name().toLowerCase(Locale.ROOT));
             table.getParameters().put(TYPE.key(), FORMAT_TABLE.toString());
         }
 
@@ -1891,20 +2015,14 @@ public class HiveCatalog extends AbstractCatalog {
     }
 
     private SchemaManager schemaManager(Identifier identifier, Path location) {
-        return new SchemaManager(fileIO(location), location, identifier.getBranchNameOrDefault());
+        return new FileSystemSchemaManager(
+                fileIO(location), location, identifier.getBranchNameOrDefault());
     }
 
     public <T> T runWithLock(Identifier identifier, Callable<T> callable) throws Exception {
-        if (!lockEnabled()) {
-            return callable.call();
+        try (Lock lock = createLock(identifier, null, null, new Options())) {
+            return lock.runWithLock(callable);
         }
-
-        HiveCatalogLock lock =
-                new HiveCatalogLock(
-                        clients(),
-                        HiveCatalogLock.checkMaxSleep(hiveConf),
-                        HiveCatalogLock.acquireTimeout(hiveConf));
-        return Lock.fromCatalog(lock, identifier).runWithLock(callable);
     }
 
     public static HiveConf createHiveConf(
@@ -1946,7 +2064,7 @@ public class HiveCatalog extends AbstractCatalog {
             try (InputStream inputStream = hiveSite.getFileSystem(hadoopConf).open(hiveSite)) {
                 hiveConf.addResource(inputStream, hiveSite.toString());
                 // trigger a read from the conf to avoid input stream is closed
-                hiveConf.getVar(HiveConf.ConfVars.METASTOREURIS);
+                hiveConf.getVar(HiveConf.getConfVars("hive.metastore.uris"));
             } catch (IOException e) {
                 throw new RuntimeException(
                         "Failed to load hive-site.xml from specified path:" + hiveSite, e);
@@ -1972,8 +2090,7 @@ public class HiveCatalog extends AbstractCatalog {
         Options options = context.options();
         String warehouseStr = options.get(CatalogOptions.WAREHOUSE);
         if (warehouseStr == null) {
-            warehouseStr =
-                    hiveConf.get(METASTOREWAREHOUSE.varname, METASTOREWAREHOUSE.defaultStrVal);
+            warehouseStr = hiveConf.getVar(HiveConf.getConfVars("hive.metastore.warehouse.dir"));
         }
         Path warehouse = new Path(warehouseStr);
         Path uri =
@@ -2006,10 +2123,10 @@ public class HiveCatalog extends AbstractCatalog {
         // always using user-set parameters overwrite hive-site.xml parameters
         context.options().toMap().forEach(hiveConf::set);
         if (uri != null) {
-            hiveConf.set(HiveConf.ConfVars.METASTOREURIS.varname, uri);
+            hiveConf.set("hive.metastore.uris", uri);
         }
 
-        if (hiveConf.get(HiveConf.ConfVars.METASTOREURIS.varname) == null) {
+        if (hiveConf.get("hive.metastore.uris") == null) {
             LOG.error(
                     "Can't find hive metastore uri to connect: "
                             + " either set "

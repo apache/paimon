@@ -21,12 +21,17 @@ package org.apache.paimon.append.dataevolution;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.catalog.RenamingSnapshotCommit;
+import org.apache.paimon.catalog.SnapshotCommit;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.VideoFrameDescriptor;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.globalindex.btree.BTreeIndexOptions;
@@ -49,13 +54,21 @@ import org.apache.paimon.manifest.ManifestFile;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ManifestList;
 import org.apache.paimon.operation.FileStoreCommitImpl;
+import org.apache.paimon.operation.LocalOrphanFilesClean;
+import org.apache.paimon.operation.Lock;
+import org.apache.paimon.options.ExpireConfig;
+import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.stats.Statistics;
+import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
@@ -66,14 +79,22 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.SegmentsCache;
 import org.apache.paimon.utils.SnapshotManager;
+import org.apache.paimon.utils.UriReader;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
+import javax.annotation.Nullable;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -83,18 +104,30 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.CRC32;
 
+import static org.apache.paimon.append.dataevolution.SerializationAssignment.PLAN_FILE_PROPERTY;
+import static org.apache.paimon.append.dataevolution.SerializationAssignment.REASSIGN_SNAPSHOT_ID;
+import static org.apache.paimon.append.dataevolution.SerializationAssignment.planFile;
+import static org.apache.paimon.append.dataevolution.SerializationAssignment.readPlan;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link DataEvolutionRowIdReassigner}. */
 public class DataEvolutionRowIdReassignerTest extends TableTestBase {
+
+    private static final byte[] VIDEO_PAYLOAD = new byte[] {11, 22, 33, 44};
 
     private static final int LARGE_ENTRY_COUNT = 10_000;
     private static final int LARGE_MANIFEST_FILE_COUNT = 20;
@@ -212,408 +245,6 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
     }
 
     @Test
-    public void testCompactAndLegacyPlansMatchOnSameHistoricalSnapshot() throws Exception {
-        FileStoreTable table = createTableWithInterleavedPartitions();
-        FileEntry.Identifier historicalFile = compactOneFile(table, "pt=a/");
-        assertAddDeleteEntriesConsistent(table, historicalFile);
-
-        Snapshot snapshot = table.snapshotManager().latestSnapshot();
-        ManifestList manifestList = table.store().manifestListFactory().create();
-        List<ManifestFileMeta> manifestMetas = manifestList.readDataManifests(snapshot);
-        List<String> beforeManifestFiles = dataManifestFileNames(table);
-        int[] historicalManifestOrdinals =
-                manifestOrdinalsContaining(table, manifestMetas, historicalFile);
-        assertThat(historicalManifestOrdinals).hasSize(2);
-
-        Optional<AssignmentPlanView> compactPlan = compactPlanView(table, manifestMetas, null);
-        Optional<AssignmentPlanView> legacyPlan = legacyPlanView(table, manifestMetas, null);
-        assertPlanViewsEqual(compactPlan, legacyPlan);
-        assertThat(compactPlan).isPresent();
-        assertThat(compactPlan.get().manifestOrdinals).contains(historicalManifestOrdinals);
-
-        assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(snapshot.id());
-        assertThat(dataManifestFileNames(table)).containsExactlyElementsOf(beforeManifestFiles);
-    }
-
-    @Test
-    public void testCompactAndLegacyEmptyPlansMatch() throws Exception {
-        createTableDefault();
-        FileStoreTable table = getTableDefault();
-        writeRows(table, "a", 0, 1);
-        writeRows(table, "a", 2);
-        writeRows(table, "b", 3, 4);
-
-        Snapshot snapshot = table.snapshotManager().latestSnapshot();
-        ManifestList manifestList = table.store().manifestListFactory().create();
-        List<ManifestFileMeta> manifestMetas = manifestList.readDataManifests(snapshot);
-
-        Optional<AssignmentPlanView> compactPlan = compactPlanView(table, manifestMetas, null);
-        Optional<AssignmentPlanView> legacyPlan = legacyPlanView(table, manifestMetas, null);
-        assertPlanViewsEqual(compactPlan, legacyPlan);
-        assertThat(compactPlan).isEmpty();
-        assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(snapshot.id());
-    }
-
-    @Test
-    public void testCompactAndLegacyPlansMatchWithPartitionPredicate() throws Exception {
-        FileStoreTable table = createTableWithInterleavedPartitions();
-        Snapshot snapshot = table.snapshotManager().latestSnapshot();
-        ManifestList manifestList = table.store().manifestListFactory().create();
-        List<ManifestFileMeta> manifestMetas = manifestList.readDataManifests(snapshot);
-        PartitionPredicate onlyA = partitionPredicate(table, "a");
-
-        Optional<AssignmentPlanView> compactPlan = compactPlanView(table, manifestMetas, onlyA);
-        Optional<AssignmentPlanView> legacyPlan = legacyPlanView(table, manifestMetas, onlyA);
-        assertPlanViewsEqual(compactPlan, legacyPlan);
-        assertThat(compactPlan).isPresent();
-        assertThat(compactPlan.get().partitionMappings).hasSize(1);
-    }
-
-    @Test
-    public void testCompactAndLegacyPlansMatchWithoutPartitionStats() throws Exception {
-        FileStoreTable table = createTableWithInterleavedPartitions();
-        Snapshot snapshot = table.snapshotManager().latestSnapshot();
-        List<ManifestFileMeta> manifestMetas =
-                table.store().manifestListFactory().create().readDataManifests(snapshot);
-        List<ManifestFileMeta> metasWithoutPartitionStats = new ArrayList<>(manifestMetas.size());
-        for (ManifestFileMeta manifestMeta : manifestMetas) {
-            metasWithoutPartitionStats.add(withoutPartitionStats(manifestMeta));
-        }
-
-        Optional<AssignmentPlanView> compactPlan =
-                compactPlanView(table, metasWithoutPartitionStats, null);
-        Optional<AssignmentPlanView> legacyPlan =
-                legacyPlanView(table, metasWithoutPartitionStats, null);
-        assertPlanViewsEqual(compactPlan, legacyPlan);
-        assertThat(compactPlan).isPresent();
-    }
-
-    @Test
-    public void testCompactAndLegacyPlansMatchForSpecialFileRanges() throws Exception {
-        createTableDefault();
-        FileStoreTable table = getTableDefault();
-        InternalRowSerializer partitionSerializer =
-                new InternalRowSerializer(table.schema().logicalPartitionType());
-        BinaryRow partitionA =
-                partitionSerializer.toBinaryRow(GenericRow.of(BinaryString.fromString("a"))).copy();
-        BinaryRow partitionB =
-                partitionSerializer.toBinaryRow(GenericRow.of(BinaryString.fromString("b"))).copy();
-        BinaryRow partitionC =
-                partitionSerializer.toBinaryRow(GenericRow.of(BinaryString.fromString("c"))).copy();
-
-        List<ManifestEntry> entries =
-                Arrays.asList(
-                        planningManifestEntry(partitionA, "ordinary-a-0.parquet", 10L, 10L),
-                        planningManifestEntry(partitionA, "ordinary-a-0.blob", 12L, 4L),
-                        planningManifestEntry(partitionA, "ordinary-a-0.vector.bin", 16L, 2L),
-                        planningManifestEntry(partitionA, "ordinary-a-1.parquet", 30L, 10L),
-                        planningManifestEntry(partitionB, "ordinary-b-0.parquet", 0L, 5L),
-                        planningManifestEntry(partitionB, "ordinary-b-1.parquet", 5L, 5L),
-                        planningManifestEntry(partitionC, "special-c-0.blob", 50L, 6L),
-                        planningManifestEntry(partitionC, "special-c-0.vector.bin", 54L, 7L),
-                        planningManifestEntry(partitionC, "special-c-1.blob", 80L, 3L),
-                        planningManifestEntry(partitionC, "special-c-1.vector.bin", 82L, 4L));
-        List<ManifestFileMeta> manifestMetas =
-                table.store().manifestFileFactory().create().write(entries);
-
-        Optional<AssignmentPlanView> compactPlan = compactPlanView(table, manifestMetas, null);
-        Optional<AssignmentPlanView> legacyPlan = legacyPlanView(table, manifestMetas, null);
-        assertPlanViewsEqual(compactPlan, legacyPlan);
-        assertThat(compactPlan).isPresent();
-        assertThat(compactPlan.get().partitionMappings).hasSize(2);
-        PartitionMappingView ordinaryMapping = compactPlan.get().partitionMappings.get(0);
-        assertThat(ordinaryMapping.oldStarts).containsExactly(10L, 30L);
-        assertThat(ordinaryMapping.oldEnds).containsExactly(19L, 39L);
-        assertThat(ordinaryMapping.newStarts).containsExactly(0L, 10L);
-        PartitionMappingView allSpecialMapping = compactPlan.get().partitionMappings.get(1);
-        assertThat(allSpecialMapping.oldStarts).containsExactly(50L, 80L);
-        assertThat(allSpecialMapping.oldEnds).containsExactly(60L, 85L);
-        assertThat(allSpecialMapping.newStarts).containsExactly(20L, 31L);
-        assertThat(compactPlan.get().totalOffset).isEqualTo(37L);
-    }
-
-    @Test
-    public void testCompactAndLegacyPlansMatchForRawNaNPartitionPayloads() throws Exception {
-        Schema.Builder schemaBuilder = Schema.newBuilder();
-        schemaBuilder.column("float_pt", DataTypes.FLOAT());
-        schemaBuilder.column("double_pt", DataTypes.DOUBLE());
-        schemaBuilder.column("id", DataTypes.INT());
-        schemaBuilder.partitionKeys("float_pt", "double_pt");
-        schemaBuilder.option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true");
-        schemaBuilder.option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true");
-        catalog.createTable(identifier(), schemaBuilder.build(), true);
-        FileStoreTable table = getTableDefault();
-
-        InternalRowSerializer partitionSerializer =
-                new InternalRowSerializer(table.schema().logicalPartitionType());
-        float floatNaN1 = Float.intBitsToFloat(0x7fc00001);
-        float floatNaN2 = Float.intBitsToFloat(0x7fc00002);
-        double doubleNaN1 = Double.longBitsToDouble(0x7ff8000000000001L);
-        double doubleNaN2 = Double.longBitsToDouble(0x7ff8000000000002L);
-        BinaryRow doubleScanFirst =
-                partitionSerializer.toBinaryRow(GenericRow.of(0.0f, doubleNaN1)).copy();
-        BinaryRow doubleLegacyFirst =
-                partitionSerializer.toBinaryRow(GenericRow.of(0.0f, doubleNaN2)).copy();
-        BinaryRow floatScanFirst =
-                partitionSerializer.toBinaryRow(GenericRow.of(floatNaN1, 0.0d)).copy();
-        BinaryRow floatLegacyFirst =
-                partitionSerializer.toBinaryRow(GenericRow.of(floatNaN2, 0.0d)).copy();
-
-        assertThat(doubleScanFirst.toBytes()).isNotEqualTo(doubleLegacyFirst.toBytes());
-        assertThat(floatScanFirst.toBytes()).isNotEqualTo(floatLegacyFirst.toBytes());
-
-        List<ManifestEntry> entries =
-                Arrays.asList(
-                        planningManifestEntry(doubleScanFirst, "double-scan-100.parquet", 100L, 1L),
-                        planningManifestEntry(
-                                doubleLegacyFirst, "double-legacy-10.parquet", 10L, 1L),
-                        planningManifestEntry(doubleScanFirst, "double-scan-102.parquet", 102L, 1L),
-                        planningManifestEntry(
-                                doubleLegacyFirst, "double-legacy-12.parquet", 12L, 1L),
-                        planningManifestEntry(floatScanFirst, "float-scan-300.parquet", 300L, 1L),
-                        planningManifestEntry(
-                                floatLegacyFirst, "float-legacy-200.parquet", 200L, 1L),
-                        planningManifestEntry(floatScanFirst, "float-scan-302.parquet", 302L, 1L),
-                        planningManifestEntry(
-                                floatLegacyFirst, "float-legacy-202.parquet", 202L, 1L));
-        List<ManifestFileMeta> manifestMetas =
-                table.store().manifestFileFactory().create().write(entries);
-        assertThat(manifestMetas).hasSize(1);
-
-        Optional<AssignmentPlanView> compactPlan = compactPlanView(table, manifestMetas, null);
-        Optional<AssignmentPlanView> legacyPlan = legacyPlanView(table, manifestMetas, null);
-        assertPlanViewsEqual(compactPlan, legacyPlan);
-
-        assertThat(compactPlan).isPresent();
-        AssignmentPlanView plan = compactPlan.get();
-        assertThat(plan.manifestOrdinals).containsExactly(0);
-        assertThat(plan.partitionMappings).hasSize(4);
-
-        PartitionMappingView doubleLegacyMapping = plan.partitionMappings.get(0);
-        assertThat(doubleLegacyMapping.partitionBytes).containsExactly(doubleLegacyFirst.toBytes());
-        assertThat(doubleLegacyMapping.oldStarts).containsExactly(10L, 12L);
-        assertThat(doubleLegacyMapping.oldEnds).containsExactly(10L, 12L);
-        assertThat(doubleLegacyMapping.newStarts).containsExactly(0L, 1L);
-
-        PartitionMappingView doubleScanMapping = plan.partitionMappings.get(1);
-        assertThat(doubleScanMapping.partitionBytes).containsExactly(doubleScanFirst.toBytes());
-        assertThat(doubleScanMapping.oldStarts).containsExactly(100L, 102L);
-        assertThat(doubleScanMapping.oldEnds).containsExactly(100L, 102L);
-        assertThat(doubleScanMapping.newStarts).containsExactly(2L, 3L);
-
-        PartitionMappingView floatLegacyMapping = plan.partitionMappings.get(2);
-        assertThat(floatLegacyMapping.partitionBytes).containsExactly(floatLegacyFirst.toBytes());
-        assertThat(floatLegacyMapping.oldStarts).containsExactly(200L, 202L);
-        assertThat(floatLegacyMapping.oldEnds).containsExactly(200L, 202L);
-        assertThat(floatLegacyMapping.newStarts).containsExactly(4L, 5L);
-
-        PartitionMappingView floatScanMapping = plan.partitionMappings.get(3);
-        assertThat(floatScanMapping.partitionBytes).containsExactly(floatScanFirst.toBytes());
-        assertThat(floatScanMapping.oldStarts).containsExactly(300L, 302L);
-        assertThat(floatScanMapping.oldEnds).containsExactly(300L, 302L);
-        assertThat(floatScanMapping.newStarts).containsExactly(6L, 7L);
-        assertThat(plan.totalOffset).isEqualTo(8L);
-    }
-
-    @Test
-    public void testDeleteEntryAtEndDoesNotAffectEqualPartitionOrdering() throws Exception {
-        Schema.Builder schemaBuilder = Schema.newBuilder();
-        schemaBuilder.column("float_pt", DataTypes.FLOAT());
-        schemaBuilder.column("id", DataTypes.INT());
-        schemaBuilder.partitionKeys("float_pt");
-        schemaBuilder.option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true");
-        schemaBuilder.option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true");
-        catalog.createTable(identifier(), schemaBuilder.build(), true);
-        FileStoreTable table = getTableDefault();
-
-        InternalRowSerializer partitionSerializer =
-                new InternalRowSerializer(table.schema().logicalPartitionType());
-        BinaryRow laterPartition =
-                partitionSerializer
-                        .toBinaryRow(GenericRow.of(Float.intBitsToFloat(0x7fc00001)))
-                        .copy();
-        BinaryRow earlierPartition =
-                partitionSerializer
-                        .toBinaryRow(GenericRow.of(Float.intBitsToFloat(0x7fc00002)))
-                        .copy();
-        assertThat(laterPartition.toBytes()).isNotEqualTo(earlierPartition.toBytes());
-
-        DataFileMeta deletedFile =
-                planningDataFile("deleted-0.parquet", 0L, 1, Collections.emptyList(), null, null);
-        List<ManifestEntry> entries =
-                Arrays.asList(
-                        ManifestEntry.create(FileKind.ADD, laterPartition, 0, 1, deletedFile),
-                        planningManifestEntry(earlierPartition, "earlier-live-10.parquet", 10L, 1L),
-                        planningManifestEntry(earlierPartition, "earlier-live-12.parquet", 12L, 1L),
-                        planningManifestEntry(laterPartition, "later-live-100.parquet", 100L, 1L),
-                        planningManifestEntry(laterPartition, "later-live-102.parquet", 102L, 1L),
-                        // Keep DELETE after its ADD, matching manifest compaction ordering.
-                        ManifestEntry.create(FileKind.DELETE, laterPartition, 0, 1, deletedFile));
-        ManifestFile manifestFile = table.store().manifestFileFactory().create();
-        List<ManifestFileMeta> manifestMetas = manifestFile.write(entries);
-        assertThat(manifestMetas).hasSize(1);
-        assertThat(
-                        manifestFile.read(
-                                manifestMetas.get(0).fileName(), manifestMetas.get(0).fileSize()))
-                .extracting(ManifestEntry::kind)
-                .containsExactly(
-                        FileKind.ADD,
-                        FileKind.ADD,
-                        FileKind.ADD,
-                        FileKind.ADD,
-                        FileKind.ADD,
-                        FileKind.DELETE);
-
-        Optional<AssignmentPlanView> compactPlan = compactPlanView(table, manifestMetas, null);
-        Optional<AssignmentPlanView> legacyPlan = legacyPlanView(table, manifestMetas, null);
-        assertPlanViewsEqual(compactPlan, legacyPlan);
-
-        assertThat(compactPlan).isPresent();
-        AssignmentPlanView plan = compactPlan.get();
-        assertThat(plan.partitionMappings).hasSize(2);
-        PartitionMappingView earlierMapping = plan.partitionMappings.get(0);
-        assertThat(earlierMapping.partitionBytes).containsExactly(earlierPartition.toBytes());
-        assertThat(earlierMapping.oldStarts).containsExactly(10L, 12L);
-        PartitionMappingView laterMapping = plan.partitionMappings.get(1);
-        assertThat(laterMapping.partitionBytes).containsExactly(laterPartition.toBytes());
-        assertThat(laterMapping.oldStarts).containsExactly(100L, 102L);
-        assertThat(plan.totalOffset).isEqualTo(4L);
-    }
-
-    @Test
-    public void testCompactAndLegacyPlansMatchForComplexDeleteIdentifier() throws Exception {
-        createTableDefault();
-        FileStoreTable table = getTableDefault();
-        BinaryRow partition =
-                new InternalRowSerializer(table.schema().logicalPartitionType())
-                        .toBinaryRow(GenericRow.of(BinaryString.fromString("a")))
-                        .copy();
-        DataFileMeta deletedFile =
-                DataFileMeta.forAppend(
-                                "deleted.parquet",
-                                1L,
-                                1L,
-                                SimpleStats.EMPTY_STATS,
-                                7L,
-                                9L,
-                                0L,
-                                Arrays.asList("extra-0", "extra-1"),
-                                new byte[] {1, 2, 3, 4},
-                                FileSource.APPEND,
-                                null,
-                                "/external/deleted.parquet",
-                                1L,
-                                null)
-                        .upgrade(3);
-        ManifestFile manifestFile = table.store().manifestFileFactory().create();
-        List<ManifestFileMeta> manifestMetas = new ArrayList<>();
-        manifestMetas.addAll(
-                manifestFile.write(
-                        Arrays.asList(
-                                planningManifestEntry(partition, "current-0.parquet", 0L, 1L),
-                                ManifestEntry.create(FileKind.ADD, partition, 7, 8, deletedFile),
-                                planningManifestEntry(partition, "current-2.parquet", 2L, 1L))));
-        manifestMetas.addAll(
-                manifestFile.write(
-                        Collections.singletonList(
-                                ManifestEntry.create(
-                                        FileKind.DELETE, partition, 7, 8, deletedFile))));
-
-        Optional<AssignmentPlanView> compactPlan = compactPlanView(table, manifestMetas, null);
-        Optional<AssignmentPlanView> legacyPlan = legacyPlanView(table, manifestMetas, null);
-        assertPlanViewsEqual(compactPlan, legacyPlan);
-        assertThat(compactPlan).isPresent();
-        assertThat(compactPlan.get().partitionMappings).hasSize(1);
-        PartitionMappingView mapping = compactPlan.get().partitionMappings.get(0);
-        assertThat(mapping.oldStarts).containsExactly(0L, 2L);
-        assertThat(mapping.oldEnds).containsExactly(0L, 2L);
-        assertThat(mapping.newStarts).containsExactly(0L, 1L);
-    }
-
-    @Test
-    public void testCompactAndLegacyPlansMatchForDeleteIdentifierBoundaries() throws Exception {
-        createTableDefault();
-        FileStoreTable table = getTableDefault();
-        InternalRowSerializer partitionSerializer =
-                new InternalRowSerializer(table.schema().logicalPartitionType());
-        BinaryRow partitionA =
-                partitionSerializer.toBinaryRow(GenericRow.of(BinaryString.fromString("a"))).copy();
-        BinaryRow partitionB =
-                partitionSerializer.toBinaryRow(GenericRow.of(BinaryString.fromString("b"))).copy();
-
-        List<String> extraFiles = Arrays.asList("extra-0", "extra-1");
-        byte[] embeddedIndex = {1, 2, 3, 4};
-        String externalPath = "/external/identity.parquet";
-        DataFileMeta identityFile =
-                planningDataFile(
-                        "identity.parquet", 2L, 3, extraFiles, embeddedIndex, externalPath);
-        DataFileMeta totalBucketsFile =
-                planningDataFile(
-                        "total-buckets.parquet", 6L, 3, extraFiles, embeddedIndex, externalPath);
-
-        List<ManifestEntry> entries = new ArrayList<>();
-        entries.add(planningManifestEntry(partitionA, "anchor-0.parquet", 0L, 1L));
-        entries.add(ManifestEntry.create(FileKind.ADD, partitionA, 7, 8, identityFile));
-        entries.add(planningManifestEntry(partitionA, "anchor-4.parquet", 4L, 1L));
-        entries.add(ManifestEntry.create(FileKind.ADD, partitionA, 9, 16, totalBucketsFile));
-
-        // Each DELETE differs from identityFile in exactly one Identifier field.
-        entries.add(ManifestEntry.create(FileKind.DELETE, partitionB, 7, 8, identityFile));
-        entries.add(ManifestEntry.create(FileKind.DELETE, partitionA, 6, 8, identityFile));
-        List<DataFileMeta> fileFieldNearMisses =
-                Arrays.asList(
-                        identityFile.upgrade(4),
-                        planningDataFile(
-                                "different-name.parquet",
-                                2L,
-                                3,
-                                extraFiles,
-                                embeddedIndex,
-                                externalPath),
-                        planningDataFile(
-                                "identity.parquet",
-                                2L,
-                                3,
-                                Arrays.asList("extra-1", "extra-0"),
-                                embeddedIndex,
-                                externalPath),
-                        planningDataFile(
-                                "identity.parquet",
-                                2L,
-                                3,
-                                extraFiles,
-                                new byte[] {1, 2, 3, 5},
-                                externalPath),
-                        planningDataFile(
-                                "identity.parquet",
-                                2L,
-                                3,
-                                extraFiles,
-                                embeddedIndex,
-                                "/external/different.parquet"));
-        for (DataFileMeta nearMiss : fileFieldNearMisses) {
-            entries.add(ManifestEntry.create(FileKind.DELETE, partitionA, 7, 8, nearMiss));
-        }
-
-        // totalBuckets is deliberately different but is not part of FileEntry.Identifier.
-        entries.add(ManifestEntry.create(FileKind.DELETE, partitionA, 9, 32, totalBucketsFile));
-
-        List<ManifestFileMeta> manifestMetas =
-                table.store().manifestFileFactory().create().write(entries);
-        Optional<AssignmentPlanView> compactPlan = compactPlanView(table, manifestMetas, null);
-        Optional<AssignmentPlanView> legacyPlan = legacyPlanView(table, manifestMetas, null);
-
-        assertPlanViewsEqual(compactPlan, legacyPlan);
-        assertThat(compactPlan).isPresent();
-        assertThat(compactPlan.get().partitionMappings).hasSize(1);
-        PartitionMappingView mapping = compactPlan.get().partitionMappings.get(0);
-        assertThat(mapping.oldStarts).containsExactly(0L, 2L, 4L);
-        assertThat(mapping.oldEnds).containsExactly(0L, 2L, 4L);
-        assertThat(mapping.newStarts).containsExactly(0L, 1L, 2L);
-        assertThat(compactPlan.get().totalOffset).isEqualTo(3L);
-    }
-
-    @Test
     public void testReassignRowIdsByPartition() throws Exception {
         FileStoreTable table = createTableWithInterleavedPartitions();
 
@@ -636,6 +267,395 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
         assertThat(rowIdsByPartition).containsEntry("pt=a/", Arrays.asList(5L, 6L, 7L));
         assertThat(rowIdsByPartition).containsEntry("pt=b/", Arrays.asList(8L, 9L));
         assertThat(table.snapshotManager().latestSnapshot().nextRowId()).isEqualTo(10L);
+        assertPersistedPlan(table);
+    }
+
+    @Test
+    public void testInheritedPropertiesDoNotMarkReassignment() throws Exception {
+        FileStoreTable table = createTableWithInterleavedPartitions();
+        new DataEvolutionRowIdReassigner(table).reassign();
+        Snapshot reassigned = table.snapshotManager().latestSnapshot();
+        assertThat(planFile(reassigned)).isNotNull();
+
+        compactManifests(table);
+        Snapshot compacted = table.snapshotManager().latestSnapshot();
+        assertThat(compacted.id()).isGreaterThan(reassigned.id());
+        assertThat(compacted.properties()).isEqualTo(reassigned.properties());
+        assertThat(planFile(compacted)).isNull();
+
+        try (FileStoreCommitImpl commit =
+                (FileStoreCommitImpl) table.store().newCommit("test-rollback-plan", table)) {
+            assertThat(commit.rollbackToAsLatest(reassigned)).isTrue();
+        }
+        Snapshot rolledBack = table.snapshotManager().latestSnapshot();
+        assertThat(rolledBack.properties()).isEqualTo(reassigned.properties());
+        assertThat(planFile(rolledBack)).isNull();
+        assertThat(planFile(reassigned)).isNotNull();
+        assertThat(
+                        readPlan(table.fileIO(), table.store().pathFactory(), planFile(reassigned))
+                                .snapshotId())
+                .isEqualTo(reassigned.id());
+
+        Path plan = table.store().pathFactory().toManifestFilePath(planFile(reassigned));
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMin(1).snapshotRetainMax(1).build())
+                .expire();
+        assertThat(table.snapshotManager().snapshotExists(reassigned.id())).isFalse();
+        assertThat(table.fileIO().exists(plan)).isFalse();
+        assertThat(planFile(table.snapshotManager().latestSnapshot())).isNull();
+    }
+
+    @Test
+    public void testReassignPlanCleanup() throws Exception {
+        FileStoreTable table = createTableWithInterleavedPartitions();
+        new DataEvolutionRowIdReassigner(table).reassign();
+        Snapshot reassigned = table.snapshotManager().latestSnapshot();
+        Path plan = table.store().pathFactory().toManifestFilePath(planFile(reassigned));
+        Path orphan =
+                table.store()
+                        .pathFactory()
+                        .toManifestFilePath(
+                                "snapshot-99999-00000000-0000-0000-0000-000000000000.reassign-plan");
+        table.fileIO().newOutputStream(orphan, false).close();
+
+        new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000).clean();
+        assertThat(table.fileIO().exists(plan)).isTrue();
+        assertThat(table.fileIO().exists(orphan)).isFalse();
+
+        table.createTag("reassign", reassigned.id());
+        writeOneRow(table, "c", 100);
+        assertThat(planFile(table.snapshotManager().latestSnapshot())).isNull();
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMin(1).snapshotRetainMax(1).build())
+                .expire();
+        assertThat(table.snapshotManager().snapshotExists(reassigned.id())).isFalse();
+        assertThat(table.fileIO().exists(plan)).isTrue();
+        new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000).clean();
+        assertThat(table.fileIO().exists(plan)).isTrue();
+
+        table.deleteTag("reassign");
+        assertThat(table.tagManager().tagExists("reassign")).isFalse();
+        assertThat(table.fileIO().exists(plan)).isTrue();
+        new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000).clean();
+        assertThat(table.fileIO().exists(plan)).isFalse();
+    }
+
+    @Test
+    public void testReassignPlanExpiresWithSnapshot() throws Exception {
+        FileStoreTable table = createTableWithInterleavedPartitions();
+        new DataEvolutionRowIdReassigner(table).reassign();
+        Path plan =
+                table.store()
+                        .pathFactory()
+                        .toManifestFilePath(planFile(table.snapshotManager().latestSnapshot()));
+        writeOneRow(table, "c", 100);
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMin(1).snapshotRetainMax(1).build())
+                .expire();
+        assertThat(table.fileIO().exists(plan)).isFalse();
+    }
+
+    @Test
+    public void testReassignPlansAreIndependentAcrossBranches() throws Exception {
+        FileStoreTable table = createTableWithInterleavedPartitions();
+        table.createTag("base", table.snapshotManager().latestSnapshot().id());
+        table.createBranch("other", "base");
+        FileStoreTable branch = table.switchToBranch("other");
+        assertThat(branch.store().pathFactory().manifestPath())
+                .isEqualTo(table.store().pathFactory().manifestPath());
+
+        new DataEvolutionRowIdReassigner(table).reassign("main-reassign");
+        new DataEvolutionRowIdReassigner(branch).reassign("branch-reassign");
+        Snapshot mainSnapshot = table.snapshotManager().latestSnapshot();
+        Snapshot branchSnapshot = branch.snapshotManager().latestSnapshot();
+        assertThat(mainSnapshot.id()).isEqualTo(branchSnapshot.id());
+        assertThat(planFile(mainSnapshot)).isNotEqualTo(planFile(branchSnapshot));
+        assertPersistedPlan(table);
+        assertPersistedPlan(branch);
+    }
+
+    @Test
+    public void testReassignAfterRollbackUsesNewPlanFile() throws Exception {
+        FileStoreTable table = createTableWithInterleavedPartitions();
+        long base = table.snapshotManager().latestSnapshot().id();
+        new DataEvolutionRowIdReassigner(table).reassign("before-rollback");
+        String oldPlan = planFile(table.snapshotManager().latestSnapshot());
+        table.rollbackTo(base);
+        assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(base);
+        assertThat(table.fileIO().exists(table.store().pathFactory().toManifestFilePath(oldPlan)))
+                .isTrue();
+
+        new DataEvolutionRowIdReassigner(table).reassign("after-rollback");
+        Snapshot latest = table.snapshotManager().latestSnapshot();
+        assertThat(latest.id()).isEqualTo(base + 1);
+        assertThat(planFile(latest)).isNotEqualTo(oldPlan);
+        assertPersistedPlan(table);
+    }
+
+    @Test
+    public void testLosingReassignDoesNotDeleteCommittedPlan() throws Exception {
+        FileStoreTable original = createTableWithInterleavedPartitions();
+        long targetId = original.snapshotManager().latestSnapshot().id() + 1;
+        String planPrefix = "snapshot-" + targetId + "-";
+        CountDownLatch checkedAbsent = new CountDownLatch(2);
+        Set<String> planNames = Collections.synchronizedSet(new HashSet<>());
+        LocalFileIO racingIO =
+                new LocalFileIO() {
+                    @Override
+                    public boolean exists(Path path) throws IOException {
+                        boolean result = super.exists(path);
+                        if (!result
+                                && path.getName().startsWith(planPrefix)
+                                && path.getName().endsWith(".reassign-plan")) {
+                            // Both creates observe an absent path before either opens its stream.
+                            planNames.add(path.getName());
+                            checkedAbsent.countDown();
+                            awaitReassignLatch(checkedAbsent);
+                        }
+                        return result;
+                    }
+                };
+        FileStoreTable table =
+                FileStoreTableFactory.create(racingIO, original.location(), original.schema());
+        CountDownLatch plansWritten = new CountDownLatch(2);
+        CountDownLatch releaseLoser = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<DataEvolutionRowIdReassigner.Result> winner =
+                    executor.submit(
+                            () ->
+                                    new DataEvolutionRowIdReassigner(
+                                                    table,
+                                                    null,
+                                                    () -> {
+                                                        plansWritten.countDown();
+                                                        awaitReassignLatch(plansWritten);
+                                                    })
+                                            .reassign("winner"));
+            Future<DataEvolutionRowIdReassigner.Result> loser =
+                    executor.submit(
+                            () ->
+                                    new DataEvolutionRowIdReassigner(
+                                                    table,
+                                                    null,
+                                                    () -> {
+                                                        plansWritten.countDown();
+                                                        awaitReassignLatch(releaseLoser);
+                                                    })
+                                            .reassign("loser"));
+            assertThat(winner.get(30, TimeUnit.SECONDS).reassigned).isTrue();
+            Snapshot committed = table.snapshotManager().latestSnapshot();
+            assertThat(committed.commitUser()).isEqualTo("winner");
+            releaseLoser.countDown();
+            assertThatThrownBy(() -> loser.get(30, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class)
+                    .hasStackTraceContaining("OVERWRITE snapshot");
+            assertThat(planNames).hasSize(2);
+            for (String planName : planNames) {
+                assertThat(
+                                table.fileIO()
+                                        .exists(
+                                                table.store()
+                                                        .pathFactory()
+                                                        .toManifestFilePath(planName)))
+                        .isTrue();
+            }
+            new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000).clean();
+            for (String planName : planNames) {
+                assertThat(
+                                table.fileIO()
+                                        .exists(
+                                                table.store()
+                                                        .pathFactory()
+                                                        .toManifestFilePath(planName)))
+                        .isEqualTo(planName.equals(planFile(committed)));
+            }
+            assertPersistedPlan(table);
+        } finally {
+            releaseLoser.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testCommittedPlanSurvivesFalseCommitResult() throws Exception {
+        FileStoreTable original = createTableWithInterleavedPartitions();
+        AtomicBoolean committedButReturnedFalse = new AtomicBoolean();
+        CatalogEnvironment environment =
+                new CatalogEnvironment(null, null, null, null, null, null, false, false) {
+                    @Override
+                    public SnapshotCommit snapshotCommit(
+                            SnapshotManager manager, CoreOptions options, String commitUser) {
+                        SnapshotCommit delegate = new RenamingSnapshotCommit(manager, Lock.empty());
+                        return new SnapshotCommit(Lock.empty()) {
+                            @Override
+                            protected boolean commitImpl(
+                                    @Nullable String baseUuid,
+                                    Snapshot snapshot,
+                                    String branch,
+                                    List<PartitionStatistics> statistics)
+                                    throws Exception {
+                                boolean committed =
+                                        delegate.commit(baseUuid, snapshot, branch, statistics);
+                                if (committed) {
+                                    committedButReturnedFalse.set(true);
+                                    return false;
+                                }
+                                return committed;
+                            }
+
+                            @Override
+                            protected void closeImpl() throws Exception {
+                                delegate.close();
+                            }
+                        };
+                    }
+                };
+        FileStoreTable table =
+                FileStoreTableFactory.create(
+                        original.fileIO(), original.location(), original.schema(), environment);
+        // Reuse the false-success failure model covered by FileStoreCommitTest.
+        assertThatThrownBy(() -> new DataEvolutionRowIdReassigner(table).reassign("false-result"))
+                .hasMessageContaining("OVERWRITE snapshot");
+        assertThat(committedButReturnedFalse).isTrue();
+        Snapshot committed = table.snapshotManager().latestSnapshot();
+        assertThat(committed.commitUser()).isEqualTo("false-result");
+        new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000).clean();
+        assertPersistedPlan(table);
+    }
+
+    private static void awaitReassignLatch(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(20, TimeUnit.SECONDS))
+                    .as("Concurrent reassignment barrier")
+                    .isTrue();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Test
+    public void testValidatePlanChecksumBeforeDeserialization() throws Exception {
+        FileStoreTable table = createTableWithInterleavedPartitions();
+        new DataEvolutionRowIdReassigner(table).reassign();
+        Snapshot snapshot = table.snapshotManager().latestSnapshot();
+        Path path = table.store().pathFactory().toManifestFilePath(planFile(snapshot));
+        byte[] bytes = IOUtils.readFully(table.fileIO().newInputStream(path), true);
+        // Version and the three long fields precede the partition count.
+        int partitionCountOffset = Integer.BYTES + 3 * Long.BYTES;
+        int partitionSizeOffset = partitionCountOffset + Integer.BYTES;
+        int partitionSize = ByteBuffer.wrap(bytes).getInt(partitionSizeOffset);
+        int arityOffset = partitionSizeOffset + Integer.BYTES;
+        int mappingCountOffset = arityOffset + partitionSize;
+        int[] offsets = {
+            partitionCountOffset, partitionSizeOffset, arityOffset, mappingCountOffset
+        };
+        for (int offset : offsets) {
+            for (int length : new int[] {-1, Integer.MAX_VALUE}) {
+                byte[] corrupted = bytes.clone();
+                ByteBuffer.wrap(corrupted).putInt(offset, length);
+                overwritePlan(table, path, corrupted);
+                assertThatThrownBy(
+                                () ->
+                                        readPlan(
+                                                table.fileIO(),
+                                                table.store().pathFactory(),
+                                                planFile(snapshot)))
+                        .as("Invalid length %s at offset %s", length, offset)
+                        .isInstanceOf(IOException.class)
+                        .hasMessageContaining("checksum");
+            }
+        }
+    }
+
+    @Test
+    public void testRejectInvalidReassignPlan() throws Exception {
+        FileStoreTable table = createTableWithInterleavedPartitions();
+        new DataEvolutionRowIdReassigner(table).reassign();
+        Snapshot snapshot = table.snapshotManager().latestSnapshot();
+        Path path = table.store().pathFactory().toManifestFilePath(planFile(snapshot));
+        byte[] bytes = IOUtils.readFully(table.fileIO().newInputStream(path), true);
+        byte[] corrupted = bytes.clone();
+        corrupted[corrupted.length - 1] ^= 1;
+        overwritePlan(table, path, corrupted);
+        assertThatThrownBy(
+                        () ->
+                                readPlan(
+                                        table.fileIO(),
+                                        table.store().pathFactory(),
+                                        planFile(snapshot)))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("checksum");
+
+        corrupted = bytes.clone();
+        corrupted[3] = 99;
+        CRC32 checksum = new CRC32();
+        checksum.update(corrupted, 0, corrupted.length - Long.BYTES);
+        ByteBuffer.wrap(corrupted).putLong(corrupted.length - Long.BYTES, checksum.getValue());
+        overwritePlan(table, path, corrupted);
+        assertThatThrownBy(
+                        () ->
+                                readPlan(
+                                        table.fileIO(),
+                                        table.store().pathFactory(),
+                                        planFile(snapshot)))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("version: 99");
+
+        for (int length : new int[] {0, Long.BYTES - 1, bytes.length - 1}) {
+            overwritePlan(table, path, Arrays.copyOf(bytes, length));
+            assertThatThrownBy(
+                            () ->
+                                    readPlan(
+                                            table.fileIO(),
+                                            table.store().pathFactory(),
+                                            planFile(snapshot)))
+                    .isInstanceOf(IOException.class);
+        }
+    }
+
+    private long planFileCount(FileStoreTable table) throws IOException {
+        return Arrays.stream(table.fileIO().listStatus(table.store().pathFactory().manifestPath()))
+                .filter(
+                        file ->
+                                file.getPath().getName().startsWith("snapshot-")
+                                        && file.getPath().getName().endsWith(".reassign-plan"))
+                .count();
+    }
+
+    private void overwritePlan(FileStoreTable table, Path path, byte[] bytes) throws IOException {
+        try (OutputStream out = table.fileIO().newOutputStream(path, true)) {
+            out.write(bytes);
+        }
+    }
+
+    private void assertPersistedPlan(FileStoreTable table) throws Exception {
+        Snapshot snapshot = Snapshot.fromJson(table.snapshotManager().latestSnapshot().toJson());
+        assertThat(snapshot.properties())
+                .containsEntry(REASSIGN_SNAPSHOT_ID, Long.toString(snapshot.id()))
+                .containsKey(PLAN_FILE_PROPERTY);
+        String prefix = "snapshot-" + snapshot.id() + "-";
+        String fileName = planFile(snapshot);
+        assertThat(fileName).startsWith(prefix).endsWith(".reassign-plan");
+        UUID.fromString(
+                fileName.substring(prefix.length(), fileName.length() - ".reassign-plan".length()));
+        SerializationAssignment assignment =
+                readPlan(table.fileIO(), table.store().pathFactory(), planFile(snapshot));
+        assertThat(assignment.snapshotId()).isEqualTo(snapshot.id());
+        assertThat(assignment.firstAssignedRowId())
+                .isEqualTo(table.snapshotManager().snapshot(snapshot.id() - 1).nextRowId());
+        assertThat(assignment.nextRowId()).isEqualTo(snapshot.nextRowId());
+        Map<String, ManifestEntry> previous = new HashMap<>();
+        for (ManifestEntry entry :
+                table.store().newScan().withSnapshot(snapshot.id() - 1).plan().files()) {
+            previous.put(entry.file().fileName(), entry);
+        }
+        for (ManifestEntry entry : currentEntries(table)) {
+            Range oldRange = previous.get(entry.file().fileName()).file().nonNullRowIdRange();
+            Range newRange = entry.file().nonNullRowIdRange();
+            assertThat(assignment.mapRowRange(entry.partition(), oldRange)).isEqualTo(newRange);
+        }
     }
 
     @Test
@@ -661,17 +681,11 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
                 .containsEntry("pt=a/", Collections.singletonList(0L))
                 .containsEntry("pt=z/", Collections.singletonList(2L));
 
-        Snapshot planningSnapshot = table.snapshotManager().latestSnapshot();
-        List<ManifestFileMeta> planningManifests =
-                table.store().manifestListFactory().create().readDataManifests(planningSnapshot);
-        assertPlanViewsEqual(
-                compactPlanView(table, planningManifests, null),
-                legacyPlanView(table, planningManifests, null));
-
         DataEvolutionRowIdReassigner.Result result =
                 new DataEvolutionRowIdReassigner(table)
                         .reassign("test-reassign-null-partition-row-id");
 
+        assertPersistedPlan(table);
         assertThat(result.firstAssignedRowId).isEqualTo(4L);
         assertThat(result.nextRowId).isEqualTo(6L);
         assertThat(result.fileCount).isEqualTo(2L);
@@ -721,6 +735,11 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
                 .containsEntry("pt=c/", Collections.singletonList(5L));
         assertThat(valueStatsByFile(table)).containsAllEntriesOf(valueStatsBefore);
         assertThat(table.snapshotManager().latestSnapshot().nextRowId()).isEqualTo(11L);
+        assertPersistedPlan(table);
+        assertThat(planFileCount(table)).isEqualTo(2L);
+        new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000).clean();
+        assertThat(planFileCount(table)).isEqualTo(1L);
+        assertPersistedPlan(table);
     }
 
     @Test
@@ -755,8 +774,10 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
                 .containsEntry("pt=b/", Arrays.asList(9L, 10L));
     }
 
-    @Test
-    public void testReassignAbortsForPartiallyOverlappingConcurrentAppend() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testReassignAbortsForPartiallyOverlappingConcurrentAppend(boolean compact)
+            throws Exception {
         FileStoreTable table = createTableWithInterleavedPartitions();
         Snapshot before = table.snapshotManager().latestSnapshot();
 
@@ -769,6 +790,9 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
                                                 () -> {
                                                     if (appended.compareAndSet(false, true)) {
                                                         try {
+                                                            if (compact) {
+                                                                compactManifests(table);
+                                                            }
                                                             writePartialPayload(
                                                                     table,
                                                                     "a",
@@ -785,7 +809,8 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
                 .hasMessageContaining("partially overlaps planned range");
 
         assertThat(appended).isTrue();
-        assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(before.id() + 1);
+        assertThat(table.snapshotManager().latestSnapshot().id())
+                .isEqualTo(before.id() + (compact ? 2 : 1));
     }
 
     @Test
@@ -850,11 +875,14 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
                 .containsExactly("0|a|v0", "1|b|v1", "2|a|v2", "3|b|v3", "4|a|v4");
     }
 
-    @Test
-    public void testReassignKeepsHistoricalAddDeleteEntriesConsistentAfterRetry() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"none", "data", "manifest"})
+    public void testReassignKeepsHistoricalEntriesConsistentAfterRetry(String compaction)
+            throws Exception {
         FileStoreTable table = createTableWithInterleavedPartitions();
         FileEntry.Identifier compactedFile = compactOneFile(table, "pt=a/");
         long oldFirstRowId = assertAddDeleteEntriesConsistent(table, compactedFile);
+        List<String> plannedManifestFiles = dataManifestFileNames(table);
 
         AtomicBoolean appended = new AtomicBoolean();
         new DataEvolutionRowIdReassigner(
@@ -863,6 +891,13 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
                         () -> {
                             if (appended.compareAndSet(false, true)) {
                                 try {
+                                    if (compaction.equals("data")) {
+                                        compactOneFile(table, "pt=a/");
+                                    } else if (compaction.equals("manifest")) {
+                                        compactManifests(table);
+                                        assertThat(dataManifestFileNames(table))
+                                                .doesNotContainAnyElementsOf(plannedManifestFiles);
+                                    }
                                     writeOneRow(table, "c", 100);
                                 } catch (Exception e) {
                                     throw new RuntimeException(e);
@@ -872,10 +907,126 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
                 .reassign("test-reassign-historical-add-delete");
 
         assertThat(appended).isTrue();
-        assertThat(assertAddDeleteEntriesConsistent(table, compactedFile))
-                .isNotEqualTo(oldFirstRowId);
+        if (!compaction.equals("manifest")) {
+            assertThat(assertAddDeleteEntriesConsistent(table, compactedFile))
+                    .isNotEqualTo(oldFirstRowId);
+        }
+        assertThat(rowIdsByPartition(table))
+                .containsEntry("pt=a/", Arrays.asList(6L, 7L, 8L))
+                .containsEntry("pt=b/", Arrays.asList(9L, 10L))
+                .containsEntry("pt=c/", Collections.singletonList(5L));
         assertThat(readTableRows(table))
                 .containsExactly("0|a|v0", "100|c|v100", "1|b|v1", "2|a|v2", "3|b|v3", "4|a|v4");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"a", "b"})
+    void testReassignBeforeVideoBackfillCommit(String reassignedPartition) throws Exception {
+        FileStoreTable table = createTableAndAddVideo();
+        String originalFile = currentEntriesAtRange(table, "pt=a/", 0, 0).get(0).file().fileName();
+        List<CommitMessage> pending = prepareVideo(table, 0);
+        DataEvolutionRowIdReassigner.Result result =
+                new DataEvolutionRowIdReassigner(
+                                table, partitionPredicate(table, reassignedPartition))
+                        .reassign();
+        assertThat(result.newSnapshotId).isGreaterThan(result.previousSnapshotId);
+        long afterReassign = table.latestSnapshot().get().id();
+        if (reassignedPartition.equals("a")) {
+            assertThatThrownBy(() -> commitDefault(pending))
+                    .hasMessageContaining("Row ID existence conflict");
+            assertThat(table.latestSnapshot().get().id()).isEqualTo(afterReassign);
+            assertVideoBackfillRows(table, false);
+            long newRowId =
+                    currentEntries(table).stream()
+                            .map(ManifestEntry::file)
+                            .filter(file -> file.fileName().equals(originalFile))
+                            .findFirst()
+                            .get()
+                            .nonNullFirstRowId();
+            assertThat(newRowId).isGreaterThanOrEqualTo(5);
+            commitDefault(prepareVideo(table, newRowId));
+        } else {
+            commitDefault(pending);
+        }
+        assertVideoBackfillRows(table, true);
+    }
+
+    @Test
+    void testVideoBackfillCommitsAfterReassignPlanning() throws Exception {
+        FileStoreTable table = createTableAndAddVideo();
+        List<CommitMessage> pending = prepareVideo(table, 0);
+        AtomicBoolean injected = new AtomicBoolean();
+        DataEvolutionRowIdReassigner.Result result =
+                new DataEvolutionRowIdReassigner(
+                                table,
+                                partitionPredicate(table, "a"),
+                                () -> {
+                                    if (injected.compareAndSet(false, true)) {
+                                        try {
+                                            commitDefault(pending);
+                                        } catch (Exception e) {
+                                            throw new RuntimeException(e);
+                                        }
+                                    }
+                                })
+                        .reassign();
+        assertThat(injected).isTrue();
+        assertThat(result.newSnapshotId).isGreaterThan(result.previousSnapshotId);
+        assertVideoBackfillRows(table, true);
+    }
+
+    private FileStoreTable createTableAndAddVideo() throws Exception {
+        createTableWithInterleavedPartitions();
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.addColumn("video", DataTypes.BYTES(), "__VIDEO_FRAME_FIELD"),
+                false);
+        return getTableDefault();
+    }
+
+    private List<CommitMessage> prepareVideo(FileStoreTable table, long firstRowId)
+            throws Exception {
+        long snapshot = table.latestSnapshot().get().id();
+        java.nio.file.Path source = tempPath.resolve("source.mp4");
+        java.nio.file.Files.write(source, VIDEO_PAYLOAD);
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write =
+                builder.newWrite()
+                        .withWriteType(table.rowType().project(Arrays.asList("pt", "video")))) {
+            VideoFrameDescriptor frame =
+                    new VideoFrameDescriptor(
+                            new Path(source.toUri()).toString(), 0, VIDEO_PAYLOAD.length, 7);
+            write.write(
+                    GenericRow.of(
+                            BinaryString.fromString("a"),
+                            Blob.fromDescriptor(UriReader.fromFile(LocalFileIO.create()), frame)));
+            List<CommitMessage> messages = write.prepareCommit();
+            assignFirstRowId(messages, firstRowId);
+            messages.replaceAll(
+                    message -> ((CommitMessageImpl) message).withCheckFromSnapshot(snapshot));
+            return messages;
+        }
+    }
+
+    private void assertVideoBackfillRows(FileStoreTable table, boolean backfilled)
+            throws Exception {
+        List<InternalRow> rows = read(table, Pair.of(CoreOptions.BLOB_AS_DESCRIPTOR, "true"));
+        rows.sort((a, b) -> Integer.compare(a.getInt(1), b.getInt(1)));
+        assertThat(rows).hasSize(5);
+        for (int id = 0; id < 5; id++) {
+            InternalRow row = rows.get(id);
+            assertThat(row.getInt(1)).isEqualTo(id);
+            assertThat(row.getString(2).toString()).isEqualTo("v" + id);
+            if (backfilled && id == 0) {
+                VideoFrameDescriptor descriptor =
+                        (VideoFrameDescriptor) row.getBlob(3).toDescriptor();
+                assertThat(descriptor.frameIndex()).isEqualTo(7 + id);
+                assertThat(descriptor.uri()).endsWith(".video");
+                assertThat(row.getBlob(3).toData()).isEqualTo(VIDEO_PAYLOAD);
+            } else {
+                assertThat(row.isNullAt(3)).isTrue();
+            }
+        }
     }
 
     @Test
@@ -977,6 +1128,40 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
     }
 
     @Test
+    public void testReassignUsesConfiguredRetryBudget() throws Exception {
+        FileStoreTable table = createTableWithInterleavedPartitions();
+        Map<String, String> retryOptions = new HashMap<>();
+        retryOptions.put(CoreOptions.COMMIT_MAX_RETRIES.key(), "3");
+        retryOptions.put(CoreOptions.COMMIT_MIN_RETRY_WAIT.key(), "0ms");
+        retryOptions.put(CoreOptions.COMMIT_MAX_RETRY_WAIT.key(), "0ms");
+        FileStoreTable configured = table.copy(retryOptions);
+
+        AtomicInteger beforeCommits = new AtomicInteger();
+        DataEvolutionRowIdReassigner.Result result =
+                new DataEvolutionRowIdReassigner(
+                                configured,
+                                partitionPredicate(configured, "a"),
+                                () -> {
+                                    int attempt = beforeCommits.getAndIncrement();
+                                    if (attempt < 3) {
+                                        try {
+                                            writeOneRow(
+                                                    configured, "new-" + attempt, 100 + attempt);
+                                        } catch (Exception e) {
+                                            throw new RuntimeException(e);
+                                        }
+                                    }
+                                })
+                        .reassign("test-reassign-configured-retries");
+
+        assertThat(beforeCommits).hasValue(4);
+        assertThat(result.reassigned).isTrue();
+        assertThat(result.fileCount).isEqualTo(3L);
+        assertThat(result.rowCount).isEqualTo(3L);
+        assertThat(rowIdsByPartition(configured).get("pt=a/")).containsExactly(8L, 9L, 10L);
+    }
+
+    @Test
     public void testReassignPartitionFilterAfterConcurrentAppendOutsideFilter() throws Exception {
         FileStoreTable table = createTableWithInterleavedPartitions();
         Snapshot before = table.snapshotManager().latestSnapshot();
@@ -1072,35 +1257,6 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
     }
 
     @Test
-    public void testReassignAbortsAfterConcurrentManifestCompaction() throws Exception {
-        FileStoreTable table = createTableWithInterleavedPartitions();
-        Snapshot before = table.snapshotManager().latestSnapshot();
-
-        AtomicBoolean compacted = new AtomicBoolean();
-        assertThatThrownBy(
-                        () ->
-                                new DataEvolutionRowIdReassigner(
-                                                table,
-                                                null,
-                                                () -> {
-                                                    if (compacted.compareAndSet(false, true)) {
-                                                        try {
-                                                            compactManifests(table);
-                                                        } catch (Exception e) {
-                                                            throw new RuntimeException(e);
-                                                        }
-                                                    }
-                                                })
-                                        .reassign("test-reassign-compact-conflict"))
-                .isInstanceOf(RuntimeException.class)
-                .hasMessageContaining("COMPACT snapshot");
-
-        assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(before.id() + 1);
-        assertThat(table.snapshotManager().latestSnapshot().commitKind())
-                .isEqualTo(Snapshot.CommitKind.COMPACT);
-    }
-
-    @Test
     public void testReassignContinuesAfterConcurrentAnalyze() throws Exception {
         FileStoreTable table = createTableWithInterleavedPartitions();
         Snapshot before = table.snapshotManager().latestSnapshot();
@@ -1139,13 +1295,6 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
         writeRows(table, "a", 4, 5);
 
         assertThat(table.snapshotManager().latestSnapshot().nextRowId()).isEqualTo(6L);
-
-        Snapshot planningSnapshot = table.snapshotManager().latestSnapshot();
-        List<ManifestFileMeta> planningManifests =
-                table.store().manifestListFactory().create().readDataManifests(planningSnapshot);
-        assertPlanViewsEqual(
-                compactPlanView(table, planningManifests, null),
-                legacyPlanView(table, planningManifests, null));
 
         DataEvolutionRowIdReassigner.Result result =
                 new DataEvolutionRowIdReassigner(table).reassign("test-reassign-multi-row");
@@ -1285,6 +1434,167 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
         List<String> afterManifestFiles = dataManifestFileNames(table);
         assertThat(afterManifestFiles).containsAll(unaffectedManifests);
         assertThat(afterManifestFiles).doesNotContainAnyElementsOf(affectedManifests);
+    }
+
+    @Test
+    public void testReassignRewritesDataManifestsInParallel() throws Exception {
+        FileStoreTable originalTable = createTableWithInterleavedPartitions();
+        assertThat(dataManifestFileNames(originalTable)).hasSizeGreaterThan(1);
+        FileStoreTable table =
+                originalTable.copy(
+                        Collections.singletonMap(CoreOptions.SCAN_MANIFEST_PARALLELISM.key(), "2"));
+
+        CountDownLatch twoRewritesStarted = new CountDownLatch(2);
+        CountDownLatch releaseRewrites = new CountDownLatch(1);
+        AtomicInteger startedRewriteCount = new AtomicInteger();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        Future<DataEvolutionRowIdReassigner.Result> future =
+                executor.submit(
+                        () ->
+                                new DataEvolutionRowIdReassigner(
+                                                table,
+                                                null,
+                                                () -> {},
+                                                ignored -> {
+                                                    startedRewriteCount.incrementAndGet();
+                                                    twoRewritesStarted.countDown();
+                                                    try {
+                                                        if (!releaseRewrites.await(
+                                                                30, TimeUnit.SECONDS)) {
+                                                            throw new AssertionError(
+                                                                    "Timed out waiting to release manifest rewrites.");
+                                                        }
+                                                    } catch (InterruptedException e) {
+                                                        Thread.currentThread().interrupt();
+                                                        throw new RuntimeException(e);
+                                                    }
+                                                })
+                                        .reassign("test-parallel-manifest-rewrite"));
+
+        boolean rewritesOverlapped;
+        int startedBeforeRelease;
+        try {
+            rewritesOverlapped = twoRewritesStarted.await(10, TimeUnit.SECONDS);
+            startedBeforeRelease = startedRewriteCount.get();
+        } finally {
+            releaseRewrites.countDown();
+        }
+
+        try {
+            DataEvolutionRowIdReassigner.Result result = future.get(30, TimeUnit.SECONDS);
+            assertThat(result.fileCount).isEqualTo(5L);
+            assertThat(rowIdsByPartition(table))
+                    .containsEntry("pt=a/", Arrays.asList(5L, 6L, 7L))
+                    .containsEntry("pt=b/", Arrays.asList(8L, 9L));
+        } finally {
+            executor.shutdownNow();
+        }
+        assertThat(rewritesOverlapped).isTrue();
+        assertThat(startedBeforeRelease).isEqualTo(2);
+    }
+
+    @Test
+    public void testReassignDoesNotCommitWhenParallelManifestRewriteFails() throws Exception {
+        FileStoreTable originalTable = createTableWithInterleavedPartitions();
+        FileStoreTable table =
+                originalTable.copy(
+                        Collections.singletonMap(CoreOptions.SCAN_MANIFEST_PARALLELISM.key(), "2"));
+        Snapshot before = table.snapshotManager().latestSnapshot();
+        AtomicBoolean failureInjected = new AtomicBoolean();
+
+        assertThatThrownBy(
+                        () ->
+                                new DataEvolutionRowIdReassigner(
+                                                table,
+                                                null,
+                                                () -> {},
+                                                ignored -> {
+                                                    if (failureInjected.compareAndSet(
+                                                            false, true)) {
+                                                        throw new IllegalStateException(
+                                                                "Injected manifest rewrite failure.");
+                                                    }
+                                                })
+                                        .reassign("test-failed-parallel-manifest-rewrite"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Injected manifest rewrite failure.");
+
+        assertThat(failureInjected).isTrue();
+        assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(before.id());
+        assertThat(rowIdsByPartition(table))
+                .containsEntry("pt=a/", Arrays.asList(0L, 2L, 4L))
+                .containsEntry("pt=b/", Arrays.asList(1L, 3L));
+    }
+
+    @Test
+    public void testReassignStreamsManifestRewritesWithoutPopulatingCache() throws Exception {
+        FileStoreTable originalTable = createTableWithInterleavedPartitions();
+        FileStoreTable table =
+                originalTable.copy(
+                        Collections.singletonMap(CoreOptions.SCAN_MANIFEST_PARALLELISM.key(), "2"));
+        List<String> originalManifestFiles = dataManifestFileNames(table);
+        assertThat(originalManifestFiles).hasSizeGreaterThan(1);
+        SegmentsCache<Path> manifestCache =
+                new SegmentsCache<>(1024, MemorySize.ofMebiBytes(64), Long.MAX_VALUE, null, false);
+        table.setManifestCache(manifestCache);
+
+        DataEvolutionRowIdReassigner.Result result =
+                new DataEvolutionRowIdReassigner(table)
+                        .reassign("test-streaming-manifest-rewrite-with-cache");
+
+        Set<String> currentManifestFiles = new HashSet<>(dataManifestFileNames(table));
+        List<String> replacedManifestFiles = new ArrayList<>();
+        for (String fileName : originalManifestFiles) {
+            if (!currentManifestFiles.contains(fileName)) {
+                replacedManifestFiles.add(fileName);
+                assertThat(
+                                manifestCache.getIfPresents(
+                                        table.store().pathFactory().toManifestFilePath(fileName)))
+                        .isNull();
+            }
+        }
+        assertThat(replacedManifestFiles).isNotEmpty();
+        assertThat(result.fileCount).isEqualTo(5L);
+        assertThat(rowIdsByPartition(table))
+                .containsEntry("pt=a/", Arrays.asList(5L, 6L, 7L))
+                .containsEntry("pt=b/", Arrays.asList(8L, 9L));
+    }
+
+    @Test
+    public void testReassignDoesNotCompactManifests() throws Exception {
+        testReassignSkipsManifestOptimization(false);
+    }
+
+    @Test
+    public void testReassignDoesNotSortManifests() throws Exception {
+        testReassignSkipsManifestOptimization(true);
+    }
+
+    private void testReassignSkipsManifestOptimization(boolean manifestSortEnabled)
+            throws Exception {
+        FileStoreTable table = createTableWithPartiallyOverlappedPartitions();
+        Map<String, Set<String>> partitionsByManifest = currentPartitionsByManifest(table);
+        List<String> unaffectedManifests = new ArrayList<>();
+        for (Map.Entry<String, Set<String>> entry : partitionsByManifest.entrySet()) {
+            if (!entry.getValue().contains("pt=a/")) {
+                unaffectedManifests.add(entry.getKey());
+            }
+        }
+        assertThat(unaffectedManifests).isNotEmpty();
+
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.MANIFEST_SORT_ENABLED.key(), Boolean.toString(manifestSortEnabled));
+        options.put(CoreOptions.MANIFEST_MERGE_MIN_COUNT.key(), "1");
+        options.put(CoreOptions.MANIFEST_FULL_COMPACTION_FILE_SIZE.key(), "1B");
+        FileStoreTable configured = table.copy(options);
+
+        new DataEvolutionRowIdReassigner(configured)
+                .reassign(
+                        manifestSortEnabled
+                                ? "test-reassign-with-manifest-sort"
+                                : "test-reassign-with-manifest-compaction");
+
+        assertThat(dataManifestFileNames(configured)).containsAll(unaffectedManifests);
     }
 
     @Test
@@ -1823,6 +2133,11 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
         verifyReassignOutOfOrderPartitionEntries(LARGE_ENTRY_COUNT, LARGE_MANIFEST_FILE_COUNT);
     }
 
+    public static DataEvolutionRowIdReassigner reassignerWithBeforeCommit(
+            FileStoreTable table, Runnable beforeCommit) {
+        return new DataEvolutionRowIdReassigner(table, null, beforeCommit);
+    }
+
     private FileStoreTable createTableWithInterleavedPartitions() throws Exception {
         createTableDefault();
         FileStoreTable table = getTableDefault();
@@ -1941,12 +2256,6 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
         assertThat(before.totalRecordCount()).isEqualTo(logicalRowCount(entryCount));
         ExpectedLargeManifestAssignment expectedAssignment =
                 expectedLargeManifestAssignment(table, before, entryCount);
-
-        List<ManifestFileMeta> planningManifests =
-                table.store().manifestListFactory().create().readDataManifests(before);
-        assertPlanViewsEqual(
-                compactPlanView(table, planningManifests, null),
-                legacyPlanView(table, planningManifests, null));
 
         DataEvolutionRowIdReassigner.Result result =
                 new DataEvolutionRowIdReassigner(table)
@@ -2109,47 +2418,6 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
                                     nextRowId))
                     .isTrue();
         }
-    }
-
-    private DataFileMeta planningDataFile(
-            String fileName,
-            long firstRowId,
-            int level,
-            List<String> extraFiles,
-            byte[] embeddedIndex,
-            String externalPath) {
-        return DataFileMeta.forAppend(
-                        fileName,
-                        1L,
-                        1L,
-                        SimpleStats.EMPTY_STATS,
-                        0L,
-                        0L,
-                        0L,
-                        extraFiles,
-                        embeddedIndex,
-                        FileSource.APPEND,
-                        null,
-                        externalPath,
-                        firstRowId,
-                        null)
-                .upgrade(level);
-    }
-
-    private ManifestFileMeta withoutPartitionStats(ManifestFileMeta manifestMeta) {
-        return new ManifestFileMeta(
-                manifestMeta.fileName(),
-                manifestMeta.fileSize(),
-                manifestMeta.numAddedFiles(),
-                manifestMeta.numDeletedFiles(),
-                null,
-                manifestMeta.schemaId(),
-                manifestMeta.minBucket(),
-                manifestMeta.maxBucket(),
-                manifestMeta.minLevel(),
-                manifestMeta.maxLevel(),
-                manifestMeta.minRowId(),
-                manifestMeta.maxRowId());
     }
 
     private void assertReassignedOutOfOrderPartitionEntries(
@@ -2740,7 +3008,8 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
 
     private void createBTreeIndex(FileStoreTable table) throws Exception {
         SortedGlobalIndexScanner builder =
-                new SortedGlobalIndexScanner(table, "btree").withIndexField("id");
+                new SortedGlobalIndexScanner(table, "btree")
+                        .withIndexFields(Collections.singletonList("id"));
         ScanResult<DataSplit> scanResult =
                 builder.scan()
                         .orElseThrow(
@@ -2896,6 +3165,7 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
                         latest.changelogManifestListSize(),
                         indexManifest,
                         latest.commitUser(),
+                        latest.writerVersion(),
                         latest.commitIdentifier(),
                         latest.commitKind(),
                         latest.timeMillis(),
@@ -3043,180 +3313,6 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
                             result.add(projected.getString(2).toString());
                         });
         return result;
-    }
-
-    private Optional<AssignmentPlanView> compactPlanView(
-            FileStoreTable table,
-            List<ManifestFileMeta> manifestMetas,
-            PartitionPredicate partitionPredicate)
-            throws Exception {
-        Method planAssignment =
-                DataEvolutionRowIdReassigner.class.getDeclaredMethod("planAssignment", List.class);
-        planAssignment.setAccessible(true);
-        Object result =
-                planAssignment.invoke(
-                        new DataEvolutionRowIdReassigner(table, partitionPredicate), manifestMetas);
-        return assignmentPlanView(result, manifestMetas);
-    }
-
-    private Optional<AssignmentPlanView> legacyPlanView(
-            FileStoreTable table,
-            List<ManifestFileMeta> manifestMetas,
-            PartitionPredicate partitionPredicate)
-            throws Exception {
-        Method planAssignment =
-                LegacyDataEvolutionRowIdReassigner.class.getDeclaredMethod(
-                        "planAssignment", List.class, ManifestFile.class);
-        planAssignment.setAccessible(true);
-        Object result =
-                planAssignment.invoke(
-                        new LegacyDataEvolutionRowIdReassigner(table, partitionPredicate),
-                        manifestMetas,
-                        table.store().manifestFileFactory().create());
-        return assignmentPlanView(result, manifestMetas);
-    }
-
-    private Optional<AssignmentPlanView> assignmentPlanView(
-            Object optionalResult, List<ManifestFileMeta> manifestMetas) throws Exception {
-        assertThat(optionalResult).isInstanceOf(Optional.class);
-        Optional<?> optionalPlan = (Optional<?>) optionalResult;
-        if (!optionalPlan.isPresent()) {
-            return Optional.empty();
-        }
-
-        Object assignmentPlan = optionalPlan.get();
-        @SuppressWarnings("unchecked")
-        List<ManifestFileMeta> rewrittenManifests =
-                (List<ManifestFileMeta>) fieldValue(assignmentPlan, "manifestMetasToRewrite");
-        int[] manifestOrdinals = new int[rewrittenManifests.size()];
-        for (int i = 0; i < rewrittenManifests.size(); i++) {
-            manifestOrdinals[i] = manifestOrdinal(manifestMetas, rewrittenManifests.get(i));
-        }
-
-        Object relativeMappings = fieldValue(assignmentPlan, "relativeRowIdMappings");
-        @SuppressWarnings("unchecked")
-        Map<BinaryRow, RowRangeMappingIndex> mappings =
-                (Map<BinaryRow, RowRangeMappingIndex>) fieldValue(relativeMappings, "mappings");
-        List<PartitionMappingView> partitionMappings = new ArrayList<>(mappings.size());
-        for (Map.Entry<BinaryRow, RowRangeMappingIndex> mapping : mappings.entrySet()) {
-            partitionMappings.add(
-                    new PartitionMappingView(
-                            mapping.getKey().toBytes(),
-                            longArrayField(mapping.getValue(), "oldStarts"),
-                            longArrayField(mapping.getValue(), "oldEnds"),
-                            longArrayField(mapping.getValue(), "newStarts"),
-                            (Long) fieldValue(mapping.getValue(), "newStartOffset")));
-        }
-        long totalOffset = (Long) fieldValue(relativeMappings, "totalOffset");
-        return Optional.of(
-                new AssignmentPlanView(manifestOrdinals, partitionMappings, totalOffset));
-    }
-
-    private void assertPlanViewsEqual(
-            Optional<AssignmentPlanView> compact, Optional<AssignmentPlanView> legacy) {
-        assertThat(compact.isPresent()).isEqualTo(legacy.isPresent());
-        if (!compact.isPresent()) {
-            return;
-        }
-
-        AssignmentPlanView compactPlan = compact.get();
-        AssignmentPlanView legacyPlan = legacy.get();
-        assertThat(compactPlan.manifestOrdinals).containsExactly(legacyPlan.manifestOrdinals);
-        assertThat(compactPlan.totalOffset).isEqualTo(legacyPlan.totalOffset);
-        assertThat(compactPlan.partitionMappings).hasSameSizeAs(legacyPlan.partitionMappings);
-        for (int i = 0; i < compactPlan.partitionMappings.size(); i++) {
-            PartitionMappingView compactMapping = compactPlan.partitionMappings.get(i);
-            PartitionMappingView legacyMapping = legacyPlan.partitionMappings.get(i);
-            assertThat(compactMapping.partitionBytes).containsExactly(legacyMapping.partitionBytes);
-            assertThat(compactMapping.oldStarts).containsExactly(legacyMapping.oldStarts);
-            assertThat(compactMapping.oldEnds).containsExactly(legacyMapping.oldEnds);
-            assertThat(compactMapping.newStarts).containsExactly(legacyMapping.newStarts);
-            assertThat(compactMapping.newStartOffset).isEqualTo(legacyMapping.newStartOffset);
-        }
-    }
-
-    private int[] manifestOrdinalsContaining(
-            FileStoreTable table,
-            List<ManifestFileMeta> manifestMetas,
-            FileEntry.Identifier identifier) {
-        ManifestFile manifestFile = table.store().manifestFileFactory().create();
-        List<Integer> ordinals = new ArrayList<>();
-        for (int i = 0; i < manifestMetas.size(); i++) {
-            ManifestFileMeta manifestMeta = manifestMetas.get(i);
-            for (ManifestEntry entry :
-                    manifestFile.read(manifestMeta.fileName(), manifestMeta.fileSize())) {
-                if (entry.identifier().equals(identifier)) {
-                    ordinals.add(i);
-                    break;
-                }
-            }
-        }
-        int[] result = new int[ordinals.size()];
-        for (int i = 0; i < ordinals.size(); i++) {
-            result[i] = ordinals.get(i);
-        }
-        return result;
-    }
-
-    private static int manifestOrdinal(
-            List<ManifestFileMeta> manifestMetas, ManifestFileMeta plannedManifest) {
-        for (int i = 0; i < manifestMetas.size(); i++) {
-            if (manifestMetas.get(i).fileName().equals(plannedManifest.fileName())) {
-                return i;
-            }
-        }
-        throw new AssertionError(
-                "Planned manifest is not present in the source snapshot: "
-                        + plannedManifest.fileName());
-    }
-
-    private static long[] longArrayField(Object target, String fieldName) throws Exception {
-        long[] values = (long[]) fieldValue(target, fieldName);
-        return Arrays.copyOf(values, values.length);
-    }
-
-    private static Object fieldValue(Object target, String fieldName) throws Exception {
-        Field field = target.getClass().getDeclaredField(fieldName);
-        field.setAccessible(true);
-        return field.get(target);
-    }
-
-    private static class AssignmentPlanView {
-
-        private final int[] manifestOrdinals;
-        private final List<PartitionMappingView> partitionMappings;
-        private final long totalOffset;
-
-        private AssignmentPlanView(
-                int[] manifestOrdinals,
-                List<PartitionMappingView> partitionMappings,
-                long totalOffset) {
-            this.manifestOrdinals = manifestOrdinals;
-            this.partitionMappings = partitionMappings;
-            this.totalOffset = totalOffset;
-        }
-    }
-
-    private static class PartitionMappingView {
-
-        private final byte[] partitionBytes;
-        private final long[] oldStarts;
-        private final long[] oldEnds;
-        private final long[] newStarts;
-        private final long newStartOffset;
-
-        private PartitionMappingView(
-                byte[] partitionBytes,
-                long[] oldStarts,
-                long[] oldEnds,
-                long[] newStarts,
-                long newStartOffset) {
-            this.partitionBytes = partitionBytes;
-            this.oldStarts = oldStarts;
-            this.oldEnds = oldEnds;
-            this.newStarts = newStarts;
-            this.newStartOffset = newStartOffset;
-        }
     }
 
     private static class ExpectedLargeManifestAssignment {

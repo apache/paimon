@@ -47,6 +47,7 @@ public class AppendOnlyFileStoreScan extends AbstractFileStoreScan {
     private final SimpleStatsEvolutions simpleStatsEvolutions;
 
     private final boolean fileIndexReadEnabled;
+    private final boolean fileIndexReadIgnoreUnknownType;
     private final boolean deletionVectorsEnabled;
     private final boolean dataEvolutionEnabled;
 
@@ -67,19 +68,23 @@ public class AppendOnlyFileStoreScan extends AbstractFileStoreScan {
             ManifestFile.Factory manifestFileFactory,
             Integer scanManifestParallelism,
             boolean fileIndexReadEnabled,
+            boolean fileIndexReadIgnoreUnknownType,
             boolean deletionVectorsEnabled,
-            boolean dataEvolutionEnabled) {
+            boolean dataEvolutionEnabled,
+            String tableName) {
         super(
                 manifestsReader,
                 snapshotManager,
                 schemaManager,
                 schema,
                 manifestFileFactory,
-                scanManifestParallelism);
+                scanManifestParallelism,
+                tableName);
         this.bucketSelectConverter = bucketSelectConverter;
         this.simpleStatsEvolutions =
                 new SimpleStatsEvolutions(sid -> scanTableSchema(sid).fields(), schema.id());
         this.fileIndexReadEnabled = fileIndexReadEnabled;
+        this.fileIndexReadIgnoreUnknownType = fileIndexReadIgnoreUnknownType;
         this.deletionVectorsEnabled = deletionVectorsEnabled;
         this.dataEvolutionEnabled = dataEvolutionEnabled;
     }
@@ -98,15 +103,18 @@ public class AppendOnlyFileStoreScan extends AbstractFileStoreScan {
     @Override
     public Iterator<ManifestEntry> readManifestEntries(
             List<ManifestFileMeta> manifestFiles, boolean useSequential) {
-        Iterator<ManifestEntry> result = super.readManifestEntries(manifestFiles, useSequential);
         if (limit == null
                 || limit <= 0
                 || deletionVectorsEnabled
                 || dataEvolutionEnabled
                 || inputFilter != null) {
-            return result;
+            return super.readManifestEntries(manifestFiles, useSequential);
         }
 
+        // A LIMIT scan may stop before consuming all manifest entries. Submit reads in bounded
+        // batches instead of scheduling every manifest before the first entry is consumed.
+        // Keep the normal merge path so later DELETE entries still invalidate earlier ADDs.
+        Iterator<ManifestEntry> result = super.readManifestEntries(manifestFiles, true);
         List<ManifestEntry> filtered = new ArrayList<>();
         long accumulatedRowCount = 0;
         while (result.hasNext()) {
@@ -177,7 +185,7 @@ public class AppendOnlyFileStoreScan extends AbstractFileStoreScan {
 
         try (FileIndexPredicate predicate =
                 new FileIndexPredicate(embeddedIndexBytes, dataRowType)) {
-            return predicate.evaluate(dataPredicate).remain();
+            return predicate.evaluate(dataPredicate, fileIndexReadIgnoreUnknownType).remain();
         } catch (IOException e) {
             throw new RuntimeException("Exception happens while checking predicate.", e);
         }

@@ -20,14 +20,26 @@ package org.apache.paimon.globalindex;
 
 import javax.annotation.Nullable;
 
-/** Index writer for single-column global index with relative row id (from 0 to rowCnt - 1). */
+import java.util.List;
+
+/** Single-column global index writer using row IDs relative to the indexed range. */
 public interface GlobalIndexSingleColumnWriter extends GlobalIndexWriter {
 
     /**
-     * Write the indexed key and its related relative row id to the index file.
+     * Write the indexed key and its relative row ID.
      *
      * @param key nullable index key
-     * @param relativeRowId local row id calculated by {@code rowId - rangeStart}
+     * @param relativeRowId local row ID calculated by {@code rowId - rangeStart}
      */
     void write(@Nullable Object key, long relativeRowId);
+
+    /**
+     * Finishes a writer whose normalized entries cover {@code sourceRowCount} source rows.
+     *
+     * <p>The default implementation preserves the one-entry-per-source-row contract. Writers for
+     * zero-to-many key extraction should override this method.
+     */
+    default List<ResultEntry> finish(long sourceRowCount) {
+        return finish();
+    }
 }

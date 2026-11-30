@@ -21,18 +21,20 @@ package org.apache.paimon.catalog;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.operation.Lock;
+import org.apache.paimon.options.Options;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.utils.ExceptionUtils;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.concurrent.Callable;
 
 import static org.apache.paimon.options.CatalogOptions.CASE_SENSITIVE;
@@ -120,9 +122,24 @@ public class FileSystemCatalog extends AbstractCatalog {
     @Override
     protected void dropTableImpl(Identifier identifier, List<Path> externalPaths) {
         Path path = getTableLocation(identifier);
-        uncheck(() -> fileIO.delete(path, true));
+        deleteDirectory(path);
+        // The drop cannot be retried once the table is gone, so attempt every external path.
+        RuntimeException failure = null;
         for (Path externalPath : externalPaths) {
-            uncheck(() -> fileIO.delete(externalPath, true));
+            try {
+                deleteDirectory(externalPath);
+            } catch (RuntimeException e) {
+                failure = ExceptionUtils.firstOrSuppressed(e, failure);
+            }
+        }
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    private void deleteDirectory(Path path) {
+        if (!uncheck(() -> fileIO.delete(path, true)) && uncheck(() -> fileIO.exists(path))) {
+            throw new RuntimeException(String.format("Failed to delete directory %s.", path));
         }
     }
 
@@ -139,19 +156,14 @@ public class FileSystemCatalog extends AbstractCatalog {
     }
 
     public <T> T runWithLock(Identifier identifier, Callable<T> callable) throws Exception {
-        Optional<CatalogLockFactory> lockFactory = lockFactory();
-        try (Lock lock =
-                lockFactory
-                        .map(factory -> factory.createLock(lockContext().orElse(null)))
-                        .map(l -> Lock.fromCatalog(l, identifier))
-                        .orElseGet(Lock::empty)) {
+        try (Lock lock = createLock(identifier, null, null, new Options())) {
             return lock.runWithLock(callable);
         }
     }
 
     private SchemaManager schemaManager(Identifier identifier) {
         Path path = getTableLocation(identifier);
-        return new SchemaManager(fileIO, path, identifier.getBranchNameOrDefault());
+        return new FileSystemSchemaManager(fileIO, path, identifier.getBranchNameOrDefault());
     }
 
     @Override

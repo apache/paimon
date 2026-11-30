@@ -26,6 +26,8 @@ import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.FileIOFinder;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.iceberg.IcebergOptions;
+import org.apache.paimon.options.ConfigOption;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
@@ -34,6 +36,7 @@ import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.DoubleType;
 import org.apache.paimon.types.IntType;
@@ -76,6 +79,8 @@ import java.util.stream.Stream;
 
 import static org.apache.paimon.CoreOptions.DELETION_VECTORS_ENABLED;
 import static org.apache.paimon.CoreOptions.DELETION_VECTORS_MODIFIABLE;
+import static org.apache.paimon.CoreOptions.IGNORE_DELETE;
+import static org.apache.paimon.CoreOptions.IGNORE_UPDATE_BEFORE;
 import static org.apache.paimon.utils.FailingFileIO.retryArtificialException;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -95,7 +100,7 @@ public class SchemaManagerTest {
     private final Map<String, String> options = Collections.singletonMap("key", "value");
     private final RowType rowType = RowType.of(new IntType(), new BigIntType(), new VarCharType());
     private final RowType rowTypeWithSequenceField =
-            RowType.of(new IntType(), new BigIntType(), new VarCharType(), new BigIntType());
+            RowType.of(new IntType(), new BigIntType(), new BigIntType(), new BigIntType());
     private final Schema schema =
             new Schema(rowType.getFields(), partitionKeys, primaryKeys, options, "");
 
@@ -106,7 +111,7 @@ public class SchemaManagerTest {
         FailingFileIO.reset(failingName, 100, 100);
         String root = FailingFileIO.getFailingPath(failingName, tempDir.toString());
         path = new Path(root);
-        manager = new SchemaManager(FileIOFinder.find(path), path);
+        manager = new FileSystemSchemaManager(FileIOFinder.find(path), path);
     }
 
     @AfterEach
@@ -170,6 +175,362 @@ public class SchemaManagerTest {
         Optional<TableSchema> latest = retryArtificialException(() -> manager.latest());
         assertThat(latest.isPresent()).isTrue();
         assertThat(latest.get().options()).containsEntry("new_k", "new_v");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {2, 9})
+    public void testIcebergMetadataRefusesUnsupportedTimestampPrecisions(int precision)
+            throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET.key(), "-1");
+        options.put(IcebergOptions.METADATA_ICEBERG_STORAGE.key(), "table-location");
+        Schema nanos =
+                new Schema(
+                        Arrays.asList(
+                                new DataField(0, "id", DataTypes.INT()),
+                                new DataField(1, "ts", DataTypes.TIMESTAMP(precision))),
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        options,
+                        "");
+
+        assertThatThrownBy(() -> retryArtificialException(() -> manager.createTable(nanos)))
+                .hasStackTraceContaining("precision from 3 to 6");
+    }
+
+    @Test
+    public void testIcebergMetadataRefusesUnpublishableTypes() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET.key(), "-1");
+        options.put(IcebergOptions.METADATA_ICEBERG_STORAGE.key(), "table-location");
+
+        DataType vector = DataTypes.VECTOR(4, DataTypes.FLOAT());
+        assertThatThrownBy(
+                        () ->
+                                retryArtificialException(
+                                        () ->
+                                                manager.createTable(
+                                                        unpublishableSchema(options, vector))))
+                .hasStackTraceContaining("cannot be published as Iceberg metadata");
+
+        Map<String, String> disabled = new HashMap<>(options);
+        disabled.remove(IcebergOptions.METADATA_ICEBERG_STORAGE.key());
+        assertThatCode(
+                        () ->
+                                retryArtificialException(
+                                        () ->
+                                                manager.createTable(
+                                                        unpublishableSchema(disabled, vector))))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    public void testIcebergMetadataRefusesVariantBelowFormatVersionThree() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET.key(), "-1");
+        options.put(IcebergOptions.METADATA_ICEBERG_STORAGE.key(), "table-location");
+
+        assertThatThrownBy(
+                        () ->
+                                retryArtificialException(
+                                        () ->
+                                                manager.createTable(
+                                                        unpublishableSchema(
+                                                                options, DataTypes.VARIANT()))))
+                .hasStackTraceContaining("require Iceberg format version 3");
+
+        Map<String, String> formatVersionThree = new HashMap<>(options);
+        formatVersionThree.put(IcebergOptions.FORMAT_VERSION.key(), "3");
+        assertThatCode(
+                        () ->
+                                retryArtificialException(
+                                        () ->
+                                                manager.createTable(
+                                                        unpublishableSchema(
+                                                                formatVersionThree,
+                                                                DataTypes.VARIANT()))))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    public void testIcebergMetadataRefusesVariantThroughRestCatalog() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET.key(), "-1");
+        options.put(IcebergOptions.METADATA_ICEBERG_STORAGE.key(), "rest-catalog");
+        options.put(IcebergOptions.FORMAT_VERSION.key(), "3");
+
+        assertThatThrownBy(
+                        () ->
+                                retryArtificialException(
+                                        () ->
+                                                manager.createTable(
+                                                        unpublishableSchema(
+                                                                options, DataTypes.VARIANT()))))
+                .hasStackTraceContaining(
+                        "do not support 'metadata.iceberg.storage'='rest-catalog'");
+    }
+
+    @Test
+    public void testIcebergMetadataRefusesBlobColumns() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET.key(), "-1");
+        options.put(CoreOptions.ROW_TRACKING_ENABLED.key(), "true");
+        options.put(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true");
+        options.put(IcebergOptions.METADATA_ICEBERG_STORAGE.key(), "table-location");
+
+        assertThatThrownBy(
+                        () ->
+                                retryArtificialException(
+                                        () ->
+                                                manager.createTable(
+                                                        unpublishableSchema(
+                                                                options, DataTypes.BLOB()))))
+                .hasStackTraceContaining("cannot be published as Iceberg metadata");
+    }
+
+    @Test
+    public void testEnableIcebergMetadataValidatesHistoricalUnpublishableTypes() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET.key(), "-1");
+        retryArtificialException(
+                () ->
+                        manager.createTable(
+                                unpublishableSchema(
+                                        options, DataTypes.VECTOR(4, DataTypes.FLOAT()))));
+        retryArtificialException(() -> manager.commitChanges(SchemaChange.dropColumn("payload")));
+
+        assertThatThrownBy(
+                        () ->
+                                retryArtificialException(
+                                        () ->
+                                                manager.commitChanges(
+                                                        SchemaChange.setOption(
+                                                                IcebergOptions
+                                                                        .METADATA_ICEBERG_STORAGE
+                                                                        .key(),
+                                                                "table-location"))))
+                .hasStackTraceContaining("cannot be published as Iceberg metadata");
+    }
+
+    private Schema unpublishableSchema(Map<String, String> options, DataType type) {
+        return new Schema(
+                Arrays.asList(
+                        new DataField(0, "id", DataTypes.INT()), new DataField(1, "payload", type)),
+                Collections.emptyList(),
+                Collections.emptyList(),
+                options,
+                "");
+    }
+
+    @Test
+    public void testIcebergMetadataAllowsMicrosecondTimestamps() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET.key(), "-1");
+        options.put(IcebergOptions.METADATA_ICEBERG_STORAGE.key(), "table-location");
+        Schema micros =
+                new Schema(
+                        Arrays.asList(
+                                new DataField(0, "id", DataTypes.INT()),
+                                new DataField(1, "ts", DataTypes.TIMESTAMP(6))),
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        options,
+                        "");
+
+        assertThatCode(() -> retryArtificialException(() -> manager.createTable(micros)))
+                .doesNotThrowAnyException();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {2, 9})
+    public void testEnablingIcebergMetadataRefusesUnsupportedTimestampPrecisions(int precision)
+            throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET.key(), "-1");
+        Schema nanos =
+                new Schema(
+                        Arrays.asList(
+                                new DataField(0, "id", DataTypes.INT()),
+                                new DataField(1, "ts", DataTypes.TIMESTAMP(precision))),
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        options,
+                        "");
+        retryArtificialException(() -> manager.createTable(nanos));
+
+        assertThatThrownBy(
+                        () ->
+                                retryArtificialException(
+                                        () ->
+                                                manager.commitChanges(
+                                                        SchemaChange.setOption(
+                                                                IcebergOptions
+                                                                        .METADATA_ICEBERG_STORAGE
+                                                                        .key(),
+                                                                "table-location"))))
+                .hasStackTraceContaining("precision from 3 to 6");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {4, 6, 9})
+    public void testIcebergMetadataRefusesUnsupportedTimePrecisions(int precision)
+            throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET.key(), "-1");
+        options.put(IcebergOptions.METADATA_ICEBERG_STORAGE.key(), "table-location");
+
+        assertThatThrownBy(
+                        () ->
+                                retryArtificialException(
+                                        () -> manager.createTable(timeSchema(options, precision))))
+                .hasStackTraceContaining("precision of 3 or less");
+
+        assertThatCode(
+                        () ->
+                                retryArtificialException(
+                                        () -> manager.createTable(timeSchema(options, 3))))
+                .doesNotThrowAnyException();
+    }
+
+    private Schema timeSchema(Map<String, String> options, int precision) {
+        return new Schema(
+                Arrays.asList(
+                        new DataField(0, "id", DataTypes.INT()),
+                        new DataField(1, "t", DataTypes.TIME(precision))),
+                Collections.emptyList(),
+                Collections.emptyList(),
+                options,
+                "");
+    }
+
+    @Test
+    public void testEnableIcebergMetadataValidatesHistoricalTimePrecisions() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET.key(), "-1");
+        Schema micros =
+                new Schema(
+                        Arrays.asList(
+                                new DataField(0, "id", DataTypes.INT()),
+                                new DataField(1, "t", DataTypes.TIME(6))),
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        options,
+                        "");
+
+        retryArtificialException(() -> manager.createTable(micros));
+        retryArtificialException(() -> manager.commitChanges(SchemaChange.dropColumn("t")));
+
+        assertThatThrownBy(
+                        () ->
+                                retryArtificialException(
+                                        () ->
+                                                manager.commitChanges(
+                                                        SchemaChange.setOption(
+                                                                IcebergOptions
+                                                                        .METADATA_ICEBERG_STORAGE
+                                                                        .key(),
+                                                                "table-location"))))
+                .hasStackTraceContaining("precision of 3 or less");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {2, 9})
+    public void testEnableIcebergMetadataValidatesHistoricalTimestampPrecisions(int precision)
+            throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET.key(), "-1");
+        Schema nanos =
+                new Schema(
+                        Arrays.asList(
+                                new DataField(0, "id", DataTypes.INT()),
+                                new DataField(1, "ts", DataTypes.TIMESTAMP(precision))),
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        options,
+                        "");
+
+        retryArtificialException(() -> manager.createTable(nanos));
+        retryArtificialException(() -> manager.commitChanges(SchemaChange.dropColumn("ts")));
+
+        assertThatThrownBy(
+                        () ->
+                                retryArtificialException(
+                                        () ->
+                                                manager.commitChanges(
+                                                        SchemaChange.setOption(
+                                                                IcebergOptions
+                                                                        .METADATA_ICEBERG_STORAGE
+                                                                        .key(),
+                                                                "table-location"))))
+                .hasStackTraceContaining("precision from 3 to 6");
+    }
+
+    @Test
+    public void testEnableIcebergMetadataValidatesHistoricalGeospatialSchemas() throws Exception {
+        Map<String, String> geospatialOptions = new HashMap<>();
+        geospatialOptions.put(CoreOptions.BUCKET.key(), "-1");
+        Schema geospatialSchema =
+                new Schema(
+                        Arrays.asList(
+                                new DataField(0, "id", DataTypes.INT()),
+                                new DataField(1, "geom", DataTypes.GEOMETRY())),
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        geospatialOptions,
+                        "");
+
+        retryArtificialException(() -> manager.createTable(geospatialSchema));
+        retryArtificialException(() -> manager.commitChanges(SchemaChange.dropColumn("geom")));
+
+        assertThatThrownBy(
+                        () ->
+                                retryArtificialException(
+                                        () ->
+                                                manager.commitChanges(
+                                                        SchemaChange.setOption(
+                                                                IcebergOptions
+                                                                        .METADATA_ICEBERG_STORAGE
+                                                                        .key(),
+                                                                "table-location"))))
+                .hasStackTraceContaining(
+                        "Geometry and geography columns require 'metadata.iceberg.format-version'='3'");
+
+        assertThatThrownBy(
+                        () ->
+                                retryArtificialException(
+                                        () ->
+                                                manager.commitChanges(
+                                                        Arrays.asList(
+                                                                SchemaChange.setOption(
+                                                                        IcebergOptions
+                                                                                .METADATA_ICEBERG_STORAGE
+                                                                                .key(),
+                                                                        "rest-catalog"),
+                                                                SchemaChange.setOption(
+                                                                        IcebergOptions
+                                                                                .FORMAT_VERSION
+                                                                                .key(),
+                                                                        "3")))))
+                .hasStackTraceContaining(
+                        "Geometry and geography columns do not support 'metadata.iceberg.storage'='rest-catalog'");
+
+        assertThatCode(
+                        () ->
+                                retryArtificialException(
+                                        () ->
+                                                manager.commitChanges(
+                                                        Arrays.asList(
+                                                                SchemaChange.setOption(
+                                                                        IcebergOptions
+                                                                                .METADATA_ICEBERG_STORAGE
+                                                                                .key(),
+                                                                        "table-location"),
+                                                                SchemaChange.setOption(
+                                                                        IcebergOptions
+                                                                                .FORMAT_VERSION
+                                                                                .key(),
+                                                                        "3")))))
+                .doesNotThrowAnyException();
     }
 
     @Test
@@ -279,7 +640,7 @@ public class SchemaManagerTest {
         Map<String, String> options = new HashMap<>();
         options.put(CoreOptions.BUCKET.key(), "1");
         options.put(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true");
-        options.put(CoreOptions.PK_VECTOR_INDEX_COLUMNS.key(), "embedding");
+        options.put("pk-vector.index.columns", "embedding");
         options.put("fields.embedding.pk-vector.index.type", "ivf-pq");
         Schema schema =
                 new Schema(
@@ -291,7 +652,7 @@ public class SchemaManagerTest {
                         Collections.singletonList("id"),
                         options,
                         "");
-        SchemaManager manager = new SchemaManager(LocalFileIO.create(), path);
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), path);
         manager.createTable(schema);
 
         assertThatThrownBy(
@@ -308,7 +669,7 @@ public class SchemaManagerTest {
         Map<String, String> options = new HashMap<>();
         options.put(CoreOptions.BUCKET.key(), "1");
         options.put(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true");
-        options.put(CoreOptions.PK_BTREE_INDEX_COLUMNS.key(), "name");
+        options.put(CoreOptions.GLOBAL_INDEX_BTREE_INDEX_COLUMNS.key(), "name");
         Schema schema =
                 new Schema(
                         Arrays.asList(
@@ -318,7 +679,7 @@ public class SchemaManagerTest {
                         Collections.singletonList("id"),
                         options,
                         "");
-        SchemaManager manager = new SchemaManager(LocalFileIO.create(), path);
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), path);
         manager.createTable(schema);
 
         assertThatThrownBy(
@@ -335,7 +696,7 @@ public class SchemaManagerTest {
         Map<String, String> options = new HashMap<>();
         options.put(CoreOptions.BUCKET.key(), "1");
         options.put(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true");
-        options.put(CoreOptions.PK_FULL_TEXT_INDEX_COLUMNS.key(), "content");
+        options.put(CoreOptions.GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS.key(), "content");
         Schema schema =
                 new Schema(
                         Arrays.asList(
@@ -345,7 +706,43 @@ public class SchemaManagerTest {
                         Collections.singletonList("id"),
                         options,
                         "");
-        SchemaManager manager = new SchemaManager(LocalFileIO.create(), path);
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), path);
+        manager.createTable(schema);
+
+        assertThatThrownBy(
+                        () ->
+                                manager.commitChanges(
+                                        SchemaChange.renameColumn(
+                                                new String[] {"content"}, "renamed_content")))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Cannot rename primary-key index column: [content]");
+        assertThatThrownBy(() -> manager.commitChanges(SchemaChange.dropColumn("content")))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Cannot drop primary-key index column: [content]");
+        assertThatThrownBy(
+                        () ->
+                                manager.commitChanges(
+                                        SchemaChange.updateColumnType("content", DataTypes.INT())))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Cannot update type of primary-key index column: [content]");
+    }
+
+    @Test
+    public void testRejectDestructivePrimaryKeyFMIndexColumnChanges() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET.key(), "1");
+        options.put(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true");
+        options.put(CoreOptions.GLOBAL_INDEX_FM_INDEX_COLUMNS.key(), "content");
+        Schema schema =
+                new Schema(
+                        Arrays.asList(
+                                new DataField(0, "id", DataTypes.INT().notNull()),
+                                new DataField(1, "content", DataTypes.STRING())),
+                        Collections.emptyList(),
+                        Collections.singletonList("id"),
+                        options,
+                        "");
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), path);
         manager.createTable(schema);
 
         assertThatThrownBy(
@@ -371,7 +768,7 @@ public class SchemaManagerTest {
         Map<String, String> options = new HashMap<>();
         options.put(CoreOptions.BUCKET.key(), "1");
         options.put(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true");
-        options.put(CoreOptions.PK_BITMAP_INDEX_COLUMNS.key(), "status");
+        options.put(CoreOptions.GLOBAL_INDEX_BITMAP_INDEX_COLUMNS.key(), "status");
         Schema schema =
                 new Schema(
                         Arrays.asList(
@@ -381,7 +778,7 @@ public class SchemaManagerTest {
                         Collections.singletonList("id"),
                         options,
                         "");
-        SchemaManager manager = new SchemaManager(LocalFileIO.create(), path);
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), path);
         manager.createTable(schema);
 
         assertThatThrownBy(() -> manager.commitChanges(SchemaChange.dropColumn("status")))
@@ -394,7 +791,7 @@ public class SchemaManagerTest {
         Map<String, String> options = new HashMap<>();
         options.put(CoreOptions.BUCKET.key(), "1");
         options.put(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true");
-        options.put(CoreOptions.PK_BITMAP_INDEX_COLUMNS.key(), "status");
+        options.put(CoreOptions.GLOBAL_INDEX_BITMAP_INDEX_COLUMNS.key(), "status");
         Schema schema =
                 new Schema(
                         Arrays.asList(
@@ -404,7 +801,7 @@ public class SchemaManagerTest {
                         Collections.singletonList("id"),
                         options,
                         "");
-        SchemaManager manager = new SchemaManager(LocalFileIO.create(), path);
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), path);
         manager.createTable(schema);
 
         assertThatThrownBy(
@@ -414,6 +811,36 @@ public class SchemaManagerTest {
                                                 "status", DataTypes.BIGINT())))
                 .isInstanceOf(UnsupportedOperationException.class)
                 .hasMessage("Cannot update type of primary-key index column: [status]");
+    }
+
+    @Test
+    public void testRejectChangeOfPrimaryKeyMultiValueIndexColumn() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET.key(), "1");
+        options.put(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true");
+        options.put(CoreOptions.GLOBAL_INDEX_MULTIVALUE_INDEX_COLUMNS.key(), "tags");
+        Schema schema =
+                new Schema(
+                        Arrays.asList(
+                                new DataField(0, "id", DataTypes.INT().notNull()),
+                                new DataField(1, "tags", DataTypes.ARRAY(DataTypes.STRING()))),
+                        Collections.emptyList(),
+                        Collections.singletonList("id"),
+                        options,
+                        "");
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), path);
+        manager.createTable(schema);
+
+        assertThatThrownBy(() -> manager.commitChanges(SchemaChange.dropColumn("tags")))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Cannot drop primary-key index column: [tags]");
+        assertThatThrownBy(
+                        () ->
+                                manager.commitChanges(
+                                        SchemaChange.updateColumnType(
+                                                "tags", DataTypes.ARRAY(DataTypes.BIGINT()))))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Cannot update type of primary-key index column: [tags]");
     }
 
     @Test
@@ -467,6 +894,60 @@ public class SchemaManagerTest {
         Optional<TableSchema> latest = retryArtificialException(() -> manager.latest());
         assertThat(latest.isPresent()).isTrue();
         assertThat(latest.get().options()).doesNotContainKey("fields.f3.sequence-group");
+    }
+
+    @Test
+    public void testMergeSchemaCommitConflict() throws Exception {
+        Path tableRoot = new Path(tempDir.toString(), "merge-conflict");
+        FileSystemSchemaManager otherManager =
+                new FileSystemSchemaManager(LocalFileIO.create(), tableRoot);
+        otherManager.createTable(Schema.newBuilder().column("id", DataTypes.INT()).build());
+        LocalFileIO fileIO =
+                new LocalFileIO() {
+                    @Override
+                    public boolean tryToWriteAtomic(Path schemaPath, String content)
+                            throws IOException {
+                        if (schemaPath.getName().equals("schema-1")) {
+                            try {
+                                otherManager.commitChanges(
+                                        SchemaChange.addColumn("other", DataTypes.INT()));
+                            } catch (Exception e) {
+                                throw new IOException(e);
+                            }
+                        }
+                        return super.tryToWriteAtomic(schemaPath, content);
+                    }
+                };
+        FileStoreTable table = FileStoreTableFactory.create(fileIO, tableRoot);
+        RowType incoming =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.STRING()},
+                        new String[] {"id", "requested"});
+
+        assertThatThrownBy(() -> table.store().mergeSchema(incoming, false, false, true))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessage("Failed to commit the schema.")
+                .hasRootCauseMessage(
+                        "Failed to publish the merged schema. Please retry the operation.");
+        assertThat(otherManager.latest().get().fieldNames()).containsExactly("id", "other");
+    }
+
+    @Test
+    public void testMergeSchemaCommitAndNoOp() throws Exception {
+        Path tableRoot = new Path(tempDir.toString(), "merge-no-op");
+        FileSystemSchemaManager localManager =
+                new FileSystemSchemaManager(LocalFileIO.create(), tableRoot);
+        localManager.createTable(Schema.newBuilder().column("id", DataTypes.INT()).build());
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), tableRoot);
+        RowType incoming =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.STRING()},
+                        new String[] {"id", "requested"});
+
+        assertThat(table.store().mergeSchema(incoming, false, false, true)).isTrue();
+        assertThat(localManager.latest().get().fieldNames()).containsExactly("id", "requested");
+        assertThat(table.store().mergeSchema(incoming, false, false, true)).isFalse();
+        assertThat(localManager.listAll()).hasSize(2);
     }
 
     @Test
@@ -640,7 +1121,7 @@ public class SchemaManagerTest {
                         options,
                         "append-only table with primary key");
         // use non-failing manager
-        SchemaManager manager = new SchemaManager(LocalFileIO.create(), path);
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), path);
         manager.createTable(schema);
         String schemaContent = manager.latest().get().toString();
 
@@ -660,7 +1141,7 @@ public class SchemaManagerTest {
             List<String> expectedOrder) {
         List<DataField> fields = new LinkedList<>(initialFields);
 
-        manager.applyMove(fields, moveOperation);
+        SchemaManager.applyMove(fields, moveOperation);
 
         for (int i = 0; i < expectedOrder.size(); i++) {
             assertEquals(
@@ -722,7 +1203,7 @@ public class SchemaManagerTest {
                         options,
                         "");
         Path tableRoot = new Path(tempDir.toString(), "table");
-        SchemaManager manager = new SchemaManager(LocalFileIO.create(), tableRoot);
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), tableRoot);
         manager.createTable(schema);
 
         // 'type' is rejected even without snapshots (format tables hold data but create none)
@@ -825,7 +1306,7 @@ public class SchemaManagerTest {
                         tableOptions,
                         "");
         Path tableRoot = new Path(tempDir.toString(), "table");
-        SchemaManager manager = new SchemaManager(LocalFileIO.create(), tableRoot);
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), tableRoot);
         manager.createTable(schema);
 
         FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), tableRoot);
@@ -905,7 +1386,7 @@ public class SchemaManagerTest {
                         tableOptions,
                         "");
         Path tableRoot = new Path(tempDir.toString(), "table");
-        SchemaManager manager = new SchemaManager(LocalFileIO.create(), tableRoot);
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), tableRoot);
         manager.createTable(schema);
 
         FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), tableRoot);
@@ -931,7 +1412,7 @@ public class SchemaManagerTest {
     @Test
     public void testDropPrimaryKeyOnEmptyTable() throws Exception {
         Path tableRoot = new Path(tempDir.toString(), "table");
-        SchemaManager manager = new SchemaManager(LocalFileIO.create(), tableRoot);
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), tableRoot);
         manager.createTable(schema);
 
         // drop primary keys on empty table should succeed
@@ -953,7 +1434,7 @@ public class SchemaManagerTest {
                         tableOptions,
                         "");
         Path tableRoot = new Path(tempDir.toString(), "table");
-        SchemaManager manager = new SchemaManager(LocalFileIO.create(), tableRoot);
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), tableRoot);
         manager.createTable(pkSchema);
 
         // write data to create a snapshot
@@ -994,7 +1475,7 @@ public class SchemaManagerTest {
                         Collections.emptyList(),
                         new HashMap<>(),
                         "");
-        SchemaManager manager = new SchemaManager(LocalFileIO.create(), path);
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), path);
         manager.createTable(schema);
 
         SchemaChange addColumn =
@@ -1135,7 +1616,7 @@ public class SchemaManagerTest {
                         Collections.emptyList(),
                         new HashMap<>(),
                         "");
-        SchemaManager manager = new SchemaManager(LocalFileIO.create(), path);
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), path);
         manager.createTable(schema);
 
         SchemaChange renameColumn =
@@ -1192,7 +1673,7 @@ public class SchemaManagerTest {
                         Collections.emptyList(),
                         new HashMap<>(),
                         "");
-        SchemaManager manager = new SchemaManager(LocalFileIO.create(), path);
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), path);
         manager.createTable(schema);
 
         SchemaChange updateColumnType =
@@ -1239,7 +1720,7 @@ public class SchemaManagerTest {
                         Collections.emptyList(),
                         new HashMap<>(),
                         "");
-        SchemaManager manager = new SchemaManager(LocalFileIO.create(), path);
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), path);
         manager.createTable(schema);
 
         SchemaChange addColumn =
@@ -1278,7 +1759,7 @@ public class SchemaManagerTest {
                         options,
                         "");
         Path tableRoot = new Path(tempDir.toString(), "table");
-        SchemaManager manager = new SchemaManager(LocalFileIO.create(), tableRoot);
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), tableRoot);
         manager.createTable(schema);
 
         // write table
@@ -1310,7 +1791,7 @@ public class SchemaManagerTest {
 
     @Test
     public void testRollbackSchemaSuccess() throws Exception {
-        SchemaManager manager = new SchemaManager(LocalFileIO.create(), path);
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), path);
         manager.createTable(schema);
         long firstSchemaId = manager.latest().get().id();
 
@@ -1344,7 +1825,7 @@ public class SchemaManagerTest {
                         options,
                         "");
         Path tableRoot = new Path(tempDir.toString(), "table");
-        SchemaManager manager = new SchemaManager(LocalFileIO.create(), tableRoot);
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), tableRoot);
         manager.createTable(appendOnlySchema);
         long firstSchemaId = manager.latest().get().id();
 
@@ -1394,7 +1875,7 @@ public class SchemaManagerTest {
 
     @Test
     public void testRollbackSchemaNotExist() throws Exception {
-        SchemaManager manager = new SchemaManager(LocalFileIO.create(), path);
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), path);
         manager.createTable(schema);
 
         assertThatThrownBy(
@@ -1406,5 +1887,79 @@ public class SchemaManagerTest {
                                         new TagManager(LocalFileIO.create(), path),
                                         new ChangelogManager(LocalFileIO.create(), path, null)))
                 .hasMessageContaining("Schema 999 does not exist");
+    }
+
+    private Schema schemaWithDefault(String defaultValue) {
+        return new Schema(
+                Arrays.asList(
+                        new DataField(0, "id", DataTypes.INT()),
+                        new DataField(1, "c", DataTypes.STRING(), null, defaultValue)),
+                Collections.emptyList(),
+                Collections.emptyList(),
+                Collections.singletonMap(CoreOptions.BUCKET.key(), "-1"),
+                "");
+    }
+
+    @Test
+    public void testUpdateColumnTypeRejectsADefaultValueTheNewTypeCannotRead() throws Exception {
+        retryArtificialException(() -> manager.createTable(schemaWithDefault("'abc'")));
+
+        assertThatThrownBy(
+                        () ->
+                                retryArtificialException(
+                                        () ->
+                                                manager.commitChanges(
+                                                        SchemaChange.updateColumnType(
+                                                                "c", DataTypes.INT()))))
+                .rootCause()
+                .isInstanceOf(NumberFormatException.class);
+
+        // the column is untouched, so the table is still writable
+        TableSchema after = retryArtificialException(() -> manager.latest()).get();
+        assertThat(after.fields().get(1).type()).isEqualTo(DataTypes.STRING());
+        assertThatCode(
+                        () ->
+                                FileStoreTableFactory.create(LocalFileIO.create(), path, after)
+                                        .newWrite("u"))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    public void testUpdateColumnTypeKeepsADefaultValueTheNewTypeCanRead() throws Exception {
+        retryArtificialException(() -> manager.createTable(schemaWithDefault("'123'")));
+
+        retryArtificialException(
+                () -> manager.commitChanges(SchemaChange.updateColumnType("c", DataTypes.INT())));
+
+        TableSchema after = retryArtificialException(() -> manager.latest()).get();
+        assertThat(after.fields().get(1).type()).isEqualTo(DataTypes.INT());
+        assertThat(after.fields().get(1).defaultValue()).isEqualTo("'123'");
+        assertThatCode(
+                        () ->
+                                FileStoreTableFactory.create(LocalFileIO.create(), path, after)
+                                        .newWrite("u"))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    public void testResetCannotWeakenAnOptionThatSetCannotWeaken() {
+        // Resetting an option puts it back to its default. For these three the default is the
+        // weaker value, so a reset is the same change that setting it explicitly already rejects.
+        for (ConfigOption<Boolean> option :
+                Arrays.asList(DELETION_VECTORS_ENABLED, IGNORE_DELETE, IGNORE_UPDATE_BEFORE)) {
+            Map<String, String> enabled = new HashMap<>();
+            enabled.put(option.key(), "true");
+            assertThatThrownBy(
+                            () -> SchemaManager.checkResetTableOption(enabled, option.key()),
+                            option.key())
+                    .isInstanceOf(UnsupportedOperationException.class);
+
+            // resetting an option that is already at its default changes nothing
+            Map<String, String> disabled = new HashMap<>();
+            disabled.put(option.key(), "false");
+            assertThatCode(() -> SchemaManager.checkResetTableOption(disabled, option.key()))
+                    .as("%s", option.key())
+                    .doesNotThrowAnyException();
+        }
     }
 }

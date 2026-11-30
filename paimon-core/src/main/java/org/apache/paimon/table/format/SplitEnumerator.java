@@ -44,6 +44,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.OptionalLong;
 
 import static org.apache.paimon.format.text.HadoopCompressionUtils.isCompressed;
 import static org.apache.paimon.format.text.TextLineReader.isDefaultDelimiter;
@@ -62,14 +63,12 @@ abstract class SplitEnumerator {
     protected final CoreOptions coreOptions;
     protected final long targetSplitSize;
     protected final long openFileCost;
-    protected final FormatTable.Format format;
 
     SplitEnumerator(FormatTable table, CoreOptions coreOptions) {
         this.table = table;
         this.coreOptions = coreOptions;
         this.targetSplitSize = coreOptions.splitTargetSize();
         this.openFileCost = coreOptions.splitOpenFileCost();
-        this.format = table.format();
     }
 
     static SplitEnumerator create(
@@ -89,6 +88,10 @@ abstract class SplitEnumerator {
         return enumeratePartitions(partitionFilter);
     }
 
+    ScanPlan plan(@Nullable PartitionPredicate partitionFilter) throws IOException {
+        return new ScanPlan(enumerate(partitionFilter), OptionalLong.empty());
+    }
+
     /** Enumerate splits for a partitioned table; partitions come from the concrete source. */
     abstract List<Split> enumeratePartitions(@Nullable PartitionPredicate partitionFilter)
             throws IOException;
@@ -97,6 +100,39 @@ abstract class SplitEnumerator {
             @Nullable PartitionPredicate partitionFilter);
 
     abstract List<PartitionEntry> listPartitionEntries();
+
+    List<PartitionEntry> listPartitionEntries(@Nullable PartitionPredicate partitionFilter) {
+        List<PartitionEntry> entries = listPartitionEntries();
+        if (partitionFilter == null) {
+            return entries;
+        }
+        List<PartitionEntry> filtered = new ArrayList<>();
+        for (PartitionEntry entry : entries) {
+            if (partitionFilter.test(entry.partition())) {
+                filtered.add(entry);
+            }
+        }
+        return filtered;
+    }
+
+    static final class ScanPlan {
+
+        private final List<Split> splits;
+        private final OptionalLong rowCount;
+
+        ScanPlan(List<Split> splits, OptionalLong rowCount) {
+            this.splits = splits;
+            this.rowCount = rowCount;
+        }
+
+        List<Split> splits() {
+            return splits;
+        }
+
+        OptionalLong rowCount() {
+            return rowCount;
+        }
+    }
 
     BinaryRow toPartitionRow(LinkedHashMap<String, String> partitionSpec) {
         RowType partitionType = table.partitionType();
@@ -107,12 +143,28 @@ abstract class SplitEnumerator {
 
     List<Split> createSplits(FileIO fileIO, Path path, @Nullable BinaryRow partition)
             throws IOException {
+        return createSplits(
+                fileIO,
+                path,
+                partition,
+                false,
+                FormatTablePartitionOptions.fileFormat(table.options(), null));
+    }
+
+    List<Split> createSplits(
+            FileIO fileIO,
+            Path path,
+            @Nullable BinaryRow partition,
+            boolean useCatalogContextFileIO,
+            String fileFormat)
+            throws IOException {
+        FormatTable.Format partitionFormat = FormatTable.parseFormat(fileFormat);
         List<FormatDataSplit.FileMeta> segments = new ArrayList<>();
         // The listed directory is a single partition, or the table itself when unpartitioned.
         List<FileStatus> files = FormatTableScan.listDataFiles(fileIO, path);
         files.sort(Comparator.comparing(file -> file.getPath().toString()));
         for (FileStatus file : files) {
-            segments.addAll(toSegments(file));
+            segments.addAll(toSegments(file, partitionFormat));
         }
 
         List<Split> splits = new ArrayList<>();
@@ -121,13 +173,14 @@ abstract class SplitEnumerator {
                         segments,
                         file -> Math.max(file.readSize(), openFileCost),
                         targetSplitSize)) {
-            splits.add(new FormatDataSplit(bin, partition));
+            splits.add(new FormatDataSplit(bin, partition, useCatalogContextFileIO, fileFormat));
         }
         return splits;
     }
 
-    private List<FormatDataSplit.FileMeta> toSegments(FileStatus file) {
-        if (!preferToSplitFile(file)) {
+    private List<FormatDataSplit.FileMeta> toSegments(
+            FileStatus file, FormatTable.Format fileFormat) {
+        if (!preferToSplitFile(file, fileFormat)) {
             return Collections.singletonList(
                     new FormatDataSplit.FileMeta(file.getPath(), file.getLen()));
         }
@@ -146,13 +199,13 @@ abstract class SplitEnumerator {
         return segments;
     }
 
-    private boolean preferToSplitFile(FileStatus file) {
+    private boolean preferToSplitFile(FileStatus file, FormatTable.Format fileFormat) {
         if (file.getLen() <= targetSplitSize) {
             return false;
         }
 
         Options options = coreOptions.toConfiguration();
-        switch (format) {
+        switch (fileFormat) {
             case CSV:
                 return !isCompressed(file.getPath())
                         && isDefaultDelimiter(options.get(CsvOptions.LINE_DELIMITER));

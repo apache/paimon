@@ -22,6 +22,8 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.PositionOutputStream;
+import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.IndexFileMeta;
@@ -45,14 +47,21 @@ import org.apache.paimon.utils.RowRangeIndex;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import static org.apache.paimon.utils.FileStorePathFactoryTest.createNonPartFactory;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Tests for {@link GlobalIndexBuilderUtils}. */
@@ -64,6 +73,81 @@ class GlobalIndexBuilderUtilsTest {
     private IndexPathFactory indexPathFactory;
     private CoreOptions coreOptions;
 
+    @ParameterizedTest
+    @ValueSource(strings = {"internal", "single", "multiple"})
+    void testFileLocationsWithDifferentReaderOptions(String placement) throws Exception {
+        Path root = new Path(tempDir.toUri());
+        boolean external = !placement.equals("internal");
+        List<Path> roots;
+        if (placement.equals("single")) {
+            roots = Collections.singletonList(new Path(root, "index,archive"));
+            coreOptions
+                    .toConfiguration()
+                    .set("global-index.external-path", roots.get(0).toString());
+        } else {
+            roots = Arrays.asList(new Path(root, "a"), new Path(root, "b"));
+        }
+        if (placement.equals("multiple")) {
+            coreOptions
+                    .toConfiguration()
+                    .set(
+                            CoreOptions.GLOBAL_INDEX_EXTERNAL_PATHS,
+                            roots.get(0) + "," + roots.get(1));
+        }
+        IndexPathFactory writerPaths =
+                createNonPartFactory(root, coreOptions.globalIndexExternalPaths())
+                        .globalIndexFileFactory();
+        GlobalIndexFileReadWrite writer = new GlobalIndexFileReadWrite(fileIO, writerPaths);
+        List<ResultEntry> entries = new ArrayList<>();
+        List<Path> parents = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            String file = writer.newFilePath("test");
+            assertThat(new Path(file).toUri().getScheme()).isEqualTo("file");
+            assertThat(new Path(file).getName())
+                    .startsWith("test-global-index-")
+                    .endsWith(".index");
+            try (PositionOutputStream output = writer.newOutputStream(file)) {
+                output.write(i);
+            }
+            assertThat(writer.fileSize(file)).isEqualTo(1);
+            parents.add(new Path(file).getParent());
+            entries.add(new ResultEntry(file, 1, null));
+        }
+        if (external) {
+            for (Path externalRoot : roots) {
+                assertThat(Collections.frequency(parents, externalRoot))
+                        .isEqualTo(6 / roots.size());
+            }
+        } else {
+            assertThat(parents).containsOnly(new Path(root, "index"));
+        }
+
+        List<IndexFileMeta> metas =
+                GlobalIndexBuilderUtils.toIndexFileMetas(
+                        fileIO, coreOptions, new Range(0, 5), 0, "test", entries);
+
+        // Reading committed files must not depend on the current external path configuration.
+        IndexPathFactory readerPaths =
+                createNonPartFactory(root, external ? Collections.emptyList() : roots)
+                        .globalIndexFileFactory();
+        GlobalIndexFileReadWrite reader = new GlobalIndexFileReadWrite(fileIO, readerPaths);
+        for (int i = 0; i < metas.size(); i++) {
+            IndexFileMeta meta = metas.get(i);
+            Path path = new Path(entries.get(i).filePath());
+            assertThat(meta.fileName()).isEqualTo(path.getName());
+            assertThat(meta.externalPath()).isEqualTo(external ? path.toString() : null);
+            assertThat(readerPaths.toPath(meta)).isEqualTo(path);
+            try (SeekableInputStream input =
+                    reader.getInputStream(
+                            new GlobalIndexIOMeta(
+                                    readerPaths.toPath(meta), meta.fileSize(), null))) {
+                assertThat(input.read()).isEqualTo(i);
+            }
+            fileIO.delete(readerPaths.toPath(meta), false);
+            assertThat(fileIO.exists(path)).isFalse();
+        }
+    }
+
     @BeforeEach
     void setUp() {
         fileIO = new LocalFileIO();
@@ -71,7 +155,7 @@ class GlobalIndexBuilderUtilsTest {
         indexPathFactory =
                 new IndexPathFactory() {
                     @Override
-                    public Path toPath(String fileName) {
+                    public Path newPathFromName(String fileName) {
                         return new Path(dir, fileName);
                     }
 
@@ -83,6 +167,13 @@ class GlobalIndexBuilderUtilsTest {
                     @Override
                     public boolean isExternalPath() {
                         return false;
+                    }
+
+                    @Override
+                    public Path toPath(String fileName, @Nullable String externalPath) {
+                        return externalPath == null
+                                ? newPathFromName(fileName)
+                                : new Path(externalPath);
                     }
                 };
         coreOptions = new CoreOptions(new Options().toMap());
@@ -100,14 +191,7 @@ class GlobalIndexBuilderUtilsTest {
 
         List<IndexFileMeta> metas =
                 GlobalIndexBuilderUtils.toIndexFileMetas(
-                        fileIO,
-                        indexPathFactory,
-                        coreOptions,
-                        range,
-                        fields,
-                        "test-type",
-                        entries,
-                        null);
+                        fileIO, coreOptions, range, fields, "test-type", entries, null);
 
         assertThat(metas).hasSize(1);
         assertThat(metas.get(0).globalIndexMeta().indexFieldId()).isEqualTo(1);
@@ -128,18 +212,31 @@ class GlobalIndexBuilderUtilsTest {
 
         List<IndexFileMeta> metas =
                 GlobalIndexBuilderUtils.toIndexFileMetas(
-                        fileIO,
-                        indexPathFactory,
-                        coreOptions,
-                        range,
-                        fields,
-                        "test-type",
-                        entries,
-                        null);
+                        fileIO, coreOptions, range, fields, "test-type", entries, null);
 
         assertThat(metas).hasSize(1);
         assertThat(metas.get(0).globalIndexMeta().indexFieldId()).isEqualTo(1);
         assertThat(metas.get(0).globalIndexMeta().extraFieldIds()).isNull();
+    }
+
+    @Test
+    void testRowCountPerIndexFile() throws IOException {
+        List<ResultEntry> entries =
+                Arrays.asList(
+                        new ResultEntry(
+                                indexPathFactory.newPathFromName("first").toString(), 2, null),
+                        new ResultEntry(
+                                indexPathFactory.newPathFromName("second").toString(), 1, null));
+        for (ResultEntry entry : entries) {
+            fileIO.newOutputStream(new Path(entry.filePath()), false).close();
+        }
+        List<IndexFileMeta> metas =
+                GlobalIndexBuilderUtils.toIndexFileMetas(
+                        fileIO, coreOptions, new Range(100, 102), 1, "test-type", entries);
+        assertThat(metas).extracting(IndexFileMeta::rowCount).containsExactly(2L, 1L);
+        assertThat(metas)
+                .extracting(file -> file.globalIndexMeta().rowRange())
+                .containsOnly(new Range(100, 102));
     }
 
     @Test
@@ -150,7 +247,6 @@ class GlobalIndexBuilderUtilsTest {
         List<IndexFileMeta> metas =
                 GlobalIndexBuilderUtils.toIndexFileMetas(
                         fileIO,
-                        indexPathFactory,
                         coreOptions,
                         new Range(0, 9),
                         Collections.singletonList(field),
@@ -175,14 +271,7 @@ class GlobalIndexBuilderUtilsTest {
 
         List<IndexFileMeta> metas =
                 GlobalIndexBuilderUtils.toIndexFileMetas(
-                        fileIO,
-                        indexPathFactory,
-                        coreOptions,
-                        range,
-                        fields,
-                        "test-type",
-                        entries,
-                        null);
+                        fileIO, coreOptions, range, fields, "test-type", entries, null);
 
         assertThat(metas).hasSize(1);
         assertThat(metas.get(0).globalIndexMeta().indexFieldId()).isEqualTo(1);
@@ -279,11 +368,33 @@ class GlobalIndexBuilderUtilsTest {
         assertIndexedSplitRowRanges(ranges.get(new Range(5938, 7599)), new Range(5938, 7599));
     }
 
+    @Test
+    void testShardSplitsUsesStableGlobalRowIdWindows() {
+        DataSplit split =
+                DataSplit.builder()
+                        .withPartition(BinaryRow.EMPTY_ROW)
+                        .withBucket(0)
+                        .withBucketPath("bucket-0")
+                        .withDataFiles(Collections.singletonList(createDataFileMeta(5L, 10L)))
+                        .rawConvertible(false)
+                        .build();
+        Map<Range, List<Split>> input = new LinkedHashMap<>();
+        input.put(new Range(5, 14), Collections.singletonList(split));
+
+        Map<Range, List<Split>> shards = GlobalIndexBuilderUtils.shardSplitsByRowRange(input, 6);
+
+        assertThat(shards.keySet())
+                .containsExactly(new Range(5, 5), new Range(6, 11), new Range(12, 14));
+        for (Map.Entry<Range, List<Split>> shard : shards.entrySet()) {
+            assertIndexedSplitRowRanges(shard.getValue(), shard.getKey());
+        }
+    }
+
     private List<ResultEntry> createDummyResultEntries() throws IOException {
         String fileName = "test-index-" + UUID.randomUUID();
-        Path filePath = indexPathFactory.toPath(fileName);
+        Path filePath = indexPathFactory.newPathFromName(fileName);
         fileIO.newOutputStream(filePath, false).close();
-        return Collections.singletonList(new ResultEntry(fileName, 100, null));
+        return Collections.singletonList(new ResultEntry(filePath.toString(), 100, null));
     }
 
     private ManifestEntry createEntry(Long firstRowId, long rowCount) {
@@ -308,6 +419,7 @@ class GlobalIndexBuilderUtilsTest {
                         null,
                         null,
                         firstRowId,
+                        null,
                         null);
         return ManifestEntry.create(FileKind.ADD, BinaryRow.EMPTY_ROW, 0, 1, file);
     }
@@ -339,6 +451,7 @@ class GlobalIndexBuilderUtilsTest {
                 null,
                 null,
                 firstRowId,
+                null,
                 null);
     }
 }

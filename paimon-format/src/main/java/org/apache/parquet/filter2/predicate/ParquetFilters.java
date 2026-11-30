@@ -25,6 +25,7 @@ import org.apache.paimon.format.parquet.ParquetSchemaConverter;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.FunctionVisitor;
 import org.apache.paimon.predicate.LeafPredicate;
+import org.apache.paimon.predicate.NestedFieldTransform;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BigIntType;
@@ -56,6 +57,7 @@ import org.apache.parquet.filter2.compat.FilterCompat;
 import org.apache.parquet.filter2.predicate.Operators.DoubleColumn;
 import org.apache.parquet.filter2.predicate.Operators.FloatColumn;
 import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnotation;
@@ -76,6 +78,9 @@ import java.util.Set;
 
 /** Convert {@link Predicate} to {@link FilterCompat.Filter}. */
 public class ParquetFilters {
+
+    /** Columns here are named, never indexed, so a nested field's index is left unset. */
+    private static final int UNUSED_INDEX = -1;
 
     private ParquetFilters() {}
 
@@ -135,35 +140,79 @@ public class ParquetFilters {
 
         @Override
         public FilterPredicate visitLessThan(FieldRef fieldRef, Object literal) {
+            if (isMillisInMicrosColumn(fieldRef)) {
+                Timestamp timestamp = millisLiteral(literal);
+                // the whole millisecond of a fractional literal reads below it
+                return timestamp.getNanoOfMillisecond() != 0
+                        ? new Operators.LtEq(toParquetColumn(fieldRef), lastMicroOfMilli(timestamp))
+                        : new Operators.Lt(toParquetColumn(fieldRef), firstMicroOfMilli(timestamp));
+            }
             return new Operators.Lt(toParquetColumn(fieldRef), toParquetObject(literal, fieldRef));
         }
 
         @Override
         public FilterPredicate visitGreaterOrEqual(FieldRef fieldRef, Object literal) {
+            if (isMillisInMicrosColumn(fieldRef)) {
+                return new Operators.GtEq(
+                        toParquetColumn(fieldRef), firstMicroOfMilli(millisLiteral(literal)));
+            }
             return new Operators.GtEq(
                     toParquetColumn(fieldRef), toParquetObject(literal, fieldRef));
         }
 
         @Override
         public FilterPredicate visitNotEqual(FieldRef fieldRef, Object literal) {
+            if (isMillisInMicrosColumn(fieldRef)) {
+                throw new UnsupportedOperationException();
+            }
             return new Operators.NotEq(
                     toParquetColumn(fieldRef), toParquetObject(literal, fieldRef));
         }
 
         @Override
         public FilterPredicate visitLessOrEqual(FieldRef fieldRef, Object literal) {
+            if (isMillisInMicrosColumn(fieldRef)) {
+                return new Operators.LtEq(
+                        toParquetColumn(fieldRef), lastMicroOfMilli(millisLiteral(literal)));
+            }
             return new Operators.LtEq(
                     toParquetColumn(fieldRef), toParquetObject(literal, fieldRef));
         }
 
         @Override
         public FilterPredicate visitEqual(FieldRef fieldRef, Object literal) {
+            if (isMillisInMicrosColumn(fieldRef)) {
+                Timestamp timestamp = millisLiteral(literal);
+                return FilterApi.and(
+                        new Operators.GtEq(toParquetColumn(fieldRef), firstMicroOfMilli(timestamp)),
+                        new Operators.LtEq(toParquetColumn(fieldRef), lastMicroOfMilli(timestamp)));
+            }
             return new Operators.Eq(toParquetColumn(fieldRef), toParquetObject(literal, fieldRef));
         }
 
         @Override
         public FilterPredicate visitGreaterThan(FieldRef fieldRef, Object literal) {
+            if (isMillisInMicrosColumn(fieldRef)) {
+                return new Operators.Gt(
+                        toParquetColumn(fieldRef), lastMicroOfMilli(millisLiteral(literal)));
+            }
             return new Operators.Gt(toParquetColumn(fieldRef), toParquetObject(literal, fieldRef));
+        }
+
+        /**
+         * Whether a timestamp field of precision <= 3 is stored as MICROS in this file. Such a
+         * field reads a stored value {@code v} as the millisecond {@code floor(v / 1000)}, so a
+         * literal millisecond covers the micros {@code [millis * 1000, millis * 1000 + 999]} and
+         * comparisons have to be widened to that range.
+         */
+        private boolean isMillisInMicrosColumn(FieldRef fieldRef) {
+            org.apache.paimon.types.DataType type = fieldRef.type();
+            if (!(type instanceof TimestampType || type instanceof LocalZonedTimestampType)
+                    || getTimestampPrecision(type) > 3) {
+                return false;
+            }
+            return timestampUnit(fieldRef, timestampColumn(fieldRef, fileSchema, caseSensitive))
+                    == LogicalTypeAnnotation.TimeUnit.MICROS;
         }
 
         @Override
@@ -186,7 +235,21 @@ public class ParquetFilters {
 
         @Override
         public FilterPredicate visitStartsWith(FieldRef fieldRef, Object literal) {
-            throw new UnsupportedOperationException();
+            Operators.Column<?> column = toParquetColumn(fieldRef);
+            if (!(column instanceof Operators.BinaryColumn)) {
+                throw new UnsupportedOperationException();
+            }
+
+            Binary prefix = (Binary) toParquetObject(literal, fieldRef);
+            if (prefix.length() == 0) {
+                throw new UnsupportedOperationException();
+            }
+
+            FilterPredicate lower = FilterApi.gtEq((Operators.BinaryColumn) column, prefix);
+            Binary upper = nextBinary(prefix);
+            return upper == null
+                    ? lower
+                    : FilterApi.and(lower, FilterApi.lt((Operators.BinaryColumn) column, upper));
         }
 
         @Override
@@ -200,12 +263,37 @@ public class ParquetFilters {
         }
 
         @Override
+        public FilterPredicate visitArrayContains(FieldRef fieldRef, Object literal) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public FilterPredicate visitArraysOverlap(FieldRef fieldRef, List<Object> literals) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public FilterPredicate visitArrayContainsAll(FieldRef fieldRef, List<Object> literals) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
         public FilterPredicate visitLike(FieldRef fieldRef, Object literal) {
             throw new UnsupportedOperationException();
         }
 
         @Override
         public FilterPredicate visitIn(FieldRef fieldRef, List<Object> literals) {
+            if (literals.isEmpty()) {
+                // An IN predicate builder can legitimately produce an empty (always-false) leaf,
+                // but parquet-mr's SetColumnFilterPredicate refuses an empty set outright. Leave
+                // this predicate out of the pushdown; residual evaluation upstream still applies
+                // the always-false semantics correctly.
+                throw new UnsupportedOperationException();
+            }
+            if (isMillisInMicrosColumn(fieldRef)) {
+                throw new UnsupportedOperationException();
+            }
             Operators.Column<?> column = toParquetColumn(fieldRef);
             if (column instanceof Operators.LongColumn) {
                 return FilterApi.in(
@@ -233,6 +321,14 @@ public class ParquetFilters {
 
         @Override
         public FilterPredicate visitNotIn(FieldRef fieldRef, List<Object> literals) {
+            if (literals.isEmpty()) {
+                // Same as visitIn: an empty NOT IN is a legitimate always-true leaf, but parquet-mr
+                // refuses an empty set. Leave it out of the pushdown rather than crash the read.
+                throw new UnsupportedOperationException();
+            }
+            if (isMillisInMicrosColumn(fieldRef)) {
+                throw new UnsupportedOperationException();
+            }
             Operators.Column<?> column = toParquetColumn(fieldRef);
             if (column instanceof Operators.LongColumn) {
                 return FilterApi.notIn(
@@ -258,9 +354,41 @@ public class ParquetFilters {
             throw new UnsupportedOperationException();
         }
 
+        /**
+         * A nested field carries no index into the file, only a path, so it is re-dispatched under
+         * a {@link FieldRef} naming that path. Every other transform - casts, string functions -
+         * has no column of its own to filter on and is given up here.
+         */
         @Override
         public FilterPredicate visitNonFieldLeaf(LeafPredicate predicate) {
-            throw new UnsupportedOperationException();
+            if (!(predicate.transform() instanceof NestedFieldTransform)) {
+                throw new UnsupportedOperationException();
+            }
+            NestedFieldTransform nested = (NestedFieldTransform) predicate.transform();
+            // The path reaches parquet-mr as a dot-joined string, which it splits back into
+            // components. A component that itself contains a dot does not survive that round trip:
+            // the filter would address a column the file does not hold, and a missing column reads
+            // as all-null, pruning row groups that actually match. Give up the pruning instead.
+            if (nested.fieldRef().name().indexOf('.') >= 0) {
+                throw new UnsupportedOperationException();
+            }
+            for (String component : nested.path()) {
+                if (component.indexOf('.') >= 0) {
+                    throw new UnsupportedOperationException();
+                }
+            }
+            // Even with no dot inside any component, the joined path can still equal the literal
+            // name of an unrelated top-level column (both a top-level "s.a" and a nested s -> a
+            // are valid siblings). findFileColumn resolves that joined name against the file by
+            // exact top-level match first, so it would pick that unrelated column's type - column
+            // identity itself round-trips back to the right path (parquet-mr re-splits any
+            // dot-joined name it is given), but the type mismatch fails the read outright. Give up
+            // the pushdown rather than risk it whenever the file actually has such a column.
+            if (findChild(fileSchema, nested.fieldName(), caseSensitive) != null) {
+                throw new UnsupportedOperationException();
+            }
+            FieldRef pathRef = new FieldRef(UNUSED_INDEX, nested.fieldName(), nested.outputType());
+            return predicate.function().visit(this, pathRef, predicate.literals());
         }
 
         private <T> Set<T> convertSets(List<Object> values, Class<T> kclass, FieldRef fieldRef) {
@@ -291,7 +419,7 @@ public class ParquetFilters {
                 DecimalType decimalType = (DecimalType) fieldRef.type();
                 Decimal decimal = normalizeDecimal((Decimal) value, decimalType);
                 PrimitiveType primitiveType =
-                        decimalPrimitiveType(fieldRef, fileSchema, caseSensitive);
+                        decimalColumn(fieldRef, fileSchema, caseSensitive).type;
                 switch (primitiveType.getPrimitiveTypeName()) {
                     case INT32:
                         long intValue = toUnscaledLong(decimal);
@@ -312,17 +440,17 @@ public class ParquetFilters {
 
             if (value instanceof Timestamp) {
                 Timestamp timestamp = (Timestamp) value;
-                timestampPrimitiveType(fieldRef, fileSchema, caseSensitive);
-                int precision = getTimestampPrecision(type);
-                if (precision <= 3) {
-                    // milliseconds
-                    return timestamp.getMillisecond();
-                } else if (precision <= 6) {
-                    // microseconds
-                    return timestamp.toMicros();
+                switch (timestampUnit(
+                        fieldRef, timestampColumn(fieldRef, fileSchema, caseSensitive))) {
+                    case MILLIS:
+                        return timestamp.getMillisecond();
+                    case MICROS:
+                        return getTimestampPrecision(type) <= 3
+                                ? firstMicroOfMilli(timestamp)
+                                : toMicros(timestamp);
+                    default:
+                        throw new UnsupportedOperationException();
                 }
-                // precision > 6 uses INT96, not supported
-                throw new UnsupportedOperationException();
             }
 
             // The literal has to speak whatever the file holds, not what the table declares.
@@ -403,6 +531,20 @@ public class ParquetFilters {
             throw new UnsupportedOperationException();
         }
 
+        /** Returns the smallest binary value strictly greater than all values with this prefix. */
+        @Nullable
+        private Binary nextBinary(Binary prefix) {
+            byte[] bytes = prefix.getBytes();
+            for (int i = bytes.length - 1; i >= 0; i--) {
+                int value = bytes[i] & 0xff;
+                if (value != 0xff) {
+                    bytes[i] = (byte) (value + 1);
+                    return Binary.fromConstantByteArray(bytes, 0, i + 1);
+                }
+            }
+            return null;
+        }
+
         private Decimal normalizeDecimal(Decimal decimal, DecimalType fieldType) {
             try {
                 BigDecimal normalized =
@@ -449,9 +591,10 @@ public class ParquetFilters {
         }
     }
 
-    private static PrimitiveType decimalPrimitiveType(
+    private static FileColumn decimalColumn(
             FieldRef fieldRef, MessageType fileSchema, boolean caseSensitive) {
-        PrimitiveType primitiveType = primitiveType(fieldRef, fileSchema, caseSensitive);
+        FileColumn column = fileColumn(fieldRef, fileSchema, caseSensitive);
+        PrimitiveType primitiveType = column.type;
         LogicalTypeAnnotation logicalType = primitiveType.getLogicalTypeAnnotation();
         if (!(logicalType instanceof DecimalLogicalTypeAnnotation)) {
             throw new UnsupportedOperationException();
@@ -462,19 +605,20 @@ public class ParquetFilters {
         if (decimalLogicalType.getScale() != ((DecimalType) fieldRef.type()).getScale()) {
             throw new UnsupportedOperationException();
         }
-        return primitiveType;
+        return column;
     }
 
-    private static PrimitiveType timestampPrimitiveType(
+    private static FileColumn timestampColumn(
             FieldRef fieldRef, MessageType fileSchema, boolean caseSensitive) {
-        PrimitiveType primitiveType = primitiveType(fieldRef, fileSchema, caseSensitive);
+        FileColumn column = fileColumn(fieldRef, fileSchema, caseSensitive);
+        PrimitiveType primitiveType = column.type;
         if (primitiveType.getPrimitiveTypeName() != PrimitiveType.PrimitiveTypeName.INT64) {
             throw new UnsupportedOperationException();
         }
 
         LogicalTypeAnnotation logicalType = primitiveType.getLogicalTypeAnnotation();
         if (logicalType == null) {
-            return primitiveType;
+            return column;
         }
         if (!(logicalType instanceof TimestampLogicalTypeAnnotation)) {
             throw new UnsupportedOperationException();
@@ -482,44 +626,185 @@ public class ParquetFilters {
 
         TimestampLogicalTypeAnnotation timestampType = (TimestampLogicalTypeAnnotation) logicalType;
         int precision = getTimestampPrecision(fieldRef.type());
-        LogicalTypeAnnotation.TimeUnit expectedUnit =
-                precision <= 3
-                        ? LogicalTypeAnnotation.TimeUnit.MILLIS
-                        : LogicalTypeAnnotation.TimeUnit.MICROS;
         boolean expectedAdjustedToUtc = fieldRef.type() instanceof LocalZonedTimestampType;
-        if (timestampType.getUnit() != expectedUnit
-                || timestampType.isAdjustedToUTC() != expectedAdjustedToUtc) {
+        // a file unit coarser than the precision would truncate the literal
+        boolean unitHoldsPrecision =
+                timestampType.getUnit() == LogicalTypeAnnotation.TimeUnit.MICROS
+                        ? precision <= 6
+                        : timestampType.getUnit() == LogicalTypeAnnotation.TimeUnit.MILLIS
+                                && precision <= 3;
+        if (!unitHoldsPrecision || timestampType.isAdjustedToUTC() != expectedAdjustedToUtc) {
             throw new UnsupportedOperationException();
         }
-        return primitiveType;
+        return column;
     }
 
-    private static PrimitiveType primitiveType(
+    /** A null literal matches no row, and parquet-mr rejects it in an ordering comparison. */
+    private static Timestamp millisLiteral(Object literal) {
+        if (literal == null) {
+            throw new UnsupportedOperationException();
+        }
+        return (Timestamp) literal;
+    }
+
+    private static long firstMicroOfMilli(Timestamp timestamp) {
+        try {
+            return Math.multiplyExact(timestamp.getMillisecond(), 1000L);
+        } catch (ArithmeticException e) {
+            // a literal outside the range of the file's values cannot be pushed down
+            throw new UnsupportedOperationException(e);
+        }
+    }
+
+    private static long lastMicroOfMilli(Timestamp timestamp) {
+        try {
+            return Math.addExact(firstMicroOfMilli(timestamp), 999L);
+        } catch (ArithmeticException e) {
+            throw new UnsupportedOperationException(e);
+        }
+    }
+
+    private static long toMicros(Timestamp timestamp) {
+        try {
+            return Math.addExact(
+                    Math.multiplyExact(timestamp.getMillisecond(), 1000L),
+                    timestamp.getNanoOfMillisecond() / 1000);
+        } catch (ArithmeticException e) {
+            throw new UnsupportedOperationException(e);
+        }
+    }
+
+    /** The unit of the INT64 values in the file, which literals have to be converted to. */
+    private static LogicalTypeAnnotation.TimeUnit timestampUnit(
+            FieldRef fieldRef, FileColumn column) {
+        LogicalTypeAnnotation logicalType = column.type.getLogicalTypeAnnotation();
+        if (logicalType instanceof TimestampLogicalTypeAnnotation) {
+            return ((TimestampLogicalTypeAnnotation) logicalType).getUnit();
+        }
+        int precision = getTimestampPrecision(fieldRef.type());
+        if (precision <= 3) {
+            return LogicalTypeAnnotation.TimeUnit.MILLIS;
+        } else if (precision <= 6) {
+            return LogicalTypeAnnotation.TimeUnit.MICROS;
+        }
+        // precision > 6 uses INT96, not supported
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * The column the file holds for {@code fieldRef}, with the file's own spelling of the path.
+     * Callers that build a parquet column must use {@link FileColumn#path}: a {@link PrimitiveType}
+     * only knows its own leaf name, so rebuilding the column from it drops the enclosing path and
+     * addresses a column the file does not have.
+     */
+    private static FileColumn fileColumn(
             FieldRef fieldRef, MessageType fileSchema, boolean caseSensitive) {
-        PrimitiveType matched = findPrimitiveType(fieldRef, fileSchema, caseSensitive);
+        FileColumn matched = findFileColumn(fieldRef, fileSchema, caseSensitive);
         if (matched == null) {
             throw new UnsupportedOperationException();
         }
         return matched;
     }
 
+    /** A column the file actually holds: its own spelling of the path, and its physical type. */
+    private static class FileColumn {
+
+        private final String path;
+        private final PrimitiveType type;
+
+        private FileColumn(String path, PrimitiveType type) {
+            this.path = path;
+            this.type = type;
+        }
+    }
+
     /**
      * The file's column for {@code fieldRef}, or null when the file has no such column. A column
      * that exists but is not primitive cannot carry a predicate at all, so it is rejected outright.
+     *
+     * <p>A {@code fieldRef} synthesized from a {@link NestedFieldTransform} (its index left at
+     * {@link #UNUSED_INDEX}) names a nested field with dots ({@code addr.city}), resolved by
+     * descending the file's groups. A top-level column matching the whole name wins over that walk,
+     * keeping flat columns spelled with dots resolving as they always did. parquet-mr identifies
+     * columns by dot-joined path too, so it cannot tell the two apart either way.
+     *
+     * <p>An ordinary {@code fieldRef} - one naming an actual top-level field, index not {@link
+     * #UNUSED_INDEX} - never resolves through that walk: a Format Table's declared schema need not
+     * match what a given file holds, so a dotted top-level name with no exact match is a genuinely
+     * missing column, not license to reinterpret it as a path into an unrelated group. But the walk
+     * still runs as a collision check: whatever name is ultimately handed to {@code FilterApi} gets
+     * re-split by parquet-mr the same way, so if the walk would find a real column there, using the
+     * joined name is not safe either - the pushdown is refused outright rather than risking it.
      */
     @Nullable
-    private static PrimitiveType findPrimitiveType(
+    private static FileColumn findFileColumn(
             FieldRef fieldRef, MessageType fileSchema, boolean caseSensitive) {
-        // Paimon predicates currently reference top-level fields only. Nested field
-        // predicates are rejected before reaching the format reader.
-        for (Type field : fileSchema.getFields()) {
+        Type matched = findChild(fileSchema, fieldRef.name(), caseSensitive);
+        if (matched != null) {
+            return toFileColumn(matched.getName(), matched);
+        }
+
+        String[] parts = fieldRef.name().split("\\.");
+        if (parts.length < 2) {
+            return null;
+        }
+
+        FileColumn walked = walkGroups(fileSchema, parts, caseSensitive);
+        if (fieldRef.index() == UNUSED_INDEX) {
+            return walked;
+        }
+        if (walked != null) {
+            throw new UnsupportedOperationException();
+        }
+        return null;
+    }
+
+    /** Descends {@code fileSchema} through {@code parts}, or null if any segment is missing. */
+    @Nullable
+    private static FileColumn walkGroups(
+            MessageType fileSchema, String[] parts, boolean caseSensitive) {
+        StringBuilder resolved = new StringBuilder();
+        GroupType parent = fileSchema;
+        for (int i = 0; i < parts.length; i++) {
+            Type child = findChild(parent, parts[i], caseSensitive);
+            if (child == null) {
+                return null;
+            }
+            if (child.getRepetition() == Type.Repetition.REPEATED) {
+                // A column under repetition has no one value per row, and parquet-mr refuses a
+                // predicate on it outright.
+                throw new UnsupportedOperationException();
+            }
+            if (i > 0) {
+                resolved.append('.');
+            }
+            resolved.append(child.getName());
+
+            if (i == parts.length - 1) {
+                return toFileColumn(resolved.toString(), child);
+            }
+            if (child.isPrimitive()) {
+                return null;
+            }
+            parent = child.asGroupType();
+        }
+        return null;
+    }
+
+    private static FileColumn toFileColumn(String path, Type field) {
+        if (!field.isPrimitive()) {
+            throw new UnsupportedOperationException();
+        }
+        return new FileColumn(path, field.asPrimitiveType());
+    }
+
+    @Nullable
+    private static Type findChild(GroupType parent, String name, boolean caseSensitive) {
+        for (Type field : parent.getFields()) {
             if (caseSensitive
-                    ? field.getName().equals(fieldRef.name())
-                    : field.getName().equalsIgnoreCase(fieldRef.name())) {
-                if (!field.isPrimitive()) {
-                    throw new UnsupportedOperationException();
-                }
-                return field.asPrimitiveType();
+                    ? field.getName().equals(name)
+                    : field.getName().equalsIgnoreCase(name)) {
+                return field;
             }
         }
         return null;
@@ -542,10 +827,11 @@ public class ParquetFilters {
     private static PushdownTarget pushdownTarget(
             FieldRef fieldRef, MessageType fileSchema, boolean caseSensitive) {
         PrimitiveType.PrimitiveTypeName[] acceptable = acceptableTypes(fieldRef.type());
-        PrimitiveType fileType = findPrimitiveType(fieldRef, fileSchema, caseSensitive);
-        if (fileType == null) {
+        FileColumn fileColumn = findFileColumn(fieldRef, fileSchema, caseSensitive);
+        if (fileColumn == null) {
             return new PushdownTarget(fieldRef.name(), acceptable[0]);
         }
+        PrimitiveType fileType = fileColumn.type;
 
         validateBigIntCompatibility(fieldRef, fileType);
 
@@ -559,7 +845,7 @@ public class ParquetFilters {
 
         for (PrimitiveType.PrimitiveTypeName candidate : acceptable) {
             if (fileType.getPrimitiveTypeName() == candidate) {
-                return new PushdownTarget(fileType.getName(), candidate);
+                return new PushdownTarget(fileColumn.path, candidate);
             }
         }
         throw new UnsupportedOperationException();
@@ -785,15 +1071,16 @@ public class ParquetFilters {
 
         @Override
         public Operators.Column<?> visit(DecimalType decimalType) {
-            PrimitiveType primitiveType = decimalPrimitiveType(fieldRef, fileSchema, caseSensitive);
+            FileColumn column = decimalColumn(fieldRef, fileSchema, caseSensitive);
+            PrimitiveType primitiveType = column.type;
             switch (primitiveType.getPrimitiveTypeName()) {
                 case INT32:
-                    return FilterApi.intColumn(primitiveType.getName());
+                    return FilterApi.intColumn(column.path);
                 case INT64:
-                    return FilterApi.longColumn(primitiveType.getName());
+                    return FilterApi.longColumn(column.path);
                 case BINARY:
                 case FIXED_LEN_BYTE_ARRAY:
-                    return FilterApi.binaryColumn(primitiveType.getName());
+                    return FilterApi.binaryColumn(column.path);
                 default:
                     throw new UnsupportedOperationException();
             }
@@ -804,7 +1091,7 @@ public class ParquetFilters {
             int precision = timestampType.getPrecision();
             if (precision <= 6) {
                 return FilterApi.longColumn(
-                        timestampPrimitiveType(fieldRef, fileSchema, caseSensitive).getName());
+                        timestampColumn(fieldRef, fileSchema, caseSensitive).path);
             }
             // precision > 6 uses INT96, not supported for filter pushdown
             throw new UnsupportedOperationException();
@@ -815,7 +1102,7 @@ public class ParquetFilters {
             int precision = localZonedTimestampType.getPrecision();
             if (precision <= 6) {
                 return FilterApi.longColumn(
-                        timestampPrimitiveType(fieldRef, fileSchema, caseSensitive).getName());
+                        timestampColumn(fieldRef, fileSchema, caseSensitive).path);
             }
             // precision > 6 uses INT96, not supported for filter pushdown
             throw new UnsupportedOperationException();

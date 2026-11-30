@@ -41,6 +41,7 @@ import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.PredicateReplaceVisitor;
+import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.table.DataTable;
@@ -349,6 +350,12 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
             return null;
         }
 
+        @Override
+        @Nullable
+        public Snapshot specifiedSnapshot() {
+            return wrapped.specifiedSnapshot();
+        }
+
         public SnapshotReader withSnapshot(long snapshotId) {
             wrapped.withSnapshot(snapshotId);
             return this;
@@ -514,7 +521,7 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
         }
 
         @Override
-        public SnapshotReader withLimit(int limit) {
+        public SnapshotReader withLimit(long limit) {
             wrapped.withLimit(limit);
             return this;
         }
@@ -581,7 +588,7 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
         }
 
         @Override
-        public InnerTableScan withLimit(int limit) {
+        public InnerTableScan withLimit(long limit) {
             batchScan.withLimit(limit);
             return this;
         }
@@ -633,6 +640,11 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
         }
 
         @Override
+        public List<BinaryRow> topNPartitions(int num, int partitionFieldCount) {
+            return batchScan.topNPartitions(num, partitionFieldCount);
+        }
+
+        @Override
         public DataTableScan withShard(int indexOfThisSubtask, int numberOfParallelSubtasks) {
             batchScan.withShard(indexOfThisSubtask, numberOfParallelSubtasks);
             return this;
@@ -651,6 +663,11 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
         public StreamDataTableScan withFilter(Predicate predicate) {
             convert(predicate).ifPresent(streamScan::withFilter);
             return this;
+        }
+
+        @Override
+        public boolean readRetainedChangelog() {
+            return streamScan.readRetainedChangelog();
         }
 
         @Override
@@ -782,6 +799,13 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
         @Override
         public TableRead withIOManager(IOManager ioManager) {
             this.dataRead.withIOManager(ioManager);
+            return this;
+        }
+
+        @Override
+        public InnerTableRead withReadBatchSizer(ReadBatchSizer sizer) {
+            // System-table wrappers must preserve memory control on the physical data read.
+            dataRead.withReadBatchSizer(sizer);
             return this;
         }
 

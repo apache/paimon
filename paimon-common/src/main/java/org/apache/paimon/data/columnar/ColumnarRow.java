@@ -32,6 +32,7 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.types.RowKind;
 
 import java.io.Serializable;
+import java.nio.ByteBuffer;
 
 /**
  * Columnar row to support access to vector column data. It is a row view in {@link
@@ -149,6 +150,15 @@ public final class ColumnarRow implements InternalRow, DataSetters, Serializable
         return vectorizedColumnBatch.getBinary(rowId, pos);
     }
 
+    /** Returns a view of the binary value without copying its column-vector bytes. */
+    public ByteBuffer getBinaryBuffer(int pos) {
+        return vectorizedColumnBatch.getByteBuffer(rowId, pos);
+    }
+
+    BytesColumnVector.Bytes getByteArray(int pos) {
+        return vectorizedColumnBatch.getByteArray(rowId, pos);
+    }
+
     @Override
     public Variant getVariant(int pos) {
         return vectorizedColumnBatch.getVariant(rowId, pos);
@@ -247,6 +257,11 @@ public final class ColumnarRow implements InternalRow, DataSetters, Serializable
     public int hashCode() {
         throw new UnsupportedOperationException(
                 "ColumnarRowData do not support hashCode, please hash fields one by one!");
+    }
+
+    @Override
+    public String toString() {
+        return getClass().getName() + "@" + Integer.toHexString(super.hashCode());
     }
 
     public ColumnarRow copy(ColumnVector[] vectors) {

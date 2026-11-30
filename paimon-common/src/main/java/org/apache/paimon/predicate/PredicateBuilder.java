@@ -22,8 +22,10 @@ import org.apache.paimon.annotation.Public;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Pair;
@@ -68,6 +70,10 @@ public class PredicateBuilder {
     public PredicateBuilder(RowType rowType) {
         this.rowType = rowType;
         this.fieldNames = rowType.getFieldNames();
+    }
+
+    public RowType rowType() {
+        return rowType;
     }
 
     public int indexOf(String field) {
@@ -166,8 +172,50 @@ public class PredicateBuilder {
         return leaf(Contains.INSTANCE, idx, patternLiteral);
     }
 
+    /** Tests XY envelope intersection; exact spatial predicates require further refinement. */
+    public Predicate bboxIntersects(int idx, double minX, double minY, double maxX, double maxY) {
+        Preconditions.checkArgument(
+                rowType.getTypeAt(idx).is(DataTypeRoot.GEOMETRY),
+                "Bounding-box intersection requires a GEOMETRY column.");
+        BoundingBox.of(minX, minY, maxX, maxY);
+        return leaf(BBoxIntersects.INSTANCE, idx, Arrays.asList(minX, minY, maxX, maxY));
+    }
+
     public Predicate contains(Transform transform, Object patternLiteral) {
         return leaf(Contains.INSTANCE, transform, patternLiteral);
+    }
+
+    public Predicate arrayContains(int idx, Object elementLiteral) {
+        DataField field = rowType.getFields().get(idx);
+        ArrayContains.elementType(field.type());
+        return leaf(ArrayContains.INSTANCE, idx, elementLiteral);
+    }
+
+    public Predicate arrayContains(Transform transform, Object elementLiteral) {
+        ArrayContains.elementType(transform.outputType());
+        return leaf(ArrayContains.INSTANCE, transform, elementLiteral);
+    }
+
+    public Predicate arraysOverlap(int idx, List<?> elementLiterals) {
+        DataField field = rowType.getFields().get(idx);
+        ArraysOverlap.elementType(field.type());
+        return leaf(ArraysOverlap.INSTANCE, idx, new ArrayList<>(elementLiterals));
+    }
+
+    public Predicate arraysOverlap(Transform transform, List<?> elementLiterals) {
+        ArraysOverlap.elementType(transform.outputType());
+        return leaf(ArraysOverlap.INSTANCE, transform, new ArrayList<>(elementLiterals));
+    }
+
+    public Predicate arrayContainsAll(int idx, List<?> elementLiterals) {
+        DataField field = rowType.getFields().get(idx);
+        ArrayContainsAll.elementType(field.type());
+        return leaf(ArrayContainsAll.INSTANCE, idx, new ArrayList<>(elementLiterals));
+    }
+
+    public Predicate arrayContainsAll(Transform transform, List<?> elementLiterals) {
+        ArrayContainsAll.elementType(transform.outputType());
+        return leaf(ArrayContainsAll.INSTANCE, transform, new ArrayList<>(elementLiterals));
     }
 
     public Predicate like(int idx, Object patternLiteral) {
@@ -184,6 +232,14 @@ public class PredicateBuilder {
         return leaf(optimized.getKey(), transform, optimized.getValue());
     }
 
+    public Predicate notLike(int idx, Object patternLiteral) {
+        return leaf(NotLike.INSTANCE, idx, patternLiteral);
+    }
+
+    public Predicate notLike(Transform transform, Object patternLiteral) {
+        return leaf(NotLike.INSTANCE, transform, patternLiteral);
+    }
+
     private Predicate leaf(LeafFunction function, int idx, Object literal) {
         DataField field = rowType.getFields().get(idx);
         return new LeafPredicate(function, field.type(), idx, field.name(), singletonList(literal));
@@ -191,6 +247,15 @@ public class PredicateBuilder {
 
     private Predicate leaf(LeafFunction function, Transform transform, Object literal) {
         return LeafPredicate.of(transform, function, singletonList(literal));
+    }
+
+    private Predicate leaf(LeafFunction function, int idx, List<Object> literals) {
+        DataField field = rowType.getFields().get(idx);
+        return new LeafPredicate(function, field.type(), idx, field.name(), literals);
+    }
+
+    private Predicate leaf(LeafFunction function, Transform transform, List<Object> literals) {
+        return LeafPredicate.of(transform, function, literals);
     }
 
     private Predicate leaf(LeafUnaryFunction function, int idx) {
@@ -221,7 +286,9 @@ public class PredicateBuilder {
     public Predicate in(Transform transform, List<Object> literals) {
         // In the IN predicate, 20 literals are critical for performance.
         // If there are more than 20 literals, the performance will decrease.
-        if (literals.size() > 20) {
+        // An empty list has no equals to OR together, so it must also take this branch - mirroring
+        // in(int, List) - rather than fall into or(emptyList()), which throws.
+        if (literals.size() > 20 || literals.isEmpty()) {
             return LeafPredicate.of(transform, In.INSTANCE, literals);
         }
 
@@ -234,6 +301,10 @@ public class PredicateBuilder {
 
     public Predicate notIn(int idx, List<Object> literals) {
         return in(idx, literals).negate().get();
+    }
+
+    public Predicate notIn(Transform transform, List<Object> literals) {
+        return in(transform, literals).negate().get();
     }
 
     public Predicate between(int idx, Object includedLowerBound, Object includedUpperBound) {
@@ -588,6 +659,14 @@ public class PredicateBuilder {
         }
         return predicates.stream()
                 .filter(f -> !containsFields(f, fields))
+                .collect(Collectors.toList());
+    }
+
+    /** Excludes the predicates that reference any of the fields. */
+    public static List<Predicate> excludePredicateReferencingFields(
+            List<Predicate> predicates, Set<String> fields) {
+        return predicates.stream()
+                .filter(f -> Collections.disjoint(PredicateVisitor.collectFieldNames(f), fields))
                 .collect(Collectors.toList());
     }
 

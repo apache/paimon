@@ -34,7 +34,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, SubstituteUnresolvedOrdinals}
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, Literal, MetadataAttribute}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Assignment, ColumnDefinition, CTERelationRef, InsertAction, LogicalPlan, MergeAction, MergeIntoTable, MergeRows, SubqueryAlias, TableSpec, UnresolvedWith, UpdateAction}
@@ -42,7 +42,7 @@ import org.apache.spark.sql.catalyst.plans.logical.MergeRows.Keep
 import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, Distribution}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.{ArrayData, GeneratedColumn, IdentityColumn, ResolveDefaultColumns}
-import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Column, Identifier, StagingTableCatalog, Table, TableCatalog}
+import org.apache.spark.sql.connector.catalog.{CatalogPlugin, CatalogV2Util, Column, Identifier, StagingTableCatalog, Table, TableCatalog}
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.connector.read.Scan
 import org.apache.spark.sql.connector.write.BatchWrite
@@ -53,6 +53,7 @@ import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, Data
 import org.apache.spark.sql.execution.streaming.{FileStreamSink, MetadataLogFileIndex}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataTypes, StructType, VariantType}
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.unsafe.types.VariantVal
 
 import java.util.{Map => JMap}
@@ -84,6 +85,16 @@ class Spark4Shim extends SparkShim {
 
   override def createCustomResolution(spark: SparkSession): Rule[LogicalPlan] = {
     Spark4ResolutionRules(spark)
+  }
+
+  override def resolveUpdateMetadata(assignments: Seq[Assignment]): Seq[Assignment] = {
+    assignments.map {
+      case a @ Assignment(attr: Attribute, _)
+          if MetadataAttribute.isValid(attr.metadata) &&
+            !MetadataAttribute.isPreservedOnUpdate(attr) =>
+        a.copy(value = Literal(null, attr.dataType))
+      case a => a
+    }
   }
 
   override def createSparkInternalRow(rowType: RowType): SparkInternalRow = {
@@ -232,10 +243,9 @@ class Spark4Shim extends SparkShim {
 
   override def createFormatTableBatchWrite(
       table: FormatTable,
-      overwriteDynamic: Option[Boolean],
       overwritePartitions: Option[Map[String, String]],
       writeSchema: StructType): BatchWrite =
-    new FormatTableBatchWrite(table, overwriteDynamic, overwritePartitions, writeSchema)
+    new FormatTableBatchWrite(table, overwritePartitions, writeSchema)
 
   override def createCTERelationRef(
       cteId: Long,
@@ -301,6 +311,20 @@ class Spark4Shim extends SparkShim {
       output: Seq[AttributeReference]): DataSourceV2Relation = {
     relation.copy(table = table, output = output)
   }
+
+  override def copyDataSourceV2Relation(
+      relation: DataSourceV2Relation,
+      catalog: CatalogPlugin,
+      identifier: Identifier): DataSourceV2Relation = {
+    relation.copy(catalog = Some(catalog), identifier = Some(identifier))
+  }
+
+  override def createDataSourceV2Relation(
+      table: Table,
+      catalog: Option[CatalogPlugin],
+      identifier: Option[Identifier],
+      options: CaseInsensitiveStringMap): DataSourceV2Relation =
+    DataSourceV2Relation.create(table, catalog, identifier, options)
 
   override def createDataSourceV2ScanRelation(
       relation: DataSourceV2ScanRelation,
@@ -376,10 +400,53 @@ class Spark4Shim extends SparkShim {
     new GenericVariant(v.getValue, v.getMetadata)
   }
 
+  override def toSparkVariant(variant: Variant): Object =
+    new VariantVal(variant.value(), variant.metadata())
+
   override def isSparkVariantType(dataType: org.apache.spark.sql.types.DataType): Boolean =
     dataType.isInstanceOf[VariantType]
 
   override def SparkVariantType(): org.apache.spark.sql.types.DataType = DataTypes.VariantType
+
+  override def toPaimonGeometry(o: Object): Array[Byte] = unsupportedGeospatial()
+
+  override def toPaimonGeometry(row: InternalRow, pos: Int): Array[Byte] = unsupportedGeospatial()
+
+  override def toPaimonGeometry(array: ArrayData, pos: Int): Array[Byte] = unsupportedGeospatial()
+
+  override def toPaimonGeography(o: Object): Array[Byte] = unsupportedGeospatial()
+
+  override def toPaimonGeography(row: InternalRow, pos: Int): Array[Byte] = unsupportedGeospatial()
+
+  override def toPaimonGeography(array: ArrayData, pos: Int): Array[Byte] = unsupportedGeospatial()
+
+  override def toSparkGeometry(wkb: Array[Byte], crs: String): Object = unsupportedGeospatial()
+
+  override def toSparkGeography(wkb: Array[Byte], crs: String, algorithm: String): Object =
+    unsupportedGeospatial()
+
+  override def isSparkGeometryType(dataType: org.apache.spark.sql.types.DataType): Boolean = false
+
+  override def isSparkGeographyType(dataType: org.apache.spark.sql.types.DataType): Boolean = false
+
+  override def SparkGeometryType(crs: String): org.apache.spark.sql.types.DataType =
+    unsupportedGeospatial()
+
+  override def SparkGeographyType(
+      crs: String,
+      algorithm: String): org.apache.spark.sql.types.DataType = unsupportedGeospatial()
+
+  override def sparkGeometryCrs(dataType: org.apache.spark.sql.types.DataType): String =
+    unsupportedGeospatial()
+
+  override def sparkGeographyCrs(dataType: org.apache.spark.sql.types.DataType): String =
+    unsupportedGeospatial()
+
+  override def sparkGeographyAlgorithm(dataType: org.apache.spark.sql.types.DataType): String =
+    unsupportedGeospatial()
+
+  private def unsupportedGeospatial[T](): T =
+    throw new UnsupportedOperationException("Geometry and geography require Spark 4.1 or later")
 
   // SQL UDFs (CREATE FUNCTION ... RETURN ...).
   override def rewritePaimonSQLFunctionCommands(spark: SparkSession): Rule[LogicalPlan] =

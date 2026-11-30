@@ -60,6 +60,8 @@ public class QueryExecutorOperator extends AbstractStreamOperator<InternalRow>
 
     private transient IOManager ioManager;
 
+    private transient KvQueryServer server;
+
     public QueryExecutorOperator(Table table) {
         this.table = table;
     }
@@ -86,7 +88,7 @@ public class QueryExecutorOperator extends AbstractStreamOperator<InternalRow>
                         .newLocalTableQuery()
                         .withIOManager(ioManager)
                         .withMetrics(metrics);
-        KvQueryServer server =
+        this.server =
                 new KvQueryServer(
                         RuntimeContextUtils.getIndexOfThisSubtask(getRuntimeContext()),
                         RuntimeContextUtils.getNumberOfParallelSubtasks(getRuntimeContext()),
@@ -117,17 +119,23 @@ public class QueryExecutorOperator extends AbstractStreamOperator<InternalRow>
     @Override
     public void processElement(StreamRecord<InternalRow> streamRecord) throws Exception {
         InternalRow row = streamRecord.getValue();
+        // FileMonitorTable row: snapshot id, partition, bucket, before files, data files.
+        long snapshotId = row.getLong(0);
         BinaryRow partition = deserializeBinaryRow(row.getBinary(1));
         int bucket = row.getInt(2);
         DataFileMetaSerializer fileMetaSerializer = new DataFileMetaSerializer();
         List<DataFileMeta> beforeFiles = fileMetaSerializer.deserializeList(row.getBinary(3));
         List<DataFileMeta> dataFiles = fileMetaSerializer.deserializeList(row.getBinary(4));
-        query.refreshFiles(partition, bucket, beforeFiles, dataFiles);
+        query.refreshFiles(partition, bucket, beforeFiles, dataFiles, snapshotId);
     }
 
     @Override
     public void close() throws Exception {
         super.close();
+        // shut down the server first, so that no in-flight request can hit the closed query
+        if (server != null) {
+            server.shutdown();
+        }
         if (query != null) {
             query.close();
         }

@@ -29,6 +29,7 @@ import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.table.query.LocalTableQuery;
 import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.KeyAndBucketExtractor;
 import org.apache.paimon.table.sink.PostponeFixedBucketWriteBuilder;
 import org.apache.paimon.table.sink.RowKeyExtractor;
 import org.apache.paimon.table.sink.TableCommitImpl;
@@ -51,6 +52,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
 
 /**
  * An abstraction layer above {@link FileStore} to provide reading and writing of {@link
@@ -69,6 +71,11 @@ public interface FileStoreTable extends DataTable {
 
     @Nullable
     SegmentsCache<Path> getManifestCache();
+
+    void setManifestSidecarCache(SegmentsCache<Path> manifestSidecarCache);
+
+    @Nullable
+    SegmentsCache<Path> getManifestSidecarCache();
 
     void setSnapshotCache(Cache<Path, Snapshot> cache);
 
@@ -111,6 +118,7 @@ public interface FileStoreTable extends DataTable {
 
     TableSchema schema();
 
+    /** Initializes the runtime store, validating this table's effective schema and options. */
     FileStore<?> store();
 
     /** Creates a scan with a customized snapshot reader. */
@@ -118,10 +126,17 @@ public interface FileStoreTable extends DataTable {
 
     CatalogEnvironment catalogEnvironment();
 
+    /**
+     * Copies the table definition with dynamic options. Immutable option changes fail immediately;
+     * runtime configuration is validated when the copied table initializes its own store.
+     */
     @Override
     FileStoreTable copy(Map<String, String> dynamicOptions);
 
     FileStoreTable copy(TableSchema newTableSchema);
+
+    /** Internal copy for raw reads, such as index bootstrap. */
+    FileStoreTable copyWithoutQueryAuth();
 
     /** Doesn't change table schema even when there exists time travel scan options. */
     FileStoreTable copyWithoutTimeTravel(Map<String, String> dynamicOptions);
@@ -141,7 +156,9 @@ public interface FileStoreTable extends DataTable {
 
     /** Creates a new write using the supplied bucket assignment logic. */
     TableWriteImpl<?> newWrite(
-            String commitUser, @Nullable Integer writeId, RowKeyExtractor rowKeyExtractor);
+            String commitUser,
+            @Nullable Integer writeId,
+            Function<RowType, KeyAndBucketExtractor<InternalRow>> keyAndBucketExtractorFactory);
 
     /** Creates a fixed-bucket merge-tree write for a postpone-bucket batch write. */
     default TableWriteImpl<?> newPostponeFixedBucketWrite(

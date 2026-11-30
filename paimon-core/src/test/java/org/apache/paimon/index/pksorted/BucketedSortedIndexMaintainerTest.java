@@ -36,6 +36,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import javax.annotation.Nullable;
+
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -50,7 +52,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Tests bucket-local BTree/Bitmap source maintenance. */
+/** Tests bucket-local source-backed scalar-index maintenance. */
 class BucketedSortedIndexMaintainerTest {
 
     @TempDir java.nio.file.Path tempPath;
@@ -754,6 +756,27 @@ class BucketedSortedIndexMaintainerTest {
                 null);
     }
 
+    private static IndexFileMeta payload(
+            String fileName,
+            String indexType,
+            byte[] sourceMeta,
+            long rowRangeStart,
+            long rowCount) {
+        return new IndexFileMeta(
+                indexType,
+                fileName,
+                1,
+                rowCount,
+                new GlobalIndexMeta(
+                        rowRangeStart,
+                        rowRangeStart + rowCount - 1,
+                        7,
+                        null,
+                        new byte[] {1},
+                        sourceMeta),
+                null);
+    }
+
     private static DataFileMeta dataFile(String fileName, long rowCount) {
         return DataFileMeta.forAppend(
                         fileName,
@@ -777,7 +800,7 @@ class BucketedSortedIndexMaintainerTest {
         Path directory = new Path(tempPath.toUri());
         return new IndexPathFactory() {
             @Override
-            public Path toPath(String fileName) {
+            public Path newPathFromName(String fileName) {
                 return new Path(directory, fileName);
             }
 
@@ -789,6 +812,11 @@ class BucketedSortedIndexMaintainerTest {
             @Override
             public boolean isExternalPath() {
                 return false;
+            }
+
+            @Override
+            public Path toPath(String fileName, @Nullable String externalPath) {
+                return externalPath == null ? newPathFromName(fileName) : new Path(externalPath);
             }
         };
     }

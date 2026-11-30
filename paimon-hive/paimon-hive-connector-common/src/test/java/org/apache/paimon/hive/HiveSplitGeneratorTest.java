@@ -24,12 +24,16 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryRowWriter;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.hive.mapred.PaimonInputSplit;
 import org.apache.paimon.hive.utils.HiveSplitGenerator;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.reader.RecordReaderIterator;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
@@ -44,7 +48,6 @@ import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.VarCharType;
 import org.apache.paimon.utils.TraceableFileIO;
 
-import org.apache.hadoop.hive.conf.HiveConf;
 import org.apache.hadoop.mapred.InputSplit;
 import org.apache.hadoop.mapred.JobConf;
 import org.apache.hadoop.mapreduce.lib.input.FileInputFormat;
@@ -118,8 +121,8 @@ public class HiveSplitGeneratorTest {
     @Test
     public void testPackSplitsForNonBucketTable() throws Exception {
         JobConf jobConf = new JobConf();
-        jobConf.set(HiveConf.ConfVars.MAPREDMAXSPLITSIZE.varname, "268435456"); // 256MB
-        jobConf.set(HiveConf.ConfVars.MAPREDMINSPLITSIZE.varname, "268435456"); // 256MB
+        jobConf.set("mapreduce.input.fileinputformat.split.maxsize", "268435456"); // 256MB
+        jobConf.set("mapreduce.input.fileinputformat.split.minsize", "268435456"); // 256MB
 
         FileStoreTable table = createFileStoreTable(TABLE_SCHEMA);
 
@@ -140,8 +143,8 @@ public class HiveSplitGeneratorTest {
     @Test
     public void testPackSplitsForBucketTable() throws Exception {
         JobConf jobConf = new JobConf();
-        jobConf.set(HiveConf.ConfVars.MAPREDMAXSPLITSIZE.varname, "268435456");
-        jobConf.set(HiveConf.ConfVars.MAPREDMINSPLITSIZE.varname, "268435456");
+        jobConf.set("mapreduce.input.fileinputformat.split.maxsize", "268435456");
+        jobConf.set("mapreduce.input.fileinputformat.split.minsize", "268435456");
 
         FileStoreTable table = createFileStoreTable(TABLE_SCHEMA);
 
@@ -181,6 +184,83 @@ public class HiveSplitGeneratorTest {
         assertThat(splits).hasSize(1);
     }
 
+    @Test
+    public void testGenerateSplitsForCommaPartitionValue() throws Exception {
+        Options options = new Options();
+        options.set(CoreOptions.FILE_FORMAT, CoreOptions.FILE_FORMAT_AVRO);
+        options.set(CoreOptions.BUCKET, -1);
+        TableSchema schema =
+                new TableSchema(
+                        0,
+                        SCHEMA_FIELDS,
+                        2,
+                        Collections.singletonList("pt"),
+                        Collections.emptyList(),
+                        options.toMap(),
+                        "");
+        FileStoreTable table = createFileStoreTable(schema);
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(
+                    GenericRow.of(1, BinaryString.fromString("a"), BinaryString.fromString("a,b")));
+            write.write(
+                    GenericRow.of(
+                            2, BinaryString.fromString("b"), BinaryString.fromString("plain")));
+            commit.commit(write.prepareCommit());
+        }
+        org.apache.hadoop.fs.Path commaPath = new org.apache.hadoop.fs.Path(tablePath + "/pt=a,b");
+        org.apache.hadoop.fs.Path plainPath =
+                new org.apache.hadoop.fs.Path(tablePath + "/pt=plain");
+        assertThat(fileIO.exists(new Path(commaPath.toString()))).isTrue();
+
+        JobConf jobConf = new JobConf();
+        org.apache.hadoop.mapred.FileInputFormat.setInputPaths(jobConf, commaPath, plainPath);
+        assertThat(jobConf.get(FileInputFormat.INPUT_DIR)).contains("\\,");
+        assertThat(org.apache.hadoop.mapred.FileInputFormat.getInputPaths(jobConf))
+                .containsExactly(commaPath, plainPath);
+        InputSplit[] splits = HiveSplitGenerator.generateSplits(table, jobConf, 1);
+        assertThat(splits).hasSize(2);
+        assertThat(Arrays.stream(splits).map(split -> ((PaimonInputSplit) split).getPath()))
+                .containsExactlyInAnyOrder(commaPath, plainPath);
+        List<Integer> ids = new ArrayList<>();
+        for (InputSplit split : splits) {
+            try (RecordReaderIterator<InternalRow> reader =
+                    new RecordReaderIterator<>(
+                            table.newReadBuilder()
+                                    .newRead()
+                                    .createReader(((PaimonInputSplit) split).split()))) {
+                while (reader.hasNext()) {
+                    ids.add(reader.next().getInt(0));
+                }
+            }
+        }
+        assertThat(ids).containsExactlyInAnyOrder(1, 2);
+    }
+
+    @Test
+    public void testForeignLocation() throws Exception {
+        FileStoreTable table = createPartitionedTableWithTwoPartitions();
+        JobConf jobConf = new JobConf();
+        jobConf.set(FileInputFormat.INPUT_DIR, "/hive/warehouse/somewhere-else");
+
+        // With LOCATION_IN_PROPERTIES, Hive gives the table a location under its own warehouse.
+        // Without Hive partitions it is the location of the whole table.
+        jobConf.setBoolean(HiveSplitGenerator.HIVE_PARTITIONED, false);
+        assertThat(HiveSplitGenerator.generateSplits(table, jobConf, 1)).hasSize(2);
+
+        // A warehouse path that happens to look like a partition does not filter the table.
+        jobConf.set(FileInputFormat.INPUT_DIR, "/hive/" + PLAIN_PARTITION_DIR + "/warehouse/t");
+        assertThat(HiveSplitGenerator.generateSplits(table, jobConf, 1)).hasSize(2);
+        jobConf.set(FileInputFormat.INPUT_DIR, "/hive/warehouse/somewhere-else");
+
+        // All Hive partitions share that location, which names no partition. Planning it would
+        // read every partition once for each Hive partition. Hive decides this, not the
+        // metastore.partitioned-table option, which a session can override.
+        jobConf.setBoolean(HiveSplitGenerator.HIVE_PARTITIONED, true);
+        assertThat(HiveSplitGenerator.generateSplits(table, jobConf, 1)).isEmpty();
+    }
+
     private InputSplit[] generateSplits(FileStoreTable table, String partitionDir) {
         JobConf jobConf = new JobConf();
         jobConf.set(FileInputFormat.INPUT_DIR, tablePath + "/" + partitionDir);
@@ -208,7 +288,7 @@ public class HiveSplitGeneratorTest {
     }
 
     private FileStoreTable createFileStoreTable(TableSchema tableSchema) throws Exception {
-        SchemaManager schemaManager = new SchemaManager(fileIO, tablePath);
+        SchemaManager schemaManager = new FileSystemSchemaManager(fileIO, tablePath);
         schemaManager.commit(tableSchema);
 
         return new AppendOnlyFileStoreTable(

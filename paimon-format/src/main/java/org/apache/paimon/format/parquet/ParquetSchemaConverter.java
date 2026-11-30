@@ -19,12 +19,16 @@
 package org.apache.paimon.format.parquet;
 
 import org.apache.paimon.data.variant.Variant;
+import org.apache.paimon.format.parquet.ParquetListLayoutResolver.LayoutContext;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.DecimalType;
+import org.apache.paimon.types.EdgeAlgorithm;
+import org.apache.paimon.types.GeographyType;
+import org.apache.paimon.types.GeometryType;
 import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.MapType;
@@ -34,6 +38,8 @@ import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.VectorType;
 import org.apache.paimon.utils.Pair;
 
+import org.apache.parquet.column.schema.EdgeInterpolationAlgorithm;
+import org.apache.parquet.schema.ColumnOrder;
 import org.apache.parquet.schema.ConversionPatterns;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
@@ -42,6 +48,7 @@ import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Type;
 import org.apache.parquet.schema.Types;
 
+import java.util.LinkedList;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -94,21 +101,41 @@ public class ParquetSchemaConverter {
 
     /** Convert paimon {@link RowType} to parquet {@link MessageType}. */
     public static MessageType convertToParquetMessageType(RowType rowType) {
-        return new MessageType(PAIMON_SCHEMA, convertToParquetTypes(rowType));
+        return convertToParquetMessageType(rowType, false);
+    }
+
+    public static MessageType convertToParquetMessageType(
+            RowType rowType, boolean timestampMillisAsMicros) {
+        return new MessageType(
+                PAIMON_SCHEMA, convertToParquetTypes(rowType, timestampMillisAsMicros));
     }
 
     public static Type[] convertToParquetTypes(RowType rowType) {
+        return convertToParquetTypes(rowType, false);
+    }
+
+    private static Type[] convertToParquetTypes(RowType rowType, boolean timestampMillisAsMicros) {
         return rowType.getFields().stream()
-                .map(ParquetSchemaConverter::convertToParquetType)
+                .map(field -> convertToParquetType(field, timestampMillisAsMicros))
                 .toArray(Type[]::new);
     }
 
     /** Convert paimon {@link DataField} to parquet {@link Type}. */
     public static Type convertToParquetType(DataField field) {
-        return convertToParquetType(field.name(), field.type(), field.id(), 0);
+        return convertToParquetType(field, false);
+    }
+
+    public static Type convertToParquetType(DataField field, boolean timestampMillisAsMicros) {
+        return convertToParquetType(
+                field.name(), field.type(), field.id(), 0, timestampMillisAsMicros);
     }
 
     public static Type convertToParquetType(String name, DataType type, int fieldId, int depth) {
+        return convertToParquetType(name, type, fieldId, depth, false);
+    }
+
+    private static Type convertToParquetType(
+            String name, DataType type, int fieldId, int depth, boolean timestampMillisAsMicros) {
         Type.Repetition repetition =
                 type.isNullable() ? Type.Repetition.OPTIONAL : Type.Repetition.REQUIRED;
         switch (type.getTypeRoot()) {
@@ -126,6 +153,23 @@ public class ParquetSchemaConverter {
             case VARBINARY:
             case BLOB:
                 return Types.primitive(PrimitiveType.PrimitiveTypeName.BINARY, repetition)
+                        .named(name)
+                        .withId(fieldId);
+            case GEOMETRY:
+                return Types.primitive(PrimitiveType.PrimitiveTypeName.BINARY, repetition)
+                        .as(LogicalTypeAnnotation.geometryType(((GeometryType) type).getCrs()))
+                        .columnOrder(ColumnOrder.undefined())
+                        .named(name)
+                        .withId(fieldId);
+            case GEOGRAPHY:
+                GeographyType geographyType = (GeographyType) type;
+                return Types.primitive(PrimitiveType.PrimitiveTypeName.BINARY, repetition)
+                        .as(
+                                LogicalTypeAnnotation.geographyType(
+                                        geographyType.getCrs(),
+                                        EdgeInterpolationAlgorithm.valueOf(
+                                                geographyType.getAlgorithm().name())))
+                        .columnOrder(ColumnOrder.undefined())
                         .named(name)
                         .withId(fieldId);
             case DECIMAL:
@@ -185,12 +229,20 @@ public class ParquetSchemaConverter {
             case TIMESTAMP_WITHOUT_TIME_ZONE:
                 TimestampType timestampType = (TimestampType) type;
                 return createTimestampWithLogicalType(
-                                name, timestampType.getPrecision(), repetition, false)
+                                name,
+                                timestampType.getPrecision(),
+                                repetition,
+                                false,
+                                timestampMillisAsMicros)
                         .withId(fieldId);
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
                 LocalZonedTimestampType localZonedTimestampType = (LocalZonedTimestampType) type;
                 return createTimestampWithLogicalType(
-                                name, localZonedTimestampType.getPrecision(), repetition, true)
+                                name,
+                                localZonedTimestampType.getPrecision(),
+                                repetition,
+                                true,
+                                timestampMillisAsMicros)
                         .withId(fieldId);
             case ARRAY:
             case VECTOR:
@@ -199,7 +251,12 @@ public class ParquetSchemaConverter {
                                 ? ((ArrayType) type).getElementType()
                                 : ((VectorType) type).getElementType();
                 Type elementParquetType =
-                        convertToParquetType(LIST_ELEMENT_NAME, listElementType, fieldId, depth + 1)
+                        convertToParquetType(
+                                        LIST_ELEMENT_NAME,
+                                        listElementType,
+                                        fieldId,
+                                        depth + 1,
+                                        timestampMillisAsMicros)
                                 .withId(SpecialFields.getArrayElementFieldId(fieldId, depth + 1));
                 return ConversionPatterns.listOfElements(repetition, name, elementParquetType)
                         .withId(fieldId);
@@ -212,11 +269,20 @@ public class ParquetSchemaConverter {
                     keyType = keyType.copy(false);
                 }
                 Type mapKeyParquetType =
-                        convertToParquetType(MAP_KEY_NAME, keyType, fieldId, depth + 1)
+                        convertToParquetType(
+                                        MAP_KEY_NAME,
+                                        keyType,
+                                        fieldId,
+                                        depth + 1,
+                                        timestampMillisAsMicros)
                                 .withId(SpecialFields.getMapKeyFieldId(fieldId, depth + 1));
                 Type mapValueParquetType =
                         convertToParquetType(
-                                        MAP_VALUE_NAME, mapType.getValueType(), fieldId, depth + 1)
+                                        MAP_VALUE_NAME,
+                                        mapType.getValueType(),
+                                        fieldId,
+                                        depth + 1,
+                                        timestampMillisAsMicros)
                                 .withId(SpecialFields.getMapValueFieldId(fieldId, depth + 1));
                 return ConversionPatterns.mapType(
                                 repetition,
@@ -234,10 +300,20 @@ public class ParquetSchemaConverter {
                     elementType = elementType.copy(false);
                 }
                 Type multisetKeyParquetType =
-                        convertToParquetType(MAP_KEY_NAME, elementType, fieldId, depth + 1)
+                        convertToParquetType(
+                                        MAP_KEY_NAME,
+                                        elementType,
+                                        fieldId,
+                                        depth + 1,
+                                        timestampMillisAsMicros)
                                 .withId(SpecialFields.getMapKeyFieldId(fieldId, depth + 1));
                 Type multisetValueParquetType =
-                        convertToParquetType(MAP_VALUE_NAME, new IntType(false), fieldId, depth + 1)
+                        convertToParquetType(
+                                        MAP_VALUE_NAME,
+                                        new IntType(false),
+                                        fieldId,
+                                        depth + 1,
+                                        timestampMillisAsMicros)
                                 .withId(SpecialFields.getMapValueFieldId(fieldId, depth + 1));
                 return ConversionPatterns.mapType(
                                 repetition,
@@ -255,7 +331,7 @@ public class ParquetSchemaConverter {
                 //            LogicalTypeAnnotation.variantType(Variant.VARIANT_SPEC_VERSION));
                 // }
                 return groupTypeBuilder
-                        .addFields(convertToParquetTypes(rowType))
+                        .addFields(convertToParquetTypes(rowType, timestampMillisAsMicros))
                         .named(name)
                         .withId(fieldId);
             case VARIANT:
@@ -283,7 +359,16 @@ public class ParquetSchemaConverter {
 
     public static Type createTimestampWithLogicalType(
             String name, int precision, Type.Repetition repetition, boolean isAdjustToUTC) {
-        if (precision <= 3) {
+        return createTimestampWithLogicalType(name, precision, repetition, isAdjustToUTC, false);
+    }
+
+    public static Type createTimestampWithLogicalType(
+            String name,
+            int precision,
+            Type.Repetition repetition,
+            boolean isAdjustToUTC,
+            boolean timestampMillisAsMicros) {
+        if (precision <= 3 && !timestampMillisAsMicros) {
             return Types.primitive(INT64, repetition)
                     .as(
                             LogicalTypeAnnotation.timestampType(
@@ -328,143 +413,233 @@ public class ParquetSchemaConverter {
 
     /** Convert parquet {@link Type} to paimon {@link DataField} to. */
     public static DataField convertToPaimonField(Type parquetType) {
-        LogicalTypeAnnotation logicalType = parquetType.getLogicalTypeAnnotation();
-        DataType paimonDataType;
+        return new FieldConverter(LayoutContext.empty()).convert(parquetType);
+    }
 
-        if (parquetType.isPrimitive()) {
-            switch (parquetType.asPrimitiveType().getPrimitiveTypeName()) {
-                case BINARY:
-                    if (logicalType instanceof LogicalTypeAnnotation.StringLogicalTypeAnnotation) {
-                        paimonDataType = DataTypes.STRING();
-                    } else {
-                        paimonDataType = DataTypes.BYTES();
-                    }
-                    break;
-                case BOOLEAN:
-                    paimonDataType = DataTypes.BOOLEAN();
-                    break;
-                case FLOAT:
-                    paimonDataType = DataTypes.FLOAT();
-                    break;
-                case DOUBLE:
-                    paimonDataType = DataTypes.DOUBLE();
-                    break;
-                case INT32:
-                    if (logicalType instanceof LogicalTypeAnnotation.DecimalLogicalTypeAnnotation) {
-                        LogicalTypeAnnotation.DecimalLogicalTypeAnnotation decimalType =
-                                (LogicalTypeAnnotation.DecimalLogicalTypeAnnotation) logicalType;
-                        paimonDataType =
-                                new DecimalType(decimalType.getPrecision(), decimalType.getScale());
-                    } else if (logicalType
-                            instanceof LogicalTypeAnnotation.IntLogicalTypeAnnotation) {
-                        LogicalTypeAnnotation.IntLogicalTypeAnnotation intType =
-                                (LogicalTypeAnnotation.IntLogicalTypeAnnotation) logicalType;
-                        int bitWidth = intType.getBitWidth();
-                        if (bitWidth == 8) {
-                            paimonDataType = DataTypes.TINYINT();
-                        } else if (bitWidth == 16) {
-                            paimonDataType = DataTypes.SMALLINT();
+    public static DataField convertToPaimonField(
+            Type parquetType, LayoutContext listLayout, String[] parentPath) {
+        return new FieldConverter(listLayout).convertAt(parquetType, parentPath);
+    }
+
+    private static final class FieldConverter {
+
+        private final LayoutContext listLayout;
+        private final LinkedList<String> path = new LinkedList<>();
+
+        FieldConverter(LayoutContext listLayout) {
+            this.listLayout = listLayout == null ? LayoutContext.empty() : listLayout;
+        }
+
+        /**
+         * Converts {@code parquetType} whose parent in the file schema sits at {@code parentPath}.
+         * The converter instance is discarded after this call, so the seeded path stack does not
+         * need to be unwound.
+         */
+        DataField convertAt(Type parquetType, String[] parentPath) {
+            for (String segment : parentPath) {
+                path.addLast(segment);
+            }
+            path.addLast(parquetType.getName());
+            return convert(parquetType);
+        }
+
+        DataField convert(Type parquetType) {
+            LogicalTypeAnnotation logicalType = parquetType.getLogicalTypeAnnotation();
+            DataType paimonDataType;
+
+            if (parquetType.isPrimitive()) {
+                switch (parquetType.asPrimitiveType().getPrimitiveTypeName()) {
+                    case BINARY:
+                        if (logicalType
+                                instanceof LogicalTypeAnnotation.StringLogicalTypeAnnotation) {
+                            paimonDataType = DataTypes.STRING();
+                        } else if (logicalType
+                                instanceof LogicalTypeAnnotation.GeometryLogicalTypeAnnotation) {
+                            paimonDataType =
+                                    DataTypes.GEOMETRY(
+                                            ((LogicalTypeAnnotation.GeometryLogicalTypeAnnotation)
+                                                            logicalType)
+                                                    .getCrs());
+                        } else if (logicalType
+                                instanceof LogicalTypeAnnotation.GeographyLogicalTypeAnnotation) {
+                            LogicalTypeAnnotation.GeographyLogicalTypeAnnotation geography =
+                                    (LogicalTypeAnnotation.GeographyLogicalTypeAnnotation)
+                                            logicalType;
+                            EdgeAlgorithm algorithm =
+                                    geography.getAlgorithm() == null
+                                            ? null
+                                            : EdgeAlgorithm.valueOf(
+                                                    geography.getAlgorithm().name());
+                            paimonDataType = DataTypes.GEOGRAPHY(geography.getCrs(), algorithm);
+                        } else {
+                            paimonDataType = DataTypes.BYTES();
+                        }
+                        break;
+                    case BOOLEAN:
+                        paimonDataType = DataTypes.BOOLEAN();
+                        break;
+                    case FLOAT:
+                        paimonDataType = DataTypes.FLOAT();
+                        break;
+                    case DOUBLE:
+                        paimonDataType = DataTypes.DOUBLE();
+                        break;
+                    case INT32:
+                        if (logicalType
+                                instanceof LogicalTypeAnnotation.DecimalLogicalTypeAnnotation) {
+                            LogicalTypeAnnotation.DecimalLogicalTypeAnnotation decimalType =
+                                    (LogicalTypeAnnotation.DecimalLogicalTypeAnnotation)
+                                            logicalType;
+                            paimonDataType =
+                                    new DecimalType(
+                                            decimalType.getPrecision(), decimalType.getScale());
+                        } else if (logicalType
+                                instanceof LogicalTypeAnnotation.IntLogicalTypeAnnotation) {
+                            LogicalTypeAnnotation.IntLogicalTypeAnnotation intType =
+                                    (LogicalTypeAnnotation.IntLogicalTypeAnnotation) logicalType;
+                            int bitWidth = intType.getBitWidth();
+                            if (bitWidth == 8) {
+                                paimonDataType = DataTypes.TINYINT();
+                            } else if (bitWidth == 16) {
+                                paimonDataType = DataTypes.SMALLINT();
+                            } else {
+                                paimonDataType = DataTypes.INT();
+                            }
+                        } else if (logicalType
+                                instanceof LogicalTypeAnnotation.DateLogicalTypeAnnotation) {
+                            paimonDataType = DataTypes.DATE();
+                        } else if (logicalType
+                                instanceof LogicalTypeAnnotation.TimeLogicalTypeAnnotation) {
+                            paimonDataType = DataTypes.TIME();
                         } else {
                             paimonDataType = DataTypes.INT();
                         }
-                    } else if (logicalType
-                            instanceof LogicalTypeAnnotation.DateLogicalTypeAnnotation) {
-                        paimonDataType = DataTypes.DATE();
-                    } else if (logicalType
-                            instanceof LogicalTypeAnnotation.TimeLogicalTypeAnnotation) {
-                        paimonDataType = DataTypes.TIME();
-                    } else {
-                        paimonDataType = DataTypes.INT();
-                    }
-                    break;
-                case INT64:
-                    if (logicalType instanceof LogicalTypeAnnotation.DecimalLogicalTypeAnnotation) {
+                        break;
+                    case INT64:
+                        if (logicalType
+                                instanceof LogicalTypeAnnotation.DecimalLogicalTypeAnnotation) {
+                            LogicalTypeAnnotation.DecimalLogicalTypeAnnotation decimalType =
+                                    (LogicalTypeAnnotation.DecimalLogicalTypeAnnotation)
+                                            logicalType;
+                            paimonDataType =
+                                    new DecimalType(
+                                            decimalType.getPrecision(), decimalType.getScale());
+                        } else if (logicalType
+                                instanceof LogicalTypeAnnotation.TimestampLogicalTypeAnnotation) {
+                            LogicalTypeAnnotation.TimestampLogicalTypeAnnotation timestampType =
+                                    (LogicalTypeAnnotation.TimestampLogicalTypeAnnotation)
+                                            logicalType;
+                            int precision;
+                            if (timestampType
+                                    .getUnit()
+                                    .equals(LogicalTypeAnnotation.TimeUnit.MILLIS)) {
+                                precision = 3;
+                            } else if (timestampType
+                                    .getUnit()
+                                    .equals(LogicalTypeAnnotation.TimeUnit.MICROS)) {
+                                precision = 6;
+                            } else {
+                                precision = 9;
+                            }
+                            paimonDataType =
+                                    timestampType.isAdjustedToUTC()
+                                            ? new LocalZonedTimestampType(precision)
+                                            : new TimestampType(precision);
+                        } else {
+                            paimonDataType = DataTypes.BIGINT();
+                        }
+                        break;
+                    case INT96:
+                        paimonDataType = new TimestampType(9);
+                        break;
+                    case FIXED_LEN_BYTE_ARRAY:
                         LogicalTypeAnnotation.DecimalLogicalTypeAnnotation decimalType =
                                 (LogicalTypeAnnotation.DecimalLogicalTypeAnnotation) logicalType;
                         paimonDataType =
                                 new DecimalType(decimalType.getPrecision(), decimalType.getScale());
-                    } else if (logicalType
-                            instanceof LogicalTypeAnnotation.TimestampLogicalTypeAnnotation) {
-                        LogicalTypeAnnotation.TimestampLogicalTypeAnnotation timestampType =
-                                (LogicalTypeAnnotation.TimestampLogicalTypeAnnotation) logicalType;
-                        int precision;
-                        if (timestampType.getUnit().equals(LogicalTypeAnnotation.TimeUnit.MILLIS)) {
-                            precision = 3;
-                        } else if (timestampType
-                                .getUnit()
-                                .equals(LogicalTypeAnnotation.TimeUnit.MICROS)) {
-                            precision = 6;
-                        } else {
-                            precision = 9;
-                        }
-                        paimonDataType =
-                                timestampType.isAdjustedToUTC()
-                                        ? new LocalZonedTimestampType(precision)
-                                        : new TimestampType(precision);
-                    } else {
-                        paimonDataType = DataTypes.BIGINT();
-                    }
-                    break;
-                case INT96:
-                    paimonDataType = new TimestampType(9);
-                    break;
-                case FIXED_LEN_BYTE_ARRAY:
-                    LogicalTypeAnnotation.DecimalLogicalTypeAnnotation decimalType =
-                            (LogicalTypeAnnotation.DecimalLogicalTypeAnnotation) logicalType;
-                    paimonDataType =
-                            new DecimalType(decimalType.getPrecision(), decimalType.getScale());
-                    break;
-                default:
-                    throw new UnsupportedOperationException("Unsupported type: " + parquetType);
+                        break;
+                    default:
+                        throw new UnsupportedOperationException("Unsupported type: " + parquetType);
+                }
+                if (parquetType.getRepetition().equals(Type.Repetition.REQUIRED)) {
+                    paimonDataType = paimonDataType.notNull();
+                }
+                return new DataField(
+                        parquetType.getId().intValue(), parquetType.getName(), paimonDataType);
+            } else {
+                GroupType groupType = parquetType.asGroupType();
+                if (ParquetListLayoutResolver.isList(groupType)) {
+                    paimonDataType = convertList(groupType);
+                } else if (logicalType instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation) {
+                    paimonDataType = convertMap(groupType);
+                } else if (ParquetListLayoutResolver.isLegacyNestedList(groupType)) {
+                    paimonDataType = convertTwoLevelList(groupType);
+                } else {
+                    paimonDataType = convertRow(groupType);
+                }
             }
+
             if (parquetType.getRepetition().equals(Type.Repetition.REQUIRED)) {
                 paimonDataType = paimonDataType.notNull();
             }
+
             return new DataField(
                     parquetType.getId().intValue(), parquetType.getName(), paimonDataType);
-        } else {
-            GroupType groupType = parquetType.asGroupType();
-            if (logicalType instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation) {
-                paimonDataType =
-                        new ArrayType(
-                                convertToPaimonField(parquetListElementType(groupType)).type());
-            } else if (logicalType instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation) {
-                Pair<Type, Type> keyValueType = parquetMapKeyValueType(groupType);
-                paimonDataType =
-                        new MapType(
-                                // Since parquet does not support nullable key, when converting
-                                // back to Paimon, set as nullable by default.
-                                convertToPaimonField(keyValueType.getLeft()).type().nullable(),
-                                convertToPaimonField(keyValueType.getRight()).type());
-            } else {
-                paimonDataType =
-                        new RowType(
-                                groupType.getFields().stream()
-                                        .map(ParquetSchemaConverter::convertToPaimonField)
-                                        .collect(Collectors.toList()));
+        }
+
+        private DataType convertList(GroupType groupType) {
+            return listLayout.isThreeLevelList(groupType, path)
+                    ? convertThreeLevelList(groupType)
+                    : convertTwoLevelList(groupType);
+        }
+
+        private DataType convertThreeLevelList(GroupType groupType) {
+            GroupType repeated = groupType.getType(0).asGroupType();
+            DataType elementType = convertChild(repeated.getType(0), repeated.getName()).type();
+            return new ArrayType(elementType);
+        }
+
+        /**
+         * Rules 1-4: the repeated node itself is the element. A REPEATED node is never null, so the
+         * element type is not nullable.
+         */
+        private DataType convertTwoLevelList(GroupType groupType) {
+            return new ArrayType(convertChild(groupType.getType(0)).type().notNull());
+        }
+
+        private DataType convertRow(GroupType groupType) {
+            return new RowType(
+                    groupType.getFields().stream()
+                            .map(this::convertChild)
+                            .collect(Collectors.toList()));
+        }
+
+        private DataType convertMap(GroupType groupType) {
+            Pair<Type, Type> keyValueType = parquetMapKeyValueType(groupType);
+            String keyValueName = groupType.getType(0).getName();
+            // Since parquet does not support nullable key, when converting back to Paimon, set as
+            // nullable by default.
+            return new MapType(
+                    convertChild(keyValueType.getLeft(), keyValueName).type().nullable(),
+                    convertChild(keyValueType.getRight(), keyValueName).type());
+        }
+
+        private DataField convertChild(Type child) {
+            path.addLast(child.getName());
+            try {
+                return convert(child);
+            } finally {
+                path.removeLast();
             }
         }
 
-        if (parquetType.getRepetition().equals(Type.Repetition.REQUIRED)) {
-            paimonDataType = paimonDataType.notNull();
-        }
-
-        return new DataField(parquetType.getId().intValue(), parquetType.getName(), paimonDataType);
-    }
-
-    public static Type parquetListElementType(GroupType listType) {
-        int level = listType.getType(0) instanceof GroupType ? 3 : 2;
-        if (level == 3) {
-            // Level 3 representation of list type.
-            // List type should only have one middle group type, which is repeated, and one element
-            // type, which is optional.
-            return listType.getType(0).asGroupType().getType(0);
-        } else if (level == 2) {
-            // Level 2 representation of list type
-            return listType.getType(0);
-        } else {
-            throw new UnsupportedOperationException(
-                    "Parquet list type only have two level representation and three level representation.");
+        private DataField convertChild(Type child, String parentName) {
+            path.addLast(parentName);
+            try {
+                return convertChild(child);
+            } finally {
+                path.removeLast();
+            }
         }
     }
 

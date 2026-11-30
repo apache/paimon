@@ -18,15 +18,18 @@
 
 package org.apache.paimon.spark.procedure
 
-import org.apache.paimon.Snapshot
+import org.apache.paimon.{CoreOptions, Snapshot}
 import org.apache.paimon.Snapshot.CommitKind
-import org.apache.paimon.append.dataevolution.{DataEvolutionCompactTask, DataEvolutionNormalCompactTask}
-import org.apache.paimon.data.BinaryRow
+import org.apache.paimon.append.dataevolution.{DataEvolutionCompactTask, DataEvolutionDeletionVectorRewritePlanner, DataEvolutionDeletionVectorRewriteTask, DataEvolutionNormalCompactTask}
+import org.apache.paimon.data.{BinaryRow, BinaryString, GenericRow}
 import org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX
 import org.apache.paimon.format.blob.BlobFileFormat
-import org.apache.paimon.fs.Path
-import org.apache.paimon.io.DataFileMeta
+import org.apache.paimon.fs.{Path, SeekableInputStream}
+import org.apache.paimon.fs.local.LocalFileIO
+import org.apache.paimon.index.IndexFileMeta
+import org.apache.paimon.io.{CompactIncrement, DataFileMeta}
 import org.apache.paimon.manifest.FileSource
+import org.apache.paimon.operation.LocalOrphanFilesClean
 import org.apache.paimon.operation.commit.DataEvolutionRowRangeConflictException
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.spark.PaimonSparkTestBase
@@ -34,11 +37,14 @@ import org.apache.paimon.spark.catalyst.analysis.PaimonRelation
 import org.apache.paimon.spark.commands.{DataEvolutionCompactMergeConflictRewriter, DataEvolutionPaimonWriter, PaimonSparkWriter}
 import org.apache.paimon.spark.commands.CompactRowIdRangeIndex
 import org.apache.paimon.spark.utils.SparkProcedureUtils
-import org.apache.paimon.table.FileStoreTable
-import org.apache.paimon.table.source.{DataSplit, EndOfScanException, IncrementalSplit}
+import org.apache.paimon.table.{AppendOnlyFileStoreTable, FileStoreTable}
+import org.apache.paimon.table.BucketMode.UNAWARE_BUCKET
+import org.apache.paimon.table.sink.{CommitMessage, CommitMessageImpl, TableCommitImpl}
+import org.apache.paimon.table.source.{DataSplit, IncrementalSplit}
 import org.apache.paimon.table.source.snapshot.SnapshotReader
 import org.apache.paimon.utils.Range
 
+import org.apache.spark.{SparkException, TaskContext}
 import org.apache.spark.api.java.JavaSparkContext
 import org.apache.spark.scheduler.{SparkListener, SparkListenerStageSubmitted}
 import org.apache.spark.sql.{Dataset, Row}
@@ -49,10 +55,12 @@ import org.assertj.core.api.Assertions
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.scalatest.time.Span
 
+import java.io.IOException
 import java.lang.reflect.{InvocationHandler, Method, Proxy}
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 
 import scala.collection.JavaConverters._
@@ -487,6 +495,70 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
             Row(1, "a", "p1") :: Row(2, "b", "p2") :: Row(3, "c", "p1") :: Row(4, "d", "p2") :: Nil)
         }
       })
+  }
+
+  test("Paimon Procedure: compact options_map preserves commas and overrides options") {
+    withTable("T") {
+      spark.sql("""
+                  |CREATE TABLE T (id INT, value STRING)
+                  |TBLPROPERTIES ('primary-key'='id', 'bucket'='1',
+                  |  'write-only'='true', 'num-levels'='2')
+                  |""".stripMargin)
+      spark.sql("INSERT INTO T VALUES (1, 'a')")
+      spark.sql("INSERT INTO T VALUES (2, 'b')")
+      val table = loadTable("T")
+      val schemaManager = table.schemaManager()
+      val storedOptions = schemaManager.latest().get().options().asScala.toMap
+      val formatKey = CoreOptions.FILE_FORMAT_PER_LEVEL.key()
+
+      checkAnswer(
+        spark.sql(
+          s"CALL sys.compact(table => 'T', options => '$formatKey=0:orc', " +
+            s"options_map => map('$formatKey', '0:avro,1:avro'))"),
+        Seq(Row(true)))
+
+      val files = table.newSnapshotReader.read.dataSplits.asScala.flatMap(_.dataFiles.asScala)
+      assert(files.nonEmpty)
+      assert(files.forall(file => file.level() == 1 && file.fileName().endsWith(".avro")))
+      checkAnswer(spark.sql("SELECT * FROM T"), Seq(Row(1, "a"), Row(2, "b")))
+      assert(schemaManager.latest().get().options().asScala.toMap == storedOptions)
+    }
+  }
+
+  test("Paimon Procedure: compact specified bucket ranges") {
+    withTable("T") {
+      spark.sql("""
+                  |CREATE TABLE T (id INT, value STRING)
+                  |TBLPROPERTIES ('primary-key'='id', 'bucket'='4', 'write-only'='true')
+                  |""".stripMargin)
+
+      val table = loadTable("T")
+      spark.sql("INSERT INTO T SELECT id, 'first' FROM range(0, 40)")
+      spark.sql("INSERT INTO T SELECT id, 'second' FROM range(40, 80)")
+
+      spark.sql("CALL sys.compact(table => 'T', compact_strategy => 'full', buckets => '0-1')")
+
+      val filesPerBucket = table.newSnapshotReader.read.dataSplits.asScala
+        .map(split => split.bucket -> split.dataFiles.size)
+        .toMap
+      Assertions.assertThat(filesPerBucket(0)).isEqualTo(1)
+      Assertions.assertThat(filesPerBucket(1)).isEqualTo(1)
+      Assertions.assertThat(filesPerBucket(2)).isEqualTo(2)
+      Assertions.assertThat(filesPerBucket(3)).isEqualTo(2)
+    }
+  }
+
+  test("Paimon Procedure: reject buckets for dynamic bucket table") {
+    withTable("T") {
+      spark.sql("""
+                  |CREATE TABLE T (id INT, value STRING)
+                  |TBLPROPERTIES ('primary-key'='id', 'bucket'='-1', 'write-only'='true')
+                  |""".stripMargin)
+
+      assertThatThrownBy(
+        () => spark.sql("CALL sys.compact(table => 'T', buckets => '0')").collect())
+        .hasMessageContaining("Specifying buckets is only supported for fixed-bucket tables")
+    }
   }
 
   test("Paimon Procedure: compact aware bucket pk table with many small files") {
@@ -1495,6 +1567,59 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
     }
   }
 
+  test("Paimon Procedure: hilbert sort compact on a date column") {
+    withTable("T") {
+      spark.sql(s"""
+                   |CREATE TABLE T (id INT, dt DATE)
+                   |TBLPROPERTIES ('bucket'='-1')
+                   |""".stripMargin)
+      spark.sql("INSERT INTO T VALUES (1, DATE '2024-01-03'), (2, DATE '1969-12-31'), (3, null)")
+      spark.sql("INSERT INTO T VALUES (4, DATE '2024-01-01')")
+
+      withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
+        checkAnswer(
+          spark.sql(
+            "CALL paimon.sys.compact(table => 'T', order_strategy => 'hilbert', order_by => 'dt,id')"),
+          Row(true) :: Nil)
+      }
+      checkAnswer(
+        spark.sql("SELECT * FROM T ORDER BY id"),
+        Row(1, java.sql.Date.valueOf("2024-01-03")) ::
+          Row(2, java.sql.Date.valueOf("1969-12-31")) ::
+          Row(3, null) ::
+          Row(4, java.sql.Date.valueOf("2024-01-01")) :: Nil
+      )
+    }
+  }
+
+  test("Paimon Procedure: hilbert sort compact keeps negative and positive doubles apart") {
+    withTable("T") {
+      spark.sql(s"""
+                   |CREATE TABLE T (x DOUBLE, y DOUBLE)
+                   |TBLPROPERTIES ('bucket'='-1')
+                   |""".stripMargin)
+      val values = Seq(-4.5, -3.5, -2.5, -1.5, 1.5, 2.5, 3.5, 4.5)
+      val points = for (x <- values; y <- values) yield s"($x, $y)"
+      spark.sql(s"INSERT INTO T VALUES ${points.mkString(", ")}")
+
+      checkAnswer(
+        spark.sql(
+          "CALL paimon.sys.compact(table => 'T', order_strategy => 'hilbert', order_by => 'x,y')"),
+        Row(true) :: Nil)
+
+      // The curve visits one half of the plane before the other, so along the clustered order
+      // one of the two coordinates changes sign exactly once. A key that ignores the sign puts
+      // x and -x on the same point and interleaves both signs.
+      val rows = spark.sql("SELECT x, y FROM T").collect()
+      Assertions.assertThat(rows.length).isEqualTo(64)
+      def signChanges(column: Int): Int =
+        rows
+          .sliding(2)
+          .count(pair => (pair(0).getDouble(column) < 0) != (pair(1).getDouble(column) < 0))
+      Assertions.assertThat(math.min(signChanges(0), signChanges(1))).isEqualTo(1)
+    }
+  }
+
   test("Paimon Procedure: incremental clustering with local-sort mode") {
     withTable("T") {
       spark.sql(s"""
@@ -1713,6 +1838,49 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
     }
   }
 
+  test("Paimon Procedure: compact partitions keep leading zeros of string values") {
+    def checkCompactedPartition(
+        hhType: String,
+        hhValues: Seq[String],
+        partitions: String,
+        expectedFileCounts: Seq[Row]): Unit = {
+      withTable("T") {
+        spark.sql(s"""
+                     |CREATE TABLE T (id INT, hh $hhType)
+                     |TBLPROPERTIES ('bucket'='-1', 'write-only'='true')
+                     |PARTITIONED BY (hh)
+                     |""".stripMargin)
+        hhValues.foreach {
+          hh =>
+            spark.sql(s"INSERT INTO T VALUES (1, $hh)")
+            spark.sql(s"INSERT INTO T VALUES (2, $hh)")
+        }
+        checkAnswer(
+          spark.sql(
+            s"CALL sys.compact(table => 'T', partitions => '$partitions', options => 'compaction.min.file-num=2')"),
+          Row(true) :: Nil)
+        checkAnswer(
+          spark.sql("SELECT partition, count(*) FROM `T$files` GROUP BY partition"),
+          expectedFileCounts)
+      }
+    }
+
+    // an unquoted value of a string partition is kept as written
+    checkCompactedPartition(
+      "STRING",
+      Seq("'08'", "'8'"),
+      "hh=08",
+      Row("{08}", 1L) :: Row("{8}", 2L) :: Nil)
+    // a quoted value of a string partition is still unquoted
+    checkCompactedPartition(
+      "STRING",
+      Seq("'08'", "'8'"),
+      "hh=\"08\"",
+      Row("{08}", 1L) :: Row("{8}", 2L) :: Nil)
+    // a numeric partition still matches by value
+    checkCompactedPartition("INT", Seq("8", "9"), "hh=08", Row("{8}", 1L) :: Row("{9}", 2L) :: Nil)
+  }
+
   test("Paimon Procedure: compact with invalid partition key") {
     withTable("T") {
       spark.sql(s"""
@@ -1725,6 +1893,253 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
         spark.sql("CALL sys.compact(table => 'T', partitions => 'pt=2024-01-01')")
       }
       Assertions.assertThat(e.getMessage.contains("Partition keys [pt] are invalid"))
+    }
+  }
+
+  test("Paimon Procedure: finish the last compact batch without chasing concurrent appends") {
+    for (candidateFilesPerBatch <- Seq(1, 2, 3)) {
+      withTable("T") {
+        sql("""
+              |CREATE TABLE T (id INT, pt STRING)
+              |TBLPROPERTIES (
+              |  'bucket' = '-1',
+              |  'file.format' = 'avro',
+              |  'write-only' = 'true',
+              |  'row-tracking.enabled' = 'true',
+              |  'data-evolution.enabled' = 'true',
+              |  'compaction.min.file-num' = '2')
+              |PARTITIONED BY (pt)
+              |""".stripMargin)
+        sql("INSERT INTO T VALUES (1, 'p0')")
+        sql("INSERT INTO T VALUES (2, 'p0')")
+        val table = loadTable("T")
+        val beforeSnapshot = lastSnapshotId(table)
+        val attempts = new AtomicInteger()
+
+        CompactProcedure.executeDataEvolutionCompaction(
+          table,
+          null,
+          null,
+          null,
+          new JavaSparkContext(spark.sparkContext),
+          spark,
+          Int.box(candidateFilesPerBatch),
+          _ => {
+            assert(attempts.incrementAndGet() == 1, "Compacted concurrent appends after scan ended")
+            sql("INSERT INTO T VALUES (3, 'p1')")
+            sql("INSERT INTO T VALUES (4, 'p1')")
+          }
+        )
+
+        assert(attempts.get() == 1)
+        assert(lastSnapshotId(table) == beforeSnapshot + 3)
+        checkAnswer(
+          sql("SELECT partition, count(*) FROM `T$files` GROUP BY partition"),
+          Seq(Row("{p0}", 1L), Row("{p1}", 2L)))
+        checkAnswer(
+          sql("SELECT id, pt FROM T"),
+          Seq(Row(1, "p0"), Row(2, "p0"), Row(3, "p1"), Row(4, "p1")))
+      }
+    }
+  }
+
+  test("Paimon Procedure: continue a compact batch below its limit when more ranges remain") {
+    withTable("T") {
+      sql("""
+            |CREATE TABLE T (id INT, pt STRING)
+            |TBLPROPERTIES (
+            |  'bucket' = '-1',
+            |  'file.format' = 'avro',
+            |  'write-only' = 'true',
+            |  'row-tracking.enabled' = 'true',
+            |  'data-evolution.enabled' = 'true',
+            |  'compaction.min.file-num' = '2')
+            |PARTITIONED BY (pt)
+            |""".stripMargin)
+      sql("INSERT INTO T VALUES (1, 'p0')")
+      sql("INSERT INTO T VALUES (2, 'p0')")
+      sql("INSERT INTO T VALUES (3, 'p1')")
+      sql("INSERT INTO T VALUES (4, 'p1')")
+      val table = loadTable("T")
+      val beforeSnapshot = lastSnapshotId(table)
+
+      CompactProcedure.executeDataEvolutionCompaction(
+        table,
+        null,
+        null,
+        new JavaSparkContext(spark.sparkContext),
+        spark,
+        Int.box(3))
+
+      assert(lastSnapshotId(table) == beforeSnapshot + 2)
+      checkAnswer(
+        sql("SELECT partition, count(*) FROM `T$files` GROUP BY partition"),
+        Seq(Row("{p0}", 1L), Row("{p1}", 1L)))
+      checkAnswer(
+        sql("SELECT id, pt FROM T"),
+        Seq(Row(1, "p0"), Row(2, "p0"), Row(3, "p1"), Row(4, "p1")))
+    }
+  }
+
+  test("Paimon Procedure: finish an empty final rewrite batch") {
+    withTable("T") {
+      val table = createCompactMergeRaceTable()
+      val snapshot = table.latestSnapshot().get()
+      val rounds = new AtomicInteger()
+      val planner: java.util.function.Function[Snapshot, DataEvolutionRewriteExecutor.PlanResult] =
+        planningSnapshot => {
+          assert(planningSnapshot.id() == snapshot.id())
+          val round = rounds.incrementAndGet()
+          assert(round <= 2, "Replanned after an empty final batch")
+          new DataEvolutionRewriteExecutor.PlanResult(util.Collections.emptyList(), round == 2)
+        }
+
+      DataEvolutionRewriteExecutor.execute(
+        table,
+        snapshot,
+        planner,
+        new JavaSparkContext(spark.sparkContext),
+        spark,
+        _ => fail("Committed an empty rewrite batch"))
+
+      assert(rounds.get() == 2)
+      assert(lastSnapshotId(table) == snapshot.id())
+    }
+  }
+
+  test("Paimon Procedure: split oversized files once per compact invocation across batches") {
+    withTable("T") {
+      sql("""
+            |CREATE TABLE T (id INT, value STRING, picture BINARY, pt STRING)
+            |TBLPROPERTIES (
+            |  'bucket' = '-1',
+            |  'file.format' = 'avro',
+            |  'row-tracking.enabled' = 'true',
+            |  'data-evolution.enabled' = 'true',
+            |  'blob-field' = 'picture',
+            |  'compaction.min.file-num' = '2')
+            |PARTITIONED BY (pt)
+            |""".stripMargin)
+      for (pt <- Seq("p0", "p1")) {
+        sql(s"""
+               |INSERT INTO T SELECT /*+ REPARTITION(1) */
+               |id, concat('value-', id), CAST('blob' AS BINARY), '$pt' FROM range(0, 1)
+               |""".stripMargin)
+        sql(s"""
+               |INSERT INTO T SELECT /*+ REPARTITION(1) */
+               |id, concat('value-', id), CAST('blob' AS BINARY), '$pt' FROM range(1, 100)
+               |""".stripMargin)
+      }
+      val initial = loadTable("T")
+      CompactProcedure.executeDataEvolutionCompaction(
+        initial,
+        null,
+        null,
+        new JavaSparkContext(spark.sparkContext),
+        spark,
+        Int.box(2))
+      val targetSize = normalDataFiles(initial).map(_.fileSize()).min / 4
+      // Each normal file retains BLOB ranges for one row and 99 rows. The estimated
+      // cut lands inside the latter, so the safe output remains the full 100 rows.
+      val table = initial.copy(
+        Map(
+          "target-file-size" -> s"$targetSize b",
+          "compaction.min.file-num" -> "10",
+          "data-evolution.compaction.split-large-files" -> "true").asJava)
+      assert(normalDataFiles(table).size == 2)
+      for (_ <- 0 until 2) {
+        val beforeFiles = normalDataFiles(table).map(_.fileName()).toSet
+        val beforeSnapshot = lastSnapshotId(table)
+        val attempts = new AtomicInteger()
+        CompactProcedure.executeDataEvolutionCompaction(
+          table,
+          null,
+          null,
+          null,
+          new JavaSparkContext(spark.sparkContext),
+          spark,
+          Int.box(1),
+          _ => assert(attempts.incrementAndGet() <= 2, "Recompacted this invocation's output")
+        )
+
+        val afterFiles = normalDataFiles(table)
+        assert(attempts.get() == 2)
+        assert(lastSnapshotId(table) == beforeSnapshot + 2)
+        assert(afterFiles.size == 2)
+        assert(
+          afterFiles.forall(file => file.rowCount() == 100 && file.fileSize() > 2 * targetSize))
+        assert(afterFiles.forall(file => !beforeFiles.contains(file.fileName())))
+      }
+      checkAnswer(
+        sql("SELECT id, value, pt FROM T ORDER BY id, pt"),
+        (0 until 100).flatMap(id => Seq("p0", "p1").map(pt => Row(id, s"value-$id", pt))))
+    }
+  }
+
+  test("Paimon Procedure: data evolution vector compaction does not recompact rolled output") {
+    withTable("T") {
+      sql("""
+            |CREATE TABLE T (id INT, embedding ARRAY<FLOAT>)
+            |TBLPROPERTIES (
+            |  'bucket' = '-1',
+            |  'row-tracking.enabled' = 'true',
+            |  'data-evolution.enabled' = 'true',
+            |  'vector.file.format' = 'parquet',
+            |  'vector-field' = 'embedding',
+            |  'field.embedding.vector-dim' = '2',
+            |  'vector-compaction.enabled' = 'true',
+            |  'compaction.min.file-num' = '2')
+            |""".stripMargin)
+      for (start <- Seq(0, 1250)) {
+        sql(s"""
+               |INSERT INTO T SELECT /*+ REPARTITION(1) */
+               |CAST(id AS INT), array(CAST(id AS FLOAT), 0.0f) FROM range($start, ${start + 1250})
+               |""".stripMargin)
+      }
+      // Non-overlapping files are only rewritten when small; overlap them with an update.
+      sql("""
+            |MERGE INTO T USING (SELECT CAST(id AS INT) AS id FROM range(0, 1250)) S
+            |ON T.id = S.id
+            |WHEN MATCHED THEN UPDATE SET T.embedding = array(CAST(S.id AS FLOAT), 0.0f)
+            |""".stripMargin)
+      sql("ALTER TABLE T SET TBLPROPERTIES ('vector.target-file-size' = '1 b')")
+
+      def vectorRanges(): Seq[Range] = loadTable("T")
+        .newSnapshotReader()
+        .read()
+        .dataSplits()
+        .asScala
+        .flatMap(_.dataFiles().asScala)
+        .filter(_.fileName().contains(".vector."))
+        .map(_.nonNullRowIdRange())
+        .sortBy(_.from)
+        .toSeq
+      assert(
+        vectorRanges() == Seq(new Range(0, 1249), new Range(0, 1249), new Range(1250, 2499)),
+        vectorRanges())
+
+      val table = loadTable("T")
+      val beforeSnapshot = lastSnapshotId(table)
+      val attempts = new AtomicInteger()
+      CompactProcedure.executeDataEvolutionCompaction(
+        table,
+        null,
+        null,
+        null,
+        new JavaSparkContext(spark.sparkContext),
+        spark,
+        null,
+        _ => assert(attempts.incrementAndGet() <= 1, "Recompacted this invocation's output")
+      )
+
+      assert(lastSnapshotId(table) == beforeSnapshot + 1)
+      // The rolling writer checks the target size every 1000 rows.
+      assert(
+        vectorRanges() == Seq(new Range(0, 999), new Range(1000, 1999), new Range(2000, 2499)),
+        vectorRanges())
+      checkAnswer(
+        sql("SELECT id, embedding[0] FROM T ORDER BY id"),
+        (0 until 2500).map(id => Row(id, id.toFloat)))
     }
   }
 
@@ -1835,8 +2250,9 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
                 .writePartialFields(updateRows, Seq("value"))
 
             val writer = PaimonSparkWriter(table)
-            writer.rowIdCheckConflict(updateSnapshot.id())
-            writer.commit(updateMessages)
+            writer.commit(
+              updateMessages.map(
+                _.asInstanceOf[CommitMessageImpl].withCheckFromSnapshot(updateSnapshot.id())))
             assert(table.latestSnapshot().get().operation() == null)
           }
         }
@@ -1910,8 +2326,9 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
                   .writePartialFields(updateRows, Seq("value", "extra"))
 
               val writer = PaimonSparkWriter(evolvedTable)
-              writer.rowIdCheckConflict(updateSnapshot.id())
-              writer.commit(updateMessages)
+              writer.commit(
+                updateMessages.map(
+                  _.asInstanceOf[CommitMessageImpl].withCheckFromSnapshot(updateSnapshot.id())))
             }
           }
         )
@@ -1933,6 +2350,8 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
         PaimonRelation.getPaimonRelation(spark.table("T").queryExecution.analyzed)
       val javaSparkContext = new JavaSparkContext(spark.sparkContext)
       val attempts = new AtomicInteger()
+      val observedCommits = new AtomicInteger()
+      val observedFiles = new util.HashSet[String]()
       val rewriteSnapshotId = new AtomicLong(-1L)
       val mergeFileAfterRewrite = new AtomicReference[DataFileMeta]()
       partialUpdate(table, "SELECT * FROM VALUES (1, 10), (2, 20) AS S(id, value)")
@@ -1940,19 +2359,20 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
       assert(normalFiles.size == 2)
       val stagedTask = new DataEvolutionNormalCompactTask(
         BinaryRow.EMPTY_ROW,
-        normalFiles.asJava
+        normalFiles.asJava,
+        util.Collections.emptyList[Range](),
+        false
       )
       val taskSnapshot = table.latestSnapshot().get()
       val planned = new AtomicBoolean(false)
       val rewriter = new DataEvolutionCompactMergeConflictRewriter(table, relation)
 
-      val planner: java.util.function.Function[Snapshot, util.List[DataEvolutionCompactTask]] =
+      val planner: java.util.function.Function[Snapshot, DataEvolutionRewriteExecutor.PlanResult] =
         _ => {
-          if (planned.compareAndSet(false, true)) {
-            util.Collections.singletonList(stagedTask)
-          } else {
-            throw new EndOfScanException()
-          }
+          assert(planned.compareAndSet(false, true), "Replanned after the final batch")
+          new DataEvolutionRewriteExecutor.PlanResult(
+            util.Collections.singletonList(stagedTask),
+            true)
         }
       val configurer: DataEvolutionRewriteExecutor.CommitConfigurer =
         _ => {
@@ -1987,7 +2407,19 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
         javaSparkContext,
         spark,
         configurer,
-        messageRewriter
+        messageRewriter,
+        messages => {
+          observedCommits.incrementAndGet()
+          messages.asScala.foreach {
+            message =>
+              message
+                .asInstanceOf[CommitMessageImpl]
+                .compactIncrement()
+                .compactAfter()
+                .asScala
+                .foreach(file => observedFiles.add(file.fileName()))
+          }
+        }
       )
 
       Assertions.assertThat(attempts.get()).isEqualTo(2)
@@ -2000,6 +2432,10 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
             file.fileName() != mergeFile.fileName())
       assert(bridgeFiles.size == 1, bridgeFiles)
       val bridgeFile = bridgeFiles.head
+      assert(observedCommits.get() == 1)
+      assert(observedFiles.size() == 2)
+      assert(observedFiles.contains(bridgeFile.fileName()))
+      assert(!observedFiles.contains(mergeFile.fileName()))
       assert(bridgeFile.maxSequenceNumber() == rewriteSnapshotId.get())
       assert(bridgeFile.maxSequenceNumber() < mergeFile.maxSequenceNumber())
       assert(mergeFile.maxSequenceNumber() < table.latestSnapshot().get().id())
@@ -2017,7 +2453,9 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
 
       val stagedTask = new DataEvolutionNormalCompactTask(
         BinaryRow.EMPTY_ROW,
-        normalFiles.asJava
+        normalFiles.asJava,
+        util.Collections.emptyList[Range](),
+        false
       )
       val stagedUser = "staged-compact"
       val stagedMessage = stagedTask.doCompact(table, stagedUser)
@@ -2031,7 +2469,9 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
 
       val concurrentTask = new DataEvolutionNormalCompactTask(
         BinaryRow.EMPTY_ROW,
-        normalDataFiles(table).asJava
+        normalDataFiles(table).asJava,
+        util.Collections.emptyList[Range](),
+        false
       )
       val concurrentUser = "concurrent-compact"
       val concurrentMessage = concurrentTask.doCompact(table, concurrentUser)
@@ -2058,6 +2498,153 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
     }
   }
 
+  test("Paimon Procedure: compact rebase preserves nested sub-field merge updates") {
+    withTable("T") {
+      sql("""
+            |CREATE TABLE T (id INT, value INT, nest STRUCT<a: INT, b: STRING>)
+            |TBLPROPERTIES (
+            |  'bucket' = '-1',
+            |  'row-tracking.enabled' = 'true',
+            |  'data-evolution.enabled' = 'true',
+            |  'data-evolution.nested-field.enabled' = 'true',
+            |  'compaction.min.file-num' = '2',
+            |  'commit.max-retries' = '3',
+            |  'commit.min-retry-wait' = '1 ms',
+            |  'commit.max-retry-wait' = '1 ms')
+            |""".stripMargin)
+      sql("""
+            |INSERT INTO T
+            |SELECT /*+ REPARTITION(1) */ id, value, named_struct('a', a, 'b', b)
+            |FROM VALUES (1, 10, 100, 'x'), (2, 20, 200, 'y') AS S(id, value, a, b)
+            |""".stripMargin)
+      val table = loadTable("T")
+      val relation =
+        PaimonRelation.getPaimonRelation(spark.table("T").queryExecution.analyzed)
+
+      // a whole-column partial update, so the staged compact task has two files to merge
+      nestedPartialUpdate(
+        table,
+        "T.value = S.value",
+        "SELECT * FROM VALUES (1, 11), (2, 21) AS S(id, value)")
+      val normalFiles = normalDataFiles(table)
+      assert(normalFiles.size == 2)
+
+      val stagedTask = new DataEvolutionNormalCompactTask(
+        BinaryRow.EMPTY_ROW,
+        normalFiles.asJava,
+        util.Collections.emptyList[Range](),
+        false
+      )
+      val stagedMessage = stagedTask.doCompact(table, "staged-compact")
+      val baseSnapshot = table.latestSnapshot().get()
+
+      // a MERGE landing after the compact was staged, touching a top-level column AND a sub-field
+      val mergeFile = nestedPartialUpdate(
+        table,
+        "T.value = S.value, T.nest.a = S.value * 10",
+        "SELECT * FROM VALUES (1, 12), (2, 22) AS S(id, value)")
+      assert(
+        mergeFile.writeCols().asScala == Seq("value", "nest.a"),
+        s"unexpected write cols: ${mergeFile.writeCols()}")
+      val beforeRebase = sql("SELECT id, value, nest.a, nest.b FROM T ORDER BY id").collect().toSeq
+      assert(
+        beforeRebase == Seq(Row(1, 12, 120, "x"), Row(2, 22, 220, "y")),
+        s"the MERGE itself is wrong before any rebase: $beforeRebase")
+
+      val latestSnapshot = table.latestSnapshot().get()
+      val rewritten = new DataEvolutionCompactMergeConflictRewriter(table, relation)
+        .rewrite(spark, baseSnapshot, latestSnapshot, util.Collections.singletonList(stagedMessage))
+      assert(rewritten.isPresent)
+
+      val commit = table.newCommit("rebased-compact")
+      try {
+        commit.commit(rewritten.get())
+      } finally {
+        commit.close()
+      }
+
+      // the rebased compact output must still carry the merged nest.a values
+      checkAnswer(
+        sql("SELECT id, value, nest.a, nest.b FROM T ORDER BY id"),
+        Seq(Row(1, 12, 120, "x"), Row(2, 22, 220, "y")))
+    }
+  }
+
+  test("Paimon Procedure: compact rebase covers a column written both whole and per sub-field") {
+    withTable("T") {
+      sql("""
+            |CREATE TABLE T (id INT, value INT, nest STRUCT<a: INT, b: STRING>)
+            |TBLPROPERTIES (
+            |  'bucket' = '-1',
+            |  'row-tracking.enabled' = 'true',
+            |  'data-evolution.enabled' = 'true',
+            |  'data-evolution.nested-field.enabled' = 'true',
+            |  'compaction.min.file-num' = '2',
+            |  'commit.max-retries' = '3',
+            |  'commit.min-retry-wait' = '1 ms',
+            |  'commit.max-retry-wait' = '1 ms')
+            |""".stripMargin)
+      sql("""
+            |INSERT INTO T
+            |SELECT /*+ REPARTITION(1) */ id, value, named_struct('a', a, 'b', b)
+            |FROM VALUES (1, 10, 100, 'x'), (2, 20, 200, 'y') AS S(id, value, a, b)
+            |""".stripMargin)
+      val table = loadTable("T")
+      val relation =
+        PaimonRelation.getPaimonRelation(spark.table("T").queryExecution.analyzed)
+
+      nestedPartialUpdate(
+        table,
+        "T.value = S.value",
+        "SELECT * FROM VALUES (1, 11), (2, 21) AS S(id, value)")
+      val normalFiles = normalDataFiles(table)
+      assert(normalFiles.size == 2)
+
+      val stagedTask = new DataEvolutionNormalCompactTask(
+        BinaryRow.EMPTY_ROW,
+        normalFiles.asJava,
+        util.Collections.emptyList[Range](),
+        false
+      )
+      val stagedMessage = stagedTask.doCompact(table, "staged-compact")
+      val baseSnapshot = table.latestSnapshot().get()
+
+      // one MERGE writes only the sub-field nest.a, a later one replaces the WHOLE nest column;
+      // the write paths of the two staged files must collapse to the whole column
+      val subFieldFile = nestedPartialUpdate(
+        table,
+        "T.nest.a = S.value * 10",
+        "SELECT * FROM VALUES (1, 12), (2, 22) AS S(id, value)")
+      assert(subFieldFile.writeCols().asScala == Seq("nest.a"))
+      val wholeColumnFile = nestedPartialUpdate(
+        table,
+        "T.nest = named_struct('a', S.value * 100, 'b', 'z')",
+        "SELECT * FROM VALUES (1, 13), (2, 23) AS S(id, value)")
+      assert(wholeColumnFile.writeCols().asScala == Seq("nest"))
+
+      val beforeRebase = sql("SELECT id, value, nest.a, nest.b FROM T ORDER BY id").collect().toSeq
+      assert(
+        beforeRebase == Seq(Row(1, 11, 1300, "z"), Row(2, 21, 2300, "z")),
+        s"the MERGEs themselves are wrong before any rebase: $beforeRebase")
+
+      val latestSnapshot = table.latestSnapshot().get()
+      val rewritten = new DataEvolutionCompactMergeConflictRewriter(table, relation)
+        .rewrite(spark, baseSnapshot, latestSnapshot, util.Collections.singletonList(stagedMessage))
+      assert(rewritten.isPresent)
+
+      val commit = table.newCommit("rebased-compact")
+      try {
+        commit.commit(rewritten.get())
+      } finally {
+        commit.close()
+      }
+
+      checkAnswer(
+        sql("SELECT id, value, nest.a, nest.b FROM T ORDER BY id"),
+        Seq(Row(1, 11, 1300, "z"), Row(2, 21, 2300, "z")))
+    }
+  }
+
   test("Paimon Procedure: reject compact rebase when compact lands after rewrite") {
     withTable("T") {
       val table = createCompactMergeRaceTable()
@@ -2070,19 +2657,20 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
       assert(normalFiles.size == 2)
       val stagedTask = new DataEvolutionNormalCompactTask(
         BinaryRow.EMPTY_ROW,
-        normalFiles.asJava
+        normalFiles.asJava,
+        util.Collections.emptyList[Range](),
+        false
       )
       val taskSnapshot = table.latestSnapshot().get()
       val planned = new AtomicBoolean(false)
       val rewriter = new DataEvolutionCompactMergeConflictRewriter(table, relation)
 
-      val planner: java.util.function.Function[Snapshot, util.List[DataEvolutionCompactTask]] =
+      val planner: java.util.function.Function[Snapshot, DataEvolutionRewriteExecutor.PlanResult] =
         _ => {
-          if (planned.compareAndSet(false, true)) {
-            util.Collections.singletonList(stagedTask)
-          } else {
-            throw new EndOfScanException()
-          }
+          assert(planned.compareAndSet(false, true), "Replanned after the final batch")
+          new DataEvolutionRewriteExecutor.PlanResult(
+            util.Collections.singletonList(stagedTask),
+            true)
         }
       val configurer: DataEvolutionRewriteExecutor.CommitConfigurer =
         _ => {
@@ -2096,7 +2684,9 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
             case 1 =>
               val concurrentTask = new DataEvolutionNormalCompactTask(
                 BinaryRow.EMPTY_ROW,
-                normalDataFiles(table).asJava
+                normalDataFiles(table).asJava,
+                util.Collections.emptyList[Range](),
+                false
               )
               val compactUser = "concurrent-compact"
               val compactMessage = concurrentTask.doCompact(table, compactUser)
@@ -2233,8 +2823,9 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
                 .writePartialFields(updateRows, Seq("value"))
 
             val writer = PaimonSparkWriter(table)
-            writer.rowIdCheckConflict(updateSnapshot.id())
-            writer.commit(updateMessages)
+            writer.commit(
+              updateMessages.map(
+                _.asInstanceOf[CommitMessageImpl].withCheckFromSnapshot(updateSnapshot.id())))
           }
         }
       )
@@ -2325,13 +2916,15 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
                 .writePartialFields(updateRows, Seq("value"))
 
             val writer = PaimonSparkWriter(table)
-            writer.rowIdCheckConflict(updateSnapshot.id())
-            writer.commit(updateMessages)
+            writer.commit(
+              updateMessages.map(
+                _.asInstanceOf[CommitMessageImpl].withCheckFromSnapshot(updateSnapshot.id())))
           }
         }
       )
 
-      Assertions.assertThat(attempts.get()).isEqualTo(4)
+      // The third attempt commits the final batch; do not recompact the rebased outputs.
+      Assertions.assertThat(attempts.get()).isEqualTo(3)
       Assertions.assertThat(firstRetryFiles.nonEmpty).isTrue
       checkAnswer(sql("SELECT id, value FROM T ORDER BY id"), Seq(Row(1, 12), Row(2, 20)))
     }
@@ -2415,7 +3008,9 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
       Assertions.assertThat(deletionVectorIndexFileCount(table)).isEqualTo(1)
       val snapshotBefore = lastSnapshotId(table)
 
-      executeDataEvolutionCompaction(table, candidateFilesPerBatch = 2)
+      executeDataEvolutionCompaction(
+        table.copy(Map("deletion-vector.index-file.target-size" -> "1 b").asJava),
+        candidateFilesPerBatch = 2)
 
       Assertions.assertThat(lastSnapshotId(table)).isEqualTo(snapshotBefore + 2)
       Assertions
@@ -2427,6 +3022,286 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
         Seq(Row(1, "p0", 1L), Row(2, "p1", 2L), Row(4, "p0", 4L))
       )
     }
+  }
+
+  test("Paimon Procedure: clean outputs of failed deletion vector rewrite partitions") {
+    withTable("T") {
+      sql("""
+            |CREATE TABLE T (id INT, value STRING)
+            |TBLPROPERTIES (
+            |  'bucket' = '-1', 'row-tracking.enabled' = 'true',
+            |  'data-evolution.enabled' = 'true', 'deletion-vectors.enabled' = 'true')
+            |""".stripMargin)
+      sql("INSERT INTO T VALUES (0, 'zero')")
+      sql("INSERT INTO T VALUES (1, 'one')")
+      sql("DELETE FROM T WHERE id = 0")
+      val table = loadTable("T").copy(Map("deletion-vector.index-file.target-size" -> "1 b").asJava)
+      val snapshot = table.latestSnapshot().get()
+      val compact = new DataEvolutionNormalCompactTask(
+        BinaryRow.EMPTY_ROW,
+        normalDataFiles(table).asJava,
+        util.Collections.emptyList[Range](),
+        false).doCompact(table, "failed-dv-rewrite")
+      val tasks = new DataEvolutionDeletionVectorRewritePlanner(table, snapshot)
+        .plan(util.Collections.singletonList(compact))
+      val serializer = new DataEvolutionDeletionVectorRewriteTask.Serializer()
+      val taskBytes = serializer.serialize(tasks.get(0))
+      val handler = table.store().newIndexFileHandler()
+      val oldIndex = handler.scan(snapshot, DELETION_VECTORS_INDEX, BinaryRow.EMPTY_ROW, 0).get(0)
+      val directory = handler.dvIndex(BinaryRow.EMPTY_ROW, 0).path(oldIndex).getParent
+      def indexFiles(): Set[Path] = table.fileIO().listStatus(directory).map(_.getPath).toSet
+      val filesBefore = indexFiles()
+
+      // The first rewrite writes a file; deserializing the following task then fails.
+      assertThatThrownBy(
+        () =>
+          DataEvolutionRewriteExecutor.rewriteDeletionVectorPartition(
+            table,
+            util.Arrays.asList(taskBytes, Array.emptyByteArray).iterator(),
+            null))
+        .isInstanceOf(classOf[java.io.IOException])
+      Assertions.assertThat(indexFiles()).isEqualTo(filesBefore)
+
+      Seq("success", "failure", "cancel").foreach {
+        outcome =>
+          val module = Class.forName("org.apache.spark.TaskContext$").getField("MODULE$").get(null)
+          val context = module.getClass.getMethod("empty").invoke(module).asInstanceOf[TaskContext]
+          val messages = DataEvolutionRewriteExecutor.rewriteDeletionVectorPartition(
+            table,
+            util.Collections.singletonList(taskBytes).iterator(),
+            context)
+          assert(!messages.isEmpty)
+          val outputs = indexFiles() -- filesBefore
+          assert(outputs.nonEmpty)
+          if (outcome == "failure") {
+            context.getClass
+              .getMethod("markTaskFailed", classOf[Throwable])
+              .invoke(context, new IllegalStateException("Injected failure"))
+          } else if (outcome == "cancel") {
+            context.getClass.getMethod("markInterrupted", classOf[String]).invoke(context, "cancel")
+          }
+          context.getClass.getMethod("markTaskCompleted", classOf[Option[_]]).invoke(context, None)
+          if (outcome == "success") {
+            Assertions.assertThat(indexFiles()).isEqualTo(filesBefore ++ outputs)
+            outputs.foreach(table.fileIO().deleteQuietly)
+          } else {
+            Assertions.assertThat(indexFiles()).isEqualTo(filesBefore)
+          }
+      }
+      Assertions.assertThat(lastSnapshotId(table)).isEqualTo(snapshot.id())
+      Assertions.assertThat(deletionVectorCardinality(table)).isEqualTo(1)
+      checkAnswer(sql("SELECT id, value FROM T"), Seq(Row(1, "one")))
+    }
+  }
+
+  test("Paimon Procedure: retry distributed deletion vector preparation") {
+    withTable("T") {
+      sql("""
+            |CREATE TABLE T (id INT, value STRING)
+            |TBLPROPERTIES (
+            |  'bucket' = '-1', 'row-tracking.enabled' = 'true',
+            |  'data-evolution.enabled' = 'true', 'deletion-vectors.enabled' = 'true',
+            |  'commit.min-retry-wait' = '1 ms', 'commit.max-retry-wait' = '1 ms')
+            |""".stripMargin)
+      sql("INSERT INTO T VALUES (0, 'zero')")
+      sql("INSERT INTO T VALUES (1, 'one')")
+      sql("DELETE FROM T WHERE id = 0")
+      val table = loadTable("T").copy(Map("deletion-vector.index-file.target-size" -> "1 b").asJava)
+      val snapshot = table.latestSnapshot().get()
+      val task = new DataEvolutionNormalCompactTask(
+        BinaryRow.EMPTY_ROW,
+        normalDataFiles(table).asJava,
+        util.Collections.emptyList[Range](),
+        false)
+      val attempts = new AtomicInteger()
+      val abortedIndexes = new util.ArrayList[IndexFileMeta]()
+      val configurer = new DataEvolutionRewriteExecutor.CommitConfigurer {
+        override def configure(commit: TableCommitImpl): Unit = {}
+
+        override def prepareMessages(base: Snapshot, messages: util.List[CommitMessage]): Unit = {
+          if (attempts.getAndIncrement() == 0) {
+            messages.asScala.foreach(
+              message =>
+                abortedIndexes.addAll(
+                  message.asInstanceOf[CommitMessageImpl].compactIncrement().newIndexFiles()))
+            throw new DataEvolutionRowRangeConflictException("Injected DV preparation conflict.")
+          }
+        }
+      }
+      DataEvolutionRewriteExecutor.execute(
+        table,
+        snapshot,
+        _ =>
+          new DataEvolutionRewriteExecutor.PlanResult(util.Collections.singletonList(task), true),
+        new JavaSparkContext(spark.sparkContext),
+        spark,
+        configurer,
+        (_, _, _, messages) => util.Optional.of(messages)
+      )
+
+      Assertions.assertThat(attempts.get()).isEqualTo(2)
+      assert(!abortedIndexes.isEmpty)
+      val index = table.store().newIndexFileHandler().dvIndex(BinaryRow.EMPTY_ROW, -1)
+      abortedIndexes.asScala.foreach(file => assert(!index.exists(file)))
+      Assertions.assertThat(deletionVectorCardinality(table)).isEqualTo(1)
+      checkAnswer(sql("SELECT id, value FROM T"), Seq(Row(1, "one")))
+    }
+  }
+
+  test("Paimon Procedure: equal-range DV rewrite follows the configured bitmap format") {
+    withTable("T") {
+      sql("""CREATE TABLE T (id INT, value STRING) TBLPROPERTIES (
+            |'bucket'='-1', 'row-tracking.enabled'='true',
+            |'data-evolution.enabled'='true', 'deletion-vectors.enabled'='true')
+            |""".stripMargin)
+      sql(
+        "INSERT INTO T SELECT /*+ COALESCE(1) */ * FROM VALUES (0, 'zero'), (1, 'one') AS s(id, value)")
+      sql("DELETE FROM T WHERE id = 0")
+      sql("ALTER TABLE T SET TBLPROPERTIES ('deletion-vectors.bitmap64'='true')")
+      val table = loadTable("T")
+      val files = normalDataFiles(table)
+      assert(files.size == 1)
+      val task = new DataEvolutionNormalCompactTask(
+        BinaryRow.EMPTY_ROW,
+        files.asJava,
+        util.Collections.emptyList[Range](),
+        false)
+      DataEvolutionRewriteExecutor.execute(
+        table,
+        table.latestSnapshot().get(),
+        _ =>
+          new DataEvolutionRewriteExecutor.PlanResult(util.Collections.singletonList(task), true),
+        new JavaSparkContext(spark.sparkContext),
+        spark,
+        new DataEvolutionRewriteExecutor.CommitConfigurer {
+          override def configure(commit: TableCommitImpl): Unit = {}
+        }
+      )
+      checkAnswer(sql("SELECT id, value FROM T"), Seq(Row(1, "one")))
+      sql("DELETE FROM T WHERE id = 1")
+      checkAnswer(sql("SELECT * FROM T"), Seq.empty)
+    }
+  }
+
+  Seq(false, true).foreach {
+    externalIndex =>
+      val suffix = if (externalIndex) " with external index root" else ""
+      test(s"Paimon Procedure: recover outputs after a distributed DV rewrite job fails$suffix") {
+        withTempDir {
+          externalRoot =>
+            withTable("T") {
+              val externalOption =
+                if (externalIndex) s", 'global-index.external-path' = '${externalRoot.toURI}'"
+                else ""
+              sql(
+                s"""
+                   |CREATE TABLE T (id INT, value STRING)
+                   |TBLPROPERTIES (
+                   |  'bucket' = '-1', 'row-tracking.enabled' = 'true',
+                   |  'data-evolution.enabled' = 'true', 'deletion-vectors.enabled' = 'true'$externalOption)
+                   |""".stripMargin)
+              (0 until 4).foreach(id => sql(s"INSERT INTO T VALUES ($id, 'value-$id')"))
+              sql("DELETE FROM T WHERE id = 0")
+              sql("DELETE FROM T WHERE id = 2")
+              val table =
+                loadTable("T").copy(Map("deletion-vector.index-file.target-size" -> "1 b").asJava)
+              val snapshot = table.latestSnapshot().get()
+              val files = normalDataFiles(table).sortBy(_.nonNullFirstRowId())
+              val compact: Seq[DataEvolutionCompactTask] = Seq(0, 2).map(
+                first =>
+                  new DataEvolutionNormalCompactTask(
+                    BinaryRow.EMPTY_ROW,
+                    files.slice(first, first + 2).asJava,
+                    util.Collections.emptyList[Range](),
+                    false))
+              val handler = table.store().newIndexFileHandler()
+              val index = handler.dvIndex(BinaryRow.EMPTY_ROW, UNAWARE_BUCKET)
+              val oldIndexes =
+                handler.scan(snapshot, DELETION_VECTORS_INDEX, BinaryRow.EMPTY_ROW, UNAWARE_BUCKET)
+              Assertions.assertThat(oldIndexes.size()).isEqualTo(2)
+              val unreadable =
+                oldIndexes.asScala.find(_.dvRanges().containsKey(files(2).fileName())).get
+              val readable =
+                oldIndexes.asScala.find(_.dvRanges().containsKey(files.head.fileName())).get
+              val directory = index.path(unreadable).getParent
+              def indexFiles(): Set[Path] =
+                table.fileIO().listStatus(directory).map(_.getPath).toSet
+              val before = indexFiles()
+              // Advance the head so the rewriter supplies a staged retry artifact before DV preparation.
+              sql("INSERT INTO T VALUES (4, 'four')")
+              val latest = table.latestSnapshot().get().id()
+              val retryFile = new AtomicReference[Path]()
+              val failingTable = new AppendOnlyFileStoreTable(
+                new DvRewriteFailureFileIO(
+                  index.path(unreadable).toString,
+                  index.path(readable).toString),
+                table.location(),
+                table.schema(),
+                table.catalogEnvironment())
+              DvRewriteFailure.firstTaskCompleted = new CountDownLatch(1)
+              try {
+                withSQLConf("spark.sql.shuffle.partitions" -> "2") {
+                  assertThatThrownBy(
+                    () =>
+                      DataEvolutionRewriteExecutor.execute(
+                        failingTable,
+                        snapshot,
+                        _ => new DataEvolutionRewriteExecutor.PlanResult(compact.asJava, true),
+                        new JavaSparkContext(spark.sparkContext),
+                        spark,
+                        new DataEvolutionRewriteExecutor.CommitConfigurer {
+                          override def configure(commit: TableCommitImpl): Unit = {}
+                        },
+                        (_, _, _, messages) => {
+                          val rewritten = new util.ArrayList[CommitMessage](messages)
+                          val write = table.newBatchWriteBuilder().newWrite()
+                          try {
+                            write.write(
+                              GenericRow.of(Int.box(99), BinaryString.fromString("retry-artifact")))
+                            val artifacts = write.prepareCommit()
+                            val artifact = artifacts.get(0).asInstanceOf[CommitMessageImpl]
+                            retryFile.set(
+                              table
+                                .store()
+                                .pathFactory()
+                                .createDataFilePathFactory(artifact.partition(), artifact.bucket())
+                                .toPath(artifact.newFilesIncrement().newFiles().get(0)))
+                            rewritten.add(
+                              new CommitMessageImpl(
+                                artifact.partition(),
+                                UNAWARE_BUCKET,
+                                null,
+                                artifact.newFilesIncrement(),
+                                CompactIncrement.emptyIncrement()))
+                          } finally {
+                            write.close()
+                          }
+                          assert(table.fileIO().exists(retryFile.get()))
+                          util.Optional.of(rewritten)
+                        }
+                      ))
+                    .hasStackTraceContaining(classOf[SparkException].getName)
+                    .hasStackTraceContaining("Injected DV read failure")
+                }
+              } finally {
+                DvRewriteFailure.firstTaskCompleted.countDown()
+              }
+              assert(retryFile.get() != null && !table.fileIO().exists(retryFile.get()))
+              Assertions.assertThat(lastSnapshotId(table)).isEqualTo(latest)
+              val orphanIndexes = indexFiles() -- before
+              assert(orphanIndexes.nonEmpty)
+              // The other partition already succeeded. Exercise the documented orphan-file recovery path.
+              new LocalOrphanFilesClean(table, System.currentTimeMillis() + 60000).clean()
+              if (externalIndex) {
+                Assertions.assertThat(indexFiles()).isEqualTo(before ++ orphanIndexes)
+                // This isolated fixture records the failed attempt's outputs. Reclaim only those paths.
+                orphanIndexes.foreach(table.fileIO().deleteQuietly)
+              }
+              Assertions.assertThat(indexFiles()).isEqualTo(before)
+              checkAnswer(sql("SELECT id FROM T"), Seq(Row(1), Row(3), Row(4)))
+            }
+        }
+      }
   }
 
   private def createCompactMergeRaceTable(): FileStoreTable = {
@@ -2460,6 +3335,35 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
             |ON T.id = S.id
             |WHEN MATCHED THEN UPDATE SET T.id = S.id, T.value = S.value
             |""".stripMargin)
+    } finally {
+      spark.catalog.dropTempView("merge_source")
+    }
+    table
+      .newSnapshotReader()
+      .withSnapshot(table.latestSnapshot().get())
+      .readIncrementalDiff(beforeMerge)
+      .splits()
+      .asScala
+      .collect { case split: IncrementalSplit => split }
+      .flatMap(_.afterFiles().asScala)
+      .find(file => !BlobFileFormat.isBlobFile(file.fileName()))
+      .get
+  }
+
+  /** Like [[partialUpdate]] but with an explicit SET list, so sub-field targets can be used. */
+  private def nestedPartialUpdate(
+      table: FileStoreTable,
+      setList: String,
+      sourceQuery: String): DataFileMeta = {
+    val beforeMerge = table.latestSnapshot().get()
+    sql(sourceQuery).createOrReplaceTempView("merge_source")
+    try {
+      sql(s"""
+             |MERGE INTO T
+             |USING merge_source AS S
+             |ON T.id = S.id
+             |WHEN MATCHED THEN UPDATE SET $setList
+             |""".stripMargin)
     } finally {
       spark.catalog.dropTempView("merge_source")
     }
@@ -2539,5 +3443,29 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
       .flatMap(_.values().asScala)
       .flatMap(meta => Option(meta.cardinality()).map(_.longValue()))
       .sum
+  }
+}
+
+private object DvRewriteFailure {
+  @volatile var firstTaskCompleted = new CountDownLatch(1)
+}
+
+private class DvRewriteFailureFileIO(unreadable: String, readable: String) extends LocalFileIO {
+  override def newInputStream(path: Path): SeekableInputStream = {
+    if (path.toString == readable && TaskContext.get() != null) {
+      TaskContext.get().addTaskCompletionListener[Unit] {
+        completed =>
+          if (!completed.isInterrupted()) {
+            DvRewriteFailure.firstTaskCompleted.countDown()
+          }
+      }
+    }
+    if (path.toString == unreadable) {
+      if (!DvRewriteFailure.firstTaskCompleted.await(30, TimeUnit.SECONDS)) {
+        throw new IOException("Timed out waiting for the successful DV rewrite task")
+      }
+      throw new IOException("Injected DV read failure")
+    }
+    super.newInputStream(path)
   }
 }

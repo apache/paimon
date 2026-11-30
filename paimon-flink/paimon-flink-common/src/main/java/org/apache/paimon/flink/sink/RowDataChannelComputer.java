@@ -31,21 +31,23 @@ public class RowDataChannelComputer implements ChannelComputer<InternalRow> {
 
     private static final long serialVersionUID = 1L;
 
-    private final KeyAndBucketExtractor<InternalRow> extractor;
+    private final RowKeyExtractor rowKeyExtractor;
 
-    private transient int numChannels;
+    protected transient int numChannels;
+    protected transient KeyAndBucketExtractor<InternalRow> extractor;
 
     public RowDataChannelComputer(TableSchema schema) {
         this(new FixedBucketRowKeyExtractor(schema));
     }
 
     public RowDataChannelComputer(RowKeyExtractor extractor) {
-        this.extractor = extractor;
+        this.rowKeyExtractor = extractor;
     }
 
     @Override
     public void setup(int numChannels) {
         this.numChannels = numChannels;
+        this.extractor = rowKeyExtractor;
     }
 
     @Override

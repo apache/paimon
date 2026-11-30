@@ -21,12 +21,13 @@ package org.apache.spark.sql.paimon.shims
 import org.apache.paimon.Snapshot
 import org.apache.paimon.data.variant.Variant
 import org.apache.paimon.function.{Function => PaimonFunction}
+import org.apache.paimon.predicate.Predicate
 import org.apache.paimon.spark.data.{SparkArrayData, SparkInternalRow}
 import org.apache.paimon.spark.rowops.PaimonCopyOnWriteScan
 import org.apache.paimon.table.{FileStoreTable, FormatTable}
 import org.apache.paimon.types.{DataType, RowType}
 
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{SparkSession, SparkSessionExtensions}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression}
@@ -36,13 +37,14 @@ import org.apache.spark.sql.catalyst.plans.logical.{Assignment, CTERelationRef, 
 import org.apache.spark.sql.catalyst.plans.physical.Distribution
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.ArrayData
-import org.apache.spark.sql.connector.catalog.{Column, Identifier, StagingTableCatalog, Table, TableCatalog}
-import org.apache.spark.sql.connector.expressions.Transform
+import org.apache.spark.sql.connector.catalog.{CatalogPlugin, Column, Identifier, StagingTableCatalog, Table, TableCatalog}
+import org.apache.spark.sql.connector.expressions.{Expression => V2Expression, Transform}
 import org.apache.spark.sql.connector.read.Scan
 import org.apache.spark.sql.connector.write.BatchWrite
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation}
 import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 import java.util.{Map => JMap}
 
@@ -55,9 +57,19 @@ trait SparkShim {
 
   def classicApi: ClassicApi
 
+  def injectSpatialFunctions(extensions: SparkSessionExtensions): Unit = {}
+
+  def spatialCandidate(
+      predicate: V2Expression,
+      rowType: RowType,
+      ranked: Boolean): Option[Predicate] = None
+
   def createSparkParser(delegate: ParserInterface): ParserInterface
 
   def createCustomResolution(spark: SparkSession): Rule[LogicalPlan]
+
+  // Spark 4 can invalidate metadata values when a row is updated. Spark 3 preserves them.
+  def resolveUpdateMetadata(assignments: Seq[Assignment]): Seq[Assignment] = assignments
 
   def createSparkInternalRow(rowType: RowType): SparkInternalRow
 
@@ -115,6 +127,12 @@ trait SparkShim {
       catalog: TableCatalog,
       ident: Identifier): Array[Column]
 
+  // Spark 4.1 added table constraints. Earlier versions have none to validate.
+  def validateTableConstraints(
+      tableSpec: TableSpec,
+      catalog: TableCatalog,
+      ident: Identifier): Unit = {}
+
   def copyTableSpec(
       tableSpec: TableSpec,
       additionalProperties: Map[String, String],
@@ -151,7 +169,6 @@ trait SparkShim {
   /** Same `BatchWrite` mixin problem as [[createPaimonBatchWrite]], but for `FormatTable` writes. */
   def createFormatTableBatchWrite(
       table: FormatTable,
-      overwriteDynamic: Option[Boolean],
       overwritePartitions: Option[Map[String, String]],
       writeSchema: StructType): BatchWrite
 
@@ -196,6 +213,19 @@ trait SparkShim {
       relation: DataSourceV2Relation,
       table: Table,
       output: Seq[AttributeReference]): DataSourceV2Relation
+
+  def copyDataSourceV2Relation(
+      relation: DataSourceV2Relation,
+      catalog: CatalogPlugin,
+      identifier: Identifier): DataSourceV2Relation
+
+  // Per-version shim: Spark 4.1 added a 5th `timeTravelSpec` parameter with a default. A 4-arg call
+  // site compiled against 4.1 emits a `create$default$5()` lookup absent on 4.0.
+  def createDataSourceV2Relation(
+      table: Table,
+      catalog: Option[CatalogPlugin],
+      identifier: Option[Identifier],
+      options: CaseInsensitiveStringMap): DataSourceV2Relation
 
   /** Creates an internal scan relation whose constructor changed across Spark minor versions. */
   def createDataSourceV2ScanRelation(
@@ -266,9 +296,42 @@ trait SparkShim {
 
   def toPaimonVariant(array: ArrayData, pos: Int): Variant
 
+  def toSparkVariant(variant: Variant): Object
+
   def isSparkVariantType(dataType: org.apache.spark.sql.types.DataType): Boolean
 
   def SparkVariantType(): org.apache.spark.sql.types.DataType
+
+  // Geometry and geography are available in Spark 4.1 and later.
+  def toPaimonGeometry(o: Object): Array[Byte]
+
+  def toPaimonGeometry(row: InternalRow, pos: Int): Array[Byte]
+
+  def toPaimonGeometry(array: ArrayData, pos: Int): Array[Byte]
+
+  def toPaimonGeography(o: Object): Array[Byte]
+
+  def toPaimonGeography(row: InternalRow, pos: Int): Array[Byte]
+
+  def toPaimonGeography(array: ArrayData, pos: Int): Array[Byte]
+
+  def toSparkGeometry(wkb: Array[Byte], crs: String): Object
+
+  def toSparkGeography(wkb: Array[Byte], crs: String, algorithm: String): Object
+
+  def isSparkGeometryType(dataType: org.apache.spark.sql.types.DataType): Boolean
+
+  def isSparkGeographyType(dataType: org.apache.spark.sql.types.DataType): Boolean
+
+  def SparkGeometryType(crs: String): org.apache.spark.sql.types.DataType
+
+  def SparkGeographyType(crs: String, algorithm: String): org.apache.spark.sql.types.DataType
+
+  def sparkGeometryCrs(dataType: org.apache.spark.sql.types.DataType): String
+
+  def sparkGeographyCrs(dataType: org.apache.spark.sql.types.DataType): String
+
+  def sparkGeographyAlgorithm(dataType: org.apache.spark.sql.types.DataType): String
 
   // SQL UDFs (`CREATE FUNCTION ... RETURN ...`) are Spark 4.0+; the spark3 shim no-ops these.
 

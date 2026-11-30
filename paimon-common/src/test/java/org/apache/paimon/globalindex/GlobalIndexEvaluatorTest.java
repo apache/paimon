@@ -18,6 +18,7 @@
 
 package org.apache.paimon.globalindex;
 
+import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.predicate.And;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.FieldRef;
@@ -30,19 +31,23 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
+import org.apache.paimon.utils.SemaphoredDelegatingExecutor;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -84,6 +89,54 @@ class GlobalIndexEvaluatorTest {
     }
 
     @Test
+    void testRangeFallbackAndOrBoundary() {
+        AtomicInteger rangeCalls = new AtomicInteger();
+        GlobalIndexReader reader =
+                new StubGlobalIndexReader(null) {
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitRange(
+                            FieldRef field,
+                            Object from,
+                            Object to,
+                            boolean fromInclusive,
+                            boolean toInclusive) {
+                        rangeCalls.incrementAndGet();
+                        return super.visitRange(field, from, to, fromInclusive, toInclusive);
+                    }
+
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitGreaterOrEqual(
+                            FieldRef field, Object literal) {
+                        return CompletableFuture.completedFuture(Optional.of(resultOf(2, 3)));
+                    }
+                };
+        PredicateBuilder builder = new PredicateBuilder(rowType());
+        try (GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(rowType(), fieldId -> Collections.singletonList(reader))) {
+            assertBitmapContainsExactly(
+                    evaluator
+                            .evaluate(
+                                    PredicateBuilder.and(
+                                            builder.greaterOrEqual(0, 30),
+                                            builder.lessThan(0, 120)))
+                            .get()
+                            .results(),
+                    2L,
+                    3L);
+            assertThat(rangeCalls).hasValue(1);
+            assertThat(
+                            evaluator.evaluate(
+                                    PredicateBuilder.or(
+                                            builder.greaterOrEqual(0, 30),
+                                            builder.lessThan(0, 120))))
+                    .isEmpty();
+            evaluator.evaluate(
+                    PredicateBuilder.and(builder.greaterOrEqual(0, 30), builder.lessThan(1, 120)));
+            assertThat(rangeCalls).hasValue(1);
+        }
+    }
+
+    @Test
     void testSingleFieldSequential() {
         RowType rowType = rowType();
         GlobalIndexResult expected = resultOf(1, 2, 3);
@@ -98,6 +151,33 @@ class GlobalIndexEvaluatorTest {
 
         assertThat(result).isPresent();
         assertBitmapContainsExactly(result.get().results(), 1L, 2L, 3L);
+        evaluator.close();
+    }
+
+    @Test
+    void testEvaluateAsyncDoesNotWaitForReaderResult() {
+        RowType rowType = rowType();
+        CompletableFuture<Optional<GlobalIndexResult>> readerResult = new CompletableFuture<>();
+        GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(
+                        rowType,
+                        fieldId ->
+                                Collections.singletonList(
+                                        new StubGlobalIndexReader(null) {
+                                            @Override
+                                            public CompletableFuture<Optional<GlobalIndexResult>>
+                                                    visitEqual(FieldRef fieldRef, Object literal) {
+                                                return readerResult;
+                                            }
+                                        }));
+        Predicate predicate = new PredicateBuilder(rowType).equal(0, 42);
+
+        CompletableFuture<Optional<GlobalIndexResult>> result = evaluator.evaluateAsync(predicate);
+
+        assertThat(result.isDone()).isFalse();
+        readerResult.complete(Optional.of(resultOf(1, 2, 3)));
+        assertThat(result.join()).isPresent();
+        assertBitmapContainsExactly(result.join().get().results(), 1L, 2L, 3L);
         evaluator.close();
     }
 
@@ -167,6 +247,274 @@ class GlobalIndexEvaluatorTest {
 
         assertThat(result).isPresent();
         assertBitmapContainsExactly(result.get().results(), 3L, 4L, 5L);
+        evaluator.close();
+    }
+
+    @Test
+    void testContainsConjunctionFusesCoarseCandidatesBeforeOneExactPass() {
+        RowType rowType =
+                new RowType(
+                        Collections.singletonList(new DataField(0, "text", DataTypes.STRING())));
+        AtomicInteger coarseCalls = new AtomicInteger();
+        AtomicInteger exactCalls = new AtomicInteger();
+        List<Object> coarseLiterals = new ArrayList<>();
+        List<Object> exactLiterals = new ArrayList<>();
+        RoaringNavigableMap64[] exactCandidates = new RoaringNavigableMap64[1];
+        ContainsRefiningGlobalIndexReader reader =
+                new StubContainsRefiningGlobalIndexReader() {
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitContainsCandidates(
+                            FieldRef fieldRef,
+                            List<Object> literals,
+                            GlobalIndexResult candidates) {
+                        coarseCalls.incrementAndGet();
+                        coarseLiterals.addAll(literals);
+                        return CompletableFuture.completedFuture(Optional.of(resultOf(2, 3)));
+                    }
+
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitContainsConjunction(
+                            FieldRef fieldRef,
+                            List<Object> literals,
+                            GlobalIndexResult candidates) {
+                        exactCalls.incrementAndGet();
+                        exactLiterals.addAll(literals);
+                        exactCandidates[0] = candidates.results();
+                        return CompletableFuture.completedFuture(Optional.of(resultOf(2)));
+                    }
+
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitContains(
+                            FieldRef fieldRef, Object literal) {
+                        throw new AssertionError(
+                                "The fused path must not run independent exact scans.");
+                    }
+                };
+        GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(rowType, fieldId -> Collections.singletonList(reader));
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        Predicate predicate =
+                PredicateBuilder.and(
+                        builder.contains(0, BinaryString.fromString("first")),
+                        builder.contains(0, BinaryString.fromString("second")));
+
+        Optional<GlobalIndexResult> result = evaluator.evaluate(predicate);
+
+        assertThat(result).isPresent();
+        assertBitmapContainsExactly(result.get().results(), 2L);
+        assertThat(coarseCalls).hasValue(1);
+        assertThat(exactCalls).hasValue(1);
+        assertThat(coarseLiterals)
+                .containsExactly(
+                        BinaryString.fromString("first"), BinaryString.fromString("second"));
+        assertThat(exactLiterals)
+                .containsExactly(
+                        BinaryString.fromString("first"), BinaryString.fromString("second"));
+        assertBitmapContainsExactly(exactCandidates[0], 2L, 3L);
+        evaluator.close();
+    }
+
+    @Test
+    void testContainsRefinementDoesNotDeadlockWithSingleExecutorPermit() throws Exception {
+        RowType rowType =
+                new RowType(
+                        Arrays.asList(
+                                new DataField(0, "text", DataTypes.STRING()),
+                                new DataField(1, "number", DataTypes.INT())));
+        executor = Executors.newSingleThreadExecutor();
+        ExecutorService limitedExecutor = new SemaphoredDelegatingExecutor(executor, 1, false);
+        ContainsRefiningGlobalIndexReader reader =
+                new StubContainsRefiningGlobalIndexReader() {
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitContainsCandidates(
+                            FieldRef fieldRef,
+                            List<Object> literals,
+                            GlobalIndexResult candidates) {
+                        return CompletableFuture.supplyAsync(
+                                () -> Optional.of(resultOf(1, 2)), limitedExecutor);
+                    }
+
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitContainsConjunction(
+                            FieldRef fieldRef,
+                            List<Object> literals,
+                            GlobalIndexResult candidates) {
+                        return CompletableFuture.supplyAsync(
+                                () -> Optional.of(resultOf(1)), limitedExecutor);
+                    }
+                };
+        GlobalIndexReader siblingReader =
+                new StubGlobalIndexReader(null) {
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitEqual(
+                            FieldRef fieldRef, Object literal) {
+                        return CompletableFuture.supplyAsync(
+                                () -> Optional.of(resultOf(1, 2)), limitedExecutor);
+                    }
+                };
+        GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(
+                        rowType,
+                        fieldId ->
+                                Collections.singletonList(fieldId == 0 ? reader : siblingReader));
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        Predicate predicate =
+                PredicateBuilder.and(
+                        builder.contains(0, BinaryString.fromString("first")),
+                        builder.contains(0, BinaryString.fromString("second")),
+                        builder.equal(1, 42));
+
+        Optional<GlobalIndexResult> result =
+                evaluator.evaluateAsync(predicate).get(10, TimeUnit.SECONDS);
+
+        assertThat(result).isPresent();
+        assertBitmapContainsExactly(result.get().results(), 1L);
+        evaluator.close();
+    }
+
+    @Test
+    void testContainsRefinementSurvivesUnionAndOffsetWrappers() {
+        RoaringNavigableMap64[] localCandidates = new RoaringNavigableMap64[1];
+        ContainsRefiningGlobalIndexReader delegate =
+                new StubContainsRefiningGlobalIndexReader() {
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitContainsCandidates(
+                            FieldRef fieldRef,
+                            List<Object> literals,
+                            GlobalIndexResult candidates) {
+                        return CompletableFuture.completedFuture(Optional.of(resultOf(1, 3)));
+                    }
+
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitContainsConjunction(
+                            FieldRef fieldRef,
+                            List<Object> literals,
+                            GlobalIndexResult candidates) {
+                        localCandidates[0] = candidates.results();
+                        return CompletableFuture.completedFuture(Optional.of(resultOf(1)));
+                    }
+                };
+        ContainsRefiningGlobalIndexReader wrapped =
+                new UnionGlobalIndexReader(
+                        Collections.singletonList(new OffsetGlobalIndexReader(delegate, 10L, 19L)));
+        FieldRef fieldRef = new FieldRef(0, "text", DataTypes.STRING());
+
+        Optional<GlobalIndexResult> coarse =
+                wrapped.visitContainsCandidates(
+                                fieldRef,
+                                Collections.singletonList(BinaryString.fromString("first")),
+                                resultOf(11, 13, 99))
+                        .join();
+        Optional<GlobalIndexResult> exact =
+                wrapped.visitContainsConjunction(
+                                fieldRef,
+                                Collections.singletonList(BinaryString.fromString("first")),
+                                resultOf(11, 13, 99))
+                        .join();
+
+        assertThat(coarse).isPresent();
+        assertBitmapContainsExactly(coarse.get().results(), 11L, 13L);
+        assertBitmapContainsExactly(localCandidates[0], 1L, 3L);
+        assertThat(exact).isPresent();
+        assertBitmapContainsExactly(exact.get().results(), 11L);
+    }
+
+    @Test
+    void testContainsCoarseUsesExactSiblingCandidates() {
+        RowType rowType = rowType();
+        AtomicInteger coarseCalls = new AtomicInteger();
+        AtomicInteger exactCalls = new AtomicInteger();
+        RoaringNavigableMap64[] coarseCandidates = new RoaringNavigableMap64[1];
+        ContainsRefiningGlobalIndexReader containsReader =
+                new StubContainsRefiningGlobalIndexReader() {
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitContainsCandidates(
+                            FieldRef fieldRef,
+                            List<Object> literals,
+                            GlobalIndexResult candidates) {
+                        coarseCalls.incrementAndGet();
+                        coarseCandidates[0] = candidates.results();
+                        return CompletableFuture.completedFuture(Optional.of(resultOf(2, 3)));
+                    }
+
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitContainsConjunction(
+                            FieldRef fieldRef,
+                            List<Object> literals,
+                            GlobalIndexResult candidates) {
+                        exactCalls.incrementAndGet();
+                        return CompletableFuture.completedFuture(Optional.of(resultOf(2)));
+                    }
+                };
+        GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(
+                        rowType,
+                        fieldId ->
+                                Collections.singletonList(
+                                        fieldId == 0
+                                                ? containsReader
+                                                : readerReturning(resultOf(2, 3, 4))));
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+
+        Optional<GlobalIndexResult> result =
+                evaluator.evaluate(
+                        PredicateBuilder.and(
+                                builder.contains(0, BinaryString.fromString("needle")),
+                                builder.equal(1, 42)));
+
+        assertThat(result).isPresent();
+        assertBitmapContainsExactly(result.get().results(), 2L);
+        assertBitmapContainsExactly(coarseCandidates[0], 2L, 3L, 4L);
+        assertThat(coarseCalls).hasValue(1);
+        assertThat(exactCalls).hasValue(1);
+        evaluator.close();
+    }
+
+    @Test
+    void testContainsCoarseIsSkippedWhenExactSiblingIsEmpty() {
+        RowType rowType = rowType();
+        AtomicInteger coarseCalls = new AtomicInteger();
+        AtomicInteger exactCalls = new AtomicInteger();
+        ContainsRefiningGlobalIndexReader containsReader =
+                new StubContainsRefiningGlobalIndexReader() {
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitContainsCandidates(
+                            FieldRef fieldRef,
+                            List<Object> literals,
+                            GlobalIndexResult candidates) {
+                        coarseCalls.incrementAndGet();
+                        return CompletableFuture.completedFuture(Optional.of(resultOf(1)));
+                    }
+
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitContainsConjunction(
+                            FieldRef fieldRef,
+                            List<Object> literals,
+                            GlobalIndexResult candidates) {
+                        exactCalls.incrementAndGet();
+                        return CompletableFuture.completedFuture(Optional.of(resultOf(1)));
+                    }
+                };
+        GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(
+                        rowType,
+                        fieldId ->
+                                Collections.singletonList(
+                                        fieldId == 0
+                                                ? containsReader
+                                                : readerReturning(resultOf())));
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+
+        Optional<GlobalIndexResult> result =
+                evaluator.evaluate(
+                        PredicateBuilder.and(
+                                builder.contains(0, BinaryString.fromString("needle")),
+                                builder.equal(1, 42)));
+
+        assertThat(result).isPresent();
+        assertThat(result.get().results()).isEmpty();
+        assertThat(coarseCalls).hasValue(0);
+        assertThat(exactCalls).hasValue(0);
         evaluator.close();
     }
 
@@ -522,25 +870,26 @@ class GlobalIndexEvaluatorTest {
         executor = Executors.newFixedThreadPool(4);
         RowType rowType = rowType();
 
-        AtomicInteger concurrency = new AtomicInteger(0);
-        AtomicInteger maxConcurrency = new AtomicInteger(0);
+        CountDownLatch concurrentReads = new CountDownLatch(3);
 
         GlobalIndexReader concurrencyDetectingReader =
-                new StubGlobalIndexReader(resultOf(1, 2, 3, 4, 5)) {
+                new StubGlobalIndexReader(null) {
                     @Override
                     public CompletableFuture<Optional<GlobalIndexResult>> visitEqual(
                             FieldRef fieldRef, Object literal) {
                         return CompletableFuture.supplyAsync(
                                 () -> {
-                                    int c = concurrency.incrementAndGet();
-                                    maxConcurrency.updateAndGet(cur -> Math.max(cur, c));
+                                    concurrentReads.countDown();
                                     try {
-                                        Thread.sleep(50);
+                                        assertThat(concurrentReads.await(10, TimeUnit.SECONDS))
+                                                .isTrue();
                                     } catch (InterruptedException e) {
                                         Thread.currentThread().interrupt();
+                                        throw new RuntimeException(e);
                                     }
-                                    concurrency.decrementAndGet();
-                                    return Optional.ofNullable(result);
+                                    // Roaring's cardinality cache is mutable, so each asynchronous
+                                    // read must return its own bitmap.
+                                    return Optional.of(resultOf(1, 2, 3, 4, 5));
                                 },
                                 executor);
                     }
@@ -555,9 +904,10 @@ class GlobalIndexEvaluatorTest {
         Predicate predicate =
                 PredicateBuilder.and(builder.equal(0, 1), builder.equal(0, 2), builder.equal(0, 3));
 
-        evaluator.evaluate(predicate);
+        Optional<GlobalIndexResult> result = evaluator.evaluate(predicate);
 
-        assertThat(maxConcurrency.get()).isGreaterThan(1);
+        assertThat(result).isPresent();
+        assertBitmapContainsExactly(result.get().results(), 1L, 2L, 3L, 4L, 5L);
         evaluator.close();
     }
 
@@ -750,6 +1100,149 @@ class GlobalIndexEvaluatorTest {
                 evaluator.evaluate(new PredicateBuilder(rowType).isNaN(0));
 
         assertThat(result).isEmpty();
+        evaluator.close();
+    }
+
+    @Test
+    void testArrayContainsComposesAnyAndAllWithExistingBooleanEvaluation() {
+        RowType rowType =
+                new RowType(
+                        Collections.singletonList(
+                                new DataField(0, "tags", DataTypes.ARRAY(DataTypes.INT()))));
+        GlobalIndexReader multiValueReader =
+                new StubGlobalIndexReader(null) {
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitArrayContains(
+                            FieldRef fieldRef, Object literal) {
+                        if (Integer.valueOf(1).equals(literal)) {
+                            return CompletableFuture.completedFuture(Optional.of(resultOf(1, 2)));
+                        }
+                        if (Integer.valueOf(2).equals(literal)) {
+                            return CompletableFuture.completedFuture(Optional.of(resultOf(2, 3)));
+                        }
+                        return CompletableFuture.completedFuture(
+                                Optional.of(GlobalIndexResult.createEmpty()));
+                    }
+
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitArraysOverlap(
+                            FieldRef fieldRef, List<Object> literals) {
+                        return CompletableFuture.completedFuture(Optional.of(resultOf(1, 2, 3)));
+                    }
+
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitArrayContainsAll(
+                            FieldRef fieldRef, List<Object> literals) {
+                        return CompletableFuture.completedFuture(Optional.of(resultOf(2)));
+                    }
+                };
+        GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(
+                        rowType, fieldId -> Collections.singletonList(multiValueReader));
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+
+        Optional<GlobalIndexResult> any =
+                evaluator.evaluate(
+                        PredicateBuilder.or(
+                                builder.arrayContains(0, 1), builder.arrayContains(0, 2)));
+        Optional<GlobalIndexResult> all =
+                evaluator.evaluate(
+                        PredicateBuilder.and(
+                                builder.arrayContains(0, 1), builder.arrayContains(0, 2)));
+        Optional<GlobalIndexResult> overlap =
+                evaluator.evaluate(builder.arraysOverlap(0, Arrays.asList(1, 2)));
+        Optional<GlobalIndexResult> containsAll =
+                evaluator.evaluate(builder.arrayContainsAll(0, Arrays.asList(1, 2)));
+
+        assertThat(any).isPresent();
+        assertBitmapContainsExactly(any.get().results(), 1L, 2L, 3L);
+        assertThat(all).isPresent();
+        assertBitmapContainsExactly(all.get().results(), 2L);
+        assertThat(overlap).isPresent();
+        assertBitmapContainsExactly(overlap.get().results(), 1L, 2L, 3L);
+        assertThat(containsAll).isPresent();
+        assertBitmapContainsExactly(containsAll.get().results(), 2L);
+        evaluator.close();
+    }
+
+    @Test
+    void testArrayContainsFallbackAndReaderWrappers() {
+        RowType rowType =
+                new RowType(
+                        Collections.singletonList(
+                                new DataField(0, "tags", DataTypes.ARRAY(DataTypes.INT()))));
+        Predicate predicate = new PredicateBuilder(rowType).arrayContains(0, 2);
+
+        GlobalIndexEvaluator unsupported =
+                new GlobalIndexEvaluator(
+                        rowType,
+                        fieldId -> Collections.singletonList(new StubGlobalIndexReader(null)));
+        assertThat(unsupported.evaluate(predicate)).isEmpty();
+        unsupported.close();
+
+        GlobalIndexReader delegate =
+                new StubGlobalIndexReader(null) {
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitArrayContains(
+                            FieldRef fieldRef, Object literal) {
+                        return CompletableFuture.completedFuture(Optional.of(resultOf(1, 3)));
+                    }
+
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitArraysOverlap(
+                            FieldRef fieldRef, List<Object> literals) {
+                        return CompletableFuture.completedFuture(Optional.of(resultOf(1, 3)));
+                    }
+
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitArrayContainsAll(
+                            FieldRef fieldRef, List<Object> literals) {
+                        return CompletableFuture.completedFuture(Optional.of(resultOf(1, 3)));
+                    }
+                };
+        GlobalIndexReader wrapped =
+                new UnionGlobalIndexReader(
+                        Collections.singletonList(new OffsetGlobalIndexReader(delegate, 10L, 20L)));
+        GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(rowType, fieldId -> Collections.singletonList(wrapped));
+
+        Optional<GlobalIndexResult> result = evaluator.evaluate(predicate);
+
+        assertThat(result).isPresent();
+        assertBitmapContainsExactly(result.get().results(), 11L, 13L);
+        Optional<GlobalIndexResult> overlapResult =
+                evaluator.evaluate(
+                        new PredicateBuilder(rowType).arraysOverlap(0, Arrays.asList(2)));
+        Optional<GlobalIndexResult> containsAllResult =
+                evaluator.evaluate(
+                        new PredicateBuilder(rowType).arrayContainsAll(0, Arrays.asList(2)));
+        assertThat(overlapResult).isPresent();
+        assertBitmapContainsExactly(overlapResult.get().results(), 11L, 13L);
+        assertThat(containsAllResult).isPresent();
+        assertBitmapContainsExactly(containsAllResult.get().results(), 11L, 13L);
+        Optional<GlobalIndexResult> constantResult =
+                new ConstantGlobalIndexReader(resultOf(4))
+                        .visitArrayContains(
+                                new FieldRef(0, "tags", DataTypes.ARRAY(DataTypes.INT())), 2)
+                        .join();
+        assertThat(constantResult).isPresent();
+        assertBitmapContainsExactly(constantResult.get().results(), 4L);
+        ConstantGlobalIndexReader constantReader = new ConstantGlobalIndexReader(resultOf(5));
+        FieldRef fieldRef = new FieldRef(0, "tags", DataTypes.ARRAY(DataTypes.INT()));
+        assertBitmapContainsExactly(
+                constantReader
+                        .visitArraysOverlap(fieldRef, Arrays.asList(2))
+                        .join()
+                        .get()
+                        .results(),
+                5L);
+        assertBitmapContainsExactly(
+                constantReader
+                        .visitArrayContainsAll(fieldRef, Arrays.asList(2))
+                        .join()
+                        .get()
+                        .results(),
+                5L);
         evaluator.close();
     }
 
@@ -1018,5 +1511,13 @@ class GlobalIndexEvaluatorTest {
 
         @Override
         public void close() throws IOException {}
+    }
+
+    private abstract static class StubContainsRefiningGlobalIndexReader
+            extends StubGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
+
+        private StubContainsRefiningGlobalIndexReader() {
+            super(null);
+        }
     }
 }

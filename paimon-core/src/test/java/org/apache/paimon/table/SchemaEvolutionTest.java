@@ -20,6 +20,7 @@ package org.apache.paimon.table;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.DataFormatTestUtil;
@@ -30,6 +31,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
@@ -38,6 +40,7 @@ import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.InnerTableRead;
+import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.DataField;
@@ -93,8 +96,41 @@ public class SchemaEvolutionTest {
     public void beforeEach() {
         tablePath = new Path(tempDir.toUri());
         identifier = SchemaManager.identifierFromPath(tablePath.toString(), true);
-        schemaManager = new SchemaManager(LocalFileIO.create(), tablePath);
+        schemaManager = new FileSystemSchemaManager(LocalFileIO.create(), tablePath);
         commitUser = UUID.randomUUID().toString();
+    }
+
+    @Test
+    public void testInWithNullAfterIntegerWidening() throws Exception {
+        schemaManager.createTable(
+                new Schema(
+                        RowType.of(DataTypes.INT()).getFields(),
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        new HashMap<>(),
+                        ""));
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+        try (StreamTableWrite write = table.newWrite(commitUser);
+                TableCommitImpl commit = table.newCommit(commitUser)) {
+            write.write(GenericRow.of(1));
+            write.write(GenericRow.of(2));
+            write.write(GenericRow.of(3));
+            write.write(GenericRow.of((Object) null));
+            commit.commit(0, write.prepareCommit(true, 0));
+        }
+
+        schemaManager.commitChanges(SchemaChange.updateColumnType("f0", DataTypes.BIGINT()));
+        table = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        ReadBuilder readBuilder =
+                table.newReadBuilder().withFilter(builder.in(0, Arrays.asList(1L, null, 3L)));
+        List<Long> values = new ArrayList<>();
+        readBuilder
+                .newRead()
+                .executeFilter()
+                .createReader(readBuilder.newScan().plan())
+                .forEachRemaining(row -> values.add(row.getLong(0)));
+        assertThat(values).containsExactlyInAnyOrder(1L, 3L);
     }
 
     @Test
@@ -524,6 +560,7 @@ public class SchemaEvolutionTest {
     @Test
     public void testCreateTableWithCommentDirectives() throws Exception {
         Map<String, String> options = blobEnabledOptions();
+        options.put(CoreOptions.BLOB_FIELD.key(), "pic");
         options.put(CoreOptions.VECTOR_FILE_FORMAT.key(), "json");
         schemaManager.createTable(
                 new Schema(
@@ -575,6 +612,37 @@ public class SchemaEvolutionTest {
         assertThat(latest.options().get(CoreOptions.BLOB_FIELD.key())).isEqualTo("pic");
         assertThat(latest.options().get(CoreOptions.BLOB_VIEW_FIELD.key())).isEqualTo("view_col");
         assertThat(latest.options().get(CoreOptions.VECTOR_FIELD.key())).isEqualTo("embedding");
+    }
+
+    @Test
+    public void testUpdateColumnCommentRejectsDirectives() throws Exception {
+        schemaManager.createTable(
+                Schema.newBuilder().column("pic", DataTypes.BYTES(), "original comment").build());
+
+        for (String directive :
+                Arrays.asList(
+                        "__BLOB_FIELD",
+                        "__BLOB_DESCRIPTOR_FIELD",
+                        "__BLOB_VIEW_FIELD",
+                        "__VECTOR_FIELD;64")) {
+            assertThatThrownBy(
+                            () ->
+                                    schemaManager.commitChanges(
+                                            SchemaChange.updateColumnComment("pic", directive)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(
+                            "Should not alter existing field's type through column directives");
+        }
+
+        TableSchema latest = schemaManager.latest().get();
+        assertThat(latest.fields().get(0).type()).isEqualTo(DataTypes.BYTES());
+        assertThat(latest.fields().get(0).description()).isEqualTo("original comment");
+        assertThat(latest.options())
+                .doesNotContainKeys(
+                        CoreOptions.BLOB_FIELD.key(),
+                        CoreOptions.BLOB_DESCRIPTOR_FIELD.key(),
+                        CoreOptions.BLOB_VIEW_FIELD.key(),
+                        CoreOptions.VECTOR_FIELD.key());
     }
 
     private static Map<String, String> blobEnabledOptions() {
@@ -1055,6 +1123,59 @@ public class SchemaEvolutionTest {
     }
 
     @Test
+    public void testRenameNestedFieldPreservesParentAggregation() throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(), tablePath)) {
+            Identifier identifier = new Identifier("db", "events");
+            catalog.createDatabase(identifier.getDatabaseName(), false);
+            catalog.createTable(
+                    identifier,
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT())
+                            .column(
+                                    "payload",
+                                    DataTypes.ROW(
+                                            DataTypes.FIELD(0, "old_status", DataTypes.INT()),
+                                            DataTypes.FIELD(1, "message", DataTypes.INT())))
+                            .column("status", DataTypes.INT())
+                            .primaryKey("id")
+                            .option("bucket", "1")
+                            .option("merge-engine", "aggregation")
+                            .option("fields.payload.aggregate-function", "first_value")
+                            .build(),
+                    false);
+
+            FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+            try (StreamTableWrite write = table.newWrite(commitUser);
+                    TableCommitImpl commit = table.newCommit(commitUser)) {
+                write.write(GenericRow.of(1, GenericRow.of(11, 1000), 100));
+                commit.commit(0, write.prepareCommit(false, 0));
+            }
+
+            catalog.alterTable(
+                    identifier,
+                    SchemaChange.renameColumn(new String[] {"payload", "old_status"}, "new_status"),
+                    false);
+            table = (FileStoreTable) catalog.getTable(identifier);
+            RowType rowType = table.rowType();
+            assertThat(((RowType) rowType.getTypeAt(1)).getFieldNames())
+                    .containsExactly("new_status", "message");
+
+            try (StreamTableWrite write = table.newWrite(commitUser);
+                    TableCommitImpl commit = table.newCommit(commitUser)) {
+                write.write(GenericRow.of(1, GenericRow.of(22, 2000), 200));
+                commit.commit(1, write.prepareCommit(false, 1));
+            }
+
+            List<String> rows = new ArrayList<>();
+            forEachRemaining(
+                    table,
+                    null,
+                    row -> rows.add(DataFormatTestUtil.toStringWithRowKind(row, rowType)));
+            assertThat(rows).containsExactly("1, (11, 1000), 200");
+        }
+    }
+
+    @Test
     public void testRenameFieldReferencedByOptions() throws Exception {
         ImmutableMap.Builder<String, String> mapBuilder = ImmutableMap.builder();
 
@@ -1124,6 +1245,38 @@ public class SchemaEvolutionTest {
                         .toArray(new Map.Entry[0]);
 
         assertThat(newSchema.options()).contains(entries);
+    }
+
+    @Test
+    public void testRenameSequenceGroupSortOrder() throws Exception {
+        Schema schema =
+                new Schema(
+                        ImmutableList.of(
+                                new DataField(0, "id", DataTypes.INT()),
+                                new DataField(1, "s1", DataTypes.INT()),
+                                new DataField(2, "s2", DataTypes.INT()),
+                                new DataField(3, "descending", DataTypes.STRING())),
+                        ImmutableList.of(),
+                        ImmutableList.of("id"),
+                        ImmutableMap.of(
+                                "merge-engine",
+                                "partial-update",
+                                "fields.s1,s2.sequence-group",
+                                "descending",
+                                "fields.s1,s2.sequence-group.sort-order",
+                                "descending"),
+                        "");
+        schemaManager.createTable(schema);
+        TableSchema renamed =
+                schemaManager.commitChanges(
+                        SchemaChange.renameColumn("s1", "new_s1"),
+                        SchemaChange.renameColumn("s2", "new_s2"),
+                        SchemaChange.renameColumn("descending", "payload"));
+        assertThat(renamed.options())
+                .doesNotContainKeys(
+                        "fields.s1,s2.sequence-group", "fields.s1,s2.sequence-group.sort-order")
+                .containsEntry("fields.new_s1,new_s2.sequence-group", "payload")
+                .containsEntry("fields.new_s1,new_s2.sequence-group.sort-order", "descending");
     }
 
     @Test

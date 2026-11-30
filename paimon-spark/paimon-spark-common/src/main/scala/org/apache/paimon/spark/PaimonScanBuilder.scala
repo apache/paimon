@@ -18,11 +18,13 @@
 
 package org.apache.paimon.spark
 
-import org.apache.paimon.CoreOptions
+import org.apache.paimon.options.Options
+import org.apache.paimon.options.VectorIndexOptions
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.predicate._
 import org.apache.paimon.predicate.SortValue.{NullOrdering, SortDirection}
 import org.apache.paimon.spark.aggregate.AggregatePushDownUtils.tryPushdownAggregation
+import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionUtils.normalizeVectorSearchFilters
 import org.apache.paimon.spark.read.{PaimonLocalScan, PaimonSupportsPushDownVariantExtractions, VectorSearchResultUtils}
 import org.apache.paimon.table.{FileStoreTable, InnerTable}
 
@@ -30,6 +32,7 @@ import org.apache.spark.sql.connector.expressions
 import org.apache.spark.sql.connector.expressions.{NamedReference, SortOrder}
 import org.apache.spark.sql.connector.expressions.aggregate.Aggregation
 import org.apache.spark.sql.connector.read._
+import org.apache.spark.sql.internal.SQLConf
 
 import scala.collection.JavaConverters._
 
@@ -64,7 +67,7 @@ class PaimonScanBuilder(val table: InnerTable)
           }
 
           val field = rowType.getField(fieldName)
-          val ref = new FieldRef(field.id(), field.name(), field.`type`())
+          val ref = new FieldRef(rowType.getFieldIndex(fieldName), field.name(), field.`type`())
 
           val nullOrdering = order.nullOrdering() match {
             case expressions.NullOrdering.NULLS_LAST => NullOrdering.NULLS_LAST
@@ -143,12 +146,14 @@ class PaimonScanBuilder(val table: InnerTable)
             (ftst.origin(), None, None, Option(ftst.fullTextSearch()))
           case _ => (table, pushedVectorSearch, None, pushedFullTextSearch)
         }
+        val dataFilters = normalizeVectorSearchFilters(
+          pushedDataFilters.toSeq,
+          coreOptions.dataEvolutionEnabled() && (vectorSearch.isDefined || hybridSearch.isDefined))
 
         if (
           vectorSearch.isDefined &&
-          !CoreOptions
-            .fromMap(actualTable.options)
-            .primaryKeyVectorIndexColumns()
+          !VectorIndexOptions
+            .columns(Options.fromMap(actualTable.options))
             .contains(vectorSearch.get.fieldName()) &&
           VectorSearchResultUtils.isVectorSearchMetaOnly(requiredSchema.fieldNames.toSeq)
         ) {
@@ -156,7 +161,7 @@ class PaimonScanBuilder(val table: InnerTable)
             actualTable,
             vectorSearch.get,
             pushedPartitionFilters,
-            pushedDataFilters)
+            dataFilters)
           return PaimonLocalScan(
             VectorSearchResultUtils.toRows(result, requiredSchema),
             requiredSchema,
@@ -164,17 +169,24 @@ class PaimonScanBuilder(val table: InnerTable)
             pushedPartitionFilters)
         }
 
+        // Capture the effective layout in the scan's value state, so copies and query reuse
+        // cannot lose it or recompute it from a later session configuration.
+        val preserveDataGrouping = Options
+          .fromMap(actualTable.options())
+          .get(SparkConnectorOptions.SCAN_PRESERVE_DATA_GROUPING) && SQLConf.get.v2BucketingEnabled
         PaimonScan(
           actualTable,
           requiredSchema,
           pushedPartitionFilters,
-          pushedDataFilters,
+          dataFilters,
           pushedLimit,
           pushedTopN,
           vectorSearch,
           hybridSearch,
           fullTextSearch,
-          acceptedVariantExtractions
+          acceptedVariantExtractions,
+          preserveDataGrouping = preserveDataGrouping,
+          pushedBucketFilters = pushedBucketFilters.toList
         )
     }
   }

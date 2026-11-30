@@ -19,6 +19,7 @@
 package org.apache.paimon.mergetree.compact.aggregate;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.data.BinaryArray;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericArray;
@@ -28,6 +29,7 @@ import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.data.serializer.InternalArraySerializer;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldAggregatorFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldBoolAndAggFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldBoolOrAggFactory;
@@ -40,6 +42,7 @@ import org.apache.paimon.mergetree.compact.aggregate.factory.FieldLastValueAggFa
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldListaggAggFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldMaxAggFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldMergeMapAggFactory;
+import org.apache.paimon.mergetree.compact.aggregate.factory.FieldMergeMapWithKeyTimeAggFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldMinAggFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldNestedPartialUpdateAggFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldNestedUpdateAggFactory;
@@ -71,6 +74,9 @@ import org.apache.paimon.utils.TypeCheckUtils;
 import org.apache.paimon.shade.guava30.com.google.common.collect.ImmutableMap;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -586,7 +592,9 @@ public class FieldAggregatorTest {
                         DataTypeRoot.ARRAY,
                         DataTypeRoot.VECTOR,
                         DataTypeRoot.VARIANT,
-                        DataTypeRoot.BLOB));
+                        DataTypeRoot.BLOB,
+                        DataTypeRoot.GEOMETRY,
+                        DataTypeRoot.GEOGRAPHY));
         assertThat(sampledRoots)
                 .as("a comparable type root must be covered here and in InternalRowUtils.compare")
                 .isEqualTo(expectedRoots);
@@ -604,6 +612,8 @@ public class FieldAggregatorTest {
                         DataTypes.ROW(DataTypes.FIELD(0, "f0", DataTypes.INT())),
                         DataTypes.VARIANT(),
                         DataTypes.BLOB(),
+                        DataTypes.GEOMETRY(),
+                        DataTypes.GEOGRAPHY(),
                         DataTypes.VECTOR(3, DataTypes.FLOAT()))) {
             assertThatThrownBy(() -> new FieldMaxAggFactory().create(incomparable, null, "label"))
                     .isInstanceOf(IllegalArgumentException.class)
@@ -618,7 +628,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldSumIntAgg() {
-        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new IntType(), null, null);
+        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new IntType());
         assertThat(fieldSumAgg.agg(null, 10)).isEqualTo(10);
         assertThat(fieldSumAgg.agg(1, 10)).isEqualTo(11);
         assertThat(fieldSumAgg.retract(10, 5)).isEqualTo(5);
@@ -627,8 +637,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldProductIntAgg() {
-        FieldProductAgg fieldProductAgg =
-                new FieldProductAggFactory().create(new IntType(), null, null);
+        FieldProductAgg fieldProductAgg = new FieldProductAggFactory().create(new IntType());
         assertThat(fieldProductAgg.agg(null, 10)).isEqualTo(10);
         assertThat(fieldProductAgg.agg(1, 10)).isEqualTo(10);
         assertThat(fieldProductAgg.retract(10, 5)).isEqualTo(2);
@@ -637,7 +646,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldSumByteAgg() {
-        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new TinyIntType(), null, null);
+        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new TinyIntType());
         assertThat(fieldSumAgg.agg(null, (byte) 10)).isEqualTo((byte) 10);
         assertThat(fieldSumAgg.agg((byte) 1, (byte) 10)).isEqualTo((byte) 11);
         assertThat(fieldSumAgg.retract((byte) 10, (byte) 5)).isEqualTo((byte) 5);
@@ -646,8 +655,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldProductByteAgg() {
-        FieldProductAgg fieldProductAgg =
-                new FieldProductAggFactory().create(new TinyIntType(), null, null);
+        FieldProductAgg fieldProductAgg = new FieldProductAggFactory().create(new TinyIntType());
         assertThat(fieldProductAgg.agg(null, (byte) 10)).isEqualTo((byte) 10);
         assertThat(fieldProductAgg.agg((byte) 1, (byte) 10)).isEqualTo((byte) 10);
         assertThat(fieldProductAgg.retract((byte) 10, (byte) 5)).isEqualTo((byte) 2);
@@ -656,8 +664,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldProductShortAgg() {
-        FieldProductAgg fieldProductAgg =
-                new FieldProductAggFactory().create(new SmallIntType(), null, null);
+        FieldProductAgg fieldProductAgg = new FieldProductAggFactory().create(new SmallIntType());
         assertThat(fieldProductAgg.agg(null, (short) 10)).isEqualTo((short) 10);
         assertThat(fieldProductAgg.agg((short) 1, (short) 10)).isEqualTo((short) 10);
         assertThat(fieldProductAgg.retract((short) 10, (short) 5)).isEqualTo((short) 2);
@@ -666,7 +673,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldSumShortAgg() {
-        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new SmallIntType(), null, null);
+        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new SmallIntType());
         assertThat(fieldSumAgg.agg(null, (short) 10)).isEqualTo((short) 10);
         assertThat(fieldSumAgg.agg((short) 1, (short) 10)).isEqualTo((short) 11);
         assertThat(fieldSumAgg.retract((short) 10, (short) 5)).isEqualTo((short) 5);
@@ -675,7 +682,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldSumLongAgg() {
-        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new BigIntType(), null, null);
+        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new BigIntType());
         assertThat(fieldSumAgg.agg(null, 10L)).isEqualTo(10L);
         assertThat(fieldSumAgg.agg(1L, 10L)).isEqualTo(11L);
         assertThat(fieldSumAgg.retract(10L, 5L)).isEqualTo(5L);
@@ -684,8 +691,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldProductLongAgg() {
-        FieldProductAgg fieldProductAgg =
-                new FieldProductAggFactory().create(new BigIntType(), null, null);
+        FieldProductAgg fieldProductAgg = new FieldProductAggFactory().create(new BigIntType());
         assertThat(fieldProductAgg.agg(null, 10L)).isEqualTo(10L);
         assertThat(fieldProductAgg.agg(1L, 10L)).isEqualTo(10L);
         assertThat(fieldProductAgg.retract(10L, 5L)).isEqualTo(2L);
@@ -693,9 +699,37 @@ public class FieldAggregatorTest {
     }
 
     @Test
+    public void testFieldProductOverflowDisabled() {
+        assertProductOverflowDisabled(
+                new TinyIntType(), Byte.MIN_VALUE, (byte) 2, (byte) -1, (byte) 0);
+        assertProductOverflowDisabled(
+                new SmallIntType(), Short.MIN_VALUE, (short) 2, (short) -1, (short) 0);
+        assertProductOverflowDisabled(new IntType(), Integer.MIN_VALUE, 2, -1, 0);
+        assertProductOverflowDisabled(new BigIntType(), Long.MIN_VALUE, 2L, -1L, 0L);
+    }
+
+    private void assertProductOverflowDisabled(
+            DataType type, Object min, Object two, Object minusOne, Object zero) {
+        CoreOptions coreOptions =
+                CoreOptions.fromMap(
+                        Collections.singletonMap("fields.f.product.fail-on-overflow", "false"));
+        for (FieldProductAgg agg :
+                new FieldProductAgg[] {
+                    new FieldProductAggFactory().create(type),
+                    new FieldProductAggFactory().create(type, coreOptions, "f")
+                }) {
+            assertThat(agg.agg(min, two)).isEqualTo(zero);
+            assertThat(agg.agg(min, minusOne)).isEqualTo(min);
+            assertThat(agg.retract(min, minusOne)).isEqualTo(min);
+            assertThatThrownBy(() -> agg.retract(min, zero))
+                    .isInstanceOf(ArithmeticException.class)
+                    .hasMessage("/ by zero");
+        }
+    }
+
+    @Test
     public void testFieldProductByteOverflow() {
-        FieldProductAgg fieldProductAgg =
-                new FieldProductAggFactory().create(new TinyIntType(), null, null);
+        FieldProductAgg fieldProductAgg = createProductWithOverflowCheck(new TinyIntType());
         assertThatThrownBy(() -> fieldProductAgg.agg((byte) 64, (byte) 2))
                 .isInstanceOf(ArithmeticException.class);
         assertThatThrownBy(() -> fieldProductAgg.agg((byte) -64, (byte) 4))
@@ -704,8 +738,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldProductShortOverflow() {
-        FieldProductAgg fieldProductAgg =
-                new FieldProductAggFactory().create(new SmallIntType(), null, null);
+        FieldProductAgg fieldProductAgg = createProductWithOverflowCheck(new SmallIntType());
         assertThatThrownBy(() -> fieldProductAgg.agg((short) 1000, (short) 100))
                 .isInstanceOf(ArithmeticException.class);
         assertThatThrownBy(() -> fieldProductAgg.agg(Short.MIN_VALUE, (short) 2))
@@ -714,8 +747,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldProductIntOverflow() {
-        FieldProductAgg fieldProductAgg =
-                new FieldProductAggFactory().create(new IntType(), null, null);
+        FieldProductAgg fieldProductAgg = createProductWithOverflowCheck(new IntType());
         assertThatThrownBy(() -> fieldProductAgg.agg(100_000, 100_000))
                 .isInstanceOf(ArithmeticException.class);
         assertThatThrownBy(() -> fieldProductAgg.agg(Integer.MIN_VALUE, -1))
@@ -724,8 +756,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldProductLongOverflow() {
-        FieldProductAgg fieldProductAgg =
-                new FieldProductAggFactory().create(new BigIntType(), null, null);
+        FieldProductAgg fieldProductAgg = createProductWithOverflowCheck(new BigIntType());
         assertThatThrownBy(() -> fieldProductAgg.agg(Long.MAX_VALUE, 2L))
                 .isInstanceOf(ArithmeticException.class);
         assertThatThrownBy(() -> fieldProductAgg.agg(Long.MIN_VALUE, -1L))
@@ -734,39 +765,73 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldProductByteRetractOverflow() {
-        FieldProductAgg fieldProductAgg =
-                new FieldProductAggFactory().create(new TinyIntType(), null, null);
+        FieldProductAgg fieldProductAgg = createProductWithOverflowCheck(new TinyIntType());
         assertThatThrownBy(() -> fieldProductAgg.retract(Byte.MIN_VALUE, (byte) -1))
                 .isInstanceOf(ArithmeticException.class);
     }
 
     @Test
     public void testFieldProductShortRetractOverflow() {
-        FieldProductAgg fieldProductAgg =
-                new FieldProductAggFactory().create(new SmallIntType(), null, null);
+        FieldProductAgg fieldProductAgg = createProductWithOverflowCheck(new SmallIntType());
         assertThatThrownBy(() -> fieldProductAgg.retract(Short.MIN_VALUE, (short) -1))
                 .isInstanceOf(ArithmeticException.class);
     }
 
     @Test
     public void testFieldProductIntRetractOverflow() {
-        FieldProductAgg fieldProductAgg =
-                new FieldProductAggFactory().create(new IntType(), null, null);
+        FieldProductAgg fieldProductAgg = createProductWithOverflowCheck(new IntType());
         assertThatThrownBy(() -> fieldProductAgg.retract(Integer.MIN_VALUE, -1))
                 .isInstanceOf(ArithmeticException.class);
     }
 
     @Test
     public void testFieldProductLongRetractOverflow() {
-        FieldProductAgg fieldProductAgg =
-                new FieldProductAggFactory().create(new BigIntType(), null, null);
+        FieldProductAgg fieldProductAgg = createProductWithOverflowCheck(new BigIntType());
         assertThatThrownBy(() -> fieldProductAgg.retract(Long.MIN_VALUE, -1L))
                 .isInstanceOf(ArithmeticException.class);
     }
 
+    private FieldProductAgg createProductWithOverflowCheck(DataType type) {
+        return new FieldProductAggFactory()
+                .create(
+                        type,
+                        CoreOptions.fromMap(
+                                Collections.singletonMap(
+                                        "fields.f.product.fail-on-overflow", "true")),
+                        "f");
+    }
+
+    @Test
+    public void testFieldSumOverflowDisabled() {
+        assertSumOverflowDisabled(
+                new TinyIntType(), Byte.MIN_VALUE, Byte.MAX_VALUE, (byte) 1, (byte) -1);
+        assertSumOverflowDisabled(
+                new SmallIntType(), Short.MIN_VALUE, Short.MAX_VALUE, (short) 1, (short) -1);
+        assertSumOverflowDisabled(new IntType(), Integer.MIN_VALUE, Integer.MAX_VALUE, 1, -1);
+        assertSumOverflowDisabled(new BigIntType(), Long.MIN_VALUE, Long.MAX_VALUE, 1L, -1L);
+    }
+
+    private void assertSumOverflowDisabled(
+            DataType type, Object min, Object max, Object one, Object minusOne) {
+        CoreOptions coreOptions =
+                CoreOptions.fromMap(
+                        Collections.singletonMap("fields.f.sum.fail-on-overflow", "false"));
+        for (FieldSumAgg agg :
+                new FieldSumAgg[] {
+                    new FieldSumAggFactory().create(type),
+                    new FieldSumAggFactory().create(type, coreOptions, "f")
+                }) {
+            assertThat(agg.agg(max, one)).isEqualTo(min);
+            assertThat(agg.agg(min, minusOne)).isEqualTo(max);
+            assertThat(agg.retract(min, one)).isEqualTo(max);
+            assertThat(agg.retract(max, minusOne)).isEqualTo(min);
+            assertThat(agg.retract(null, min)).isEqualTo(min);
+        }
+    }
+
     @Test
     public void testFieldSumByteOverflow() {
-        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new TinyIntType(), null, null);
+        FieldSumAgg fieldSumAgg = createSumWithOverflowCheck(new TinyIntType());
         assertThatThrownBy(() -> fieldSumAgg.agg(Byte.MAX_VALUE, (byte) 1))
                 .isInstanceOf(ArithmeticException.class);
         assertThatThrownBy(() -> fieldSumAgg.agg(Byte.MIN_VALUE, (byte) -1))
@@ -775,7 +840,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldSumShortOverflow() {
-        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new SmallIntType(), null, null);
+        FieldSumAgg fieldSumAgg = createSumWithOverflowCheck(new SmallIntType());
         assertThatThrownBy(() -> fieldSumAgg.agg(Short.MAX_VALUE, (short) 1))
                 .isInstanceOf(ArithmeticException.class);
         assertThatThrownBy(() -> fieldSumAgg.agg(Short.MIN_VALUE, (short) -1))
@@ -784,7 +849,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldSumIntOverflow() {
-        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new IntType(), null, null);
+        FieldSumAgg fieldSumAgg = createSumWithOverflowCheck(new IntType());
         assertThatThrownBy(() -> fieldSumAgg.agg(Integer.MAX_VALUE, 1))
                 .isInstanceOf(ArithmeticException.class);
         assertThatThrownBy(() -> fieldSumAgg.agg(Integer.MIN_VALUE, -1))
@@ -793,7 +858,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldSumLongOverflow() {
-        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new BigIntType(), null, null);
+        FieldSumAgg fieldSumAgg = createSumWithOverflowCheck(new BigIntType());
         assertThatThrownBy(() -> fieldSumAgg.agg(Long.MAX_VALUE, 1L))
                 .isInstanceOf(ArithmeticException.class);
         assertThatThrownBy(() -> fieldSumAgg.agg(Long.MIN_VALUE, -1L))
@@ -802,7 +867,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldSumByteRetractOverflow() {
-        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new TinyIntType(), null, null);
+        FieldSumAgg fieldSumAgg = createSumWithOverflowCheck(new TinyIntType());
         assertThatThrownBy(() -> fieldSumAgg.retract(Byte.MIN_VALUE, (byte) 1))
                 .isInstanceOf(ArithmeticException.class);
         assertThatThrownBy(() -> fieldSumAgg.retract(Byte.MAX_VALUE, (byte) -1))
@@ -814,7 +879,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldSumShortRetractOverflow() {
-        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new SmallIntType(), null, null);
+        FieldSumAgg fieldSumAgg = createSumWithOverflowCheck(new SmallIntType());
         assertThatThrownBy(() -> fieldSumAgg.retract(Short.MIN_VALUE, (short) 1))
                 .isInstanceOf(ArithmeticException.class);
         assertThatThrownBy(() -> fieldSumAgg.retract(Short.MAX_VALUE, (short) -1))
@@ -825,7 +890,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldSumIntRetractOverflow() {
-        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new IntType(), null, null);
+        FieldSumAgg fieldSumAgg = createSumWithOverflowCheck(new IntType());
         assertThatThrownBy(() -> fieldSumAgg.retract(Integer.MIN_VALUE, 1))
                 .isInstanceOf(ArithmeticException.class);
         assertThatThrownBy(() -> fieldSumAgg.retract(Integer.MAX_VALUE, -1))
@@ -836,7 +901,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldSumLongRetractOverflow() {
-        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new BigIntType(), null, null);
+        FieldSumAgg fieldSumAgg = createSumWithOverflowCheck(new BigIntType());
         assertThatThrownBy(() -> fieldSumAgg.retract(Long.MIN_VALUE, 1L))
                 .isInstanceOf(ArithmeticException.class);
         assertThatThrownBy(() -> fieldSumAgg.retract(Long.MAX_VALUE, -1L))
@@ -845,10 +910,18 @@ public class FieldAggregatorTest {
                 .isInstanceOf(ArithmeticException.class);
     }
 
+    private FieldSumAgg createSumWithOverflowCheck(DataType type) {
+        return new FieldSumAggFactory()
+                .create(
+                        type,
+                        CoreOptions.fromMap(
+                                Collections.singletonMap("fields.f.sum.fail-on-overflow", "true")),
+                        "f");
+    }
+
     @Test
     public void testFieldProductFloatAgg() {
-        FieldProductAgg fieldProductAgg =
-                new FieldProductAggFactory().create(new FloatType(), null, null);
+        FieldProductAgg fieldProductAgg = new FieldProductAggFactory().create(new FloatType());
         assertThat(fieldProductAgg.agg(null, (float) 10)).isEqualTo((float) 10);
         assertThat(fieldProductAgg.agg((float) 1, (float) 10)).isEqualTo((float) 10);
         assertThat(fieldProductAgg.retract((float) 10, (float) 5)).isEqualTo((float) 2);
@@ -857,7 +930,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldSumFloatAgg() {
-        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new FloatType(), null, null);
+        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new FloatType());
         assertThat(fieldSumAgg.agg(null, (float) 10)).isEqualTo((float) 10);
         assertThat(fieldSumAgg.agg((float) 1, (float) 10)).isEqualTo((float) 11);
         assertThat(fieldSumAgg.retract((float) 10, (float) 5)).isEqualTo((float) 5);
@@ -866,8 +939,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldProductDoubleAgg() {
-        FieldProductAgg fieldProductAgg =
-                new FieldProductAggFactory().create(new DoubleType(), null, null);
+        FieldProductAgg fieldProductAgg = new FieldProductAggFactory().create(new DoubleType());
         assertThat(fieldProductAgg.agg(null, (double) 10)).isEqualTo((double) 10);
         assertThat(fieldProductAgg.agg((double) 1, (double) 10)).isEqualTo((double) 10);
         assertThat(fieldProductAgg.retract((double) 10, (double) 5)).isEqualTo((double) 2);
@@ -876,7 +948,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldSumDoubleAgg() {
-        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new DoubleType(), null, null);
+        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new DoubleType());
         assertThat(fieldSumAgg.agg(null, (double) 10)).isEqualTo((double) 10);
         assertThat(fieldSumAgg.agg((double) 1, (double) 10)).isEqualTo((double) 11);
         assertThat(fieldSumAgg.retract((double) 10, (double) 5)).isEqualTo((double) 5);
@@ -885,8 +957,7 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldProductDecimalAgg() {
-        FieldProductAgg fieldProductAgg =
-                new FieldProductAggFactory().create(new DecimalType(), null, null);
+        FieldProductAgg fieldProductAgg = new FieldProductAggFactory().create(new DecimalType());
         assertThat(fieldProductAgg.agg(null, toDecimal(10))).isEqualTo(toDecimal(10));
         assertThat(fieldProductAgg.agg(toDecimal(1), toDecimal(10))).isEqualTo(toDecimal(10));
         assertThat(fieldProductAgg.retract(toDecimal(10), toDecimal(5))).isEqualTo(toDecimal(2));
@@ -895,11 +966,90 @@ public class FieldAggregatorTest {
 
     @Test
     public void testFieldSumDecimalAgg() {
-        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new DecimalType(), null, null);
+        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new DecimalType());
         assertThat(fieldSumAgg.agg(null, toDecimal(10))).isEqualTo(toDecimal(10));
         assertThat(fieldSumAgg.agg(toDecimal(1), toDecimal(10))).isEqualTo(toDecimal(11));
         assertThat(fieldSumAgg.retract(toDecimal(10), toDecimal(5))).isEqualTo(toDecimal(5));
         assertThat(fieldSumAgg.retract(null, toDecimal(5))).isEqualTo(toDecimal(-5));
+    }
+
+    @Test
+    public void testFieldSumDecimalOverflow() {
+        FieldSumAgg fieldSumAgg = createSumWithOverflowCheck(new DecimalType(5, 0));
+        Decimal max = Decimal.fromBigDecimal(new BigDecimal("99999"), 5, 0);
+        Decimal one = Decimal.fromBigDecimal(new BigDecimal("1"), 5, 0);
+        assertThatThrownBy(() -> fieldSumAgg.agg(max, one)).isInstanceOf(ArithmeticException.class);
+        Decimal negMax = Decimal.fromBigDecimal(new BigDecimal("-99999"), 5, 0);
+        assertThatThrownBy(
+                        () ->
+                                fieldSumAgg.agg(
+                                        negMax, Decimal.fromBigDecimal(new BigDecimal("-1"), 5, 0)))
+                .isInstanceOf(ArithmeticException.class);
+    }
+
+    @Test
+    public void testFieldSumDecimalRetractOverflow() {
+        FieldSumAgg fieldSumAgg = createSumWithOverflowCheck(new DecimalType(5, 0));
+        Decimal negMax = Decimal.fromBigDecimal(new BigDecimal("-99999"), 5, 0);
+        Decimal one = Decimal.fromBigDecimal(new BigDecimal("1"), 5, 0);
+        assertThatThrownBy(() -> fieldSumAgg.retract(negMax, one))
+                .isInstanceOf(ArithmeticException.class);
+        Decimal max = Decimal.fromBigDecimal(new BigDecimal("99999"), 5, 0);
+        Decimal negOne = Decimal.fromBigDecimal(new BigDecimal("-1"), 5, 0);
+        assertThatThrownBy(() -> fieldSumAgg.retract(max, negOne))
+                .isInstanceOf(ArithmeticException.class);
+    }
+
+    @Test
+    public void testFieldSumDecimalOverflowNonCompact() {
+        // precision 38 exceeds the compact fast path, so the BigDecimal path is exercised
+        FieldSumAgg fieldSumAgg = createSumWithOverflowCheck(new DecimalType(38, 2));
+        Decimal max =
+                Decimal.fromBigDecimal(
+                        new BigDecimal("999999999999999999999999999999999999.99"), 38, 2);
+        Decimal one = Decimal.fromBigDecimal(new BigDecimal("1"), 38, 2);
+        assertThatThrownBy(() -> fieldSumAgg.agg(max, one)).isInstanceOf(ArithmeticException.class);
+        Decimal negMax =
+                Decimal.fromBigDecimal(
+                        new BigDecimal("-999999999999999999999999999999999999.99"), 38, 2);
+        assertThatThrownBy(() -> fieldSumAgg.retract(negMax, one))
+                .isInstanceOf(ArithmeticException.class);
+    }
+
+    @Test
+    public void testFieldSumDecimalOverflowWithScale() {
+        // compact fast path with a non-zero scale: the bound stays 10^precision
+        FieldSumAgg fieldSumAgg = createSumWithOverflowCheck(new DecimalType(5, 2));
+        Decimal max = Decimal.fromBigDecimal(new BigDecimal("999.99"), 5, 2);
+        Decimal one = Decimal.fromBigDecimal(new BigDecimal("0.01"), 5, 2);
+        assertThatThrownBy(() -> fieldSumAgg.agg(max, one)).isInstanceOf(ArithmeticException.class);
+        Decimal negMax = Decimal.fromBigDecimal(new BigDecimal("-999.99"), 5, 2);
+        assertThatThrownBy(() -> fieldSumAgg.retract(negMax, one))
+                .isInstanceOf(ArithmeticException.class);
+    }
+
+    @Test
+    public void testFieldSumDecimalOverflowDisabled() {
+        // by default (fail-on-overflow = false) the aggregated value becomes NULL
+        FieldSumAgg fieldSumAgg = new FieldSumAggFactory().create(new DecimalType(5, 0));
+        Decimal max = Decimal.fromBigDecimal(new BigDecimal("99999"), 5, 0);
+        Decimal one = Decimal.fromBigDecimal(new BigDecimal("1"), 5, 0);
+        Decimal negMax = Decimal.fromBigDecimal(new BigDecimal("-99999"), 5, 0);
+        Decimal negOne = Decimal.fromBigDecimal(new BigDecimal("-1"), 5, 0);
+        assertThat(fieldSumAgg.agg(max, one)).isNull();
+        assertThat(fieldSumAgg.agg(negMax, negOne)).isNull();
+        assertThat(fieldSumAgg.retract(max, negOne)).isNull();
+        assertThat(fieldSumAgg.retract(negOne, max)).isNull();
+
+        // non-compact path behaves the same
+        FieldSumAgg nonCompact = new FieldSumAggFactory().create(new DecimalType(38, 2));
+        Decimal bigMax =
+                Decimal.fromBigDecimal(
+                        new BigDecimal("999999999999999999999999999999999999.99"), 38, 2);
+        Decimal bigNegOne = Decimal.fromBigDecimal(new BigDecimal("-1"), 38, 2);
+        assertThat(nonCompact.agg(bigMax, Decimal.fromBigDecimal(new BigDecimal("1"), 38, 2)))
+                .isNull();
+        assertThat(nonCompact.retract(bigMax, bigNegOne)).isNull();
     }
 
     private static Decimal toDecimal(int i) {
@@ -2074,6 +2224,92 @@ public class FieldAggregatorTest {
     }
 
     @Test
+    public void testFieldCollectAggDistinctNestedMapsInBinaryForm() {
+        // The write buffer stores rows in binary form, so the inputs reach the aggregator as
+        // binary arrays. Maps with the same entries in another order are one value and must not
+        // take a count-limit slot.
+        DataType elementType = DataTypes.ARRAY(DataTypes.MAP(DataTypes.INT(), DataTypes.INT()));
+        ArrayType arrayType = DataTypes.ARRAY(elementType);
+        FieldCollectAgg agg =
+                new FieldCollectAggFactory()
+                        .create(
+                                arrayType,
+                                CoreOptions.fromMap(
+                                        ImmutableMap.of(
+                                                "fields.fieldName.distinct", "true",
+                                                "fields.fieldName.count-limit", "2")),
+                                "fieldName");
+        Map<Object, Object> a = new LinkedHashMap<>();
+        a.put(1, 10);
+        a.put(2, 20);
+        Map<Object, Object> b = new LinkedHashMap<>();
+        b.put(2, 20);
+        b.put(1, 10);
+        Map<Object, Object> c = Collections.singletonMap(3, 30);
+        InternalArraySerializer serializer = new InternalArraySerializer(elementType);
+        Object accumulator = null;
+        for (Map<Object, Object> map : Arrays.asList(a, b, c)) {
+            GenericArray element = new GenericArray(new Object[] {new GenericMap(map)});
+            BinaryArray input =
+                    serializer.toBinaryArray(new GenericArray(new Object[] {element})).copy();
+            accumulator = agg.agg(accumulator, input);
+        }
+        InternalArray result = (InternalArray) accumulator;
+        assertThat(result.size()).isEqualTo(2);
+        InternalMap first = result.getArray(0).getMap(0);
+        assertThat(first.size()).isEqualTo(2);
+        assertThat(first.keyArray().getInt(0)).isEqualTo(1);
+        InternalMap last = result.getArray(1).getMap(0);
+        assertThat(last.size()).isEqualTo(1);
+        assertThat(last.keyArray().getInt(0)).isEqualTo(3);
+    }
+
+    @Test
+    public void testFieldCollectAggWithCountLimit() {
+        DataType[] elementTypes = {DataTypes.INT(), RowType.of(DataTypes.INT())};
+        for (DataType elementType : elementTypes) {
+            assertCollectCountLimit(elementType, false, 3, 2, 1, 2);
+            assertCollectCountLimit(elementType, true, 3, 2, 1, 3);
+            assertCollectCountLimit(elementType, false, -3, 3, 3, 1);
+            assertCollectCountLimit(elementType, true, -3, 2, 3, 1);
+            assertCollectCountLimit(elementType, false, 0);
+            assertCollectCountLimit(elementType, true, 0);
+        }
+    }
+
+    private void assertCollectCountLimit(
+            DataType elementType, boolean distinct, int countLimit, int... expected) {
+        Map<String, String> config = new HashMap<>();
+        config.put("fields.fieldName.distinct", Boolean.toString(distinct));
+        config.put("fields.fieldName.count-limit", Integer.toString(countLimit));
+        CoreOptions options = CoreOptions.fromMap(config);
+        ArrayType arrayType = DataTypes.ARRAY(elementType);
+        FieldCollectAgg agg = new FieldCollectAggFactory().create(arrayType, options, "fieldName");
+        InternalArray.ElementGetter elementGetter = InternalArray.createElementGetter(elementType);
+        Object[] expectedElements = makeArray(elementType, expected).toObjectArray();
+
+        InternalArray input = makeArray(elementType, 2, 1, 2, 3, 3, 1);
+        InternalArray single = (InternalArray) agg.agg(null, input);
+        assertThat(unnest(single, elementGetter)).containsExactly(expectedElements);
+
+        InternalArray older = makeArray(elementType, 2, 1, 2);
+        InternalArray newer = makeArray(elementType, 3, 3, 1);
+        InternalArray forward = (InternalArray) agg.agg(agg.agg(null, older), newer);
+        InternalArray reversed =
+                (InternalArray) agg.aggReversed(agg.aggReversed(null, newer), older);
+        assertThat(unnest(forward, elementGetter)).containsExactly(expectedElements);
+        assertThat(unnest(reversed, elementGetter)).containsExactly(expectedElements);
+    }
+
+    private GenericArray makeArray(DataType elementType, int... values) {
+        Object[] elements = new Object[values.length];
+        for (int i = 0; i < values.length; i++) {
+            elements[i] = elementType instanceof RowType ? GenericRow.of(values[i]) : values[i];
+        }
+        return new GenericArray(elements);
+    }
+
+    @Test
     public void testFieldCollectAggWithDistinct() {
         FieldCollectAgg agg =
                 new FieldCollectAggFactory()
@@ -2098,6 +2334,144 @@ public class FieldAggregatorTest {
                                 new GenericArray(new int[] {1, 1, 2}),
                                 new GenericArray(new int[] {2, 3}));
         assertThat(unnest(result, elementGetter)).containsExactlyInAnyOrder(1, 2, 3);
+    }
+
+    /**
+     * Elements of a binary array are {@code byte[]}, which has identity equality, so distinct
+     * collection has to compare them by content rather than dropping them into a {@link
+     * java.util.HashSet}.
+     */
+    @Test
+    public void testFieldCollectAggWithDistinctBinary() {
+        FieldCollectAgg agg =
+                new FieldCollectAggFactory()
+                        .create(
+                                DataTypes.ARRAY(DataTypes.VARBINARY(10)),
+                                CoreOptions.fromMap(
+                                        ImmutableMap.of("fields.fieldName.distinct", "true")),
+                                "fieldName");
+        InternalArray.ElementGetter elementGetter =
+                InternalArray.createElementGetter(DataTypes.VARBINARY(10));
+
+        InternalArray result =
+                (InternalArray)
+                        agg.agg(
+                                new GenericArray(new Object[] {new byte[] {1, 2}}),
+                                new GenericArray(
+                                        new Object[] {new byte[] {1, 2}, new byte[] {3, 4}}));
+
+        assertThat(unnest(result, elementGetter))
+                .usingRecursiveFieldByFieldElementComparator()
+                .containsExactlyInAnyOrder(new byte[] {1, 2}, new byte[] {3, 4});
+    }
+
+    /** Retraction of a binary element must match by content too. */
+    @Test
+    public void testFieldCollectAggRetractWithDistinctBinary() {
+        FieldCollectAgg agg =
+                new FieldCollectAggFactory()
+                        .create(
+                                DataTypes.ARRAY(DataTypes.VARBINARY(10)),
+                                CoreOptions.fromMap(
+                                        ImmutableMap.of("fields.fieldName.distinct", "true")),
+                                "fieldName");
+        InternalArray.ElementGetter elementGetter =
+                InternalArray.createElementGetter(DataTypes.VARBINARY(10));
+
+        InternalArray result =
+                (InternalArray)
+                        agg.retract(
+                                new GenericArray(
+                                        new Object[] {new byte[] {1, 2}, new byte[] {3, 4}}),
+                                new GenericArray(new Object[] {new byte[] {1, 2}}));
+
+        assertThat(unnest(result, elementGetter))
+                .usingRecursiveFieldByFieldElementComparator()
+                .containsExactly(new byte[] {3, 4});
+    }
+
+    /**
+     * A {@code GEOMETRY} or {@code GEOGRAPHY} element is a WKB {@code byte[]} just like a binary
+     * one, so distinct collection has to compare it by content as well.
+     */
+    @Test
+    public void testFieldCollectAggWithDistinctGeospatial() {
+        for (DataType elementType : Arrays.asList(DataTypes.GEOMETRY(), DataTypes.GEOGRAPHY())) {
+            FieldCollectAgg agg =
+                    new FieldCollectAggFactory()
+                            .create(
+                                    DataTypes.ARRAY(elementType),
+                                    CoreOptions.fromMap(
+                                            ImmutableMap.of("fields.fieldName.distinct", "true")),
+                                    "fieldName");
+            InternalArray.ElementGetter elementGetter =
+                    InternalArray.createElementGetter(elementType);
+
+            InternalArray result =
+                    (InternalArray)
+                            agg.agg(
+                                    new GenericArray(new Object[] {new byte[] {1, 2}}),
+                                    new GenericArray(
+                                            new Object[] {new byte[] {1, 2}, new byte[] {3, 4}}));
+
+            assertThat(unnest(result, elementGetter))
+                    .as(elementType.toString())
+                    .usingRecursiveFieldByFieldElementComparator()
+                    .containsExactlyInAnyOrder(new byte[] {1, 2}, new byte[] {3, 4});
+        }
+    }
+
+    /**
+     * Retraction compares by content even when the array is not distinct: a retracted binary
+     * element must still be removed from the accumulator.
+     */
+    @Test
+    public void testFieldCollectAggRetractWithBinary() {
+        FieldCollectAgg agg =
+                new FieldCollectAggFactory()
+                        .create(
+                                DataTypes.ARRAY(DataTypes.VARBINARY(10)),
+                                CoreOptions.fromMap(
+                                        ImmutableMap.of("fields.fieldName.distinct", "false")),
+                                "fieldName");
+        InternalArray.ElementGetter elementGetter =
+                InternalArray.createElementGetter(DataTypes.VARBINARY(10));
+
+        InternalArray result =
+                (InternalArray)
+                        agg.retract(
+                                new GenericArray(
+                                        new Object[] {new byte[] {1, 2}, new byte[] {3, 4}}),
+                                new GenericArray(new Object[] {new byte[] {1, 2}}));
+
+        assertThat(unnest(result, elementGetter))
+                .usingRecursiveFieldByFieldElementComparator()
+                .containsExactly(new byte[] {3, 4});
+    }
+
+    /** Without distinct, a binary array keeps duplicates: the equaliser must not de-duplicate. */
+    @Test
+    public void testFieldCollectAggKeepsDuplicatesWithBinary() {
+        FieldCollectAgg agg =
+                new FieldCollectAggFactory()
+                        .create(
+                                DataTypes.ARRAY(DataTypes.VARBINARY(10)),
+                                CoreOptions.fromMap(
+                                        ImmutableMap.of("fields.fieldName.distinct", "false")),
+                                "fieldName");
+        InternalArray.ElementGetter elementGetter =
+                InternalArray.createElementGetter(DataTypes.VARBINARY(10));
+
+        InternalArray result =
+                (InternalArray)
+                        agg.agg(
+                                new GenericArray(new Object[] {new byte[] {1, 2}}),
+                                new GenericArray(
+                                        new Object[] {new byte[] {1, 2}, new byte[] {3, 4}}));
+
+        assertThat(unnest(result, elementGetter))
+                .usingRecursiveFieldByFieldElementComparator()
+                .containsExactly(new byte[] {1, 2}, new byte[] {1, 2}, new byte[] {3, 4});
     }
 
     @Test
@@ -2488,6 +2862,91 @@ public class FieldAggregatorTest {
         assertThat(toJavaMap(result)).containsExactlyInAnyOrderEntriesOf(toMap(3, "C"));
     }
 
+    /**
+     * A binary key is a {@code byte[]}, which has identity equality, so without wrapping it the
+     * merged map keeps one entry per occurrence instead of one per distinct key.
+     */
+    @Test
+    public void testFieldMergeMapAggWithBinaryKey() {
+        FieldMergeMapAgg agg =
+                new FieldMergeMapAggFactory()
+                        .create(
+                                DataTypes.MAP(DataTypes.VARBINARY(10), DataTypes.INT()),
+                                null,
+                                null);
+
+        Map<Object, Object> first = new HashMap<>();
+        first.put(new byte[] {1, 2}, 1);
+        Map<Object, Object> second = new HashMap<>();
+        second.put(new byte[] {1, 2}, 2);
+        second.put(new byte[] {3, 4}, 3);
+
+        InternalMap merged = (InternalMap) agg.agg(new GenericMap(first), new GenericMap(second));
+
+        assertThat(merged.size()).isEqualTo(2);
+        assertThat(binaryKeyed(merged)).containsOnlyKeys("0102", "0304").containsValues(2, 3);
+    }
+
+    /** The same for retraction: a retracted binary key must match the accumulated one. */
+    @Test
+    public void testFieldMergeMapAggRetractWithBinaryKey() {
+        FieldMergeMapAgg agg =
+                new FieldMergeMapAggFactory()
+                        .create(
+                                DataTypes.MAP(DataTypes.VARBINARY(10), DataTypes.INT()),
+                                null,
+                                null);
+
+        Map<Object, Object> acc = new HashMap<>();
+        acc.put(new byte[] {1, 2}, 1);
+        acc.put(new byte[] {3, 4}, 2);
+        Map<Object, Object> retract = new HashMap<>();
+        retract.put(new byte[] {1, 2}, 1);
+
+        InternalMap result =
+                (InternalMap) agg.retract(new GenericMap(acc), new GenericMap(retract));
+
+        assertThat(result.size()).isEqualTo(1);
+        assertThat(binaryKeyed(result)).containsOnlyKeys("0304");
+    }
+
+    /** A {@code GEOMETRY} key is a WKB {@code byte[]} and must be merged by content as well. */
+    @Test
+    public void testFieldMergeMapAggWithGeospatialKey() {
+        FieldMergeMapAgg agg =
+                new FieldMergeMapAggFactory()
+                        .create(DataTypes.MAP(DataTypes.GEOMETRY(), DataTypes.INT()), null, null);
+
+        Map<Object, Object> first = new HashMap<>();
+        first.put(new byte[] {1, 2}, 1);
+        Map<Object, Object> second = new HashMap<>();
+        second.put(new byte[] {1, 2}, 2);
+        second.put(new byte[] {3, 4}, 3);
+
+        InternalMap merged = (InternalMap) agg.agg(new GenericMap(first), new GenericMap(second));
+
+        assertThat(merged.size()).isEqualTo(2);
+        assertThat(binaryKeyed(merged)).containsOnlyKeys("0102", "0304").containsValues(2, 3);
+    }
+
+    /** Render an {@code InternalMap} with binary keys as hex so it can be asserted by value. */
+    private Map<String, Object> binaryKeyed(InternalMap map) {
+        InternalArray.ElementGetter keyGetter =
+                InternalArray.createElementGetter(DataTypes.VARBINARY(10));
+        InternalArray.ElementGetter valueGetter =
+                InternalArray.createElementGetter(DataTypes.INT());
+        Map<String, Object> out = new HashMap<>();
+        for (int i = 0; i < map.size(); i++) {
+            byte[] key = (byte[]) keyGetter.getElementOrNull(map.keyArray(), i);
+            StringBuilder hex = new StringBuilder();
+            for (byte b : key) {
+                hex.append(String.format("%02x", b));
+            }
+            out.put(hex.toString(), valueGetter.getElementOrNull(map.valueArray(), i));
+        }
+        return out;
+    }
+
     @Test
     public void testFieldThetaSketchAgg() {
         FieldThetaSketchAgg agg =
@@ -2745,25 +3204,43 @@ public class FieldAggregatorTest {
         return result;
     }
 
-    @Test
-    public void testFieldMergeMapWithKeyTimeAgg() {
+    private static Stream<Arguments> mergeMapTimestampValues() {
+        return Stream.of(
+                Arguments.of(DataTypes.STRING(), "100", "110"),
+                Arguments.of(DataTypes.TINYINT(), (byte) 100, (byte) 110),
+                Arguments.of(DataTypes.SMALLINT(), (short) 100, (short) 110),
+                Arguments.of(DataTypes.INT(), 9, 100),
+                Arguments.of(DataTypes.BIGINT(), Long.MAX_VALUE - 1, Long.MAX_VALUE),
+                Arguments.of(DataTypes.DATE(), -1, 0),
+                Arguments.of(DataTypes.TIME(3), 86_399_998, 86_399_999),
+                Arguments.of(
+                        DataTypes.TIMESTAMP(9),
+                        Timestamp.fromEpochMillis(0, 1),
+                        Timestamp.fromEpochMillis(0, 2)),
+                Arguments.of(
+                        DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(9),
+                        Timestamp.fromEpochMillis(0, 1),
+                        Timestamp.fromEpochMillis(0, 2)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("mergeMapTimestampValues")
+    public void testFieldMergeMapWithKeyTimeAgg(DataType tsType, Object older, Object newer) {
         MapType mapType =
                 DataTypes.MAP(
                         DataTypes.STRING(),
                         DataTypes.ROW(
                                 DataTypes.FIELD(0, "actual_value", DataTypes.STRING()),
-                                DataTypes.FIELD(1, "dbsync_ts", DataTypes.STRING())));
-        FieldMergeMapWithKeyTimeAgg agg = new FieldMergeMapWithKeyTimeAgg("test", mapType, 1);
+                                DataTypes.FIELD(1, "dbsync_ts", tsType)));
+        FieldAggregator agg =
+                new FieldMergeMapWithKeyTimeAggFactory()
+                        .create(mapType, new CoreOptions(new HashMap<>()), "f");
 
         GenericMap map1 =
-                createTestMap(
-                        createEntry("key1", "A", "17682882903686900100"),
-                        createEntry("key2", "B", "17682882903686900100"));
+                createTestMap(createEntry("key1", "A", older), createEntry("key2", "B", newer));
         GenericMap map2 =
-                createTestMap(
-                        createEntry("key1", "A1", "17682882903686900200"),
-                        createEntry("key3", "C", "17682882903686900200"));
-        GenericMap map3 = createTestMap(createEntry("key2", "B2", "17682882903686900050"));
+                createTestMap(createEntry("key1", "A1", newer), createEntry("key3", "C", newer));
+        GenericMap map3 = createTestMap(createEntry("key2", "B2", older));
 
         Object acc = agg.agg(null, map1);
         assertTestMap(acc, createExpectedEntry("key1", "A"), createExpectedEntry("key2", "B"));
@@ -2783,12 +3260,159 @@ public class FieldAggregatorTest {
                 createExpectedEntry("key3", "C"));
     }
 
-    private Map.Entry<BinaryString, InternalRow> createEntry(String key, String value, String ts) {
+    @Test
+    public void testFieldMergeMapWithKeyTimeOverwriteOnEqualTs() {
+        MapType mapType =
+                DataTypes.MAP(
+                        DataTypes.STRING(),
+                        DataTypes.ROW(
+                                DataTypes.FIELD(0, "actual_value", DataTypes.STRING()),
+                                DataTypes.FIELD(1, "dbsync_ts", DataTypes.STRING())));
+        GenericMap oldMap = createTestMap(createEntry("k", "old", "100"));
+        GenericMap newMap = createTestMap(createEntry("k", "new", "100"));
+        for (String setting : Arrays.asList(null, "false", "true")) {
+            Map<String, String> options = new HashMap<>();
+            if (setting != null) {
+                options.put("fields.f." + CoreOptions.MERGE_MAP_OVERWRITE_ON_EQUAL_TS, setting);
+            }
+            FieldAggregator agg =
+                    new FieldMergeMapWithKeyTimeAggFactory()
+                            .create(mapType, new CoreOptions(options), "f");
+            boolean overwrite = Boolean.parseBoolean(setting);
+            assertTestMap(
+                    agg.agg(oldMap, newMap), createExpectedEntry("k", overwrite ? "new" : "old"));
+            assertTestMap(
+                    agg.aggReversed(oldMap, newMap),
+                    createExpectedEntry("k", overwrite ? "old" : "new"));
+            assertTestMap(
+                    agg.agg(oldMap, createTestMap(createEntry("k", "older", "090"))),
+                    createExpectedEntry("k", "old"));
+            assertTestMap(
+                    agg.agg(oldMap, createTestMap(createEntry("k", "newer", "110"))),
+                    createExpectedEntry("k", "newer"));
+            assertTestMap(
+                    agg.agg(oldMap, createTestMap(createEntry("k", "no-time", null))),
+                    createExpectedEntry("k", "old"));
+            assertThat(agg.agg(oldMap, null)).isSameAs(oldMap);
+            assertThat(
+                            ((InternalMap)
+                                            agg.agg(
+                                                    oldMap,
+                                                    new GenericMap(
+                                                            Collections.singletonMap(
+                                                                    BinaryString.fromString("k"),
+                                                                    null))))
+                                    .size())
+                    .isZero();
+        }
+    }
+
+    @Test
+    public void testFieldMergeMapWithKeyTimeAggFactoryRejectsUnsupportedTsField() {
+        MapType mapType =
+                DataTypes.MAP(
+                        DataTypes.STRING(),
+                        DataTypes.ROW(
+                                DataTypes.FIELD(0, "actual_value", DataTypes.STRING()),
+                                DataTypes.FIELD(1, "dbsync_ts", DataTypes.DOUBLE())));
+        assertThatThrownBy(
+                        () ->
+                                new FieldMergeMapWithKeyTimeAggFactory()
+                                        .create(mapType, new CoreOptions(new HashMap<>()), "f"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage(
+                        "Timestamp field 'dbsync_ts' for field 'f' must be CHAR/VARCHAR/STRING, "
+                                + "TINYINT/SMALLINT/INT/BIGINT or DATE/TIME/TIMESTAMP/TIMESTAMP_LTZ "
+                                + "but was 'DOUBLE'.");
+    }
+
+    /**
+     * With a binary key the timestamp comparison never runs, because the lookup of the existing
+     * entry misses: the newer row is appended as a second entry under the same logical key, and a
+     * null row fails to remove anything.
+     */
+    @Test
+    public void testFieldMergeMapWithKeyTimeAggWithBinaryKey() {
+        MapType mapType =
+                DataTypes.MAP(
+                        DataTypes.VARBINARY(10),
+                        DataTypes.ROW(
+                                DataTypes.FIELD(0, "actual_value", DataTypes.STRING()),
+                                DataTypes.FIELD(1, "dbsync_ts", DataTypes.STRING())));
+        FieldMergeMapWithKeyTimeAgg agg = new FieldMergeMapWithKeyTimeAgg("test", mapType, 1);
+
+        Object acc = agg.agg(null, binaryKeyedMap(new byte[] {1, 2}, "A", "100"));
+
+        // Newer timestamp for the same key wins, and does not become a second entry.
+        acc = agg.agg(acc, binaryKeyedMap(new byte[] {1, 2}, "A1", "200"));
+        InternalMap merged = (InternalMap) acc;
+        assertThat(merged.size()).isEqualTo(1);
+        assertThat(firstRowValue(merged)).isEqualTo("A1");
+
+        // Older timestamp is ignored rather than appended.
+        acc = agg.agg(acc, binaryKeyedMap(new byte[] {1, 2}, "A0", "050"));
+        merged = (InternalMap) acc;
+        assertThat(merged.size()).isEqualTo(1);
+        assertThat(firstRowValue(merged)).isEqualTo("A1");
+
+        // A null row is a tombstone and must remove the entry.
+        Map<Object, Object> tombstone = new HashMap<>();
+        tombstone.put(new byte[] {1, 2}, null);
+        acc = agg.agg(acc, new GenericMap(tombstone));
+        assertThat(((InternalMap) acc).size()).isEqualTo(0);
+    }
+
+    /** The same walk with a {@code GEOMETRY} key, which is a WKB {@code byte[]} as well. */
+    @Test
+    public void testFieldMergeMapWithKeyTimeAggWithGeospatialKey() {
+        MapType mapType =
+                DataTypes.MAP(
+                        DataTypes.GEOMETRY(),
+                        DataTypes.ROW(
+                                DataTypes.FIELD(0, "actual_value", DataTypes.STRING()),
+                                DataTypes.FIELD(1, "dbsync_ts", DataTypes.STRING())));
+        FieldMergeMapWithKeyTimeAgg agg = new FieldMergeMapWithKeyTimeAgg("test", mapType, 1);
+
+        Object acc = agg.agg(null, binaryKeyedMap(new byte[] {1, 2}, "A", "100"));
+
+        acc = agg.agg(acc, binaryKeyedMap(new byte[] {1, 2}, "A1", "200"));
+        InternalMap merged = (InternalMap) acc;
+        assertThat(merged.size()).isEqualTo(1);
+        assertThat(firstRowValue(merged)).isEqualTo("A1");
+
+        acc = agg.agg(acc, binaryKeyedMap(new byte[] {1, 2}, "A0", "050"));
+        merged = (InternalMap) acc;
+        assertThat(merged.size()).isEqualTo(1);
+        assertThat(firstRowValue(merged)).isEqualTo("A1");
+
+        Map<Object, Object> tombstone = new HashMap<>();
+        tombstone.put(new byte[] {1, 2}, null);
+        acc = agg.agg(acc, new GenericMap(tombstone));
+        assertThat(((InternalMap) acc).size()).isEqualTo(0);
+    }
+
+    private GenericMap binaryKeyedMap(byte[] key, String value, String ts) {
+        Map<Object, Object> map = new HashMap<>();
+        map.put(key, GenericRow.of(BinaryString.fromString(value), BinaryString.fromString(ts)));
+        return new GenericMap(map);
+    }
+
+    private String firstRowValue(InternalMap map) {
+        InternalArray.ElementGetter valueGetter =
+                InternalArray.createElementGetter(
+                        DataTypes.ROW(
+                                DataTypes.FIELD(0, "actual_value", DataTypes.STRING()),
+                                DataTypes.FIELD(1, "dbsync_ts", DataTypes.STRING())));
+        InternalRow row = (InternalRow) valueGetter.getElementOrNull(map.valueArray(), 0);
+        return row.getString(0).toString();
+    }
+
+    private Map.Entry<BinaryString, InternalRow> createEntry(String key, String value, Object ts) {
         return new AbstractMap.SimpleEntry<>(
                 BinaryString.fromString(key),
                 GenericRow.of(
                         value == null ? null : BinaryString.fromString(value),
-                        ts == null ? null : BinaryString.fromString(ts)));
+                        ts instanceof String ? BinaryString.fromString((String) ts) : ts));
     }
 
     private Map.Entry<String, String> createExpectedEntry(String key, String value) {

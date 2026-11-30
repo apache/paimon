@@ -34,22 +34,31 @@ import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarCharType;
+import org.apache.paimon.utils.IOFunction;
 import org.apache.paimon.utils.Pair;
+import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -74,6 +83,65 @@ public class LazyFilteredBitmapIndexReaderTest {
 
     @TempDir java.nio.file.Path tempPath;
 
+    @Test
+    void centroidBitmapFilesShareALookupAndPreserveSparseRowIds() throws IOException {
+        DataField state = new DataField(5, "state", DataTypes.INT());
+        RowType fields = RowType.of(dataField, state);
+        long rangeSize = 1L << 32;
+        long first = CentroidBitmapIndex.encodeRowId(0, rangeSize, 90);
+        long firstEnd = CentroidBitmapIndex.encodeRowId(0, rangeSize, rangeSize - 1);
+        long lastStart = CentroidBitmapIndex.encodeRowId(2, rangeSize, 0);
+        long last = CentroidBitmapIndex.encodeRowId(2, rangeSize, 90_000);
+        Map<Integer, GlobalIndexIOMeta> bitmaps = new HashMap<>();
+        bitmaps.put(
+                dataField.id(),
+                writeData(
+                        Arrays.asList(
+                                Pair.of(str("red"), first),
+                                Pair.of(str("red"), firstEnd),
+                                Pair.of(str("red"), lastStart),
+                                Pair.of(str("red"), last))));
+        try (BitmapGlobalIndexWriter writer =
+                new BitmapGlobalIndexer(state, new Options()).createWriter(fileWriter)) {
+            writer.write(1, first);
+            writer.write(1, firstEnd);
+            writer.write(null, lastStart);
+            writer.write(null, last);
+            ResultEntry result = writer.finish().get(0);
+            Path path = new Path(result.filePath());
+            bitmaps.put(
+                    state.id(),
+                    new GlobalIndexIOMeta(
+                            path, fileIO.getFileSize(path), result.rowCount(), result.meta()));
+        }
+        PredicateBuilder builder = new PredicateBuilder(fields);
+        Predicate predicate =
+                PredicateBuilder.or(
+                        PredicateBuilder.and(builder.equal(0, str("red")), builder.isNull(1)),
+                        builder.isNotNull(1));
+        AtomicInteger opens = new AtomicInteger();
+        IOFunction<Integer, RoaringNavigableMap64> filter =
+                CentroidBitmapIndex.filter(
+                        file -> {
+                            opens.incrementAndGet();
+                            return fileReader.getInputStream(file);
+                        },
+                        bitmaps,
+                        fields,
+                        fields,
+                        predicate,
+                        rangeSize,
+                        3);
+        assertThat(opens).hasValue(0);
+        RoaringNavigableMap64 matched = filter.apply(2);
+        assertThat(matched).containsExactly(0L, 90_000L);
+        assertThat(filter.apply(0)).containsExactly(90L, rangeSize - 1);
+        assertThat(filter.apply(1)).isEmpty();
+        matched.clear();
+        assertThat(filter.apply(2)).containsExactly(0L, 90_000L);
+        assertThat(opens).hasValue(2);
+    }
+
     @BeforeEach
     public void setUp() {
         fileIO = LocalFileIO.create();
@@ -81,14 +149,15 @@ public class LazyFilteredBitmapIndexReaderTest {
         fileWriter =
                 new GlobalIndexFileWriter() {
                     @Override
-                    public String newFileName(String prefix) {
-                        return prefix + "-" + UUID.randomUUID() + ".index";
+                    public String newFilePath(String prefix) {
+                        return new Path(basePath, prefix + "-" + UUID.randomUUID() + ".index")
+                                .toString();
                     }
 
                     @Override
-                    public PositionOutputStream newOutputStream(String fileName)
+                    public PositionOutputStream newOutputStream(String filePath)
                             throws IOException {
-                        return fileIO.newOutputStream(new Path(basePath, fileName), true);
+                        return fileIO.newOutputStream(new Path(filePath), true);
                     }
                 };
         fileReader = meta -> fileIO.newInputStream(meta.filePath());
@@ -113,6 +182,7 @@ public class LazyFilteredBitmapIndexReaderTest {
                         fileReader,
                         Collections.singletonList(meta),
                         6,
+                        null,
                         newDirectExecutorService())) {
             assertRows(reader.visitEqual(fieldRef, str("A")).join(), 0L, 5L);
             assertRows(reader.visitEqual(fieldRef, null).join());
@@ -151,7 +221,7 @@ public class LazyFilteredBitmapIndexReaderTest {
         CountingGlobalIndexFileReader countingReader = new CountingGlobalIndexFileReader();
         try (GlobalIndexReader reader =
                 globalIndexer.createReader(
-                        countingReader, written, 4, newDirectExecutorService())) {
+                        countingReader, written, 4, null, newDirectExecutorService())) {
             assertRows(reader.visitNotEqual(fieldRef, null).join());
             assertRows(reader.visitNotIn(fieldRef, Arrays.asList(str("M"), null)).join());
             assertThat(countingReader.openCount()).isZero();
@@ -171,7 +241,7 @@ public class LazyFilteredBitmapIndexReaderTest {
     public void testComplementsEmptyRowDomain() throws Exception {
         try (GlobalIndexReader reader =
                 globalIndexer.createReader(
-                        fileReader, Collections.emptyList(), 0, newDirectExecutorService())) {
+                        fileReader, Collections.emptyList(), 0, null, newDirectExecutorService())) {
             assertRows(reader.visitIsNotNull(fieldRef).join());
             assertRows(reader.visitNotEqual(fieldRef, str("A")).join());
             assertRows(reader.visitNotIn(fieldRef, Collections.singletonList(str("A"))).join());
@@ -184,12 +254,12 @@ public class LazyFilteredBitmapIndexReaderTest {
         GlobalIndexFileWriter streamingFileWriter =
                 new GlobalIndexFileWriter() {
                     @Override
-                    public String newFileName(String prefix) {
-                        return prefix + ".index";
+                    public String newFilePath(String prefix) {
+                        return "memory://test/" + prefix + ".index";
                     }
 
                     @Override
-                    public PositionOutputStream newOutputStream(String fileName) {
+                    public PositionOutputStream newOutputStream(String filePath) {
                         ByteArrayPositionOutputStream stream = new ByteArrayPositionOutputStream();
                         output.set(stream);
                         return stream;
@@ -211,12 +281,12 @@ public class LazyFilteredBitmapIndexReaderTest {
         GlobalIndexFileWriter streamingFileWriter =
                 new GlobalIndexFileWriter() {
                     @Override
-                    public String newFileName(String prefix) {
-                        return prefix + ".index";
+                    public String newFilePath(String prefix) {
+                        return "memory://test/" + prefix + ".index";
                     }
 
                     @Override
-                    public PositionOutputStream newOutputStream(String fileName) {
+                    public PositionOutputStream newOutputStream(String filePath) {
                         ByteArrayPositionOutputStream stream = new ByteArrayPositionOutputStream();
                         output.set(stream);
                         return stream;
@@ -254,10 +324,13 @@ public class LazyFilteredBitmapIndexReaderTest {
                 org.apache.paimon.options.MemorySize.ofBytes(1));
         BitmapGlobalIndexer intIndexer = new BitmapGlobalIndexer(intField, options);
         GlobalIndexSingleColumnWriter writer = intIndexer.createWriter(fileWriter);
-        writer.write(-1, 0);
-        writer.write(0, 1);
+        int[] keys = {-1000, -256, -1, 0, 1, 255, 256, 1000};
+        for (int i = 0; i < keys.length; i++) {
+            writer.write(keys[i], i);
+        }
+        writer.write(null, keys.length);
         ResultEntry result = writer.finish().get(0);
-        Path filePath = new Path(basePath, result.fileName());
+        Path filePath = new Path(result.filePath());
         GlobalIndexIOMeta meta =
                 new GlobalIndexIOMeta(filePath, fileIO.getFileSize(filePath), result.meta());
 
@@ -265,9 +338,65 @@ public class LazyFilteredBitmapIndexReaderTest {
                 intIndexer.createReader(
                         fileReader,
                         Collections.singletonList(meta),
-                        2,
+                        keys.length + 1,
+                        null,
                         newDirectExecutorService())) {
-            assertRows(reader.visitEqual(intFieldRef, 0).join(), 1L);
+            assertRows(reader.visitEqual(intFieldRef, 0).join(), 3L);
+            assertRows(reader.visitLessThan(intFieldRef, -256).join(), 0L);
+            assertRows(reader.visitLessOrEqual(intFieldRef, -256).join(), 0L, 1L);
+            assertRows(reader.visitGreaterThan(intFieldRef, 255).join(), 6L, 7L);
+            assertRows(reader.visitGreaterOrEqual(intFieldRef, 255).join(), 5L, 6L, 7L);
+            assertRows(reader.visitBetween(intFieldRef, -256, 255).join(), 1L, 2L, 3L, 4L, 5L);
+            assertRows(reader.visitBetween(intFieldRef, -255, 254).join(), 2L, 3L, 4L);
+            assertRows(
+                    reader.visitBetween(intFieldRef, -2000, 2000).join(),
+                    0L,
+                    1L,
+                    2L,
+                    3L,
+                    4L,
+                    5L,
+                    6L,
+                    7L);
+            assertRows(reader.visitBetween(intFieldRef, 2, 254).join());
+            assertRows(reader.visitBetween(intFieldRef, 1001, 2000).join());
+            assertRows(reader.visitBetween(intFieldRef, -2000, -1001).join());
+            assertRows(reader.visitBetween(intFieldRef, 1, -1).join());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"none", "lz4", "zstd", "lzo"})
+    public void testRangeLookupSkipsUnrelatedDictionaryBlocks(String compression) throws Exception {
+        Options options = new Options();
+        options.set(BitmapGlobalIndexOptions.BITMAP_INDEX_COMPRESSION, compression);
+        options.set(
+                BitmapGlobalIndexOptions.BITMAP_INDEX_DICTIONARY_BLOCK_SIZE,
+                org.apache.paimon.options.MemorySize.ofBytes(256));
+        globalIndexer = new BitmapGlobalIndexer(dataField, options);
+        List<Pair<BinaryString, Long>> rows = new ArrayList<>();
+        for (int i = 0; i < 2000; i++) {
+            rows.add(Pair.of(str(String.format("key-%04d", i)), (long) i));
+        }
+        GlobalIndexIOMeta meta = writeData(rows);
+        CountingGlobalIndexFileReader countingReader = new CountingGlobalIndexFileReader();
+        try (GlobalIndexReader reader =
+                globalIndexer.createReader(
+                        countingReader,
+                        Collections.singletonList(meta),
+                        rows.size(),
+                        null,
+                        newDirectExecutorService())) {
+            assertRows(
+                    reader.visitBetween(fieldRef, str("key-0998"), str("key-1002")).join(),
+                    998L,
+                    999L,
+                    1000L,
+                    1001L,
+                    1002L);
+            assertThat(countingReader.seekCount())
+                    .as("footer, index, boundary dictionary blocks and matching bitmaps")
+                    .isLessThanOrEqualTo(12);
         }
     }
 
@@ -287,6 +416,7 @@ public class LazyFilteredBitmapIndexReaderTest {
                         fileReader,
                         Collections.singletonList(meta),
                         5,
+                        null,
                         newDirectExecutorService())) {
             assertRows(reader.visitEndsWith(fieldRef, str("ta")).join(), 1L, 3L);
             assertRows(reader.visitContains(fieldRef, str("ph")).join(), 0L, 2L);
@@ -331,6 +461,7 @@ public class LazyFilteredBitmapIndexReaderTest {
                         fileReader,
                         Collections.singletonList(compressed),
                         300,
+                        null,
                         newDirectExecutorService())) {
             assertRows(reader.visitEqual(fieldRef, str(prefix + "00123")).join(), 123L);
             assertRows(
@@ -364,6 +495,7 @@ public class LazyFilteredBitmapIndexReaderTest {
                         fileReader,
                         Collections.singletonList(meta),
                         2,
+                        null,
                         newDirectExecutorService())) {
             assertThat(reader.visitEndsWith(fieldRef, str("ta")).join()).isEmpty();
             assertThat(reader.visitContains(fieldRef, str("ph")).join()).isEmpty();
@@ -388,7 +520,11 @@ public class LazyFilteredBitmapIndexReaderTest {
 
         try (GlobalIndexReader reader =
                 globalIndexer.createReader(
-                        fileReader, Arrays.asList(first, second), 6, newDirectExecutorService())) {
+                        fileReader,
+                        Arrays.asList(first, second),
+                        6,
+                        null,
+                        newDirectExecutorService())) {
             assertRows(reader.visitEqual(fieldRef, str("B")).join(), 1L, 3L);
             assertRows(reader.visitNotEqual(fieldRef, str("A")).join(), 1L, 3L, 4L);
             assertRows(
@@ -413,6 +549,7 @@ public class LazyFilteredBitmapIndexReaderTest {
                         countingFileReader,
                         Arrays.asList(first, second),
                         4,
+                        null,
                         newDirectExecutorService())) {
             assertRows(reader.visitEqual(fieldRef, str("Z")).join(), 3L);
 
@@ -447,7 +584,11 @@ public class LazyFilteredBitmapIndexReaderTest {
 
         try (GlobalIndexReader reader =
                 globalIndexer.createReader(
-                        fileReader, Arrays.asList(first, second), 4, newDirectExecutorService())) {
+                        fileReader,
+                        Arrays.asList(first, second),
+                        4,
+                        null,
+                        newDirectExecutorService())) {
             assertRows(reader.visitGreaterOrEqual(fieldRef, str("Y")).join(), 2L, 3L);
             assertThat(reader.visitContains(fieldRef, str("Z")).join()).isEmpty();
         }
@@ -475,6 +616,7 @@ public class LazyFilteredBitmapIndexReaderTest {
                         fileReader,
                         Collections.singletonList(meta),
                         6,
+                        null,
                         newDirectExecutorService())) {
             assertRows(reader.visitStartsWith(fieldRef, str("tag-")).join(), 2L, 3L);
         }
@@ -506,6 +648,7 @@ public class LazyFilteredBitmapIndexReaderTest {
                         countingFileReader,
                         Collections.singletonList(meta),
                         250,
+                        null,
                         newDirectExecutorService())) {
             assertRows(reader.visitStartsWith(fieldRef, str("tag-match")).join(), 100L, 101L, 102L);
 
@@ -535,6 +678,7 @@ public class LazyFilteredBitmapIndexReaderTest {
                         countingFileReader,
                         Collections.singletonList(meta),
                         100,
+                        null,
                         newDirectExecutorService())) {
             assertRows(reader.visitEqual(fieldRef, str("tag-050")).join(), 50L);
 
@@ -557,6 +701,7 @@ public class LazyFilteredBitmapIndexReaderTest {
                         countingFileReader,
                         Collections.singletonList(meta),
                         3,
+                        null,
                         newDirectExecutorService())) {
             assertRows(reader.visitIsNull(fieldRef).join(), 2L);
 
@@ -583,7 +728,7 @@ public class LazyFilteredBitmapIndexReaderTest {
         List<ResultEntry> results = writer.finish();
         assertThat(results).hasSize(1);
         ResultEntry resultEntry = results.get(0);
-        Path filePath = new Path(basePath, resultEntry.fileName());
+        Path filePath = new Path(resultEntry.filePath());
         return new GlobalIndexIOMeta(filePath, fileIO.getFileSize(filePath), resultEntry.meta());
     }
 

@@ -19,6 +19,7 @@ import logging
 import os
 import uuid
 from abc import ABC, abstractmethod
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -30,11 +31,41 @@ from pypaimon.common.options import Options
 _LOG = logging.getLogger(__name__)
 
 
+def _is_local_path(path):
+    from urllib.parse import urlparse
+
+    uri = urlparse(path)
+    # urlparse treats a Windows drive letter as a URI scheme.
+    return not uri.scheme or uri.scheme == "file" or (
+        os.name == "nt" and len(uri.scheme) == 1 and not uri.netloc)
+
+
+def normalize_naive_datetimes(value):
+    """Recursively attach UTC to naive datetimes, including ones nested inside
+    ROW (dict) and ARRAY/MAP (list/tuple) values.
+
+    fastavro converts a naive datetime using the host timezone, which corrupts
+    the stored instant on a non-UTC host; Paimon timestamps are UTC-based. The
+    Avro ``write_avro`` paths must normalize nested timestamps, not just
+    top-level column values, so a naive datetime inside a struct or list is not
+    written shifted by the host offset.
+    """
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
+    if isinstance(value, dict):
+        return {key: normalize_naive_datetimes(val) for key, val in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(normalize_naive_datetimes(val) for val in value)
+    return value
+
+
 def supports_pread(stream) -> bool:
     """Check if the stream supports position-based reads (thread-safe I/O)."""
     if hasattr(stream, 'read_at'):
         return True
-    if hasattr(stream, 'fileno'):
+    if callable(getattr(os, 'pread', None)) and hasattr(stream, 'fileno'):
         try:
             stream.fileno()
             return True
@@ -50,10 +81,6 @@ def pread(stream, length: int, offset: int) -> bytes:
     return os.pread(stream.fileno(), length, offset)
 
 
-# Coalescing bounds: merge same-file ranges whose gap is within GAP, capping a
-# merged read at SPAN so threads stay busy and memory stays bounded.
-_COALESCE_GAP = 1 << 20
-_COALESCE_SPAN = 8 << 20
 _COALESCE_VIEW_MAX_RETAINED_AMPLIFICATION = 2.0
 # Bound per-object opens; 16 cuts them by 75% for default 64-range batches.
 _MAX_RANGE_LANES_PER_PATH = 16
@@ -187,8 +214,7 @@ class FileIO(ABC):
         finally:
             stream.close()
 
-    def read_ranges_coalesced(self, ranges, parallelism,
-                              max_gap=_COALESCE_GAP, max_span=_COALESCE_SPAN):
+    def read_ranges_coalesced(self, ranges, parallelism):
         """Read ``ranges`` (each ``None`` or ``(path, offset, length)``), returning
         bytes in the same order. Same-file nearby ranges are merged into one read
         to cut round trips, then sliced. Each worker lane reuses one exclusive
@@ -198,12 +224,12 @@ class FileIO(ABC):
         A failed read propagates and aborts the whole batch (unlike a per-row
         ``file.open()`` loop that fails one row at a time).
         """
+        max_gap, max_span = self._resolve_coalesce_limits()
         return self._read_ranges_coalesced(
             ranges, parallelism, max_gap, max_span,
             max_retained_amplification=0, return_views=False)
 
-    def read_ranges_coalesced_views(self, ranges, parallelism,
-                                    max_gap=_COALESCE_GAP, max_span=_COALESCE_SPAN,
+    def read_ranges_coalesced_views(self, ranges, parallelism, *,
                                     max_retained_amplification=(
                                         _COALESCE_VIEW_MAX_RETAINED_AMPLIFICATION)):
         """Read coalesced ranges as zero-copy ``memoryview`` slices.
@@ -216,13 +242,25 @@ class FileIO(ABC):
         excessive gap bytes; set ``max_retained_amplification`` to a non-positive
         value to always share the merged buffer.
         """
+        max_gap, max_span = self._resolve_coalesce_limits()
         return self._read_ranges_coalesced(
             ranges, parallelism, max_gap, max_span, max_retained_amplification,
             return_views=True)
 
+    def _resolve_coalesce_limits(self):
+        from pypaimon.common.options.config import FileIOOptions
+        properties = getattr(self, "properties", None)
+        if not isinstance(properties, Options):
+            properties = Options({})
+        return (
+            properties.get(FileIOOptions.READ_COALESCE_MAX_GAP).get_bytes(),
+            properties.get(FileIOOptions.READ_COALESCE_MAX_BLOCK).get_bytes(),
+        )
+
     def _read_ranges_coalesced(self, ranges, parallelism, max_gap, max_span,
                                max_retained_amplification, return_views):
         from concurrent.futures import ThreadPoolExecutor
+
         # Threads write disjoint results[idx]; safe under the GIL (no list resize).
         results = [None] * len(ranges)
         coalescible, singletons = [], []
@@ -397,8 +435,11 @@ class FileIO(ABC):
                 close_error = error
             return read_error, close_error
 
-        with ThreadPoolExecutor(len(lanes)) as pool:
-            outcomes = list(pool.map(_run_lane, lanes))
+        if len(lanes) == 1:
+            outcomes = [_run_lane(lanes[0])]
+        else:
+            with ThreadPoolExecutor(len(lanes)) as pool:
+                outcomes = list(pool.map(_run_lane, lanes))
         read_error = next(
             (error for error, _ in outcomes if error is not None), None)
         close_error = next(
@@ -418,26 +459,51 @@ class FileIO(ABC):
     def read_blobs_concurrent(self, blobs, parallelism):
         """Read a list of Blobs concurrently, coalescing same-file ranged reads.
 
-        ``BlobRef`` values expose a file range and are coalesced; in-memory
-        ``BlobData`` values are returned directly.
+        Exact ``BlobRef`` values (not subclasses) with a file-backed UriReader
+        are coalesced through that FileIO so table-scoped credentials are
+        preserved. Subclasses may override ``new_input_stream()`` and must not
+        be bypassed. Other readers (for example HTTP) read through the Blob.
         """
-        from pypaimon.table.row.blob import BlobRef
+        from concurrent.futures import ThreadPoolExecutor
+
+        from pypaimon.common.uri_reader import FileUriReader
+        from pypaimon.table.row.blob import BlobData, BlobRef
+
         results: List[Optional[bytes]] = [None] * len(blobs)
-        ranges: List[Optional[tuple]] = [None] * len(blobs)
-        inmem = []
-        for i, b in enumerate(blobs):
-            if b is None:
+        file_groups = {}
+        other_blobs = []
+        for index, blob in enumerate(blobs):
+            if blob is None:
                 continue
-            if isinstance(b, BlobRef):
-                d = b.to_descriptor()
-                ranges[i] = (d.uri, d.offset, d.length)
+            if isinstance(blob, BlobData):
+                results[index] = blob.to_data()
+            elif type(blob) is BlobRef and isinstance(
+                    blob.uri_reader, FileUriReader):
+                descriptor = blob.to_descriptor()
+                source_file_io = blob.uri_reader.file_io
+                group = file_groups.setdefault(
+                    id(source_file_io), (source_file_io, []))[1]
+                group.append((index, (
+                    descriptor.uri, descriptor.offset, descriptor.length)))
             else:
-                inmem.append((i, b))
-        for i, v in enumerate(self.read_ranges_coalesced(ranges, parallelism)):
-            if v is not None:
-                results[i] = v
-        for idx, b in inmem:
-            results[idx] = b.to_data()
+                other_blobs.append((index, blob))
+
+        for source_file_io, indexed_ranges in file_groups.values():
+            ranges = [value for _, value in indexed_ranges]
+            values = source_file_io.read_ranges_coalesced(ranges, parallelism)
+            for (index, _), value in zip(indexed_ranges, values):
+                results[index] = value
+
+        if other_blobs:
+            workers = max(1, min(parallelism, len(other_blobs)))
+
+            def _read_blob(indexed_blob):
+                return indexed_blob[1].to_data()
+
+            with ThreadPoolExecutor(workers) as pool:
+                values = pool.map(_read_blob, other_blobs)
+                for (index, _), value in zip(other_blobs, values):
+                    results[index] = value
         return results
 
     def read_file_utf8(self, path: str) -> str:
@@ -492,6 +558,17 @@ class FileIO(ABC):
                 file_name = source_file.split('/')[-1]
                 target_file = f"{target_directory.rstrip('/')}/{file_name}" if target_directory else file_name
                 self.copy_file(source_file, target_file, overwrite)
+
+    def create_blob_presigned_url(self, table_root, descriptor, validity) -> str:
+        """Create a temporary URL for a descriptor-backed BLOB.
+
+        File systems which support presigning override this method. ``table_root``
+        identifies the table which owns ``descriptor`` and ``validity`` is a
+        :class:`datetime.timedelta` containing positive whole seconds.
+        """
+        raise NotImplementedError(
+            "{} does not support creating blob presigned URLs.".format(
+                type(self).__name__))
 
     def read_overwritten_file_utf8(self, path: str) -> Optional[str]:
         retry_number = 0
@@ -576,19 +653,6 @@ class FileIO(ABC):
                    compression: str = 'zstd', zstd_level: int = 1, **kwargs):
         raise NotImplementedError("write_avro must be implemented by FileIO subclasses")
 
-    def write_lance(self, path: str, data, **kwargs):
-        raise NotImplementedError("write_lance must be implemented by FileIO subclasses")
-
-    def write_blob(self, path: str, data, **kwargs):
-        """Write Blob format file."""
-        raise NotImplementedError("write_blob must be implemented by FileIO subclasses")
-
-    def write_vortex(self, path: str, data, **kwargs):
-        raise NotImplementedError("write_vortex must be implemented by FileIO subclasses")
-
-    def write_row(self, path: str, data, fields=None, zstd_level: int = 1, **kwargs):
-        raise NotImplementedError("write_row must be implemented by FileIO subclasses")
-
     def close(self):
         pass
 
@@ -596,9 +660,10 @@ class FileIO(ABC):
     def get(path: str, catalog_options: Optional[Options] = None) -> 'FileIO':
         """
         Returns a FileIO instance for accessing the file system identified by the given path.
-        - LocalFileIO for local file system (file:// or no scheme)
+        - LocalFileIO for local file system (file://, no scheme, or Windows drive paths)
         - HdfsNativeFileIO for HDFS/ViewFS (default; pure protocol client, no Hadoop install)
-        - PyArrowFileIO for other remote file systems (oss://, s3://, gs://, ...),
+        - OssFileIO for OSS (oss://)
+        - PyArrowFileIO for other remote file systems (s3://, gs://, ...),
           and for HDFS when explicitly requested via hdfs.client.impl=pyarrow
         """
         import os as _os
@@ -614,7 +679,7 @@ class FileIO(ABC):
         uri = urlparse(path)
         scheme = uri.scheme
 
-        if not scheme or scheme == "file":
+        if _is_local_path(path):
             from pypaimon.filesystem.local_file_io import LocalFileIO
             return LocalFileIO(path, catalog_options)
 
@@ -650,6 +715,10 @@ class FileIO(ABC):
                     f"Unsupported hdfs.client.impl '{impl_value}' "
                     f"(from {impl_source}). Supported: 'native', 'pyarrow'."
                 )
+
+        if scheme == "oss":
+            from pypaimon.filesystem.oss_file_io import OssFileIO
+            return OssFileIO(path, opts)
 
         from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
         return PyArrowFileIO(path, opts)

@@ -19,6 +19,7 @@
 package org.apache.paimon.manifest;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryRowWriter;
 import org.apache.paimon.data.Timestamp;
@@ -30,11 +31,16 @@ import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStreamWrapper;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.operation.ManifestCompactDryRun;
 import org.apache.paimon.operation.ManifestFileMerger;
+import org.apache.paimon.operation.ManifestFileMergerTestUtils;
+import org.apache.paimon.operation.ManifestsReader;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
-import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.stats.StatsTestUtils;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.FailingFileIO;
@@ -48,7 +54,11 @@ import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
+
+import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -59,10 +69,12 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
@@ -70,9 +82,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /** Tests for {@link ManifestFileMeta}. */
 public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
@@ -234,6 +251,145 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
 
         assertThat(base).hasSameElementsAs(merged1);
         assertEquivalentEntries(input1, merged1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testAddOnlyCompactionCopiesRawBlocks(boolean fullCompaction) throws Exception {
+        List<ManifestFileMeta> input =
+                Arrays.asList(
+                        makeManifest(makeEntry(true, "a", 1), makeEntry(true, "b", 1)),
+                        makeManifest(makeEntry(true, "c", 7)),
+                        makeManifest(makeEntry(true, "d", 5), makeEntry(true, "e", 9)));
+        int inputBlocks = 0;
+        for (ManifestFileMeta meta : input) {
+            inputBlocks += rawBlockCount(manifestFile, meta);
+        }
+
+        Options testOptions = new Options();
+        testOptions.set("manifest.target-file-size", "1MB");
+        testOptions.set("manifest.merge-min-count", "2");
+        testOptions.set(
+                "manifest.full-compaction-threshold-size",
+                fullCompaction ? "1B" : Long.MAX_VALUE + "B");
+        List<ManifestFileMeta> merged =
+                ManifestFileMerger.merge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        assertThat(merged).hasSize(1);
+        assertEquivalentEntries(input, merged);
+        ManifestFileMeta output = merged.get(0);
+        assertThat(rawBlockCount(manifestFile, output)).isEqualTo(inputBlocks);
+        assertThat(output.numAddedFiles()).isEqualTo(5);
+        assertThat(output.numDeletedFiles()).isZero();
+        assertThat(output.partitionStats().minValues().getInt(0)).isEqualTo(1);
+        assertThat(output.partitionStats().maxValues().getInt(0)).isEqualTo(9);
+        assertThat(output.partitionStats().nullCounts().getLong(0)).isZero();
+        assertThat(output.minRowId()).isNull();
+        assertThat(output.maxRowId()).isNull();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testCompactionCopiesUnaffectedBlocksAroundDeletes(boolean fullCompaction)
+            throws Exception {
+        List<ManifestFileMeta> input =
+                Arrays.asList(
+                        makeManifest(
+                                makeRowIdEntry(true, "deleted", 0, 0, 5),
+                                makeRowIdEntry(true, "survivor-10", 0, 10, 5)),
+                        makeManifest(
+                                makeRowIdEntry(true, "survivor-100", 9, 100, 5),
+                                makeRowIdEntry(true, "survivor-120", 1, 120, 5)),
+                        makeManifest(makeRowIdEntry(false, "deleted", 0, 0, 5)),
+                        makeManifest(makeRowIdEntry(true, "survivor-300", 0, 300, 5)));
+
+        Options testOptions = new Options();
+        testOptions.set("manifest.target-file-size", "1MB");
+        testOptions.set("manifest.merge-min-count", "2");
+        testOptions.set("scan.manifest.parallelism", "2");
+        testOptions.set(
+                "manifest.full-compaction-threshold-size",
+                fullCompaction ? "1B" : Long.MAX_VALUE + "B");
+        List<ManifestFileMeta> merged =
+                ManifestFileMerger.merge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        assertThat(merged).hasSize(1);
+        assertEquivalentEntries(input, merged);
+        ManifestFileMeta output = merged.get(0);
+        assertThat(rawBlockCount(manifestFile, output)).isEqualTo(3);
+        assertThat(output.numAddedFiles()).isEqualTo(4);
+        assertThat(output.numDeletedFiles()).isZero();
+        assertThat(output.minRowId()).isEqualTo(10);
+        assertThat(output.maxRowId()).isEqualTo(304);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testCompactionWithoutRowIdFiltersDeletes(boolean fullCompaction) {
+        List<ManifestFileMeta> input =
+                Arrays.asList(
+                        makeManifest(makeEntry(true, "deleted", 0), makeEntry(true, "survivor", 0)),
+                        makeManifest(makeEntry(true, "other", 1)),
+                        makeManifest(makeEntry(false, "deleted", 0)));
+
+        Options testOptions = new Options();
+        testOptions.set("manifest.target-file-size", "1MB");
+        testOptions.set("manifest.merge-min-count", "2");
+        testOptions.set("scan.manifest.parallelism", "2");
+        testOptions.set(
+                "manifest.full-compaction-threshold-size",
+                fullCompaction ? "1B" : Long.MAX_VALUE + "B");
+        List<ManifestFileMeta> merged =
+                ManifestFileMerger.merge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        assertThat(merged).hasSize(1);
+        assertEquivalentEntries(input, merged);
+        ManifestFileMeta output = merged.get(0);
+        assertThat(output.numAddedFiles()).isEqualTo(2);
+        assertThat(output.numDeletedFiles()).isZero();
+        assertThat(output.minRowId()).isNull();
+        assertThat(output.maxRowId()).isNull();
+    }
+
+    @Test
+    public void testDisablingManifestMergeOptimizeUsesLegacyMerger() throws Exception {
+        List<ManifestFileMeta> input =
+                Arrays.asList(
+                        makeManifest(makeEntry(true, "a", 0)),
+                        makeManifest(makeEntry(true, "b", 1)),
+                        makeManifest(makeEntry(true, "c", 2)));
+        int inputBlocks = 0;
+        for (ManifestFileMeta manifest : input) {
+            inputBlocks += rawBlockCount(manifestFile, manifest);
+        }
+
+        Options testOptions = new Options();
+        testOptions.set("manifest.merge-optimize.enabled", "false");
+        testOptions.set("manifest.target-file-size", "1MB");
+        testOptions.set("manifest.merge-min-count", "2");
+        testOptions.set("manifest.full-compaction-threshold-size", Long.MAX_VALUE + "B");
+        List<ManifestFileMeta> merged =
+                ManifestFileMerger.merge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        assertThat(merged).hasSize(1);
+        assertEquivalentEntries(input, merged);
+        assertThat(rawBlockCount(manifestFile, merged.get(0))).isLessThan(inputBlocks);
     }
 
     @Test
@@ -565,8 +721,77 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
     }
 
     @Test
-    public void testFullCompactionReadManifestsInParallel() throws Exception {
-        BlockingReadFileIO fileIO = new BlockingReadFileIO();
+    public void testScanManifestsForSparsePartitions() {
+        RowType type = RowType.of(new IntType(), new IntType(), new IntType());
+        manifestFile = createManifestFileForPartitionType(type);
+        ManifestEntry first = makeMultiPartEntry(true, "first", 1, 13, 0);
+        ManifestEntry last = makeMultiPartEntry(true, "last", 19, 13, 1);
+        ManifestFileMeta a = makeManifest(first, makeMultiPartEntry(true, "a", 1, 14, 0));
+        ManifestFileMeta b = makeManifest(last, makeMultiPartEntry(true, "b", 19, 14, 1));
+        ManifestFileMeta gap =
+                makeManifest(
+                        makeMultiPartEntry(true, "c", 9, 13, 0),
+                        makeMultiPartEntry(true, "d", 11, 14, 1));
+        Snapshot snapshot = mock(Snapshot.class);
+        ManifestList.Factory lists = mock(ManifestList.Factory.class, RETURNS_DEEP_STUBS);
+        when(lists.create().readDataManifests(snapshot)).thenReturn(Arrays.asList(a, gap, b));
+        ManifestsReader.Result result =
+                new ManifestsReader(type, "default", null, lists)
+                        .withPartitionFilter(Arrays.asList(first.partition(), last.partition()))
+                        .read(snapshot, ScanMode.ALL);
+        assertThat(result.filteredManifests).containsExactly(a, b);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,false", "false,false", "true,true"})
+    public void testFullCompactionWithSparseOverwritePartitions(
+            boolean optimizeMerge, boolean sort) {
+        CountingReadFileIO io = new CountingReadFileIO();
+        RowType type = RowType.of(new IntType(), new IntType(), new IntType());
+        manifestFile = createManifestFileForPartitionType(type, io);
+        List<ManifestFileMeta> base = new ArrayList<>();
+        List<ManifestEntry> delta = new ArrayList<>();
+        List<String> expected = new ArrayList<>();
+        for (int day = 1; day <= 19; day++) {
+            for (int event = 0; event < 2; event++) {
+                String name = day + "-" + event;
+                // Every base manifest spans two hours, including the ones left unchanged.
+                base.add(
+                        makeManifest(
+                                makeMultiPartEntry(true, name, day, 13, event),
+                                makeMultiPartEntry(true, name + "-other-hour", day, 14, event)));
+                expected.add(name + "-other-hour");
+                if ((day == 1 && event == 0) || (day == 19 && event == 1)) {
+                    delta.add(makeMultiPartEntry(false, name, day, 13, event));
+                    delta.add(makeMultiPartEntry(true, name + "-new", day, 13, event));
+                    expected.add(name + "-new");
+                } else {
+                    expected.add(name);
+                }
+            }
+        }
+
+        List<ManifestFileMeta> input = new ArrayList<>(base);
+        input.add(makeManifest(delta.toArray(new ManifestEntry[0])));
+        Options options = new Options();
+        options.set("manifest.full-compaction-threshold-size", "1 b");
+        options.set("manifest.target-file-size", "1 b");
+        options.set("manifest.merge-optimize.enabled", Boolean.toString(optimizeMerge));
+        options.set("manifest-sort.enabled", Boolean.toString(sort));
+        // Keep the test focused on partition overlap, independent of discretionary run rewrites.
+        options.set("manifest-sort.max-rewrite-size", "1 b");
+        io.resetReadCounts();
+        List<ManifestFileMeta> output =
+                ManifestFileMerger.merge(input, manifestFile, type, new CoreOptions(options));
+        long opened = base.stream().filter(m -> io.readCount(m.fileName()) > 0).count();
+        assertThat(readFileNames(manifestFile, output))
+                .containsExactlyInAnyOrderElementsOf(expected);
+        assertThat(opened).as("base manifests opened during full compaction").isEqualTo(2);
+    }
+
+    @Test
+    public void testFullCompactionReadsSelectedManifestsOnce() throws Exception {
+        CountingReadFileIO fileIO = new CountingReadFileIO();
         manifestFile = createManifestFile(tempDir.toString(), fileIO);
 
         List<ManifestFileMeta> input = new ArrayList<>();
@@ -574,26 +799,157 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
             input.add(makeManifest(makeEntry(true, "parallel-" + i)));
         }
 
-        List<ManifestFileMeta> newMetas = new ArrayList<>();
+        fileIO.resetReadCounts();
+        Optional<List<ManifestFileMeta>> fullCompacted =
+                ManifestFileMerger.tryFullCompaction(
+                        input,
+                        new ArrayList<>(),
+                        manifestFile,
+                        Long.MAX_VALUE,
+                        1,
+                        getPartitionType(),
+                        2);
+
+        assertThat(fullCompacted).isPresent();
+        for (ManifestFileMeta manifest : input) {
+            assertThat(fileIO.readCount(manifest.fileName())).isEqualTo(1);
+        }
+        assertEquivalentEntries(input, fullCompacted.get());
+    }
+
+    @Test
+    public void testFullCompactionCollectsDeletesWithDefaultParallelism() throws Exception {
+        assumeTrue(Runtime.getRuntime().availableProcessors() > 1);
+        CountingReadFileIO fileIO = new CountingReadFileIO();
+        manifestFile = createManifestFile(tempDir.toString(), fileIO);
+        ManifestFileMeta base =
+                makeManifest(
+                        makeRowIdEntry(true, "deleted-a", 0, 0, 5),
+                        makeRowIdEntry(true, "deleted-b", 0, 10, 5),
+                        makeRowIdEntry(true, "survivor", 0, 20, 5));
+        ManifestFileMeta firstDelete = makeManifest(makeRowIdEntry(false, "deleted-a", 0, 0, 5));
+        ManifestFileMeta secondDelete = makeManifest(makeRowIdEntry(false, "deleted-b", 0, 10, 5));
+
+        fileIO.blockManifestReads(
+                new HashSet<>(Arrays.asList(firstDelete.fileName(), secondDelete.fileName())));
         Optional<List<ManifestFileMeta>> fullCompacted;
-        fileIO.blockManifestReads();
         try {
             fullCompacted =
                     ManifestFileMerger.tryFullCompaction(
-                            input,
-                            newMetas,
+                            Arrays.asList(base, firstDelete, secondDelete),
+                            new ArrayList<>(),
                             manifestFile,
                             Long.MAX_VALUE,
                             1,
                             getPartitionType(),
-                            2);
+                            null);
         } finally {
             fileIO.stopBlockingManifestReads();
         }
 
         assertThat(fileIO.maxConcurrentManifestReads()).isGreaterThanOrEqualTo(2);
         assertThat(fullCompacted).isPresent();
-        assertEquivalentEntries(input, fullCompacted.get());
+        assertThat(readEntries(fullCompacted.get()).stream().map(entry -> entry.file().fileName()))
+                .containsExactly("survivor");
+    }
+
+    @Test
+    public void testFullCompactionPlansRowIdManifestsWithDefaultParallelism() throws Exception {
+        assumeTrue(Runtime.getRuntime().availableProcessors() > 1);
+        CountingReadFileIO fileIO = new CountingReadFileIO();
+        manifestFile = createManifestFile(tempDir.toString(), fileIO);
+        ManifestFileMeta first =
+                makeManifest(
+                        makeRowIdEntry(true, "deleted", 0, 0, 5),
+                        makeRowIdEntry(true, "survivor-a", 0, 10, 5));
+        ManifestFileMeta second = makeManifest(makeRowIdEntry(true, "survivor-b", 0, 20, 5));
+        ManifestFileMeta delta = makeManifest(makeRowIdEntry(false, "deleted", 0, 0, 5));
+
+        fileIO.blockManifestReads(
+                new HashSet<>(Arrays.asList(first.fileName(), second.fileName())));
+        Optional<List<ManifestFileMeta>> fullCompacted;
+        try {
+            fullCompacted =
+                    ManifestFileMerger.tryFullCompaction(
+                            Arrays.asList(first, second, delta),
+                            new ArrayList<>(),
+                            manifestFile,
+                            Long.MAX_VALUE,
+                            1,
+                            getPartitionType(),
+                            null);
+        } finally {
+            fileIO.stopBlockingManifestReads();
+        }
+
+        assertThat(fileIO.maxConcurrentManifestReads()).isGreaterThanOrEqualTo(2);
+        assertThat(fullCompacted).isPresent();
+        assertThat(readEntries(fullCompacted.get()).stream().map(entry -> entry.file().fileName()))
+                .containsExactlyInAnyOrder("survivor-a", "survivor-b");
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(ints = 2)
+    public void testFullCompactionPlansIdentifierManifestsInParallel(@Nullable Integer parallelism)
+            throws Exception {
+        if (parallelism == null) {
+            assumeTrue(Runtime.getRuntime().availableProcessors() > 1);
+        }
+        CountingReadFileIO fileIO = new CountingReadFileIO();
+        manifestFile = createManifestFile(tempDir.toString(), fileIO);
+        ManifestFileMeta first =
+                makeManifest(makeEntry(true, "deleted", 0), makeEntry(true, "survivor-a", 0));
+        ManifestFileMeta second = makeManifest(makeEntry(true, "survivor-b", 0));
+        ManifestFileMeta delta = makeManifest(makeEntry(false, "deleted", 0));
+
+        fileIO.blockManifestReads(
+                new HashSet<>(Arrays.asList(first.fileName(), second.fileName())));
+        Optional<List<ManifestFileMeta>> fullCompacted;
+        try {
+            fullCompacted =
+                    ManifestFileMerger.tryFullCompaction(
+                            Arrays.asList(first, second, delta),
+                            new ArrayList<>(),
+                            manifestFile,
+                            1,
+                            1,
+                            getPartitionType(),
+                            parallelism);
+        } finally {
+            fileIO.stopBlockingManifestReads();
+        }
+
+        assertThat(fileIO.maxConcurrentManifestReads()).isGreaterThanOrEqualTo(2);
+        assertThat(fullCompacted).isPresent();
+        assertThat(readEntries(fullCompacted.get()).stream().map(entry -> entry.file().fileName()))
+                .containsExactlyInAnyOrder("survivor-a", "survivor-b");
+    }
+
+    @Test
+    public void testFullCompactionReadsDeleteCandidateOnce() throws Exception {
+        CountingReadFileIO fileIO = new CountingReadFileIO();
+        manifestFile = createManifestFile(tempDir.toString(), fileIO);
+        ManifestFileMeta base =
+                makeManifest(makeEntry(true, "deleted", 0), makeEntry(true, "survivor", 0));
+        ManifestFileMeta delta = makeManifest(makeEntry(false, "deleted", 0));
+        fileIO.resetReadCounts();
+
+        Optional<List<ManifestFileMeta>> fullCompacted =
+                ManifestFileMerger.tryFullCompaction(
+                        Arrays.asList(base, delta),
+                        new ArrayList<>(),
+                        manifestFile,
+                        1,
+                        1,
+                        getPartitionType(),
+                        null);
+
+        assertThat(fullCompacted).isPresent();
+        assertThat(fileIO.readCount(base.fileName())).isEqualTo(1);
+        assertThat(fileIO.readCount(delta.fileName())).isEqualTo(2);
+        assertThat(readEntries(fullCompacted.get()).stream().map(entry -> entry.file().fileName()))
+                .containsExactly("survivor");
     }
 
     @RepeatedTest(10)
@@ -791,19 +1147,43 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
     }
 
     @Override
-    ManifestFile getManifestFile() {
+    protected ManifestFile getManifestFile() {
         return manifestFile;
     }
 
-    private static class BlockingReadFileIO extends LocalFileIO {
+    private static class CountingReadFileIO extends LocalFileIO {
 
-        private final AtomicBoolean blockManifestReads = new AtomicBoolean(false);
-        private final AtomicInteger activeManifestReads = new AtomicInteger(0);
-        private final AtomicInteger maxConcurrentManifestReads = new AtomicInteger(0);
+        private final Map<String, AtomicInteger> readCounts = new ConcurrentHashMap<>();
+        private final AtomicInteger activeManifestReads = new AtomicInteger();
+        private final AtomicInteger maxConcurrentManifestReads = new AtomicInteger();
         private final CountDownLatch readersReady = new CountDownLatch(2);
         private final CountDownLatch releaseReaders = new CountDownLatch(1);
+        private final AtomicBoolean blockManifestReads = new AtomicBoolean();
+        private volatile Set<String> blockedManifests = Collections.emptySet();
 
-        private void blockManifestReads() {
+        @Override
+        public SeekableInputStream newInputStream(Path path) throws IOException {
+            readCounts
+                    .computeIfAbsent(path.getName(), ignored -> new AtomicInteger())
+                    .incrementAndGet();
+            SeekableInputStream input = super.newInputStream(path);
+            if (!blockManifestReads.get() || !blockedManifests.contains(path.getName())) {
+                return input;
+            }
+            return new BlockingSeekableInputStream(input);
+        }
+
+        private int readCount(String fileName) {
+            AtomicInteger count = readCounts.get(fileName);
+            return count == null ? 0 : count.get();
+        }
+
+        private void resetReadCounts() {
+            readCounts.clear();
+        }
+
+        private void blockManifestReads(Set<String> manifests) {
+            blockedManifests = new HashSet<>(manifests);
             blockManifestReads.set(true);
         }
 
@@ -814,15 +1194,6 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
 
         private int maxConcurrentManifestReads() {
             return maxConcurrentManifestReads.get();
-        }
-
-        @Override
-        public SeekableInputStream newInputStream(Path path) throws IOException {
-            SeekableInputStream inputStream = super.newInputStream(path);
-            if (!blockManifestReads.get() || !path.toString().contains("/manifest/")) {
-                return inputStream;
-            }
-            return new BlockingSeekableInputStream(inputStream);
         }
 
         private class BlockingSeekableInputStream extends SeekableInputStreamWrapper {
@@ -870,7 +1241,6 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
                 if (readersReady.getCount() == 0) {
                     releaseReaders.countDown();
                 }
-
                 try {
                     if (!releaseReaders.await(3, TimeUnit.SECONDS)) {
                         throw new IOException("Manifest reads were not parallelized.");
@@ -880,6 +1250,40 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
                     throw new IOException(e);
                 }
             }
+        }
+    }
+
+    private static class OpenTrackingFileIO extends LocalFileIO {
+
+        private final AtomicInteger openInputStreams = new AtomicInteger();
+        private final AtomicInteger maxOpenInputStreams = new AtomicInteger();
+
+        @Override
+        public SeekableInputStream newInputStream(Path path) throws IOException {
+            SeekableInputStream input = super.newInputStream(path);
+            int open = openInputStreams.incrementAndGet();
+            maxOpenInputStreams.accumulateAndGet(open, Math::max);
+            return new SeekableInputStreamWrapper(input) {
+
+                private boolean closed;
+
+                @Override
+                public void close() throws IOException {
+                    if (closed) {
+                        return;
+                    }
+                    try {
+                        super.close();
+                    } finally {
+                        closed = true;
+                        openInputStreams.decrementAndGet();
+                    }
+                }
+            };
+        }
+
+        private int maxOpenInputStreams() {
+            return maxOpenInputStreams.get();
         }
     }
 
@@ -962,6 +1366,427 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
     }
 
     @Test
+    public void testManifestSortPreservesExistingOrderForUnawareBucketTable() {
+        List<ManifestFileMeta> input =
+                Arrays.asList(
+                        makeManifest(makeBucketEntry("a-3", 0, 3), makeBucketEntry("a-1", 0, 1)),
+                        makeManifest(makeBucketEntry("b-2", 0, 2), makeBucketEntry("b-0", 0, 0)));
+
+        Options testOptions = new Options();
+        testOptions.set(CoreOptions.MANIFEST_SORT_ENABLED, true);
+        testOptions.set(CoreOptions.MANIFEST_TARGET_FILE_SIZE.key(), "1G");
+        testOptions.set(CoreOptions.MANIFEST_FULL_COMPACTION_FILE_SIZE.key(), "1B");
+        List<ManifestFileMeta> merged =
+                ManifestFileMerger.merge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        assertEquivalentEntries(input, merged);
+        assertThat(readEntries(merged))
+                .extracting(ManifestEntry::bucket)
+                .containsExactly(1, 3, 0, 2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {4, -2})
+    public void testManifestSortUsesBucketAsPrimaryKeyForBucketedTable(int bucket) {
+        int firstBucket = bucket == -2 ? -2 : 0;
+        List<ManifestFileMeta> input =
+                Arrays.asList(
+                        makeManifest(
+                                makeBucketEntry("a-b1-p1", 1, 1),
+                                makeBucketEntry("a-first-p0", 0, firstBucket)),
+                        makeManifest(
+                                makeBucketEntry("b-b1-p0", 0, 1),
+                                makeBucketEntry("b-first-p1", 1, firstBucket)));
+
+        Options testOptions = new Options();
+        testOptions.set(CoreOptions.MANIFEST_SORT_ENABLED, true);
+        testOptions.set(CoreOptions.BUCKET, bucket);
+        testOptions.set(CoreOptions.MANIFEST_TARGET_FILE_SIZE.key(), "1G");
+        testOptions.set(CoreOptions.MANIFEST_FULL_COMPACTION_FILE_SIZE.key(), "1B");
+        List<ManifestFileMeta> merged =
+                ManifestFileMerger.merge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        assertEquivalentEntries(input, merged);
+        List<ManifestEntry> entries = readEntries(merged);
+        assertThat(entries)
+                .extracting(ManifestEntry::bucket)
+                .containsExactly(firstBucket, firstBucket, 1, 1);
+        assertThat(entries)
+                .extracting(entry -> entry.partition().getInt(0))
+                .containsExactly(0, 1, 0, 1);
+    }
+
+    @Test
+    public void testManifestSortFullCompactionAlreadyCompactedRuns() {
+        List<ManifestFileMeta> physical =
+                Arrays.asList(
+                        makeManifest(makeBucketEntry("a-3", 0, 3), makeBucketEntry("a-1", 0, 1)),
+                        makeManifest(makeBucketEntry("b-2", 1, 2), makeBucketEntry("b-0", 1, 0)));
+        long targetSize = CoreOptions.MANIFEST_TARGET_FILE_SIZE.defaultValue().getBytes();
+        List<ManifestFileMeta> input =
+                physical.stream()
+                        .map(meta -> copyAsLegacyWithFileSize(meta, targetSize))
+                        .collect(Collectors.toList());
+        assertThat(input)
+                .allMatch(
+                        meta ->
+                                meta.minBucket() == null
+                                        && meta.maxBucket() == null
+                                        && meta.totalBuckets() == null);
+
+        Options testOptions = new Options();
+        testOptions.set(CoreOptions.MANIFEST_SORT_ENABLED, true);
+        testOptions.set(CoreOptions.MANIFEST_SORT_MAX_REWRITE_SIZE.key(), "1G");
+        testOptions.set(CoreOptions.MANIFEST_FULL_COMPACTION_FILE_SIZE.key(), Long.MAX_VALUE + "B");
+        testOptions.set(CoreOptions.BUCKET, 4);
+
+        List<ManifestFileMeta> unchanged =
+                ManifestFileMerger.merge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+        assertThat(unchanged).containsExactlyInAnyOrderElementsOf(input);
+
+        List<ManifestFileMeta> rewritten =
+                ManifestFileMergerTestUtils.fullMerge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        assertEquivalentEntries(input, rewritten);
+        assertThat(rewritten)
+                .extracting(ManifestFileMeta::fileName)
+                .doesNotContainAnyElementsOf(
+                        input.stream()
+                                .map(ManifestFileMeta::fileName)
+                                .collect(Collectors.toList()));
+        assertThat(readEntries(rewritten))
+                .extracting(ManifestEntry::bucket)
+                .containsExactly(0, 1, 2, 3);
+        assertThat(rewritten).hasSize(1);
+        assertThat(rewritten.get(0).minBucket()).isZero();
+        assertThat(rewritten.get(0).maxBucket()).isEqualTo(3);
+        assertThat(rewritten.get(0).totalBuckets()).isEqualTo(240);
+
+        testOptions.set(CoreOptions.MANIFEST_FULL_COMPACTION_FILE_SIZE.key(), Long.MAX_VALUE + "B");
+        List<ManifestFileMeta> afterMigration =
+                ManifestFileMerger.merge(
+                        rewritten,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+        assertThat(afterMigration).containsExactlyElementsOf(rewritten);
+    }
+
+    @Test
+    public void testManifestSortFullCompactionAllLevelRuns() {
+        List<ManifestFileMeta> physical =
+                Arrays.asList(
+                        makeManifest(makeBucketEntry("a-3", 0, 3), makeBucketEntry("a-1", 2, 1)),
+                        makeManifest(makeBucketEntry("b-2", 1, 2), makeBucketEntry("b-0", 3, 0)));
+        long targetSize = CoreOptions.MANIFEST_TARGET_FILE_SIZE.defaultValue().getBytes();
+        List<ManifestFileMeta> input =
+                physical.stream()
+                        .map(meta -> copyAsLegacyWithFileSize(meta, targetSize))
+                        .collect(Collectors.toList());
+
+        Options testOptions = new Options();
+        testOptions.set(CoreOptions.MANIFEST_SORT_ENABLED, true);
+        testOptions.set(CoreOptions.MANIFEST_SORT_MAX_REWRITE_SIZE.key(), "1G");
+        testOptions.set(CoreOptions.MANIFEST_FULL_COMPACTION_FILE_SIZE.key(), Long.MAX_VALUE + "B");
+        testOptions.set(CoreOptions.BUCKET, 4);
+
+        // Without bucket metadata, manifest sort falls back to the overlapping partition ranges
+        // [0, 2] and [1, 3]. The dry run therefore shows that these files form two level runs.
+        FileStoreTable table = mock(FileStoreTable.class, RETURNS_DEEP_STUBS);
+        Snapshot snapshot = mock(Snapshot.class);
+        when(table.options()).thenReturn(testOptions.toMap());
+        when(table.store().snapshotManager().latestSnapshot()).thenReturn(snapshot);
+        when(table.store().manifestListFactory().create().readDataManifests(snapshot))
+                .thenReturn(input);
+        when(table.store().manifestFileFactory().create()).thenReturn(manifestFile);
+        when(table.schema().logicalPartitionType()).thenReturn(getPartitionType());
+        assertThat(ManifestCompactDryRun.execute(table))
+                .endsWith("Manifest sort level files: L0=0, L1=0, L2=0, L3=1, L4=1.");
+
+        List<ManifestFileMeta> unchanged =
+                ManifestFileMerger.merge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+        assertThat(unchanged).containsExactlyInAnyOrderElementsOf(input);
+
+        List<ManifestFileMeta> rewritten =
+                ManifestFileMergerTestUtils.fullMerge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        assertEquivalentEntries(input, rewritten);
+        assertThat(rewritten)
+                .extracting(ManifestFileMeta::fileName)
+                .doesNotContainAnyElementsOf(
+                        input.stream()
+                                .map(ManifestFileMeta::fileName)
+                                .collect(Collectors.toList()));
+        assertThat(readEntries(rewritten))
+                .extracting(ManifestEntry::bucket)
+                .containsExactly(0, 1, 2, 3);
+    }
+
+    @Test
+    public void testManifestSortFullCompactionSingleManifest() {
+        ManifestFileMeta physical =
+                makeManifest(makeBucketEntry("file-3", 0, 3), makeBucketEntry("file-0", 0, 0));
+        ManifestFileMeta input =
+                copyWithFileSize(
+                        physical, CoreOptions.MANIFEST_TARGET_FILE_SIZE.defaultValue().getBytes());
+
+        Options testOptions = new Options();
+        testOptions.set(CoreOptions.MANIFEST_SORT_ENABLED, true);
+        testOptions.set(CoreOptions.BUCKET, 4);
+        List<ManifestFileMeta> rewritten =
+                ManifestFileMergerTestUtils.fullMerge(
+                        Collections.singletonList(input),
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        assertEquivalentEntries(Collections.singletonList(input), rewritten);
+        assertThat(rewritten)
+                .extracting(ManifestFileMeta::fileName)
+                .doesNotContain(input.fileName());
+        assertThat(readEntries(rewritten)).extracting(ManifestEntry::bucket).containsExactly(0, 3);
+    }
+
+    @Test
+    public void testManifestSortFullCompactionRespectsRewriteLimit() {
+        long targetSize = CoreOptions.MANIFEST_TARGET_FILE_SIZE.defaultValue().getBytes();
+        List<ManifestFileMeta> input = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            input.add(
+                    copyWithFileSize(makeManifest(makeBucketEntry("file-" + i, 0, i)), targetSize));
+        }
+
+        Options testOptions = new Options();
+        testOptions.set(CoreOptions.MANIFEST_SORT_ENABLED, true);
+        testOptions.set(CoreOptions.MANIFEST_SORT_MAX_REWRITE_SIZE.key(), "1B");
+        testOptions.set(CoreOptions.BUCKET, 4);
+        List<ManifestFileMeta> rewritten =
+                ManifestFileMergerTestUtils.fullMerge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        Set<String> inputNames =
+                input.stream().map(ManifestFileMeta::fileName).collect(Collectors.toSet());
+        assertThat(rewritten)
+                .extracting(ManifestFileMeta::fileName)
+                .filteredOn(inputNames::contains)
+                .hasSize(2);
+        assertEquivalentEntries(input, rewritten);
+    }
+
+    @Test
+    public void testManifestSortFullCompactionDoesNotExceedLimitForSingletonTail() {
+        long targetSize = CoreOptions.MANIFEST_TARGET_FILE_SIZE.defaultValue().getBytes();
+        List<ManifestFileMeta> input = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            input.add(
+                    copyWithFileSize(makeManifest(makeBucketEntry("file-" + i, 0, i)), targetSize));
+        }
+
+        Options testOptions = new Options();
+        testOptions.set(CoreOptions.MANIFEST_SORT_ENABLED, true);
+        testOptions.set(CoreOptions.MANIFEST_SORT_MAX_REWRITE_SIZE.key(), "1B");
+        testOptions.set(CoreOptions.BUCKET, 4);
+        List<ManifestFileMeta> rewritten =
+                ManifestFileMergerTestUtils.fullMerge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        Set<String> inputNames =
+                input.stream().map(ManifestFileMeta::fileName).collect(Collectors.toSet());
+        assertThat(rewritten)
+                .extracting(ManifestFileMeta::fileName)
+                .filteredOn(inputNames::contains)
+                .hasSize(1);
+        assertEquivalentEntries(input, rewritten);
+    }
+
+    @Test
+    public void testManifestSortFullCompactionDoesNotRewriteTailBeyondLimit() {
+        long targetSize = CoreOptions.MANIFEST_TARGET_FILE_SIZE.defaultValue().getBytes();
+        List<ManifestFileMeta> input = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            input.add(
+                    copyWithFileSize(makeManifest(makeBucketEntry("file-" + i, 0, i)), targetSize));
+        }
+        input.add(
+                copyWithFileSize(
+                        makeManifest(makeBucketEntry("small-file", 0, 4)), targetSize - 1));
+
+        Options testOptions = new Options();
+        testOptions.set(CoreOptions.MANIFEST_SORT_ENABLED, true);
+        testOptions.set(CoreOptions.MANIFEST_SORT_MAX_REWRITE_SIZE.key(), "1B");
+        testOptions.set(CoreOptions.BUCKET, 8);
+        List<ManifestFileMeta> rewritten =
+                ManifestFileMergerTestUtils.fullMerge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        Set<String> inputNames =
+                input.stream().map(ManifestFileMeta::fileName).collect(Collectors.toSet());
+        assertThat(rewritten)
+                .extracting(ManifestFileMeta::fileName)
+                .filteredOn(inputNames::contains)
+                .hasSize(3);
+        assertEquivalentEntries(input, rewritten);
+    }
+
+    @Test
+    public void testManifestSortUnchangedSingletonDoesNotConsumeRewriteLimit() {
+        long targetSize = CoreOptions.MANIFEST_TARGET_FILE_SIZE.defaultValue().getBytes();
+        List<ManifestFileMeta> input = new ArrayList<>();
+        input.add(copyWithFileSize(makeManifest(makeEntry(true, "singleton", 0)), targetSize));
+        for (int i = 0; i < 5; i++) {
+            input.add(
+                    copyWithFileSize(
+                            makeManifest(
+                                    makeEntry(true, "range-" + i + "-1", 1),
+                                    makeEntry(true, "range-" + i + "-2", 2)),
+                            targetSize));
+        }
+
+        Options testOptions = new Options();
+        testOptions.set(CoreOptions.MANIFEST_SORT_ENABLED, true);
+        testOptions.set(CoreOptions.MANIFEST_SORT_MAX_REWRITE_SIZE.key(), "4M");
+        testOptions.set(CoreOptions.BUCKET, -1);
+        List<ManifestFileMeta> merged =
+                ManifestFileMerger.merge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        Set<String> inputNames =
+                input.stream().map(ManifestFileMeta::fileName).collect(Collectors.toSet());
+        assertThat(merged).extracting(ManifestFileMeta::fileName).contains(input.get(0).fileName());
+        assertThat(merged)
+                .extracting(ManifestFileMeta::fileName)
+                .filteredOn(inputNames::contains)
+                .hasSize(4);
+        assertEquivalentEntries(input, merged);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {-1, 4, -2})
+    public void testManifestSortDryRunUsesBucketRangesForBucketedTable(int bucket) {
+        int firstBucket = bucket == -2 ? -2 : 0;
+        List<ManifestFileMeta> input =
+                Arrays.asList(
+                        makeManifest(
+                                makeBucketEntry("a-p0", 0, firstBucket),
+                                makeBucketEntry("a-p1", 1, firstBucket)),
+                        makeManifest(makeBucketEntry("b-p0", 0, 1), makeBucketEntry("b-p1", 1, 1)));
+
+        Options testOptions = new Options();
+        testOptions.set(CoreOptions.MANIFEST_SORT_ENABLED, true);
+        testOptions.set(CoreOptions.BUCKET, bucket);
+        testOptions.set(CoreOptions.MANIFEST_TARGET_FILE_SIZE.key(), "1B");
+        testOptions.set(CoreOptions.MANIFEST_FULL_COMPACTION_FILE_SIZE.key(), Long.MAX_VALUE + "B");
+
+        FileStoreTable table = mock(FileStoreTable.class, RETURNS_DEEP_STUBS);
+        Snapshot snapshot = mock(Snapshot.class);
+        when(table.options()).thenReturn(testOptions.toMap());
+        when(table.store().snapshotManager().latestSnapshot()).thenReturn(snapshot);
+        when(table.store().manifestListFactory().create().readDataManifests(snapshot))
+                .thenReturn(input);
+        when(table.store().manifestFileFactory().create()).thenReturn(manifestFile);
+        when(table.schema().logicalPartitionType()).thenReturn(getPartitionType());
+
+        // Overlapping partition ranges form one run only when buckets take precedence.
+        assertThat(ManifestCompactDryRun.execute(table))
+                .endsWith(
+                        bucket == -1
+                                ? "Manifest sort level files: L0=0, L1=0, L2=0, L3=1, L4=1."
+                                : "Manifest sort level files: L0=0, L1=0, L2=0, L3=0, L4=2.");
+    }
+
+    @Test
+    public void testManifestSortMinorCompactionRespectsMergeMinCount() {
+        List<ManifestFileMeta> input = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            input.add(makeManifest(makeEntry(true, "file-" + i, 0)));
+        }
+
+        Options testOptions = new Options();
+        testOptions.set(CoreOptions.MANIFEST_SORT_ENABLED, true);
+        testOptions.set(CoreOptions.MANIFEST_TARGET_FILE_SIZE.key(), "1G");
+        testOptions.set(CoreOptions.MANIFEST_MERGE_MIN_COUNT, 100);
+        testOptions.set(CoreOptions.MANIFEST_FULL_COMPACTION_FILE_SIZE.key(), Long.MAX_VALUE + "B");
+        testOptions.set(CoreOptions.MANIFEST_SORT_MAX_REWRITE_SIZE.key(), "1B");
+
+        List<ManifestFileMeta> merged =
+                ManifestFileMerger.merge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        Set<String> inputManifestNames =
+                input.stream().map(ManifestFileMeta::fileName).collect(Collectors.toSet());
+        Set<String> retainedInputManifestNames =
+                merged.stream()
+                        .map(ManifestFileMeta::fileName)
+                        .filter(inputManifestNames::contains)
+                        .collect(Collectors.toSet());
+        assertThat(retainedInputManifestNames).hasSize(2);
+        assertEquivalentEntries(input, merged);
+    }
+
+    @Test
+    public void testManifestSortRespectsFullCompactionThreshold() {
+        List<ManifestFileMeta> input =
+                Arrays.asList(
+                        makeManifest(makeEntry(true, "base", 0)),
+                        makeManifest(
+                                makeEntry(false, "base", 0), makeEntry(true, "replacement", 0)));
+
+        Options testOptions = new Options();
+        testOptions.set(CoreOptions.MANIFEST_SORT_ENABLED, true);
+        testOptions.set(CoreOptions.MANIFEST_TARGET_FILE_SIZE.key(), "1B");
+        testOptions.set(CoreOptions.MANIFEST_FULL_COMPACTION_FILE_SIZE.key(), Long.MAX_VALUE + "B");
+
+        List<ManifestFileMeta> merged =
+                ManifestFileMerger.merge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        assertThat(merged).containsExactlyElementsOf(input);
+        assertThat(readEntries(merged)).anyMatch(entry -> entry.kind() == FileKind.DELETE);
+    }
+
+    @Test
     public void testManifestSortMaxRewriteSizeSmallerThanTargetFileSizeStillRewrites() {
         List<ManifestFileMeta> input = new ArrayList<>();
         for (int manifest = 0; manifest < 5; manifest++) {
@@ -1011,26 +1836,32 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
                 .isTrue();
     }
 
-    @Test
-    public void testManifestSortWithSpillableExternalSortBuffer() {
+    @ParameterizedTest
+    @CsvSource({"-1, false", "4, true", "-2, true"})
+    public void testManifestSortWithSpillableExternalSortBuffer(int bucket, boolean bucketed) {
         List<ManifestFileMeta> input = new ArrayList<>();
         for (int manifest = 0; manifest < 4; manifest++) {
             List<ManifestEntry> entries = new ArrayList<>();
             for (int i = 0; i < 80; i++) {
                 int partition = manifest % 2 == 0 ? 79 - i : i;
+                int entryBucket = Math.floorMod(manifest * 31 + i * 17, 4);
+                if (bucket == -2 && entryBucket == 3) {
+                    entryBucket = -2;
+                }
                 entries.add(
-                        makeEntry(
-                                true,
+                        makeBucketEntry(
                                 String.format(
                                         "spill-manifest-%02d-entry-%03d-payload-padding-%040d",
                                         manifest, i, i),
-                                partition));
+                                partition,
+                                entryBucket));
             }
             input.add(makeManifest(entries.toArray(new ManifestEntry[0])));
         }
 
         Options testOptions = new Options();
         testOptions.set("manifest-sort.enabled", "true");
+        testOptions.set(CoreOptions.BUCKET, bucket);
         testOptions.set("manifest.full-compaction-threshold-size", "1B");
         testOptions.set("page-size", "1kb");
         testOptions.set("sort-spill-buffer-size", "4kb");
@@ -1044,15 +1875,25 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
                         CoreOptions.fromMap(testOptions.toMap()));
 
         assertEquivalentEntries(input, merged);
-        for (ManifestFileMeta meta : merged) {
-            List<ManifestEntry> entries = manifestFile.read(meta.fileName(), meta.fileSize());
-            for (int i = 1; i < entries.size(); i++) {
-                int prevPartition = entries.get(i - 1).partition().getInt(0);
-                int currPartition = entries.get(i).partition().getInt(0);
-                assertThat(currPartition)
-                        .as("Entries within a manifest should be sorted after spill")
-                        .isGreaterThanOrEqualTo(prevPartition);
+        List<ManifestEntry> entries = readEntries(merged);
+        for (int i = 1; i < entries.size(); i++) {
+            ManifestEntry previous = entries.get(i - 1);
+            ManifestEntry current = entries.get(i);
+            int comparison = 0;
+            if (bucketed) {
+                comparison = Integer.compare(previous.bucket(), current.bucket());
             }
+            if (comparison == 0) {
+                comparison =
+                        Integer.compare(
+                                previous.partition().getInt(0), current.partition().getInt(0));
+            }
+            if (comparison == 0) {
+                comparison = previous.file().fileName().compareTo(current.file().fileName());
+            }
+            assertThat(comparison)
+                    .as("Entries should use the table's sort order after spill")
+                    .isLessThanOrEqualTo(0);
         }
     }
 
@@ -1264,6 +2105,443 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
     }
 
     @Test
+    public void testDataEvolutionManifestRunMergeUsesDefaultParallelism() throws Exception {
+        assumeTrue(Runtime.getRuntime().availableProcessors() > 1);
+        CountingReadFileIO fileIO = new CountingReadFileIO();
+        manifestFile = createManifestFile(tempDir.toString(), fileIO);
+        ManifestFileMeta first = makeManifest(makeRowIdEntry(true, "row-0", 0, 0, 5));
+        ManifestFileMeta second = makeManifest(makeRowIdEntry(true, "row-10", 0, 10, 5));
+
+        fileIO.blockManifestReads(
+                new HashSet<>(Arrays.asList(first.fileName(), second.fileName())));
+        List<ManifestFileMeta> merged;
+        try {
+            Options testOptions = new Options();
+            testOptions.set("manifest-sort.enabled", "true");
+            testOptions.set("data-evolution.enabled", "true");
+            testOptions.set("manifest.full-compaction-threshold-size", "1B");
+            merged =
+                    ManifestFileMerger.merge(
+                            Arrays.asList(first, second),
+                            manifestFile,
+                            getPartitionType(),
+                            CoreOptions.fromMap(testOptions.toMap()));
+        } finally {
+            fileIO.stopBlockingManifestReads();
+        }
+
+        assertThat(fileIO.maxConcurrentManifestReads()).isGreaterThanOrEqualTo(2);
+        assertThat(readEntries(merged).stream().map(entry -> entry.file().fileName()))
+                .containsExactly("row-0", "row-10");
+    }
+
+    @Test
+    public void testDataEvolutionManifestRunMergeRespectsFileHandleLimit() {
+        OpenTrackingFileIO fileIO = new OpenTrackingFileIO();
+        manifestFile = createManifestFile(tempDir.toString(), fileIO);
+        List<ManifestFileMeta> input =
+                Arrays.asList(
+                        makeManifest(makeRowIdEntry(true, "row-0", 0, 0, 5)),
+                        makeManifest(makeRowIdEntry(true, "row-10", 0, 10, 5)),
+                        makeManifest(makeRowIdEntry(true, "row-20", 0, 20, 5)));
+
+        Options testOptions = new Options();
+        testOptions.set("manifest-sort.enabled", "true");
+        testOptions.set("data-evolution.enabled", "true");
+        testOptions.set("manifest.full-compaction-threshold-size", "1B");
+        testOptions.set("scan.manifest.parallelism", "1");
+        testOptions.set("local-sort.max-num-file-handles", "2");
+        List<ManifestFileMeta> merged =
+                ManifestFileMerger.merge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        assertThat(fileIO.maxOpenInputStreams()).isLessThanOrEqualTo(2);
+        assertThat(readEntries(merged).stream().map(entry -> entry.file().fileName()))
+                .containsExactly("row-0", "row-10", "row-20");
+    }
+
+    @Test
+    public void testDisablingRunMergeOptimizePreservesDataEvolutionRowIdSort() {
+        assertThat(CoreOptions.fromMap(Collections.emptyMap()).manifestMergeOptimizeEnabled())
+                .isTrue();
+
+        List<ManifestFileMeta> input =
+                Arrays.asList(
+                        makeManifest(
+                                makeRowIdEntry(true, "row-30", 0, 30, 5),
+                                makeRowIdEntry(true, "row-10", 0, 10, 5)),
+                        makeManifest(
+                                makeRowIdEntry(true, "row-20", 0, 20, 5),
+                                makeRowIdEntry(true, "row-0", 0, 0, 5)));
+
+        Options testOptions = new Options();
+        testOptions.set("manifest-sort.enabled", "true");
+        testOptions.set("manifest.merge-optimize.enabled", "false");
+        testOptions.set("data-evolution.enabled", "true");
+        testOptions.set("manifest.full-compaction-threshold-size", "1B");
+        CoreOptions coreOptions = CoreOptions.fromMap(testOptions.toMap());
+
+        assertThat(coreOptions.manifestMergeOptimizeEnabled()).isFalse();
+
+        List<ManifestFileMeta> merged =
+                ManifestFileMerger.merge(input, manifestFile, getPartitionType(), coreOptions);
+
+        assertEquivalentEntries(input, merged);
+        assertThat(readEntries(merged).stream().map(entry -> entry.file().fileName()))
+                .containsExactly("row-0", "row-10", "row-20", "row-30");
+    }
+
+    @Test
+    public void testDataEvolutionManifestRunMergeSecondaryKeys() {
+        List<ManifestEntry> firstManifest = new ArrayList<>();
+        firstManifest.add(makeRowIdEntry(true, "range-short", 0, 100, 5, 1));
+        firstManifest.add(makeRowIdEntry(true, "sequence-newer", 0, 100, 10, 9));
+        for (int i = 19; i >= 10; i--) {
+            firstManifest.add(makeRowIdEntry(true, String.format("tie-%02d", i), 0, 100, 10, 5));
+        }
+
+        List<ManifestEntry> secondManifest = new ArrayList<>();
+        for (int i = 9; i >= 0; i--) {
+            secondManifest.add(makeRowIdEntry(true, String.format("tie-%02d", i), 0, 100, 10, 5));
+        }
+
+        List<ManifestFileMeta> input = new ArrayList<>();
+        input.add(makeManifest(firstManifest.toArray(new ManifestEntry[0])));
+        input.add(makeManifest(secondManifest.toArray(new ManifestEntry[0])));
+
+        Options testOptions = new Options();
+        testOptions.set("manifest-sort.enabled", "true");
+        testOptions.set("data-evolution.enabled", "true");
+        testOptions.set("manifest.full-compaction-threshold-size", "1B");
+        testOptions.set("scan.manifest.parallelism", "2");
+
+        List<ManifestFileMeta> merged =
+                ManifestFileMerger.merge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        List<String> expected = new ArrayList<>();
+        expected.add("range-short");
+        expected.add("sequence-newer");
+        for (int i = 0; i < 20; i++) {
+            expected.add(String.format("tie-%02d", i));
+        }
+        assertThat(readEntries(merged).stream().map(e -> e.file().fileName()))
+                .containsExactlyElementsOf(expected);
+    }
+
+    @Test
+    public void testDataEvolutionManifestRunMergeUsesExactDeleteIdentifier() {
+        List<ManifestFileMeta> input =
+                Arrays.asList(
+                        makeManifest(
+                                makeRowIdEntry(true, "deleted", 0, 100, 5),
+                                makeRowIdEntry(true, "same-row-id-survivor", 0, 100, 5)),
+                        makeManifest(makeRowIdEntry(false, "deleted", 0, 100, 5)));
+
+        Options testOptions = new Options();
+        testOptions.set("manifest-sort.enabled", "true");
+        testOptions.set("data-evolution.enabled", "true");
+        testOptions.set("manifest.full-compaction-threshold-size", "1B");
+        testOptions.set("scan.manifest.parallelism", "2");
+
+        List<ManifestFileMeta> merged =
+                ManifestFileMerger.merge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        assertThat(readEntries(merged).stream().map(entry -> entry.file().fileName()))
+                .containsExactly("same-row-id-survivor");
+    }
+
+    @Test
+    public void testDataEvolutionManifestRunMergeUsesRawDeleteIdentityFields() {
+        ManifestEntry deleted =
+                makeRowIdEntry(
+                        true,
+                        "same-file-name",
+                        0,
+                        100,
+                        5,
+                        0,
+                        Arrays.asList("extra-a", "extra-b"),
+                        new byte[] {1, 2},
+                        "external-a");
+        ManifestEntry survivor =
+                makeRowIdEntry(
+                        true,
+                        "same-file-name",
+                        0,
+                        100,
+                        5,
+                        0,
+                        Collections.singletonList("other-extra"),
+                        new byte[] {3, 4},
+                        "external-b");
+        ManifestEntry delete =
+                makeRowIdEntry(
+                        false,
+                        "same-file-name",
+                        0,
+                        100,
+                        5,
+                        0,
+                        Arrays.asList("extra-a", "extra-b"),
+                        new byte[] {1, 2},
+                        "external-a");
+        List<ManifestFileMeta> input =
+                Arrays.asList(makeManifest(deleted, survivor), makeManifest(delete));
+
+        Options testOptions = new Options();
+        testOptions.set("manifest-sort.enabled", "true");
+        testOptions.set("data-evolution.enabled", "true");
+        testOptions.set("manifest.full-compaction-threshold-size", "1B");
+
+        List<ManifestFileMeta> merged =
+                ManifestFileMerger.merge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        assertThat(readEntries(merged)).singleElement().isEqualTo(survivor);
+    }
+
+    @Test
+    public void testDataEvolutionManifestRunMergeManyPartitions() {
+        List<ManifestEntry> firstManifest = new ArrayList<>();
+        List<ManifestEntry> secondManifest = new ArrayList<>();
+        for (int partition = 39; partition >= 0; partition--) {
+            ManifestEntry entry =
+                    makeRowIdEntry(
+                            true,
+                            String.format("partition-%02d", partition),
+                            partition,
+                            partition * 10L,
+                            5);
+            (partition >= 20 ? firstManifest : secondManifest).add(entry);
+        }
+
+        List<ManifestFileMeta> input =
+                Arrays.asList(
+                        makeManifest(firstManifest.toArray(new ManifestEntry[0])),
+                        makeManifest(secondManifest.toArray(new ManifestEntry[0])));
+        Options testOptions = new Options();
+        testOptions.set("manifest-sort.enabled", "true");
+        testOptions.set("data-evolution.enabled", "true");
+        testOptions.set("manifest.full-compaction-threshold-size", "1B");
+
+        List<ManifestFileMeta> merged =
+                ManifestFileMerger.merge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        assertThat(readEntries(merged).stream().map(e -> e.partition().getInt(0)))
+                .containsExactlyElementsOf(
+                        IntStream.range(0, 40).boxed().collect(Collectors.toList()));
+    }
+
+    @Test
+    public void testDataEvolutionManifestRunMergeFragmentedSmallManifests() {
+        List<ManifestEntry> firstManifest = new ArrayList<>();
+        List<ManifestEntry> secondManifest = new ArrayList<>();
+        for (long firstRowId = 199; firstRowId >= 0; firstRowId--) {
+            ManifestEntry entry =
+                    makeRowIdEntry(true, String.format("row-%03d", firstRowId), 0, firstRowId, 1);
+            (firstRowId >= 100 ? firstManifest : secondManifest).add(entry);
+        }
+
+        List<ManifestFileMeta> input =
+                Arrays.asList(
+                        makeManifest(firstManifest.toArray(new ManifestEntry[0])),
+                        makeManifest(secondManifest.toArray(new ManifestEntry[0])));
+        Options testOptions = new Options();
+        testOptions.set("manifest-sort.enabled", "true");
+        testOptions.set("data-evolution.enabled", "true");
+        testOptions.set("manifest.full-compaction-threshold-size", "1B");
+
+        List<ManifestFileMeta> merged =
+                ManifestFileMerger.merge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        assertThat(readEntries(merged).stream().map(entry -> entry.file().nonNullFirstRowId()))
+                .containsExactlyElementsOf(
+                        LongStream.range(0, 200).boxed().collect(Collectors.toList()));
+    }
+
+    @Test
+    public void testDataEvolutionManifestRunMergeSortsLargeFragmentedManifest() {
+        List<ManifestEntry> firstManifest = new ArrayList<>();
+        List<ManifestEntry> secondManifest = new ArrayList<>();
+        for (long firstRowId = 25_000; firstRowId >= 12_500; firstRowId--) {
+            firstManifest.add(
+                    makeRowIdEntry(true, String.format("row-%05d", firstRowId), 0, firstRowId, 1));
+        }
+        for (long firstRowId = 12_499; firstRowId >= 0; firstRowId--) {
+            secondManifest.add(
+                    makeRowIdEntry(true, String.format("row-%05d", firstRowId), 0, firstRowId, 1));
+        }
+
+        List<ManifestFileMeta> input =
+                Arrays.asList(
+                        makeManifest(firstManifest.toArray(new ManifestEntry[0])),
+                        makeManifest(secondManifest.toArray(new ManifestEntry[0])));
+        Options testOptions = new Options();
+        testOptions.set("manifest-sort.enabled", "true");
+        testOptions.set("data-evolution.enabled", "true");
+        testOptions.set("manifest.full-compaction-threshold-size", "1B");
+
+        List<ManifestFileMeta> merged =
+                ManifestFileMerger.merge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        assertThat(readEntries(merged).stream().map(entry -> entry.file().nonNullFirstRowId()))
+                .containsExactlyElementsOf(
+                        LongStream.rangeClosed(0, 25_000).boxed().collect(Collectors.toList()));
+    }
+
+    @Test
+    public void testDataEvolutionMinorRunMergeSortsLargeFragmentedManifest() {
+        List<ManifestEntry> fragmentedEntries = new ArrayList<>();
+        for (long firstRowId = 25_000; firstRowId >= 0; firstRowId--) {
+            fragmentedEntries.add(
+                    makeRowIdEntry(true, String.format("row-%05d", firstRowId), 0, firstRowId, 1));
+        }
+
+        List<ManifestFileMeta> input =
+                Arrays.asList(
+                        makeManifest(fragmentedEntries.toArray(new ManifestEntry[0])),
+                        makeManifest(
+                                makeRowIdEntry(false, "row-12500", 0, 12_500, 1),
+                                makeRowIdEntry(true, "row-30000", 0, 30_000, 1)));
+
+        List<Long> expected =
+                LongStream.rangeClosed(0, 25_000).boxed().collect(Collectors.toList());
+        expected.remove(Long.valueOf(12_500L));
+        expected.add(30_000L);
+
+        List<ManifestEntry> externalResult = readEntries(mergeMinorManifestEntries(input, false));
+        List<ManifestEntry> runMergeResult = readEntries(mergeMinorManifestEntries(input, true));
+        assertThat(runMergeResult).containsExactlyElementsOf(externalResult);
+        assertThat(runMergeResult.stream().map(entry -> entry.file().nonNullFirstRowId()))
+                .containsExactlyElementsOf(expected);
+    }
+
+    @Test
+    public void testDataEvolutionManifestRunMergeLimitsReadAmplification() {
+        CountingReadFileIO fileIO = new CountingReadFileIO();
+        manifestFile = createManifestFile(tempDir.toString(), fileIO);
+
+        int runCount = 20;
+        int entriesPerRun = 600;
+        List<ManifestEntry> fragmentedEntries = new ArrayList<>();
+        for (int run = runCount - 1; run >= 0; run--) {
+            long runStart = (long) run * entriesPerRun;
+            for (int entry = 0; entry < entriesPerRun; entry++) {
+                long firstRowId = runStart + entry;
+                fragmentedEntries.add(
+                        makeRowIdEntry(
+                                true,
+                                String.format("fragmented-%05d", firstRowId),
+                                0,
+                                firstRowId,
+                                1));
+            }
+        }
+
+        ManifestFileMeta fragmented = makeManifest(fragmentedEntries.toArray(new ManifestEntry[0]));
+        ManifestFileMeta overlap =
+                makeManifest(makeRowIdEntry(true, "overlap", 0, entriesPerRun / 2L, 1));
+        fileIO.resetReadCounts();
+
+        Options testOptions = new Options();
+        testOptions.set("manifest-sort.enabled", "true");
+        testOptions.set("data-evolution.enabled", "true");
+        testOptions.set("manifest.full-compaction-threshold-size", "1B");
+
+        List<ManifestFileMeta> merged =
+                ManifestFileMerger.merge(
+                        Arrays.asList(fragmented, overlap),
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        assertThat(fileIO.readCount(fragmented.fileName())).isEqualTo(2);
+        List<Long> expectedRowIds =
+                LongStream.range(0, (long) runCount * entriesPerRun)
+                        .boxed()
+                        .collect(Collectors.toList());
+        expectedRowIds.add(entriesPerRun / 2L);
+        Collections.sort(expectedRowIds);
+        assertThat(readEntries(merged).stream().map(entry -> entry.file().nonNullFirstRowId()))
+                .containsExactlyElementsOf(expectedRowIds);
+    }
+
+    @Test
+    public void testDataEvolutionManifestRunMergePreservesBlockStats() {
+        List<ManifestEntry> spanningManifest = new ArrayList<>();
+        List<ManifestEntry> middleManifest = new ArrayList<>();
+        for (long firstRowId = 0; firstRowId < 5_000; firstRowId++) {
+            spanningManifest.add(
+                    makeRowIdEntry(
+                            true, String.format("row-%05d", firstRowId), null, firstRowId, 1));
+        }
+        for (long firstRowId = 10_000; firstRowId < 15_000; firstRowId++) {
+            spanningManifest.add(
+                    makeRowIdEntry(true, String.format("row-%05d", firstRowId), 7, firstRowId, 1));
+        }
+        for (long firstRowId = 5_000; firstRowId < 10_000; firstRowId++) {
+            middleManifest.add(
+                    makeRowIdEntry(
+                            true, String.format("row-%05d", firstRowId), null, firstRowId, 1));
+        }
+
+        List<ManifestFileMeta> input =
+                Arrays.asList(
+                        makeManifest(spanningManifest.toArray(new ManifestEntry[0])),
+                        makeManifest(middleManifest.toArray(new ManifestEntry[0])));
+        Options testOptions = new Options();
+        testOptions.set("manifest-sort.enabled", "true");
+        testOptions.set("data-evolution.enabled", "true");
+        testOptions.set("manifest.full-compaction-threshold-size", "1B");
+
+        List<ManifestFileMeta> merged =
+                ManifestFileMerger.merge(
+                        input,
+                        manifestFile,
+                        getPartitionType(),
+                        CoreOptions.fromMap(testOptions.toMap()));
+
+        assertThat(merged).hasSize(1);
+        ManifestFileMeta output = merged.get(0);
+        assertThat(output.numAddedFiles()).isEqualTo(15_000);
+        assertThat(output.numDeletedFiles()).isZero();
+        assertThat(output.minRowId()).isZero();
+        assertThat(output.maxRowId()).isEqualTo(14_999);
+        assertThat(output.partitionStats().minValues().getInt(0)).isEqualTo(7);
+        assertThat(output.partitionStats().maxValues().getInt(0)).isEqualTo(7);
+        assertThat(output.partitionStats().nullCounts().getLong(0)).isEqualTo(10_000);
+        assertThat(readEntries(merged).stream().map(entry -> entry.file().nonNullFirstRowId()))
+                .containsExactlyElementsOf(
+                        LongStream.range(0, 15_000).boxed().collect(Collectors.toList()));
+    }
+
+    @Test
     public void testDataEvolutionManifestSortUsesConfiguredPartitionFieldBeforeRowId() {
         RowType multiPartitionType = RowType.of(new IntType(), new IntType(), new IntType());
         ManifestFile multiPartManifestFile = createManifestFileForPartitionType(multiPartitionType);
@@ -1394,6 +2672,99 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
                 .containsExactly("ADD-new-row20", "ADD-survivor-row30", "DELETE-old-row10");
     }
 
+    @Test
+    public void testDataEvolutionMinorRunMergeMatchesExternalSort() {
+        ManifestEntry deleted =
+                makeRowIdEntry(
+                        true,
+                        "same-file-name",
+                        0,
+                        100,
+                        5,
+                        0,
+                        Arrays.asList("extra-a", "extra-b"),
+                        new byte[] {1, 2},
+                        "external-a");
+        ManifestEntry sameRowIdSurvivor =
+                makeRowIdEntry(
+                        true,
+                        "same-file-name",
+                        0,
+                        100,
+                        5,
+                        0,
+                        Collections.singletonList("other-extra"),
+                        new byte[] {3, 4},
+                        "external-b");
+        ManifestEntry delete =
+                makeRowIdEntry(
+                        false,
+                        "same-file-name",
+                        0,
+                        100,
+                        5,
+                        0,
+                        Arrays.asList("extra-a", "extra-b"),
+                        new byte[] {1, 2},
+                        "external-a");
+        ManifestEntry unmatchedDelete = makeRowIdEntry(false, "old-row-200", 0, 200, 5);
+        List<ManifestFileMeta> input =
+                Arrays.asList(
+                        makeManifest(
+                                deleted,
+                                sameRowIdSurvivor,
+                                makeRowIdEntry(true, "survivor-row-300", 0, 300, 5)),
+                        makeManifest(delete, unmatchedDelete, unmatchedDelete));
+
+        List<ManifestEntry> externalResult = readEntries(mergeMinorManifestEntries(input, false));
+        List<ManifestEntry> runMergeResult = readEntries(mergeMinorManifestEntries(input, true));
+
+        assertThat(runMergeResult).containsExactlyElementsOf(externalResult);
+        assertThat(
+                        runMergeResult.stream()
+                                .map(entry -> entry.kind() + "-" + entry.file().fileName())
+                                .collect(Collectors.toList()))
+                .containsExactly(
+                        "ADD-same-file-name", "ADD-survivor-row-300", "DELETE-old-row-200");
+        assertThat(runMergeResult.get(0)).isEqualTo(sameRowIdSurvivor);
+    }
+
+    @Test
+    public void testDataEvolutionMinorRunMergeCollectsDeletesDuringDiscovery() {
+        CountingReadFileIO fileIO = new CountingReadFileIO();
+        manifestFile = createManifestFile(tempDir.toString(), fileIO);
+        ManifestFileMeta base =
+                makeManifest(
+                        makeRowIdEntry(true, "deleted-row-10", 0, 10, 5),
+                        makeRowIdEntry(true, "survivor-row-20", 0, 20, 5));
+        ManifestFileMeta delta =
+                makeManifest(
+                        makeRowIdEntry(true, "survivor-row-30", 0, 30, 5),
+                        makeRowIdEntry(false, "deleted-row-10", 0, 10, 5));
+        fileIO.resetReadCounts();
+
+        List<ManifestFileMeta> merged = mergeMinorManifestEntries(Arrays.asList(base, delta), true);
+
+        assertThat(fileIO.readCount(base.fileName())).isEqualTo(2);
+        assertThat(fileIO.readCount(delta.fileName())).isEqualTo(2);
+        assertThat(
+                        readEntries(merged).stream()
+                                .map(entry -> entry.file().fileName())
+                                .collect(Collectors.toList()))
+                .containsExactly("survivor-row-20", "survivor-row-30");
+    }
+
+    private List<ManifestFileMeta> mergeMinorManifestEntries(
+            List<ManifestFileMeta> input, boolean runMergeOptimizeEnabled) {
+        Options options = new Options();
+        options.set("manifest-sort.enabled", "true");
+        options.set("manifest.merge-optimize.enabled", Boolean.toString(runMergeOptimizeEnabled));
+        options.set("data-evolution.enabled", "true");
+        options.set("manifest.full-compaction-threshold-size", Long.MAX_VALUE + "B");
+        return ManifestFileMerger.merge(
+                input, manifestFile, getPartitionType(), CoreOptions.fromMap(options.toMap()));
+    }
+
     /**
      * Test manifest sort with a multi-field partition type.
      *
@@ -1423,7 +2794,7 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
         ManifestFile multiPartManifestFile =
                 new ManifestFile.Factory(
                                 fileIO,
-                                new SchemaManager(fileIO, path),
+                                new FileSystemSchemaManager(fileIO, path),
                                 multiPartitionType,
                                 avro,
                                 "zstd",
@@ -1444,7 +2815,9 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
                                         false,
                                         null),
                                 Long.MAX_VALUE,
-                                null)
+                                null,
+                                null,
+                                new CoreOptions(new Options()))
                         .create();
 
         List<ManifestFileMeta> input = new ArrayList<>();
@@ -1623,7 +2996,9 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
                         manifestA.minLevel(),
                         manifestA.maxLevel(),
                         manifestA.minRowId(),
-                        manifestA.maxRowId()));
+                        manifestA.maxRowId(),
+                        null,
+                        null));
 
         // Manifest B: partitions [5, 15] - overlaps with A
         List<ManifestEntry> entriesB = new ArrayList<>();
@@ -1644,7 +3019,9 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
                         manifestB.minLevel(),
                         manifestB.maxLevel(),
                         manifestB.minRowId(),
-                        manifestB.maxRowId()));
+                        manifestB.maxRowId(),
+                        null,
+                        null));
 
         // Manifest C: partitions [10, 20] - overlaps with B
         List<ManifestEntry> entriesC = new ArrayList<>();
@@ -1665,7 +3042,9 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
                         manifestC.minLevel(),
                         manifestC.maxLevel(),
                         manifestC.minRowId(),
-                        manifestC.maxRowId()));
+                        manifestC.maxRowId(),
+                        null,
+                        null));
 
         // Set small budget to force split
         Options testOptions = new Options();
@@ -1791,6 +3170,48 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
         }
     }
 
+    /** Create a ManifestEntry with an explicit bucket. */
+    private ManifestEntry makeBucketEntry(String fileName, int partition, int bucket) {
+        ManifestEntry entry = makeEntry(true, fileName, partition);
+        return ManifestEntry.create(entry.kind(), entry.partition(), bucket, 240, entry.file());
+    }
+
+    private ManifestFileMeta copyWithFileSize(ManifestFileMeta meta, long fileSize) {
+        return new ManifestFileMeta(
+                meta.fileName(),
+                fileSize,
+                meta.numAddedFiles(),
+                meta.numDeletedFiles(),
+                meta.partitionStats(),
+                meta.schemaId(),
+                meta.minBucket(),
+                meta.maxBucket(),
+                meta.minLevel(),
+                meta.maxLevel(),
+                meta.minRowId(),
+                meta.maxRowId(),
+                meta.totalBuckets(),
+                meta.extraFiles());
+    }
+
+    private ManifestFileMeta copyAsLegacyWithFileSize(ManifestFileMeta meta, long fileSize) {
+        return new ManifestFileMeta(
+                meta.fileName(),
+                fileSize,
+                meta.numAddedFiles(),
+                meta.numDeletedFiles(),
+                meta.partitionStats(),
+                meta.schemaId(),
+                null,
+                null,
+                meta.minLevel(),
+                meta.maxLevel(),
+                meta.minRowId(),
+                meta.maxRowId(),
+                null,
+                meta.extraFiles());
+    }
+
     /** Create a ManifestEntry with a 3-field partition row (region, dt, hour). */
     private ManifestEntry makeMultiPartEntry(
             boolean isAdd, String fileName, int region, int dt, int hour) {
@@ -1826,15 +3247,20 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
                         null,
                         null,
                         null,
+                        null,
                         null));
     }
 
     private ManifestFile createManifestFileForPartitionType(RowType partitionType) {
         Path path = new Path(tempDir.toString());
-        FileIO fileIO = FileIOFinder.find(path);
+        return createManifestFileForPartitionType(partitionType, FileIOFinder.find(path));
+    }
+
+    private ManifestFile createManifestFileForPartitionType(RowType partitionType, FileIO fileIO) {
+        Path path = new Path(tempDir.toString());
         return new ManifestFile.Factory(
                         fileIO,
-                        new SchemaManager(fileIO, path),
+                        new FileSystemSchemaManager(fileIO, path),
                         partitionType,
                         avro,
                         "zstd",
@@ -1855,7 +3281,9 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
                                 false,
                                 null),
                         Long.MAX_VALUE,
-                        null)
+                        null,
+                        null,
+                        new CoreOptions(new Options()))
                 .create();
     }
 
@@ -1893,7 +3321,8 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
                         null,
                         null,
                         firstRowId,
-                        Collections.singletonList("f0")));
+                        Collections.singletonList("f0"),
+                        null));
     }
 
     private List<String> readFileNames(
@@ -1909,20 +3338,46 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
 
     /** Create a ManifestEntry with row ID metadata for data evolution manifest sort tests. */
     private ManifestEntry makeRowIdEntry(
-            boolean isAdd, String fileName, int partition, long firstRowId, long rowCount) {
+            boolean isAdd, String fileName, Integer partition, long firstRowId, long rowCount) {
         return makeRowIdEntry(isAdd, fileName, partition, firstRowId, rowCount, 0);
     }
 
     private ManifestEntry makeRowIdEntry(
             boolean isAdd,
             String fileName,
-            int partition,
+            Integer partition,
             long firstRowId,
             long rowCount,
             long sequenceNumber) {
+        return makeRowIdEntry(
+                isAdd,
+                fileName,
+                partition,
+                firstRowId,
+                rowCount,
+                sequenceNumber,
+                Collections.emptyList(),
+                null,
+                null);
+    }
+
+    private ManifestEntry makeRowIdEntry(
+            boolean isAdd,
+            String fileName,
+            Integer partition,
+            long firstRowId,
+            long rowCount,
+            long sequenceNumber,
+            List<String> extraFiles,
+            byte[] embeddedIndex,
+            String externalPath) {
         BinaryRow binaryRow = new BinaryRow(1);
         BinaryRowWriter writer = new BinaryRowWriter(binaryRow);
-        writer.writeInt(0, partition);
+        if (partition == null) {
+            writer.setNullAt(0);
+        } else {
+            writer.writeInt(0, partition);
+        }
         writer.complete();
 
         return ManifestEntry.create(
@@ -1942,15 +3397,16 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
                         sequenceNumber,
                         0,
                         0,
-                        Collections.emptyList(),
+                        extraFiles,
                         Timestamp.fromEpochMillis(200000),
                         0L,
-                        null,
+                        embeddedIndex,
                         FileSource.APPEND,
                         null,
-                        null,
+                        externalPath,
                         firstRowId,
-                        Collections.singletonList("f0")));
+                        Collections.singletonList("f0"),
+                        null));
     }
 
     private List<ManifestEntry> readEntries(List<ManifestFileMeta> manifestMetas) {
@@ -1959,5 +3415,17 @@ public class ManifestFileMetaTest extends ManifestFileMetaTestBase {
             entries.addAll(manifestFile.read(meta.fileName(), meta.fileSize()));
         }
         return entries;
+    }
+
+    private int rawBlockCount(ManifestFile manifestFile, ManifestFileMeta meta) throws Exception {
+        int blocks = 0;
+        try (ManifestAvroReader reader =
+                manifestFile.scanAvroBlocks(meta.fileName(), meta.fileSize())) {
+            while (reader.hasNext()) {
+                reader.next();
+                blocks++;
+            }
+        }
+        return blocks;
     }
 }

@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.PriorityQueue;
 
@@ -63,7 +64,7 @@ public class HybridSearchRanker {
         if (ranker == null || ranker.trim().isEmpty()) {
             return RRF_RANKER;
         }
-        String normalized = ranker.trim().toLowerCase();
+        String normalized = ranker.trim().toLowerCase(Locale.ROOT);
         if (!RRF_RANKER.equals(normalized)
                 && !WEIGHTED_SCORE_RANKER.equals(normalized)
                 && !MRR_RANKER.equals(normalized)) {
@@ -125,12 +126,8 @@ public class HybridSearchRanker {
                 min = Math.min(min, score);
                 max = Math.max(max, score);
             }
-            float range = max - min;
-
             for (long rowId : result.results()) {
-                // No spread within the route (single hit or all ties) carries no relative signal,
-                // so every hit maps to 1.0 rather than being zeroed out.
-                float normalized = range > 0.0f ? (scoreGetter.score(rowId) - min) / range : 1.0f;
+                float normalized = normalizeRouteScore(scoreGetter.score(rowId), min, max);
                 float contribution = weight * normalized;
                 scores.compute(
                         rowId,
@@ -138,6 +135,15 @@ public class HybridSearchRanker {
             }
         }
         return topK(scores, limit);
+    }
+
+    /** Min-max normalizes a score within its route. A route with no spread maps to one. */
+    public static float normalizeRouteScore(float score, float min, float max) {
+        float range = max - min;
+        if (Float.isInfinite(range) && Float.isFinite(min) && Float.isFinite(max)) {
+            return (float) (((double) score - min) / ((double) max - min));
+        }
+        return range > 0.0f ? (score - min) / range : 1.0f;
     }
 
     public static ScoredGlobalIndexResult mrr(

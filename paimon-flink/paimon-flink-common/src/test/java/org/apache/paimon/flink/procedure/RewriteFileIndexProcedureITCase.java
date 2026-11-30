@@ -18,11 +18,13 @@
 
 package org.apache.paimon.flink.procedure;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fileindex.FileIndexFormat;
 import org.apache.paimon.fileindex.FileIndexReader;
 import org.apache.paimon.flink.CatalogITCaseBase;
+import org.apache.paimon.fs.ByteArraySeekableStream;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.manifest.ManifestEntry;
@@ -158,6 +160,135 @@ public class RewriteFileIndexProcedureITCase extends CatalogITCaseBase {
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
+    public void testFileIndexProcedureSwitchIndexType(boolean isNamedArgument) throws Exception {
+        sql(
+                "CREATE TABLE T ("
+                        + " k INT,"
+                        + " v STRING,"
+                        + " dt STRING"
+                        + ") PARTITIONED BY (dt) WITH ("
+                        + " 'write-only' = 'true',"
+                        + " 'file-index.bloom-filter.columns' = 'k',"
+                        + " 'file-index.in-manifest-threshold' = '1 MB',"
+                        + " 'bucket' = '-1'"
+                        + ")");
+        sql("INSERT INTO T VALUES (1, '100', '20221208')");
+
+        tEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, true);
+        if (isNamedArgument) {
+            sql("CALL sys.rewrite_file_index(`table` => 'default.T')");
+        } else {
+            sql("CALL sys.rewrite_file_index('default.T')");
+        }
+        assertFileIndexTypes("T", "bloom-filter", true);
+
+        sql("ALTER TABLE T SET ('file-index.in-manifest-threshold' = '1 B')");
+        sql("ALTER TABLE T RESET ('file-index.bloom-filter.columns')");
+        sql("ALTER TABLE T SET ('file-index.bitmap.columns' = 'k')");
+        if (isNamedArgument) {
+            sql("CALL sys.rewrite_file_index(`table` => 'default.T')");
+        } else {
+            sql("CALL sys.rewrite_file_index('default.T')");
+        }
+        assertFileIndexTypes("T", "bitmap", false);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testFileIndexProcedureDropEmbeddedIndex(boolean isNamedArgument) throws Exception {
+        sql(
+                "CREATE TABLE T ("
+                        + " k INT,"
+                        + " dt STRING"
+                        + ") PARTITIONED BY (dt) WITH ("
+                        + " 'write-only' = 'true',"
+                        + " 'file-index.bloom-filter.columns' = 'k',"
+                        + " 'file-index.in-manifest-threshold' = '1 MB',"
+                        + " 'bucket' = '-1'"
+                        + ")");
+        sql("INSERT INTO T VALUES (1, '20221208')");
+
+        tEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, true);
+        if (isNamedArgument) {
+            sql("CALL sys.rewrite_file_index(`table` => 'default.T')");
+        } else {
+            sql("CALL sys.rewrite_file_index('default.T')");
+        }
+        assertFileIndexTypes("T", "bloom-filter", true);
+
+        sql("ALTER TABLE T RESET ('file-index.bloom-filter.columns')");
+        if (isNamedArgument) {
+            sql("CALL sys.rewrite_file_index(`table` => 'default.T')");
+        } else {
+            sql("CALL sys.rewrite_file_index('default.T')");
+        }
+        assertNoFileIndexes("T");
+    }
+
+    private void assertFileIndexTypes(
+            String tableName, String expectedIndexType, boolean expectedEmbeddedIndex)
+            throws Exception {
+        flinkCatalog()
+                .catalog()
+                .invalidateTable(Identifier.create(tEnv.getCurrentDatabase(), tableName));
+        FileStoreTable table = paimonTable(tableName);
+        for (ManifestEntry entry : table.store().newScan().plan().files()) {
+            byte[] embeddedIndex = entry.file().embeddedIndex();
+            FileIndexFormat.Reader reader;
+            if (expectedEmbeddedIndex) {
+                Assertions.assertThat(embeddedIndex).isNotNull();
+                Assertions.assertThat(entry.file().extraFiles())
+                        .noneMatch(s -> s.endsWith(DataFilePathFactory.INDEX_PATH_SUFFIX));
+                reader =
+                        FileIndexFormat.createReader(
+                                new ByteArraySeekableStream(embeddedIndex),
+                                table.rowType(),
+                                embeddedIndex.length);
+            } else {
+                Assertions.assertThat(embeddedIndex).isNull();
+                String indexFile =
+                        entry.file().extraFiles().stream()
+                                .filter(s -> s.endsWith(DataFilePathFactory.INDEX_PATH_SUFFIX))
+                                .findFirst()
+                                .orElseThrow(
+                                        () ->
+                                                new AssertionError(
+                                                        "Missing file index for "
+                                                                + entry.file().fileName()));
+                Path indexFilePath =
+                        table.store()
+                                .pathFactory()
+                                .createDataFilePathFactory(entry.partition(), entry.bucket())
+                                .toAlignedPath(indexFile, entry.file());
+                reader =
+                        FileIndexFormat.createReader(
+                                table.fileIO().newInputStream(indexFilePath),
+                                table.rowType(),
+                                table.fileIO().getFileStatus(indexFilePath).getLen());
+            }
+            try (FileIndexFormat.Reader indexReader = reader) {
+                Assertions.assertThat(indexReader.indexMetas())
+                        .filteredOn(meta -> meta.columnName().equals("k"))
+                        .extracting(FileIndexFormat.FileIndexMeta::indexType)
+                        .containsExactly(expectedIndexType);
+            }
+        }
+    }
+
+    private void assertNoFileIndexes(String tableName) throws Exception {
+        flinkCatalog()
+                .catalog()
+                .invalidateTable(Identifier.create(tEnv.getCurrentDatabase(), tableName));
+        FileStoreTable table = paimonTable(tableName);
+        for (ManifestEntry entry : table.store().newScan().plan().files()) {
+            Assertions.assertThat(entry.file().embeddedIndex()).isNull();
+            Assertions.assertThat(entry.file().extraFiles())
+                    .noneMatch(s -> s.endsWith(DataFilePathFactory.INDEX_PATH_SUFFIX));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
     public void testFileIndexProcedureDropIndex(boolean isNamedArgument) throws Exception {
         sql(
                 "CREATE TABLE T ("
@@ -202,7 +333,9 @@ public class RewriteFileIndexProcedureITCase extends CatalogITCaseBase {
                             .toAlignedPath(file, entry.file());
             try (FileIndexFormat.Reader reader =
                     FileIndexFormat.createReader(
-                            table.fileIO().newInputStream(indexFilePath), table.rowType())) {
+                            table.fileIO().newInputStream(indexFilePath),
+                            table.rowType(),
+                            table.fileIO().getFileStatus(indexFilePath).getLen())) {
                 Set<FileIndexReader> readerSetK = reader.readColumnIndex("v");
 
                 Assertions.assertThat(readerSetK.size()).isEqualTo(0);

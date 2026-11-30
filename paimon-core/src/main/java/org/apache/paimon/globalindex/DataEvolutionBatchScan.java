@@ -19,17 +19,24 @@
 package org.apache.paimon.globalindex;
 
 import org.apache.paimon.CoreOptions;
-import org.apache.paimon.annotation.VisibleForTesting;
+import org.apache.paimon.CoreOptions.ChangelogProducer;
+import org.apache.paimon.CoreOptions.GlobalIndexSearchMode;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.metrics.MetricRegistry;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.predicate.BBoxIntersects;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.predicate.PredicateVisitor;
 import org.apache.paimon.predicate.RowIdPredicateVisitor;
 import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.table.FileStoreTable;
@@ -37,10 +44,16 @@ import org.apache.paimon.table.source.AppendBatchTableScan;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.DataTableScan;
 import org.apache.paimon.table.source.InnerTableScan;
+import org.apache.paimon.table.source.PlanImpl;
+import org.apache.paimon.table.source.QueryAuthSplit;
 import org.apache.paimon.table.source.Split;
+import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Filter;
+import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RangeHelper;
+import org.apache.paimon.utils.RoaringNavigableMap64;
 import org.apache.paimon.utils.RowRangeIndex;
 
 import org.slf4j.Logger;
@@ -50,11 +63,17 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import static org.apache.paimon.table.SpecialFields.ROW_ID;
 import static org.apache.paimon.utils.ManifestReadThreadPool.randomlyExecuteSequentialReturn;
@@ -69,7 +88,9 @@ public class DataEvolutionBatchScan implements DataTableScan {
 
     private Predicate filter;
     private TopN topN;
-    private Integer pushDownLimit;
+    private Long pushDownLimit;
+    // set when part of the filter reaches the reader only, so limit/TopN must not prune ahead of it
+    private boolean rowIdFilterDeferred;
     private RowRangeIndex pushedRowRangeIndex;
     private GlobalIndexResult globalIndexResult;
 
@@ -90,12 +111,26 @@ public class DataEvolutionBatchScan implements DataTableScan {
             return this;
         }
 
-        Optional<List<Range>> rowRanges = predicate.visit(new RowIdPredicateVisitor());
-        if (rowRanges.isPresent()) {
-            withRowRanges(rowRanges.get());
+        // a mask on _ROW_ID makes the predicate's ids the masked ones, so they must not become
+        // a raw row range; the rules are not known yet, so skip the extraction altogether
+        if (!queryAuthEnabled()) {
+            Optional<List<Range>> rowRanges = predicate.visit(new RowIdPredicateVisitor());
+            if (rowRanges.isPresent()) {
+                withRowRanges(rowRanges.get());
+            }
         }
         this.filter = predicate;
 
+        if (queryAuthEnabled()) {
+            // the wrapped scan defers the filter but strips only masked columns; row ids must
+            // go here, since data-evolution statistics carry logical columns only
+            Predicate residual = rowIdSafeResidualFilter(predicate);
+            rowIdFilterDeferred = containsRowId(predicate);
+            if (residual != null) {
+                batchScan.withFilter(residual);
+            }
+            return this;
+        }
         batchScan.snapshotReader().withFilter(predicate, rowIdSafeResidualFilter(predicate));
         return this;
     }
@@ -167,9 +202,9 @@ public class DataEvolutionBatchScan implements DataTableScan {
     }
 
     @Override
-    public InnerTableScan withLimit(int limit) {
+    public InnerTableScan withLimit(long limit) {
+        // forwarded in plan(), once withFilter has said whether a row-id part was deferred
         this.pushDownLimit = limit;
-        batchScan.withLimit(limit);
         return this;
     }
 
@@ -194,6 +229,12 @@ public class DataEvolutionBatchScan implements DataTableScan {
     @Override
     public InnerTableScan withPartitionFilter(PartitionPredicate partitionPredicate) {
         batchScan.withPartitionFilter(partitionPredicate);
+        return this;
+    }
+
+    @Override
+    public InnerTableScan withInternalPartitionFilter(PartitionPredicate partitionPredicate) {
+        batchScan.withInternalPartitionFilter(partitionPredicate);
         return this;
     }
 
@@ -249,28 +290,65 @@ public class DataEvolutionBatchScan implements DataTableScan {
         return this;
     }
 
+    /** Applies a row-ID selection against the snapshot on which it was evaluated. */
+    public DataEvolutionBatchScan withGlobalIndexResult(
+            GlobalIndexResult globalIndexResult, Snapshot snapshot) {
+        withGlobalIndexResult(globalIndexResult);
+        batchScan.withStartingSnapshot(snapshot);
+        return this;
+    }
+
     @Override
     public List<PartitionEntry> listPartitionEntries() {
         return batchScan.listPartitionEntries();
     }
 
     @Override
+    public List<BinaryRow> topNPartitions(int num, int partitionFieldCount) {
+        return batchScan.topNPartitions(num, partitionFieldCount);
+    }
+
+    @Override
     public Plan plan() {
+        return table.coreOptions()
+                        .toConfiguration()
+                        .get(CoreOptions.GLOBAL_INDEX_QUERY_IN_READER_ENABLED)
+                ? planWithIndexQuery()
+                : planEager();
+    }
+
+    private Plan planEager() {
         RowRangeIndex rowRangeIndex = this.pushedRowRangeIndex;
         ScoreGetter scoreGetter = null;
         boolean globalIndexTopNCandidatesFound = false;
 
         if (rowRangeIndex == null) {
             Optional<GlobalIndexResult> indexResult;
+            int maxRanges = 0;
             if (canPushDownGlobalIndexTopN()) {
                 indexResult = evalGlobalIndexTopN();
                 globalIndexTopNCandidatesFound = indexResult.isPresent();
             } else {
+                maxRanges = scalarSelectionRangeLimit();
                 indexResult = evalGlobalIndex();
             }
             if (indexResult.isPresent()) {
                 GlobalIndexResult result = indexResult.get();
-                rowRangeIndex = RowRangeIndex.create(result.results().toRangeList());
+                RoaringNavigableMap64 candidates = result.results();
+                rowRangeIndex =
+                        maxRanges == 0
+                                ? RowRangeIndex.fromBitmap(candidates)
+                                : RowRangeIndex.tryFromBitmap(candidates, maxRanges).orElse(null);
+                if (rowRangeIndex == null) {
+                    GlobalIndexSearchMode searchMode = table.coreOptions().scalarScanSearchMode();
+                    LOG.info(
+                            "Scan table '{}' with ordinary data splits because the row-ID range limit was exceeded.",
+                            table.name());
+                    if (searchMode == GlobalIndexSearchMode.FAST
+                            || batchScan.snapshotReader().hasNonPartitionFilter()) {
+                        return planWithFileGroupPruning(candidates, searchMode);
+                    }
+                }
                 if (result instanceof ScoredGlobalIndexResult) {
                     scoreGetter = ((ScoredGlobalIndexResult) result).scoreGetter();
                 }
@@ -279,7 +357,15 @@ public class DataEvolutionBatchScan implements DataTableScan {
             }
         }
 
-        if (!globalIndexTopNCandidatesFound && topN != null) {
+        // File counts and statistics include rows excluded by the row range filter.
+        if (pushDownLimit != null && !rowIdFilterDeferred && rowRangeIndex == null) {
+            batchScan.withLimit(pushDownLimit);
+        }
+
+        if (!globalIndexTopNCandidatesFound
+                && topN != null
+                && !rowIdFilterDeferred
+                && rowRangeIndex == null) {
             batchScan.withTopN(topN);
         }
 
@@ -291,7 +377,266 @@ public class DataEvolutionBatchScan implements DataTableScan {
         return wrapToIndexSplits(splits, rowRangeIndex, scoreGetter);
     }
 
+    private Plan planWithFileGroupPruning(
+            RoaringNavigableMap64 candidates, GlobalIndexSearchMode searchMode) {
+        if (searchMode == GlobalIndexSearchMode.FAST) {
+            return batchScan.plan();
+        }
+
+        // Index evaluation pinned the snapshot. Keep the original predicate on the scan and
+        // plan before applying a row-level LIMIT or TopN.
+        Plan plan = batchScan.plan();
+        return plan instanceof SnapshotReader.Plan
+                ? pruneFileGroups((SnapshotReader.Plan) plan, candidates)
+                : plan;
+    }
+
+    static SnapshotReader.Plan pruneFileGroups(
+            SnapshotReader.Plan dataPlan, RoaringNavigableMap64 candidates) {
+        RangeHelper<DataFileMeta> rangeHelper = new RangeHelper<>(DataFileMeta::nonNullRowIdRange);
+        List<Split> splits = dataPlan.splits();
+        List<FileGroup> groups = new ArrayList<>();
+        for (int i = 0; i < splits.size(); i++) {
+            DataSplit split = (DataSplit) splits.get(i);
+            for (List<DataFileMeta> files : rangeHelper.mergeOverlappingRanges(split.dataFiles())) {
+                groups.add(new FileGroup(i, files));
+            }
+        }
+        groups.sort(Comparator.comparingLong(group -> group.range.from));
+        BitSet matches =
+                candidates.intersectingRanges(
+                        groups.stream().map(group -> group.range).collect(Collectors.toList()));
+        if (matches.cardinality() == groups.size()) {
+            return dataPlan;
+        }
+
+        Map<Integer, Set<String>> removedBySplit = new HashMap<>();
+        for (int i = matches.nextClearBit(0); i < groups.size(); i = matches.nextClearBit(i + 1)) {
+            FileGroup group = groups.get(i);
+            Set<String> removed =
+                    removedBySplit.computeIfAbsent(group.splitIndex, ignored -> new HashSet<>());
+            group.files.forEach(file -> removed.add(file.fileName()));
+        }
+
+        List<Split> keptSplits = new ArrayList<>(splits.size());
+        for (int i = 0; i < splits.size(); i++) {
+            DataSplit split = (DataSplit) splits.get(i);
+            Set<String> removed = removedBySplit.get(i);
+            if (removed == null) {
+                keptSplits.add(split);
+            } else {
+                split.filterDataFile(file -> !removed.contains(file.fileName()))
+                        .ifPresent(keptSplits::add);
+            }
+        }
+        return new PlanImpl(
+                dataPlan.watermark(), dataPlan.snapshotId(), dataPlan.snapshot(), keptSplits);
+    }
+
+    private static final class FileGroup {
+
+        private final int splitIndex;
+        private final List<DataFileMeta> files;
+        private final Range range;
+
+        private FileGroup(int splitIndex, List<DataFileMeta> files) {
+            this.splitIndex = splitIndex;
+            this.files = files;
+            long first = Long.MAX_VALUE;
+            long last = Long.MIN_VALUE;
+            for (DataFileMeta file : files) {
+                Range rowIds = file.nonNullRowIdRange();
+                first = Math.min(first, rowIds.from);
+                last = Math.max(last, rowIds.to);
+            }
+            // Overlapping files form a contiguous group. Keep all versions and dedicated files
+            // together when any row in that group is a candidate.
+            this.range = new Range(first, last);
+        }
+    }
+
+    // An OR across a spatial and another column can require fallback for the entire predicate.
+    // Decide this before assigning splits: an individual split only sees its local index files.
+    private static boolean hasMixedSpatialDisjunction(Predicate predicate, boolean underMixedOr) {
+        if (predicate instanceof LeafPredicate) {
+            return underMixedOr
+                    && GlobalIndexEvaluator.indexLookup((LeafPredicate) predicate).function()
+                            instanceof BBoxIntersects;
+        }
+        CompoundPredicate compound = (CompoundPredicate) predicate;
+        boolean mixed =
+                underMixedOr
+                        || (compound.function() instanceof Or
+                                && PredicateVisitor.collectFieldNames(compound).size() > 1);
+        return compound.children().stream()
+                .anyMatch(child -> hasMixedSpatialDisjunction(child, mixed));
+    }
+
+    /** Plan complete data splits while deferring index evaluation to readers. */
+    private Plan planWithIndexQuery() {
+        if (queryAuthEnabled()
+                || filter == null
+                // Partition-only scans may apply LIMIT/TopN before deferred index filtering.
+                || !batchScan.snapshotReader().hasNonPartitionFilter()
+                || pushedRowRangeIndex != null
+                || globalIndexResult != null
+                || !table.coreOptions().globalIndexEnabled()
+                || !supportsIndexQuery(table.coreOptions())) {
+            return planEager();
+        }
+        Predicate indexFilter = rowIdSafeResidualFilter(filter);
+        if (indexFilter == null) {
+            return planEager();
+        }
+        GlobalIndexSearchMode searchMode = table.coreOptions().scalarScanSearchMode();
+        if (searchMode == GlobalIndexSearchMode.FAST
+                && hasMixedSpatialDisjunction(indexFilter, false)) {
+            return planEager();
+        }
+
+        // Plan once through the normal lifecycle: auth, snapshot selection and read protection tag.
+        Plan dataPlan = batchScan.plan();
+        List<Split> splits = dataPlan.splits();
+        if (splits.isEmpty()) {
+            return dataPlan;
+        }
+        // Use the exact snapshot that produced the data splits, including explicit tag reads.
+        long snapshotId = dataSplit(splits.get(0)).snapshotId();
+        Preconditions.checkState(
+                dataPlan instanceof SnapshotReader.Plan,
+                "No snapshot plan found for index query planning");
+        Snapshot snapshot =
+                Preconditions.checkNotNull(
+                        ((SnapshotReader.Plan) dataPlan).snapshot(),
+                        "No snapshot found for index query planning");
+        Preconditions.checkState(
+                snapshot.id() == snapshotId,
+                "Planned snapshot %s differs from data split snapshot %s",
+                snapshot.id(),
+                snapshotId);
+        PartitionPredicate partitionFilter =
+                batchScan.snapshotReader().manifestsReader().partitionFilter();
+        List<IndexFileMeta> indexFiles =
+                table.store().newIndexFileHandler()
+                        .scan(
+                                snapshot,
+                                DataEvolutionGlobalIndexScanner.indexFileFilter(
+                                        table, partitionFilter, indexFilter))
+                        .stream()
+                        .map(IndexManifestEntry::indexFile)
+                        .collect(Collectors.toList());
+        if (indexFiles.isEmpty()) {
+            return dataPlan;
+        }
+        GlobalIndexQuery indexQuery =
+                GlobalIndexQuery.create(
+                        table.rowType(),
+                        indexFilter,
+                        indexFiles,
+                        table.store().pathFactory().globalIndexFileFactory(),
+                        table.coreOptions().toConfiguration());
+        if (indexQuery == null) {
+            return dataPlan;
+        }
+        // Store the effective mode so restored splits keep the original scan semantics.
+        Map<String, String> indexOptions = new HashMap<>(table.options());
+        indexOptions.put(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), searchMode.toString());
+        List<Split> indexQuerySplits = new ArrayList<>();
+        for (Split split : splits) {
+            DataSplit dataSplit = dataSplit(split);
+            List<Range> ranges =
+                    GlobalIndexBuilderUtils.calcRowRanges(Collections.singletonList(dataSplit));
+            GlobalIndexQuery splitQuery = indexQuery.forRanges(ranges);
+            List<Range> queryRanges =
+                    searchMode == GlobalIndexSearchMode.FAST
+                            ? Range.and(ranges, splitQuery.indexedRanges())
+                            : ranges;
+            if (queryRanges.isEmpty() || splitQuery.isEmpty(queryRanges)) {
+                continue;
+            }
+            Split indexQuerySplit =
+                    new IndexQuerySplit(
+                            dataSplit, splitQuery, indexOptions, Collections.emptyList());
+            indexQuerySplits.add(withAuth(split, indexQuerySplit));
+        }
+        return () -> indexQuerySplits;
+    }
+
+    @Override
+    @Nullable
+    public String readProtectionTagName() {
+        return batchScan.readProtectionTagName();
+    }
+
+    private static boolean supportsIndexQuery(CoreOptions options) {
+        CoreOptions.StreamScanMode streamMode =
+                options.toConfiguration().get(CoreOptions.STREAM_SCAN_MODE);
+        if (streamMode == CoreOptions.StreamScanMode.FILE_MONITOR) {
+            return true;
+        }
+        if (streamMode != CoreOptions.StreamScanMode.NONE) {
+            return false;
+        }
+        switch (options.startupMode()) {
+            case LATEST:
+            case LATEST_FULL:
+            case FROM_SNAPSHOT:
+            case FROM_SNAPSHOT_FULL:
+            case FROM_TIMESTAMP:
+                return true;
+            case COMPACTED_FULL:
+                return options.changelogProducer() == ChangelogProducer.FULL_COMPACTION
+                        || options.toConfiguration()
+                                .contains(CoreOptions.FULL_COMPACTION_DELTA_COMMITS);
+            default:
+                // Creation-time scans may filter files instead of reading a complete snapshot.
+                return false;
+        }
+    }
+
+    private static DataSplit dataSplit(Split split) {
+        return (DataSplit)
+                (split instanceof QueryAuthSplit ? ((QueryAuthSplit) split).split() : split);
+    }
+
+    private static Split withAuth(Split original, Split replacement) {
+        return original instanceof QueryAuthSplit
+                ? new QueryAuthSplit(replacement, ((QueryAuthSplit) original).authResult())
+                : replacement;
+    }
+
+    private boolean queryAuthEnabled() {
+        // the table is absent in tests that exercise withFilter in isolation
+        CoreOptions options = table == null ? null : table.coreOptions();
+        return options != null && options.queryAuthEnabled();
+    }
+
+    private int scalarSelectionRangeLimit() {
+        if (filter == null || globalIndexResult != null || queryAuthEnabled()) {
+            return 0;
+        }
+        CoreOptions options = table.coreOptions();
+        Options configuration = options.toConfiguration();
+        if (!configuration.contains(CoreOptions.DATA_EVOLUTION_SCALAR_INDEX_MAX_SELECTION_RANGES)
+                || !options.globalIndexEnabled()) {
+            return 0;
+        }
+        int maxSelectionRanges =
+                configuration
+                        .getOptional(CoreOptions.DATA_EVOLUTION_SCALAR_INDEX_MAX_SELECTION_RANGES)
+                        .orElse(0);
+        Preconditions.checkArgument(
+                maxSelectionRanges >= 0, "Maximum selection range count must be non-negative.");
+        return maxSelectionRanges;
+    }
+
     private Optional<GlobalIndexResult> evalGlobalIndex() {
+        // the index ranks raw values, which a mask may invalidate; fall back to a full scan.
+        // Checked before the supplied result too: withGlobalIndexResult is public, so a caller
+        // can hand in one that was computed off the raw values.
+        if (queryAuthEnabled()) {
+            return Optional.empty();
+        }
         if (this.globalIndexResult != null) {
             return Optional.of(globalIndexResult);
         }
@@ -310,7 +655,8 @@ public class DataEvolutionBatchScan implements DataTableScan {
                 batchScan.snapshotReader().manifestsReader().partitionFilter();
         long totalStart = System.nanoTime();
         Optional<DataEvolutionGlobalIndexScanner> optionalScanner =
-                DataEvolutionGlobalIndexScanner.create(table, partitionFilter, globalIndexFilter);
+                DataEvolutionGlobalIndexScanner.createForPredicate(
+                        table, batchScan.prepareSnapshot(), partitionFilter, globalIndexFilter);
         long metadataDuration = System.nanoTime() - totalStart;
         if (!optionalScanner.isPresent()) {
             return Optional.empty();
@@ -324,17 +670,13 @@ public class DataEvolutionBatchScan implements DataTableScan {
             if (result.isPresent()) {
                 long coverageStart = System.nanoTime();
                 GlobalIndexResult finalResult =
-                        result.get()
-                                .result()
-                                .or(
-                                        scanner.unindexedRowsForContributingFields(
-                                                result.get().contributingFieldIds()));
+                        result.get().result().or(scanner.unindexedRowsForEvaluation(result.get()));
                 long coverageDuration = System.nanoTime() - coverageStart;
                 long totalDuration = System.nanoTime() - totalStart;
                 LOG.info(
                         "Scan table '{}' with global index. searchMode='{}', total={} ms, metadata={} ms, lookup={} ms, coverage={} ms.",
                         table.name(),
-                        options.scalarIndexSearchMode(),
+                        options.scalarScanSearchMode(),
                         totalDuration / 1_000_000,
                         metadataDuration / 1_000_000,
                         lookupDuration / 1_000_000,
@@ -353,7 +695,8 @@ public class DataEvolutionBatchScan implements DataTableScan {
                 batchScan.snapshotReader().manifestsReader().partitionFilter();
         long totalStart = System.nanoTime();
         Optional<DataEvolutionGlobalIndexScanner> optionalScanner =
-                DataEvolutionGlobalIndexScanner.createForTopN(table, partitionFilter, topN);
+                DataEvolutionGlobalIndexScanner.createForTopN(
+                        table, batchScan.prepareSnapshot(), partitionFilter, topN);
         long metadataDuration = System.nanoTime() - totalStart;
         if (!optionalScanner.isPresent()) {
             return Optional.empty();
@@ -374,7 +717,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
             LOG.info(
                     "Scan table '{}' with BTree global index TopN. searchMode='{}', topN='{}', total={} ms, metadata={} ms, lookup={} ms, coverage={} ms.",
                     table.name(),
-                    options.scalarIndexSearchMode(),
+                    options.scalarScanSearchMode(),
                     topN,
                     totalDuration / 1_000_000,
                     metadataDuration / 1_000_000,
@@ -414,33 +757,39 @@ public class DataEvolutionBatchScan implements DataTableScan {
         }
     }
 
-    @VisibleForTesting
     public static Plan wrapToIndexSplits(
             List<Split> splits, RowRangeIndex rowRangeIndex, ScoreGetter scoreGetter) {
         List<Split> indexedSplits = new ArrayList<>();
-        Function<Split, List<IndexedSplit>> process =
-                split ->
-                        Collections.singletonList(
-                                split instanceof IndexedSplit
-                                        ? (IndexedSplit) split
-                                        : wrap((DataSplit) split, rowRangeIndex, scoreGetter));
+        Function<Split, List<Split>> process =
+                split -> Collections.singletonList(wrap(split, rowRangeIndex, scoreGetter));
         randomlyExecuteSequentialReturn(process, splits, null).forEachRemaining(indexedSplits::add);
         return () -> indexedSplits;
     }
 
-    private static IndexedSplit wrap(
-            DataSplit dataSplit, final RowRangeIndex rowRangeIndex, ScoreGetter scoreGetter) {
-        List<DataFileMeta> files = dataSplit.dataFiles();
+    private static Split wrap(
+            Split split, final RowRangeIndex rowRangeIndex, ScoreGetter scoreGetter) {
+        if (split instanceof QueryAuthSplit) {
+            QueryAuthSplit authSplit = (QueryAuthSplit) split;
+            return new QueryAuthSplit(
+                    wrap(authSplit.split(), rowRangeIndex, scoreGetter), authSplit.authResult());
+        }
+        if (split instanceof IndexedSplit) {
+            return split;
+        }
+
+        DataSplit dataSplit = (DataSplit) split;
+        List<Range> fileRanges =
+                GlobalIndexBuilderUtils.calcRowRanges(Collections.singletonList(dataSplit));
 
         List<Range> expected = new ArrayList<>();
-        for (DataFileMeta file : files) {
-            Range fileRange = file.nonNullRowIdRange();
+        for (Range fileRange : fileRanges) {
             expected.addAll(rowRangeIndex.intersectedRanges(fileRange.from, fileRange.to));
         }
-        expected = Range.sortAndMergeOverlap(expected, true);
+        // The file ranges and the range index both visit their intervals in row-ID order.
+        expected = Range.mergeSortedAsPossible(expected);
         if (expected.isEmpty()) {
-            long min = files.stream().mapToLong(f -> f.nonNullRowIdRange().from).min().orElse(-1L);
-            long max = files.stream().mapToLong(f -> f.nonNullRowIdRange().to).max().orElse(-1L);
+            long min = fileRanges.isEmpty() ? -1L : fileRanges.get(0).from;
+            long max = fileRanges.isEmpty() ? -1L : fileRanges.get(fileRanges.size() - 1).to;
             throw new IllegalStateException(
                     String.format(
                             "This is a bug, there should be intersected ranges for split with min row id %d and max row id %d.",

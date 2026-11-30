@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.KeyValue;
 import org.apache.paimon.KeyValueFileStore;
 import org.apache.paimon.annotation.VisibleForTesting;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.mergetree.compact.LookupMergeFunction;
@@ -33,7 +34,7 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.schema.KeyValueFieldsExtractor;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.query.LocalTableQuery;
-import org.apache.paimon.table.sink.RowKeyExtractor;
+import org.apache.paimon.table.sink.KeyAndBucketExtractor;
 import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.table.source.DataTableScan;
 import org.apache.paimon.table.source.InnerTableRead;
@@ -42,12 +43,16 @@ import org.apache.paimon.table.source.MergeTreeSplitGenerator;
 import org.apache.paimon.table.source.PrimaryKeyBatchScan;
 import org.apache.paimon.table.source.SplitGenerator;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.ChainTableUtils;
 import org.apache.paimon.utils.RowKindFilter;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import static org.apache.paimon.predicate.PredicateBuilder.and;
 import static org.apache.paimon.predicate.PredicateBuilder.pickTransformFieldMapping;
@@ -57,8 +62,6 @@ import static org.apache.paimon.predicate.PredicateBuilder.splitAnd;
 public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
 
     private static final long serialVersionUID = 1L;
-
-    private transient KeyValueFileStore lazyStore;
 
     @VisibleForTesting
     PrimaryKeyFileStoreTable(FileIO fileIO, Path path, TableSchema tableSchema) {
@@ -75,36 +78,49 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
 
     @Override
     public KeyValueFileStore store() {
-        if (lazyStore == null) {
-            RowType rowType = tableSchema.logicalRowType();
-            CoreOptions options = CoreOptions.fromMap(tableSchema.options());
-            KeyValueFieldsExtractor extractor =
-                    PrimaryKeyTableUtils.PrimaryKeyFieldsExtractor.EXTRACTOR;
+        return (KeyValueFileStore) runtimeStore();
+    }
 
-            RowType keyType = new RowType(extractor.keyFields(tableSchema));
+    @Override
+    protected KeyValueFileStore createStore(TableSchema runtimeSchema) {
+        RowType rowType = runtimeSchema.logicalRowType();
+        CoreOptions options = coreOptions();
+        KeyValueFieldsExtractor extractor =
+                PrimaryKeyTableUtils.PrimaryKeyFieldsExtractor.EXTRACTOR;
 
-            MergeFunctionFactory<KeyValue> mfFactory =
-                    PrimaryKeyTableUtils.createMergeFunctionFactory(tableSchema);
-            if (options.needLookup()) {
-                mfFactory = LookupMergeFunction.wrap(mfFactory, options, keyType, rowType);
-            }
+        RowType keyType = new RowType(extractor.keyFields(runtimeSchema));
+        List<String> deleteNotNullFields = deleteNotNullFields(options);
+        RowType valueType =
+                deleteNotNullFields == null
+                        ? rowType
+                        : rowType.copy(
+                                rowType.getFields().stream()
+                                        .map(
+                                                field ->
+                                                        deleteNotNullFields.contains(field.name())
+                                                                ? field
+                                                                : field.copy(true))
+                                        .collect(Collectors.toList()));
 
-            lazyStore =
-                    new KeyValueFileStore(
-                            fileIO(),
-                            schemaManager(),
-                            tableSchema,
-                            tableSchema.crossPartitionUpdate(),
-                            options,
-                            tableSchema.logicalPartitionType(),
-                            keyType,
-                            rowType,
-                            extractor,
-                            mfFactory,
-                            name(),
-                            catalogEnvironment);
+        MergeFunctionFactory<KeyValue> mfFactory =
+                PrimaryKeyTableUtils.createMergeFunctionFactory(runtimeSchema);
+        if (options.needLookup()) {
+            mfFactory = LookupMergeFunction.wrap(mfFactory, options, keyType, valueType);
         }
-        return lazyStore;
+
+        return new KeyValueFileStore(
+                fileIO(),
+                schemaManager(),
+                runtimeSchema,
+                runtimeSchema.crossPartitionUpdate(),
+                options,
+                runtimeSchema.logicalPartitionType(),
+                keyType,
+                valueType,
+                extractor,
+                mfFactory,
+                name(),
+                catalogEnvironment);
     }
 
     @Override
@@ -179,28 +195,33 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
 
     @Override
     public TableWriteImpl<KeyValue> newWrite(String commitUser, @Nullable Integer writeId) {
-        return newWrite(commitUser, writeId, createRowKeyExtractor());
+        return newWrite(commitUser, writeId, this::createRowKeyExtractor);
     }
 
     @Override
     public TableWriteImpl<KeyValue> newWrite(
-            String commitUser, @Nullable Integer writeId, RowKeyExtractor rowKeyExtractor) {
-        return newWrite(store().newWrite(commitUser, writeId), rowKeyExtractor);
+            String commitUser,
+            @Nullable Integer writeId,
+            Function<RowType, KeyAndBucketExtractor<InternalRow>> keyAndBucketExtractorFactory) {
+        return newWrite(store().newWrite(commitUser, writeId), keyAndBucketExtractorFactory);
     }
 
     @Override
     public TableWriteImpl<KeyValue> newPostponeFixedBucketWrite(
             String commitUser, @Nullable Integer writeId) {
-        return newWrite(store().newPostponeFixedBucketWrite(commitUser), createRowKeyExtractor());
+        return newWrite(
+                store().newPostponeFixedBucketWrite(commitUser), this::createRowKeyExtractor);
     }
 
     private TableWriteImpl<KeyValue> newWrite(
-            AbstractFileStoreWrite<KeyValue> storeWrite, RowKeyExtractor rowKeyExtractor) {
+            AbstractFileStoreWrite<KeyValue> storeWrite,
+            Function<RowType, KeyAndBucketExtractor<InternalRow>> keyAndBucketExtractorFactory) {
         KeyValue kv = new KeyValue();
+        List<String> deleteNotNullFields = deleteNotNullFields(coreOptions());
         return new TableWriteImpl<>(
                 rowType(),
                 storeWrite,
-                rowKeyExtractor,
+                keyAndBucketExtractorFactory,
                 (record, rowKind) ->
                         kv.replace(
                                 record.primaryKey(),
@@ -208,7 +229,20 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
                                 rowKind,
                                 record.row()),
                 rowKindGenerator(),
-                RowKindFilter.of(coreOptions()));
+                RowKindFilter.of(coreOptions()),
+                deleteNotNullFields);
+    }
+
+    @Nullable
+    private List<String> deleteNotNullFields(CoreOptions options) {
+        if (options.mergeEngine() != CoreOptions.MergeEngine.DEDUPLICATE
+                || schema().crossPartitionUpdate()) {
+            return null;
+        }
+
+        List<String> fields = new ArrayList<>(schema().primaryKeys());
+        fields.addAll(options.sequenceField());
+        return fields;
     }
 
     @Override
@@ -221,8 +255,24 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
     protected Runnable newExpireRunnable() {
         if (coreOptions().bucket() == BucketMode.POSTPONE_BUCKET) {
             return null;
-        } else {
-            return super.newExpireRunnable();
         }
+
+        Runnable expire = super.newExpireRunnable();
+        CoreOptions options = coreOptions();
+        if (expire == null || !ChainTableUtils.isScanFallbackDeltaBranch(options)) {
+            return expire;
+        }
+
+        FileStoreTable snapshotTable = switchToBranch(options.scanFallbackSnapshotBranch());
+        // Use the Snapshot branch's own retention and changelog lifecycle settings, not the
+        // Delta writer's runtime overrides.
+        ExpireSnapshots snapshotBranchExpire =
+                snapshotTable
+                        .newExpireSnapshots()
+                        .config(snapshotTable.coreOptions().expireConfig());
+        return () -> {
+            expire.run();
+            snapshotBranchExpire.expire();
+        };
     }
 }

@@ -42,10 +42,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.currentIndexEntries;
-import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.unindexedRowRanges;
+import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.indexesWithIncompatibleSchema;
+import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.rowRangesToBuild;
 import static org.apache.paimon.types.VectorType.isVectorStoreFile;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -58,7 +60,7 @@ public class SortedGlobalIndexScanner implements Serializable {
     private final RowType rowType;
     private final Options options;
 
-    private DataField indexField;
+    private List<DataField> indexFields;
 
     @Nullable private Snapshot snapshot;
 
@@ -75,13 +77,17 @@ public class SortedGlobalIndexScanner implements Serializable {
         this.options = options;
     }
 
-    public SortedGlobalIndexScanner withIndexField(String indexField) {
-        checkArgument(
-                rowType.containsField(indexField),
-                "Column '%s' does not exist in table '%s'.",
-                indexField,
-                table.fullName());
-        this.indexField = rowType.getField(indexField);
+    public SortedGlobalIndexScanner withIndexFields(List<String> fieldNames) {
+        checkArgument(!fieldNames.isEmpty(), "At least one index column is required.");
+        this.indexFields = new ArrayList<>();
+        for (String name : fieldNames) {
+            checkArgument(
+                    rowType.containsField(name),
+                    "Column '%s' does not exist in table '%s'.",
+                    name,
+                    table.fullName());
+            indexFields.add(rowType.getField(name));
+        }
         return this;
     }
 
@@ -132,31 +138,19 @@ public class SortedGlobalIndexScanner implements Serializable {
         }
         snapshotReader = withManifestEntryFilter(snapshotReader.withSnapshot(snapshot));
 
-        Preconditions.checkArgument(indexField != null, "indexField must be set before scan.");
+        Preconditions.checkArgument(indexFields != null, "indexFields must be set before scan.");
         List<IndexManifestEntry> currentIndexes =
-                currentIndexEntries(
-                        table,
-                        snapshot,
-                        indexType,
-                        Collections.singletonList(indexField),
-                        partitionPredicate);
-        List<Range> rangesToBuild = new ArrayList<>(unindexedRowRanges(snapshot, currentIndexes));
-        List<IndexManifestEntry> deletedIndexEntries = Collections.emptyList();
+                currentIndexEntries(table, snapshot, indexType, indexFields, partitionPredicate);
+        Set<IndexManifestEntry> deletedIndexEntries =
+                indexesWithIncompatibleSchema(table, currentIndexes);
         if (detectDataFileChange()) {
             // Scans data manifests through reusable binary views without materializing entries.
-            deletedIndexEntries =
+            deletedIndexEntries.addAll(
                     DataEvolutionGlobalIndexRefreshPlanner.findIndexesToRefresh(
-                            table,
-                            snapshot,
-                            partitionPredicate,
-                            currentIndexes,
-                            Collections.singletonList(indexField));
-            for (IndexManifestEntry entry : deletedIndexEntries) {
-                rangesToBuild.add(entry.indexFile().globalIndexMeta().rowRange());
-            }
+                            table, snapshot, partitionPredicate, currentIndexes, indexFields));
         }
 
-        rangesToBuild = Range.sortAndMergeOverlap(rangesToBuild, true);
+        List<Range> rangesToBuild = rowRangesToBuild(snapshot, currentIndexes, deletedIndexEntries);
         if (rangesToBuild.isEmpty()) {
             return Optional.empty();
         }
@@ -166,7 +160,7 @@ public class SortedGlobalIndexScanner implements Serializable {
                         snapshot.id(),
                         RowRangeIndex.create(rangesToBuild),
                         snapshotReader.read().dataSplits(),
-                        deletedIndexEntries));
+                        new ArrayList<>(deletedIndexEntries)));
     }
 
     private boolean detectDataFileChange() {

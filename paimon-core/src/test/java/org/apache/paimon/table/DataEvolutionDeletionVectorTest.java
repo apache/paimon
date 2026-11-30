@@ -19,25 +19,40 @@
 package org.apache.paimon.table;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.FileStore;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.append.dataevolution.DataEvolutionCompactCoordinator;
+import org.apache.paimon.append.dataevolution.DataEvolutionCompactDeletionVectorRewriter;
 import org.apache.paimon.append.dataevolution.DataEvolutionCompactTask;
+import org.apache.paimon.append.dataevolution.DataEvolutionCompactTaskSerializer;
 import org.apache.paimon.append.dataevolution.DataEvolutionCompactionCommitPreparation;
 import org.apache.paimon.append.dataevolution.DataEvolutionDeletionVectorMaterializeCoordinator;
+import org.apache.paimon.append.dataevolution.DataEvolutionDeletionVectorRewritePlanner;
+import org.apache.paimon.append.dataevolution.DataEvolutionDeletionVectorRewriteTask;
+import org.apache.paimon.append.dataevolution.DataEvolutionNormalCompactTask;
+import org.apache.paimon.append.dataevolution.DataEvolutionRangeSortPlan;
 import org.apache.paimon.append.dataevolution.DataEvolutionRowIdReassigner;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.BinaryVector;
 import org.apache.paimon.data.BlobData;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
+import org.apache.paimon.deletionvectors.Bitmap64DeletionVector;
 import org.apache.paimon.deletionvectors.BitmapDeletionVector;
 import org.apache.paimon.deletionvectors.DeletionVector;
+import org.apache.paimon.deletionvectors.DeletionVectorsIndexFile;
 import org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer;
 import org.apache.paimon.format.blob.BlobFileFormat;
+import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
+import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
@@ -45,7 +60,7 @@ import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
-import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
@@ -59,17 +74,20 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.EndOfScanException;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RangeHelper;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
-import java.lang.reflect.Constructor;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -77,17 +95,31 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
+import static org.apache.paimon.append.dataevolution.DataEvolutionRowIdReassignerTest.reassignerWithBeforeCommit;
 import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
 import static org.apache.paimon.errors.ErrorMessages.DATA_EVOLUTION_ROW_ID_CONFLICT_MESSAGE;
+import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.table.BucketMode.UNAWARE_BUCKET;
+import static org.apache.paimon.table.DataEvolutionRangeSortTest.writePlannedRows;
 import static org.apache.paimon.types.VectorType.isVectorStoreFile;
 import static org.apache.paimon.utils.DataEvolutionUtils.retrieveAnchorFile;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /** Tests filename-anchored deletion vectors for data evolution tables. */
 public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
@@ -100,6 +132,268 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
                     new DvSpec(new Range(0, 4), 1, 4),
                     new DvSpec(new Range(5, 9), 6),
                     new DvSpec(new Range(10, 14), 10, 12));
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testDistributedDvRewriteWithSharedOldIndexes(boolean splitTasks) throws Exception {
+        FileStoreTable table = createPartitionedReassignTable("distributed_dv", false);
+        for (int first = 0; first < 18; first += 3) {
+            writePartitionRows(table, "a", first, first + 1, first + 2);
+        }
+        BinaryRow partition = partition(table, "a");
+        // The first index is shared by both compact messages and an untouched anchor.
+        commitDeletionVectors(
+                table,
+                partition,
+                Arrays.asList(
+                        new DvSpec(new Range(0, 2), 1),
+                        new DvSpec(new Range(6, 8), 7),
+                        new DvSpec(new Range(12, 14), 13)));
+        commitDeletionVectors(
+                table,
+                partition,
+                Arrays.asList(
+                        new DvSpec(new Range(3, 5), 4),
+                        new DvSpec(new Range(9, 11), 10),
+                        new DvSpec(new Range(15, 17), 16)));
+        List<String> rows = readPartitionedRows(table);
+        List<String> oldIndexes = liveDeletionVectorIndexFileNames(table);
+        assertThat(oldIndexes).hasSize(2);
+        Snapshot snapshot = table.latestSnapshot().get();
+        List<DataFileMeta> files = currentDataFiles(table, partition);
+        List<CommitMessage> messages = new ArrayList<>();
+        for (long first : new long[] {0, 6}) {
+            List<DataFileMeta> inputs =
+                    files.stream()
+                            .filter(
+                                    file ->
+                                            file.nonNullFirstRowId() >= first
+                                                    && file.nonNullFirstRowId() < first + 6)
+                            .collect(Collectors.toList());
+            messages.add(
+                    new DataEvolutionNormalCompactTask(
+                                    partition, inputs, Collections.emptyList(), false)
+                            .doCompact(table, "distributed-dv"));
+        }
+        FileStoreTable rewriteTable =
+                splitTasks
+                        ? table.copy(
+                                Collections.singletonMap(
+                                        CoreOptions.DELETION_VECTOR_INDEX_FILE_TARGET_SIZE.key(),
+                                        "1 b"))
+                        : table;
+        List<DataEvolutionDeletionVectorRewriteTask> tasks =
+                new DataEvolutionDeletionVectorRewritePlanner(rewriteTable, snapshot)
+                        .plan(messages);
+        if (splitTasks) {
+            assertThat(tasks.size()).isGreaterThan(1);
+        } else {
+            assertThat(tasks).hasSize(1);
+        }
+        // Reverse execution order after transport, so no task can depend on another's bitmap
+        // output.
+        Collections.reverse(tasks);
+        DataEvolutionDeletionVectorRewriteTask.Serializer serializer =
+                new DataEvolutionDeletionVectorRewriteTask.Serializer();
+        List<String> deleted = new ArrayList<>();
+        List<IndexFileMeta> added = new ArrayList<>();
+        for (DataEvolutionDeletionVectorRewriteTask task : tasks) {
+            CommitMessage rewritten =
+                    serializer
+                            .deserialize(serializer.getVersion(), serializer.serialize(task))
+                            .execute(rewriteTable);
+            CompactIncrement increment = ((CommitMessageImpl) rewritten).compactIncrement();
+            increment.deletedIndexFiles().forEach(file -> deleted.add(file.fileName()));
+            added.addAll(increment.newIndexFiles());
+            messages.add(rewritten);
+        }
+        assertThat(deleted).containsExactlyInAnyOrderElementsOf(oldIndexes);
+        if (!splitTasks) {
+            assertThat(added).hasSize(3);
+        }
+        commit(table, messages);
+        assertThat(readPartitionedRows(table)).containsExactlyInAnyOrderElementsOf(rows);
+        assertThat(liveDeletionVectorDataFileNames(table)).hasSize(4);
+
+        // Prepare both deletes from the same snapshot. Retained anchors from different old indexes
+        // must remain independently updatable after compaction.
+        CommitMessage firstDelete =
+                prepareDeletionVectors(
+                        table,
+                        partition,
+                        Collections.singletonList(new DvSpec(new Range(12, 14), 14)));
+        CommitMessage secondDelete =
+                prepareDeletionVectors(
+                        table,
+                        partition,
+                        Collections.singletonList(new DvSpec(new Range(15, 17), 17)));
+        commit(table, Collections.singletonList(firstDelete));
+        commit(table, Collections.singletonList(secondDelete));
+        assertThat(readPartitionedRows(table))
+                .containsExactlyInAnyOrderElementsOf(
+                        rows.stream()
+                                .filter(row -> !row.startsWith("a|14|") && !row.startsWith("a|17|"))
+                                .collect(Collectors.toList()));
+    }
+
+    @Test
+    public void testFailedDvRewriteRemovesPreviousTaskOutputs() throws Exception {
+        FileStoreTable table =
+                createPartitionedReassignTable("failed_dv_rewrite", false)
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.DELETION_VECTOR_INDEX_FILE_TARGET_SIZE.key(),
+                                        "1 b"));
+        for (int first = 0; first < 12; first += 3) {
+            writePartitionRows(table, "a", first, first + 1, first + 2);
+        }
+        BinaryRow partition = partition(table, "a");
+        for (long first : new long[] {0, 6}) {
+            commitDeletionVectors(
+                    table,
+                    partition,
+                    Collections.singletonList(new DvSpec(new Range(first, first + 2), first + 1)));
+        }
+        Snapshot snapshot = table.latestSnapshot().get();
+        List<DataFileMeta> files = currentDataFiles(table, partition);
+        List<CommitMessage> messages = new ArrayList<>();
+        for (long first : new long[] {0, 6}) {
+            List<DataFileMeta> inputs =
+                    files.stream()
+                            .filter(
+                                    file ->
+                                            file.nonNullFirstRowId() >= first
+                                                    && file.nonNullFirstRowId() < first + 6)
+                            .collect(Collectors.toList());
+            messages.add(
+                    new DataEvolutionNormalCompactTask(
+                                    partition, inputs, Collections.emptyList(), false)
+                            .doCompact(table, "failed-dv-rewrite"));
+        }
+        assertThat(new DataEvolutionDeletionVectorRewritePlanner(table, snapshot).plan(messages))
+                .hasSizeGreaterThan(1);
+
+        IndexFileHandler handler = table.store().newIndexFileHandler();
+        DeletionVectorsIndexFile index = handler.dvIndex(partition, UNAWARE_BUCKET);
+        List<IndexFileMeta> oldIndexes =
+                handler.scan(snapshot, DELETION_VECTORS_INDEX, partition, UNAWARE_BUCKET);
+        String unreadableAnchor = anchorFilesByRange(table, partition).get(new Range(6, 8));
+        IndexFileMeta unreadable =
+                oldIndexes.stream()
+                        .filter(file -> file.dvRanges().containsKey(unreadableAnchor))
+                        .findFirst()
+                        .get();
+        table.fileIO().delete(index.path(unreadable), false);
+        Path indexDirectory = index.path(unreadable).getParent();
+        Set<Path> filesBefore =
+                Arrays.stream(table.fileIO().listStatus(indexDirectory))
+                        .map(status -> status.getPath())
+                        .collect(Collectors.toSet());
+
+        assertThatThrownBy(
+                        () ->
+                                new DataEvolutionCompactDeletionVectorRewriter(table, snapshot)
+                                        .rewriteDeletionVectors(messages))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("Unable to read deletion vector");
+
+        assertThat(
+                        Arrays.stream(table.fileIO().listStatus(indexDirectory))
+                                .map(status -> status.getPath())
+                                .collect(Collectors.toSet()))
+                .isEqualTo(filesBefore);
+        assertThat(table.latestSnapshot().get().id()).isEqualTo(snapshot.id());
+    }
+
+    @Test
+    public void testCompactScansDeletionVectorIndexesOnceAcrossPartitions() throws Exception {
+        FileStoreTable table = createPartitionedReassignTable("compact_dv_scan", false);
+        writePartitionRows(table, "a", 0, 1, 2);
+        writePartitionRows(table, "a", 3, 4, 5);
+        writePartitionRows(table, "b", 6, 7, 8);
+        writePartitionRows(table, "b", 9, 10, 11);
+        writePartitionRows(table, "c", 12, 13, 14);
+        BinaryRow partitionA = partition(table, "a");
+        BinaryRow partitionB = partition(table, "b");
+        commitDeletionVectors(
+                table,
+                partitionA,
+                Arrays.asList(new DvSpec(new Range(0, 2), 1), new DvSpec(new Range(3, 5), 4)));
+        commitDeletionVectors(
+                table,
+                partitionB,
+                Arrays.asList(new DvSpec(new Range(6, 8), 7), new DvSpec(new Range(9, 11), 10)));
+        commitDeletionVectors(
+                table,
+                partition(table, "c"),
+                Collections.singletonList(new DvSpec(new Range(12, 14), 13)));
+        writePartialStrings(table, "a", 0, 0, 1, 2);
+        writePartialStrings(table, "b", 6, 6, 7, 8);
+        List<String> rowsBefore = readPartitionedRows(table);
+        List<String> anchorsBefore = liveDeletionVectorDataFileNames(table);
+        List<CommitMessage> messages = new ArrayList<>();
+        for (BinaryRow partition : Arrays.asList(partitionA, partitionB)) {
+            long firstRowId = partition.equals(partitionA) ? 0 : 6;
+            List<DataFileMeta> files =
+                    currentDataFiles(table, partition).stream()
+                            .filter(file -> file.nonNullFirstRowId() == firstRowId)
+                            .collect(Collectors.toList());
+            messages.add(
+                    new DataEvolutionNormalCompactTask(
+                                    partition, files, Collections.emptyList(), false)
+                            .doCompact(table, "test-compact-dv-scan"));
+        }
+
+        Snapshot snapshot = table.latestSnapshot().get();
+        IndexFileHandler indexFileHandler = spy(table.store().newIndexFileHandler());
+        FileStore store = mock(FileStore.class);
+        FileStoreTable rewriteTable = mock(FileStoreTable.class);
+        when(rewriteTable.coreOptions()).thenReturn(table.coreOptions());
+        when(rewriteTable.store()).thenReturn(store);
+        when(store.newIndexFileHandler()).thenReturn(indexFileHandler);
+
+        messages.addAll(
+                new DataEvolutionCompactDeletionVectorRewriter(rewriteTable, snapshot)
+                        .rewriteDeletionVectors(messages));
+
+        verify(indexFileHandler)
+                .scanBucketEntries(
+                        snapshot,
+                        DELETION_VECTORS_INDEX,
+                        Arrays.asList(partitionA, partitionB).stream()
+                                .map(partition -> Pair.of(partition, UNAWARE_BUCKET))
+                                .collect(Collectors.toSet()));
+        verify(indexFileHandler, never()).scan(snapshot, DELETION_VECTORS_INDEX);
+        commit(table, messages);
+        assertThat(readPartitionedRows(table)).containsExactlyInAnyOrderElementsOf(rowsBefore);
+        List<String> anchorsAfter = liveDeletionVectorDataFileNames(table);
+        assertThat(anchorsAfter).hasSize(5);
+        assertThat(anchorsBefore.stream().filter(anchorsAfter::contains).count()).isEqualTo(3L);
+    }
+
+    @Test
+    public void testMergedReadAfterManyDeletedBatches() throws Exception {
+        int rowCount = 20000;
+        write(rowCount);
+        FileStoreTable table = getTableDefault();
+        long[] deleted = new long[rowCount - 1];
+        for (int i = 0; i < deleted.length; i++) {
+            deleted[i] = i;
+        }
+        commitDeletionVectors(
+                table, Collections.singletonList(new DvSpec(new Range(0, rowCount - 1), deleted)));
+
+        table =
+                getTableDefault()
+                        .copy(Collections.singletonMap(CoreOptions.READ_BATCH_SIZE.key(), "1"));
+        ReadBuilder readBuilder = table.newReadBuilder().withProjection(new int[] {0, 2});
+        List<String> rows = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                readBuilder.newRead().createReader(readBuilder.newScan().plan())) {
+            reader.forEachRemaining(row -> rows.add(row.getInt(0) + "|" + row.getString(1)));
+        }
+        assertThat(rows).containsExactly("19999|b19999");
+    }
 
     @Test
     public void testReadAfterDeletionVectors() throws Exception {
@@ -177,6 +471,49 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
                                 String.valueOf(historicalSnapshotId)));
         assertThat(readPartitionedRowsWithRowIds(historicalTable))
                 .containsExactly("a|0|0", "a|2|2", "b|4|4", "a|5|5", "a|7|7");
+    }
+
+    @Test
+    public void testRowIdReassignAcrossConcurrentDeletionMaterialization() throws Exception {
+        FileStoreTable table = createPartitionedReassignTable("reassign_materialize_dv", true);
+        writeDedicatedPartitionRows(table, "a", 0, 1, 2);
+        writeDedicatedPartitionRows(table, "b", 3, 4);
+        writeDedicatedPartitionRows(table, "a", 5, 6, 7);
+        writePartialStrings(table, "a", 0, 100, 101, 102);
+        commitDeletionVectors(
+                table,
+                partition(table, "a"),
+                Collections.singletonList(new DvSpec(new Range(0, 2), 1)));
+
+        AtomicBoolean materialized = new AtomicBoolean();
+        DataEvolutionRowIdReassigner.Result result =
+                reassignerWithBeforeCommit(
+                                table,
+                                () -> {
+                                    if (materialized.compareAndSet(false, true)) {
+                                        try {
+                                            materializeDeletionVectors(table);
+                                        } catch (Exception e) {
+                                            throw new RuntimeException(e);
+                                        }
+                                    }
+                                })
+                        .reassign("test-reassign-concurrent-materialize");
+
+        assertThat(materialized).isTrue();
+        assertThat(result.reassigned).isTrue();
+        assertThat(result.firstAssignedRowId).isEqualTo(10L);
+        assertThat(result.nextRowId).isEqualTo(16L);
+        // Materialized files retain their new IDs; surviving old files keep the plan's offsets.
+        assertThat(readPartitionedRowsWithRowIds(table))
+                .containsExactly(
+                        "b|3|base-3|3|3",
+                        "b|4|base-4|4|4",
+                        "a|0|updated-100|0|8",
+                        "a|2|updated-102|2|9",
+                        "a|5|base-5|5|13",
+                        "a|6|base-6|6|14",
+                        "a|7|base-7|7|15");
     }
 
     @Test
@@ -388,6 +725,61 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
     }
 
     @Test
+    public void testGlobalIndexCompactionDoesNotReadDataManifests() throws Exception {
+        FileStoreTable table =
+                createPartitionedReassignTable("index_only_compaction", false)
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.MANIFEST_MERGE_MIN_COUNT.key(),
+                                        Integer.toString(Integer.MAX_VALUE)));
+        writePartitionRows(table, "a", 0, 1);
+        BinaryRow partitionA = partition(table, "a");
+        IndexFileMeta first = globalIndexFile("first-index", new Range(0, 0));
+        IndexFileMeta second = globalIndexFile("second-index", new Range(1, 1));
+        commitGlobalIndex(table, partitionA, first);
+        commitGlobalIndex(table, partitionA, second);
+        IndexFileMeta compacted = globalIndexFile("compacted-index", new Range(0, 1));
+        CommitMessage compaction =
+                new CommitMessageImpl(
+                        partitionA,
+                        UNAWARE_BUCKET,
+                        null,
+                        DataIncrement.emptyIncrement(),
+                        new CompactIncrement(
+                                Collections.emptyList(),
+                                Collections.emptyList(),
+                                Collections.emptyList(),
+                                Collections.singletonList(compacted),
+                                Arrays.asList(first, second)));
+
+        writePartitionRows(table, "a", 2);
+        Snapshot before = table.latestSnapshot().get();
+        Set<String> dataManifests =
+                table.store().newScan().manifestsReader().read(before, ScanMode.ALL)
+                        .filteredManifests.stream()
+                        .map(ManifestFileMeta::fileName)
+                        .collect(Collectors.toSet());
+        assertThat(dataManifests).isNotEmpty();
+        LocalFileIO guardedFileIO =
+                new LocalFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(Path path) throws IOException {
+                        assertThat(dataManifests).doesNotContain(path.getName());
+                        return super.newInputStream(path);
+                    }
+                };
+        FileStoreTable guardedTable =
+                FileStoreTableFactory.create(guardedFileIO, table.location(), table.schema());
+
+        commit(guardedTable, Collections.singletonList(compaction));
+
+        assertThat(table.latestSnapshot().get().id()).isEqualTo(before.id() + 1);
+        assertThat(table.latestSnapshot().get().commitKind())
+                .isEqualTo(Snapshot.CommitKind.COMPACT);
+        assertThat(liveGlobalIndexFileNames(table)).containsExactly("compacted-index");
+    }
+
+    @Test
     public void testStaleGlobalIndexCompactIsRejectedAfterRowIdReassign() throws Exception {
         FileStoreTable table =
                 createPartitionedReassignTable("stale_global_index_compact_table", false);
@@ -581,6 +973,160 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
         assertThat(liveDeletionVectorDataFileNames).doesNotContainAnyElementsOf(oldAnchorFiles);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testEqualRangeCompactionConvertsBitmapFormat(boolean bitmap64) throws Exception {
+        FileStoreTable table =
+                createPartitionedReassignTable("equal_range_bitmap", false)
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.DELETION_VECTOR_BITMAP64.key(),
+                                        String.valueOf(!bitmap64)));
+        writePartitionRows(table, "a", 0, 1, 2);
+        BinaryRow partition = partition(table, "a");
+        Range range = new Range(0, 2);
+        commitDeletionVectors(table, partition, Collections.singletonList(new DvSpec(range, 0)));
+
+        table =
+                table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.DELETION_VECTOR_BITMAP64.key(),
+                                String.valueOf(bitmap64)));
+        Snapshot snapshot = table.latestSnapshot().get();
+        List<CommitMessage> messages = new ArrayList<>();
+        messages.add(
+                new DataEvolutionNormalCompactTask(
+                                partition,
+                                currentDataFiles(table, partition),
+                                Collections.emptyList(),
+                                false)
+                        .doCompact(table, "equal-range-bitmap"));
+        messages.addAll(
+                new DataEvolutionCompactionCommitPreparation(table, snapshot).prepare(messages));
+        commit(table, messages);
+
+        DeletionVector rewritten =
+                BaseAppendDeleteFileMaintainer.forUnawareAppend(
+                                table.store().newIndexFileHandler(),
+                                table.latestSnapshot().get(),
+                                partition)
+                        .getDeletionVector(anchorFilesByRange(table, partition).get(range));
+        assertThat(rewritten)
+                .isInstanceOf(bitmap64 ? Bitmap64DeletionVector.class : BitmapDeletionVector.class);
+        assertThat(readPartitionedRows(table)).containsExactly("a|1|base-1", "a|2|base-2");
+        commitDeletionVectors(table, partition, Collections.singletonList(new DvSpec(range, 2)));
+        assertThat(readPartitionedRows(table)).containsExactly("a|1|base-1");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSplitLargeFilePreservesDeletionVectorsAndBlob(boolean bitmap64)
+            throws Exception {
+        createTableDefault();
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.DELETION_VECTOR_BITMAP64.key(), String.valueOf(bitmap64));
+        options.put(CoreOptions.BLOB_TARGET_FILE_SIZE.key(), "128 mb");
+        FileStoreTable table = getTableDefault().copy(options);
+        for (int batch = 0; batch < 3; batch++) {
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite();
+                    BatchTableCommit commit = builder.newCommit()) {
+                for (int rowId = batch * 1250; rowId < (batch + 1) * 1250; rowId++) {
+                    write.write(
+                            GenericRow.of(
+                                    rowId,
+                                    BinaryString.fromString("name-" + rowId),
+                                    BinaryString.fromString("base-" + rowId),
+                                    new BlobData(new byte[] {(byte) rowId})));
+                }
+                commit.commit(write.prepareCommit());
+            }
+        }
+        List<DataFileMeta> blobs =
+                currentDataFiles(table, BinaryRow.EMPTY_ROW).stream()
+                        .filter(file -> isBlobFile(file.fileName()))
+                        .collect(Collectors.toList());
+        assertThat(blobs).hasSize(3);
+        options.put(CoreOptions.COMPACTION_MIN_FILE_NUM.key(), "2");
+        compactDataEvolutionTable(table.copy(options), false);
+        Range range = new Range(0, 3749);
+        assertRegularFileRowRanges(
+                currentDataFiles(table, BinaryRow.EMPTY_ROW), Collections.singletonList(range));
+        long[] deletedRowIds = {0, 1249, 1250, 2499, 2500, 3749};
+        commitDeletionVectors(table, Collections.singletonList(new DvSpec(range, deletedRowIds)));
+        List<String> expected = readRows(table.newReadBuilder());
+        String oldAnchor = anchorFilesByRange(table).get(range);
+
+        options.put(CoreOptions.COMPACTION_MIN_FILE_NUM.key(), "10");
+        options.put(CoreOptions.TARGET_FILE_SIZE.key(), "1 b");
+        options.put(CoreOptions.DATA_EVOLUTION_COMPACTION_SPLIT_LARGE_FILES.key(), "true");
+        table = table.copy(options);
+        Snapshot snapshot = table.snapshotManager().latestSnapshot();
+        List<DataEvolutionCompactTask> tasks =
+                new DataEvolutionCompactCoordinator(table, false, false, snapshot).plan();
+        assertThat(tasks).hasSize(1);
+        DataEvolutionCompactTaskSerializer serializer = new DataEvolutionCompactTaskSerializer();
+        DataEvolutionCompactTask task =
+                serializer.deserialize(serializer.getVersion(), serializer.serialize(tasks.get(0)));
+        commit(table, prepareCompactionMessages(table, snapshot, Collections.singletonList(task)));
+
+        List<DataFileMeta> files = currentDataFiles(table, BinaryRow.EMPTY_ROW);
+        List<DataFileMeta> normalFiles =
+                files.stream()
+                        .filter(file -> !isBlobFile(file.fileName()))
+                        .collect(Collectors.toList());
+        assertRegularFileRowRanges(
+                files,
+                Arrays.asList(new Range(0, 1249), new Range(1250, 2499), new Range(2500, 3749)));
+        assertThat(normalFiles.stream().mapToLong(DataFileMeta::rowCount).sum()).isEqualTo(3750);
+        assertThat(files.stream().filter(file -> isBlobFile(file.fileName())))
+                .containsExactlyInAnyOrderElementsOf(blobs);
+        for (DataFileMeta blob : blobs) {
+            Range blobRange = blob.nonNullRowIdRange();
+            assertThat(
+                            normalFiles.stream()
+                                    .map(DataFileMeta::nonNullRowIdRange)
+                                    .anyMatch(
+                                            normal ->
+                                                    normal.from <= blobRange.from
+                                                            && normal.to >= blobRange.to))
+                    .isTrue();
+        }
+        assertThat(readRows(table.newReadBuilder())).containsExactlyElementsOf(expected);
+        List<String> expectedAnchors = new ArrayList<>();
+        for (DataFileMeta file : normalFiles) {
+            Range fileRange = file.nonNullRowIdRange();
+            if (Arrays.stream(deletedRowIds)
+                    .anyMatch(id -> id >= fileRange.from && id <= fileRange.to)) {
+                expectedAnchors.add(file.fileName());
+            }
+        }
+        assertThat(liveDeletionVectorDataFileNames(table))
+                .containsExactlyInAnyOrderElementsOf(expectedAnchors)
+                .doesNotContain(oldAnchor);
+        ReadBuilder readBuilder =
+                table.newReadBuilder()
+                        .withReadType(SpecialFields.rowTypeWithRowId(table.rowType()));
+        try (RecordReader<InternalRow> reader =
+                readBuilder.newRead().createReader(readBuilder.newScan().plan())) {
+            reader.forEachRemaining(row -> assertThat(row.getLong(4)).isEqualTo(row.getInt(0)));
+        }
+        ReadBuilder blobRead = table.newReadBuilder().withReadType(table.rowType().project("f3"));
+        List<Byte> actualBlobs = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                blobRead.newRead().createReader(blobRead.newScan().plan())) {
+            reader.forEachRemaining(row -> actualBlobs.add(row.getBlob(0).toData()[0]));
+        }
+        List<Byte> expectedBlobs = new ArrayList<>();
+        for (int rowId = 0; rowId < 3750; rowId++) {
+            final int id = rowId;
+            if (Arrays.stream(deletedRowIds).noneMatch(deleted -> deleted == id)) {
+                expectedBlobs.add((byte) rowId);
+            }
+        }
+        assertThat(actualBlobs).containsExactlyElementsOf(expectedBlobs);
+    }
+
     @Test
     public void testCompactRenamesDeletionVectorForSameRowRange() throws Exception {
         createTableDefault();
@@ -721,6 +1267,86 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
                 .doesNotContainAnyElementsOf(oldAnchorFiles);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"before", "after", "retry", "fully-deleted"})
+    public void testMaterializeInvalidatesGlobalIndexesAtCommit(String indexTiming)
+            throws Exception {
+        FileStoreTable table = createPartitionedReassignTable("materialize_global_indexes", false);
+        writePartitionRows(table, "a", 0, 1, 2);
+        writePartitionRows(table, "b", 3, 4, 5);
+        BinaryRow partitionA = partition(table, "a");
+        boolean fullyDeleted = "fully-deleted".equals(indexTiming);
+        commitDeletionVectors(
+                table,
+                partitionA,
+                Collections.singletonList(
+                        new DvSpec(
+                                new Range(0, 2),
+                                fullyDeleted ? new long[] {0, 1, 2} : new long[] {1})));
+        commitGlobalIndex(
+                table, partition(table, "b"), globalIndexFile("untouched-index", new Range(3, 5)));
+        IndexFileMeta oldIndex = globalIndexFile("old-index", new Range(0, 2));
+        if (!"after".equals(indexTiming)) {
+            commitGlobalIndex(table, partitionA, oldIndex);
+        }
+        List<String> rowsBefore = readPartitionedRows(table);
+        Snapshot snapshot = table.latestSnapshot().get();
+        List<CommitMessage> messages = prepareMaterializeDeletionVectors(table, snapshot, null);
+        assertThat(
+                        messages.stream()
+                                .flatMap(
+                                        message ->
+                                                ((CommitMessageImpl) message)
+                                                        .compactIncrement().deletedIndexFiles()
+                                                                .stream())
+                                .filter(file -> file.globalIndexMeta() != null))
+                .isEmpty();
+        if ("after".equals(indexTiming)) {
+            commitGlobalIndex(table, partitionA, globalIndexFile("late-index", new Range(0, 2)));
+        }
+
+        AtomicInteger publicationAttempts = new AtomicInteger();
+        FileStoreTable commitTable = table;
+        if ("retry".equals(indexTiming)) {
+            FileIO fileIO = spy(table.fileIO());
+            doAnswer(
+                            invocation -> {
+                                Path path = invocation.getArgument(0);
+                                if (path.getName().startsWith("snapshot-")
+                                        && publicationAttempts.getAndIncrement() == 0) {
+                                    // Replace old-index after this attempt generated its deletions.
+                                    // The retry must regenerate DELETE concurrent-index.
+                                    commit(
+                                            table,
+                                            Collections.singletonList(
+                                                    indexCompactMessage(
+                                                            partitionA,
+                                                            oldIndex,
+                                                            globalIndexFile(
+                                                                    "concurrent-index",
+                                                                    new Range(0, 2)))));
+                                }
+                                return invocation.callRealMethod();
+                            })
+                    .when(fileIO)
+                    .tryToWriteAtomic(any(Path.class), anyString());
+            commitTable =
+                    new AppendOnlyFileStoreTable(
+                            fileIO, table.location(), table.schema(), table.catalogEnvironment());
+        }
+        commitMaterializeDeletionVectors(
+                commitTable, snapshot, messages, "test-materialize-global-index");
+
+        assertThat(liveGlobalIndexFileNames(table)).containsExactly("untouched-index");
+        assertThat(readPartitionedRows(table)).containsExactlyInAnyOrderElementsOf(rowsBefore);
+        if ("retry".equals(indexTiming)) {
+            assertThat(publicationAttempts.get()).isEqualTo(2);
+        }
+        if (fullyDeleted) {
+            assertThat(currentDataFiles(table, partitionA)).isEmpty();
+        }
+    }
+
     @Test
     public void testStaleMaterializeRejectedAfterConcurrentUpdate() throws Exception {
         createTableDefault();
@@ -765,6 +1391,57 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
         assertThat(table.latestSnapshot().get().id()).isEqualTo(updateSnapshotId);
         assertThat(readProjectedStrings(table.newReadBuilder().withProjection(new int[] {2})))
                 .containsExactlyElementsOf(concurrentValues);
+    }
+
+    @Test
+    public void testMaterializeRejectsMissingCheckFromSnapshot() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        writeBaseRows(table);
+        commitDeletionVectors(table, DEFAULT_DV_SPECS);
+
+        Snapshot materializeSnapshot = table.latestSnapshot().get();
+        List<CommitMessage> messages =
+                prepareMaterializeDeletionVectors(table, materializeSnapshot, null);
+
+        assertThatThrownBy(
+                        () -> {
+                            try (TableCommitImpl commit =
+                                    table.newCommit("test-missing-snapshot")) {
+                                commit.materializeDvRowIdCheck().commit(messages);
+                            }
+                        })
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("materialize-DV commit is missing its check-from snapshot");
+        assertThat(table.latestSnapshot().get().id()).isEqualTo(materializeSnapshot.id());
+    }
+
+    @Test
+    public void testMaterializeRejectsMixedTaggedAndUntaggedMessages() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        writeBaseRows(table);
+        commitDeletionVectors(table, DEFAULT_DV_SPECS);
+
+        Snapshot materializeSnapshot = table.latestSnapshot().get();
+        CommitMessage message =
+                prepareMaterializeDeletionVectors(table, materializeSnapshot, null).get(0);
+        List<CommitMessage> messages =
+                Arrays.asList(
+                        ((CommitMessageImpl) message)
+                                .withCheckFromSnapshot(materializeSnapshot.id()),
+                        message);
+
+        assertThatThrownBy(
+                        () -> {
+                            try (TableCommitImpl commit = table.newCommit("test-mixed-snapshot")) {
+                                commit.materializeDvRowIdCheck().commit(messages);
+                            }
+                        })
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(
+                        "materialize-DV commit message is missing its check-from snapshot");
+        assertThat(table.latestSnapshot().get().id()).isEqualTo(materializeSnapshot.id());
     }
 
     @Test
@@ -860,6 +1537,139 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
     }
 
     @Test
+    public void testMaterializePacksRangesAcrossUnchangedRange() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        writeBaseRows(table);
+        updateStructuredColumn(table);
+        commitDeletionVectors(
+                table,
+                Arrays.asList(
+                        new DvSpec(new Range(0, 4), 1, 4), new DvSpec(new Range(10, 14), 10, 12)));
+        Map<Range, List<DataFileMeta>> filesBefore = normalFilesByRange(table);
+
+        materializeDeletionVectors(table);
+
+        Map<Range, List<DataFileMeta>> filesAfter = normalFilesByRange(table);
+        assertThat(filesAfter.keySet())
+                .containsExactlyInAnyOrder(new Range(5, 9), new Range(15, 20));
+        assertThat(filesAfter.get(new Range(15, 20))).hasSize(1);
+        assertThat(fileNames(filesAfter.get(new Range(5, 9))))
+                .isEqualTo(fileNames(filesBefore.get(new Range(5, 9))));
+        assertThat(readRows(table.newReadBuilder()))
+                .containsExactlyElementsOf(
+                        expectedRowsExcluding("updated", FULL_RANGE, 1, 4, 10, 12));
+        assertThat(liveDeletionVectorDataFileNames(table)).isEmpty();
+    }
+
+    @Test
+    public void testMaterializeDisjointRangesRespectTargetSize() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        writeBaseRows(table);
+        commitDeletionVectors(
+                table,
+                Arrays.asList(new DvSpec(new Range(0, 4), 1), new DvSpec(new Range(10, 14), 12)));
+        table = table.copy(Collections.singletonMap(CoreOptions.TARGET_FILE_SIZE.key(), "1 b"));
+
+        List<DataEvolutionCompactTask> tasks =
+                new DataEvolutionDeletionVectorMaterializeCoordinator(
+                                table, null, table.latestSnapshot().get())
+                        .plan();
+
+        assertThat(tasks).hasSize(2);
+        assertThat(normalFileRowRanges(tasks.get(0).compactBefore()))
+                .containsExactly(new Range(0, 4));
+        assertThat(normalFileRowRanges(tasks.get(1).compactBefore()))
+                .containsExactly(new Range(10, 14));
+    }
+
+    @Test
+    public void testRangeSortFailsOnMissingInput() throws Exception {
+        createTableDefault();
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.SCAN_IGNORE_LOST_FILE.key(), "true");
+        options.put(CoreOptions.BLOB_WRITE_NULL_ON_MISSING_FILE.key(), "true");
+        FileStoreTable table = getTableDefault().copy(options);
+        writeBaseRows(table);
+        Snapshot snapshot = table.latestSnapshot().get();
+        DataEvolutionRangeSortPlan plan =
+                DataEvolutionRangeSortPlan.plan(
+                                table,
+                                snapshot,
+                                new Range(0, 4),
+                                null,
+                                Collections.singletonList("f0"))
+                        .get(0);
+        DataFileMeta blob =
+                plan.readSplits().stream()
+                        .flatMap(split -> split.dataSplit().dataFiles().stream())
+                        .filter(f -> BlobFileFormat.isBlobFile(f.fileName()))
+                        .findFirst()
+                        .get();
+        Path path =
+                table.store()
+                        .pathFactory()
+                        .createDataFilePathFactory(BinaryRow.EMPTY_ROW, 0)
+                        .toPath(blob);
+        assertThat(table.fileIO().delete(path, false)).isTrue();
+        assertThatThrownBy(() -> writePlannedRows(table, plan, "f0", "range-sort"))
+                .hasStackTraceContaining(blob.fileName());
+    }
+
+    @Test
+    public void testRangeSortDropsOnlyOverlappingGlobalIndexesWithoutDeletionVectors()
+            throws Exception {
+        catalog.createTable(
+                identifier(),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .build(),
+                false);
+        FileStoreTable table = getTableDefault();
+        write(table, GenericRow.of(0), GenericRow.of(1));
+        write(table, GenericRow.of(2), GenericRow.of(3));
+        write(table, GenericRow.of(4), GenericRow.of(5));
+        write(table, GenericRow.of(6), GenericRow.of(7));
+        write(table, GenericRow.of(8), GenericRow.of(9));
+        BinaryRow partition = BinaryRow.EMPTY_ROW;
+        commitGlobalIndex(table, partition, globalIndexFile("before", new Range(0, 0)));
+        commitGlobalIndex(table, partition, globalIndexFile("left-endpoint", new Range(1, 2)));
+        commitGlobalIndex(table, partition, globalIndexFile("in-gap", new Range(4, 5)));
+        commitGlobalIndex(table, partition, globalIndexFile("inside", new Range(3, 3)));
+
+        Snapshot snapshot = table.latestSnapshot().get();
+        List<CommitMessage> messages = new ArrayList<>();
+        // Leave a live same-partition index inside the gap between the two input groups.
+        for (Range range : Arrays.asList(new Range(2, 3), new Range(6, 7))) {
+            DataEvolutionRangeSortPlan plan =
+                    DataEvolutionRangeSortPlan.plan(
+                                    table, snapshot, range, null, Collections.singletonList("id"))
+                            .get(0);
+            messages.add(writePlannedRows(table, plan, "id", "range-sort"));
+        }
+        commitGlobalIndex(
+                table, partition, globalIndexFile("late-right-endpoint", new Range(7, 8)));
+        commitGlobalIndex(table, partition, globalIndexFile("late-after", new Range(9, 9)));
+        messages.replaceAll(
+                message -> ((CommitMessageImpl) message).withCheckFromSnapshot(snapshot.id()));
+        try (TableCommitImpl commit = table.newCommit("range-sort")) {
+            commit.dataEvolutionRangeSortCheck().commit(messages);
+        }
+        assertThat(liveGlobalIndexFileNames(table))
+                .containsExactly("before", "in-gap", "late-after");
+        assertThat(normalFileRowRanges(table))
+                .containsExactly(
+                        new Range(0, 1),
+                        new Range(4, 5),
+                        new Range(8, 9),
+                        new Range(10, 11),
+                        new Range(12, 13));
+    }
+
+    @Test
     public void testMaterializeRangeCoveredBySpanningBlobFile() throws Exception {
         createTableDefault();
         FileStoreTable table = getTableDefault();
@@ -892,6 +1702,141 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
         }
         assertThat(readRows(table.newReadBuilder())).containsExactlyElementsOf(expectedRows);
         assertThat(liveDeletionVectorDataFileNames(table)).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"json", "parquet"})
+    public void testMaterializeRangeCoveredBySpanningVectorFile(String format) throws Exception {
+        FileStoreTable table = createVectorTable(format);
+        writeVectorRows(table, 0, 3);
+        writeVectorRows(table, 3, 6);
+        writeVectorRows(table, 6, 9);
+        commitDeletionVectors(table, Collections.singletonList(new DvSpec(new Range(0, 2), 2)));
+        // Seed a spanning dedicated file through the same low-level write as the blob test.
+        writeVectorRange(table, 1, vector(101), vector(102), vector(103), null);
+
+        List<DataFileMeta> before = currentDataFiles(table, BinaryRow.EMPTY_ROW);
+        assertThat(normalFileRowRanges(before))
+                .containsExactly(new Range(0, 2), new Range(3, 5), new Range(6, 8));
+        assertThat(vectorFileRowRanges(before))
+                .containsExactly(
+                        new Range(0, 2), new Range(1, 4), new Range(3, 5), new Range(6, 8));
+        List<DataFileMeta> untouched =
+                before.stream()
+                        .filter(file -> file.nonNullFirstRowId() == 6)
+                        .collect(Collectors.toList());
+        assertThat(untouched).hasSize(2);
+        assertThat(liveDeletionVectorDataFileNames(table)).hasSize(1);
+        Snapshot snapshot = table.latestSnapshot().get();
+        List<CommitMessage> messages = prepareMaterializeDeletionVectors(table, snapshot, 1);
+        // The index arrives after preparation, so the commit must invalidate it.
+        commitGlobalIndex(
+                table, BinaryRow.EMPTY_ROW, globalIndexFile("late-index", new Range(0, 8)));
+        assertThat(liveGlobalIndexFileNames(table)).containsExactly("late-index");
+        commitMaterializeDeletionVectors(table, snapshot, messages, "test-materialize-vector");
+
+        List<DataFileMeta> after = currentDataFiles(table, BinaryRow.EMPTY_ROW);
+        assertThat(normalFileRowRanges(after)).containsExactly(new Range(6, 8), new Range(9, 13));
+        assertThat(vectorFileRowRanges(after)).containsExactly(new Range(6, 8), new Range(9, 13));
+        assertThat(fileNames(after)).containsAll(fileNames(untouched));
+        List<String> replacedFiles =
+                before.stream()
+                        .filter(file -> !untouched.contains(file))
+                        .map(DataFileMeta::fileName)
+                        .collect(Collectors.toList());
+        assertThat(fileNames(after)).doesNotContainAnyElementsOf(replacedFiles);
+        assertThat(liveDeletionVectorIndexFileNames(table)).isEmpty();
+        assertThat(liveGlobalIndexFileNames(table)).isEmpty();
+        assertThat(readVectorRowsWithRowIds(table))
+                .containsExactlyInAnyOrder(
+                        "0|9|[0.0, 0.5]",
+                        "1|10|[101.0, 101.5]",
+                        "3|11|[103.0, 103.5]",
+                        "4|12|null",
+                        "5|13|[5.0, 5.5]",
+                        "6|6|[6.0, 6.5]",
+                        "7|7|[7.0, 7.5]",
+                        "8|8|[8.0, 8.5]");
+    }
+
+    @Test
+    public void testMaterializeDeletionVectorsWithRollingVectorFiles() throws Exception {
+        FileStoreTable table = createVectorTable("parquet");
+        writeVectorRows(table, 0, 2004);
+        Range originalRange = new Range(0, 2003);
+        long[] deleted = {0, 1000, 2003};
+        commitDeletionVectors(table, Collections.singletonList(new DvSpec(originalRange, deleted)));
+        List<DataFileMeta> before = currentDataFiles(table, BinaryRow.EMPTY_ROW);
+        assertThat(vectorFileRowRanges(before)).containsExactly(originalRange);
+
+        materializeDeletionVectors(
+                table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.VECTOR_TARGET_FILE_SIZE.key(), "1 b")));
+
+        List<DataFileMeta> after = currentDataFiles(table, BinaryRow.EMPTY_ROW);
+        assertThat(normalFileRowRanges(after)).containsExactly(new Range(2004, 4004));
+        assertThat(vectorFileRowRanges(after))
+                .containsExactly(
+                        new Range(2004, 3003), new Range(3004, 4003), new Range(4004, 4004));
+        assertThat(fileNames(after)).doesNotContainAnyElementsOf(fileNames(before));
+        assertThat(liveDeletionVectorIndexFileNames(table)).isEmpty();
+        List<String> expected = new ArrayList<>();
+        long nextRowId = 2004;
+        for (int id = 0; id < 2004; id++) {
+            if (!isDeleted(id, deleted)) {
+                expected.add(
+                        id + "|" + nextRowId++ + "|" + Arrays.toString(vector(id).toFloatArray()));
+            }
+        }
+        assertThat(readVectorRowsWithRowIds(table)).containsExactlyInAnyOrderElementsOf(expected);
+    }
+
+    @Test
+    public void testMaterializeFullyDeletedVectorRange() throws Exception {
+        FileStoreTable table = createVectorTable("parquet");
+        writeVectorRows(table, 0, 3);
+        writeVectorRows(table, 3, 6);
+        commitDeletionVectors(
+                table, Collections.singletonList(new DvSpec(new Range(0, 2), 0, 1, 2)));
+        List<DataFileMeta> before = currentDataFiles(table, BinaryRow.EMPTY_ROW);
+        assertThat(vectorFileRowRanges(before)).containsExactly(new Range(0, 2), new Range(3, 5));
+
+        materializeDeletionVectors(table);
+
+        assertThat(currentDataFiles(table, BinaryRow.EMPTY_ROW))
+                .containsExactlyInAnyOrderElementsOf(
+                        before.stream()
+                                .filter(file -> file.nonNullFirstRowId() == 3)
+                                .collect(Collectors.toList()));
+        assertThat(table.latestSnapshot().get().nextRowId()).isEqualTo(6L);
+        assertThat(liveDeletionVectorIndexFileNames(table)).isEmpty();
+        assertThat(readVectorRowsWithRowIds(table))
+                .containsExactlyInAnyOrder("3|3|[3.0, 3.5]", "4|4|[4.0, 4.5]", "5|5|[5.0, 5.5]");
+    }
+
+    @Test
+    public void testStaleMaterializeRejectedAfterConcurrentVectorUpdate() throws Exception {
+        FileStoreTable table = createVectorTable("parquet");
+        writeVectorRows(table, 0, 3);
+        commitDeletionVectors(table, Collections.singletonList(new DvSpec(new Range(0, 2), 1)));
+        Snapshot snapshot = table.latestSnapshot().get();
+        List<CommitMessage> messages = prepareMaterializeDeletionVectors(table, snapshot, null);
+
+        writeVectorRange(table, 1, vector(101), vector(102));
+        long updateSnapshotId = table.latestSnapshot().get().id();
+        assertThatThrownBy(
+                        () ->
+                                commitMaterializeDeletionVectors(
+                                        table, snapshot, messages, "test-stale-vector"))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("dedicated file")
+                .hasMessageContaining("is not covered by one data file range");
+
+        assertThat(table.latestSnapshot().get().id()).isEqualTo(updateSnapshotId);
+        assertThat(liveDeletionVectorDataFileNames(table)).hasSize(1);
+        assertThat(readVectorRowsWithRowIds(table))
+                .containsExactlyInAnyOrder("0|0|[0.0, 0.5]", "2|2|[102.0, 102.5]");
     }
 
     @Test
@@ -1037,6 +1982,78 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
         return rows;
     }
 
+    private FileStoreTable createVectorTable(String format) throws Exception {
+        catalog.createTable(
+                identifier(),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("embedding", DataTypes.VECTOR(VECTOR_DIM, DataTypes.FLOAT()))
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true")
+                        .option(CoreOptions.VECTOR_FILE_FORMAT.key(), format)
+                        .option(CoreOptions.FILE_COMPRESSION.key(), "none")
+                        .build(),
+                false);
+        return getTableDefault();
+    }
+
+    private void writeVectorRows(FileStoreTable table, int from, int toExclusive) throws Exception {
+        write(
+                table,
+                IntStream.range(from, toExclusive)
+                        .mapToObj(id -> GenericRow.of(id, vector(id)))
+                        .toArray(InternalRow[]::new));
+    }
+
+    private void writeVectorRange(FileStoreTable table, long firstRowId, BinaryVector... vectors)
+            throws Exception {
+        RowType writeType = table.rowType().project(Collections.singletonList("embedding"));
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite().withWriteType(writeType);
+                BatchTableCommit commit = builder.newCommit()) {
+            for (BinaryVector vector : vectors) {
+                write.write(GenericRow.of(vector));
+            }
+            List<CommitMessage> messages = write.prepareCommit();
+            setFirstRowId(messages, firstRowId);
+            commit.commit(messages);
+        }
+    }
+
+    private static BinaryVector vector(int id) {
+        return BinaryVector.fromPrimitiveArray(new float[] {id, id + 0.5F});
+    }
+
+    private static List<Range> vectorFileRowRanges(List<DataFileMeta> files) {
+        return fileRanges(
+                files.stream()
+                        .filter(file -> isVectorStoreFile(file.fileName()))
+                        .collect(Collectors.toList()));
+    }
+
+    private static List<String> readVectorRowsWithRowIds(FileStoreTable table) throws IOException {
+        ReadBuilder builder =
+                table.newReadBuilder()
+                        .withReadType(SpecialFields.rowTypeWithRowId(table.rowType()));
+        List<String> rows = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                builder.newRead().createReader(builder.newScan().plan())) {
+            reader.forEachRemaining(
+                    row ->
+                            rows.add(
+                                    row.getInt(0)
+                                            + "|"
+                                            + row.getLong(2)
+                                            + "|"
+                                            + (row.isNullAt(1)
+                                                    ? null
+                                                    : Arrays.toString(
+                                                            row.getVector(1).toFloatArray()))));
+        }
+        return rows;
+    }
+
     private static Map<String, Range> relativeFileRanges(
             FileStoreTable table, BinaryRow partition) {
         List<DataFileMeta> dataFiles = currentDataFiles(table, partition);
@@ -1059,15 +2076,6 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
                 .filter(entry -> entry.partition().equals(partition))
                 .map(ManifestEntry::file)
                 .collect(Collectors.toList());
-    }
-
-    private static DataEvolutionRowIdReassigner reassignerWithBeforeCommit(
-            FileStoreTable table, Runnable beforeCommit) throws Exception {
-        Constructor<DataEvolutionRowIdReassigner> constructor =
-                DataEvolutionRowIdReassigner.class.getDeclaredConstructor(
-                        FileStoreTable.class, PartitionPredicate.class, Runnable.class);
-        constructor.setAccessible(true);
-        return constructor.newInstance(table, null, beforeCommit);
     }
 
     @Override
@@ -1260,8 +2268,14 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
             String commitUser)
             throws Exception {
         try (TableCommitImpl commit = table.newCommit(commitUser)) {
-            commit.rowIdCheckConflictForMaterializeDvCompaction(snapshot.id())
-                    .commit(commitMessages);
+            List<CommitMessage> checkedMessages =
+                    commitMessages.stream()
+                            .map(
+                                    message ->
+                                            ((CommitMessageImpl) message)
+                                                    .withCheckFromSnapshot(snapshot.id()))
+                            .collect(Collectors.toList());
+            commit.materializeDvRowIdCheck().commit(checkedMessages);
         }
     }
 
@@ -1319,6 +2333,14 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
     private void commitDeletionVectors(
             FileStoreTable table, BinaryRow partition, List<DvSpec> deletionVectorSpecs)
             throws Exception {
+        commit(
+                table,
+                Collections.singletonList(
+                        prepareDeletionVectors(table, partition, deletionVectorSpecs)));
+    }
+
+    private CommitMessage prepareDeletionVectors(
+            FileStoreTable table, BinaryRow partition, List<DvSpec> deletionVectorSpecs) {
         BaseAppendDeleteFileMaintainer maintainer =
                 BaseAppendDeleteFileMaintainer.forUnawareAppend(
                         table.store().newIndexFileHandler(),
@@ -1327,7 +2349,10 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
         Map<Range, String> anchorFiles = anchorFilesByRange(table, partition);
 
         for (DvSpec spec : deletionVectorSpecs) {
-            DeletionVector deletionVector = new BitmapDeletionVector();
+            DeletionVector deletionVector =
+                    table.coreOptions().deletionVectorBitmap64()
+                            ? new Bitmap64DeletionVector()
+                            : new BitmapDeletionVector();
             for (long rowId : spec.deletedRowIds) {
                 deletionVector.delete(rowId - spec.range.from);
             }
@@ -1344,20 +2369,17 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
             }
         }
 
-        commit(
-                table,
-                Collections.singletonList(
-                        new CommitMessageImpl(
-                                partition,
-                                UNAWARE_BUCKET,
-                                null,
-                                new DataIncrement(
-                                        Collections.emptyList(),
-                                        Collections.emptyList(),
-                                        Collections.emptyList(),
-                                        newIndexFiles,
-                                        deletedIndexFiles),
-                                CompactIncrement.emptyIncrement())));
+        return new CommitMessageImpl(
+                partition,
+                UNAWARE_BUCKET,
+                null,
+                new DataIncrement(
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        newIndexFiles,
+                        deletedIndexFiles),
+                CompactIncrement.emptyIncrement());
     }
 
     private static void commit(FileStoreTable table, List<CommitMessage> commitMessages)

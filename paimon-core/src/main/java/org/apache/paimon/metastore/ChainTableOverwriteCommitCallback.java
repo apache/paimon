@@ -19,6 +19,7 @@
 package org.apache.paimon.metastore;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.Snapshot.CommitKind;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.manifest.ManifestCommittable;
@@ -29,8 +30,10 @@ import org.apache.paimon.table.sink.CommitCallback;
 import org.apache.paimon.utils.ChainTableUtils;
 import org.apache.paimon.utils.InternalRowPartitionComputer;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -42,6 +45,9 @@ import java.util.stream.Collectors;
  *
  * <ul>
  *   <li>The committed snapshot kind is {@link CommitKind#OVERWRITE};
+ *   <li>The logical operation is not {@link Snapshot.Operation#TRUNCATE}. Drop partition, truncate
+ *       and partition delete commit as overwrite with that operation and must remove data on the
+ *       delta branch only;
  *   <li>The table is a chain table and current branch is delta branch.
  * </ul>
  *
@@ -66,6 +72,13 @@ public class ChainTableOverwriteCommitCallback implements CommitCallback {
         }
 
         if (context.snapshot.commitKind() != CommitKind.OVERWRITE) {
+            return;
+        }
+
+        // DROP PARTITION, TRUNCATE and a whole-partition DELETE are overwrite commits whose
+        // operation is TRUNCATE. They delete delta data only. INSERT OVERWRITE leaves the
+        // operation unset or sets OVERWRITE, and still clears the snapshot baseline.
+        if (context.snapshot.operation() == Snapshot.Operation.TRUNCATE) {
             return;
         }
 
@@ -97,7 +110,18 @@ public class ChainTableOverwriteCommitCallback implements CommitCallback {
                         .collect(Collectors.toList());
 
         try (BatchTableCommit commit = snapshotTable.newBatchWriteBuilder().newCommit()) {
-            commit.truncatePartitions(candidatePartitions);
+            // The truncated snapshot partitions are exactly the partitions this overwrite just
+            // rewrote on the delta branch, so their surviving delta followers hold fresh data
+            // and do not depend on a snapshot baseline. Hand that set to the pre-callback that
+            // the truncate triggers so it does not reject dropping their baselines.
+            Set<BinaryRow> freshlyWritten = new HashSet<>(overwritePartitions);
+            Set<BinaryRow> previous =
+                    ChainTableOverwriteScope.setFreshlyWrittenDeltaPartitions(freshlyWritten);
+            try {
+                commit.truncatePartitions(candidatePartitions);
+            } finally {
+                ChainTableOverwriteScope.restore(previous);
+            }
         } catch (Exception e) {
             throw new RuntimeException(
                     String.format(

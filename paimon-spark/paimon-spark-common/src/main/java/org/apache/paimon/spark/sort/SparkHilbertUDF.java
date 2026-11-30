@@ -37,11 +37,15 @@ import org.apache.spark.sql.types.IntegerType;
 import org.apache.spark.sql.types.LongType;
 import org.apache.spark.sql.types.ShortType;
 import org.apache.spark.sql.types.StringType;
+import org.apache.spark.sql.types.TimestampNTZType;
 import org.apache.spark.sql.types.TimestampType;
 
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.Serializable;
+import java.sql.Date;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 
 import scala.collection.JavaConverters;
 import scala.collection.Seq;
@@ -110,6 +114,18 @@ public class SparkHilbertUDF implements Serializable {
         return udf;
     }
 
+    private UserDefinedFunction timestampNtzToLongUDF() {
+        UserDefinedFunction udf =
+                functions
+                        .udf(
+                                (LocalDateTime value) ->
+                                        value == null ? null : value.toEpochSecond(ZoneOffset.UTC),
+                                DataTypes.LongType)
+                        .withName("TIMESTAMP_NTZ_LONG");
+
+        return udf;
+    }
+
     private UserDefinedFunction longToOrderedLongUDF() {
         UserDefinedFunction udf =
                 functions
@@ -134,7 +150,7 @@ public class SparkHilbertUDF implements Serializable {
                                     if (value == null) {
                                         return PRIMITIVE_EMPTY;
                                     }
-                                    return Double.doubleToLongBits((double) value);
+                                    return HilbertIndexer.doubleToOrderedLong(value);
                                 },
                                 DataTypes.LongType)
                         .withName("FLOAT_ORDERED_BYTES");
@@ -150,7 +166,7 @@ public class SparkHilbertUDF implements Serializable {
                                     if (value == null) {
                                         return PRIMITIVE_EMPTY;
                                     }
-                                    return Double.doubleToLongBits(value);
+                                    return HilbertIndexer.doubleToOrderedLong(value);
                                 },
                                 DataTypes.LongType)
                         .withName("DOUBLE_ORDERED_BYTES");
@@ -161,7 +177,14 @@ public class SparkHilbertUDF implements Serializable {
     private UserDefinedFunction booleanToOrderedLongUDF() {
         UserDefinedFunction udf =
                 functions
-                        .udf((Boolean value) -> value ? PRIMITIVE_EMPTY : 0, DataTypes.LongType)
+                        .udf(
+                                (Boolean value) -> {
+                                    if (value == null) {
+                                        return PRIMITIVE_EMPTY;
+                                    }
+                                    return value ? 1L : 0L;
+                                },
+                                DataTypes.LongType)
                         .withName("BOOLEAN-LEXICAL-BYTES");
         return udf;
     }
@@ -220,10 +243,15 @@ public class SparkHilbertUDF implements Serializable {
             return booleanToOrderedLongUDF().apply(column);
         } else if (type instanceof TimestampType) {
             return longToOrderedLongUDF().apply(column.cast(DataTypes.LongType));
+        } else if (type instanceof TimestampNTZType) {
+            return longToOrderedLongUDF().apply(timestampNtzToLongUDF().apply(column));
         } else if (type instanceof DecimalType) {
             return longToOrderedLongUDF().apply(column.cast(DataTypes.LongType));
         } else if (type instanceof DateType) {
-            return longToOrderedLongUDF().apply(column.cast(DataTypes.LongType));
+            // A date does not cast to bigint: ANSI mode rejects the cast and legacy mode turns
+            // every date into null. Take the days since epoch instead, as the indexer does.
+            Column epochDay = functions.datediff(column, functions.lit(Date.valueOf("1970-01-01")));
+            return longToOrderedLongUDF().apply(epochDay.cast(DataTypes.LongType));
         } else {
             throw new IllegalArgumentException(
                     String.format(

@@ -19,17 +19,21 @@
 package org.apache.paimon.manifest;
 
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.table.BucketMode;
-import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.Triple;
+
+import org.apache.paimon.shade.guava30.com.google.common.collect.Iterables;
+import org.apache.paimon.shade.guava30.com.google.common.collect.Range;
+import org.apache.paimon.shade.guava30.com.google.common.collect.TreeRangeMap;
 
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -150,10 +154,12 @@ public class IndexManifestFileHandler {
                     }
                     indexEntries.put(fileName, entry);
                 } else {
+                    IndexManifestEntry previous = indexEntries.get(fileName);
                     checkState(
-                            indexEntries.containsKey(fileName),
+                            previous != null,
                             "Trying to delete file %s which is not exists.",
                             fileName);
+                    checkDeletedIndexFile(previous, entry);
                     if (dvRanges != null) {
                         for (String dataFile : dvRanges.keySet()) {
                             checkState(
@@ -220,13 +226,29 @@ public class IndexManifestFileHandler {
                     newIndexFiles.stream()
                             .filter(f -> f.kind() == FileKind.ADD)
                             .collect(Collectors.toList());
+            Set<Triple<BucketIdentifier, Integer, Range<Long>>> removedCentroidRanges =
+                    new HashSet<>();
             for (IndexManifestEntry entry : removed) {
                 String fileName = entry.indexFile().fileName();
+                IndexManifestEntry previous = indexEntries.get(fileName);
                 checkState(
-                        indexEntries.containsKey(fileName),
+                        previous != null,
                         "Trying to delete global index file %s which does not exist.",
                         fileName);
+                checkDeletedIndexFile(previous, entry);
                 indexEntries.remove(fileName);
+                Triple<BucketIdentifier, Integer, Range<Long>> range = centroidRange(previous);
+                if (range != null) {
+                    removedCentroidRanges.add(range);
+                }
+            }
+            if (!removedCentroidRanges.isEmpty()) {
+                for (IndexManifestEntry retained : indexEntries.values()) {
+                    checkState(
+                            !removedCentroidRanges.contains(centroidRange(retained)),
+                            "Cannot partially delete a centroid index generation. File %s still exists.",
+                            retained.indexFile().fileName());
+                }
             }
             validateRetainedIndexFiles(indexEntries.values(), added);
             for (IndexManifestEntry entry : added) {
@@ -235,35 +257,79 @@ public class IndexManifestFileHandler {
             return new ArrayList<>(indexEntries.values());
         }
 
+        private static @Nullable Triple<BucketIdentifier, Integer, Range<Long>> centroidRange(
+                IndexManifestEntry entry) {
+            GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
+            return meta != null && CentroidIndexMeta.isWrapped(meta.indexMeta())
+                    ? Triple.of(
+                            identifier(entry),
+                            meta.indexFieldId(),
+                            Range.closed(meta.rowRangeStart(), meta.rowRangeEnd()))
+                    : null;
+        }
+
         private void validateRetainedIndexFiles(
                 Iterable<IndexManifestEntry> retainedIndexFiles,
                 List<IndexManifestEntry> addedIndexFiles) {
-            for (IndexManifestEntry retained : retainedIndexFiles) {
-                GlobalIndexMeta retainedMeta = retained.indexFile().globalIndexMeta();
-                if (retainedMeta == null) {
+            // File-local (primary-key) row IDs can overlap other file-local IDs. A
+            // table-wide row range must be checked against either kind.
+            validateOverlaps(retainedIndexFiles, addedIndexFiles, false);
+            validateOverlaps(retainedIndexFiles, addedIndexFiles, true);
+        }
+
+        private List<Integer> overlapFieldIds(GlobalIndexMeta meta) {
+            return CentroidIndexMeta.hasBitmapFields(meta)
+                    ? Collections.singletonList(meta.indexFieldId())
+                    : meta.getIndexedFieldIds();
+        }
+
+        private void validateOverlaps(
+                Iterable<IndexManifestEntry> retainedIndexFiles,
+                List<IndexManifestEntry> addedIndexFiles,
+                boolean fileLocalAdditions) {
+            Map<BinaryRow, Map<List<Integer>, TreeRangeMap<Long, IndexManifestEntry>>> additions =
+                    new HashMap<>();
+            for (IndexManifestEntry entry : addedIndexFiles) {
+                GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
+                if (meta == null || fileLocal(meta) != fileLocalAdditions) {
                     continue;
                 }
-
-                for (IndexManifestEntry added : addedIndexFiles) {
+                TreeRangeMap<Long, IndexManifestEntry> ranges =
+                        additions
+                                .computeIfAbsent(entry.partition(), p -> new HashMap<>())
+                                .computeIfAbsent(overlapFieldIds(meta), f -> TreeRangeMap.create());
+                Range<Long> range = Range.closed(meta.rowRangeStart(), meta.rowRangeEnd());
+                Map.Entry<Range<Long>, IndexManifestEntry> previous =
+                        ranges.getEntry(meta.rowRangeStart());
+                // One representative per covered range suffices, including for sibling shards.
+                if (previous == null || !previous.getKey().encloses(range)) {
+                    ranges.put(range, entry);
+                }
+            }
+            if (additions.isEmpty()) {
+                return;
+            }
+            for (IndexManifestEntry retained : retainedIndexFiles) {
+                Map<List<Integer>, TreeRangeMap<Long, IndexManifestEntry>> partition =
+                        additions.get(retained.partition());
+                GlobalIndexMeta retainedMeta = retained.indexFile().globalIndexMeta();
+                if (partition == null
+                        || retainedMeta == null
+                        || (fileLocalAdditions && fileLocal(retainedMeta))) {
+                    continue;
+                }
+                TreeRangeMap<Long, IndexManifestEntry> ranges =
+                        partition.get(overlapFieldIds(retainedMeta));
+                if (ranges == null) {
+                    continue;
+                }
+                Range<Long> range =
+                        Range.closed(retainedMeta.rowRangeStart(), retainedMeta.rowRangeEnd());
+                IndexManifestEntry added =
+                        Iterables.getFirst(
+                                ranges.subRangeMap(range).asMapOfRanges().values(), null);
+                if (added != null) {
                     GlobalIndexMeta addedMeta = added.indexFile().globalIndexMeta();
-                    if (addedMeta == null
-                            || (retainedMeta.sourceMeta() != null
-                                    && addedMeta.sourceMeta() != null
-                                    && !DataEvolutionIndexSourceMeta.isDataEvolutionMeta(
-                                            retainedMeta.sourceMeta())
-                                    && !DataEvolutionIndexSourceMeta.isDataEvolutionMeta(
-                                            addedMeta.sourceMeta()))
-                            || retainedMeta.indexFieldId() != addedMeta.indexFieldId()
-                            || (Arrays.equals(
-                                            retainedMeta.extraFieldIds(), addedMeta.extraFieldIds())
-                                    && !Range.intersect(
-                                            retainedMeta.rowRangeStart(),
-                                            retainedMeta.rowRangeEnd(),
-                                            addedMeta.rowRangeStart(),
-                                            addedMeta.rowRangeEnd()))) {
-                        continue;
-                    }
-
                     throw new IllegalStateException(
                             String.format(
                                     "Trying to add global index file %s of type %s for index field %s"
@@ -280,6 +346,22 @@ public class IndexManifestFileHandler {
                 }
             }
         }
+
+        private static boolean fileLocal(GlobalIndexMeta meta) {
+            return meta.sourceMeta() != null
+                    && !DataEvolutionIndexSourceMeta.isDataEvolutionMeta(meta.sourceMeta());
+        }
+    }
+
+    private static void checkDeletedIndexFile(
+            IndexManifestEntry previous, IndexManifestEntry deleted) {
+        // File identity alone does not detect metadata-only row-id reassignment.
+        checkState(
+                previous.partition().equals(deleted.partition())
+                        && previous.bucket() == deleted.bucket()
+                        && previous.indexFile().equals(deleted.indexFile()),
+                "Index file %s metadata does not match the current entry.",
+                deleted.indexFile().fileName());
     }
 
     private static BucketIdentifier identifier(IndexManifestEntry indexManifestEntry) {

@@ -26,12 +26,13 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
-import org.apache.paimon.manifest.CompactFileIdentifierSet;
+import org.apache.paimon.manifest.CollectedDeletes;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFile;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ProjectedManifestEntry;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
@@ -61,7 +62,7 @@ import java.util.function.Function;
 import static org.apache.paimon.utils.ManifestReadThreadPool.sequentialBatchedExecute;
 
 /**
- * Manifest file sorter that sorts and rewrites manifest files by a configured partition field, or
+ * Manifest file sorter that sorts and rewrites manifest files by bucket and/or partition fields, or
  * by RowID for data evolution tables.
  */
 public class ManifestFileSorter {
@@ -70,9 +71,12 @@ public class ManifestFileSorter {
     /** Context object that carries shared state across compaction methods. */
     static class CompactionContext {
         final boolean fullCompaction;
+        final boolean fullSort;
+        final boolean runMergeOptimizeEnabled;
         final ManifestSortKey sortKey;
+        final RowType partitionType;
         final ManifestEntryExternalSort.ExternalSortConfig externalSortConfig;
-        final CompactFileIdentifierSet deleteEntries;
+        final CollectedDeletes deletes;
         /**
          * Manifest files that need unsorted compaction.
          *
@@ -81,38 +85,44 @@ public class ManifestFileSorter {
          * <p>Value: true if fullCompaction is true and the file overlaps with delete partitions. It
          * means the file needs to eliminate delete entries file
          */
-        final Map<ManifestFileMeta, Boolean> compactWithoutSort;
+        final Map<ManifestFileMeta, Boolean> defaultCompactFiles;
 
         final List<ManifestAdjacentSortedRun> levelRuns;
         final List<ManifestAdjacentSortedRun> pickedRuns;
 
         CompactionContext(
                 boolean fullCompaction,
+                boolean fullSort,
+                boolean runMergeOptimizeEnabled,
                 ManifestSortKey sortKey,
+                RowType partitionType,
                 ManifestEntryExternalSort.ExternalSortConfig externalSortConfig,
-                CompactFileIdentifierSet deleteEntries,
-                Map<ManifestFileMeta, Boolean> compactWithoutSort,
+                CollectedDeletes deletes,
+                Map<ManifestFileMeta, Boolean> defaultCompactFiles,
                 List<ManifestAdjacentSortedRun> levelRuns,
                 List<ManifestAdjacentSortedRun> pickedRuns) {
             this.fullCompaction = fullCompaction;
+            this.fullSort = fullSort;
+            this.runMergeOptimizeEnabled = runMergeOptimizeEnabled;
             this.sortKey = sortKey;
+            this.partitionType = partitionType;
             this.externalSortConfig = externalSortConfig;
-            this.deleteEntries = deleteEntries;
-            this.compactWithoutSort = compactWithoutSort;
+            this.deletes = deletes;
+            this.defaultCompactFiles = defaultCompactFiles;
             this.levelRuns = levelRuns;
             this.pickedRuns = pickedRuns;
         }
 
         /** Check whether the given manifest file is marked for unsorted compaction. */
-        boolean isMarkedForUnsortedCompaction(ManifestFileMeta file) {
-            return compactWithoutSort.containsKey(file);
+        boolean isMarkedForDefaultCompaction(ManifestFileMeta file) {
+            return defaultCompactFiles.containsKey(file);
         }
     }
 
     /** Result of classifying manifest files. */
-    private static class ClassifyResult {
+    static class ClassifyResult {
         final List<ManifestFileMeta> lsmFiles;
-        final CompactFileIdentifierSet deleteEntries;
+        final CollectedDeletes deletes;
         /**
          * Manifest files that need unsorted compaction.
          *
@@ -125,22 +135,11 @@ public class ManifestFileSorter {
 
         ClassifyResult(
                 List<ManifestFileMeta> lsmFiles,
-                CompactFileIdentifierSet deleteEntries,
+                CollectedDeletes deletes,
                 Map<ManifestFileMeta, Boolean> compactWithoutSort) {
             this.lsmFiles = lsmFiles;
-            this.deleteEntries = deleteEntries;
+            this.deletes = deletes;
             this.compactWithoutSort = compactWithoutSort;
-        }
-    }
-
-    /** Binary identifiers and partition values collected from DELETE entries. */
-    private static class DeletedEntryInfo {
-        final CompactFileIdentifierSet identifiers;
-        final Set<BinaryRow> partitions;
-
-        private DeletedEntryInfo(CompactFileIdentifierSet identifiers, Set<BinaryRow> partitions) {
-            this.identifiers = identifiers;
-            this.partitions = partitions;
         }
     }
 
@@ -157,9 +156,12 @@ public class ManifestFileSorter {
             ManifestFile manifestFile,
             RowType partitionType,
             CoreOptions options,
-            @Nullable IOManager ioManager)
+            @Nullable IOManager ioManager,
+            boolean fullSort)
             throws Exception {
         String sortPartitionField = options.manifestSortPartitionField();
+        boolean bucketed = options.bucket() > 0 || options.bucket() == BucketMode.POSTPONE_BUCKET;
+        boolean runMergeOptimizeEnabled = options.manifestMergeOptimizeEnabled();
         long suggestedMetaSize = options.manifestTargetSize().getBytes();
         int suggestedMinMetaCount = options.manifestMergeMinCount();
         long fullCompactionThreshold = options.manifestFullCompactionThresholdSize().getBytes();
@@ -177,10 +179,13 @@ public class ManifestFileSorter {
                         manifestFile,
                         partitionType,
                         sortPartitionField,
+                        bucketed,
                         options.dataEvolutionEnabled(),
+                        runMergeOptimizeEnabled,
                         suggestedMetaSize,
                         suggestedMinMetaCount,
                         fullCompactionThreshold,
+                        fullSort,
                         maxRewriteSize,
                         maxSizeAmplificationPercent,
                         sortedRunSizeRatio,
@@ -195,7 +200,9 @@ public class ManifestFileSorter {
                 manifestFile,
                 partitionType,
                 sortPartitionField,
+                bucketed,
                 options.dataEvolutionEnabled(),
+                runMergeOptimizeEnabled,
                 suggestedMetaSize,
                 suggestedMinMetaCount,
                 maxRewriteSize,
@@ -217,10 +224,13 @@ public class ManifestFileSorter {
             ManifestFile manifestFile,
             RowType partitionType,
             String sortPartitionField,
+            boolean bucketed,
             boolean dataEvolutionEnabled,
+            boolean runMergeOptimizeEnabled,
             long suggestedMetaSize,
             int suggestedMinMetaCount,
             long fullCompactionThreshold,
+            boolean fullSort,
             long maxRewriteSize,
             int maxSizeAmplificationPercent,
             int sortedRunSizeRatio,
@@ -228,13 +238,9 @@ public class ManifestFileSorter {
             @Nullable Integer manifestReadParallelism)
             throws Exception {
         // Step 1: Check if full compaction threshold is met
-        long totalDeltaFileSize = 0;
-        for (ManifestFileMeta file : input) {
-            if (file.numDeletedFiles() > 0 || file.fileSize() < suggestedMetaSize) {
-                totalDeltaFileSize += file.fileSize();
-            }
-        }
-        if (totalDeltaFileSize < fullCompactionThreshold) {
+        if (!fullSort
+                && !reachesFullCompactionThreshold(
+                        input, suggestedMetaSize, fullCompactionThreshold)) {
             return Optional.empty();
         }
         // Step 2: Prepare compaction context
@@ -242,73 +248,94 @@ public class ManifestFileSorter {
                 prepareCompaction(
                         input,
                         true,
+                        fullSort,
                         manifestFile,
                         partitionType,
                         sortPartitionField,
+                        bucketed,
                         dataEvolutionEnabled,
+                        runMergeOptimizeEnabled,
                         suggestedMetaSize,
                         maxSizeAmplificationPercent,
                         sortedRunSizeRatio,
                         externalSortConfig,
                         manifestReadParallelism);
-        List<ManifestAdjacentSortedRun> levelRuns = ctx.levelRuns;
-        List<ManifestAdjacentSortedRun> pickedRuns = ctx.pickedRuns;
+        try {
+            List<ManifestAdjacentSortedRun> levelRuns = ctx.levelRuns;
+            List<ManifestAdjacentSortedRun> pickedRuns =
+                    fullSort ? new ArrayList<>(levelRuns) : ctx.pickedRuns;
 
-        if (pickedRuns.isEmpty() && ctx.compactWithoutSort.isEmpty()) {
-            LOG.debug(
-                    "Manifest sort full compact skipped: no runs picked and no compactWithoutSort files.");
-            return Optional.empty();
-        }
-
-        LOG.info(
-                "Manifest sort full compact: input={} files, lsm={} runs, picked={} runs, "
-                        + "compactWithoutSort={} files.",
-                input.size(),
-                levelRuns.size(),
-                pickedRuns.size(),
-                ctx.compactWithoutSort.size());
-
-        // Step 3: Collect reused files (not picked) and picked files
-        Set<ManifestAdjacentSortedRun> pickedSet = new HashSet<>(pickedRuns);
-        List<ManifestFileMeta> result = new ArrayList<>();
-        for (ManifestAdjacentSortedRun run : levelRuns) {
-            if (!pickedSet.contains(run)) {
-                result.addAll(run.files());
+            if (pickedRuns.isEmpty() && ctx.defaultCompactFiles.isEmpty()) {
+                LOG.debug(
+                        "Manifest sort full compact skipped: no runs picked and no defaultCompactFiles.");
+                return Optional.empty();
             }
+
+            LOG.info(
+                    "Manifest sort full compact: input={} files, lsm={} runs, picked={} runs, "
+                            + "defaultCompactFiles={}.",
+                    input.size(),
+                    levelRuns.size(),
+                    pickedRuns.size(),
+                    ctx.defaultCompactFiles.size());
+
+            // Step 3: Collect reused files (not picked) and picked files
+            Set<ManifestAdjacentSortedRun> pickedSet = new HashSet<>(pickedRuns);
+            List<ManifestFileMeta> result = new ArrayList<>();
+            for (ManifestAdjacentSortedRun run : levelRuns) {
+                if (!pickedSet.contains(run)) {
+                    result.addAll(run.files());
+                }
+            }
+            List<ManifestFileMeta> pickedFiles = new ArrayList<>();
+            for (ManifestAdjacentSortedRun run : pickedRuns) {
+                pickedFiles.addAll(run.files());
+            }
+            pickedFiles.addAll(ctx.defaultCompactFiles.keySet());
+
+            // Step 4: A full sort uses one global section so entries from all existing runs can be
+            // clustered using the layout selected from the table options.
+            List<Section> sections;
+            if (fullSort) {
+                long totalSize = 0L;
+                boolean hasDefaultCompactFile = false;
+                for (ManifestFileMeta file : pickedFiles) {
+                    totalSize += file.fileSize();
+                    hasDefaultCompactFile |= ctx.isMarkedForDefaultCompaction(file);
+                }
+                sections = new ArrayList<>();
+                sections.add(new Section(pickedFiles, totalSize, hasDefaultCompactFile));
+            } else {
+                sections = splitIntoSections(pickedFiles, ctx);
+                sections = mergeSmallAdjacentSections(sections, suggestedMetaSize);
+            }
+
+            LOG.info(
+                    "Manifest sort full compact: pickedFiles={}, sections={}.",
+                    pickedFiles.size(),
+                    sections.size());
+
+            // Step 5: Rewrite sections
+            FullCompactOutput output = new FullCompactOutput(result);
+            rewriteSections(
+                    sections,
+                    output,
+                    newFilesForAbort,
+                    ctx,
+                    manifestFile,
+                    suggestedMetaSize,
+                    suggestedMinMetaCount,
+                    maxRewriteSize,
+                    manifestReadParallelism);
+
+            LOG.info(
+                    "Manifest sort full compact completed: input={}, resultFiles={}.",
+                    input.size(),
+                    result.size());
+            return Optional.of(result);
+        } finally {
+            ctx.deletes.release();
         }
-        List<ManifestFileMeta> pickedFiles = new ArrayList<>();
-        for (ManifestAdjacentSortedRun run : pickedRuns) {
-            pickedFiles.addAll(run.files());
-        }
-        pickedFiles.addAll(ctx.compactWithoutSort.keySet());
-
-        // Step 4: Split into sections and merge small adjacent sections
-        List<Section> sections = splitIntoSections(pickedFiles, ctx);
-        sections = mergeSmallAdjacentSections(sections, suggestedMetaSize);
-
-        LOG.info(
-                "Manifest sort full compact: pickedFiles={}, sections={}.",
-                pickedFiles.size(),
-                sections.size());
-
-        // Step 5: Rewrite sections
-        FullCompactOutput output = new FullCompactOutput(result);
-        rewriteSections(
-                sections,
-                output,
-                newFilesForAbort,
-                ctx,
-                manifestFile,
-                suggestedMetaSize,
-                suggestedMinMetaCount,
-                maxRewriteSize,
-                manifestReadParallelism);
-
-        LOG.info(
-                "Manifest sort full compact completed: input={}, resultFiles={}.",
-                input.size(),
-                result.size());
-        return Optional.of(result);
     }
 
     /**
@@ -323,7 +350,9 @@ public class ManifestFileSorter {
             ManifestFile manifestFile,
             RowType partitionType,
             String sortPartitionField,
+            boolean bucketed,
             boolean dataEvolutionEnabled,
+            boolean runMergeOptimizeEnabled,
             long suggestedMetaSize,
             int suggestedMinMetaCount,
             long maxRewriteSize,
@@ -337,104 +366,111 @@ public class ManifestFileSorter {
                 prepareCompaction(
                         input,
                         false,
+                        false,
                         manifestFile,
                         partitionType,
                         sortPartitionField,
+                        bucketed,
                         dataEvolutionEnabled,
+                        runMergeOptimizeEnabled,
                         suggestedMetaSize,
                         maxSizeAmplificationPercent,
                         sortedRunSizeRatio,
                         externalSortConfig,
                         manifestReadParallelism);
-        List<ManifestAdjacentSortedRun> levelRuns = ctx.levelRuns;
-        List<ManifestAdjacentSortedRun> pickedRuns = ctx.pickedRuns;
+        try {
+            List<ManifestAdjacentSortedRun> levelRuns = ctx.levelRuns;
+            List<ManifestAdjacentSortedRun> pickedRuns = ctx.pickedRuns;
 
-        if (pickedRuns.isEmpty() && ctx.compactWithoutSort.isEmpty()) {
-            LOG.debug(
-                    "Manifest sort minor compact skipped: no runs picked and no compactWithoutSort files.");
-            return input;
-        }
+            if (pickedRuns.isEmpty() && ctx.defaultCompactFiles.isEmpty()) {
+                LOG.debug(
+                        "Manifest sort minor compact skipped: no runs picked and no defaultCompactFiles.");
+                return input;
+            }
 
-        LOG.info(
-                "Manifest sort minor compact: input={} files, lsm={} runs, picked={} runs, "
-                        + "compactWithoutSort={} files.",
-                input.size(),
-                levelRuns.size(),
-                pickedRuns.size(),
-                ctx.compactWithoutSort.size());
+            LOG.info(
+                    "Manifest sort minor compact: input={} files, lsm={} runs, picked={} runs, "
+                            + "defaultCompactFiles={}.",
+                    input.size(),
+                    levelRuns.size(),
+                    pickedRuns.size(),
+                    ctx.defaultCompactFiles.size());
 
-        // Step 2: Build fileName -> index mapping and initialize 2D result
-        Map<String, Integer> fileNameToIndex = new HashMap<>();
-        List<List<ManifestFileMeta>> result = new ArrayList<>(input.size());
-        for (int i = 0; i < input.size(); i++) {
-            fileNameToIndex.put(input.get(i).fileName(), i);
-            result.add(new ArrayList<>());
-        }
+            // Step 2: Build fileName -> index mapping and initialize 2D result
+            Map<String, Integer> fileNameToIndex = new HashMap<>();
+            List<List<ManifestFileMeta>> result = new ArrayList<>(input.size());
+            for (int i = 0; i < input.size(); i++) {
+                fileNameToIndex.put(input.get(i).fileName(), i);
+                result.add(new ArrayList<>());
+            }
 
-        // Step 3: Collect reused files and picked files
-        Set<ManifestAdjacentSortedRun> pickedSet = new HashSet<>(pickedRuns);
-        for (ManifestAdjacentSortedRun run : levelRuns) {
-            if (!pickedSet.contains(run)) {
-                for (ManifestFileMeta file : run.files()) {
-                    Integer idx = fileNameToIndex.get(file.fileName());
-                    if (idx != null) {
-                        result.get(idx).add(file);
+            // Step 3: Collect reused files and picked files
+            Set<ManifestAdjacentSortedRun> pickedSet = new HashSet<>(pickedRuns);
+            for (ManifestAdjacentSortedRun run : levelRuns) {
+                if (!pickedSet.contains(run)) {
+                    for (ManifestFileMeta file : run.files()) {
+                        Integer idx = fileNameToIndex.get(file.fileName());
+                        if (idx != null) {
+                            result.get(idx).add(file);
+                        }
                     }
                 }
             }
-        }
 
-        List<ManifestFileMeta> pickedFiles = new ArrayList<>();
-        for (ManifestAdjacentSortedRun run : pickedRuns) {
-            pickedFiles.addAll(run.files());
-        }
-        pickedFiles.addAll(ctx.compactWithoutSort.keySet());
-
-        // Step 4: Compute index range
-        int minIdx = Integer.MAX_VALUE;
-        int maxIdx = Integer.MIN_VALUE;
-        for (ManifestFileMeta meta : pickedFiles) {
-            Integer idx = fileNameToIndex.get(meta.fileName());
-            if (idx != null) {
-                minIdx = Math.min(minIdx, idx);
-                maxIdx = Math.max(maxIdx, idx);
+            List<ManifestFileMeta> pickedFiles = new ArrayList<>();
+            for (ManifestAdjacentSortedRun run : pickedRuns) {
+                pickedFiles.addAll(run.files());
             }
+            pickedFiles.addAll(ctx.defaultCompactFiles.keySet());
+
+            // Step 4: Compute index range
+            int minIdx = Integer.MAX_VALUE;
+            int maxIdx = Integer.MIN_VALUE;
+            for (ManifestFileMeta meta : pickedFiles) {
+                Integer idx = fileNameToIndex.get(meta.fileName());
+                if (idx != null) {
+                    minIdx = Math.min(minIdx, idx);
+                    maxIdx = Math.max(maxIdx, idx);
+                }
+            }
+            Pair<Integer, Integer> indexRange = Pair.of(minIdx, maxIdx);
+
+            // Step 5: Split into sections and merge small adjacent sections
+            List<Section> sections = splitIntoSections(pickedFiles, ctx);
+            sections = mergeSmallAdjacentSections(sections, suggestedMetaSize);
+
+            LOG.info(
+                    "Manifest sort minor compact: pickedFiles={}, sections={}.",
+                    pickedFiles.size(),
+                    sections.size());
+
+            // Step 6: Rewrite sections
+            MinorCompactOutput output = new MinorCompactOutput(result, indexRange, fileNameToIndex);
+            rewriteSections(
+                    sections,
+                    output,
+                    newFilesForAbort,
+                    ctx,
+                    manifestFile,
+                    suggestedMetaSize,
+                    suggestedMinMetaCount,
+                    maxRewriteSize,
+                    manifestReadParallelism);
+
+            // Step 7: Flatten 2D result into a single list
+            List<ManifestFileMeta> flatResult = new ArrayList<>();
+            for (List<ManifestFileMeta> subList : result) {
+                flatResult.addAll(subList);
+            }
+
+            LOG.info(
+                    "Manifest sort minor compact completed: input={}, resultFiles={}.",
+                    input.size(),
+                    flatResult.size());
+            return flatResult;
+        } finally {
+            ctx.deletes.release();
         }
-        Pair<Integer, Integer> indexRange = Pair.of(minIdx, maxIdx);
-
-        // Step 5: Split into sections and merge small adjacent sections
-        List<Section> sections = splitIntoSections(pickedFiles, ctx);
-        sections = mergeSmallAdjacentSections(sections, suggestedMetaSize);
-
-        LOG.info(
-                "Manifest sort minor compact: pickedFiles={}, sections={}.",
-                pickedFiles.size(),
-                sections.size());
-
-        // Step 6: Rewrite sections
-        MinorCompactOutput output = new MinorCompactOutput(result, indexRange, fileNameToIndex);
-        rewriteSections(
-                sections,
-                output,
-                newFilesForAbort,
-                ctx,
-                manifestFile,
-                suggestedMetaSize,
-                suggestedMinMetaCount,
-                maxRewriteSize,
-                manifestReadParallelism);
-
-        // Step 7: Flatten 2D result into a single list
-        List<ManifestFileMeta> flatResult = new ArrayList<>();
-        for (List<ManifestFileMeta> subList : result) {
-            flatResult.addAll(subList);
-        }
-
-        LOG.info(
-                "Manifest sort minor compact completed: input={}, resultFiles={}.",
-                input.size(),
-                flatResult.size());
-        return flatResult;
     }
 
     /**
@@ -446,30 +482,37 @@ public class ManifestFileSorter {
     private static CompactionContext prepareCompaction(
             List<ManifestFileMeta> input,
             boolean fullCompaction,
+            boolean fullSort,
             ManifestFile manifestFile,
             RowType partitionType,
             String sortPartitionField,
+            boolean bucketed,
             boolean dataEvolutionEnabled,
+            boolean runMergeOptimizeEnabled,
             long suggestedMetaSize,
             int maxSizeAmplificationPercent,
             int sortedRunSizeRatio,
             ManifestEntryExternalSort.ExternalSortConfig externalSortConfig,
             @Nullable Integer manifestReadParallelism) {
+        boolean rowIdSort = dataEvolutionEnabled && ManifestFileMeta.allContainsRowId(input);
+        boolean useRunMergeOptimize = rowIdSort && runMergeOptimizeEnabled;
 
         // Step 1: Resolve sort key. Data evolution tables prefer RowID ranges when available.
         ManifestSortKey sortKey =
-                createSortKey(dataEvolutionEnabled, input, sortPartitionField, partitionType);
+                createSortKey(
+                        dataEvolutionEnabled, input, sortPartitionField, partitionType, bucketed);
 
         // Step 2: Classify manifests into LSM files and collect delete entries.
-        ClassifyResult classifyResult =
+        ClassifyResult classification =
                 classifyManifests(
                         input,
                         fullCompaction,
                         manifestFile,
                         partitionType,
                         suggestedMetaSize,
+                        useRunMergeOptimize,
                         manifestReadParallelism);
-        List<ManifestFileMeta> lsmFiles = classifyResult.lsmFiles;
+        List<ManifestFileMeta> lsmFiles = classification.lsmFiles;
 
         // Step 3: Build level-sorted runs from LSM files based on partition order.
         List<ManifestAdjacentSortedRun> levelRuns =
@@ -482,54 +525,87 @@ public class ManifestFileSorter {
 
         return new CompactionContext(
                 fullCompaction,
+                fullSort,
+                useRunMergeOptimize,
                 sortKey,
+                partitionType,
                 externalSortConfig,
-                classifyResult.deleteEntries,
-                classifyResult.compactWithoutSort,
+                classification.deletes,
+                classification.compactWithoutSort,
                 levelRuns,
                 pickedRuns);
+    }
+
+    static boolean reachesFullCompactionThreshold(
+            List<ManifestFileMeta> input, long suggestedMetaSize, long fullCompactionThreshold) {
+        long totalDeltaFileSize = 0;
+        for (ManifestFileMeta file : input) {
+            if (file.numDeletedFiles() > 0 || file.fileSize() < suggestedMetaSize) {
+                totalDeltaFileSize += file.fileSize();
+            }
+        }
+        return totalDeltaFileSize >= fullCompactionThreshold;
     }
 
     /**
      * Classify manifest files into default-compaction group and LSM group.
      *
      * <p>Full compaction: small files and files overlapping delete partitions go into
-     * compactWithoutSort; the rest are returned as lsmFiles.
+     * defaultCompactFiles; the rest are returned as lsmFiles.
      *
-     * <p>Non-full compaction: small files go to compactWithoutSort for minor-style merge; the rest
+     * <p>Non-full compaction: small files go to defaultCompactFiles for minor-style merge; the rest
      * are returned as lsmFiles.
      *
-     * @return ClassifyResult containing lsmFiles, deleteEntries, and compactWithoutSort
+     * @return classification containing lsmFiles, collected DELETEs, and defaultCompactFiles
      */
-    private static ClassifyResult classifyManifests(
+    static ClassifyResult classifyManifests(
             List<ManifestFileMeta> input,
             boolean fullCompaction,
             ManifestFile manifestFile,
             RowType partitionType,
             long suggestedMetaSize,
             @Nullable Integer manifestReadParallelism) {
+        return classifyManifests(
+                input,
+                fullCompaction,
+                manifestFile,
+                partitionType,
+                suggestedMetaSize,
+                false,
+                manifestReadParallelism);
+    }
+
+    private static ClassifyResult classifyManifests(
+            List<ManifestFileMeta> input,
+            boolean fullCompaction,
+            ManifestFile manifestFile,
+            RowType partitionType,
+            long suggestedMetaSize,
+            boolean runMergeOptimizeEnabled,
+            @Nullable Integer manifestReadParallelism) {
         // Initialize classification containers and read delete entries
-        Map<ManifestFileMeta, Boolean> compactWithoutSort = new LinkedHashMap<>();
+        Map<ManifestFileMeta, Boolean> defaultCompactFiles = new LinkedHashMap<>();
         List<ManifestFileMeta> lsmFiles = new LinkedList<>(input);
-        CompactFileIdentifierSet classifiedDeleteEntries = new CompactFileIdentifierSet();
-        Set<BinaryRow> deletePartitions = Collections.emptySet();
+        CollectedDeletes deletes;
         PartitionPredicate predicate = null;
         if (fullCompaction) {
-            DeletedEntryInfo deletedEntries =
-                    readDeletedEntries(manifestFile, input, manifestReadParallelism);
-            classifiedDeleteEntries = deletedEntries.identifiers;
-            deletePartitions = deletedEntries.partitions;
+            deletes =
+                    readDeletedEntries(
+                            manifestFile, input, runMergeOptimizeEnabled, manifestReadParallelism);
 
             // Build partition predicate from delete entries for overlap detection.
-            if (classifiedDeleteEntries.isEmpty()) {
+            if (deletes.isEmpty()) {
                 predicate = PartitionPredicate.ALWAYS_FALSE;
             } else {
                 if (partitionType.getFieldCount() > 0) {
-                    predicate = PartitionPredicate.fromMultiple(partitionType, deletePartitions);
+                    predicate =
+                            PartitionPredicate.fromMultiple(partitionType, deletes.partitions());
                 } else {
                     predicate = PartitionPredicate.ALWAYS_TRUE;
                 }
             }
+        } else {
+            deletes = new CollectedDeletes(runMergeOptimizeEnabled);
         }
 
         // Classify each file based on size and delete-partition overlap
@@ -546,19 +622,19 @@ public class ManifestFileSorter {
                                     file.partitionStats().nullCounts());
             if (small || inDeleteRange) {
                 iterator.remove();
-                compactWithoutSort.put(file, inDeleteRange);
+                defaultCompactFiles.put(file, inDeleteRange);
             }
         }
 
-        return new ClassifyResult(lsmFiles, classifiedDeleteEntries, compactWithoutSort);
+        return new ClassifyResult(lsmFiles, deletes.toImmutable(), defaultCompactFiles);
     }
 
-    private static DeletedEntryInfo readDeletedEntries(
+    private static CollectedDeletes readDeletedEntries(
             ManifestFile manifestFile,
             List<ManifestFileMeta> manifestFiles,
+            boolean runMergeOptimizeEnabled,
             @Nullable Integer manifestReadParallelism) {
-        CompactFileIdentifierSet identifiers = new CompactFileIdentifierSet();
-        Set<BinaryRow> partitions = new HashSet<>();
+        CollectedDeletes deletes = new CollectedDeletes(runMergeOptimizeEnabled);
         List<ManifestFileMeta> filesWithDeletes = new ArrayList<>();
         for (ManifestFileMeta meta : manifestFiles) {
             if (meta.numDeletedFiles() > 0) {
@@ -569,28 +645,29 @@ public class ManifestFileSorter {
         if (filesWithDeletes.size() <= 1
                 || (manifestReadParallelism != null && manifestReadParallelism <= 1)) {
             for (ManifestFileMeta meta : filesWithDeletes) {
-                collectDeletedEntries(meta, manifestFile, identifiers, partitions, false);
+                CollectedDeletes local =
+                        collectDeletedEntries(meta, manifestFile, runMergeOptimizeEnabled);
+                deletes.combine(local);
+                local.release();
             }
         } else {
-            Function<ManifestFileMeta, List<Boolean>> reader =
-                    meta -> {
-                        collectDeletedEntries(meta, manifestFile, identifiers, partitions, true);
-                        return Collections.singletonList(Boolean.TRUE);
-                    };
-            for (Boolean ignored :
+            Function<ManifestFileMeta, List<CollectedDeletes>> reader =
+                    meta ->
+                            Collections.singletonList(
+                                    collectDeletedEntries(
+                                            meta, manifestFile, runMergeOptimizeEnabled));
+            for (CollectedDeletes local :
                     sequentialBatchedExecute(reader, filesWithDeletes, manifestReadParallelism)) {
-                // Iteration waits for each bounded batch of parallel reads.
+                deletes.combine(local);
+                local.release();
             }
         }
-        return new DeletedEntryInfo(identifiers, partitions);
+        return deletes;
     }
 
-    private static void collectDeletedEntries(
-            ManifestFileMeta meta,
-            ManifestFile manifestFile,
-            CompactFileIdentifierSet identifiers,
-            Set<BinaryRow> partitions,
-            boolean synchronize) {
+    private static CollectedDeletes collectDeletedEntries(
+            ManifestFileMeta meta, ManifestFile manifestFile, boolean runMergeOptimizeEnabled) {
+        CollectedDeletes deletes = new CollectedDeletes(runMergeOptimizeEnabled);
         try (CloseableIterator<ProjectedManifestEntry> entries =
                 manifestFile.scan(
                         meta.fileName(), ProjectedManifestEntry.DELETE_ENTRY_PROJECTION)) {
@@ -599,21 +676,14 @@ public class ManifestFileSorter {
                 if (!entry.isDelete()) {
                     continue;
                 }
-                BinaryRow partition = entry.partition().copy();
-                if (synchronize) {
-                    synchronized (identifiers) {
-                        identifiers.add(entry);
-                        partitions.add(partition);
-                    }
-                } else {
-                    identifiers.add(entry);
-                    partitions.add(partition);
-                }
+                deletes.add(entry, runMergeOptimizeEnabled, true);
             }
         } catch (Exception e) {
+            deletes.release();
             throw new RuntimeException(
                     String.format("Failed to scan manifest file '%s'.", meta.fileName()), e);
         }
+        return deletes;
     }
 
     /**
@@ -653,7 +723,7 @@ public class ManifestFileSorter {
             } else if (sortKey.isAfterMax(file, earliestRun.get(earliestRun.size() - 1))) {
                 // Current file's min is after the run's max, append to this run
                 // Note: When min == max (boundary equality), files are considered
-                // non-overlapping for partition sort and can be placed in the same SortedRun.
+                // non-overlapping for bucket/partition sort and can share the same SortedRun.
                 // RowID sort uses inclusive ranges, so boundary equality is treated as overlap.
                 //
                 // See ManifestAdjacentSortedRun class comment for the full boundary equality
@@ -691,7 +761,7 @@ public class ManifestFileSorter {
 
     /**
      * Split picked files into sections. Files with overlapping sort-key intervals go into the same
-     * section. Each section is built with pre-computed totalSize and hasUnsortedCompactMeta.
+     * section. Each section is built with pre-computed totalSize and hasDefaultCompactFile.
      */
     static List<Section> splitIntoSections(
             List<ManifestFileMeta> pickedFiles, CompactionContext ctx) {
@@ -712,7 +782,7 @@ public class ManifestFileSorter {
 
         currentSectionFiles.add(first);
         currentSectionTotalSize += first.fileSize();
-        boolean currentSectionHasUnsortedCompactMeta = ctx.isMarkedForUnsortedCompaction(first);
+        boolean currentSectionHasDefaultCompactFile = ctx.isMarkedForDefaultCompaction(first);
         ManifestFileMeta sectionMaxFile = first;
 
         for (int i = 1; i < pickedFiles.size(); i++) {
@@ -724,20 +794,20 @@ public class ManifestFileSorter {
                         new Section(
                                 currentSectionFiles,
                                 currentSectionTotalSize,
-                                currentSectionHasUnsortedCompactMeta));
+                                currentSectionHasDefaultCompactFile));
                 // start a new section
                 currentSectionFiles = new ArrayList<>();
                 currentSectionTotalSize = 0;
                 currentSectionFiles.add(file);
                 currentSectionTotalSize += file.fileSize();
-                currentSectionHasUnsortedCompactMeta = ctx.isMarkedForUnsortedCompaction(file);
+                currentSectionHasDefaultCompactFile = ctx.isMarkedForDefaultCompaction(file);
                 sectionMaxFile = file;
             } else {
                 currentSectionFiles.add(file);
                 currentSectionTotalSize += file.fileSize();
-                if (!currentSectionHasUnsortedCompactMeta
-                        && ctx.isMarkedForUnsortedCompaction(file)) {
-                    currentSectionHasUnsortedCompactMeta = true;
+                if (!currentSectionHasDefaultCompactFile
+                        && ctx.isMarkedForDefaultCompaction(file)) {
+                    currentSectionHasDefaultCompactFile = true;
                 }
                 if (sortKey.compareMax(file, sectionMaxFile) > 0) {
                     sectionMaxFile = file;
@@ -748,7 +818,7 @@ public class ManifestFileSorter {
                 new Section(
                         currentSectionFiles,
                         currentSectionTotalSize,
-                        currentSectionHasUnsortedCompactMeta));
+                        currentSectionHasDefaultCompactFile));
         return sections;
     }
 
@@ -791,7 +861,7 @@ public class ManifestFileSorter {
      *   <li>First overflow: The current section is split. The rewritable part is sorted and
      *       rewritten. The remaining part is appended back to the sections queue for later
      *       processing.
-     *   <li>Subsequent overflows: If the section has files in compactWithoutSort (needs unsorted
+     *   <li>Subsequent overflows: If the section has files in defaultCompactFiles (needs default
      *       compaction), unsortedCompactSection is called to process it in smaller chunks.
      *       Otherwise, the section is skipped.
      * </ul>
@@ -818,15 +888,17 @@ public class ManifestFileSorter {
         for (int i = 0; i < sections.size(); i++) {
             Section section = sections.get(i);
 
-            // A single-file section is always handled directly, regardless of the budget.
-            if (section.files.size() == 1) {
+            // Preserve the ordinary-compaction shortcut: an unchanged singleton must not consume
+            // the sort rewrite limit. Explicit full sort intentionally rewrites the singleton.
+            if (!ctx.fullSort && section.files.size() == 1) {
                 rewriteSection(
                         section.files,
                         output,
                         sortNewFiles,
                         ctx,
                         manifestFile,
-                        manifestReadParallelism);
+                        manifestReadParallelism,
+                        false);
                 continue;
             }
 
@@ -842,7 +914,8 @@ public class ManifestFileSorter {
                             sortNewFiles,
                             ctx,
                             manifestFile,
-                            manifestReadParallelism);
+                            manifestReadParallelism,
+                            true);
                 } else {
                     // Phase 1b: first overflow -- split the section at the budget boundary,
                     // rewrite the affordable head, and append the remaining tail back for later
@@ -902,9 +975,9 @@ public class ManifestFileSorter {
         List<ManifestFileMeta> tailFiles = new ArrayList<>();
         long headSize = 0;
         long tailSize = 0;
-        // Whether tail section has files in compactWithoutSort, if true, the section need to
+        // Whether the tail section has files in defaultCompactFiles. If so, the section needs to
         // be rewritten.
-        boolean tailHasUnsortedCompactMeta = false;
+        boolean tailHasDefaultCompactFile = false;
 
         for (ManifestFileMeta file : section.files) {
             // Rewrite budget is enforced at manifest-file granularity. Include the first file that
@@ -916,18 +989,19 @@ public class ManifestFileSorter {
             } else {
                 tailFiles.add(file);
                 tailSize += file.fileSize();
-                if (ctx.isMarkedForUnsortedCompaction(file)) {
-                    tailHasUnsortedCompactMeta = true;
+                if (ctx.isMarkedForDefaultCompaction(file)) {
+                    tailHasDefaultCompactFile = true;
                 }
             }
         }
 
-        rewriteSection(headFiles, output, sortNewFiles, ctx, manifestFile, manifestReadParallelism);
+        rewriteSection(
+                headFiles, output, sortNewFiles, ctx, manifestFile, manifestReadParallelism, true);
 
         if (tailFiles.isEmpty()) {
             return null;
         }
-        return new Section(tailFiles, tailSize, tailHasUnsortedCompactMeta);
+        return new Section(tailFiles, tailSize, tailHasDefaultCompactFile);
     }
 
     /**
@@ -945,7 +1019,7 @@ public class ManifestFileSorter {
             int suggestedMinMetaCount,
             @Nullable Integer manifestReadParallelism)
             throws Exception {
-        if (section.hasUnsortedCompactMeta) {
+        if (section.hasDefaultCompactFile) {
             unsortedCompactSection(
                     section.files,
                     output,
@@ -965,8 +1039,8 @@ public class ManifestFileSorter {
      *
      * <p><b>Semantics difference from old minor merge:</b> In the old ManifestFileMerger path, the
      * trailing candidates are kept unchanged when their count is below manifest.merge-min-count. In
-     * this sort path, unsortedCompactSection is triggered when compactWithoutSort is non-empty,
-     * regardless of the manifest count. This is because files in compactWithoutSort either:
+     * this sort path, unsortedCompactSection is triggered when defaultCompactFiles is non-empty,
+     * regardless of the manifest count. This is because files in defaultCompactFiles either:
      *
      * <ul>
      *   <li>Are small files needing consolidation
@@ -1000,21 +1074,23 @@ public class ManifestFileSorter {
                         sortNewFiles,
                         ctx,
                         manifestFile,
-                        manifestReadParallelism);
+                        manifestReadParallelism,
+                        false);
                 candidates.clear();
                 candidatesSize = 0;
             }
         }
         // Flush tail only if delete entries exist or file count >= minCount.
         if (!candidates.isEmpty()) {
-            if (!ctx.deleteEntries.isEmpty() || candidates.size() >= suggestedMinMetaCount) {
+            if (!ctx.deletes.isEmpty() || candidates.size() >= suggestedMinMetaCount) {
                 rewriteSection(
                         candidates,
                         output,
                         sortNewFiles,
                         ctx,
                         manifestFile,
-                        manifestReadParallelism);
+                        manifestReadParallelism,
+                        false);
             } else {
                 output.addAllUnchanged(candidates);
             }
@@ -1033,10 +1109,13 @@ public class ManifestFileSorter {
             List<ManifestFileMeta> sortNewFiles,
             CompactionContext ctx,
             ManifestFile manifestFile,
-            @Nullable Integer manifestReadParallelism)
+            @Nullable Integer manifestReadParallelism,
+            boolean allowFullRewrite)
             throws Exception {
         // Skip rewrite for single file not in delete-range.
-        if (section.size() == 1 && !ctx.compactWithoutSort.getOrDefault(section.get(0), false)) {
+        if (section.size() == 1
+                && !(allowFullRewrite && ctx.fullSort)
+                && !ctx.defaultCompactFiles.getOrDefault(section.get(0), false)) {
             output.addUnchanged(section.get(0));
             return;
         }
@@ -1062,24 +1141,39 @@ public class ManifestFileSorter {
             ManifestFile manifestFile,
             @Nullable Integer manifestReadParallelism)
             throws Exception {
-        List<ManifestFileMeta> sorted =
-                ManifestEntryExternalSort.sortAndWriteFullEntries(
-                        section,
-                        ctx.sortKey,
-                        ctx.externalSortConfig,
-                        manifestFile,
-                        sortNewFiles,
-                        ctx.deleteEntries,
-                        manifestReadParallelism);
+        List<ManifestFileMeta> sorted = null;
+        if (ctx.runMergeOptimizeEnabled) {
+            sorted =
+                    ManifestEntryRunMerge.sortAndWriteFullEntries(
+                            section,
+                            (RowIdSortKey) ctx.sortKey,
+                            ctx.partitionType,
+                            manifestFile,
+                            sortNewFiles,
+                            ctx.deletes,
+                            ctx.externalSortConfig.maxNumFileHandles,
+                            manifestReadParallelism);
+        }
+        if (sorted == null) {
+            sorted =
+                    ManifestEntryExternalSort.sortAndWriteFullEntries(
+                            section,
+                            ctx.sortKey,
+                            ctx.externalSortConfig,
+                            manifestFile,
+                            sortNewFiles,
+                            ctx.deletes,
+                            manifestReadParallelism);
+        }
         if (!sorted.isEmpty()) {
             output.addSortedFiles(sorted);
         }
     }
 
     /**
-     * Minor compaction path: collect DELETE entries in memory while external-sorting all entries,
-     * then write surviving ADD entries from the sorted stream and remaining DELETE entries from
-     * memory.
+     * Minor compaction path: collect DELETE identities, merge the existing sorted runs, and write
+     * surviving ADD entries and unmatched DELETE entries separately. Falls back to external sort
+     * when the input is not suitable for run merge.
      */
     private static void rewriteMinor(
             List<ManifestFileMeta> section,
@@ -1089,14 +1183,28 @@ public class ManifestFileSorter {
             ManifestFile manifestFile,
             @Nullable Integer manifestReadParallelism)
             throws Exception {
-        Pair<List<ManifestFileMeta>, List<ManifestFileMeta>> sorted =
-                ManifestEntryExternalSort.sortAndWriteMinorEntries(
-                        section,
-                        ctx.sortKey,
-                        ctx.externalSortConfig,
-                        manifestFile,
-                        sortNewFiles,
-                        manifestReadParallelism);
+        Pair<List<ManifestFileMeta>, List<ManifestFileMeta>> sorted = null;
+        if (ctx.runMergeOptimizeEnabled) {
+            sorted =
+                    ManifestEntryRunMerge.sortAndWriteMinorEntries(
+                            section,
+                            (RowIdSortKey) ctx.sortKey,
+                            ctx.partitionType,
+                            manifestFile,
+                            sortNewFiles,
+                            ctx.externalSortConfig.maxNumFileHandles,
+                            manifestReadParallelism);
+        }
+        if (sorted == null) {
+            sorted =
+                    ManifestEntryExternalSort.sortAndWriteMinorEntries(
+                            section,
+                            ctx.sortKey,
+                            ctx.externalSortConfig,
+                            manifestFile,
+                            sortNewFiles,
+                            manifestReadParallelism);
+        }
 
         if (!sorted.getLeft().isEmpty()) {
             output.addSortedFiles(sorted.getLeft());
@@ -1116,12 +1224,14 @@ public class ManifestFileSorter {
         return true;
     }
 
-    private static ManifestSortKey createSortKey(
+    static ManifestSortKey createSortKey(
             boolean dataEvolutionEnabled,
             List<ManifestFileMeta> input,
             String sortPartitionField,
-            RowType partitionType) {
-        if (dataEvolutionEnabled && ManifestFileMeta.allContainsRowId(input)) {
+            RowType partitionType,
+            boolean bucketed) {
+        boolean rowIdSort = dataEvolutionEnabled && ManifestFileMeta.allContainsRowId(input);
+        if (rowIdSort) {
             // RowID sorting uses the configured partition field as the primary key when specified,
             // otherwise it uses the full partition row to preserve partition locality. It then
             // orders files by RowID.
@@ -1132,23 +1242,33 @@ public class ManifestFileSorter {
             return new RowIdSortKey(partitionComparator, partitionType, partitionSortFields);
         }
 
-        if (partitionType.getFieldCount() == 0) {
+        int sortFieldIndex = -1;
+        RecordComparator fieldComparator = null;
+        if (partitionType.getFieldCount() > 0) {
+            String sortField = resolveSortField(sortPartitionField, partitionType);
+            sortFieldIndex = partitionType.getFieldNames().indexOf(sortField);
+            if (sortFieldIndex < 0) {
+                throw new IllegalArgumentException(
+                        String.format(
+                                "Cannot resolve sort field '%s' for manifest sort rewrite.",
+                                sortField));
+            }
+            fieldComparator =
+                    CodeGenUtils.newRecordComparator(
+                            partitionType.getFieldTypes(), new int[] {sortFieldIndex});
+        }
+
+        if (bucketed) {
+            boolean compareManifestBuckets =
+                    input.stream()
+                            .allMatch(meta -> meta.minBucket() != null && meta.maxBucket() != null);
+            return new BucketSortKey(
+                    fieldComparator, partitionType, sortFieldIndex, compareManifestBuckets);
+        }
+        if (fieldComparator == null) {
             throw new IllegalArgumentException(
                     "Cannot resolve sort key for manifest sort rewrite.");
         }
-
-        String sortField = resolveSortField(sortPartitionField, partitionType);
-        int sortFieldIndex = partitionType.getFieldNames().indexOf(sortField);
-        if (sortFieldIndex < 0) {
-            throw new IllegalArgumentException(
-                    String.format(
-                            "Cannot resolve sort field '%s' for manifest sort rewrite.",
-                            sortField));
-        }
-
-        RecordComparator fieldComparator =
-                CodeGenUtils.newRecordComparator(
-                        partitionType.getFieldTypes(), new int[] {sortFieldIndex});
         return new PartitionSortKey(fieldComparator, partitionType, sortFieldIndex);
     }
 
@@ -1271,7 +1391,114 @@ public class ManifestFileSorter {
         }
     }
 
-    private static class RowIdSortKey implements ManifestSortKey {
+    private static class BucketSortKey implements ManifestSortKey {
+
+        @Nullable private final PartitionSortKey partitionSortKey;
+        @Nullable private final InternalRow.FieldGetter sortFieldGetter;
+        private final RowType externalSortRowType;
+        private final int[] externalSortKeyFields;
+        private final int sortFieldNum;
+        private final boolean compareManifestBuckets;
+
+        private BucketSortKey(
+                @Nullable RecordComparator fieldComparator,
+                RowType partitionType,
+                int sortFieldIndex,
+                boolean compareManifestBuckets) {
+            this.compareManifestBuckets = compareManifestBuckets;
+            List<DataType> fieldTypes = new ArrayList<>();
+            fieldTypes.add(DataTypes.INT());
+            if (fieldComparator == null) {
+                this.partitionSortKey = null;
+                this.sortFieldGetter = null;
+            } else {
+                this.partitionSortKey =
+                        new PartitionSortKey(fieldComparator, partitionType, sortFieldIndex);
+                DataType sortFieldType = partitionType.getTypeAt(sortFieldIndex);
+                this.sortFieldGetter = InternalRow.createFieldGetter(sortFieldType, sortFieldIndex);
+                fieldTypes.add(sortFieldType);
+            }
+            Collections.addAll(
+                    fieldTypes,
+                    DataTypes.TINYINT(),
+                    DataTypes.STRING(),
+                    ManifestEntry.MANIFEST_ROW_TYPE);
+            this.sortFieldNum = fieldTypes.size() - 1;
+            this.externalSortRowType = DataTypes.ROW(fieldTypes.toArray(new DataType[0]));
+            this.externalSortKeyFields = createSequentialFields(sortFieldNum);
+        }
+
+        @Override
+        public int compareMin(ManifestFileMeta a, ManifestFileMeta b) {
+            if (compareManifestBuckets) {
+                int bucketComparison = Integer.compare(a.minBucket(), b.minBucket());
+                if (bucketComparison != 0) {
+                    return bucketComparison;
+                }
+            }
+            return partitionSortKey == null ? 0 : partitionSortKey.compareMin(a, b);
+        }
+
+        @Override
+        public int compareMax(ManifestFileMeta a, ManifestFileMeta b) {
+            if (compareManifestBuckets) {
+                int bucketComparison = Integer.compare(a.maxBucket(), b.maxBucket());
+                if (bucketComparison != 0) {
+                    return bucketComparison;
+                }
+            }
+            return partitionSortKey == null ? 0 : partitionSortKey.compareMax(a, b);
+        }
+
+        @Override
+        public boolean isAfterMax(ManifestFileMeta file, ManifestFileMeta maxFile) {
+            if (compareManifestBuckets) {
+                int bucketComparison = Integer.compare(file.minBucket(), maxFile.maxBucket());
+                if (bucketComparison != 0) {
+                    return bucketComparison > 0;
+                }
+            }
+            // Without partition fields, equal bucket boundaries can share a run. Missing bucket
+            // statistics must conservatively be treated as overlapping ranges.
+            return partitionSortKey == null
+                    ? compareManifestBuckets
+                    : partitionSortKey.isAfterMax(file, maxFile);
+        }
+
+        @Override
+        public RowType externalSortRowType() {
+            return externalSortRowType;
+        }
+
+        @Override
+        public int[] externalSortKeyFields() {
+            return externalSortKeyFields;
+        }
+
+        @Override
+        public void replaceExternalSortRow(
+                GenericRow row, ManifestEntry entry, InternalRow binaryManifestRow) {
+            row.setField(0, entry.bucket());
+            int pos = 1;
+            if (sortFieldGetter != null) {
+                row.setField(pos++, sortFieldGetter.getFieldOrNull(entry.partition()));
+            }
+            row.setField(pos++, entry.kind().toByteValue());
+            row.setField(
+                    pos++,
+                    entry instanceof ProjectedManifestEntry
+                            ? ((ProjectedManifestEntry) entry).file().fileNameBinary()
+                            : BinaryString.fromString(entry.file().fileName()));
+            row.setField(pos, binaryManifestRow);
+        }
+
+        @Override
+        public InternalRow binaryManifestRow(BinaryRow row) {
+            return row.getRow(sortFieldNum, ManifestEntry.MANIFEST_ROW_TYPE.getFieldCount());
+        }
+    }
+
+    static class RowIdSortKey implements ManifestSortKey {
 
         @Nullable private final RecordComparator partitionComparator;
         private final InternalRow.FieldGetter[] partitionFieldGetters;
@@ -1286,21 +1513,8 @@ public class ManifestFileSorter {
             this.partitionComparator = partitionComparator;
             this.partitionFieldGetters =
                     createPartitionFieldGetters(partitionType, partitionSortFields);
-
-            List<DataType> fieldTypes = new ArrayList<>();
-            for (int partitionSortField : partitionSortFields) {
-                fieldTypes.add(partitionType.getTypeAt(partitionSortField));
-            }
-            // ADD must precede DELETE for the same partition. Minor compaction streams the sorted
-            // rows once and uses this ordering to eliminate a matching pair without retaining all
-            // ADD identifiers.
-            fieldTypes.add(DataTypes.TINYINT());
-            fieldTypes.add(DataTypes.BIGINT());
-            fieldTypes.add(DataTypes.BIGINT());
-            fieldTypes.add(DataTypes.BIGINT());
-            fieldTypes.add(DataTypes.STRING());
-            fieldTypes.add(ManifestEntry.MANIFEST_ROW_TYPE);
-            this.externalSortRowType = DataTypes.ROW(fieldTypes.toArray(new DataType[0]));
+            this.externalSortRowType =
+                    createRowIdExternalSortRowType(partitionType, partitionSortFields);
             this.sortFieldNum = externalSortRowType.getFieldCount() - 1;
             this.externalSortKeyFields = createSequentialFields(sortFieldNum);
         }
@@ -1334,7 +1548,7 @@ public class ManifestFileSorter {
                     return c > 0;
                 }
             }
-            return Long.compare(nonNullMinRowId(file), nonNullMaxRowId(maxFile)) > 0;
+            return nonNullMinRowId(file) > nonNullMaxRowId(maxFile);
         }
 
         @Override
@@ -1369,6 +1583,10 @@ public class ManifestFileSorter {
         @Override
         public InternalRow binaryManifestRow(BinaryRow row) {
             return row.getRow(sortFieldNum, ManifestEntry.MANIFEST_ROW_TYPE.getFieldCount());
+        }
+
+        int comparePartitions(BinaryRow left, BinaryRow right) {
+            return partitionComparator == null ? 0 : partitionComparator.compare(left, right);
         }
 
         private int comparePartitionMin(ManifestFileMeta a, ManifestFileMeta b) {
@@ -1408,6 +1626,26 @@ public class ManifestFileSorter {
         private static long rowIdRangeEnd(ManifestEntry entry) {
             return entry.file().nonNullFirstRowId() + entry.file().rowCount() - 1;
         }
+    }
+
+    private static RowType createRowIdExternalSortRowType(
+            RowType partitionType, int[] partitionSortFields) {
+        List<DataType> fieldTypes = new ArrayList<>(partitionSortFields.length + 6);
+        for (int partitionSortField : partitionSortFields) {
+            fieldTypes.add(partitionType.getTypeAt(partitionSortField));
+        }
+        // ADD must precede DELETE for the same partition. Minor compaction streams the sorted rows
+        // once and uses this ordering to eliminate a matching pair without retaining all ADD
+        // identifiers.
+        Collections.addAll(
+                fieldTypes,
+                DataTypes.TINYINT(),
+                DataTypes.BIGINT(),
+                DataTypes.BIGINT(),
+                DataTypes.BIGINT(),
+                DataTypes.STRING(),
+                ManifestEntry.MANIFEST_ROW_TYPE);
+        return DataTypes.ROW(fieldTypes.toArray(new DataType[0]));
     }
 
     private static int[] createSequentialFields(int fieldCount) {
@@ -1528,12 +1766,12 @@ public class ManifestFileSorter {
     static class Section {
         final List<ManifestFileMeta> files;
         final long totalSize;
-        final boolean hasUnsortedCompactMeta;
+        final boolean hasDefaultCompactFile;
 
-        Section(List<ManifestFileMeta> files, long totalSize, boolean hasUnsortedCompactMeta) {
+        Section(List<ManifestFileMeta> files, long totalSize, boolean hasDefaultCompactFile) {
             this.files = files;
             this.totalSize = totalSize;
-            this.hasUnsortedCompactMeta = hasUnsortedCompactMeta;
+            this.hasDefaultCompactFile = hasDefaultCompactFile;
         }
 
         /** Create a merged section from two sections. */
@@ -1543,7 +1781,7 @@ public class ManifestFileSorter {
             return new Section(
                     merged,
                     a.totalSize + b.totalSize,
-                    a.hasUnsortedCompactMeta || b.hasUnsortedCompactMeta);
+                    a.hasDefaultCompactFile || b.hasDefaultCompactFile);
         }
     }
 }

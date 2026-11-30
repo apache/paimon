@@ -21,6 +21,7 @@ Module to write a Paimon table from a Ray Dataset, by using the Ray Datasink API
 
 import logging
 import traceback
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
 
 from ray.data.datasource.datasink import Datasink
@@ -30,6 +31,8 @@ from ray.data.block import BlockAccessor, Block
 from ray.data._internal.execution.interfaces import TaskContext
 import pyarrow as pa
 
+from pypaimon.write.commit_callback import CommitCallback
+
 if TYPE_CHECKING:
     from pypaimon.table.table import Table
     from pypaimon.write.write_builder import WriteBuilder
@@ -38,16 +41,43 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _cast_binary_to_table_schema(table: pa.Table, target_schema: pa.Schema) -> pa.Table:
-    """Cast binary to large_binary for BLOB fields.
+@dataclass(frozen=True)
+class PaimonWriteResult:
+    """Metadata reported by the exact coordinator commit."""
 
-    When map_batches returns Python dicts, PyArrow infers bytes as binary,
-    losing the original large_binary (BLOB) type. Cast back before writing.
+    row_count: int
+    snapshot_id: int
+
+
+class _SnapshotIdRecorder(CommitCallback):
+
+    def __init__(self):
+        self.snapshot_id = None
+
+    def call(self, context):
+        self.snapshot_id = context.snapshot.id
+
+
+class _TaskCommitMessages(list):
+    """Commit messages plus the logical rows written by one Ray task."""
+
+    def __init__(self, messages=(), row_count=0):
+        super().__init__(messages)
+        self.row_count = row_count
+
+
+def _cast_binary_to_table_schema(table: pa.Table, target_schema: pa.Schema) -> pa.Table:
+    """Restore binary layouts using the table's BYTES/BLOB contract.
+
+    Python dict inference loses BLOB's large_binary layout, while Ray block
+    promotion may widen BYTES. Neither transformation changes the table type.
     """
     cast_indices = []
     for i, field in enumerate(table.schema):
         target_field = target_schema.field(field.name) if field.name in target_schema.names else None
-        if target_field and pa.types.is_binary(field.type) and pa.types.is_large_binary(target_field.type):
+        if (target_field and field.type != target_field.type
+                and all(pa.types.is_binary(t) or pa.types.is_large_binary(t)
+                        for t in (field.type, target_field.type))):
             cast_indices.append(i)
 
     if not cast_indices:
@@ -55,10 +85,11 @@ def _cast_binary_to_table_schema(table: pa.Table, target_schema: pa.Schema) -> p
 
     columns = table.columns
     for i in cast_indices:
-        columns[i] = columns[i].cast(pa.large_binary())
+        columns[i] = columns[i].cast(target_schema.field(table.schema[i].name).type, safe=True)
     fields = [target_schema.field(f.name) if i in cast_indices else f
               for i, f in enumerate(table.schema)]
-    return pa.table(columns, schema=pa.schema(fields))
+    return pa.table(columns, schema=pa.schema(fields, metadata=table.schema.metadata))
+
 
 # Python 3.8 / Ray 2.10: Datasink is not subscriptable at runtime
 try:
@@ -82,7 +113,7 @@ class PaimonDatasink(_DatasinkBase):
         self._postpone_bucket_plan = postpone_bucket_plan
         self._table_name = table.identifier.get_full_name()
         self._writer_builder: Optional["WriteBuilder"] = None
-        self._pending_commit_messages: List["CommitMessage"] = []
+        self.commit_result: Optional[PaimonWriteResult] = None
 
     def _is_overwrite(self) -> bool:
         return self.overwrite or self.static_partition is not None
@@ -116,6 +147,7 @@ class PaimonDatasink(_DatasinkBase):
         ctx: TaskContext,
     ) -> List["CommitMessage"]:
         commit_messages_list: List["CommitMessage"] = []
+        row_count = 0
         table_write = None
 
         try:
@@ -140,6 +172,7 @@ class PaimonDatasink(_DatasinkBase):
 
                 if block_arrow.num_rows == 0:
                     continue
+                row_count += block_arrow.num_rows
 
                 block_arrow = _cast_binary_to_table_schema(block_arrow, target_pa_schema)
 
@@ -150,7 +183,7 @@ class PaimonDatasink(_DatasinkBase):
 
             table_write.close()
             table_write = None
-            return commit_messages_list
+            return _TaskCommitMessages(commit_messages_list, row_count)
         except Exception:
             if table_write is not None:
                 try:
@@ -160,6 +193,10 @@ class PaimonDatasink(_DatasinkBase):
                         f"Error aborting worker-side table_write: {abort_error}",
                         exc_info=abort_error
                     )
+            # prepare_commit has handed these files off, but a failed close
+            # prevents this worker from returning them to the coordinator.
+            # Never delete files from CommitMessage on failure.
+            # A commit can succeed even when its response raises an exception.
             raise
 
     @staticmethod
@@ -174,6 +211,15 @@ class PaimonDatasink(_DatasinkBase):
             f"Unexpected write_result type {type(write_result).__name__}: "
             "expected object with .write_returns or list of commit message "
             "lists. Refusing to proceed to avoid silent data loss."
+        )
+
+    @staticmethod
+    def _extract_row_count(write_result: Any, write_returns) -> int:
+        if hasattr(write_result, "num_rows"):
+            return int(write_result.num_rows)
+        return sum(
+            int(getattr(messages, "row_count", 0))
+            for messages in write_returns
         )
 
     def on_write_complete(
@@ -192,11 +238,8 @@ class PaimonDatasink(_DatasinkBase):
                 msg for msg in all_commit_messages if not msg.is_empty()
             ]
 
-            self._pending_commit_messages = non_empty_messages
-
             if not non_empty_messages and not self._is_overwrite():
                 logger.info("No data to commit (all commit messages are empty)")
-                self._pending_commit_messages = []
                 return
 
             # Ray does not call on_write_start when the input has no blocks.
@@ -209,9 +252,15 @@ class PaimonDatasink(_DatasinkBase):
             )
 
             table_commit = self._writer_builder.new_commit()
+            recorder = _SnapshotIdRecorder()
+            table_commit.add_commit_callback(recorder)
             table_commit.commit(non_empty_messages)
-
-            self._pending_commit_messages = []
+            if recorder.snapshot_id is not None:
+                self.commit_result = PaimonWriteResult(
+                    row_count=self._extract_row_count(
+                        write_result, write_returns),
+                    snapshot_id=recorder.snapshot_id,
+                )
 
             logger.info(f"Successfully committed write job for table {self._table_name}")
         except Exception as e:
@@ -219,8 +268,6 @@ class PaimonDatasink(_DatasinkBase):
                 f"Error committing write job for table {self._table_name}: {e}",
                 exc_info=e
             )
-            if table_commit is not None:
-                self._pending_commit_messages = []
             raise
         finally:
             if table_commit is not None:
@@ -232,35 +279,13 @@ class PaimonDatasink(_DatasinkBase):
                         exc_info=e
                     )
 
-    def add_pending_commit_messages(self, commit_messages) -> None:
-        self._pending_commit_messages.extend(
-            message for message in commit_messages if not message.is_empty()
-        )
-
     def on_write_failed(self, error: Exception) -> None:
         logger.error(
             f"Write job failed for table {self._table_name}. Error: {error}",
             exc_info=error
         )
-        
-        if self._pending_commit_messages:
-            try:
-                table_commit = self._writer_builder.new_commit()
-                try:
-                    table_commit.abort(self._pending_commit_messages)
-                    logger.info(
-                        f"Aborted {len(self._pending_commit_messages)} commit messages "
-                        f"for table {self._table_name} in on_write_failed()"
-                    )
-                finally:
-                    table_commit.close()
-            except Exception as abort_error:
-                logger.error(
-                    f"Error aborting commit messages in on_write_failed(): {abort_error}",
-                    exc_info=abort_error
-                )
-            finally:
-                self._pending_commit_messages = []
+        # Do not abort files returned by completed write tasks. Ray or an outer
+        # scheduler may replay those commit messages in another attempt.
 
 
 def write_paimon_dataset(
@@ -273,7 +298,7 @@ def write_paimon_dataset(
     ray_remote_args: Optional[Dict[str, Any]] = None,
     hash_fixed_precluster: str = "auto",
     postpone_bucket_planner=None,
-) -> None:
+) -> Optional[PaimonWriteResult]:
     """Write a Ray Dataset through the safe path for the table's bucket mode."""
     from pypaimon.ray.shuffle import (
         HASH_FIXED_PRECLUSTER_MAP_GROUPS,
@@ -301,17 +326,14 @@ def write_paimon_dataset(
             )
         )
     ):
-        from pypaimon.write.postpone_bucket import (
-            PostponeBucketPlanner,
-        )
-        from pypaimon.write.row_key_extractor import (
-            PostponeFixedBucketRowKeyExtractor,
-        )
+        from pypaimon.write.backend_dispatch import create_input_router, create_postpone_bucket_planner
 
         planner = (
             postpone_bucket_planner
             if postpone_bucket_planner is not None
-            else PostponeBucketPlanner(table)
+            else create_postpone_bucket_planner(
+                table, known_num_buckets={}
+                if overwrite or static_partition is not None else None)
         )
         plan = planner.current_plan()
         if table.partition_keys or not plan.contains(()):
@@ -320,28 +342,24 @@ def write_paimon_dataset(
             )
             plan = planner.plan(
                 partition_stats,
-                include_postpone_rows=not (
-                    overwrite or static_partition is not None
-                ),
             )
-        _write_postpone_primary_key_blocks(
+        return _write_primary_key_groups(
             dataset,
             table,
             overwrite=overwrite,
             static_partition=static_partition,
             concurrency=concurrency,
             ray_remote_args=ray_remote_args,
-            bucket_extractor=PostponeFixedBucketRowKeyExtractor(table, plan),
+            bucket_router=create_input_router(table, plan),
             postpone_bucket_plan=plan,
         )
-        return
 
     if (
         hash_fixed_precluster == HASH_FIXED_PRECLUSTER_MAP_GROUPS
         and table.bucket_mode() == BucketMode.HASH_FIXED
         and getattr(table, "is_primary_key_table", False)
     ):
-        _write_primary_key_groups(
+        return _write_primary_key_groups(
             dataset,
             table,
             overwrite=overwrite,
@@ -349,95 +367,19 @@ def write_paimon_dataset(
             concurrency=concurrency,
             ray_remote_args=ray_remote_args,
         )
-        return
 
     dataset = maybe_apply_repartition(dataset, table, hash_fixed_precluster)
-    dataset.write_datasink(
-        PaimonDatasink(
-            table,
-            overwrite=overwrite,
-            static_partition=static_partition,
-        ),
-        concurrency=concurrency,
-        ray_remote_args=ray_remote_args,
-    )
-
-
-def _write_postpone_primary_key_blocks(
-    dataset,
-    table,
-    *,
-    overwrite: bool,
-    static_partition: Optional[Dict[str, Any]],
-    concurrency: Optional[int],
-    ray_remote_args: Optional[Dict[str, Any]],
-    bucket_extractor,
-    postpone_bucket_plan,
-) -> None:
-    import pickle
-
-    from pypaimon.ray.shuffle import (
-        _coerce_large_string_types,
-        _sort_by_partition_bucket_primary_key,
-    )
-
-    sorted_dataset, routing_columns = (
-        _sort_by_partition_bucket_primary_key(
-            dataset, table, bucket_extractor
-        )
-    )
-    message_col = "__paimon_commit_messages__"
-    error_col = "__paimon_write_error__"
-    captured_table = table
-
-    def _write_block(batch: pa.Table) -> pa.Table:
-        if batch.num_rows == 0:
-            return pa.table({
-                message_col: pa.array([], type=pa.binary()),
-                error_col: pa.array([], type=pa.string()),
-            })
-
-        rows = _coerce_large_string_types(
-            batch.drop_columns(routing_columns)
-        )
-        worker_sink = PaimonDatasink(
-            captured_table,
-            overwrite=overwrite,
-            static_partition=static_partition,
-            postpone_bucket_plan=postpone_bucket_plan,
-        )
-        try:
-            commit_messages = worker_sink.write([rows], None)
-            error = None
-        except Exception:
-            commit_messages = []
-            error = traceback.format_exc()
-        return pa.table({
-            message_col: pa.array(
-                [pickle.dumps(commit_messages)], type=pa.binary()
-            ),
-            error_col: pa.array([error], type=pa.string()),
-        })
-
-    map_kwargs = _ray_map_kwargs(
-        sorted_dataset.map_batches,
-        concurrency,
-        ray_remote_args,
-        batch_size=None,
-        batch_format="pyarrow",
-        zero_copy_batch=True,
-    )
-
-    results = sorted_dataset.map_batches(_write_block, **map_kwargs)
-    coordinator = PaimonDatasink(
+    datasink = PaimonDatasink(
         table,
         overwrite=overwrite,
         static_partition=static_partition,
     )
-    coordinator.on_write_start()
-    _consume_write_results(
-        results, coordinator, message_col, error_col
+    dataset.write_datasink(
+        datasink,
+        concurrency=concurrency,
+        ray_remote_args=ray_remote_args,
     )
+    return datasink.commit_result
 
 
 def _ray_map_kwargs(method, concurrency, ray_remote_args, **kwargs):
@@ -465,7 +407,7 @@ def _consume_write_results(
     coordinator,
     message_col,
     error_col=None,
-) -> None:
+) -> Optional[PaimonWriteResult]:
     import pickle
 
     write_returns = []
@@ -480,7 +422,6 @@ def _consume_write_results(
             for blob, error in zip(messages, batch_errors):
                 commit_messages = pickle.loads(blob)
                 write_returns.append(commit_messages)
-                coordinator.add_pending_commit_messages(commit_messages)
                 if error is not None:
                     errors.append(error)
         if errors:
@@ -490,6 +431,7 @@ def _consume_write_results(
                 )
             )
         coordinator.on_write_complete(write_returns)
+        return coordinator.commit_result
     except Exception as error:
         coordinator.on_write_failed(error)
         raise
@@ -546,18 +488,17 @@ def _write_primary_key_groups(
     static_partition: Optional[Dict[str, Any]],
     concurrency: Optional[int],
     ray_remote_args: Optional[Dict[str, Any]],
-    bucket_extractor=None,
+    bucket_router=None,
     postpone_bucket_plan=None,
-) -> None:
+) -> Optional[PaimonWriteResult]:
     import pickle
 
     from pypaimon.ray.shuffle import (
-        _coerce_large_string_types,
         _group_by_partition_bucket,
     )
 
     grouped, bucket_col = _group_by_partition_bucket(
-        dataset, table, extractor=bucket_extractor
+        dataset, table, router=bucket_router
     )
     message_col = "__paimon_commit_messages__"
     error_col = "__paimon_write_error__"
@@ -572,9 +513,7 @@ def _write_primary_key_groups(
                 error_col: pa.array([], type=pa.string()),
             })
 
-        rows = _coerce_large_string_types(
-            group.drop_columns([bucket_col])
-        )
+        rows = group.drop_columns([bucket_col])
         worker_sink = PaimonDatasink(
             captured_table,
             overwrite=overwrite,
@@ -608,6 +547,6 @@ def _write_primary_key_groups(
         static_partition=static_partition,
     )
     coordinator.on_write_start()
-    _consume_write_results(
+    return _consume_write_results(
         messages, coordinator, message_col, error_col
     )

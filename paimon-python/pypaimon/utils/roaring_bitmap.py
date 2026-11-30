@@ -54,6 +54,10 @@ class RoaringBitmap64:
         """Return the number of elements in the bitmap."""
         return len(self._data)
 
+    def max(self) -> int:
+        """Return the largest value in a non-empty bitmap."""
+        return self._data.max()
+
     def __iter__(self) -> Iterator[int]:
         """Iterate over all values in the bitmap in sorted order."""
         return iter(self._data)
@@ -127,6 +131,10 @@ class RoaringBitmap64:
         """Remove all values contained in ``other`` from this bitmap, in place."""
         self._data -= other._data
 
+    def or_inplace(self, other: 'RoaringBitmap64') -> None:
+        """Add all values from another bitmap in place."""
+        self._data |= other._data
+
     def serialize(self) -> bytes:
         """Serialize the bitmap to bytes."""
         return self._data.serialize()
@@ -185,6 +193,11 @@ class RoaringBitmap:
     def cardinality(self) -> int:
         """Return the number of elements in the bitmap."""
         return len(self._data)
+
+    def range_cardinality(self, from_: int, to: int) -> int:
+        """Return the number of elements in the inclusive range."""
+        before = self._data.rank(from_ - 1) if from_ > 0 else 0
+        return self._data.rank(to) - before
 
     def __iter__(self) -> Iterator[int]:
         """Iterate over all values in the bitmap in sorted order."""

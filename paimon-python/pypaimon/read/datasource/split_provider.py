@@ -26,7 +26,7 @@ bridge (which already has a fully resolved ``TableRead``).
 """
 
 from abc import ABC, abstractmethod
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 
 from pypaimon.read.split import Split
 
@@ -67,15 +67,12 @@ class SplitProvider(ABC):
         """
         return None
 
-    def nested_name_paths(self) -> Optional[List[List[str]]]:
-        """Parallel name paths for a nested-leaf projection, or ``None``.
+    def include_row_kind(self) -> bool:
+        """Whether Arrow output should include the row kind column."""
+        return False
 
-        Forwarded to the per-task ``TableRead`` so a projection like
-        ``['mv.latest_value.x']`` is read by widening to the parent struct and
-        extracting the requested leaves. Without it the worker treats the
-        flattened leaf names as missing top-level columns and reads every
-        projected leaf as NULL.
-        """
+    def output_projection(self):
+        """Final result aliases/order, separate from the canonical reader type."""
         return None
 
 
@@ -92,11 +89,12 @@ class CatalogSplitProvider(SplitProvider):
         table_identifier: str,
         catalog_options: Dict[str, str],
         predicate=None,
-        projection: Optional[List[str]] = None,
+        projection: Optional[Union[List[str], Dict[str, str]]] = None,
         limit: Optional[int] = None,
         snapshot_id: Optional[int] = None,
         tag_name: Optional[str] = None,
         dynamic_options: Optional[Dict[str, str]] = None,
+        preserve_current_schema: bool = False,
     ):
         if not table_identifier:
             raise ValueError("table_identifier is required")
@@ -132,10 +130,11 @@ class CatalogSplitProvider(SplitProvider):
         self._snapshot_id = snapshot_id
         self._tag_name = tag_name
         self._dynamic_options = dynamic_options
+        self._preserve_current_schema = preserve_current_schema
         self._table_cached = None
         self._splits_cached = None
         self._read_type_cached = None
-        self._nested_name_paths_cached = None
+        self._output_projection_cached = None
 
     def _ensure_table(self):
         if self._table_cached is None:
@@ -150,7 +149,10 @@ class CatalogSplitProvider(SplitProvider):
             if self._dynamic_options:
                 dynamic_options.update(self._dynamic_options)
             if dynamic_options:
-                table = table.copy(dynamic_options)
+                if self._preserve_current_schema:
+                    table = table.copy_without_time_travel(dynamic_options)
+                else:
+                    table = table.copy(dynamic_options)
             self._table_cached = table
         return self._table_cached
 
@@ -166,7 +168,7 @@ class CatalogSplitProvider(SplitProvider):
         if self._limit is not None:
             rb = rb.with_limit(self._limit)
         self._read_type_cached = rb.read_type()
-        self._nested_name_paths_cached = rb._nested_name_paths()
+        self._output_projection_cached = rb._output_projection
         self._splits_cached = rb.new_scan().plan().splits()
 
     @property
@@ -184,9 +186,9 @@ class CatalogSplitProvider(SplitProvider):
         self._ensure_planned()
         return self._read_type_cached
 
-    def nested_name_paths(self) -> Optional[List[List[str]]]:
+    def output_projection(self):
         self._ensure_planned()
-        return self._nested_name_paths_cached
+        return self._output_projection_cached
 
     def predicate(self):
         return self._predicate
@@ -207,13 +209,15 @@ class PreResolvedSplitProvider(SplitProvider):
     """
 
     def __init__(self, table, splits: List[Split], read_type, predicate=None,
-                 limit: Optional[int] = None, nested_name_paths=None):
+                 limit: Optional[int] = None, output_projection=None,
+                 include_row_kind: bool = False):
         self._table = table
         self._splits = splits
         self._read_type = read_type
         self._predicate = predicate
         self._limit = limit
-        self._nested_name_paths = nested_name_paths
+        self._output_projection = output_projection
+        self._include_row_kind = include_row_kind
 
     def table(self):
         return self._table
@@ -224,8 +228,11 @@ class PreResolvedSplitProvider(SplitProvider):
     def read_type(self):
         return self._read_type
 
-    def nested_name_paths(self) -> Optional[List[List[str]]]:
-        return self._nested_name_paths
+    def output_projection(self):
+        return self._output_projection
+
+    def include_row_kind(self) -> bool:
+        return self._include_row_kind
 
     def predicate(self):
         return self._predicate

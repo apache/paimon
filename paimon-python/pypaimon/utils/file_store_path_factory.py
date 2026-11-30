@@ -15,17 +15,71 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import List, Optional, Tuple
+from datetime import date, timezone
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
-from pypaimon.common.external_path_provider import ExternalPathProvider
+from pypaimon.utils.numeric_utils import java_floating_string
+from pypaimon.utils.row_to_string import cast_value_to_string, _format_timestamp, _is_unsupported
+from pypaimon.utils.path import resolve_path, to_file_io_path
+from pypaimon.schema.data_types import DataType
 from pypaimon.table.bucket_mode import BucketMode
+from pypaimon.table.row.generic_row import _is_ltz_type, _normalize_ltz, _parse_type_precision_scale
+
+if TYPE_CHECKING:
+    from pypaimon.common.external_path_provider import ExternalPathProvider
 
 
 def _is_null_or_whitespace_only(value) -> bool:
     if value is None:
         return True
     s = str(value)
-    return len(s) == 0 or s.isspace()
+    # Character.isWhitespace, as used by Java StringUtils. Python isspace also
+    # folds NBSP, NEL and other characters Java keeps in a partition name.
+    return all(char in '\t\n\v\f\r\x1c\x1d\x1e\x1f \u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006'
+               '\u2008\u2009\u200a\u2028\u2029\u205f\u3000' for char in s)
+
+
+def _decode_java_utf8(value: bytes) -> str:
+    """BinaryString.toString replaces a malformed surrogate as one sequence."""
+    value = bytes(value)
+    parts = []
+    while value:
+        try:
+            parts.append(value.decode('utf-8'))
+            break
+        except UnicodeDecodeError as error:
+            parts.append(value[:error.start].decode('utf-8'))
+            value = value[error.start:]
+            length = error.end - error.start
+            if len(value) >= 2 and value[0] == 0xed and 0xa0 <= value[1] <= 0xbf:
+                length = 3 if len(value) >= 3 and value[2] & 0xc0 == 0x80 else 2
+            parts.append('\ufffd')
+            value = value[length:]
+    return ''.join(parts)
+
+
+def _escape_partition_component(value: str) -> str:
+    # Java PartitionPathUtils.CHAR_TO_ESCAPE (spaces and Unicode stay as-is).
+    escape_chars = "\"#%'*/:=?\\{}[]^"
+    return ''.join('%{:02X}'.format(ord(char))
+                   if ord(char) < 32 or ord(char) == 127 or char in escape_chars else char
+                   for char in value)
+
+
+def canonical_data_file_path(table, partition, bucket, file_name):
+    """Locate a file in Java's escaped partition directory."""
+    bucket_path = table.path_factory().bucket_path(
+        tuple(partition), bucket, canonical_partition=True)
+    path = f"{bucket_path.rstrip('/')}/{file_name}"
+    root = resolve_path(table.path_factory().data_file_path(), '.').rstrip('/')
+    if (root.startswith('file:') and path.startswith(root + '/')
+            and '%' in path[len(root) + 1:]):
+        from pypaimon.filesystem.local_file_io import LocalFileIO
+
+        # File I/O wrappers eventually decode %2F in file URIs. Rust stores
+        # the literal escaped component, so use its physical local path.
+        return str(LocalFileIO()._to_file(root) / path[len(root) + 1:])
+    return path
 
 
 class FileStorePathFactory:
@@ -58,25 +112,28 @@ class FileStorePathFactory:
         external_path_strategy: str = "round-robin",
         external_path_weights: Optional[List[int]] = None,
         index_file_in_data_file_dir: bool = False,
-        global_index_external_path: Optional[str] = None,
+        global_index_external_paths: Optional[List[str]] = None,
+        partition_types: Optional[List[DataType]] = None,
     ):
         self._root = root.rstrip('/')
         self.partition_keys = partition_keys
+        self.partition_types = partition_types
         self.default_part_value = default_part_value
         self.format_identifier = format_identifier
         self.data_file_prefix = data_file_prefix
         self.changelog_file_prefix = changelog_file_prefix
         self.file_suffix_include_compression = file_suffix_include_compression
         self.file_compression = file_compression
+        if data_file_path_directory == '':
+            raise ValueError('data-file.path-directory must not be empty')
         self.data_file_path_directory = data_file_path_directory
         self.external_paths = external_paths or []
         self.external_path_strategy = external_path_strategy
         self.external_path_weights = external_path_weights
         self.index_file_in_data_file_dir = index_file_in_data_file_dir
         self.legacy_partition_name = legacy_partition_name
-        self.global_index_external_path = (
-            global_index_external_path.rstrip('/')
-            if global_index_external_path else None)
+        self._global_index_path_factory = IndexPathFactory(
+            self.index_path(), global_index_external_paths)
 
     def root(self) -> str:
         return self._root
@@ -87,18 +144,65 @@ class FileStorePathFactory:
     def index_path(self) -> str:
         return f"{self._root}/{self.INDEX_PATH}"
 
-    def global_index_root_path(self) -> str:
-        return self.global_index_external_path or self.index_path()
-
     def statistics_path(self) -> str:
         return f"{self._root}/{self.STATISTICS_PATH}"
 
     def data_file_path(self) -> str:
-        if self.data_file_path_directory:
-            return f"{self._root}/{self.data_file_path_directory}"
-        return self._root
+        path = resolve_path(self._root, self.data_file_path_directory)
+        return to_file_io_path(path) if self.data_file_path_directory is not None else path
 
-    def relative_bucket_path(self, partition: Tuple, bucket: int) -> str:
+    def relative_bucket_path(self, partition: Tuple, bucket: int, canonical_partition: bool = False) -> str:
+        if canonical_partition and partition:
+            partition = self._canonical_partition(partition)
+        return self._relative_bucket_path(partition, bucket, canonical_partition)
+
+    def _canonical_partition(self, partition: Tuple) -> Tuple[str, ...]:
+        values = []
+        for i, value in enumerate(partition):
+            data_type = self.partition_types[i] if self.partition_types is not None else None
+            type_name = str(data_type).split('(', 1)[0].split()[0]
+            if value is not None and type_name in ('BINARY', 'VARBINARY', 'BYTES'):
+                value = _decode_java_utf8(value)
+            if value is not None and _is_ltz_type(str(data_type).upper()):
+                # Legacy Timestamp.toString() uses UTC fields. Java's non-legacy
+                # cast uses TimeZone.getDefault(); neither includes an offset.
+                value = _normalize_ltz(value)
+                if not self.legacy_partition_name:
+                    value = value.replace(tzinfo=timezone.utc).astimezone().replace(tzinfo=None)
+            if _is_null_or_whitespace_only(value):
+                text = self.default_part_value
+            elif type_name in ('FLOAT', 'REAL', 'DOUBLE'):
+                text = java_floating_string(value, type_name != 'DOUBLE')
+            elif self.legacy_partition_name and type_name == 'DATE':
+                text = str((value - date(1970, 1, 1)).days)
+            elif self.legacy_partition_name and type_name.startswith('TIMESTAMP'):
+                text = value.isoformat(timespec='minutes')
+                nanos = getattr(value, 'nanosecond', 0)
+                if nanos:
+                    text = '{}.{:09d}'.format(
+                        value.isoformat(timespec='seconds'), value.microsecond * 1000 + nanos)
+                elif value.second or value.microsecond:
+                    text = value.isoformat(timespec='microseconds' if value.microsecond else 'seconds')
+                    if value.microsecond and value.microsecond % 1000 == 0:
+                        text = text[:-3]
+            elif type_name.startswith('TIMESTAMP'):
+                precision, _ = _parse_type_precision_scale(data_type)
+                text = _format_timestamp(value, precision)
+            elif self.legacy_partition_name and type_name.startswith('TIME'):
+                text = str(((value.hour * 60 + value.minute) * 60 + value.second) * 1000
+                           + value.microsecond // 1000)
+            elif type_name in ('BINARY', 'VARBINARY', 'BYTES'):
+                # Java uses the binary-to-string cast even in legacy mode:
+                # byte[].toString contains a fresh allocation identity.
+                text = value
+            elif data_type is not None and not _is_unsupported(data_type):
+                text = cast_value_to_string(value, data_type)
+            else:
+                text = str(value).lower() if isinstance(value, bool) else str(value)
+            values.append(text)
+        return tuple(values)
+
+    def _relative_bucket_path(self, partition: Tuple, bucket: int, canonical_partition: bool) -> str:
         bucket_name = str(bucket)
         if bucket == BucketMode.POSTPONE_BUCKET.value:
             bucket_name = "postpone"
@@ -113,28 +217,38 @@ class FileStorePathFactory:
                 if _is_null_or_whitespace_only(val):
                     val = self.default_part_value
                 else:
-                    val = str(val)
+                    val = str(val).lower() if canonical_partition and isinstance(val, bool) else str(val)
+                if canonical_partition:
+                    field_name = _escape_partition_component(field_name)
+                    val = _escape_partition_component(val)
                 partition_parts.append(f"{field_name}={val}")
             if partition_parts:
                 relative_parts = partition_parts + relative_parts
 
         # Add data file path directory if specified
+        relative = "/".join(relative_parts)
+        # Legacy Python timestamp partitions contain literal colons. Prefix a
+        # relative path so URI resolution cannot mistake the first field for a scheme.
+        if ':' in relative.split('/', 1)[0]:
+            relative = './' + relative
         if self.data_file_path_directory:
-            relative_parts = [self.data_file_path_directory] + relative_parts
+            return resolve_path(self.data_file_path_directory, relative)
+        return relative
 
-        return "/".join(relative_parts)
-
-    def bucket_path(self, partition: Tuple, bucket: int) -> str:
-        relative_path = self.relative_bucket_path(partition, bucket)
-        return f"{self._root}/{relative_path}"
+    def bucket_path(self, partition: Tuple, bucket: int, canonical_partition: bool = False) -> str:
+        relative_path = self.relative_bucket_path(partition, bucket, canonical_partition)
+        path = resolve_path(self._root, relative_path)
+        return to_file_io_path(path) if self.data_file_path_directory is not None else path
 
     def create_external_path_provider(
-        self, partition: Tuple, bucket: int
-    ) -> Optional[ExternalPathProvider]:
+        self, partition: Tuple, bucket: int, canonical_partition: bool = False
+    ) -> Optional['ExternalPathProvider']:
         if not self.external_paths:
             return None
 
-        relative_bucket_path = self.relative_bucket_path(partition, bucket)
+        from pypaimon.common.external_path_provider import ExternalPathProvider
+
+        relative_bucket_path = self.relative_bucket_path(partition, bucket, canonical_partition)
         return ExternalPathProvider.create(
             self.external_path_strategy,
             self.external_paths,
@@ -143,11 +257,28 @@ class FileStorePathFactory:
         )
 
     def global_index_path_factory(self) -> 'IndexPathFactory':
-        return IndexPathFactory(
-            self.index_path(),
-            self.global_index_root_path(),
-            self.global_index_external_path is not None,
-        )
+        return self._global_index_path_factory
+
+    def new_bucket_index_path(self, partition: Tuple, bucket: int, file_name: str) -> Tuple[str, bool]:
+        """Return a new bucket index's path and whether to persist its external location."""
+        if self.index_file_in_data_file_dir:
+            external = self.create_external_path_provider(partition, bucket, canonical_partition=True)
+            if external is not None:
+                return external.get_next_external_data_path(file_name), True
+            path = f"{self.bucket_path(partition, bucket, canonical_partition=True)}/{file_name}"
+            # Java IndexInDataFileDirPathFactory marks a path external only
+            # when a configured ExternalPathProvider selected it.
+            return to_file_io_path(path), False
+        factory = self.global_index_path_factory()
+        return factory.new_path_from_name(file_name), factory.is_external_path()
+
+    def bucket_index_path(self, partition: Tuple, bucket: int, index_file) -> str:
+        """Resolve a bucket index using Java partition paths and explicit locations."""
+        if index_file.external_path:
+            return to_file_io_path(index_file.external_path)
+        if not self.index_file_in_data_file_dir:
+            return f"{self.index_path()}/{index_file.file_name}"
+        return to_file_io_path(f"{self.bucket_path(partition, bucket, True)}/{index_file.file_name}")
 
 
 class IndexPathFactory:
@@ -155,33 +286,42 @@ class IndexPathFactory:
     def __init__(
         self,
         index_path: str,
-        global_index_root_path: Optional[str] = None,
-        external_path: bool = False,
+        external_paths: Optional[List[str]] = None,
     ):
+        from pypaimon.common.external_path_provider import RoundRobinExternalPathProvider
+
         self._index_path = index_path
-        self._global_index_root_path = global_index_root_path or index_path
-        self._external_path = external_path
+        self._external_paths = [path.rstrip('/') for path in external_paths or []]
+        self._provider = (RoundRobinExternalPathProvider(self._external_paths)
+                          if len(self._external_paths) > 1 else None)
         self._file_count = 0
 
     def index_path(self) -> str:
-        """Return the table index path used as a read fallback."""
+        """Return the default table index directory."""
         return self._index_path
 
     def global_index_root_path(self) -> str:
-        """Return the root path for newly written global index files."""
-        return self._global_index_root_path
+        """Return the default root for the single-directory layout."""
+        return self._external_paths[0] if self._external_paths else self._index_path
+
+    def new_root_path(self) -> str:
+        """Allocate the directory for one new index file."""
+        return self._provider.next_root() if self._provider else self.global_index_root_path()
+
+    def new_path_from_name(self, file_name: str) -> str:
+        return f"{self.new_root_path()}/{file_name}"
 
     def to_path(self, file_name: str) -> str:
-        """Convert a file name to a full path."""
-        return f"{self._global_index_root_path}/{file_name}"
+        """Resolve an existing file whose metadata has no external path."""
+        return f"{self._index_path}/{file_name}"
 
     def new_path(self, prefix: str = "index-") -> str:
         """Create a new unique index file path."""
         import uuid
         unique_id = str(uuid.uuid4())
         self._file_count += 1
-        return self.to_path(f"{prefix}{unique_id}-{self._file_count}")
+        return self.new_path_from_name(f"{prefix}{unique_id}-{self._file_count}")
 
     def is_external_path(self) -> bool:
         """Return whether this is an external path."""
-        return self._external_path
+        return bool(self._external_paths)

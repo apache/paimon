@@ -21,6 +21,8 @@ package org.apache.paimon.index;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFilePathFactory;
 
+import javax.annotation.Nullable;
+
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -41,21 +43,21 @@ public class IndexInDataFileDirPathFactory implements IndexPathFactory {
     }
 
     @Override
-    public Path toPath(String fileName) {
+    public Path newPathFromName(String fileName) {
         return dataFilePathFactory.newPathFromName(fileName);
     }
 
     @Override
     public Path newPath() {
         String name = INDEX_PREFIX + uuid + "-" + indexFileCount.getAndIncrement();
-        return dataFilePathFactory.newPathFromName(name);
+        return newPathFromName(name);
     }
 
     @Override
-    public Path toPath(IndexFileMeta file) {
-        return Optional.ofNullable(file.externalPath())
+    public Path toPath(String fileName, @Nullable String externalPath) {
+        return Optional.ofNullable(externalPath)
                 .map(Path::new)
-                .orElse(new Path(dataFilePathFactory.parent(), file.fileName()));
+                .orElse(new Path(dataFilePathFactory.parent(), fileName));
     }
 
     @Override

@@ -18,9 +18,9 @@
 
 package org.apache.paimon.globalindex;
 
+import org.apache.paimon.CoreOptions.GlobalIndexSearchMode;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.fs.FileIO;
-import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.index.GlobalIndexMeta;
@@ -50,6 +50,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -62,7 +63,6 @@ import java.util.stream.Collectors;
 import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_THREAD_NUM;
 import static org.apache.paimon.predicate.PredicateVisitor.collectFieldIds;
 import static org.apache.paimon.table.source.snapshot.TimeTravelUtil.tryTravelOrLatest;
-import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
 /** Scanner for shard-based global indexes on data-evolution tables. */
@@ -80,104 +80,38 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
     private final IndexPathFactory indexPathFactory;
     private final DataEvolutionGlobalIndexCoverage coverage;
     private final FileStoreTable table;
+    private final List<IndexFileMeta> indexFiles;
+    private final FileIO fileIO;
 
     private DataEvolutionGlobalIndexScanner(
             FileStoreTable table,
             @Nullable Snapshot snapshot,
             @Nullable PartitionPredicate partitionFilter,
-            Options options,
-            RowType rowType,
-            FileIO fileIO,
-            IndexPathFactory indexPathFactory,
-            Collection<IndexFileMeta> indexFiles) {
-        this(
-                table,
-                snapshot,
-                partitionFilter,
-                options,
-                rowType,
-                fileIO,
-                indexPathFactory,
-                indexFiles,
-                indexFiles);
-    }
-
-    private DataEvolutionGlobalIndexScanner(
-            FileStoreTable table,
-            @Nullable Snapshot snapshot,
-            @Nullable PartitionPredicate partitionFilter,
-            Options options,
-            RowType rowType,
-            FileIO fileIO,
-            IndexPathFactory indexPathFactory,
+            GlobalIndexSearchMode searchMode,
             Collection<IndexFileMeta> coverageIndexFiles,
-            Collection<IndexFileMeta> indexFiles) {
+            Collection<IndexFileMeta> indexFiles,
+            DataEvolutionIndexSchema schema) {
         this.table = table;
-        this.options = options;
-        this.rowType = rowType;
+        this.indexFiles = new ArrayList<>(indexFiles);
+        this.fileIO = table.fileIO();
+        this.options = table.coreOptions().toConfiguration();
+        this.rowType = table.rowType();
         this.executor =
                 GlobalIndexReadThreadPool.getExecutorService(options.get(GLOBAL_INDEX_THREAD_NUM));
-        this.indexPathFactory = indexPathFactory;
+        this.indexPathFactory = table.store().pathFactory().globalIndexFileFactory();
         this.coverage =
                 new DataEvolutionGlobalIndexCoverage(
-                        table,
-                        snapshot,
-                        partitionFilter,
-                        coverageIndexFiles,
-                        table.coreOptions().scalarIndexSearchMode());
+                        table, snapshot, partitionFilter, coverageIndexFiles, searchMode, schema);
         GlobalIndexFileReader indexFileReader = meta -> fileIO.newInputStream(meta.filePath());
-        Map<Integer, IndexMetaFileGroup> indexMetas = new HashMap<>();
-        Map<Integer, List<IndexMetaFileGroup>> extraIndexMetas = new HashMap<>();
-        for (IndexFileMeta indexFile : indexFiles) {
-            GlobalIndexMeta meta = checkNotNull(indexFile.globalIndexMeta());
-            String indexType = indexFile.indexType();
-            Range range = new Range(meta.rowRangeStart(), meta.rowRangeEnd());
-            int indexFieldId = meta.indexFieldId();
-            List<Integer> fieldIds = meta.getIndexedFieldIds();
-            IndexMetaFileGroup group = indexMetas.get(indexFieldId);
-            if (group == null) {
-                group = new IndexMetaFileGroup(indexFieldId, fieldIds);
-                indexMetas.put(indexFieldId, group);
-                if (meta.extraFieldIds() != null) {
-                    for (int extra : meta.extraFieldIds()) {
-                        extraIndexMetas.computeIfAbsent(extra, k -> new ArrayList<>()).add(group);
-                    }
-                }
-            } else {
-                checkArgument(
-                        group.fieldIds.equals(fieldIds),
-                        "Primary field %s owns multiple indexes with different columns %s and %s; "
-                                + "a primary column can own at most one index.",
-                        indexFieldId,
-                        group.fieldIds,
-                        fieldIds);
-            }
-            group.addFile(indexType, range, indexFile);
-        }
+        Map<Integer, List<IndexMetaFileGroup>> groupsByField = groupIndexFiles(indexFiles);
         IntFunction<Collection<GlobalIndexReader>> readersFunction =
                 fId -> {
-                    List<IndexMetaFileGroup> groups = new ArrayList<>();
-                    IndexMetaFileGroup group = indexMetas.get(fId);
-                    if (group != null) {
-                        groups.add(group);
-                    }
-                    List<IndexMetaFileGroup> extraGroups = extraIndexMetas.get(fId);
-                    if (extraGroups != null) {
-                        for (IndexMetaFileGroup extraGroup : extraGroups) {
-                            if (!groups.contains(extraGroup)) {
-                                groups.add(extraGroup);
-                            }
-                        }
-                    }
+                    List<IndexMetaFileGroup> groups =
+                            groupsByField.getOrDefault(fId, Collections.emptyList());
                     if (groups.isEmpty()) {
                         return Collections.emptyList();
                     }
 
-                    // A field can be covered by its dedicated primary index and by one or more
-                    // multi-column indexes that carry it as an extra field. These are alternative
-                    // sources of matches, possibly over different row ranges, so union them. The
-                    // previous primary-only choice made coverage planning believe the extra-field
-                    // tail was indexed while the evaluator silently ignored it.
                     List<GlobalIndexReader> allReaders = new ArrayList<>();
                     for (IndexMetaFileGroup indexGroup : groups) {
                         allReaders.addAll(createReaders(indexFileReader, indexGroup, rowType));
@@ -187,8 +121,31 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
         this.globalIndexEvaluator = new GlobalIndexEvaluator(rowType, readersFunction);
     }
 
+    /** Groups metadata for both planning-time readers and reader-side query plans. */
+    static Map<Integer, List<IndexMetaFileGroup>> groupIndexFiles(
+            Collection<IndexFileMeta> indexFiles) {
+        Map<List<Integer>, IndexMetaFileGroup> primaryGroups = new LinkedHashMap<>();
+        for (IndexFileMeta indexFile : indexFiles) {
+            GlobalIndexMeta meta = checkNotNull(indexFile.globalIndexMeta());
+            int indexFieldId = meta.indexFieldId();
+            List<Integer> fieldIds = meta.getIndexedFieldIds();
+            IndexMetaFileGroup group = primaryGroups.get(fieldIds);
+            if (group == null) {
+                group = new IndexMetaFileGroup(indexFieldId, fieldIds);
+                primaryGroups.put(fieldIds, group);
+            }
+            group.addFile(indexFile.indexType(), meta.rowRange(), indexFile);
+        }
+
+        Map<Integer, List<IndexMetaFileGroup>> groupsByField = new HashMap<>();
+        for (IndexMetaFileGroup group : primaryGroups.values()) {
+            groupsByField.computeIfAbsent(group.indexFieldId, k -> new ArrayList<>()).add(group);
+        }
+        return groupsByField;
+    }
+
     /** All index files of one global index (single- or multi-column), grouped for reading. */
-    private static class IndexMetaFileGroup {
+    static class IndexMetaFileGroup {
 
         private final int indexFieldId;
         private final List<Integer> fieldIds;
@@ -203,6 +160,10 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             metas.computeIfAbsent(indexType, k -> new HashMap<>())
                     .computeIfAbsent(range, k -> new ArrayList<>())
                     .add(indexFile);
+        }
+
+        Map<String, Map<Range, List<IndexFileMeta>>> metas() {
+            return metas;
         }
 
         /** The primary index column. */
@@ -223,12 +184,76 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
         return create(table, null, null, indexFiles);
     }
 
+    /** Search pre-filters use per-column coverage, so they require single-field definitions. */
+    public static Optional<DataEvolutionGlobalIndexScanner> createForScalarFilters(
+            FileStoreTable table,
+            @Nullable Snapshot pinnedSnapshot,
+            @Nullable PartitionPredicate partitionFilter,
+            Collection<IndexFileMeta> indexFiles) {
+        return createForScalarFilters(
+                table,
+                pinnedSnapshot,
+                partitionFilter,
+                indexFiles,
+                table.coreOptions().scalarPrefilterSearchMode());
+    }
+
+    public static Optional<DataEvolutionGlobalIndexScanner> createForScalarFilters(
+            FileStoreTable table,
+            @Nullable Snapshot pinnedSnapshot,
+            @Nullable PartitionPredicate partitionFilter,
+            Collection<IndexFileMeta> indexFiles,
+            GlobalIndexSearchMode searchMode) {
+        return createForScalarFilters(
+                table,
+                pinnedSnapshot,
+                partitionFilter,
+                indexFiles,
+                searchMode,
+                new DataEvolutionIndexSchema(table));
+    }
+
+    public static Optional<DataEvolutionGlobalIndexScanner> createForScalarFilters(
+            FileStoreTable table,
+            @Nullable Snapshot pinnedSnapshot,
+            @Nullable PartitionPredicate partitionFilter,
+            Collection<IndexFileMeta> indexFiles,
+            GlobalIndexSearchMode searchMode,
+            DataEvolutionIndexSchema schema) {
+        return create(
+                table,
+                pinnedSnapshot,
+                partitionFilter,
+                indexFiles.stream()
+                        .filter(file -> !isMultiFieldIndex(file))
+                        .collect(Collectors.toList()),
+                searchMode,
+                schema);
+    }
+
     public static Optional<DataEvolutionGlobalIndexScanner> create(
             FileStoreTable table,
             @Nullable Snapshot pinnedSnapshot,
             @Nullable PartitionPredicate partitionFilter,
             Collection<IndexFileMeta> indexFiles) {
-        List<IndexFileMeta> globalIndexFiles = globalIndexFiles(indexFiles);
+        return create(
+                table,
+                pinnedSnapshot,
+                partitionFilter,
+                indexFiles,
+                table.coreOptions().scalarIndexSearchMode(),
+                new DataEvolutionIndexSchema(table));
+    }
+
+    private static Optional<DataEvolutionGlobalIndexScanner> create(
+            FileStoreTable table,
+            @Nullable Snapshot pinnedSnapshot,
+            @Nullable PartitionPredicate partitionFilter,
+            Collection<IndexFileMeta> indexFiles,
+            GlobalIndexSearchMode searchMode,
+            DataEvolutionIndexSchema schema) {
+        List<IndexFileMeta> globalIndexFiles =
+                indexFiles.stream().filter(schema::isCompatible).collect(Collectors.toList());
         if (globalIndexFiles.isEmpty()) {
             return Optional.empty();
         }
@@ -237,21 +262,32 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                         table,
                         pinnedSnapshot != null ? pinnedSnapshot : tryTravelOrLatest(table),
                         partitionFilter,
-                        table.coreOptions().toConfiguration(),
-                        table.rowType(),
-                        table.fileIO(),
-                        table.store().pathFactory().globalIndexFileFactory(),
-                        globalIndexFiles));
+                        searchMode,
+                        globalIndexFiles,
+                        globalIndexFiles,
+                        schema));
     }
 
     public static Optional<DataEvolutionGlobalIndexScanner> create(
             FileStoreTable table,
             @Nullable PartitionPredicate partitionFilter,
             @Nullable Predicate filter) {
-        @Nullable Snapshot snapshot = tryTravelOrLatest(table);
+        return createForPredicate(table, tryTravelOrLatest(table), partitionFilter, filter);
+    }
+
+    static Optional<DataEvolutionGlobalIndexScanner> createForPredicate(
+            FileStoreTable table,
+            @Nullable Snapshot snapshot,
+            @Nullable PartitionPredicate partitionFilter,
+            @Nullable Predicate filter) {
+        if (snapshot == null) {
+            return Optional.empty();
+        }
+        DataEvolutionIndexSchema schema = new DataEvolutionIndexSchema(table);
         List<IndexFileMeta> indexFiles =
                 table.store().newIndexFileHandler()
-                        .scan(snapshot, indexFileFilter(table, partitionFilter, filter)).stream()
+                        .scan(snapshot, indexFileFilter(table, partitionFilter, filter, schema))
+                        .stream()
                         .map(IndexManifestEntry::indexFile)
                         .collect(Collectors.toList());
         if (indexFiles.isEmpty()) {
@@ -262,11 +298,10 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                         table,
                         snapshot,
                         partitionFilter,
-                        table.coreOptions().toConfiguration(),
-                        table.rowType(),
-                        table.fileIO(),
-                        table.store().pathFactory().globalIndexFileFactory(),
-                        indexFiles));
+                        table.coreOptions().scalarScanSearchMode(),
+                        indexFiles,
+                        indexFiles,
+                        schema));
     }
 
     /**
@@ -280,14 +315,26 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
         if (!isSupportedTopN(topN)) {
             return Optional.empty();
         }
+        return createForTopN(table, tryTravelOrLatest(table), partitionFilter, topN);
+    }
+
+    static Optional<DataEvolutionGlobalIndexScanner> createForTopN(
+            FileStoreTable table,
+            @Nullable Snapshot snapshot,
+            @Nullable PartitionPredicate partitionFilter,
+            TopN topN) {
+        if (snapshot == null || !isSupportedTopN(topN)) {
+            return Optional.empty();
+        }
 
         DataField indexField = table.rowType().getField(topN.orders().get(0).field().name());
         int fieldId = indexField.id();
-        @Nullable Snapshot snapshot = tryTravelOrLatest(table);
+        DataEvolutionIndexSchema schema = new DataEvolutionIndexSchema(table);
         List<IndexFileMeta> indexFiles =
                 table.store().newIndexFileHandler()
                         .scan(snapshot, topNIndexFileFilter(partitionFilter, fieldId)).stream()
                         .map(IndexManifestEntry::indexFile)
+                        .filter(schema::isCompatible)
                         .collect(Collectors.toList());
         if (indexFiles.isEmpty()) {
             return Optional.empty();
@@ -299,12 +346,10 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                         table,
                         snapshot,
                         partitionFilter,
-                        table.coreOptions().toConfiguration(),
-                        table.rowType(),
-                        table.fileIO(),
-                        table.store().pathFactory().globalIndexFileFactory(),
+                        table.coreOptions().scalarScanSearchMode(),
                         indexFiles,
-                        selectedIndexFiles));
+                        selectedIndexFiles,
+                        schema));
     }
 
     private static boolean isSupportedTopN(TopN topN) {
@@ -324,14 +369,24 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             GlobalIndexMeta globalIndex = indexFile.globalIndexMeta();
             return globalIndex != null
                     && globalIndex.indexFieldId() == fieldId
+                    && (globalIndex.extraFieldIds() == null
+                            || globalIndex.extraFieldIds().length == 0)
                     && BTreeGlobalIndexerFactory.IDENTIFIER.equals(indexFile.indexType());
         };
+    }
+
+    static Filter<IndexManifestEntry> indexFileFilter(
+            FileStoreTable table,
+            @Nullable PartitionPredicate partitionFilter,
+            @Nullable Predicate filter) {
+        return indexFileFilter(table, partitionFilter, filter, new DataEvolutionIndexSchema(table));
     }
 
     private static Filter<IndexManifestEntry> indexFileFilter(
             FileStoreTable table,
             @Nullable PartitionPredicate partitionFilter,
-            @Nullable Predicate filter) {
+            @Nullable Predicate filter,
+            DataEvolutionIndexSchema schema) {
         if (filter == null) {
             return entry -> false;
         }
@@ -342,37 +397,49 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                         return false;
                     }
                     GlobalIndexMeta globalIndex = entry.indexFile().globalIndexMeta();
-                    if (globalIndex == null) {
-                        return false;
-                    }
-                    // Collect indexes whose primary column is filtered, and also multi-column
-                    // indexes that have a filtered column as an extra (used as a fallback).
-                    if (filterFieldIds.contains(globalIndex.indexFieldId())) {
-                        return true;
-                    }
-                    if (globalIndex.extraFieldIds() != null) {
-                        for (int id : globalIndex.extraFieldIds()) {
-                            if (filterFieldIds.contains(id)) {
-                                return true;
-                            }
-                        }
-                    }
-                    return false;
+                    return globalIndex != null
+                            && filterFieldIds.contains(globalIndex.indexFieldId())
+                            && schema.isCompatible(entry.indexFile());
                 };
         return indexFileFilter;
     }
 
-    private static List<IndexFileMeta> globalIndexFiles(Collection<IndexFileMeta> indexFiles) {
-        return indexFiles.stream()
-                .filter(indexFile -> indexFile.globalIndexMeta() != null)
-                .collect(Collectors.toList());
+    private static boolean isMultiFieldIndex(IndexFileMeta file) {
+        GlobalIndexMeta meta = file.globalIndexMeta();
+        return meta != null && meta.extraFieldIds() != null && meta.extraFieldIds().length > 0;
+    }
+
+    /** Dropped indexed columns leave manifest entries that cannot serve the current schema. */
+    static boolean isIndexInSchema(RowType rowType, IndexFileMeta file) {
+        return file.globalIndexMeta().getIndexedFieldIds().stream()
+                .allMatch(rowType::containsField);
     }
 
     public Optional<GlobalIndexResult> scan(Predicate predicate) {
-        return globalIndexEvaluator.evaluate(predicate);
+        return scanWithCoverage(predicate).map(GlobalIndexEvaluator.Evaluation::result);
     }
 
     public Optional<GlobalIndexEvaluator.Evaluation> scanWithCoverage(Predicate predicate) {
+        GlobalIndexQuery query =
+                predicate == null
+                                || indexFiles.stream()
+                                        .noneMatch(
+                                                DataEvolutionGlobalIndexScanner::isMultiFieldIndex)
+                        ? null
+                        : GlobalIndexQuery.create(
+                                rowType, predicate, indexFiles, indexPathFactory, options);
+        if (query != null && query.hasCompositeQuery()) {
+            try {
+                return query.evaluateWithCoverage(
+                        fileIO,
+                        options,
+                        indexFiles.stream()
+                                .map(file -> file.globalIndexMeta().rowRange())
+                                .collect(Collectors.toList()));
+            } catch (IOException e) {
+                throw new RuntimeException("Failed to evaluate composite global index query", e);
+            }
+        }
         return globalIndexEvaluator.evaluateWithContributingFields(predicate);
     }
 
@@ -392,16 +459,43 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
 
     public GlobalIndexResult unindexedRows(Predicate predicate) {
         RoaringNavigableMap64 rows = new RoaringNavigableMap64();
-        for (Range range : coverage.unindexedRanges(rowType, predicate)) {
+        GlobalIndexQuery query =
+                predicate == null
+                        ? null
+                        : GlobalIndexQuery.create(
+                                rowType, predicate, indexFiles, indexPathFactory, options);
+        if (query != null && query.hasCompositeQuery() && query.hasScalarQuery()) {
+            // Scalar shards can decline a predicate at runtime, so the legacy API must use
+            // evaluated coverage as well. Internal callers retain the evaluation directly.
+            Optional<GlobalIndexEvaluator.Evaluation> evaluation = scanWithCoverage(predicate);
+            return evaluation.isPresent()
+                    ? unindexedRowsForEvaluation(evaluation.get())
+                    : GlobalIndexResult.fromRanges(
+                            coverage.unindexedRangesFromCoverage(Collections.emptyList(), null));
+        }
+        List<Range> unindexed =
+                query != null && query.hasCompositeQuery()
+                        ? coverage.unindexedRangesFromCoverage(query.coveredRanges(), null)
+                        : coverage.unindexedRanges(rowType, predicate);
+        for (Range range : unindexed) {
             rows.addRange(range);
         }
         return GlobalIndexResult.create(rows);
     }
 
+    public GlobalIndexResult unindexedRowsForEvaluation(
+            GlobalIndexEvaluator.Evaluation evaluation) {
+        if (evaluation.coveredRanges() == null) {
+            return unindexedRowsForContributingFields(evaluation.contributingFieldIds());
+        }
+        return GlobalIndexResult.fromRanges(
+                coverage.unindexedRangesFromCoverage(evaluation.coveredRanges(), null));
+    }
+
     public GlobalIndexResult unindexedRowsForContributingFields(
             Collection<Integer> contributingFieldIds) {
         RoaringNavigableMap64 rows = new RoaringNavigableMap64();
-        for (Range range : coverage.unindexedRanges(contributingFieldIds)) {
+        for (Range range : coverage.unindexedRanges(contributingFieldIds, null)) {
             rows.addRange(range);
         }
         return GlobalIndexResult.create(rows);
@@ -418,16 +512,18 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
 
     private Collection<GlobalIndexReader> createReaders(
             GlobalIndexFileReader indexFileReadWrite, IndexMetaFileGroup group, RowType rowType) {
-        DataField indexField = group.indexField(rowType);
-        List<DataField> extraFields = group.extraFields(rowType);
+        List<DataField> indexFields =
+                group.fieldIds.stream().map(rowType::getField).collect(Collectors.toList());
+        if (indexFields.size() > 1) {
+            return Collections.emptyList();
+        }
 
         Set<GlobalIndexReader> readers = new HashSet<>();
         for (Map.Entry<String, Map<Range, List<IndexFileMeta>>> entry : group.metas.entrySet()) {
             String indexType = entry.getKey();
             Map<Range, List<IndexFileMeta>> metas = entry.getValue();
-            GlobalIndexerFactory globalIndexerFactory = GlobalIndexerFactoryUtils.load(indexType);
             GlobalIndexer globalIndexer =
-                    globalIndexerFactory.create(indexField, extraFields, options);
+                    GlobalIndexer.createForRead(indexType, indexFields, options);
 
             List<CompletableFuture<GlobalIndexReader>> futures = new ArrayList<>(metas.size());
             for (Map.Entry<Range, List<IndexFileMeta>> rangeMetas : metas.entrySet()) {
@@ -435,7 +531,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                 List<IndexFileMeta> indexFileMetas = rangeMetas.getValue();
                 List<GlobalIndexIOMeta> globalMetas =
                         indexFileMetas.stream()
-                                .map(this::toGlobalMeta)
+                                .map(meta -> CentroidIndexMeta.file(meta, indexPathFactory))
                                 .collect(Collectors.toList());
                 futures.add(
                         CompletableFuture.supplyAsync(
@@ -445,6 +541,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                                                         indexFileReadWrite,
                                                         globalMetas,
                                                         range.count(),
+                                                        null,
                                                         executor),
                                                 range.from,
                                                 range.to),
@@ -474,11 +571,12 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
         return readers;
     }
 
-    private GlobalIndexIOMeta toGlobalMeta(IndexFileMeta meta) {
-        GlobalIndexMeta globalIndex = meta.globalIndexMeta();
-        checkNotNull(globalIndex);
-        Path filePath = indexPathFactory.toPath(meta);
-        return new GlobalIndexIOMeta(filePath, meta.fileSize(), globalIndex.indexMeta());
+    static GlobalIndexIOMeta toGlobalMeta(IndexFileMeta meta, IndexPathFactory indexPathFactory) {
+        return new GlobalIndexIOMeta(
+                indexPathFactory.toPath(meta),
+                meta.fileSize(),
+                meta.rowCount(),
+                checkNotNull(meta.globalIndexMeta()).indexMeta());
     }
 
     @Override

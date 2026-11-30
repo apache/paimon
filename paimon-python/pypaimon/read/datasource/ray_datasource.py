@@ -22,6 +22,7 @@ import heapq
 import itertools
 import logging
 from functools import partial
+from operator import itemgetter
 from typing import Iterable, List, Optional
 
 import pyarrow
@@ -29,8 +30,10 @@ from packaging.version import parse
 import ray
 from ray.data.datasource import Datasource
 
+from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.read.read_support import close_read_source
 from pypaimon.read.datasource.split_provider import SplitProvider
-from pypaimon.read.split import Split
+from pypaimon.read.split import DataSplit, Split
 from pypaimon.schema.data_types import PyarrowFieldParser
 
 logger = logging.getLogger(__name__)
@@ -38,6 +41,20 @@ logger = logging.getLogger(__name__)
 # Ray version constants for compatibility
 RAY_VERSION_SCHEMA_IN_READ_TASK = "2.48.0"  # Schema moved from BlockMetadata to ReadTask
 RAY_VERSION_PER_TASK_ROW_LIMIT = "2.52.0"  # per_task_row_limit parameter introduced
+
+
+def estimate_split_size(split: Split) -> int:
+    """Estimate selected bytes using the average on-disk row size."""
+    file_size = max(0, getattr(split, "file_size", 0))
+    if not isinstance(split, IndexedSplit) or not file_size:
+        return file_size
+    selected = split.row_count
+    if not selected:
+        return 0
+    total = DataSplit.row_count_before_deletions(split.files)
+    if selected >= total:
+        return file_size
+    return (file_size * selected + total - 1) // total
 
 
 class RayDatasource(Datasource):
@@ -79,7 +96,7 @@ class RayDatasource(Datasource):
         if not splits:
             return 0
 
-        total_size = sum(split.file_size for split in splits)
+        total_size = sum(estimate_split_size(split) for split in splits)
         return total_size if total_size > 0 else None
 
     @staticmethod
@@ -95,12 +112,10 @@ class RayDatasource(Datasource):
         heapq.heapify(chunk_sizes)
 
         # From largest to smallest, add the splits to the smallest chunk one at a time
-        for split in sorted(
-                splits, key=lambda s: s.file_size if hasattr(s, 'file_size') and s.file_size > 0 else 0, reverse=True
-        ):
+        sized_splits = ((estimate_split_size(split), split) for split in splits)
+        for split_size, split in sorted(sized_splits, key=itemgetter(0), reverse=True):
             smallest_chunk = heapq.heappop(chunk_sizes)
             chunks[smallest_chunk[1]].append(split)
-            split_size = split.file_size if hasattr(split, 'file_size') and split.file_size > 0 else 0
             heapq.heappush(
                 chunk_sizes,
                 (smallest_chunk[0] + split_size, smallest_chunk[1]),
@@ -124,14 +139,24 @@ class RayDatasource(Datasource):
         table = self._split_provider.table()
         predicate = self._split_provider.predicate()
         read_type = self._split_provider.read_type()
-        nested_name_paths = self._split_provider.nested_name_paths()
+        output_projection = self._split_provider.output_projection()
         splits = self._split_provider.splits()
         limit = self._split_provider.limit()
+        if per_task_row_limit is not None:
+            limit = per_task_row_limit if limit is None else min(limit, per_task_row_limit)
+        include_row_kind = self._split_provider.include_row_kind()
         if not splits:
             return []
 
         if self._schema is None:
             self._schema = PyarrowFieldParser.from_paimon_schema(read_type)
+            if output_projection is not None:
+                from pypaimon.read.table_read import TableRead
+                self._schema = TableRead._apply_output_projection_to_schema(
+                    self._schema, output_projection)
+            if include_row_kind:
+                from pypaimon.read.table_read import TableRead
+                self._schema = TableRead._add_row_kind_to_schema(self._schema)
         schema = self._schema
 
         if parallelism > len(splits):
@@ -149,34 +174,39 @@ class RayDatasource(Datasource):
                 read_type=read_type,
                 schema=schema,
                 limit=limit,
-                nested_name_paths=nested_name_paths,
+                output_projection=output_projection,
+                include_row_kind=include_row_kind,
         ) -> Iterable[pyarrow.Table]:
             """Read function that will be executed by Ray workers."""
             from pypaimon.read.table_read import TableRead
-            # nested_name_paths must be forwarded so a nested-leaf projection
-            # widens to the parent struct and extracts the leaves; without it
-            # the worker treats the flattened leaf names as missing top-level
-            # columns and reads every projected leaf as NULL.
             worker_table_read = TableRead(
                 table, predicate, read_type, limit=limit,
-                nested_name_paths=nested_name_paths)
+                output_projection=output_projection,
+                include_row_kind=include_row_kind)
 
             batch_reader = worker_table_read.to_arrow_batch_reader(splits)
-            has_data = False
-            for batch in iter(batch_reader.read_next_batch, None):
-                if batch.num_rows == 0:
-                    continue
-                has_data = True
-                table = pyarrow.Table.from_batches([batch])
-                if table.schema != schema:
-                    table = table.cast(schema)
-                yield table
+            failure = None
+            try:
+                has_data = False
+                for batch in iter(batch_reader.read_next_batch, None):
+                    if batch.num_rows == 0:
+                        continue
+                    has_data = True
+                    table = pyarrow.Table.from_batches([batch])
+                    if table.schema != schema:
+                        table = table.cast(schema)
+                    yield table
 
-            if not has_data:
-                yield pyarrow.Table.from_arrays(
-                    [pyarrow.array([], type=field.type) for field in schema],
-                    schema=schema
-                )
+                if not has_data:
+                    yield pyarrow.Table.from_arrays(
+                        [pyarrow.array([], type=field.type) for field in schema],
+                        schema=schema
+                    )
+            except BaseException as error:
+                failure = error
+                raise
+            finally:
+                close_read_source(batch_reader, failure)
 
         # Use partial to create read function without capturing self
         get_read_task = partial(
@@ -186,7 +216,8 @@ class RayDatasource(Datasource):
             read_type=read_type,
             schema=schema,
             limit=limit,
-            nested_name_paths=nested_name_paths,
+            output_projection=output_projection,
+            include_row_kind=include_row_kind,
         )
 
         read_tasks = []
@@ -197,18 +228,18 @@ class RayDatasource(Datasource):
                 continue
 
             # Calculate metadata for this chunk
-            total_rows = 0
+            total_rows: Optional[int] = 0
             total_size = 0
 
             for split in chunk_splits:
-                if predicate is None:
-                    # Only estimate rows if no predicate (predicate filtering changes row count)
-                    merged = split.merged_row_count()
-                    row_count = merged if merged is not None else split.row_count
-                    if row_count > 0:
+                if predicate is None and total_rows is not None:
+                    row_count = split.merged_row_count()
+                    if row_count is None:
+                        # Physical rows cannot replace unknown counts after filtering or merging.
+                        total_rows = None
+                    else:
                         total_rows += row_count
-                if hasattr(split, 'file_size') and split.file_size > 0:
-                    total_size += split.file_size
+                total_size += estimate_split_size(split)
 
             input_files = list(itertools.chain.from_iterable(
                 split.file_paths
@@ -222,7 +253,9 @@ class RayDatasource(Datasource):
             elif predicate is not None:
                 num_rows = None  # Can't estimate with predicate filtering
             else:
-                num_rows = total_rows if total_rows > 0 else None
+                num_rows = total_rows
+            if num_rows is not None and limit is not None:
+                num_rows = min(num_rows, limit)
             size_bytes = total_size if total_size > 0 else None
 
             metadata_kwargs = {

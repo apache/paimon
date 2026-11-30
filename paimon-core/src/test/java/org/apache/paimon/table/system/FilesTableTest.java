@@ -21,6 +21,7 @@ package org.apache.paimon.table.system;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.BlobData;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.FileIO;
@@ -30,13 +31,15 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.operation.FileStoreScan;
+import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.In;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.predicate.UpperTransform;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
-import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.SchemaUtils;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
@@ -95,7 +98,7 @@ public class FilesTableTest extends TableTestBase {
                         .option(CoreOptions.SEQUENCE_FIELD.key(), "col1")
                         .build();
         TableSchema tableSchema =
-                SchemaUtils.forceCommit(new SchemaManager(fileIO, tablePath), schema);
+                SchemaUtils.forceCommit(new FileSystemSchemaManager(fileIO, tablePath), schema);
         table = FileStoreTableFactory.create(LocalFileIO.create(), tablePath, tableSchema);
         scan = table.store().newScan();
 
@@ -247,6 +250,21 @@ public class FilesTableTest extends TableTestBase {
     }
 
     @Test
+    public void testReadWithPartitionTransformFilter() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        DataField partitionField = FilesTable.TABLE_TYPE.getFields().get(0);
+        UpperTransform upperPartition =
+                new UpperTransform(
+                        Collections.singletonList(
+                                new FieldRef(0, partitionField.name(), partitionField.type())));
+
+        assertThat(
+                        readPartBucketLevel(
+                                builder.equal(upperPartition, BinaryString.fromString("{2, 20}"))))
+                .containsExactlyInAnyOrder("{2, 20}-0-0", "{2, 20}-0-0");
+    }
+
+    @Test
     public void testReadFilesFromSpecifiedSnapshot() throws Exception {
         List<InternalRow> expectedRow = getExpectedResult(1L);
         filesTable =
@@ -334,6 +352,43 @@ public class FilesTableTest extends TableTestBase {
                                 .map(row -> row.getString(12).toString())
                                 .collect(Collectors.toList()))
                 .containsExactlyInAnyOrder("{f0=null, f1=a, f2=null}", "{f0=null, f1=null, f2=1}");
+    }
+
+    @Test
+    public void testReadStatsWithOmittedNonDedicatedWriteCols() throws Exception {
+        String tableName = "DataEvolutionBlobFilesTable";
+        Identifier identifier = identifier(tableName);
+        Schema schema =
+                Schema.newBuilder()
+                        .column("f0", DataTypes.INT())
+                        .column("blob", DataTypes.BLOB())
+                        .column("f1", DataTypes.STRING())
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(
+                                CoreOptions.DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED.key(),
+                                "true")
+                        .build();
+        catalog.createTable(identifier, schema, true);
+
+        FileStoreTable dataEvolutionTable = getTable(identifier);
+        write(
+                dataEvolutionTable,
+                GenericRow.of(1, new BlobData(new byte[] {1, 2, 3}), BinaryString.fromString("a")));
+
+        FilesTable dataEvolutionFilesTable =
+                (FilesTable)
+                        catalog.getTable(
+                                identifier(tableName + SYSTEM_TABLE_SPLITTER + FilesTable.FILES));
+        InternalRow normalFile =
+                read(dataEvolutionFilesTable).stream()
+                        .filter(row -> row.isNullAt(19))
+                        .findFirst()
+                        .get();
+
+        assertThat(normalFile.getString(10).toString()).isEqualTo("{blob=1, f0=0, f1=0}");
+        assertThat(normalFile.getString(11).toString()).isEqualTo("{blob=null, f0=1, f1=a}");
+        assertThat(normalFile.getString(12).toString()).isEqualTo("{blob=null, f0=1, f1=a}");
     }
 
     private void setFirstRowId(List<CommitMessage> commitables, long firstRowId) {
