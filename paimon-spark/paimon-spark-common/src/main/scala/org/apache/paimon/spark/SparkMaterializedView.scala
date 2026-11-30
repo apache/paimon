@@ -22,22 +22,24 @@ import org.apache.paimon.CoreOptions.{BUCKET, DATA_EVOLUTION_ENABLED, DELETION_V
 import org.apache.paimon.TableType
 import org.apache.paimon.catalog.Catalog.ViewNotExistException
 import org.apache.paimon.data.InternalRow
+import org.apache.paimon.predicate.{Predicate => PaimonPredicate}
 import org.apache.paimon.spark.catalog.SupportView
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.data.SparkInternalRow
 import org.apache.paimon.table.FileStoreTable
-import org.apache.paimon.table.materialized.{DataEvolutionMaterializedJoinRefresh, DataEvolutionMaterializedTableRefresh}
+import org.apache.paimon.table.materialized.{DataEvolutionMaterializedGroupRefresh, DataEvolutionMaterializedJoinRefresh, DataEvolutionMaterializedTableRefresh}
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.{Projection, SOURCE_ROW_ID}
 import org.apache.paimon.types.{DataType, DataTypeChecks, DataTypeRoot, RowType}
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
-import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, FunctionRegistry, Resolver, TableAlreadyExistsException, UnresolvedFunction, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, FunctionRegistry, Resolver, TableAlreadyExistsException, UnresolvedFunction, UnresolvedHaving, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BinaryComparison, EqualTo, Expression, In, IsNotNull, IsNull, Literal, NamedExpression, Not, Or, Predicate, SubqueryExpression, Unevaluable, UnsafeProjection, UserDefinedExpression}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, Average, Count, Max, Min, Sum}
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, LogicalPlan, Project, SubqueryAlias}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Project, SubqueryAlias}
 import org.apache.spark.sql.catalyst.trees.TreePattern
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
 import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, TableCatalog}
@@ -53,8 +55,10 @@ import scala.collection.JavaConverters._
 private[spark] object SparkMaterializedView extends ExpressionHelper {
 
   private val SelectRequirement =
-    "The materialized table definition must be a SELECT with an optional WHERE over one " +
-      "Paimon table or an equality JOIN of two Paimon tables."
+    "The materialized table definition must be a SELECT over one Paimon table, a grouped " +
+      "aggregate over one Paimon table, or an equality JOIN of two Paimon tables."
+  private val GroupRequirement =
+    "A materialized GROUP BY requires one physical scalar key over a single Paimon table."
   private val JoinTypes: Set[JoinType] =
     Set(Inner, LeftOuter, RightOuter, FullOuter, LeftSemi, LeftAnti)
   // SQL variables were introduced in Spark 4. Keep this check compatible with Spark 3.
@@ -139,11 +143,19 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       "The materialized table definition cannot use SQL variable substitution.")
 
     val session = spark.sessionState
+    val namespace = identifier.namespace().toSeq
+    def qualifyAggregate(aggregate: Aggregate): (Aggregate, Seq[Seq[String]]) = {
+      val (child, names) = qualifySource(aggregate.child, catalog, namespace)
+      (aggregate.copy(child = child), names)
+    }
     val (parsed, sourceNames) = PaimonUtils.parseQueryCompat(session.sqlParser, definition) match {
       case select: Project =>
-        val namespace = identifier.namespace().toSeq
         val (child, name) = qualifySource(select.child, catalog, namespace)
         (select.copy(child = child), name)
+      case aggregate: Aggregate => qualifyAggregate(aggregate)
+      case having @ UnresolvedHaving(_, aggregate: Aggregate) =>
+        val (child, names) = qualifyAggregate(aggregate)
+        (having.copy(child = child), names)
       case _ => throw new IllegalArgumentException(SelectRequirement)
     }
     require(
@@ -161,6 +173,8 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     analyzed.foreach(plan => validateExpressions(plan.expressions))
     val plan = EliminateSubqueryAliases(ReplaceExpressions(analyzed))
     plan match {
+      case PhysicalOperation(_, _, aggregate: Aggregate) if sourceNames.size == 1 =>
+        bindGroup(spark, plan, aggregate, sourceNames.head, session.conf.resolver)
       case PhysicalOperation(projects, filters, relation: DataSourceV2Relation)
           if sourceNames.size == 1 && matchesSource(
             relation,
@@ -189,6 +203,97 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       case _ => throw new IllegalArgumentException(SelectRequirement)
     }
   }
+
+  private def bindGroup(
+      spark: SparkSession,
+      plan: LogicalPlan,
+      aggregate: Aggregate,
+      sourceName: Seq[String],
+      resolver: Resolver): BoundDefinition = {
+    val key = aggregate.groupingExpressions match {
+      case Seq(key: AttributeReference) if supportsNativeComparison(key.dataType) => key
+      case _ => throw new IllegalArgumentException(GroupRequirement)
+    }
+    val (filters, relation, table) = aggregate.child match {
+      case PhysicalOperation(_, predicates, source: DataSourceV2Relation)
+          if matchesSource(source, sourceName, resolver) && source.outputSet.contains(key) =>
+        source.table match {
+          case SparkTable(table: FileStoreTable) => (predicates, source, table)
+          case _ => throw new IllegalArgumentException(GroupRequirement)
+        }
+      case _ => throw new IllegalArgumentException(GroupRequirement)
+    }
+    val aggregates = aggregate.aggregateExpressions.flatMap(_.collect {
+      case expression: AggregateExpression => expression
+    })
+    require(
+      aggregates.nonEmpty &&
+        aggregates.forall(
+          expression =>
+            !expression.isDistinct ||
+              expression.aggregateFunction.isInstanceOf[Count]),
+      "A materialized GROUP BY requires supported aggregates and only COUNT may use DISTINCT."
+    )
+    val maxReplayRows =
+      aggregates.map(expression => groupReplayRows(expression.aggregateFunction)).min
+    val references = (aggregate.aggregateExpressions ++ filters :+ key)
+      .flatMap(_.references.iterator.map(_.exprId))
+      .toSet
+    val inputs = relation.output.filter(attribute => references.contains(attribute.exprId))
+    val columns = inputs.map(_.name).asJava
+    require(
+      inputs.size == references.size && table.rowType().getFieldNames.containsAll(columns),
+      "The materialized table definition can use only physical source columns."
+    )
+    requireBlobData(table, table.rowType().project(columns), "source")
+    val scan = sourcePredicate(filters, relation, table)
+    val output = outputSchema(plan.output)
+    val query = new SparkMaterializedGroup(spark, plan, relation, key, scan, output)
+    BoundDefinition(
+      output,
+      target =>
+        new DataEvolutionMaterializedGroupRefresh(
+          table,
+          target,
+          columns,
+          key.name,
+          scan.orNull,
+          maxReplayRows).refresh(query))
+  }
+
+  // Spark can aggregate in a different order after pruning. Bound intermediate sums so
+  // replayed before-images cannot change through rounding or accumulator overflow.
+  private def groupReplayRows(function: AggregateFunction): Long = function match {
+    case _: Count => Long.MaxValue
+    case min: Min => if (supportsNativeComparison(min.child.dataType)) Long.MaxValue else 0L
+    case max: Max => if (supportsNativeComparison(max.child.dataType)) Long.MaxValue else 0L
+    case sum: Sum =>
+      sum.child.dataType match {
+        case ByteType => Long.MaxValue >> 7
+        case ShortType => Long.MaxValue >> 15
+        case IntegerType => Long.MaxValue >> 31
+        case LongType => 1L
+        case decimal: DecimalType => decimalReplayRows(decimal)
+        case _ => 0L
+      }
+    case avg: Average =>
+      avg.child.dataType match {
+        case ByteType => 1L << (53 - 7)
+        case ShortType => 1L << (53 - 15)
+        case IntegerType => 1L << (53 - 31)
+        // Spark's DecimalAggregates rule uses a double sum for small unscaled decimals.
+        case decimal: DecimalType if decimal.precision <= 11 =>
+          (1L << 53) / (BigInt(10).pow(decimal.precision).toLong - 1L)
+        case decimal: DecimalType => decimalReplayRows(decimal)
+        case _ => 0L
+      }
+    case _ =>
+      throw new IllegalArgumentException(
+        "A materialized GROUP BY supports COUNT, SUM, AVG, MIN, and MAX.")
+  }
+
+  private def decimalReplayRows(decimal: DecimalType): Long =
+    BigInt(10).pow(math.min(10, DecimalType.MAX_PRECISION - decimal.precision)).toLong
 
   private def bindProjection(
       projects: Seq[NamedExpression],
@@ -276,20 +381,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
             table.rowType().getFieldNames.containsAll(columns),
             "The materialized table definition can use only physical source columns.")
           requireBlobData(table, table.rowType().project(columns), "source")
-          val scanPredicate = if (pruneWhere) {
-            val partitionKeys = table.partitionKeys().asScala.toSet
-            filters
-              .flatMap(splitConjunctivePredicates)
-              .filter(f => f.references.nonEmpty && f.references.subsetOf(relation.outputSet))
-              .filter(canPruneWith(_, partitionKeys))
-              .reduceOption(And)
-              .flatMap(
-                convertConditionToPaimonPredicate(
-                  _,
-                  relation.output,
-                  table.rowType(),
-                  ignorePartialFailure = true))
-          } else None
+          val scanPredicate = if (pruneWhere) sourcePredicate(filters, relation, table) else None
           new DataEvolutionMaterializedJoinRefresh.Source(
             table,
             columns,
@@ -321,6 +413,24 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     BoundDefinition(
       output,
       target => new DataEvolutionMaterializedJoinRefresh(target, lhs, rhs).refresh(query))
+  }
+
+  private def sourcePredicate(
+      filters: Seq[Expression],
+      relation: DataSourceV2Relation,
+      table: FileStoreTable): Option[PaimonPredicate] = {
+    val partitionKeys = table.partitionKeys().asScala.toSet
+    filters
+      .flatMap(splitConjunctivePredicates)
+      .filter(f => f.references.nonEmpty && f.references.subsetOf(relation.outputSet))
+      .filter(canPruneWith(_, partitionKeys))
+      .reduceOption(And)
+      .flatMap(
+        convertConditionToPaimonPredicate(
+          _,
+          relation.output,
+          table.rowType(),
+          ignorePartialFailure = true))
   }
 
   private def supportsNativeComparison(dataType: SparkDataType): Boolean = dataType match {
