@@ -244,8 +244,7 @@ public class FileSystemSchemaManager implements SchemaManager {
                     && oldTableSchema.primaryKeys().equals(newTableSchema.primaryKeys())
                     && oldTableSchema.options().equals(newTableSchema.options())
                     && Objects.equals(oldTableSchema.comment(), newTableSchema.comment())) {
-                // Branch existence can change even when the schema is unchanged.
-                SchemaValidation.validateFallbackBranch(this, newTableSchema);
+                validateSchema(newTableSchema);
                 return oldTableSchema;
             }
             try {
@@ -301,6 +300,12 @@ public class FileSystemSchemaManager implements SchemaManager {
 
     @VisibleForTesting
     public boolean commit(TableSchema newSchema) throws Exception {
+        validateSchema(newSchema);
+        Path schemaPath = toSchemaPath(newSchema.id());
+        return fileIO.tryToWriteAtomic(schemaPath, newSchema.toString());
+    }
+
+    private void validateSchema(TableSchema newSchema) {
         Optional<TableSchema> previous = latest();
         if (previous.isPresent()) {
             String strategy = CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();
@@ -313,8 +318,6 @@ public class FileSystemSchemaManager implements SchemaManager {
         SchemaValidation.validateHistoricalIcebergTypes(
                 this::listAll, new CoreOptions(newSchema.options()));
         SchemaValidation.validateFallbackBranch(this, newSchema);
-        Path schemaPath = toSchemaPath(newSchema.id());
-        return fileIO.tryToWriteAtomic(schemaPath, newSchema.toString());
     }
 
     /** Read schema for schema id. */
