@@ -47,6 +47,7 @@ import org.apache.paimon.postpone.PostponeBucketFileStoreWrite;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.sort.BinaryInMemorySortBuffer;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.source.DataEvolutionSplitGenerator;
 import org.apache.paimon.table.source.DataFileMetaStore;
@@ -469,8 +470,8 @@ public class SnapshotReaderImpl implements SnapshotReader {
                 throw new UnsupportedOperationException(
                         "Incremental metadata planning requires a DE batch ALL scan.");
             }
-            // The external sorter needs three pages; smaller valid budgets keep ordinary planning.
-            if (options.sortSpillBufferSize() / options.pageSize() < 3) {
+            if (!BinaryInMemorySortBuffer.supportsBufferSize(
+                    options.sortSpillBufferSize(), options.pageSize())) {
                 Plan plan = readPlan();
                 store.seal();
                 return plan;

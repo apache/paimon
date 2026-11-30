@@ -18,9 +18,11 @@
 
 package org.apache.paimon.spark.commands
 
-import org.apache.paimon.spark.PaimonSparkTestBase
+import org.apache.paimon.spark.{PaimonSparkTestBase, SparkUtils}
 
 import org.apache.spark.sql.Row
+
+import java.nio.file.Files
 
 class DataEvolutionMetadataScanCompatibilityTest extends PaimonSparkTestBase {
 
@@ -43,6 +45,30 @@ class DataEvolutionMetadataScanCompatibilityTest extends PaimonSparkTestBase {
           checkAnswer(sql("SELECT * FROM t WHERE id=2 LIMIT 1"), Seq(Row(2, 20)))
         }
       }
+  }
+
+  test("streaming metadata mode with two sort-buffer pages skips replay allocation") {
+    withTable("t") {
+      sql(s"""CREATE TABLE t (id INT, value INT) TBLPROPERTIES (
+             |$options,'page-size'='64 kb','sort-spill-buffer-size'='128 kb')
+             |""".stripMargin)
+      sql("INSERT INTO t VALUES (1,10),(2,20)")
+      sql(s"ALTER TABLE t SET TBLPROPERTIES ('$modeOption'='streaming')")
+
+      withTempDir {
+        dir =>
+          val blocked = Files.createFile(dir.toPath.resolve("blocked"))
+          // Redirect Paimon's temporary paths without changing Spark's block storage paths.
+          val localDirs = SparkUtils.createIOManager().tempDirs()
+          val original = localDirs.clone()
+          try {
+            localDirs.indices.foreach(i => localDirs(i) = blocked.toString)
+            checkAnswer(sql("SELECT * FROM t"), Seq(Row(1, 10), Row(2, 20)))
+          } finally {
+            Array.copy(original, 0, localDirs, 0, localDirs.length)
+          }
+      }
+    }
   }
 
   test("streaming metadata mode preserves fallback rows and current partition precedence") {

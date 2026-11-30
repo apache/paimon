@@ -22,6 +22,7 @@ import org.apache.paimon.{CoreOptions, Snapshot}
 import org.apache.paimon.globalindex.{DataEvolutionBatchScan, GlobalIndexResult}
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.predicate.{Predicate, PredicateBuilder, VectorSearch}
+import org.apache.paimon.sort.BinaryInMemorySortBuffer
 import org.apache.paimon.spark.PostponeMergeOnRead.MergePlan
 import org.apache.paimon.spark.metric.SparkMetricRegistry
 import org.apache.paimon.spark.read.{BaseScan, BatchReadTagCleanupListener, PaimonStatistics, PaimonSupportsRuntimeFiltering, SparkHybridSearchBuilderImpl, SparkVectorSearchBuilderImpl}
@@ -69,7 +70,10 @@ abstract class PaimonBaseScan(table: InnerTable)
       case CoreOptions.StartupMode.INCREMENTAL | CoreOptions.StartupMode.LATEST_DELTA => false
       case _ =>
         coreOptions.toConfiguration.get(CoreOptions.BATCH_SCAN_MODE) ==
-          CoreOptions.BatchScanMode.NONE
+          CoreOptions.BatchScanMode.NONE &&
+          BinaryInMemorySortBuffer.supportsBufferSize(
+            coreOptions.sortSpillBufferSize(),
+            coreOptions.pageSize())
     }
   }
 
