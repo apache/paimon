@@ -39,10 +39,14 @@ database. Qualify the source name when it is in another database or catalog.
 CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name AS query;
 ```
 
-The statement creates an unpartitioned ROW Data Evolution backing table with deletion
-vectors and populates it synchronously. The view exposes the columns of the `SELECT`.
+The statement creates an unpartitioned ROW Data Evolution backing table with
+`type=materialized-table` and deletion vectors, then populates it synchronously.
+In Spark, the view exposes the columns of the `SELECT`.
 Paimon stores the query in the backing table's `materialized-table.definition-query`
 property and maintains the reserved `source_row_id` column internally.
+
+A Flink connector with Spark materialized view support reads the physical backing schema,
+including `source_row_id`. Use Spark SQL to create and refresh the view.
 
 ```sql
 CREATE TABLE paimon.default.events (
