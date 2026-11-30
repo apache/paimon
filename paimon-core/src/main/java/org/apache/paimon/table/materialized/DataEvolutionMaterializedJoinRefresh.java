@@ -22,18 +22,13 @@ import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.annotation.Experimental;
 import org.apache.paimon.data.BinaryRow;
-import org.apache.paimon.data.InternalRow;
-import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.predicate.Predicate;
-import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.TableCommitImpl;
-import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
-import org.apache.paimon.utils.RowRangeIndex;
 
 import javax.annotation.Nullable;
 
@@ -63,9 +58,6 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
 /** Plans a two-source equi-join refresh and commits its projected-row changes. */
 @Experimental
 public final class DataEvolutionMaterializedJoinRefresh {
-
-    private static final int MAX_JOIN_KEYS = 128;
-    private static final long MAX_JOIN_KEY_BYTES = 4L * 1024 * 1024;
 
     private final FileStoreTable target;
     private final Source left;
@@ -150,11 +142,15 @@ public final class DataEvolutionMaterializedJoinRefresh {
             throws Exception {
         try {
             Set<BinaryRow> keys = new HashSet<>();
-            Optional<List<Range>> leftNullKeyRanges = collectKeys(leftHead, left, keys);
+            Optional<List<Range>> leftNullKeyRanges =
+                    leftHead.collectChangedKeys(
+                            left.key, left.scanPredicate, keys, left.preservesUnmatchedRows);
             if (!leftNullKeyRanges.isPresent()) {
                 return Optional.empty();
             }
-            Optional<List<Range>> rightNullKeyRanges = collectKeys(rightHead, right, keys);
+            Optional<List<Range>> rightNullKeyRanges =
+                    rightHead.collectChangedKeys(
+                            right.key, right.scanPredicate, keys, right.preservesUnmatchedRows);
             if (!rightNullKeyRanges.isPresent()) {
                 return Optional.empty();
             }
@@ -175,71 +171,6 @@ public final class DataEvolutionMaterializedJoinRefresh {
             }
             throw e;
         }
-    }
-
-    /**
-     * Collects affected keys and returns the ranges for this input's unmatched NULL keys. An absent
-     * result requests a full refresh.
-     */
-    private static Optional<List<Range>> collectKeys(
-            MaterializedSource source, Source definition, Set<BinaryRow> keys) throws Exception {
-        Optional<List<Range>> changes = source.changes();
-        List<Range> ranges;
-        if (changes.isPresent()) {
-            ranges = changes.get();
-        } else {
-            // All live rows at the current head are new to a previously empty input.
-            Long nextRowId = source.head == null ? null : source.head.nextRowId();
-            if (!source.previouslyEmpty || nextRowId == null) {
-                return Optional.empty();
-            }
-            ranges =
-                    nextRowId == 0
-                            ? Collections.emptyList()
-                            : Collections.singletonList(new Range(0, nextRowId - 1));
-        }
-        if (ranges.isEmpty()) {
-            return Optional.of(Collections.emptyList());
-        }
-        RowType keyType = source.inputType.project(definition.key);
-        InternalRowSerializer serializer = new InternalRowSerializer(keyType);
-        RowRangeIndex changedRows = RowRangeIndex.create(ranges);
-        long keyBytes = keys.stream().mapToLong(BinaryRow::getSizeInBytes).sum();
-        boolean nullKeyChanged = false;
-        for (FileStoreTable table : Arrays.asList(source.before(), source.after())) {
-            if (table == null) {
-                continue;
-            }
-            // Apply the one-sided WHERE to split planning. Only the key is needed in the reader.
-            TableScan scan =
-                    table.newScan()
-                            .withReadType(keyType)
-                            .withRowRangeIndex(changedRows)
-                            .withFilter(definition.scanPredicate);
-            try (RecordReaderIterator<InternalRow> rows =
-                    new RecordReaderIterator<>(
-                            table.newRead().withReadType(keyType).createReader(scan.plan()))) {
-                while (rows.hasNext()) {
-                    InternalRow row = rows.next();
-                    if (row.isNullAt(0)) {
-                        if (!definition.preservesUnmatchedRows) {
-                            continue;
-                        }
-                        nullKeyChanged = true;
-                    }
-                    BinaryRow value = serializer.toBinaryRow(row);
-                    if (keys.contains(value)) {
-                        continue;
-                    }
-                    keyBytes += value.getSizeInBytes();
-                    if (keys.size() == MAX_JOIN_KEYS || keyBytes > MAX_JOIN_KEY_BYTES) {
-                        return Optional.empty();
-                    }
-                    keys.add(value.copy());
-                }
-            }
-        }
-        return Optional.of(nullKeyChanged ? ranges : Collections.emptyList());
     }
 
     /** A source with the columns needed by the query and a necessary predicate for pruning. */

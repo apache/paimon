@@ -27,9 +27,10 @@ A materialized view stores the results of a query in a Paimon table. Use it to p
 a frequently queried projection, such as values extracted from a VARIANT column.
 
 Use Spark 4.1 with a [Paimon catalog](./catalogs) and the Paimon Spark SQL extensions.
-The query can select columns and deterministic Spark built-in expressions from one
-[Data Evolution table](../multimodal-table/data-evolution) or from an equality join
-of two Data Evolution tables. Both forms support an optional `WHERE` clause.
+The query can project columns and deterministic Spark built-in expressions from one
+[Data Evolution table](../multimodal-table/data-evolution), join two Data Evolution tables
+on equal keys, or aggregate one Data Evolution table with `GROUP BY`. Each form supports
+an optional `WHERE` clause.
 Use the current branch head of each source. Unqualified source names resolve in the view's
 database. Qualify a source name when it is in another database or catalog.
 
@@ -45,9 +46,9 @@ The backing table inherits the catalog's file format. It supports Parquet, ROW, 
 and Avro. Paimon uses Parquet by default.
 In Spark, the view exposes the columns of the `SELECT`.
 Paimon stores the query in the backing table's `materialized-table.definition-query`
-property. For a single-source query without `WHERE`, backing files preserve source row IDs
+property. For a single-source projection without `WHERE`, backing files preserve source row IDs
 through their `firstRowId` and row count. Deletion vectors hide positions of deleted source
-rows. Filtered projections and joins write matching rows and allocate target row IDs.
+rows. Filtered projections, joins, and grouped aggregates allocate target row IDs.
 
 ```sql
 CREATE TABLE paimon.default.events (
@@ -84,7 +85,7 @@ REFRESH MATERIALIZED VIEW paimon.default.pose_mv;
 SELECT * FROM paimon.default.pose_mv ORDER BY id;
 ```
 
-For a single-source query, the refresh pins the latest source snapshot and evaluates changes on
+For a single-source projection, the refresh pins the latest source snapshot and evaluates changes on
 the Spark driver. A query without `WHERE` rebuilds affected target row-ID ranges. A filtered
 query evaluates the affected rows in the previous and current source snapshots, then applies
 the change in the count of each projected result. Both paths handle partial-column updates
@@ -131,3 +132,30 @@ Both source positions are committed with the refreshed data in one target snapsh
 Paimon rebuilds the view when the source history or schema requires it, or when the
 affected keys or projected changes exceed the incremental budget. The budget for collecting
 projected changes also respects Spark's `spark.driver.maxResultSize` setting.
+
+## Aggregate a Data Evolution table
+
+Use `GROUP BY` with one physical column of an integral, boolean, date, decimal, or
+`STRING` type with binary collation. Supported aggregate functions are `COUNT`, `SUM`, `AVG`,
+`MIN`, `MAX`, and `COUNT(DISTINCT ...)`. The query can use `WHERE`, `HAVING`, and
+aggregate `FILTER` clauses. It can also omit the grouping key from the SELECT list.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.event_counts AS
+SELECT enabled, COUNT(*) AS events, COUNT(DISTINCT id) AS event_ids
+FROM events
+GROUP BY enabled;
+
+REFRESH MATERIALIZED VIEW paimon.default.event_counts;
+```
+
+Paimon reads affected grouping keys from changed row-ID ranges in the previous and current
+source snapshots. Spark evaluates the aggregates over the complete groups for those keys,
+including all rows that share a NULL key. Eligible key and WHERE predicates prune unrelated
+source files. Paimon applies the change in multiplicity of each projected row and commits it
+with the source position in the same target snapshot.
+
+Refresh can rebuild the view when the required history is unavailable, the read schema changes,
+or the affected keys or projected changes exceed the incremental budget. It also rebuilds when
+the previous aggregate values cannot be reproduced exactly. Examples include floating-point
+`SUM` and `AVG`, and sums whose accumulator can overflow given the source size and value type.
