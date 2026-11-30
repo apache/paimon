@@ -2489,6 +2489,14 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "The definition query text of materialized table, text is expanded in contrast to the original SQL.");
 
+    @ExcludeFromDocumentation("Only used internally to support materialized table")
+    public static final ConfigOption<Boolean> MATERIALIZED_TABLE_SPARK_VIEW =
+            key("materialized-table.spark-view")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether Spark manages the materialized view and its refresh.");
+
     public static final ConfigOption<Boolean> DISABLE_ALTER_COLUMN_NULL_TO_NOT_NULL =
             ConfigOptions.key("alter-column-null-to-not-null.disabled")
                     .booleanType()

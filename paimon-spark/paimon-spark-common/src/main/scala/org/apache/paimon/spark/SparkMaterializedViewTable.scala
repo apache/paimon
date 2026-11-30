@@ -52,7 +52,3 @@ final case class SparkMaterializedViewTable(table: FileStoreTable) extends Table
     builder
   }
 }
-
-object SparkMaterializedViewTable {
-  final val OPTION = "materialized-table.spark-view"
-}

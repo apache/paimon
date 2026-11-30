@@ -105,6 +105,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.FILE_FORMAT;
+import static org.apache.paimon.CoreOptions.MATERIALIZED_TABLE_SPARK_VIEW;
 import static org.apache.paimon.CoreOptions.TYPE;
 import static org.apache.paimon.TableType.FORMAT_TABLE;
 import static org.apache.paimon.spark.SparkCatalogOptions.DEFAULT_DATABASE;
@@ -1035,7 +1036,7 @@ public class SparkCatalog extends SparkBaseCatalog
                     withBranchFromOptions(
                             catalogName, toIdentifier(ident, catalogName), extraOptions);
             org.apache.paimon.table.Table table = catalog.getTable(tblIdent);
-            String viewKey = SparkMaterializedViewTable$.MODULE$.OPTION();
+            String viewKey = MATERIALIZED_TABLE_SPARK_VIEW.key();
             if (table instanceof FileStoreTable
                     && Boolean.parseBoolean(table.options().get(viewKey))) {
                 // View identity and its stored query are catalog metadata.

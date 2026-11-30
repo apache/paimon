@@ -49,8 +49,10 @@ case class PaimonCreateTableLikeCommand(
     val originalProperties = sourceTable.properties().asScala.toMap
     val sourceProperties = sourceTable match {
       case _: SparkMaterializedViewTable =>
-        originalProperties - SparkMaterializedViewTable.OPTION -
-          CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY.key()
+        originalProperties -- Seq(
+          CoreOptions.TYPE.key(),
+          CoreOptions.MATERIALIZED_TABLE_SPARK_VIEW.key(),
+          CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY.key())
       case _ => originalProperties
     }
     val sourceProvider =

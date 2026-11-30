@@ -18,7 +18,8 @@
 
 package org.apache.paimon.spark
 
-import org.apache.paimon.CoreOptions.{BUCKET, DATA_EVOLUTION_ENABLED, DELETION_VECTORS_ENABLED, FILE_FORMAT, MATERIALIZED_TABLE_DEFINITION_QUERY, ROW_TRACKING_ENABLED}
+import org.apache.paimon.CoreOptions.{BUCKET, DATA_EVOLUTION_ENABLED, DELETION_VECTORS_ENABLED, FILE_FORMAT, MATERIALIZED_TABLE_DEFINITION_QUERY, MATERIALIZED_TABLE_SPARK_VIEW, ROW_TRACKING_ENABLED, TYPE}
+import org.apache.paimon.TableType
 import org.apache.paimon.catalog.Catalog.ViewNotExistException
 import org.apache.paimon.data.InternalRow
 import org.apache.paimon.format.row.RowFileFormatFactory
@@ -74,13 +75,14 @@ private[spark] object SparkMaterializedView {
     )
     val properties = Map(
       TableCatalog.PROP_PROVIDER -> SparkSource.NAME,
+      TYPE.key() -> TableType.MATERIALIZED_TABLE.toString,
       BUCKET.key() -> "-1",
       ROW_TRACKING_ENABLED.key() -> "true",
       DATA_EVOLUTION_ENABLED.key() -> "true",
       DELETION_VECTORS_ENABLED.key() -> "true",
       FILE_FORMAT.key() -> RowFileFormatFactory.IDENTIFIER,
       MATERIALIZED_TABLE_DEFINITION_QUERY.key() -> definition,
-      SparkMaterializedViewTable.OPTION -> "true"
+      MATERIALIZED_TABLE_SPARK_VIEW.key() -> "true"
     )
     val staged =
       try {

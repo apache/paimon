@@ -151,6 +151,7 @@ import static org.apache.flink.table.types.utils.TypeConversions.fromLogicalToDa
 import static org.apache.flink.table.utils.EncodingUtils.decodeBase64ToBytes;
 import static org.apache.flink.table.utils.EncodingUtils.encodeBytesToBase64;
 import static org.apache.paimon.CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY;
+import static org.apache.paimon.CoreOptions.MATERIALIZED_TABLE_SPARK_VIEW;
 import static org.apache.paimon.CoreOptions.PATH;
 import static org.apache.paimon.catalog.Catalog.COMMENT_PROP;
 import static org.apache.paimon.catalog.Catalog.LAST_UPDATE_TIME_PROP;
@@ -1208,7 +1209,9 @@ public class FlinkCatalog extends AbstractCatalog {
         FlinkDescriptorProperties.removeSchemaKeys(SCHEMA, schema, newOptions);
 
         Options options = Options.fromMap(newOptions);
-        if (TableType.MATERIALIZED_TABLE == options.get(CoreOptions.TYPE)) {
+        // Spark manages refreshes for its materialized views. Flink reads their backing tables.
+        if (TableType.MATERIALIZED_TABLE == options.get(CoreOptions.TYPE)
+                && !options.get(MATERIALIZED_TABLE_SPARK_VIEW)) {
             return buildMaterializedTable(table, newOptions, schema, options);
         }
         return new DataCatalogTable(

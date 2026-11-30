@@ -18,7 +18,7 @@
 
 package org.apache.paimon.spark.sql
 
-import org.apache.paimon.Snapshot
+import org.apache.paimon.{CoreOptions, Snapshot, TableType}
 import org.apache.paimon.catalog.Identifier
 import org.apache.paimon.format.blob.BlobFileFormat.isBlobFile
 import org.apache.paimon.io.DataFileMeta
@@ -66,6 +66,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
         sql(s"USE paimon.$dbName0")
       }
       val target = table("pose_mv")
+      assert(target.options().get(CoreOptions.TYPE.key()) == TableType.MATERIALIZED_TABLE.toString)
       val bootstrap = target.snapshotManager().latestSnapshot()
       checkProgress(bootstrap, first)
       assert(
@@ -309,6 +310,10 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       sql("CREATE TABLE copy_of_pose LIKE pose_mv")
       sql("INSERT INTO copy_of_pose SELECT * FROM pose_mv")
       checkAnswer(sql("SELECT * FROM copy_of_pose"), Row(1))
+      val copiedOptions = table("copy_of_pose").coreOptions().toConfiguration()
+      assert(copiedOptions.get(CoreOptions.TYPE) == TableType.TABLE)
+      assert(!copiedOptions.get(CoreOptions.MATERIALIZED_TABLE_SPARK_VIEW))
+      assert(copiedOptions.get(CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY) == null)
     }
   }
 
