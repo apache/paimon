@@ -1219,30 +1219,31 @@ case class MergeIntoPaimonDataEvolutionTable(
     }
   }
 
-  private def disjointInsertCondition: Option[Expression] = {
-    notMatchedActions match {
-      case Seq(InsertAction(Some(condition), _))
-          if matchedActions.nonEmpty && matchedActions.forall(_.isInstanceOf[DeleteAction]) &&
-            notMatchedBySourceActions.isEmpty && matchedCondition.deterministic &&
-            !SubqueryExpression.hasSubquery(matchedCondition) =>
-        sourceLiteralEquality(condition).collect {
-          case (attribute, insertValue) if splitConjunctivePredicates(matchedCondition).exists {
-                conjunct =>
-                  sourceLiteralEquality(conjunct).exists {
-                    case (matchAttribute, matchValue) =>
-                      attribute.exprId == matchAttribute.exprId &&
-                      EqualTo(insertValue, matchValue).eval() == false
-                  }
-              } =>
-            condition
-        }
-      case _ => None
+  private def disjointInsertFilter: Option[Expression] = {
+    if (!matchedCondition.deterministic || SubqueryExpression.hasSubquery(matchedCondition)) {
+      return None
     }
+    val matchEqualities =
+      splitConjunctivePredicates(matchedCondition).flatMap(sourceLiteralEquality)
+    val disjointConditions = notMatchedActions.collect {
+      case InsertAction(Some(condition), _) if sourceLiteralEquality(condition).exists {
+            case (attribute, insertValue) =>
+              matchEqualities.exists {
+                case (matchAttribute, matchValue) =>
+                  attribute.exprId == matchAttribute.exprId &&
+                  EqualTo(insertValue, matchValue).eval() == false
+              }
+          } =>
+        condition
+    }
+    // Keep all potentially eligible rows. MergeRows still selects the first applicable action.
+    if (disjointConditions.size == notMatchedActions.size) disjointConditions.reduceOption(Or)
+    else None
   }
 
   private def insertActionInvoke(
       sparkSession: SparkSession,
-      touchedFileTargetRelation: DataSourceV2Relation,
+      touchedFileTargetRelation: => DataSourceV2Relation,
       persistSourceDss: Option[Dataset[Row]],
       sharedMatches: Option[SharedMergeJoin]): Seq[CommitMessage] = {
     val sourceReadPlan = persistSourceDss.map(_.queryExecution.logical).getOrElse(sourceTable)
@@ -1255,7 +1256,7 @@ case class MergeIntoPaimonDataEvolutionTable(
           plan.output.filter(attr => sourceIds.contains(attr.exprId)),
           Filter(IsNull(shared.targetMarker(plan)), plan))
       case None =>
-        disjointInsertCondition match {
+        disjointInsertFilter match {
           case Some(condition) =>
             // Rows passing this INSERT condition cannot satisfy ON for any target row.
             Filter(condition, sourceReadPlan)
