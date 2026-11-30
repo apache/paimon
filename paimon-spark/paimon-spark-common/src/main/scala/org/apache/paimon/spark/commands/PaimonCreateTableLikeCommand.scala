@@ -19,7 +19,7 @@
 package org.apache.paimon.spark.commands
 
 import org.apache.paimon.CoreOptions
-import org.apache.paimon.spark.SparkSource
+import org.apache.paimon.spark.{SparkMaterializedViewTable, SparkSource}
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{Row, SparkSession}
@@ -46,7 +46,14 @@ case class PaimonCreateTableLikeCommand(
 
   override def run(sparkSession: SparkSession): Seq[Row] = {
     val sourceTable = sourceCatalog.loadTable(sourceIdent)
-    val sourceProperties = sourceTable.properties().asScala.toMap
+    val originalProperties = sourceTable.properties().asScala.toMap
+    val sourceProperties = sourceTable match {
+      case _: SparkMaterializedViewTable =>
+        originalProperties.filterNot {
+          case (key, _) => key == CoreOptions.TYPE.key() || key.startsWith("materialized-table.")
+        }
+      case _ => originalProperties
+    }
     val sourceProvider =
       normalizedProvider(sourceProperties.get(TableCatalog.PROP_PROVIDER), unknownProvider)
     val targetProvider = normalizedProvider(

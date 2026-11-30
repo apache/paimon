@@ -89,6 +89,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
 
     private @Nullable Long rowIdCheckFromSnapshot;
     private @Nullable RowIdConflictCheckStrategy rowIdConflictCheckStrategy;
+    private boolean materializedTableRefresh;
 
     public DataEvolutionConflictDetection(
             String tableName,
@@ -128,6 +129,18 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
     public void setRowIdCheckFromSnapshotForMaterializeDvCompaction(
             @Nullable Long rowIdCheckFromSnapshot) {
         setRowIdCheckFromSnapshot(rowIdCheckFromSnapshot, MaterializeDvRowIdConflictCheck.INSTANCE);
+    }
+
+    @Override
+    public void setMaterializedTableRefresh(boolean enabled) {
+        this.materializedTableRefresh = enabled;
+    }
+
+    @Override
+    public boolean shouldCheckAppendFiles(List<? extends FileEntry> appendFiles) {
+        return materializedTableRefresh
+                && appendFiles.stream()
+                        .anyMatch(file -> file.kind() == FileKind.ADD && file.firstRowId() != null);
     }
 
     private void setRowIdCheckFromSnapshot(
@@ -415,7 +428,8 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
     }
 
     public boolean supportsStreamingConflicts() {
-        return streamingConflictsSupported;
+        // Refresh imports use the ordinary checker's row-ID existence and overlap rules.
+        return streamingConflictsSupported && !materializedTableRefresh;
     }
 
     /**
@@ -558,9 +572,13 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             @Nullable RowIdConflictChecker rowIdConflictChecker,
             CommitKind commitKind,
             String baseCommitUser) {
+        // A refresh can import source row IDs that are absent from the current target.
+        boolean checkAddedRowIds = !materializedTableRefresh || commitKind == CommitKind.COMPACT;
         Optional<RuntimeException> exception =
-                checkRowIdExistence(
-                        baseEntries, deltaEntries, latestSnapshot.nextRowId(), commitKind);
+                checkAddedRowIds
+                        ? checkRowIdExistence(
+                                baseEntries, deltaEntries, latestSnapshot.nextRowId(), commitKind)
+                        : checkDeletedFileRowIdExistence(baseEntries, deltaEntries);
         if (exception.isPresent()) {
             return exception;
         }
@@ -586,7 +604,9 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
 
     private Optional<RuntimeException> checkRowIdRangeConflicts(
             CommitKind commitKind, Collection<SimpleFileEntry> mergedEntries) {
-        if (rowIdCheckFromSnapshot == null && commitKind != CommitKind.COMPACT) {
+        if (rowIdCheckFromSnapshot == null
+                && commitKind != CommitKind.COMPACT
+                && !materializedTableRefresh) {
             return Optional.empty();
         }
 
