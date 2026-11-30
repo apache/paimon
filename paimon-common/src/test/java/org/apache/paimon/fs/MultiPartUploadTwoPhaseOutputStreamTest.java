@@ -124,6 +124,62 @@ class MultiPartUploadTwoPhaseOutputStreamTest {
     }
 
     @Test
+    void testFinalPartFailureAbortsUpload() throws IOException {
+        assertFinalPartFailureAbortsUpload(false);
+    }
+
+    @Test
+    void testAbortFailureDoesNotReplaceFinalPartFailure() throws IOException {
+        assertFinalPartFailureAbortsUpload(true);
+    }
+
+    private void assertFinalPartFailureAbortsUpload(boolean failAbort) throws IOException {
+        IOException uploadFailure = new IOException("last part failed");
+        IOException abortFailure = new IOException("abort failed");
+        FakeMultiPartUploadStore failingStore =
+                new FakeMultiPartUploadStore() {
+                    @Override
+                    public TestPart uploadPart(
+                            String objectName,
+                            String uploadId,
+                            int partNumber,
+                            File file,
+                            int byteLength)
+                            throws IOException {
+                        if (partNumber == 2) {
+                            throw uploadFailure;
+                        }
+                        return super.uploadPart(objectName, uploadId, partNumber, file, byteLength);
+                    }
+
+                    @Override
+                    public void abortMultipartUpload(String objectName, String uploadId)
+                            throws IOException {
+                        super.abortMultipartUpload(objectName, uploadId);
+                        if (failAbort) {
+                            throw abortFailure;
+                        }
+                    }
+                };
+        TestMultiPartUploadTwoPhaseOutputStream stream =
+                new TestMultiPartUploadTwoPhaseOutputStream(failingStore, objectPath, 5);
+        stream.write("abcdef".getBytes(StandardCharsets.UTF_8));
+        assertThat(failingStore.getUploadedParts()).hasSize(1);
+        assertThatThrownBy(stream::closeForCommit)
+                .isInstanceOf(IOException.class)
+                .hasCause(uploadFailure)
+                .satisfies(
+                        failure -> {
+                            if (failAbort) {
+                                assertThat(failure.getSuppressed()).containsExactly(abortFailure);
+                            }
+                        });
+        assertThat(failingStore.getAbortedUploadId()).isEqualTo(failingStore.getStartedUploadId());
+        assertThat(failingStore.getCompletedUploadId()).isNull();
+        stream.close();
+    }
+
+    @Test
     void testBigWriteSplitByThreshold() throws IOException {
         TestMultiPartUploadTwoPhaseOutputStream stream =
                 new TestMultiPartUploadTwoPhaseOutputStream(store, objectPath, 5);
@@ -246,7 +302,7 @@ class MultiPartUploadTwoPhaseOutputStreamTest {
         }
 
         @Override
-        public void abortMultipartUpload(String objectName, String uploadId) {
+        public void abortMultipartUpload(String objectName, String uploadId) throws IOException {
             this.abortedUploadId = uploadId;
         }
 
