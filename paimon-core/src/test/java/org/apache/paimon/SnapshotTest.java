@@ -86,7 +86,7 @@ public class SnapshotTest {
         sources.put("events@main", 7L);
         sources.put("annotations@main", 3_000_000_000L);
         Snapshot original = createSnapshotWithMillis(1L, 1000L);
-        Snapshot updated = original.withRefreshState(new Snapshot.RefreshState(sources));
+        Snapshot updated = original.withRefreshState(new RefreshState(sources));
         sources.put("events@main", 8L);
 
         assertThat(updated.refreshState().sourceSnapshots())
@@ -111,8 +111,7 @@ public class SnapshotTest {
         Snapshot snapshot =
                 createSnapshotWithMillis(1L, 1000L)
                         .withRefreshState(
-                                new Snapshot.RefreshState(
-                                        Collections.singletonMap("events@main", 7L)));
+                                new RefreshState(Collections.singletonMap("events@main", 7L)));
 
         Changelog changelog = new Changelog(snapshot);
         assertThat(Changelog.fromJson(changelog.toJson()).refreshState())

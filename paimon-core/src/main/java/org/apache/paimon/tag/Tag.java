@@ -18,6 +18,7 @@
 
 package org.apache.paimon.tag;
 
+import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;

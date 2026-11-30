@@ -30,8 +30,6 @@ import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonPro
 import javax.annotation.Nullable;
 
 import java.io.Serializable;
-import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -556,37 +554,6 @@ public class Snapshot implements Serializable {
                 && Objects.equals(nextRowId, that.nextRowId)
                 && operation == that.operation
                 && Objects.equals(refreshState, that.refreshState);
-    }
-
-    /** Source snapshot IDs applied by a materialized table refresh. */
-    @JsonIgnoreProperties(ignoreUnknown = true)
-    public static final class RefreshState implements Serializable {
-
-        private static final long serialVersionUID = 1L;
-
-        private final Map<String, Long> sourceSnapshots;
-
-        @JsonCreator
-        public RefreshState(@JsonProperty("sourceSnapshots") Map<String, Long> sourceSnapshots) {
-            this.sourceSnapshots =
-                    Collections.unmodifiableMap(new LinkedHashMap<>(sourceSnapshots));
-        }
-
-        @JsonGetter("sourceSnapshots")
-        public Map<String, Long> sourceSnapshots() {
-            return sourceSnapshots;
-        }
-
-        @Override
-        public boolean equals(Object other) {
-            return other instanceof RefreshState
-                    && sourceSnapshots.equals(((RefreshState) other).sourceSnapshots);
-        }
-
-        @Override
-        public int hashCode() {
-            return sourceSnapshots.hashCode();
-        }
     }
 
     /** Type of changes in this snapshot. */
