@@ -20,14 +20,21 @@ package org.apache.paimon;
 
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.tag.Tag;
 import org.apache.paimon.utils.ChangelogManager;
 import org.apache.paimon.utils.SnapshotManager;
 
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
+import java.time.LocalDateTime;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.apache.paimon.catalog.Identifier.DEFAULT_MAIN_BRANCH;
+import static org.apache.paimon.utils.SnapshotManagerTest.createSnapshotWithMillis;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Test for snapshots. */
@@ -69,6 +76,52 @@ public class SnapshotTest {
                                 + "}");
         assertThat(snapshot.uuid()).isNull();
         assertThat(snapshot.writerVersion()).isNull();
+        assertThat(snapshot.refreshState()).isNull();
+        assertThat(snapshot.toJson()).doesNotContain("\"refreshState\"");
+    }
+
+    @Test
+    public void testRefreshStateRoundTrip() {
+        Map<String, Long> sources = new LinkedHashMap<>();
+        sources.put("events@main", 7L);
+        sources.put("annotations@main", 3_000_000_000L);
+        Snapshot original = createSnapshotWithMillis(1L, 1000L);
+        Snapshot updated = original.withRefreshState(new Snapshot.RefreshState(sources));
+        sources.put("events@main", 8L);
+
+        assertThat(updated.refreshState().sourceSnapshots())
+                .hasSize(2)
+                .containsEntry("events@main", 7L)
+                .containsEntry("annotations@main", 3_000_000_000L);
+        assertThat(original.refreshState()).isNull();
+        assertThat(updated).isNotEqualTo(original);
+        assertThat(updated.withRefreshState(null)).isEqualTo(original);
+
+        String json = updated.toJson();
+        assertThat(json).contains("\"refreshState\"", "\"sourceSnapshots\"");
+        Snapshot restored = Snapshot.fromJson(json);
+        assertThat(restored).isEqualTo(updated).hasSameHashCodeAs(updated);
+        String extendedJson =
+                json.replace("\"sourceSnapshots\"", "\"futureField\":true,\"sourceSnapshots\"");
+        assertThat(Snapshot.fromJson(extendedJson)).isEqualTo(updated);
+    }
+
+    @Test
+    public void testRefreshStateInTagAndChangelog() {
+        Snapshot snapshot =
+                createSnapshotWithMillis(1L, 1000L)
+                        .withRefreshState(
+                                new Snapshot.RefreshState(
+                                        Collections.singletonMap("events@main", 7L)));
+
+        Changelog changelog = new Changelog(snapshot);
+        assertThat(Changelog.fromJson(changelog.toJson()).refreshState())
+                .isEqualTo(snapshot.refreshState());
+
+        Tag tag =
+                Tag.fromSnapshotAndTagTtl(
+                        snapshot, Duration.ofHours(1), LocalDateTime.of(2025, 1, 1, 0, 0));
+        assertThat(Tag.fromJson(tag.toJson()).trimToSnapshot()).isEqualTo(snapshot);
     }
 
     @Test

@@ -30,6 +30,8 @@ import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonPro
 import javax.annotation.Nullable;
 
 import java.io.Serializable;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -73,6 +75,7 @@ public class Snapshot implements Serializable {
     protected static final String FIELD_PROPERTIES = "properties";
     protected static final String FIELD_NEXT_ROW_ID = "nextRowId";
     protected static final String FIELD_OPERATION = "operation";
+    protected static final String FIELD_REFRESH_STATE = "refreshState";
 
     // version of snapshot
     @JsonProperty(FIELD_VERSION)
@@ -203,6 +206,11 @@ public class Snapshot implements Serializable {
     @Nullable
     protected final Operation operation;
 
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonProperty(FIELD_REFRESH_STATE)
+    @Nullable
+    protected final RefreshState refreshState;
+
     public Snapshot(
             long id,
             long schemaId,
@@ -253,6 +261,59 @@ public class Snapshot implements Serializable {
                 operation);
     }
 
+    public Snapshot(
+            int version,
+            @Nullable String uuid,
+            long id,
+            long schemaId,
+            String baseManifestList,
+            @Nullable Long baseManifestListSize,
+            String deltaManifestList,
+            @Nullable Long deltaManifestListSize,
+            @Nullable String changelogManifestList,
+            @Nullable Long changelogManifestListSize,
+            @Nullable String indexManifest,
+            String commitUser,
+            @Nullable String writerVersion,
+            long commitIdentifier,
+            CommitKind commitKind,
+            long timeMillis,
+            long totalRecordCount,
+            long deltaRecordCount,
+            @Nullable Long changelogRecordCount,
+            @Nullable Long watermark,
+            @Nullable String statistics,
+            @Nullable Map<String, String> properties,
+            @Nullable Long nextRowId,
+            @Nullable Operation operation) {
+        this(
+                version,
+                uuid,
+                id,
+                schemaId,
+                baseManifestList,
+                baseManifestListSize,
+                deltaManifestList,
+                deltaManifestListSize,
+                changelogManifestList,
+                changelogManifestListSize,
+                indexManifest,
+                commitUser,
+                writerVersion,
+                commitIdentifier,
+                commitKind,
+                timeMillis,
+                totalRecordCount,
+                deltaRecordCount,
+                changelogRecordCount,
+                watermark,
+                statistics,
+                properties,
+                nextRowId,
+                operation,
+                null);
+    }
+
     @JsonCreator
     public Snapshot(
             @JsonProperty(FIELD_VERSION) int version,
@@ -279,7 +340,8 @@ public class Snapshot implements Serializable {
             @JsonProperty(FIELD_STATISTICS) @Nullable String statistics,
             @JsonProperty(FIELD_PROPERTIES) @Nullable Map<String, String> properties,
             @JsonProperty(FIELD_NEXT_ROW_ID) @Nullable Long nextRowId,
-            @JsonProperty(FIELD_OPERATION) @Nullable Operation operation) {
+            @JsonProperty(FIELD_OPERATION) @Nullable Operation operation,
+            @JsonProperty(FIELD_REFRESH_STATE) @Nullable RefreshState refreshState) {
         this.version = version;
         this.uuid = uuid;
         this.id = id;
@@ -304,6 +366,7 @@ public class Snapshot implements Serializable {
         this.properties = properties;
         this.nextRowId = nextRowId;
         this.operation = operation;
+        this.refreshState = refreshState;
     }
 
     @JsonGetter(FIELD_VERSION)
@@ -439,6 +502,44 @@ public class Snapshot implements Serializable {
         return operation;
     }
 
+    @JsonGetter(FIELD_REFRESH_STATE)
+    @Nullable
+    public RefreshState refreshState() {
+        return refreshState;
+    }
+
+    public Snapshot withRefreshState(@Nullable RefreshState state) {
+        if (Objects.equals(refreshState, state)) {
+            return this;
+        }
+        return new Snapshot(
+                version,
+                uuid,
+                id,
+                schemaId,
+                baseManifestList,
+                baseManifestListSize,
+                deltaManifestList,
+                deltaManifestListSize,
+                changelogManifestList,
+                changelogManifestListSize,
+                indexManifest,
+                commitUser,
+                writerVersion,
+                commitIdentifier,
+                commitKind,
+                timeMillis,
+                totalRecordCount,
+                deltaRecordCount,
+                changelogRecordCount,
+                watermark,
+                statistics,
+                properties,
+                nextRowId,
+                operation,
+                state);
+    }
+
     public String toJson() {
         return JsonSerdeUtil.toJson(this);
     }
@@ -469,7 +570,8 @@ public class Snapshot implements Serializable {
                 statistics,
                 properties,
                 nextRowId,
-                operation);
+                operation,
+                refreshState);
     }
 
     @Override
@@ -504,7 +606,39 @@ public class Snapshot implements Serializable {
                 && Objects.equals(statistics, that.statistics)
                 && Objects.equals(properties, that.properties)
                 && Objects.equals(nextRowId, that.nextRowId)
-                && operation == that.operation;
+                && operation == that.operation
+                && Objects.equals(refreshState, that.refreshState);
+    }
+
+    /** Source snapshot IDs applied by a materialized table refresh. */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static final class RefreshState implements Serializable {
+
+        private static final long serialVersionUID = 1L;
+
+        private final Map<String, Long> sourceSnapshots;
+
+        @JsonCreator
+        public RefreshState(@JsonProperty("sourceSnapshots") Map<String, Long> sourceSnapshots) {
+            this.sourceSnapshots =
+                    Collections.unmodifiableMap(new LinkedHashMap<>(sourceSnapshots));
+        }
+
+        @JsonGetter("sourceSnapshots")
+        public Map<String, Long> sourceSnapshots() {
+            return sourceSnapshots;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof RefreshState
+                    && sourceSnapshots.equals(((RefreshState) other).sourceSnapshots);
+        }
+
+        @Override
+        public int hashCode() {
+            return sourceSnapshots.hashCode();
+        }
     }
 
     /** Type of changes in this snapshot. */
