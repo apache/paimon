@@ -33,7 +33,7 @@ import org.apache.paimon.types.RowType
 import org.apache.paimon.utils.InternalRowUtils
 
 import org.apache.spark.sql.{DataFrame, PaimonUtils, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, InSet}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression, InSet, IsNull, Or}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan}
 import org.apache.spark.sql.connector.expressions.filter.{Predicate => SparkPredicate}
 import org.apache.spark.sql.connector.read.ScanBuilder
@@ -48,8 +48,8 @@ import java.util.{Collections, HashMap => JHashMap, List => JList, Map => JMap, 
 
 import scala.collection.JavaConverters._
 
-/** Evaluates an inner join on the exact files and read schemas selected by the refresher. */
-final private[spark] class SparkMaterializedInnerJoin(
+/** Evaluates a join on the exact files and read schemas selected by the refresher. */
+final private[spark] class SparkMaterializedJoin(
     spark: SparkSession,
     plan: LogicalPlan,
     sides: Seq[(DataSourceV2Relation, AttributeReference, Source)],
@@ -145,7 +145,7 @@ final private[spark] class SparkMaterializedInnerJoin(
       .zip(inputs.asScala)
       .map {
         case ((relation, key, source), table) =>
-          relation -> scan(relation, key, table, Option(source.scanPredicate()), keys)
+          relation -> scan(relation, key, table, source, keys)
       }
       .toMap
     val pinned = plan.transformUp { case relation: DataSourceV2Relation => scans(relation) }
@@ -156,26 +156,41 @@ final private[spark] class SparkMaterializedInnerJoin(
       relation: DataSourceV2Relation,
       key: AttributeReference,
       table: FileStoreTable,
-      predicate: Option[Predicate],
+      source: Source,
       keys: Option[JSet[BinaryRow]]): LogicalPlan = {
     if (table == null) {
       return LocalRelation(relation.output)
     }
-    val reader = table.newReadBuilder()
-    predicate.foreach(reader.withFilter(_))
-    val keyType = table.rowType().project(key.name)
+    val selection = keys.map {
+      values =>
+        val (nullKeys, nonNullKeys) = values.asScala.toSeq.partition(_.isNullAt(0))
+        (nonNullKeys, nullKeys.nonEmpty && source.preservesUnmatchedRows())
+    }
     if (
-      SparkMaterializedView.supportsFileComparison(key.dataType) ||
-      table.partitionKeys().contains(key.name)
+      selection.exists { case (nonNullKeys, includeNull) => nonNullKeys.isEmpty && !includeNull }
     ) {
-      keys.foreach {
-        values =>
+      return LocalRelation(relation.output)
+    }
+    val reader = table.newReadBuilder()
+    Option(source.scanPredicate()).foreach(reader.withFilter(_))
+    val keyType = table.rowType().project(key.name)
+    val canPruneNonNullKeys =
+      SparkMaterializedView.supportsFileComparison(key.dataType) ||
+        table.partitionKeys().contains(key.name)
+    selection.foreach {
+      case (nonNullKeys, includeNull) if nonNullKeys.isEmpty || canPruneNonNullKeys =>
+        val builder = new PredicateBuilder(table.rowType())
+        val index = table.rowType().getFieldIndex(key.name)
+        val filters = Seq.newBuilder[Predicate]
+        if (nonNullKeys.nonEmpty) {
           val getter = InternalRowUtils.createNullCheckingFieldGetter(keyType.getTypeAt(0), 0)
-          reader.withFilter(
-            new PredicateBuilder(table.rowType()).in(
-              table.rowType().getFieldIndex(key.name),
-              values.asScala.iterator.map(getter.getFieldOrNull).toList.asJava))
-      }
+          filters += builder.in(index, nonNullKeys.map(getter.getFieldOrNull).asJava)
+        }
+        if (includeNull) {
+          filters += builder.isNull(index)
+        }
+        reader.withFilter(PredicateBuilder.or(filters.result().asJava))
+      case _ =>
     }
     // Known splits keep the captured read schema, including after a schema-only change.
     val splits = reader.newScan().plan().splits().asScala.toArray
@@ -190,11 +205,18 @@ final private[spark] class SparkMaterializedInnerJoin(
     }
     val pinned =
       SparkShimLoader.shim.copyDataSourceV2Relation(relation, sparkTable, relation.output)
-    keys match {
-      case Some(values) =>
-        val row = SparkInternalRow.create(keyType)
-        val literals = values.asScala.iterator.map(value => row.replace(value).get(0, key.dataType))
-        Filter(InSet(key, literals.toSet), pinned)
+    selection match {
+      case Some((nonNullKeys, includeNull)) =>
+        val filters = Seq.newBuilder[Expression]
+        if (nonNullKeys.nonEmpty) {
+          val row = SparkInternalRow.create(keyType)
+          val literals = nonNullKeys.iterator.map(value => row.replace(value).get(0, key.dataType))
+          filters += InSet(key, literals.toSet)
+        }
+        if (includeNull) {
+          filters += IsNull(key)
+        }
+        Filter(filters.result().reduceLeft(Or), pinned)
       case None => pinned
     }
   }

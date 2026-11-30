@@ -60,7 +60,7 @@ import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTabl
 import static org.apache.paimon.utils.ExceptionUtils.findThrowable;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
-/** Plans a two-source equi-inner-join refresh and commits its projected-row changes. */
+/** Plans a two-source equi-join refresh and commits its projected-row changes. */
 @Experimental
 public final class DataEvolutionMaterializedJoinRefresh {
 
@@ -88,7 +88,7 @@ public final class DataEvolutionMaterializedJoinRefresh {
         RefreshState previous = base == null ? null : base.refreshState();
         checkArgument(
                 !sameSource(left.table, right.table),
-                "A materialized INNER JOIN requires two distinct sources.");
+                "A materialized JOIN requires two distinct sources.");
         String leftId = MaterializedSource.sourceIdentity(left.table);
         String rightId = MaterializedSource.sourceIdentity(right.table);
         if (leftId.equals(rightId)) {
@@ -113,9 +113,14 @@ public final class DataEvolutionMaterializedJoinRefresh {
                 return;
             }
         }
+        boolean hasLeftSnapshot = after.get(0) != null;
+        boolean hasRightSnapshot = after.get(1) != null;
+        boolean canProduceRows =
+                (hasLeftSnapshot && (hasRightSnapshot || left.preservesUnmatchedRows))
+                        || (hasRightSnapshot && right.preservesUnmatchedRows);
         try (TableCommitImpl commit = newCommit(target, user, true)) {
             List<CommitMessage> messages =
-                    after.contains(null) ? Collections.emptyList() : query.write(target, after);
+                    canProduceRows ? query.write(target, after) : Collections.emptyList();
             publish(commit, messages, state, user);
         }
     }
@@ -189,7 +194,7 @@ public final class DataEvolutionMaterializedJoinRefresh {
                             table.newRead().withReadType(keyType).createReader(scan.plan()))) {
                 while (rows.hasNext()) {
                     InternalRow row = rows.next();
-                    if (row.isNullAt(0)) {
+                    if (row.isNullAt(0) && !definition.preservesUnmatchedRows) {
                         continue;
                     }
                     BinaryRow value = serializer.toBinaryRow(row);
@@ -213,28 +218,46 @@ public final class DataEvolutionMaterializedJoinRefresh {
         private final List<String> columns;
         private final String key;
         @Nullable private final Predicate scanPredicate;
+        private final boolean preservesUnmatchedRows;
 
         public Source(
                 FileStoreTable table,
                 List<String> columns,
                 String key,
                 @Nullable Predicate scanPredicate) {
+            this(table, columns, key, scanPredicate, false);
+        }
+
+        public Source(
+                FileStoreTable table,
+                List<String> columns,
+                String key,
+                @Nullable Predicate scanPredicate,
+                boolean preservesUnmatchedRows) {
             checkArgument(columns.contains(key), "Expected the join key in the input columns.");
             this.table = table;
             this.columns = new ArrayList<>(columns);
             this.key = key;
             this.scanPredicate = scanPredicate;
+            this.preservesUnmatchedRows = preservesUnmatchedRows;
         }
 
         @Nullable
         public Predicate scanPredicate() {
             return scanPredicate;
         }
+
+        public boolean preservesUnmatchedRows() {
+            return preservesUnmatchedRows;
+        }
     }
 
     /** Evaluates a bound query at pinned snapshots in left-to-right source order. */
     public interface JoinQuery {
-        /** Stage the complete result in the target, using a write-only writer. */
+        /**
+         * Stage the complete result in the target, using a write-only writer. A null input denotes
+         * a source without a snapshot and is evaluated as an empty relation.
+         */
         List<CommitMessage> write(FileStoreTable target, List<FileStoreTable> inputs)
                 throws Exception;
 
