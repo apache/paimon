@@ -1072,6 +1072,7 @@ class DataEvolutionIncrementalScanTest {
                         null,
                         null,
                         null,
+                        null,
                         null);
         private final Path spill = directory.resolve("spill");
 
