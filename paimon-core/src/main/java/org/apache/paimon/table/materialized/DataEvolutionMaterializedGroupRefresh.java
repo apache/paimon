@@ -27,6 +27,8 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RowRangeIndex;
 
 import javax.annotation.Nullable;
 
@@ -120,9 +122,8 @@ public final class DataEvolutionMaterializedGroupRefresh {
             Long nextRowId = version.head == null ? null : version.head.nextRowId();
             if (maxReplayRows != Long.MAX_VALUE
                     && (maxReplayRows == 0 || nextRowId == null || nextRowId > maxReplayRows)) {
-                // Metadata is enough to advance past changes that cannot affect the query.
-                return version.changes()
-                        .filter(List::isEmpty)
+                return version.keyChangeRanges()
+                        .filter(ranges -> !hasCandidateChanges(version, after, ranges))
                         .map(ignored -> Collections.emptyMap());
             }
             Set<BinaryRow> keys = new HashSet<>();
@@ -139,6 +140,30 @@ public final class DataEvolutionMaterializedGroupRefresh {
             }
             throw e;
         }
+    }
+
+    private boolean hasCandidateChanges(
+            MaterializedSource version, @Nullable FileStoreTable after, List<Range> ranges) {
+        if (ranges.isEmpty()) {
+            return false;
+        }
+        if (scanPredicate == null) {
+            return true;
+        }
+        // Prune changed ranges using metadata before deciding whether to rebuild.
+        RowRangeIndex changedRows = RowRangeIndex.create(ranges);
+        return hasChangedSplits(after, changedRows)
+                || hasChangedSplits(version.before(), changedRows);
+    }
+
+    private boolean hasChangedSplits(@Nullable FileStoreTable input, RowRangeIndex changedRows) {
+        return input != null
+                && !input.newScan()
+                        .withRowRangeIndex(changedRows)
+                        .withFilter(scanPredicate)
+                        .plan()
+                        .splits()
+                        .isEmpty();
     }
 
     /** Evaluates grouped results of a bound query at pinned snapshots. */

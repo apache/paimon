@@ -37,7 +37,7 @@ import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, Functio
 import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BinaryComparison, EqualTo, Expression, In, IsNotNull, IsNull, Literal, NamedExpression, Not, Or, Predicate, SubqueryExpression, Unevaluable, UnsafeProjection, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, Average, Count, Max, Min, Sum}
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
-import org.apache.spark.sql.catalyst.planning.PhysicalOperation
+import org.apache.spark.sql.catalyst.planning.{OperationHelper, PhysicalOperation}
 import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Project, SubqueryAlias}
 import org.apache.spark.sql.catalyst.trees.TreePattern
@@ -49,6 +49,7 @@ import org.apache.spark.sql.paimon.shims.SparkShimLoader
 import org.apache.spark.sql.types.{BooleanType, ByteType, DataType => SparkDataType, DateType, DecimalType, IntegerType, LongType, ShortType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 
+import scala.annotation.tailrec
 import scala.collection.JavaConverters._
 
 /** Creates and refreshes a Data Evolution materialized view from its SQL definition. */
@@ -173,7 +174,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     analyzed.foreach(plan => validateExpressions(plan.expressions))
     val plan = EliminateSubqueryAliases(ReplaceExpressions(analyzed))
     plan match {
-      case PhysicalOperation(_, _, aggregate: Aggregate) if sourceNames.size == 1 =>
+      case GroupedAggregate(aggregate) if sourceNames.size == 1 =>
         bindGroup(spark, plan, aggregate, sourceNames.head, session.conf.resolver)
       case PhysicalOperation(projects, filters, relation: DataSourceV2Relation)
           if sourceNames.size == 1 && matchesSource(
@@ -204,6 +205,26 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     }
   }
 
+  private object GroupedAggregate {
+    @tailrec
+    def unapply(plan: LogicalPlan): Option[Aggregate] = plan match {
+      case aggregate: Aggregate => Some(aggregate)
+      case project: Project => unapply(project.child)
+      case filter: Filter => unapply(filter.child)
+      case _ => None
+    }
+  }
+
+  private object GroupInputOperation extends OperationHelper {
+    override protected val collectAllFilters: Boolean = false
+
+    def unapply(plan: LogicalPlan): Option[(Seq[NamedExpression], Seq[Expression], LogicalPlan)] = {
+      // Resolve dependencies without letting projection cost limit alias substitution.
+      val (projects, filters, child, _) = collectProjectsAndFilters(plan, alwaysInline = true)
+      Some((projects.getOrElse(child.output), filters, child))
+    }
+  }
+
   private def bindGroup(
       spark: SparkSession,
       plan: LogicalPlan,
@@ -215,7 +236,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       case _ => throw new IllegalArgumentException(GroupRequirement)
     }
     val (projects, filters, relation, table) = aggregate.child match {
-      case PhysicalOperation(projects, predicates, source: DataSourceV2Relation)
+      case GroupInputOperation(projects, predicates, source: DataSourceV2Relation)
           if matchesSource(source, sourceName, resolver) && source.outputSet.contains(key) =>
         source.table match {
           case SparkTable(table: FileStoreTable) => (projects, predicates, source, table)

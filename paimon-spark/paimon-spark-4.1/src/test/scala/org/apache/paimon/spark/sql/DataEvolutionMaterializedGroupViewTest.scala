@@ -35,6 +35,10 @@ import scala.collection.JavaConverters._
 
 class DataEvolutionMaterializedGroupViewTest extends PaimonSparkTestBase {
 
+  private val dataEvolutionProperties =
+    "TBLPROPERTIES ('data-evolution.enabled'='true', 'row-tracking.enabled'='true', " +
+      "'deletion-vectors.enabled'='true', 'write-only'='true')"
+
   test("refresh aggregates after partial updates, grouping-key moves and deletion vectors") {
     withTable("events", "group_mv") {
       createEvents()
@@ -171,19 +175,45 @@ class DataEvolutionMaterializedGroupViewTest extends PaimonSparkTestBase {
     }
   }
 
-  test("track the physical column behind Spark's read-side CHAR projection") {
+  test("track aggregate and repeated WHERE references through Spark CHAR projections") {
     withTable("events", "group_mv") {
-      createEvents("CHAR(4)")
-      sql("""INSERT INTO events VALUES (1, 7, 'a', true, 1, 0), (2, 7, 'a', true, 1, 0),
-            |(3, 9, 'z', true, 1, 0)""".stripMargin)
-      val query = "SELECT g, COUNT(DISTINCT v) AS n, MIN(v) AS smallest FROM events GROUP BY g"
+      sql(s"CREATE TABLE events (id INT, g INT, v CHAR(4), flag CHAR(4)) $dataEvolutionProperties")
+      sql("""INSERT INTO events VALUES (1, 7, 'a', 'ok'), (2, 7, 'a', 'ok'),
+            |(3, 9, 'z', 'ok')""".stripMargin)
+      val query =
+        """SELECT g, COUNT(DISTINCT v) AS n, MIN(v) AS smallest
+          |FROM events WHERE flag >= 'a' AND flag <> 'bad'
+          |GROUP BY g HAVING COUNT(v) > 0""".stripMargin
       val initial = createAndCheck(query)
       checkAnswer(sql("SELECT * FROM group_mv"), Seq(Row(7, 1L, "a   "), Row(9, 1L, "z   ")))
       val stableId = groupRowIds(9)
 
       sql("UPDATE events SET v = 'bc' WHERE id = 2")
-      refreshAndCheck(query, initial, 1)
+      val updated = refreshAndCheck(query, initial, 1)
       checkAnswer(sql("SELECT * FROM group_mv"), Seq(Row(7, 2L, "a   "), Row(9, 1L, "z   ")))
+
+      sql("UPDATE events SET flag = 'bad' WHERE id = 2")
+      refreshAndCheck(query, updated, 1)
+      checkAnswer(sql("SELECT * FROM group_mv"), Seq(Row(7, 1L, "a   "), Row(9, 1L, "z   ")))
+      assert(groupRowIds(9) == stableId)
+    }
+  }
+
+  test("refresh repeated lateral references to an aggregate result") {
+    withTable("events", "group_mv") {
+      createEvents()
+      sql("INSERT INTO events VALUES (1, 7, 9, true, 1, 0), (2, 9, 25, true, 1, 0)")
+      val query =
+        """SELECT g, SUM(v) AS total, SQRT(total) AS magnitude, magnitude * magnitude AS squared
+          |FROM events GROUP BY g""".stripMargin
+      val initial = createAndCheck(query)
+      val stableId = groupRowIds(9)
+
+      sql("UPDATE events SET v = 16 WHERE id = 1")
+      refreshAndCheck(query, initial, 1)
+      checkAnswer(
+        sql("SELECT * FROM group_mv"),
+        Seq(Row(7, 16L, 4.0, 16.0), Row(9, 25L, 5.0, 25.0)))
       assert(groupRowIds(9) == stableId)
     }
   }
@@ -212,6 +242,29 @@ class DataEvolutionMaterializedGroupViewTest extends PaimonSparkTestBase {
     }
   }
 
+  test("advance the cursor without rebuilding when a WHERE predicate prunes all changes") {
+    withTable("events", "group_mv") {
+      sql(s"""CREATE TABLE events (id INT, g INT, v DOUBLE, enabled BOOLEAN, region STRING)
+             |PARTITIONED BY (region) $dataEvolutionProperties""".stripMargin)
+      sql("""INSERT INTO events VALUES (1, 7, 1.25, true, 'us'), (2, 9, 9.5, true, 'us'),
+            |(3, 7, 2.5, true, 'eu')""".stripMargin)
+      val query =
+        "SELECT g, SUM(v) AS total FROM events WHERE region = 'us' AND enabled GROUP BY g"
+      val initial = createAndCheck(query)
+      val rowIds = groupRowIds
+
+      sql("UPDATE events SET v = 5.5 WHERE region = 'eu'")
+      val progressOnly = refreshAndCheck(query, initial, 0)
+      assert(groupRowIds == rowIds)
+
+      sql("UPDATE events SET enabled = false WHERE id = 1 AND region = 'us'")
+      sql("REFRESH MATERIALIZED VIEW group_mv")
+      checkResult(query)
+      checkAnswer(sql("SELECT * FROM group_mv"), Row(9, 9.5))
+      assert(checkProgress().id() == progressOnly.id() + 1)
+    }
+  }
+
   test("reject grouping shapes and aggregate functions outside the supported scope") {
     withTable("events", "group_mv") {
       createEvents()
@@ -236,10 +289,7 @@ class DataEvolutionMaterializedGroupViewTest extends PaimonSparkTestBase {
   private def createEvents(valueType: String = "INT"): Unit =
     sql(s"""CREATE TABLE events (
            |  id INT, g INT, v $valueType, enabled BOOLEAN, marker INT, unrelated INT
-           |) TBLPROPERTIES (
-           |  'data-evolution.enabled'='true', 'row-tracking.enabled'='true',
-           |  'deletion-vectors.enabled'='true', 'write-only'='true'
-           |)""".stripMargin)
+           |) $dataEvolutionProperties""".stripMargin)
 
   private def createAndCheck(query: String): Snapshot = {
     sql(s"CREATE MATERIALIZED VIEW group_mv AS $query")

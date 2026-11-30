@@ -160,21 +160,11 @@ final class MaterializedSource {
     Optional<List<Range>> collectChangedKeys(
             String key, @Nullable Predicate scanPredicate, Set<BinaryRow> keys, boolean includeNull)
             throws Exception {
-        Optional<List<Range>> changes = changes();
-        List<Range> ranges;
-        if (changes.isPresent()) {
-            ranges = changes.get();
-        } else {
-            // All live rows at the current head are new to a previously empty input.
-            Long nextRowId = head == null ? null : head.nextRowId();
-            if (!previouslyEmpty || nextRowId == null) {
-                return Optional.empty();
-            }
-            ranges =
-                    nextRowId == 0
-                            ? Collections.emptyList()
-                            : Collections.singletonList(new Range(0, nextRowId - 1));
+        Optional<List<Range>> changes = keyChangeRanges();
+        if (!changes.isPresent()) {
+            return Optional.empty();
         }
+        List<Range> ranges = changes.get();
         if (ranges.isEmpty()) {
             return Optional.of(Collections.emptyList());
         }
@@ -217,6 +207,22 @@ final class MaterializedSource {
             }
         }
         return Optional.of(nullKeyChanged ? ranges : Collections.emptyList());
+    }
+
+    Optional<List<Range>> keyChangeRanges() throws IOException {
+        Optional<List<Range>> changes = changes();
+        if (changes.isPresent()) {
+            return changes;
+        }
+        // All live rows at the current head are new to a previously empty input.
+        Long nextRowId = head == null ? null : head.nextRowId();
+        if (!previouslyEmpty || nextRowId == null) {
+            return Optional.empty();
+        }
+        return Optional.of(
+                nextRowId == 0
+                        ? Collections.emptyList()
+                        : Collections.singletonList(new Range(0, nextRowId - 1)));
     }
 
     static RefreshState progress(MaterializedSource... sources) {
