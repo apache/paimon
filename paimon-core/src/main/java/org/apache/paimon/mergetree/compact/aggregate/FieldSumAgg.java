@@ -97,6 +97,9 @@ public class FieldSumAgg extends FieldAggregator {
     }
 
     @Override
+    public void validateRetract() {}
+
+    @Override
     public Object retract(Object accumulator, Object inputField) {
 
         if (accumulator == null || inputField == null) {

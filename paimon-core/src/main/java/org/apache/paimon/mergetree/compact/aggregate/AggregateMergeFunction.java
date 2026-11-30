@@ -112,6 +112,16 @@ public class AggregateMergeFunction implements MergeFunction<KeyValue> {
     }
 
     @Override
+    public void validateRetract(RowKind kind) {
+        if (removeRecordOnDelete && kind == RowKind.DELETE) {
+            return;
+        }
+        for (FieldAggregator aggregator : aggregators) {
+            aggregator.validateRetract();
+        }
+    }
+
+    @Override
     public KeyValue getResult() {
         checkNotNull(
                 latestKv,

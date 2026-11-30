@@ -35,6 +35,9 @@ public class FieldPrimaryKeyAgg extends FieldAggregator {
     }
 
     @Override
+    public void validateRetract() {}
+
+    @Override
     public Object retract(Object accumulator, Object inputField) {
         return inputField;
     }

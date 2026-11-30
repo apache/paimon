@@ -66,7 +66,20 @@ public abstract class FieldAggregator implements Serializable {
     }
 
     public Object retract(Object accumulator, Object retractField) {
-        throw new UnsupportedOperationException(
+        throw retractNotSupported();
+    }
+
+    /**
+     * Checks that this aggregator supports {@link #retract}, without computing anything. Throws as
+     * {@link #retract} does if it is not supported. An aggregator that overrides {@link #retract}
+     * must override this method too.
+     */
+    public void validateRetract() {
+        throw retractNotSupported();
+    }
+
+    private UnsupportedOperationException retractNotSupported() {
+        return new UnsupportedOperationException(
                 String.format(
                         "Aggregate function '%s' does not support retraction,"
                                 + " If you allow this function to ignore retraction messages,"

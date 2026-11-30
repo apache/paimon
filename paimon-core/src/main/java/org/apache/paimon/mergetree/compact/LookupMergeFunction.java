@@ -23,6 +23,7 @@ import org.apache.paimon.KeyValue;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CloseableIterator;
 
@@ -138,8 +139,8 @@ public class LookupMergeFunction implements MergeFunction<KeyValue> {
     }
 
     @Override
-    public void validateRetract(KeyValue kv) {
-        mergeFunction.validateRetract(kv);
+    public void validateRetract(RowKind kind) {
+        mergeFunction.validateRetract(kind);
     }
 
     @Override

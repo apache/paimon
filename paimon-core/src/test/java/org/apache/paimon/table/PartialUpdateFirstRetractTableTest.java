@@ -54,6 +54,7 @@ import java.util.List;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Verifies first-retract aggregation through committed data and changelog files. */
 class PartialUpdateFirstRetractTableTest {
@@ -155,6 +156,20 @@ class PartialUpdateFirstRetractTableTest {
         }
         // postpone files are not merged until they are assigned to buckets
         assertThat(amounts).containsExactlyInAnyOrder(Long.MIN_VALUE, Long.MIN_VALUE);
+    }
+
+    @Test
+    void testPostponeWriterRejectsUnsupportedRetraction() throws Exception {
+        Options options = new Options();
+        options.set("bucket", "-2");
+        FileStoreTable table = createTable("none", "max", DataTypes.BIGINT().notNull(), options);
+        writeStream(table, 0, minRow(1L, "+I"));
+        assertThatThrownBy(() -> writeStream(table, 1, minRow(2L, "-U")))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage(
+                        "Aggregate function 'max' does not support retraction, If you allow this"
+                                + " function to ignore retraction messages, you can configure"
+                                + " 'fields.${field_name}.ignore-retract'='true'.");
     }
 
     private void writeStream(FileStoreTable table, long commitId, InternalRow row)

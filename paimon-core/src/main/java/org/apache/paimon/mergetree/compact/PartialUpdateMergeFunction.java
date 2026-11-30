@@ -67,6 +67,15 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
 public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
 
     public static final String SEQUENCE_GROUP = "sequence-group";
+
+    private static final String RETRACT_NOT_SUPPORTED =
+            String.join(
+                    "\n",
+                    "By default, Partial update can not accept delete records,"
+                            + " you can choose one of the following solutions:",
+                    "1. Configure 'ignore-delete' to ignore delete records.",
+                    "2. Configure 'partial-update.remove-record-on-delete' to remove the whole row when receiving delete records.",
+                    "3. Configure 'sequence-group's to retract partial columns. Also configure 'partial-update.remove-record-on-sequence-group' to remove the whole row when receiving deleted records of `specified sequence group`.");
     public static final String SEQUENCE_GROUP_SORT_ORDER = SEQUENCE_GROUP + ".sort-order";
     private static final String SEQUENCE_GROUP_PK_ERROR =
             "The sequence-group '%s' contains primary key field '%s', "
@@ -152,9 +161,6 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
      */
     private boolean meetInsert;
 
-    /** Set while {@link #validateRetract} runs, so the check starts from the retracted value. */
-    private boolean validatingRetract;
-
     protected PartialUpdateMergeFunction(
             InternalRow.FieldGetter[] getters,
             boolean ignoreDelete,
@@ -200,7 +206,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         if (kv.valueKind().isRetract()) {
 
             if (!notNullColumnFilled) {
-                if (fieldSequenceEnabled && !ignoreDelete && !validatingRetract) {
+                if (fieldSequenceEnabled && !ignoreDelete) {
                     initRetractRow(row, kv.value());
                 } else {
                     initRow(row, kv.value());
@@ -230,16 +236,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                 return;
             }
 
-            String msg =
-                    String.join(
-                            "\n",
-                            "By default, Partial update can not accept delete records,"
-                                    + " you can choose one of the following solutions:",
-                            "1. Configure 'ignore-delete' to ignore delete records.",
-                            "2. Configure 'partial-update.remove-record-on-delete' to remove the whole row when receiving delete records.",
-                            "3. Configure 'sequence-group's to retract partial columns. Also configure 'partial-update.remove-record-on-sequence-group' to remove the whole row when receiving deleted records of `specified sequence group`.");
-
-            throw new IllegalArgumentException(msg);
+            throw new IllegalArgumentException(RETRACT_NOT_SUPPORTED);
         }
 
         if (ignoreDelete && fieldSequenceEnabled && notNullColumnFilled && !meetInsert) {
@@ -494,17 +491,24 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     }
 
     @Override
-    public void validateRetract(KeyValue kv) {
-        // Only the support is checked, so start from the retracted value as the merge did before
-        // the first-retract fix. Starting empty would compute 0 - MIN for a checked sum.
-        validatingRetract = true;
-        try {
-            reset();
-            add(kv);
-            getResult();
-        } finally {
-            validatingRetract = false;
-            reset();
+    public void validateRetract(RowKind kind) {
+        // Mirrors the retract branches of add(), in the same order, from the configuration only
+        if (ignoreDelete) {
+            return;
+        }
+        if (fieldSequenceEnabled) {
+            // retractWithSequenceGroup retracts the aggregators of sequence-group fields
+            Set<Integer> groupFields = new HashSet<>();
+            fieldSeqComparators.forEach(w -> groupFields.add(w.fieldIndex));
+            for (WrapperWithFieldIndex<FieldAggregator> field : fieldAggregators) {
+                if (groupFields.contains(field.fieldIndex)) {
+                    field.getValue().validateRetract();
+                }
+            }
+            return;
+        }
+        if (!removeRecordOnDelete) {
+            throw new IllegalArgumentException(RETRACT_NOT_SUPPORTED);
         }
     }
 

@@ -19,6 +19,7 @@
 package org.apache.paimon.mergetree.compact;
 
 import org.apache.paimon.KeyValue;
+import org.apache.paimon.types.RowKind;
 
 /**
  * Merge function to merge multiple {@link KeyValue}s.
@@ -49,15 +50,12 @@ public interface MergeFunction<T> {
     T getResult();
 
     /**
-     * Checks that this merge function accepts the given retraction, without merging it with other
-     * records. Throws if the retraction is not supported. The state is reset afterwards.
+     * Checks that this merge function accepts retractions of the given kind, from its configuration
+     * only, without computing a merge. Throws if they are not supported. A writer that does not
+     * merge records, such as the postpone bucket writer, uses it to reject unsupported retractions
+     * early.
      */
-    default void validateRetract(KeyValue kv) {
-        reset();
-        add(kv);
-        getResult();
-        reset();
-    }
+    default void validateRetract(RowKind kind) {}
 
     /** Require copy input kv, this may cache kv in memory. */
     boolean requireCopy();
