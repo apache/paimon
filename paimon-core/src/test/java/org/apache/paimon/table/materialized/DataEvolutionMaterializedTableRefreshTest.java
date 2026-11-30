@@ -90,6 +90,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
+import static org.apache.paimon.table.SpecialFields.rowTypeWithRowId;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.SOURCE_ROW_ID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -263,6 +264,45 @@ public class DataEvolutionMaterializedTableRefreshTest {
             expected.put(2L, 140F);
         }
         assertThat(readTarget(target)).containsExactlyInAnyOrderEntriesOf(expected);
+    }
+
+    @Test
+    void testAlignedRefreshRestoresFilteredRowsAndHistoricalRanges() throws Exception {
+        target =
+                createTable(
+                        "aligned_poses",
+                        dataEvolutionSchema()
+                                .column("id", DataTypes.INT().notNull())
+                                .column("pose_200", DataTypes.ARRAY(DataTypes.FLOAT()))
+                                .option(CoreOptions.FILE_FORMAT.key(), "row"));
+        Snapshot first = append(source, event(10, 100, true), event(11, 110, true));
+        BatchWriteBuilder overwrite = source.newBatchWriteBuilder().withOverwrite();
+        try (BatchTableWrite write = overwrite.newWrite();
+                BatchTableCommit commit = overwrite.newCommit()) {
+            write.write(event(12, 120, false));
+            commit.commit(write.prepareCommit());
+        }
+
+        DataEvolutionMaterializedTableRefresh refresh = refresh(this::project);
+        assertThat(refresh.refresh()).isEqualTo(latest(source).id());
+        assertThat(readTarget(target)).isEmpty();
+        assertThat(latest(target).nextRowId()).isEqualTo(3L);
+
+        Snapshot visible = update(2, "enabled", GenericRow.of(true));
+        assertThat(refresh.refresh()).isEqualTo(visible.id());
+        assertThat(readTarget(target)).containsOnly(entry(2L, 120F));
+        assertProgress(visible);
+
+        source.rollbackTo(first.id());
+        assertThat(refresh.refresh()).isEqualTo(first.id());
+        assertThat(readTarget(target)).containsOnly(entry(0L, 100F), entry(1L, 110F));
+        assertThat(latest(target).nextRowId()).isEqualTo(3L);
+
+        Snapshot appended = append(source, event(12, 140, true));
+        assertThat(refresh.refresh()).isEqualTo(appended.id());
+        assertThat(readTarget(target))
+                .containsOnly(entry(0L, 100F), entry(1L, 110F), entry(2L, 140F));
+        assertProgress(appended);
     }
 
     @Test
@@ -720,16 +760,23 @@ public class DataEvolutionMaterializedTableRefreshTest {
     }
 
     private static Map<Long, Float> readTarget(FileStoreTable table) throws Exception {
-        ReadBuilder builder = table.newReadBuilder();
+        RowType readType = table.rowType();
+        int sourceIdIndex = readType.getFieldIndex(SOURCE_ROW_ID);
+        if (sourceIdIndex < 0) {
+            sourceIdIndex = readType.getFieldCount();
+            readType = rowTypeWithRowId(readType);
+        }
+        int poseIndex = readType.getFieldIndex("pose_200");
+        ReadBuilder builder = table.newReadBuilder().withReadType(readType);
         Map<Long, Float> result = new HashMap<>();
         try (RecordReaderIterator<InternalRow> iterator =
                 new RecordReaderIterator<>(
                         builder.newRead().createReader(builder.newScan().plan()))) {
             while (iterator.hasNext()) {
                 InternalRow row = iterator.next();
-                long sourceId = row.getLong(1);
+                long sourceId = row.getLong(sourceIdIndex);
                 assertThat(row.getInt(0)).isEqualTo(10 + (int) sourceId);
-                InternalArray array = row.getArray(2);
+                InternalArray array = row.getArray(poseIndex);
                 assertThat(array.size()).isEqualTo(2);
                 assertThat(array.isNullAt(1)).isTrue();
                 assertThat(result.put(sourceId, array.getFloat(0))).isNull();

@@ -405,15 +405,19 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             Collection<SimpleFileEntry> mergedEntries,
             @Nullable RowIdConflictChecker rowIdConflictChecker,
             CommitKind commitKind,
-            String baseCommitUser) {
+            String baseCommitUser,
+            boolean replacingRowIds) {
         Optional<RuntimeException> exception =
                 checkRowIdExistence(
-                        baseEntries, deltaEntries, latestSnapshot.nextRowId(), commitKind);
+                        baseEntries,
+                        deltaEntries,
+                        replacingRowIds ? null : latestSnapshot.nextRowId(),
+                        commitKind);
         if (exception.isPresent()) {
             return exception;
         }
 
-        exception = checkRowIdRangeConflicts(commitKind, mergedEntries);
+        exception = checkRowIdRangeConflicts(commitKind, mergedEntries, replacingRowIds);
         if (exception.isPresent()) {
             return exception;
         }
@@ -433,8 +437,12 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
     }
 
     private Optional<RuntimeException> checkRowIdRangeConflicts(
-            CommitKind commitKind, Collection<SimpleFileEntry> mergedEntries) {
-        if (rowIdCheckFromSnapshot == null && commitKind != CommitKind.COMPACT) {
+            CommitKind commitKind,
+            Collection<SimpleFileEntry> mergedEntries,
+            boolean replacingRowIds) {
+        if (rowIdCheckFromSnapshot == null
+                && commitKind != CommitKind.COMPACT
+                && !replacingRowIds) {
             return Optional.empty();
         }
 

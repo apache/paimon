@@ -217,6 +217,24 @@ public abstract class ConflictDetection {
             List<IndexManifestEntry> deltaIndexEntries,
             @Nullable RowIdConflictChecker rowIdConflictChecker,
             CommitKind commitKind) {
+        return checkConflicts(
+                latestSnapshot,
+                baseEntries,
+                deltaEntries,
+                deltaIndexEntries,
+                rowIdConflictChecker,
+                commitKind,
+                false);
+    }
+
+    public final Optional<RuntimeException> checkConflicts(
+            Snapshot latestSnapshot,
+            List<SimpleFileEntry> baseEntries,
+            List<SimpleFileEntry> deltaEntries,
+            List<IndexManifestEntry> deltaIndexEntries,
+            @Nullable RowIdConflictChecker rowIdConflictChecker,
+            CommitKind commitKind,
+            boolean replacingRowIds) {
         String baseCommitUser = latestSnapshot.commitUser();
         if (deletionVectorsEnabled && bucketMode.equals(BucketMode.BUCKET_UNAWARE)) {
             // Enrich dvName in fileEntry to checker for base ADD dv and delta DELETE dv.
@@ -282,7 +300,8 @@ public abstract class ConflictDetection {
                 mergedEntries,
                 rowIdConflictChecker,
                 commitKind,
-                baseCommitUser);
+                baseCommitUser,
+                replacingRowIds);
     }
 
     protected abstract Optional<RuntimeException> checkTableSpecificConflicts(
@@ -293,7 +312,8 @@ public abstract class ConflictDetection {
             Collection<SimpleFileEntry> mergedEntries,
             @Nullable RowIdConflictChecker rowIdConflictChecker,
             CommitKind commitKind,
-            String baseCommitUser);
+            String baseCommitUser,
+            boolean replacingRowIds);
 
     public boolean canSkipDataFileConflictDetection(
             Snapshot latestSnapshot,

@@ -116,10 +116,11 @@ public final class DataEvolutionMaterializedTableRefresh {
     private final Projection projection;
 
     /**
-     * The projection receives the named source columns in the supplied order. The dedicated target
-     * stores a BIGINT source_row_id in addition to the projected columns. Use a dedicated target
-     * for each source and projection. The caller must serialize refreshes with each other and with
-     * other writes to the target. Reload the table handles when their schemas change.
+     * The projection receives the named source columns in the supplied order. An unpartitioned
+     * target with the projection schema keeps the source row IDs. Targets with an explicit BIGINT
+     * source_row_id field use that field to track source rows. Use a dedicated target for each
+     * source and projection. The caller must serialize refreshes with each other and with other
+     * writes to the target. Reload the table handles when their schemas change.
      */
     public DataEvolutionMaterializedTableRefresh(
             FileStoreTable source,
@@ -154,8 +155,8 @@ public final class DataEvolutionMaterializedTableRefresh {
         RowType inputType = input.rowType().project(inputColumns);
         int sourceIdIndex = outputType.getFieldIndex(SOURCE_ROW_ID);
         checkArgument(
-                sourceIdIndex >= 0 && outputType.getTypeAt(sourceIdIndex) instanceof BigIntType,
-                "The target must contain a BIGINT %s field.",
+                sourceIdIndex < 0 || outputType.getTypeAt(sourceIdIndex) instanceof BigIntType,
+                "The target %s field must be a BIGINT.",
                 SOURCE_ROW_ID);
 
         long headId = head == null ? 0 : head.id();
@@ -191,6 +192,32 @@ public final class DataEvolutionMaterializedTableRefresh {
                     inputType.getFields().stream().map(DataField::id).collect(Collectors.toSet());
             changes = new DataEvolutionChangePlanner(input).plan(start, head, dependencies);
         }
+        String commitUser = "materialized-table-" + UUID.randomUUID();
+        RefreshState state =
+                new RefreshState(
+                        Collections.singletonMap(sourceId, headId),
+                        headUuid == null ? null : Collections.singletonMap(sourceId, headUuid),
+                        Collections.singletonMap(sourceId, schemaVersion));
+        if (sourceIdIndex < 0) {
+            checkArgument(
+                    target.partitionKeys().isEmpty(),
+                    "A row-ID aligned materialization requires an unpartitioned target.");
+            RowIdAlignedMaterialization aligned =
+                    RowIdAlignedMaterialization.plan(
+                            input, inputType, head, target, base, changes.orElse(null));
+            try (TableCommitImpl commit = newCommit(commitUser, aligned.overwrite)) {
+                List<CommitMessage> messages = new ArrayList<>();
+                try {
+                    aligned.prepare(target, base, commitUser, projection, messages);
+                } catch (Exception | Error failure) {
+                    abort(commit, messages, failure);
+                    throw failure;
+                }
+                publish(commit, messages, state, commitUser);
+            }
+            return headId;
+        }
+
         List<Range> ranges = changes.orElse(Collections.emptyList());
         Row materializedRow = new Row(outputType, sourceIdIndex);
         Map<Long, TargetRow> oldRows = new HashMap<>();
@@ -214,15 +241,9 @@ public final class DataEvolutionMaterializedTableRefresh {
         }
 
         boolean overwrite = !changes.isPresent();
-        String commitUser = "materialized-table-" + UUID.randomUUID();
         FileStoreTable writeTarget =
                 target.copyWithoutTimeTravel(
                         new Options().set(CoreOptions.WRITE_ONLY, true).toMap());
-        RefreshState state =
-                new RefreshState(
-                        Collections.singletonMap(sourceId, headId),
-                        headUuid == null ? null : Collections.singletonMap(sourceId, headUuid),
-                        Collections.singletonMap(sourceId, schemaVersion));
         try (TableCommitImpl commit = newCommit(commitUser, overwrite);
                 TableWriteImpl<?> write = writeTarget.newWrite(commitUser)) {
             List<CommitMessage> messages = new ArrayList<>();
@@ -247,14 +268,7 @@ public final class DataEvolutionMaterializedTableRefresh {
                 abort(commit, messages, failure);
                 throw failure;
             }
-            try {
-                commit.commitRefresh(messages, state);
-            } catch (CommitLockAcquisitionException failure) {
-                if (commitUser.equals(failure.commitUser())) {
-                    abort(commit, messages, failure);
-                }
-                throw failure;
-            }
+            publish(commit, messages, state, commitUser);
         }
         return headId;
     }
@@ -351,7 +365,7 @@ public final class DataEvolutionMaterializedTableRefresh {
         return Optional.of(results);
     }
 
-    private static DataSplit dataSplit(Split split) {
+    static DataSplit dataSplit(Split split) {
         if (split instanceof IndexedSplit) {
             return ((IndexedSplit) split).dataSplit();
         }
@@ -417,6 +431,18 @@ public final class DataEvolutionMaterializedTableRefresh {
             commit.abort(messages);
         } catch (RuntimeException | Error cleanupFailure) {
             failure.addSuppressed(cleanupFailure);
+        }
+    }
+
+    private static void publish(
+            TableCommitImpl commit, List<CommitMessage> messages, RefreshState state, String user) {
+        try {
+            commit.commitRefresh(messages, state);
+        } catch (CommitLockAcquisitionException failure) {
+            if (user.equals(failure.commitUser())) {
+                abort(commit, messages, failure);
+            }
+            throw failure;
         }
     }
 

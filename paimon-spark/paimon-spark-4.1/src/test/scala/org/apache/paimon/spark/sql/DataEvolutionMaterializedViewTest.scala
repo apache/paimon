@@ -52,6 +52,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
             |  (12, parse_json('{"pose":[30.5,null]}'), true),
             |  (13, parse_json('{"pose":[40.5,null]}'), false)
             |""".stripMargin)
+      sql("""INSERT INTO events VALUES (14, parse_json('{"pose":[50.5,null]}'), true)""")
 
       val source = table("events")
       val first = source.snapshotManager().latestSnapshot()
@@ -69,6 +70,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
         sql(s"USE paimon.$dbName0")
       }
       val target = table("pose_mv")
+      assert(!target.rowType().containsField("source_row_id"))
       assert(target.options().get(CoreOptions.TYPE.key()) == TableType.MATERIALIZED_TABLE.toString)
       assert(
         target.options().keySet().asScala.filter(_.startsWith("materialized-table.")).toSet ==
@@ -90,7 +92,12 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
           .asScala
           .flatMap(_.asInstanceOf[DataSplit].dataFiles().asScala)
           .forall(_.fileName().endsWith(".row")))
-      val untouchedRowId = rowIds("pose_mv")(12)
+      val initialIds = rowIds("pose_mv")
+      assert(initialIds == rowIds("events").filter { case (id, _) => id != 13 })
+      val untouchedFile = deltaFiles(target, bootstrap)
+        .find(file => file.firstRowId() == initialIds(14))
+        .get
+        .fileName()
       sql("CACHE TABLE pose_mv")
       try {
         checkAnswer(
@@ -98,7 +105,8 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
           Seq(
             Row(10, Seq(10.5f, null), ";"),
             Row(11, Seq(20.5f, null), ";"),
-            Row(12, Seq(30.5f, null), ";")))
+            Row(12, Seq(30.5f, null), ";"),
+            Row(14, Seq(50.5f, null), ";")))
 
         sql("""UPDATE events SET payload = parse_json('{"pose":[11.5,null]}') WHERE id = 10""")
         val payloadUpdate = source.snapshotManager().latestSnapshot()
@@ -123,11 +131,14 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
           Seq(
             Row(10, Seq(11.5f, null), ";"),
             Row(12, Seq(30.5f, null), ";"),
-            Row(13, Seq(40.5f, null), ";")))
-        assert(rowIds("pose_mv")(12) == untouchedRowId)
+            Row(13, Seq(40.5f, null), ";"),
+            Row(14, Seq(50.5f, null), ";")))
+        assert(rowIds("pose_mv") == rowIds("events"))
         val refreshed = target.snapshotManager().latestSnapshot()
         assert(refreshed.id() == bootstrap.id() + 1)
-        assert(refreshed.nextRowId() == bootstrap.nextRowId().longValue() + 2)
+        assert(refreshed.nextRowId() == bootstrap.nextRowId())
+        val liveFiles = target.store().newScan().withSnapshot(refreshed).plan().files()
+        assert(liveFiles.asScala.exists(_.fileName() == untouchedFile))
 
         checkProgress(refreshed, deleted)
         sql("REFRESH MATERIALIZED VIEW pose_mv")
@@ -418,7 +429,8 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       val mergedIds = rowIds("pose_mv")
       assert(mergedIds.keySet == Set(1, 2, 4, 5))
       assert(mergedIds(2) == initialIds(2) && mergedIds(4) == initialIds(4))
-      assert(merged.nextRowId() == initial.nextRowId().longValue() + 2L)
+      assert(mergedIds == rowIds("events"))
+      assert(merged.nextRowId() == initial.nextRowId().longValue() + 1L)
       checkAnswer(sql("SELECT score FROM pose_mv WHERE id = 1"), Row(22))
 
       sql("INSERT OVERWRITE events PARTITION (ds = 'a') VALUES (6, 60), (7, 70)")
@@ -426,6 +438,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       val overwrittenIds = rowIds("pose_mv")
       assert(overwrittenIds.keySet == Set(4, 5, 6, 7))
       assert(overwrittenIds(4) == mergedIds(4) && overwrittenIds(5) == mergedIds(5))
+      assert(overwrittenIds == rowIds("events"))
       assert(overwritten.nextRowId() == merged.nextRowId().longValue() + 2L)
 
       sql("ALTER TABLE events DROP PARTITION (ds = 'b')")
@@ -448,15 +461,15 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       refreshScalars()
 
       sql("DELETE FROM events WHERE id = 2")
-      val deleted = refreshScalars()
+      refreshScalars()
       val sourceIdsBeforeRewrite = rowIds("events")
 
       sql(s"CALL paimon.sys.materialize_deletion_vectors(table => '$dbName0.events')")
-      val materialized = refreshScalars()
+      refreshScalars()
       val sourceIdsAfterRewrite = rowIds("events")
       assert(sourceIdsAfterRewrite(1) != sourceIdsBeforeRewrite(1))
       assert(sourceIdsAfterRewrite(4) == sourceIdsBeforeRewrite(4))
-      assert(rowIds("pose_mv")(4) >= deleted.nextRowId().longValue())
+      assert(rowIds("pose_mv") == sourceIdsAfterRewrite)
 
       val range = sql("SELECT min(_ROW_ID), max(_ROW_ID) FROM events WHERE id IN (1, 3)").head()
       sql(s"""
@@ -470,7 +483,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       assert(sourceIdsAfterSort(1) > sourceIdsAfterSort(3))
       assert(sourceIdsAfterSort(1) > sourceIdsAfterRewrite(1))
       assert(sourceIdsAfterSort(4) == sourceIdsAfterRewrite(4))
-      assert(rowIds("pose_mv")(4) >= materialized.nextRowId().longValue())
+      assert(rowIds("pose_mv") == sourceIdsAfterSort)
     }
   }
 
@@ -480,7 +493,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       insertEvents("(1, 10, 'a')")
       insertEvents("(2, 20, 'b')")
       insertEvents("(3, 30, 'a')")
-      val initial = refreshScalars()
+      refreshScalars()
       val originalIds = rowIds("events")
 
       sql(s"CALL paimon.sys.reassign_row_id(table => '$dbName0.events')")
@@ -490,7 +503,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       assert(reassignedIds.keySet == originalIds.keySet && reassignedIds != originalIds)
 
       refreshScalars()
-      assert(rowIds("pose_mv").values.forall(_ >= initial.nextRowId().longValue()))
+      assert(rowIds("pose_mv") == reassignedIds)
     }
   }
 
@@ -560,7 +573,8 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       val refreshed = refreshAndCheck(projection, predicate)
       val updatedIds = rowIds("pose_mv")
       Seq(2, 4, 6, 8).foreach(id => assert(updatedIds(id) == initialIds(id)))
-      assert(refreshed.nextRowId() == initial.nextRowId().longValue() + 3L)
+      assert(updatedIds == rowIds("events"))
+      assert(refreshed.nextRowId() == initial.nextRowId())
       checkAnswer(sql("SELECT label, weight FROM pose_mv WHERE id = 1"), Row("new", 10))
       checkAnswer(sql("SELECT picture_hex FROM pose_mv WHERE id = 3"), Row("CAFE"))
       checkAnswer(sql("SELECT embedding FROM pose_mv WHERE id = 5"), Row(Seq(501.0f, 502.0f)))

@@ -43,7 +43,7 @@ import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, 
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
-import org.apache.spark.sql.types.{LongType, StructField, StructType}
+import org.apache.spark.sql.types.{StructField, StructType}
 
 import java.util.{List => JList}
 
@@ -85,11 +85,7 @@ private[spark] object SparkMaterializedView {
     )
     val staged =
       try {
-        catalog.stageCreate(
-          identifier,
-          query.output.add(SOURCE_ROW_ID, LongType, nullable = false),
-          Array.empty[Transform],
-          properties.asJava)
+        catalog.stageCreate(identifier, query.output, Array.empty[Transform], properties.asJava)
       } catch {
         case _: TableAlreadyExistsException if ifNotExists => return
       }

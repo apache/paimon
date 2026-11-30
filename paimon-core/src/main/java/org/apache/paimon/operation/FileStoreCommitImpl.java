@@ -57,6 +57,7 @@ import org.apache.paimon.operation.commit.DataEvolutionChangesProvider;
 import org.apache.paimon.operation.commit.DataEvolutionRowRangeConflictException;
 import org.apache.paimon.operation.commit.DiscardingCompactChangesProvider;
 import org.apache.paimon.operation.commit.ManifestEntryChanges;
+import org.apache.paimon.operation.commit.OverwriteChangesProvider;
 import org.apache.paimon.operation.commit.PrimaryKeyConflictDetection;
 import org.apache.paimon.operation.commit.RetryCommitResult;
 import org.apache.paimon.operation.commit.RetryCommitResult.CommitFailRetryResult;
@@ -1489,6 +1490,18 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             RowIdConflictChecker rowIdConflictChecker =
                     conflictDetection.createRowIdConflictChecker(
                             schemaManager, deltaFiles, commitKind);
+            // A whole-table refresh can import IDs from an older source snapshot. The
+            // overwrite provider replaces every current target file in the same commit.
+            boolean replacingRowIds =
+                    refreshState != null
+                            && options.dataEvolutionEnabled()
+                            && partitionType.getFieldCount() == 0
+                            && changesProvider instanceof OverwriteChangesProvider
+                            && deltaFiles.stream()
+                                    .anyMatch(
+                                            entry ->
+                                                    entry.kind() == FileKind.ADD
+                                                            && entry.file().firstRowId() != null);
             Optional<RuntimeException> exception =
                     conflictDetection.checkConflicts(
                             latestSnapshot,
@@ -1496,7 +1509,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                             SimpleFileEntry.from(deltaFiles),
                             indexFiles,
                             rowIdConflictChecker,
-                            commitKind);
+                            commitKind,
+                            replacingRowIds);
             while (exception.isPresent()
                     && exception.get() instanceof DataEvolutionRowRangeConflictException
                     && changesProvider instanceof DiscardingCompactChangesProvider
@@ -1516,7 +1530,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 SimpleFileEntry.from(deltaFiles),
                                 indexFiles,
                                 rowIdConflictChecker,
-                                commitKind);
+                                commitKind,
+                                replacingRowIds);
             }
             if (exception.isPresent()) {
                 if (allowRollback

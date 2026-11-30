@@ -28,7 +28,6 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
-import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.IntType;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.ImmutableList;
@@ -262,12 +261,14 @@ public class FlinkCatalogTest extends FlinkCatalogTestBase {
                         Identifier.create(path1.getDatabaseName(), path1.getObjectName()),
                         org.apache.paimon.schema.Schema.newBuilder()
                                 .column("id", new IntType())
-                                .column("source_row_id", new BigIntType(false))
                                 .options(options.toMap())
                                 .build(),
                         false);
         CatalogBaseTable table = catalog.getTable(path1);
         assertThat(table).isInstanceOf(DataCatalogTable.class);
+        assertThat(table.getUnresolvedSchema().getColumns())
+                .extracting(Schema.UnresolvedColumn::getName)
+                .containsExactly("id");
         assertThat(table.getOptions())
                 .containsEntry(CoreOptions.TYPE.key(), TableType.MATERIALIZED_TABLE.toString());
     }
