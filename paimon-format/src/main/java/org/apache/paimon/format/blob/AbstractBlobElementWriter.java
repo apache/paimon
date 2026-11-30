@@ -235,6 +235,8 @@ abstract class AbstractBlobElementWriter implements BlobElementSerializer.Writer
         } else if (copyBuffer.length < required) {
             int capacity =
                     (int) Math.min(copyBufferSize, Math.max(required, 2L * copyBuffer.length));
+            // Let the GC reclaim the old scratch array while allocating its replacement.
+            copyBuffer = null;
             copyBuffer = new byte[capacity];
         }
         return copyBuffer;
