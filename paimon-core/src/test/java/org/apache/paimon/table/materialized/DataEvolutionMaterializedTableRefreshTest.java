@@ -141,6 +141,22 @@ public class DataEvolutionMaterializedTableRefreshTest {
     }
 
     @Test
+    void testRejectsWritingToTheSourceThroughALocalPathAlias() throws Exception {
+        Path local = warehouse.resolve("db.db/events");
+        FileStoreTable alias =
+                FileStoreTableFactory.create(
+                        source.fileIO(), new org.apache.paimon.fs.Path(local.toString()));
+        assertThat(alias.location()).isNotEqualTo(source.location());
+        assertThat(alias.uuid()).isEqualTo(source.uuid());
+        assertThatThrownBy(
+                        () ->
+                                new DataEvolutionMaterializedTableRefresh(
+                                        source, alias, INPUT_COLUMNS, this::project))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Source and target must differ");
+    }
+
+    @Test
     void testBootstrapsAndRefreshesPartialColumns() throws Exception {
         append(source, event(10, 100, true), event(11, 110, false));
         Snapshot initial = append(source, event(12, 120, true));

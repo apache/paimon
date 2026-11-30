@@ -1,0 +1,168 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.paimon.table.materialized;
+
+import org.apache.paimon.RefreshState;
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.JsonSerdeUtil;
+import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.SnapshotManager;
+
+import org.apache.paimon.shade.guava30.com.google.common.hash.Hashing;
+
+import javax.annotation.Nullable;
+
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.stream.Collectors;
+
+import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.atSnapshot;
+import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.checkCurrentSchema;
+import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.validateBlobFields;
+
+/** The pinned source head, read schema, and previous position of a materialized refresh. */
+final class MaterializedSource {
+
+    final FileStoreTable table;
+    final FileStoreTable input;
+    final RowType inputType;
+    final String identity;
+    final boolean unchanged;
+    @Nullable final Snapshot head;
+    @Nullable final Snapshot start;
+    private final String schemaVersion;
+
+    MaterializedSource(
+            FileStoreTable table,
+            List<String> columns,
+            String identity,
+            @Nullable RefreshState previous) {
+        checkCurrentSchema(table, "source");
+        this.table = table;
+        SnapshotManager snapshots = table.snapshotManager();
+        // Another table handle can roll back and replace a cached snapshot ID.
+        snapshots.invalidateCache();
+        this.head = snapshots.latestSnapshot();
+        this.input = head == null ? table : atSnapshot(table, head);
+        validateBlobFields(input, columns, "source");
+        this.inputType = input.rowType().project(columns);
+        this.identity = identity;
+        // A rollback can also make a numeric read schema ID reusable.
+        this.schemaVersion =
+                input.schema().id()
+                        + ":"
+                        + Hashing.sha256()
+                                .hashString(
+                                        JsonSerdeUtil.toJson(inputType), StandardCharsets.UTF_8);
+        Long previousId = previous == null ? null : previous.sourceSnapshots().get(identity);
+        String previousUuid =
+                previous == null ? null : previous.sourceSnapshotUuids().get(identity);
+        boolean sameSchema =
+                previous != null
+                        && schemaVersion.equals(previous.sourceSchemaVersions().get(identity));
+        this.unchanged =
+                sameSchema
+                        && Objects.equals(headId(), previousId)
+                        && (head == null
+                                || (head.uuid() != null && head.uuid().equals(previousUuid)));
+        if (unchanged) {
+            this.start = head;
+        } else {
+            Snapshot candidate =
+                    sameSchema && previousUuid != null
+                            ? startSnapshot(snapshots, previousId)
+                            : null;
+            this.start =
+                    candidate != null && previousUuid.equals(candidate.uuid()) ? candidate : null;
+        }
+    }
+
+    static String sourceIdentity(FileStoreTable table) {
+        return table.uuid() + "@" + table.snapshotManager().branch();
+    }
+
+    static String qualifyIdentity(String identity, FileStoreTable table) {
+        return identity
+                + ":"
+                + Hashing.sha256().hashString(table.location().toString(), StandardCharsets.UTF_8);
+    }
+
+    long headId() {
+        return head == null ? 0 : head.id();
+    }
+
+    @Nullable
+    FileStoreTable before() {
+        return start == null ? null : unchanged ? input : atSnapshot(table, start);
+    }
+
+    @Nullable
+    FileStoreTable after() {
+        return head == null ? null : input;
+    }
+
+    Optional<List<Range>> changes() throws IOException {
+        if (unchanged) {
+            return Optional.of(Collections.emptyList());
+        }
+        if (start == null || head == null) {
+            return Optional.empty();
+        }
+        Set<Integer> dependencies =
+                inputType.getFields().stream().map(DataField::id).collect(Collectors.toSet());
+        return new DataEvolutionChangePlanner(input).plan(start, head, dependencies);
+    }
+
+    static RefreshState progress(MaterializedSource... sources) {
+        Map<String, Long> heads = new LinkedHashMap<>();
+        Map<String, String> uuids = new LinkedHashMap<>();
+        Map<String, String> schemas = new LinkedHashMap<>();
+        for (MaterializedSource source : sources) {
+            heads.put(source.identity, source.headId());
+            if (source.head != null && source.head.uuid() != null) {
+                uuids.put(source.identity, source.head.uuid());
+            }
+            schemas.put(source.identity, source.schemaVersion);
+        }
+        return new RefreshState(heads, uuids, schemas);
+    }
+
+    @Nullable
+    private static Snapshot startSnapshot(SnapshotManager snapshots, @Nullable Long snapshotId) {
+        if (snapshotId == null || snapshotId == 0) {
+            return null;
+        }
+        try {
+            return snapshots.tryGetSnapshot(snapshotId);
+        } catch (FileNotFoundException e) {
+            return null;
+        }
+    }
+}

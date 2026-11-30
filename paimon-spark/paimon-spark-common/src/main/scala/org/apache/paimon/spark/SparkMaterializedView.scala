@@ -18,42 +18,43 @@
 
 package org.apache.paimon.spark
 
-import org.apache.paimon.CoreOptions.{BUCKET, DATA_EVOLUTION_ENABLED, DELETION_VECTORS_ENABLED, FILE_FORMAT, MATERIALIZED_TABLE_DEFINITION_QUERY, ROW_TRACKING_ENABLED, TYPE}
+import org.apache.paimon.CoreOptions.{BUCKET, DATA_EVOLUTION_ENABLED, DELETION_VECTORS_ENABLED, MATERIALIZED_TABLE_DEFINITION_QUERY, ROW_TRACKING_ENABLED, TYPE}
 import org.apache.paimon.TableType
 import org.apache.paimon.catalog.Catalog.ViewNotExistException
 import org.apache.paimon.data.InternalRow
-import org.apache.paimon.format.row.RowFileFormatFactory
 import org.apache.paimon.spark.catalog.SupportView
+import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.data.SparkInternalRow
 import org.apache.paimon.table.FileStoreTable
-import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh
+import org.apache.paimon.table.materialized.{DataEvolutionMaterializedJoinRefresh, DataEvolutionMaterializedTableRefresh}
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.{Projection, SOURCE_ROW_ID}
 import org.apache.paimon.types.{DataType, DataTypeChecks, DataTypeRoot, RowType}
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, FunctionRegistry, Resolver, TableAlreadyExistsException, UnresolvedFunction, UnresolvedRelation}
-import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, Expression, Predicate, SubqueryExpression, Unevaluable, UnsafeProjection, UserDefinedExpression}
+import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BinaryComparison, EqualTo, Expression, In, IsNotNull, IsNull, Literal, NamedExpression, Not, Or, Predicate, SubqueryExpression, Unevaluable, UnsafeProjection, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, SubqueryAlias}
+import org.apache.spark.sql.catalyst.plans.Inner
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, LogicalPlan, Project, SubqueryAlias}
 import org.apache.spark.sql.catalyst.trees.TreePattern
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
 import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, TableCatalog}
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
-import org.apache.spark.sql.types.{StructField, StructType}
-
-import java.util.{List => JList}
+import org.apache.spark.sql.types.{BooleanType, ByteType, DataType => SparkDataType, DateType, DecimalType, IntegerType, LongType, ShortType, StringType, StructField, StructType}
+import org.apache.spark.unsafe.types.UTF8String
 
 import scala.collection.JavaConverters._
 
-/** Creates and refreshes a ROW materialized view using a row-local SQL definition. */
-private[spark] object SparkMaterializedView {
+/** Creates and refreshes a Data Evolution materialized view from its SQL definition. */
+private[spark] object SparkMaterializedView extends ExpressionHelper {
 
   private val SelectRequirement =
-    "The materialized table definition must be a SELECT with an optional WHERE over one Paimon table."
+    "The materialized table definition must be a SELECT with an optional WHERE over one " +
+      "Paimon table or an equality INNER JOIN of two Paimon tables."
   // SQL variables were introduced in Spark 4. Keep this check compatible with Spark 3.
   private val VariableReferencePattern = TreePattern.values.find(_.toString == "VARIABLE_REFERENCE")
 
@@ -80,7 +81,6 @@ private[spark] object SparkMaterializedView {
       ROW_TRACKING_ENABLED.key() -> "true",
       DATA_EVOLUTION_ENABLED.key() -> "true",
       DELETION_VECTORS_ENABLED.key() -> "true",
-      FILE_FORMAT.key() -> RowFileFormatFactory.IDENTIFIER,
       MATERIALIZED_TABLE_DEFINITION_QUERY.key() -> definition
     )
     val staged =
@@ -137,7 +137,7 @@ private[spark] object SparkMaterializedView {
       "The materialized table definition cannot use SQL variable substitution.")
 
     val session = spark.sessionState
-    val (parsed, sourceName) = PaimonUtils.parseQueryCompat(session.sqlParser, definition) match {
+    val (parsed, sourceNames) = PaimonUtils.parseQueryCompat(session.sqlParser, definition) match {
       case select: Project =>
         val namespace = identifier.namespace().toSeq
         val (child, name) = qualifySource(select.child, catalog, namespace)
@@ -157,18 +157,42 @@ private[spark] object SparkMaterializedView {
     )
     val analyzed = PaimonUtils.createDataset(spark, parsed).queryExecution.analyzed
     analyzed.foreach(plan => validateExpressions(plan.expressions))
-    // Use Catalyst's normal lowering before evaluating the projection outside a Spark plan.
-    val (projects, filters, relation, source) = EliminateSubqueryAliases(
-      ReplaceExpressions(analyzed)) match {
+    val plan = EliminateSubqueryAliases(ReplaceExpressions(analyzed))
+    plan match {
       case PhysicalOperation(projects, filters, relation: DataSourceV2Relation)
-          if matchesSource(relation, sourceName, session.conf.resolver) =>
+          if sourceNames.size == 1 && matchesSource(
+            relation,
+            sourceNames.head,
+            session.conf.resolver) =>
         relation.table match {
-          case SparkTable(table: FileStoreTable) => (projects, filters, relation, table)
+          case SparkTable(table: FileStoreTable) =>
+            bindProjection(projects, filters, relation, table)
           case _ => throw new IllegalArgumentException(SelectRequirement)
         }
+      case PhysicalOperation(
+            projects,
+            filters,
+            Join(
+              left: DataSourceV2Relation,
+              right: DataSourceV2Relation,
+              Inner,
+              Some(EqualTo(a: AttributeReference, b: AttributeReference)),
+              _))
+          if sourceNames.size == 2 && matchesSource(
+            left,
+            sourceNames.head,
+            session.conf.resolver) &&
+            matchesSource(right, sourceNames(1), session.conf.resolver) =>
+        bindInnerJoin(spark, plan, projects, filters, left, right, a, b)
       case _ => throw new IllegalArgumentException(SelectRequirement)
     }
+  }
 
+  private def bindProjection(
+      projects: Seq[NamedExpression],
+      filters: Seq[Expression],
+      relation: DataSourceV2Relation,
+      source: FileStoreTable): BoundDefinition = {
     val filter = filters.reduceLeftOption(And)
     val expressions = projects ++ filter.toSeq
     validateExpressions(expressions)
@@ -188,7 +212,7 @@ private[spark] object SparkMaterializedView {
       "The materialized table definition can use only physical source columns."
     )
 
-    val output = StructType(projects.map(e => StructField(e.name, e.dataType, e.nullable)))
+    val output = outputSchema(projects)
     val inputType = source.rowType().project(columns)
     requireBlobData(source, inputType, "source")
     val inputRow = SparkInternalRow.create(inputType)
@@ -203,15 +227,110 @@ private[spark] object SparkMaterializedView {
       if (predicate.forall(_.eval(input))) outputRow.replace(projection.apply(input)) else null
     }
 
-    BoundDefinition(source, output, columns, boundProjection, filter.isDefined)
+    BoundDefinition(
+      output,
+      target => {
+        val refresher =
+          new DataEvolutionMaterializedTableRefresh(source, target, columns, boundProjection)
+        if (filter.isDefined) refresher.refreshFiltered() else refresher.refresh()
+      }
+    )
   }
 
-  private case class BoundDefinition(
-      source: FileStoreTable,
-      output: StructType,
-      columns: JList[String],
-      projection: Projection,
-      filtered: Boolean) {
+  private def bindInnerJoin(
+      spark: SparkSession,
+      plan: LogicalPlan,
+      projects: Seq[NamedExpression],
+      filters: Seq[Expression],
+      left: DataSourceV2Relation,
+      right: DataSourceV2Relation,
+      a: AttributeReference,
+      b: AttributeReference): BoundDefinition = {
+    val (leftKey, rightKey) = if (left.outputSet.contains(a)) (a, b) else (b, a)
+    require(
+      left.outputSet.contains(leftKey) && right.outputSet.contains(rightKey) &&
+        leftKey.dataType == rightKey.dataType && supportsNativeComparison(leftKey.dataType),
+      "A materialized INNER JOIN requires equality between two same-type physical scalar keys."
+    )
+
+    val references = (projects ++ filters ++ Seq(leftKey, rightKey))
+      .flatMap(_.references.iterator.map(_.exprId))
+      .toSet
+    require(
+      references.subsetOf((left.output ++ right.output).map(_.exprId).toSet),
+      "The materialized table definition can use only physical source columns.")
+
+    def source(
+        relation: DataSourceV2Relation,
+        key: AttributeReference): DataEvolutionMaterializedJoinRefresh.Source =
+      relation.table match {
+        case SparkTable(table: FileStoreTable) =>
+          val columns =
+            relation.output.filter(a => references.contains(a.exprId)).map(_.name).asJava
+          require(
+            table.rowType().getFieldNames.containsAll(columns),
+            "The materialized table definition can use only physical source columns.")
+          requireBlobData(table, table.rowType().project(columns), "source")
+          val partitionKeys = table.partitionKeys().asScala.toSet
+          val scanPredicate = filters
+            .flatMap(splitConjunctivePredicates)
+            .filter(f => f.references.nonEmpty && f.references.subsetOf(relation.outputSet))
+            .filter(canPruneWith(_, partitionKeys))
+            .reduceOption(And)
+            .flatMap(
+              convertConditionToPaimonPredicate(
+                _,
+                relation.output,
+                table.rowType(),
+                ignorePartialFailure = true))
+          new DataEvolutionMaterializedJoinRefresh.Source(
+            table,
+            columns,
+            key.name,
+            scanPredicate.orNull)
+        case _ => throw new IllegalArgumentException(SelectRequirement)
+      }
+
+    val lhs = source(left, leftKey)
+    val rhs = source(right, rightKey)
+    val output = outputSchema(projects)
+    val query = new SparkMaterializedInnerJoin(
+      spark,
+      plan,
+      Seq((left, leftKey, lhs), (right, rightKey, rhs)),
+      output)
+    BoundDefinition(
+      output,
+      target => new DataEvolutionMaterializedJoinRefresh(target, lhs, rhs).refresh(query))
+  }
+
+  private def supportsNativeComparison(dataType: SparkDataType): Boolean = dataType match {
+    case BooleanType | ByteType | ShortType | IntegerType | LongType | DateType | StringType => true
+    case _: DecimalType => true
+    case _ => false
+  }
+
+  // String file statistics can change the order of malformed UTF-8. String partition values
+  // are compared directly, and only need a losslessly converted literal.
+  def supportsFileComparison(dataType: SparkDataType): Boolean =
+    supportsNativeComparison(dataType) && dataType != StringType
+
+  private def canPruneWith(filter: Expression, partitionKeys: Set[String]): Boolean =
+    !filter.exists {
+      case attribute: AttributeReference =>
+        !supportsFileComparison(attribute.dataType) &&
+        !(attribute.dataType == StringType && partitionKeys.contains(attribute.name))
+      case Literal(value: UTF8String, _) => UTF8String.fromString(value.toString) != value
+      case _: BinaryComparison | _: In | _: IsNull | _: IsNotNull | _: And | _: Or | _: Not |
+          _: Literal =>
+        false
+      case _ => true
+    }
+
+  private def outputSchema(projects: Seq[NamedExpression]): StructType =
+    StructType(projects.map(e => StructField(e.name, e.dataType, e.nullable)))
+
+  private case class BoundDefinition(output: StructType, refreshData: FileStoreTable => Unit) {
 
     def refresh(target: FileStoreTable): Unit = {
       val targetSchema = SparkTypeUtils.fromPaimonRowType(target.rowType())
@@ -221,8 +340,7 @@ private[spark] object SparkMaterializedView {
         s"SELECT output schema ${output.toDDL} must match ${expected.toDDL} in the target table."
       )
       requireBlobData(target, target.rowType(), "target")
-      val refresher = new DataEvolutionMaterializedTableRefresh(source, target, columns, projection)
-      if (filtered) refresher.refreshFiltered() else refresher.refresh()
+      refreshData(target)
     }
   }
 
@@ -267,13 +385,17 @@ private[spark] object SparkMaterializedView {
   private def qualifySource(
       plan: LogicalPlan,
       catalog: String,
-      namespace: Seq[String]): (LogicalPlan, Seq[String]) = plan match {
+      namespace: Seq[String]): (LogicalPlan, Seq[Seq[String]]) = plan match {
     case filter: Filter =>
       val (child, name) = qualifySource(filter.child, catalog, namespace)
       (filter.copy(child = child), name)
     case alias: SubqueryAlias =>
       val (child, name) = qualifySource(alias.child, catalog, namespace)
       (alias.copy(child = child), name)
+    case join: Join if join.joinType == Inner =>
+      val (left, leftNames) = qualifySource(join.left, catalog, namespace)
+      val (right, rightNames) = qualifySource(join.right, catalog, namespace)
+      (join.copy(left = left, right = right), leftNames ++ rightNames)
     case relation: UnresolvedRelation if !relation.isStreaming && relation.options.isEmpty =>
       val parts = relation.multipartIdentifier
       val qualified = parts.size match {
@@ -281,7 +403,7 @@ private[spark] object SparkMaterializedView {
         case 2 => catalog +: parts
         case _ => parts
       }
-      (relation.copy(multipartIdentifier = qualified), qualified)
+      (relation.copy(multipartIdentifier = qualified), Seq(qualified))
     case _ => throw new IllegalArgumentException(SelectRequirement)
   }
 

@@ -168,13 +168,13 @@ final class ProjectedRowDelta {
         }
     }
 
-    /** Uses a small set of projected scalar values for file pruning. */
+    /** Conjoins necessary filters for projected columns with a small set of deletion values. */
     @Nullable
     static Predicate deleteFilter(RowType type, Set<BinaryRow> values, int limit) {
-        if (values.size() > limit) {
-            return null;
-        }
+        List<Predicate> filters = new ArrayList<>();
+        PredicateBuilder builder = new PredicateBuilder(type);
         for (int field = 0; field < type.getFieldCount(); field++) {
+            // String and floating-point statistics can change the stored comparison bounds.
             switch (type.getTypeAt(field).getTypeRoot()) {
                 case BOOLEAN:
                 case TINYINT:
@@ -183,21 +183,29 @@ final class ProjectedRowDelta {
                 case BIGINT:
                 case DECIMAL:
                 case DATE:
-                case CHAR:
-                case VARCHAR:
-                    return valuesFilter(type, field, values);
+                    Predicate filter = valuesFilter(builder, type, field, values, limit);
+                    if (filter != null) {
+                        filters.add(filter);
+                    }
+                    break;
                 default:
             }
         }
-        return null;
+        return filters.isEmpty() ? null : PredicateBuilder.and(filters);
     }
 
-    private static Predicate valuesFilter(RowType type, int field, Set<BinaryRow> values) {
+    @Nullable
+    private static Predicate valuesFilter(
+            PredicateBuilder builder, RowType type, int field, Set<BinaryRow> values, int limit) {
         InternalRow.FieldGetter getter =
                 createNullCheckingFieldGetter(type.getTypeAt(field), field);
         Set<Object> literals = new HashSet<>();
-        values.forEach(row -> literals.add(getter.getFieldOrNull(row)));
-        PredicateBuilder builder = new PredicateBuilder(type);
+        for (BinaryRow row : values) {
+            literals.add(getter.getFieldOrNull(row));
+            if (literals.size() > limit) {
+                return null;
+            }
+        }
         boolean includesNull = literals.remove(null);
         if (literals.isEmpty()) {
             return builder.isNull(field);

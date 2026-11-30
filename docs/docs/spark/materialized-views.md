@@ -23,15 +23,15 @@ under the License.
 
 # Materialized Views
 
-A materialized view stores the results of a query in a Paimon table. Use it to keep a
-frequently queried projection available in ROW files, such as values extracted from a
-VARIANT column.
+A materialized view stores the results of a query in a Paimon table. Use it to persist
+a frequently queried projection, such as values extracted from a VARIANT column.
 
 Use Spark 4.1 with a [Paimon catalog](./catalogs) and the Paimon Spark SQL extensions.
 The query can select columns and deterministic Spark built-in expressions from one
-[Data Evolution table](../multimodal-table/data-evolution), with an optional `WHERE` clause.
-Use the source's current branch head. Unqualified source names resolve in the view's
-database. Qualify the source name when it is in another database or catalog.
+[Data Evolution table](../multimodal-table/data-evolution) or from an equality `INNER JOIN`
+of two Data Evolution tables. Both forms support an optional `WHERE` clause.
+Use the current branch head of each source. Unqualified source names resolve in the view's
+database. Qualify a source name when it is in another database or catalog.
 
 ## Create a materialized view
 
@@ -39,14 +39,15 @@ database. Qualify the source name when it is in another database or catalog.
 CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name AS query;
 ```
 
-The statement creates an unpartitioned ROW Data Evolution backing table with
+The statement creates an unpartitioned Data Evolution backing table with
 `type=materialized-table` and deletion vectors, then populates it synchronously.
+The backing table inherits the catalog's file format. It supports Parquet, ROW, ORC,
+and Avro. Paimon uses Parquet by default.
 In Spark, the view exposes the columns of the `SELECT`.
 Paimon stores the query in the backing table's `materialized-table.definition-query`
-property. Without a `WHERE` clause, backing files preserve source row IDs through their
-`firstRowId` and row count. Deletion vectors hide positions of deleted source rows.
-With a `WHERE` clause, the backing table stores only rows that satisfy the filter and allocates
-its own row IDs.
+property. For a single-source query without `WHERE`, backing files preserve source row IDs
+through their `firstRowId` and row count. Deletion vectors hide positions of deleted source
+rows. Filtered projections and joins write matching rows and allocate target row IDs.
 
 ```sql
 CREATE TABLE paimon.default.events (
@@ -83,9 +84,9 @@ REFRESH MATERIALIZED VIEW paimon.default.pose_mv;
 SELECT * FROM paimon.default.pose_mv ORDER BY id;
 ```
 
-The refresh pins the latest source snapshot and evaluates changes on the Spark driver.
-For queries without `WHERE`, it rebuilds affected target row-ID ranges. For filtered queries,
-it evaluates the affected rows in the previous and current source snapshots, then applies
+For a single-source query, the refresh pins the latest source snapshot and evaluates changes on
+the Spark driver. A query without `WHERE` rebuilds affected target row-ID ranges. A filtered
+query evaluates the affected rows in the previous and current source snapshots, then applies
 the change in the count of each projected result. Both paths handle partial-column updates
 and deletion-vector changes. Paimon commits the refreshed data and source progress in the
 same target snapshot. An unchanged source keeps the current target snapshot.
@@ -95,3 +96,30 @@ is unavailable, or filtered changes exceed the in-memory budget.
 Run refreshes for a given view one at a time and use the same SQL session settings, such as
 the session time zone, for creation and refresh. Use `DROP TABLE` to remove the
 materialization.
+
+## Join two Data Evolution tables
+
+The join uses one equality between physical columns of the same type. Supported key types
+include integral types, booleans, dates, decimals, and strings with binary collation.
+The SELECT can omit the join key, and the result can contain duplicate rows.
+
+With Data Evolution tables named `events` and `annotations`, create and refresh a view as follows.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.annotated_events AS
+SELECT e.id, a.label
+FROM events AS e INNER JOIN annotations AS a ON e.id = a.event_id
+WHERE e.enabled;
+
+REFRESH MATERIALIZED VIEW paimon.default.annotated_events;
+```
+
+Paimon reads join keys from affected row-ID ranges in the previous and current snapshots of
+both sources. Eligible single-source predicates prune files when collecting keys and
+evaluating the old and new joins. Paimon also prunes files using affected keys when
+the file comparison matches Spark semantics. Spark applies the exact WHERE and key
+conditions to the selected rows. Paimon then applies the change in multiplicity of each result row.
+Both source positions are committed with the refreshed data in one target snapshot.
+Paimon rebuilds the view when the source history or schema requires it, or when the
+affected keys or projected changes exceed the incremental budget. The budget for collecting
+projected changes also respects Spark's `spark.driver.maxResultSize` setting.
