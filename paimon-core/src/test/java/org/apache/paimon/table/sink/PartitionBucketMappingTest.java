@@ -49,6 +49,7 @@ public class PartitionBucketMappingTest {
     public void testDefaultBucketCount() {
         PartitionBucketMapping mapping = new PartitionBucketMapping(16);
 
+        assertThat(mapping.hasPartitionBucketOverrides()).isFalse();
         // Any partition should resolve to the default
         assertThat(mapping.resolveNumBuckets(BinaryRow.EMPTY_ROW)).isEqualTo(16);
         assertThat(mapping.resolveNumBuckets(partition(1))).isEqualTo(16);
@@ -67,6 +68,7 @@ public class PartitionBucketMappingTest {
 
         PartitionBucketMapping mapping = new PartitionBucketMapping(16, partitionMap);
 
+        assertThat(mapping.hasPartitionBucketOverrides()).isTrue();
         // Mapped partitions return their specific bucket counts
         assertThat(mapping.resolveNumBuckets(partA)).isEqualTo(32);
         assertThat(mapping.resolveNumBuckets(partB)).isEqualTo(64);

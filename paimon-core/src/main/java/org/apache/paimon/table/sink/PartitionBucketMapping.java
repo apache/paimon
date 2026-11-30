@@ -194,6 +194,11 @@ public class PartitionBucketMapping implements Serializable {
         return defaultBucketCount;
     }
 
+    /** Returns whether any partition uses a bucket count different from the table default. */
+    public boolean hasPartitionBucketOverrides() {
+        return !partitionBucketMap.isEmpty();
+    }
+
     static class CacheKey {
         private final String tablePath;
         private final String branch;
