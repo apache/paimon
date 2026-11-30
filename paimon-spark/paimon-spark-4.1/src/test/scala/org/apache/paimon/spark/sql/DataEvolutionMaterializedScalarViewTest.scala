@@ -183,23 +183,32 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
     }
   }
 
-  test("retain aggregate pushdown when fallback evaluates HAVING") {
-    withTable("events", "scalar_mv") {
-      sql(s"""CREATE TABLE events (id INT, region STRING) PARTITIONED BY (region)
-             |$dataEvolutionProperties""".stripMargin)
-      sql("INSERT INTO events VALUES (1, 'kept'), (2, 'excluded')")
-      val query =
-        """SELECT CAST(CONCAT(CAST(COUNT(*) AS STRING), 'x') AS INT) AS result
-          |FROM events WHERE region = 'kept' HAVING COUNT(*) > 1""".stripMargin
-      val initial = createAndCheck(query)
-      checkAnswer(sql("SELECT * FROM scalar_mv"), Seq.empty)
+  test("retain aggregate pushdown for optimized predicates when fallback evaluates HAVING") {
+    val conditions = Seq(
+      "region = 'kept'",
+      "region = CONCAT('ke', 'pt')",
+      "region LIKE 'kep%'",
+      "CAST(region AS STRING) = 'kept'",
+      "region = 'kept' AND ABS(1) = 1")
+    conditions.foreach {
+      condition =>
+        withTable("events", "scalar_mv") {
+          sql(s"""CREATE TABLE events (id INT, region STRING) PARTITIONED BY (region)
+                 |$dataEvolutionProperties""".stripMargin)
+          sql("INSERT INTO events VALUES (1, 'kept'), (2, 'excluded')")
+          val query =
+            s"""SELECT CAST(CONCAT(CAST(COUNT(*) AS STRING), 'x') AS INT) AS result
+               |FROM events WHERE $condition HAVING COUNT(*) > 1""".stripMargin
+          val initial = createAndCheck(query)
+          checkAnswer(sql("SELECT * FROM scalar_mv"), Seq.empty)
 
-      sql("INSERT INTO events VALUES (3, 'kept')")
-      val expected = intercept[Exception](sql(query).collect())
-      assert(expected.getMessage.contains("CAST_INVALID_INPUT"))
-      val failure = intercept[Exception](sql("REFRESH MATERIALIZED VIEW scalar_mv"))
-      assert(failure.getMessage.contains("CAST_INVALID_INPUT"))
-      assert(table("scalar_mv").snapshotManager().latestSnapshot().id() == initial.id())
+          sql("INSERT INTO events VALUES (3, 'kept')")
+          val expected = intercept[Exception](sql(query).collect())
+          assert(expected.getMessage.contains("CAST_INVALID_INPUT"))
+          val failure = intercept[Exception](sql("REFRESH MATERIALIZED VIEW scalar_mv"))
+          assert(failure.getMessage.contains("CAST_INVALID_INPUT"))
+          assert(table("scalar_mv").snapshotManager().latestSnapshot().id() == initial.id())
+        }
     }
   }
 
@@ -218,6 +227,19 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       sql("REFRESH MATERIALIZED VIEW scalar_mv")
       checkAnswer(sql("SELECT * FROM scalar_mv"), Row(35.0))
       assert(checkProgress().id() == initial.id() + 1L)
+    }
+  }
+
+  test("push null checks on floating-point partitions without comparing values") {
+    withTable("events", "scalar_mv") {
+      sql(s"""CREATE TABLE events (id INT, p DOUBLE) PARTITIONED BY (p)
+             |$dataEvolutionProperties""".stripMargin)
+      sql("INSERT INTO events VALUES (1, NULL), (2, 0.0D)")
+      val query =
+        """SELECT CAST(CONCAT(CAST(COUNT(*) AS STRING), 'x') AS INT) AS result
+          |FROM events WHERE p IS NULL HAVING COUNT(*) > 1""".stripMargin
+      createAndCheck(query)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Seq.empty)
     }
   }
 

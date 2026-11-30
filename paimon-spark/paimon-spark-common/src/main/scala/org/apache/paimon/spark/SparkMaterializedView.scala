@@ -302,8 +302,6 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
           },
           "A scalar materialized view supports COUNT, SUM, and AVG without DISTINCT."
         )
-        val partitionKeys = table.partitionKeys().asScala.toSet
-        val nativeFiltersAreSafe = filters.forall(canPruneWith(_, partitionKeys))
         BoundDefinition(
           output,
           target => {
@@ -314,7 +312,6 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
               aggregates,
               relation,
               scan,
-              nativeFiltersAreSafe,
               output,
               target.rowType())
             new DataEvolutionMaterializedScalarRefresh(table, target, columns, scan.orNull)
