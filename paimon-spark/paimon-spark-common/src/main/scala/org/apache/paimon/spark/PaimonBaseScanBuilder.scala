@@ -65,6 +65,8 @@ abstract class PaimonBaseScanBuilder
     this.requiredSchema = requiredSchema
   }
 
+  protected def canApplyPartitionFilters: Boolean = true
+
   override def pushPredicates(predicates: Array[SparkPredicate]): Array[SparkPredicate] = {
     val pushable = mutable.ArrayBuffer.empty[SparkPredicate]
     val pushablePartitionDataFilters = mutable.ArrayBuffer.empty[Predicate]
@@ -103,20 +105,21 @@ abstract class PaimonBaseScanBuilder
             postScan.append(predicate)
           case None =>
             converter.convert(predicate) match {
-              case Some(paimonPredicate)
-                  if coreOptions.queryAuthEnabled() && predicate.name() == "IS_NOT_NULL" &&
-                    paimonPredicate.visit(partitionPredicateVisitor) =>
-                // Spark infers null checks for joins. Masks can null partition keys, so evaluate
-                // these checks on visible rows instead of using them for physical pruning.
-                postScan.append(predicate)
-              case Some(paimonPredicate) =>
-                pushable.append(predicate)
-                if (paimonPredicate.visit(partitionPredicateVisitor)) {
+              case Some(paimonPredicate) if paimonPredicate.visit(partitionPredicateVisitor) =>
+                // Masks can null partition keys. Evaluate inferred null checks on visible rows.
+                if (
+                  canApplyPartitionFilters &&
+                  !(coreOptions.queryAuthEnabled() && predicate.name() == "IS_NOT_NULL")
+                ) {
+                  pushable.append(predicate)
                   pushablePartitionDataFilters.append(paimonPredicate)
                 } else {
-                  pushableDataFilters.append(paimonPredicate)
                   postScan.append(predicate)
                 }
+              case Some(paimonPredicate) =>
+                pushable.append(predicate)
+                pushableDataFilters.append(paimonPredicate)
+                postScan.append(predicate)
               case None =>
                 // An envelope match can only prune candidates for the exact spatial predicate.
                 if (coreOptions.dataEvolutionEnabled() && !coreOptions.queryAuthEnabled()) {

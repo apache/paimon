@@ -18,14 +18,14 @@
 
 package org.apache.paimon.spark
 
+import org.apache.paimon.CoreOptions.WRITE_ONLY
 import org.apache.paimon.data.BinaryRow
 import org.apache.paimon.data.serializer.InternalRowSerializer
-import org.apache.paimon.memory.MemorySegment
+import org.apache.paimon.memory.{MemorySegment, MemorySegmentUtils}
 import org.apache.paimon.predicate.PredicateBuilder
-import org.apache.paimon.spark.commands.PaimonSparkWriter
 import org.apache.paimon.spark.data.SparkInternalRow
-import org.apache.paimon.spark.schema.SparkSystemColumns.SPARK_SYSTEM_COLUMNS_NAME
-import org.apache.paimon.table.{FileStoreTable, KnownSplitsTable}
+import org.apache.paimon.spark.write.{PaimonV2DataWriter, WriteTaskResult}
+import org.apache.paimon.table.{BlobDescriptorReaderFactory, FileStoreTable, KnownSplitsTable}
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedJoinRefresh.JoinQuery
 import org.apache.paimon.table.sink.CommitMessage
 import org.apache.paimon.types.RowType
@@ -35,12 +35,12 @@ import org.apache.spark.sql.{DataFrame, PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, InSet}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.functions.{coalesce, col, length, lit, sum}
+import org.apache.spark.sql.functions.{abs, col, length, sum}
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{DecimalType, StructType}
 import org.apache.spark.storage.StorageLevel
 
-import java.util.{HashMap => JHashMap, List => JList, Map => JMap, Optional, Set => JSet}
+import java.util.{Collections, HashMap => JHashMap, List => JList, Map => JMap, Optional, Set => JSet}
 
 import scala.collection.JavaConverters._
 
@@ -52,19 +52,25 @@ final private[spark] class SparkMaterializedInnerJoin(
     output: StructType)
   extends JoinQuery {
 
+  private val maxDriverDeltaBytes = 16L * 1024 * 1024
+
   override def write(
       target: FileStoreTable,
       inputs: JList[FileStoreTable]): JList[CommitMessage] = {
-    val data = result(inputs, None)
-    val names = data.schema.fieldNames
-    // The write-only append writer reads projection fields by position. Internal Spark
-    // column names in SELECT aliases are data columns for this write.
-    val rows = if (names.exists(SPARK_SYSTEM_COLUMNS_NAME.contains)) {
-      data.toDF(names.indices.map(i => s"column_$i"): _*)
-    } else {
-      data
-    }
-    PaimonSparkWriter(target).writeOnly().write(rows).asJava
+    val table = target.copy(Collections.singletonMap(WRITE_ONLY.key(), "true"))
+    val writeBuilder = table.newBatchWriteBuilder()
+    val options = table.coreOptions()
+    val uriReaderFactory = BlobDescriptorReaderFactory.create(table)
+    val schema = output
+    val messages = result(inputs, None).queryExecution.toRdd
+      .mapPartitions {
+        rows =>
+          val writer = PaimonV2DataWriter(writeBuilder, schema, schema, options, uriReaderFactory)
+          PaimonUtils.withFailureCleanup(rows.foreach(writer.write))(writer.close())
+          Iterator.single(writer.commit)
+      }
+      .collect()
+    WriteTaskResult.merge(messages.toSeq).asJava
   }
 
   override def delta(
@@ -79,7 +85,15 @@ final private[spark] class SparkMaterializedInnerJoin(
         partition =>
           val serializer = new InternalRowSerializer(outputType)
           val wrapper = new SparkInternalRowWrapper(schema, schema.length)
-          partition.map(row => (serializer.toBinaryRow(wrapper.replace(row)).toBytes, change))
+          partition.map {
+            row =>
+              val binary = serializer.toBinaryRow(wrapper.replace(row))
+              val bytes = MemorySegmentUtils.copyToBytes(
+                binary.getSegments,
+                binary.getOffset,
+                binary.getSizeInBytes)
+              (bytes, change)
+          }
       }
       rows.toDF("projected_row", "change")
     }
@@ -91,11 +105,16 @@ final private[spark] class SparkMaterializedInnerJoin(
       .where(col("difference") =!= 0L)
       .persist(StorageLevel.MEMORY_AND_DISK)
     try {
-      val totalBytes = changes
-        .agg(coalesce(sum(length(col("projected_row")).cast("long") + 128L), lit(0L)))
-        .head()
-        .getLong(0)
-      if (totalBytes > 16L * 1024 * 1024) {
+      // Each copy may be written or looked up on the driver. Widen the count before
+      // multiplying so a large multiplicity can still trigger the distributed rebuild.
+      val rowBytes = length(col("projected_row")).cast("long") + 128L
+      val expandedBytes = rowBytes * abs(col("difference").cast(DecimalType(20, 0)))
+      val overBudget = changes
+        .agg(sum(expandedBytes).as("expanded_bytes"))
+        .where(col("expanded_bytes") > maxDriverDeltaBytes)
+        .take(1)
+        .nonEmpty
+      if (overBudget) {
         Optional.empty()
       } else {
         val result = new JHashMap[BinaryRow, java.lang.Long]()

@@ -142,15 +142,99 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
     }
   }
 
-  private def createSources(keyType: String): Unit = {
+  test("apply partition filters to the pinned splits of both inputs") {
+    withTable("events", "annotations", "pose_mv") {
+      createSources("INT", partitioned = true)
+      sql("INSERT INTO events VALUES (1, 7, 10, 1), (2, 7, 20, 2)")
+      sql("INSERT INTO annotations VALUES (11, 7, 1, 1), (12, 7, 2, 2)")
+      val query =
+        """SELECT e.id, a.id AS annotation_id, e.value + a.value AS score
+          |FROM events e JOIN annotations a ON e.k = a.k WHERE e.p = 1 AND a.p = 1""".stripMargin
+      val initial = createAndCheck(query)
+
+      sql("UPDATE events SET value = 30 WHERE id = 2")
+      val progressOnly = refreshAndCheck(query)
+      assert(progressOnly.nextRowId() == initial.nextRowId())
+
+      sql("UPDATE annotations SET value = 3 WHERE id = 11")
+      val updated = refreshAndCheck(query)
+      assert(updated.nextRowId() == progressOnly.nextRowId().longValue() + 1L)
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(1, 11, 13))
+    }
+  }
+
+  test("preserve string bytes through full and incremental join writes") {
+    withTable("events", "annotations", "pose_mv") {
+      createSources("INT")
+      sql("ALTER TABLE events ADD COLUMNS (payload BINARY)")
+      sql("INSERT INTO events VALUES (1, 7, 10, X'80')")
+      sql("INSERT INTO annotations VALUES (11, 7, 1)")
+      val query =
+        """SELECT e.id, CAST(e.payload AS STRING) AS payload
+          |FROM events e JOIN annotations a ON e.k = a.k""".stripMargin
+      createAndCheck(query)
+      checkAnswer(sql("SELECT id, hex(payload) FROM pose_mv"), Row(1, "80"))
+
+      sql("INSERT INTO events VALUES (2, 7, 20, X'81')")
+      assert(refreshAndCheck(query).commitKind() == Snapshot.CommitKind.APPEND)
+      checkAnswer(sql("SELECT id, hex(payload) FROM pose_mv"), Seq(Row(1, "80"), Row(2, "81")))
+    }
+  }
+
+  test("match old map projections after a full join write") {
+    withTable("events", "annotations", "pose_mv") {
+      createSources("INT")
+      sql("INSERT INTO events VALUES (1, 7, 10), (2, 8, 20)")
+      sql("INSERT INTO annotations VALUES (11, 7, 1), (12, 8, 2)")
+      val query =
+        """SELECT e.id, map(5, e.value, 4, 4, 3, 3, 2, 2, 1, 1, 0, 0) AS tags
+          |FROM events e JOIN annotations a ON e.k = a.k""".stripMargin
+      val initial = createAndCheck(query)
+      val stable = rowIds("id").filter(_._1 == 2)
+
+      sql("UPDATE events SET value = 30 WHERE id = 1")
+      val updated = refreshAndCheck(query)
+      assert(updated.indexManifest() != initial.indexManifest())
+      assert(updated.nextRowId() == initial.nextRowId().longValue() + 1L)
+      assert(rowIds("id").filter(_._1 == 2) == stable)
+    }
+  }
+
+  test("rebuild when repeated projections exceed the driver delta budget") {
+    withTable("events", "annotations", "pose_mv") {
+      createSources("INT")
+      sql("INSERT INTO events VALUES (1, 8, 0)")
+      sql("INSERT INTO annotations SELECT CAST(id AS INT), 7, 0 FROM range(8192)")
+      val query =
+        """SELECT repeat('x', 4096) AS payload
+          |FROM events e JOIN annotations a ON e.k = a.k""".stripMargin
+      val initial = createAndCheck(query)
+
+      sql("UPDATE events SET k = 7 WHERE id = 1")
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
+      checkAnswer(
+        sql("SELECT count(*), min(length(payload)), max(length(payload)) FROM pose_mv"),
+        Row(8192L, 4096, 4096))
+      val updated = checkProgress()
+      assert(updated.id() == initial.id() + 1L)
+      assert(updated.commitKind() == Snapshot.CommitKind.OVERWRITE)
+    }
+  }
+
+  private def createSources(keyType: String, partitioned: Boolean = false): Unit = {
     val properties = """
                        |'row-tracking.enabled' = 'true',
                        |'data-evolution.enabled' = 'true',
                        |'deletion-vectors.enabled' = 'true',
                        |'write-only' = 'true'
                        |""".stripMargin
+    val fields =
+      if (partitioned) s"id INT, k $keyType, value INT, p INT"
+      else
+        s"id INT, k $keyType, value INT"
+    val partitionSpec = if (partitioned) " PARTITIONED BY (p)" else ""
     Seq("events", "annotations").foreach {
-      name => sql(s"CREATE TABLE $name (id INT, k $keyType, value INT) TBLPROPERTIES ($properties)")
+      name => sql(s"CREATE TABLE $name ($fields)$partitionSpec TBLPROPERTIES ($properties)")
     }
   }
 
@@ -169,6 +253,10 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
 
   private def checkResultAndProgress(query: String): Snapshot = {
     checkAnswer(sql("SELECT * FROM pose_mv"), sql(query).collect().toSeq)
+    checkProgress()
+  }
+
+  private def checkProgress(): Snapshot = {
     val snapshot = table("pose_mv").snapshotManager().latestSnapshot()
     val sources = Seq(table("events"), table("annotations")).map {
       source =>
