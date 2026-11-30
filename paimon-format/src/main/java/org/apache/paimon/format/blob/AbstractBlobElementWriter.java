@@ -230,8 +230,12 @@ abstract class AbstractBlobElementWriter implements BlobElementSerializer.Writer
 
     private byte[] copyBufferFor(long length) {
         int required = length < 0 ? copyBufferSize : (int) Math.min(copyBufferSize, length);
-        if (copyBuffer == null || copyBuffer.length < required) {
+        if (copyBuffer == null) {
             copyBuffer = new byte[required];
+        } else if (copyBuffer.length < required) {
+            int capacity =
+                    (int) Math.min(copyBufferSize, Math.max(required, 2L * copyBuffer.length));
+            copyBuffer = new byte[capacity];
         }
         return copyBuffer;
     }

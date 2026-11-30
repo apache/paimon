@@ -572,23 +572,26 @@ public class BlobFormatWriterTest {
             assertThat(stream.lastReadBuffer).isNull();
             writer.addElement(GenericRow.of(new BlobRef(reader, new BlobDescriptor(uri, 0, 2))));
             assertThat(stream.lastReadBuffer).hasSize(2);
-            writer.addElement(GenericRow.of(new BlobRef(reader, new BlobDescriptor(uri, 2, 5))));
+            writer.addElement(GenericRow.of(new BlobRef(reader, new BlobDescriptor(uri, 2, 3))));
             byte[] grownBuffer = stream.lastReadBuffer;
-            assertThat(grownBuffer).hasSize(5);
-            writer.addElement(GenericRow.of(new BlobRef(reader, new BlobDescriptor(uri, 7, 1))));
+            assertThat(grownBuffer).hasSize(4);
+            writer.addElement(GenericRow.of(new BlobRef(reader, new BlobDescriptor(uri, 5, 4))));
             assertThat(stream.lastReadBuffer).isSameAs(grownBuffer);
-            writer.addElement(GenericRow.of(new BlobRef(reader, new BlobDescriptor(uri, 8, 12))));
+            writer.addElement(GenericRow.of(new BlobRef(reader, new BlobDescriptor(uri, 9, 1))));
+            assertThat(stream.lastReadBuffer).isSameAs(grownBuffer);
+            writer.addElement(GenericRow.of(new BlobRef(reader, new BlobDescriptor(uri, 10, 10))));
             assertThat(stream.lastReadBuffer).hasSize(8);
             writer.addElement(GenericRow.of(new BlobRef(reader, new BlobDescriptor(uri, 20, -1))));
             assertThat(reader.opened.get(1).lastReadBuffer).isSameAs(stream.lastReadBuffer);
         }
-        assertThat(readBackBlobs(outputFile, 6))
+        assertThat(readBackBlobs(outputFile, 7))
                 .containsExactly(
                         new byte[0],
                         Arrays.copyOfRange(source, 0, 2),
-                        Arrays.copyOfRange(source, 2, 7),
-                        Arrays.copyOfRange(source, 7, 8),
-                        Arrays.copyOfRange(source, 8, 20),
+                        Arrays.copyOfRange(source, 2, 5),
+                        Arrays.copyOfRange(source, 5, 9),
+                        Arrays.copyOfRange(source, 9, 10),
+                        Arrays.copyOfRange(source, 10, 20),
                         Arrays.copyOfRange(source, 20, 22));
     }
 
