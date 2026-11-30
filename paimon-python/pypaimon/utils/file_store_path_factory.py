@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import codecs
 from calendar import timegm
 from datetime import date, timedelta
 from typing import TYPE_CHECKING, List, Optional, Tuple
@@ -41,23 +42,21 @@ def _is_null_or_whitespace_only(value) -> bool:
                '\u2008\u2009\u200a\u2028\u2029\u205f\u3000' for char in s)
 
 
-def _decode_java_utf8(value: bytes) -> str:
+def _java_utf8_replacement(error: UnicodeDecodeError):
     """BinaryString.toString replaces a malformed surrogate as one sequence."""
-    value = bytes(value)
-    parts = []
-    while value:
-        try:
-            parts.append(value.decode('utf-8'))
-            break
-        except UnicodeDecodeError as error:
-            parts.append(value[:error.start].decode('utf-8'))
-            value = value[error.start:]
-            length = error.end - error.start
-            if len(value) >= 2 and value[0] == 0xed and 0xa0 <= value[1] <= 0xbf:
-                length = 3 if len(value) >= 3 and value[2] & 0xc0 == 0x80 else 2
-            parts.append('\ufffd')
-            value = value[length:]
-    return ''.join(parts)
+    value, start = error.object, error.start
+    end = error.end
+    if value[start] == 0xed and start + 1 < len(value) and 0xa0 <= value[start + 1] <= 0xbf:
+        end = start + (3 if start + 2 < len(value) and value[start + 2] & 0xc0 == 0x80 else 2)
+    return '\ufffd', end
+
+
+codecs.register_error('pypaimon.java-utf8', _java_utf8_replacement)
+
+
+def _decode_java_utf8(value: bytes) -> str:
+    # One pass, as a file may hold many malformed sequences: decoding the rest again after each takes quadratic time.
+    return bytes(value).decode('utf-8', 'pypaimon.java-utf8')
 
 
 def _escape_partition_component(value: str) -> str:
