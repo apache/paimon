@@ -68,17 +68,21 @@ See [Data Types](../concepts/data-types) for logical type definitions and additi
 Construct a `PredicateBuilder` from `table.rowType()`. Field indexes refer to the original table
 schema, even when the read uses projection.
 
-| SQL predicate | `PredicateBuilder` method |
-| --- | --- |
-| `AND`, `OR` | `and`, `or` |
-| `IS NULL`, `IS NOT NULL` | `isNull`, `isNotNull` |
-| `IN`, `NOT IN` | `in`, `notIn` |
-| `=`, `<>` | `equal`, `notEqual` |
-| `<`, `<=` | `lessThan`, `lessOrEqual` |
-| `>`, `>=` | `greaterThan`, `greaterOrEqual` |
-| `BETWEEN` | `between` |
-| `LIKE` | `like` |
-| Array membership | `arrayContains` |
+| SQL predicate                        | `PredicateBuilder` method                            |
+| ------------------------------------ | ---------------------------------------------------- |
+| `AND`, `OR`                          | `and`, `or`                                          |
+| `IS NULL`, `IS NOT NULL`             | `isNull`, `isNotNull`                                |
+| `IN`, `NOT IN`                       | `in`, `notIn`                                        |
+| `=`, `<>`                            | `equal`, `notEqual`                                  |
+| `<`, `<=`                            | `lessThan`, `lessOrEqual`                            |
+| `>`, `>=`                            | `greaterThan`, `greaterOrEqual`                      |
+| `BETWEEN`                            | `between`                                            |
+| `LIKE`, `NOT LIKE`                   | `like`, `notLike`                                    |
+| NaN check                            | `isNaN`                                              |
+| String prefix, suffix, and substring | `startsWith`, `endsWith`, `contains`                 |
+| Array membership                     | `arrayContains`, `arraysOverlap`, `arrayContainsAll` |
+| Geometry bounding-box intersection   | `bboxIntersects`                                     |
+| Constant `TRUE`, `FALSE`             | `alwaysTrue`, `alwaysFalse`                          |
 
 ```java
 import org.apache.paimon.data.BinaryString;
