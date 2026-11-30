@@ -145,10 +145,16 @@ and start at zero after a restart, until the next scan completes.
 
 Sink scan metrics measure manifest scans used to initialize or recover writers. With
 `sink.writer-coordinator.enabled = false`, scans are reported by each writer subtask on the TaskManager.
-With writer coordination enabled, use the JobManager sink coordinator metrics for the actual scans;
-writer subtasks delegate recovery to the coordinator and their local scan metrics are not updated.
-The coordinator reports both manifest prefetch scans and scans for individual partition/bucket requests
-in the same metric group, including prefetch during startup and metadata refresh.
+With writer coordination enabled, writer subtasks initially delegate recovery to the coordinator, so use
+the JobManager sink coordinator metrics for those scans. The coordinator reports both manifest prefetch
+scans and scans for individual partition/bucket requests in the same metric group, including prefetch
+during startup and metadata refresh.
+
+If a live configuration refresh replaces the sink writer, the replacement uses local restore even when
+writer coordination is enabled. For example, this happens when `sink.writer-refresh-detectors` includes
+`external-paths` and `data-file.external-paths` changes. Subsequent restore scans for newly initialized
+partitions or buckets are reported by the TaskManager sink writer metrics. Monitor both sink writer and
+sink coordinator scopes when using live writer configuration refresh.
 
 For sink scans, `lastScanDuration` and `scanDuration` measure metadata planning in milliseconds:
 reading manifest lists and manifests, filtering entries, and merging file metadata. They exclude
