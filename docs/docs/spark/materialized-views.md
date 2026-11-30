@@ -136,7 +136,7 @@ projected changes also respects Spark's `spark.driver.maxResultSize` setting.
 ## Aggregate a Data Evolution table
 
 Use `GROUP BY` with one physical column of an integral, boolean, date, decimal, or
-binary-collated string type. Supported aggregate functions are `COUNT`, `SUM`, `AVG`,
+`STRING` type with binary collation. Supported aggregate functions are `COUNT`, `SUM`, `AVG`,
 `MIN`, `MAX`, and `COUNT(DISTINCT ...)`. The query can use `WHERE`, `HAVING`, and
 aggregate `FILTER` clauses. It can also omit the grouping key from the SELECT list.
 
