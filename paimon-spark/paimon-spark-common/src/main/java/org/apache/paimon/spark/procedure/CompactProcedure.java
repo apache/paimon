@@ -61,7 +61,6 @@ import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.ParameterUtils;
 import org.apache.paimon.utils.ProcedureUtils;
 import org.apache.paimon.utils.SerializationUtils;
-import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.StringUtils;
 import org.apache.paimon.utils.TimeUtils;
 
@@ -503,10 +502,21 @@ public class CompactProcedure extends BaseProcedure {
             @Nullable PartitionPredicate partitionPredicate,
             @Nullable Duration partitionIdleTime,
             JavaSparkContext javaSparkContext) {
-        if (table.coreOptions().compactionMultiBatchEnabled()) {
-            compactUnAwareBucketTableInBatches(
-                    table, partitionPredicate, partitionIdleTime, javaSparkContext);
-            return;
+        CoreOptions options = table.coreOptions();
+        if (options.compactionMultiBatchEnabled()) {
+            if (table.catalogEnvironment().supportsVersionManagement()) {
+                // A version-managed catalog may publish a batch's snapshot file after later
+                // snapshots, so the deferred expiration cannot assume a contiguous snapshot
+                // range. Keep the single-batch behavior instead of failing the whole call.
+                LOG.warn(
+                        "Multi-batch compaction requires filesystem-managed snapshots. Falling "
+                                + "back to single-batch compaction for table {}.",
+                        table.fullName());
+            } else {
+                compactUnAwareBucketTableInBatches(
+                        table, partitionPredicate, partitionIdleTime, javaSparkContext);
+                return;
+            }
         }
 
         List<AppendCompactTask> compactionTasks;
@@ -556,7 +566,7 @@ public class CompactProcedure extends BaseProcedure {
                 new AppendCompactCoordinator(table, snapshot, partitionPredicate);
         AppendCompactCommitState commitState =
                 new AppendCompactCommitState(
-                        snapshot.id(), createCommitUser(table.coreOptions().toConfiguration()));
+                        createCommitUser(table.coreOptions().toConfiguration()));
         Throwable failure = null;
         try {
             do {
@@ -580,7 +590,7 @@ public class CompactProcedure extends BaseProcedure {
 
             if (!commitState.snapshotPublished) {
                 LOG.info(
-                        "No append compaction snapshot was confirmed for table {}, skip deferred expiration.",
+                        "No append compaction snapshot was published for table {}, skip deferred expiration.",
                         table.fullName());
             }
         } catch (RuntimeException | Error e) {
@@ -589,8 +599,7 @@ public class CompactProcedure extends BaseProcedure {
         } finally {
             // Defer expiration until all scanning and rewriting in this invocation has ended.
             if (commitState.snapshotPublished) {
-                try (TableCommitImpl commit =
-                        table.newCommit(createCommitUser(table.coreOptions().toConfiguration()))) {
+                try (TableCommitImpl commit = table.newCommit(commitState.commitUser)) {
                     commit.expire(COMMIT_IDENTIFIER);
                 } catch (Throwable cleanupFailure) {
                     if (failure == null) {
@@ -674,19 +683,15 @@ public class CompactProcedure extends BaseProcedure {
             List<CommitMessage> messages =
                     deserializeCommitMessagesAndReleaseSerializedBytes(
                             messageSerializerser, serializedMessages);
-            Throwable commitFailure = null;
-            try {
-                if (commitState == null) {
-                    commit.commit(messages);
-                } else {
+            if (commitState == null) {
+                commit.commit(messages);
+            } else {
+                try {
                     commit.commitBatch(commitIdentifier, messages);
-                }
-            } catch (RuntimeException | Error e) {
-                commitFailure = e;
-                throw e;
-            } finally {
-                if (commitState != null) {
-                    commitState.confirmPublishedSnapshot(table, commitIdentifier, commitFailure);
+                } finally {
+                    // The committer records publication before running post-commit callbacks.
+                    commitState.snapshotPublished |=
+                            commit.lastCommittedSnapshotId() >= Snapshot.FIRST_SNAPSHOT_ID;
                 }
             }
         } catch (Exception e) {
@@ -696,51 +701,12 @@ public class CompactProcedure extends BaseProcedure {
 
     private static class AppendCompactCommitState {
 
-        private final long startingSnapshotId;
         private final String commitUser;
         private long nextCommitIdentifier;
         private boolean snapshotPublished;
 
-        private AppendCompactCommitState(long startingSnapshotId, String commitUser) {
-            this.startingSnapshotId = startingSnapshotId;
+        private AppendCompactCommitState(String commitUser) {
             this.commitUser = commitUser;
-        }
-
-        private void confirmPublishedSnapshot(
-                FileStoreTable table, long commitIdentifier, @Nullable Throwable commitFailure) {
-            if (snapshotPublished) {
-                return;
-            }
-            try {
-                // A callback can fail after publication, and another writer can advance latest.
-                SnapshotManager snapshots = table.snapshotManager();
-                snapshotPublished =
-                        snapshots
-                                .latestSnapshotOfUser(
-                                        commitUser,
-                                        snapshots.latestSnapshotIdFromFileSystem(),
-                                        startingSnapshotId + 1)
-                                .filter(
-                                        snapshot ->
-                                                snapshot.commitKind() == Snapshot.CommitKind.COMPACT
-                                                        && snapshot.commitIdentifier()
-                                                                == commitIdentifier)
-                                .isPresent();
-            } catch (RuntimeException confirmationFailure) {
-                // An unconfirmed outcome must not trigger expiration or hide the commit failure.
-                if (commitFailure != null) {
-                    if (commitFailure != confirmationFailure) {
-                        commitFailure.addSuppressed(confirmationFailure);
-                    }
-                } else {
-                    LOG.warn(
-                            "Unable to confirm compaction publication for table {} by user {}. "
-                                    + "Skipping deferred expiration unless a later batch is confirmed.",
-                            table.fullName(),
-                            commitUser,
-                            confirmationFailure);
-                }
-            }
         }
     }
 

@@ -327,6 +327,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     }
 
     @Override
+    public long lastCommittedSnapshotId() {
+        return lastCommittedSnapshotId;
+    }
+
+    @Override
     public FileStoreCommit withOperation(Snapshot.Operation operation) {
         this.operation = operation;
         return this;

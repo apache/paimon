@@ -714,7 +714,7 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
           } else {
             Assertions
               .assertThat(table.snapshotManager().earliestSnapshotId())
-              .isGreaterThan(snapshotBefore)
+              .isEqualTo(snapshotBefore + 3)
           }
           Assertions.assertThat(table.tagManager().allTagNames().isEmpty).isTrue
           checkAnswer(spark.sql("SELECT * FROM T"), (0 until 6).map(Row(_)))
@@ -840,13 +840,17 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
         "CALL sys.compact(table => 'T', options => " +
           "'compaction.multi-batch.enabled=true,compaction.file-num-limit=2,write-only=false," +
           "partition.expiration-time=7d,partition.expiration-check-interval=0ms," +
-          "partition.timestamp-formatter=yyyyMMdd')")
+          "partition.timestamp-formatter=yyyyMMdd,commit.strict-mode.enabled=true," +
+          s"commit.last-safe-snapshot=$snapshotBefore')")
 
-      val commitKinds = (snapshotBefore + 1 to lastSnapshotId(table))
-        .map(table.snapshotManager().snapshot(_).commitKind())
-      Assertions.assertThat(commitKinds.size).isGreaterThanOrEqualTo(3)
-      Assertions.assertThat(commitKinds.last).isEqualTo(CommitKind.OVERWRITE)
-      Assertions.assertThat(commitKinds.dropRight(1).forall(_ == CommitKind.COMPACT)).isTrue
+      val snapshots = (snapshotBefore + 1 to lastSnapshotId(table))
+        .map(table.snapshotManager().snapshot(_))
+      Assertions.assertThat(snapshots.size).isGreaterThanOrEqualTo(3)
+      Assertions.assertThat(snapshots.last.commitKind()).isEqualTo(CommitKind.OVERWRITE)
+      Assertions
+        .assertThat(snapshots.dropRight(1).forall(_.commitKind() == CommitKind.COMPACT))
+        .isTrue
+      Assertions.assertThat(snapshots.map(_.commitUser()).distinct.size).isEqualTo(1)
       val fileCounts = partitionFileCounts(table)
       Assertions.assertThat(fileCounts.asJava).containsOnlyKeys(activeDt)
       Assertions.assertThat(fileCounts(activeDt)).isEqualTo(2)
@@ -1019,12 +1023,11 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
             .collect())
         .hasStackTraceContaining("Injected append compact failure after another writer committed")
 
-      // The published compaction must still trigger expiration after another writer advances latest.
       Assertions.assertThat(lastSnapshotId(table)).isEqualTo(snapshotBefore + 2)
       Assertions.assertThat(lastSnapshotCommand(table)).isEqualTo(CommitKind.APPEND)
       Assertions
         .assertThat(table.snapshotManager().earliestSnapshotId())
-        .isEqualTo(lastSnapshotId(table))
+        .isEqualTo(snapshotBefore + 2)
       Assertions
         .assertThat(
           table.newSnapshotReader.read.dataSplits.asScala.flatMap(_.dataFiles.asScala).size)

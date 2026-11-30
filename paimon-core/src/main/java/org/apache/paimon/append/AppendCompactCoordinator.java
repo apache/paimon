@@ -44,6 +44,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -84,6 +85,10 @@ public class AppendCompactCoordinator {
     private final FilesIterator filesIterator;
 
     final Map<BinaryRow, SubCoordinator> subCoordinators = new HashMap<>();
+
+    // Without deletion vectors, batch planning can revisit a partition only when new candidates
+    // arrive. Streaming ageing and deletion vector planning still use all pending coordinators.
+    @Nullable private final Set<SubCoordinator> updatedCoordinators;
 
     private final boolean isStreaming;
     private boolean batchRemainFiles;
@@ -129,6 +134,8 @@ public class AppendCompactCoordinator {
                         : null;
         this.filesIterator = new FilesIterator(table, isStreaming, partitionPredicate, snapshot);
         this.isStreaming = isStreaming;
+        this.updatedCoordinators =
+                !isStreaming && dvMaintainerCache == null ? new LinkedHashSet<>() : null;
     }
 
     public List<AppendCompactTask> run() {
@@ -195,27 +202,34 @@ public class AppendCompactCoordinator {
                 files.stream()
                         .filter(file -> shouldCompact(partition, file))
                         .collect(Collectors.toList());
-        subCoordinators
-                .computeIfAbsent(partition, pp -> new SubCoordinator(partition))
-                .addFiles(toCompact);
+        if (updatedCoordinators != null && toCompact.isEmpty()) {
+            return;
+        }
+        SubCoordinator coordinator =
+                subCoordinators.computeIfAbsent(partition, SubCoordinator::new);
+        coordinator.addFiles(toCompact);
+        if (updatedCoordinators != null) {
+            updatedCoordinators.add(coordinator);
+        }
     }
 
     @VisibleForTesting
-    // generate compaction task to the next stage
     List<AppendCompactTask> compactPlan() {
-        // first loop to found compaction tasks
-        List<AppendCompactTask> tasks =
-                subCoordinators.values().stream()
-                        .flatMap(s -> s.plan().stream())
-                        .collect(Collectors.toList());
-
-        // second loop to eliminate empty or old(with only one file) coordinator
-        new ArrayList<>(subCoordinators.values())
-                .stream()
-                        .filter(SubCoordinator::readyToRemove)
-                        .map(SubCoordinator::partition)
-                        .forEach(subCoordinators::remove);
-
+        Iterator<SubCoordinator> coordinators =
+                (updatedCoordinators == null ? subCoordinators.values() : updatedCoordinators)
+                        .iterator();
+        List<AppendCompactTask> tasks = new ArrayList<>();
+        while (coordinators.hasNext()) {
+            SubCoordinator coordinator = coordinators.next();
+            tasks.addAll(coordinator.plan());
+            boolean remove = coordinator.readyToRemove();
+            if (updatedCoordinators != null && remove) {
+                subCoordinators.remove(coordinator.partition());
+            }
+            if (updatedCoordinators != null || remove) {
+                coordinators.remove();
+            }
+        }
         return tasks;
     }
 
