@@ -28,6 +28,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.PositionOutputStreamWrapper;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.utils.CommonTestUtils;
 import org.apache.paimon.utils.TraceableFileIO;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -38,6 +39,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
 import java.util.function.Function;
@@ -187,6 +189,42 @@ public class SingleFileWriterTest {
                 .hasMessage("cannot flush");
 
         assertThat(TraceableFileIO.openOutputStreams(path::equals)).isEmpty();
+        assertThat(trackedFileIO.exists(path)).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testInterruptedAbortClosesAsyncStream(boolean bufferedData) throws Exception {
+        FileIO trackedFileIO = new TraceableFileIO();
+        PositionOutputStream[] stream = new PositionOutputStream[1];
+        TestSingleFileWriter writer =
+                new TestSingleFileWriter(
+                        trackedFileIO,
+                        (out, compression) -> {
+                            stream[0] = out;
+                            if (bufferedData) {
+                                out.write(new byte[] {1, 2, 3});
+                            }
+                            return new NoOpFormatWriter();
+                        },
+                        path,
+                        true);
+        try {
+            Thread.currentThread().interrupt();
+            try {
+                writer.abort();
+                assertThat(Thread.currentThread().isInterrupted()).isTrue();
+            } finally {
+                Thread.interrupted();
+            }
+            CommonTestUtils.waitUtil(
+                    () -> TraceableFileIO.openOutputStreams(path::equals).isEmpty(),
+                    Duration.ofSeconds(5),
+                    Duration.ofMillis(10));
+        } finally {
+            // Also release the leaked worker when this regression runs against the old code.
+            stream[0].close();
+        }
         assertThat(trackedFileIO.exists(path)).isFalse();
     }
 

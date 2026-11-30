@@ -220,12 +220,9 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
     }
 
     private void putEvent(AsyncEvent event) {
-        try {
-            eventQueue.put(event);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException(e);
-        }
+        // The queue is unbounded. In particular, cancellation must not prevent the end event
+        // from reaching the worker, which owns and closes the underlying stream.
+        eventQueue.add(event);
     }
 
     private void checkException() throws IOException {
