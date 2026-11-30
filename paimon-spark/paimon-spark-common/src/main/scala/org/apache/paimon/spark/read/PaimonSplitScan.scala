@@ -20,29 +20,22 @@ package org.apache.paimon.spark.read
 
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.predicate.Predicate
-import org.apache.paimon.spark.PaimonBaseScanBuilder
+import org.apache.paimon.spark.{PaimonBaseScanBuilder, PaimonBatch}
 import org.apache.paimon.table.{InnerTable, KnownSplitsTable}
 import org.apache.paimon.table.source.{DataSplit, Split}
 
-import org.apache.spark.sql.connector.read.Scan
+import org.apache.spark.sql.connector.read.{Batch, Scan}
 import org.apache.spark.sql.types.StructType
 
 class PaimonSplitScanBuilder(val table: KnownSplitsTable) extends PaimonBaseScanBuilder {
 
-  // Predicates on splits without a known partition must still be evaluated by Spark.
-  override protected lazy val canApplyPartitionFilters: Boolean =
-    table.splits().forall(_.isInstanceOf[DataSplit])
-
   override def build(): Scan = {
-    val splits = if (pushedPartitionFilters.isEmpty) {
-      table.splits()
-    } else {
-      table.splits().filter {
-        case split: DataSplit => pushedPartitionFilters.forall(_.test(split.partition()))
-        case _ => true
-      }
-    }
-    PaimonSplitScan(table, splits, requiredSchema, pushedPartitionFilters, pushedDataFilters)
+    PaimonSplitScan(
+      table,
+      table.splits(),
+      requiredSchema,
+      pushedPartitionFilters,
+      pushedDataFilters)
   }
 }
 

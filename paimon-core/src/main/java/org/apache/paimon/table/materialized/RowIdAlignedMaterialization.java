@@ -20,8 +20,16 @@ package org.apache.paimon.table.materialized;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.BinaryVector;
+import org.apache.paimon.data.Blob;
+import org.apache.paimon.data.Decimal;
+import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.data.variant.GenericVariantBuilder;
 import org.apache.paimon.deletionvectors.Bitmap64DeletionVector;
 import org.apache.paimon.deletionvectors.BitmapDeletionVector;
 import org.apache.paimon.deletionvectors.DeletionVector;
@@ -35,6 +43,7 @@ import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.memory.MemorySegment;
 import org.apache.paimon.operation.AppendFileStoreWrite;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
@@ -46,7 +55,12 @@ import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
+import org.apache.paimon.types.BinaryType;
+import org.apache.paimon.types.CharType;
+import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.VectorType;
 import org.apache.paimon.utils.ProjectedRow;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RangeHelper;
@@ -263,20 +277,10 @@ final class RowIdAlignedMaterialization {
         FileStoreTable writeTarget = target.copyWithoutTimeTravel(writeOptions.toMap());
         int rowIdIndex = inputType.getFieldCount();
         RowType outputType = target.rowType();
-        GenericRow filler = new GenericRow(outputType.getFieldCount());
+        InternalRow filler = null;
         ProjectedRow input = ProjectedRow.from(inputType, readType);
         AppendFileStoreWrite storeWrite = (AppendFileStoreWrite) writeTarget.store().newWrite(user);
         try (AutoCloseable closeStore = storeWrite::close) {
-            if (CoreOptions.FILE_FORMAT_PARQUET.equals(writeTarget.coreOptions().fileFormatString())
-                    && outputType.getFields().stream()
-                            .anyMatch(field -> !field.type().isNullable())) {
-                // Null placeholders keep the source row IDs and are masked by deletion vectors.
-                storeWrite.withWriteType(
-                        outputType.copy(
-                                outputType.getFields().stream()
-                                        .map(field -> field.copy(true))
-                                        .collect(Collectors.toList())));
-            }
             RecordWriter<InternalRow> writer = storeWrite.createWriter(EMPTY_ROW, UNAWARE_BUCKET);
             try (AutoCloseable closeWriter = writer::close;
                     RecordReaderIterator<InternalRow> rows =
@@ -299,6 +303,10 @@ final class RowIdAlignedMaterialization {
                                 hasSource ? projection.project(input.replaceRow(next)) : null;
                         if (result == null) {
                             dv.delete(offset);
+                            if (filler == null) {
+                                // Compaction rewrites even the DV-masked positions in each range.
+                                filler = deletedRow(outputType);
+                            }
                             result = filler;
                         }
                         writer.write(result);
@@ -332,6 +340,80 @@ final class RowIdAlignedMaterialization {
                 }
                 checkState(next == null, "Source scan returned rows outside the target ranges.");
             }
+        }
+    }
+
+    private static InternalRow deletedRow(RowType type) {
+        GenericRow row = new GenericRow(type.getFieldCount());
+        for (int i = 0; i < type.getFieldCount(); i++) {
+            DataType field = type.getTypeAt(i);
+            if (!field.isNullable()) {
+                row.setField(i, requiredValue(field));
+            }
+        }
+        return row;
+    }
+
+    private static Object requiredValue(DataType type) {
+        switch (type.getTypeRoot()) {
+            case CHAR:
+                return BinaryString.blankString(((CharType) type).getLength());
+            case VARCHAR:
+                return BinaryString.EMPTY_UTF8;
+            case BOOLEAN:
+                return false;
+            case BINARY:
+                return new byte[((BinaryType) type).getLength()];
+            case VARBINARY:
+                return new byte[0];
+            case DECIMAL:
+                DecimalType decimal = (DecimalType) type;
+                return Decimal.zero(decimal.getPrecision(), decimal.getScale());
+            case TINYINT:
+                return (byte) 0;
+            case SMALLINT:
+                return (short) 0;
+            case INTEGER:
+            case DATE:
+            case TIME_WITHOUT_TIME_ZONE:
+                return 0;
+            case BIGINT:
+                return 0L;
+            case FLOAT:
+                return 0F;
+            case DOUBLE:
+                return 0D;
+            case TIMESTAMP_WITHOUT_TIME_ZONE:
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+                return Timestamp.fromEpochMillis(0);
+            case VARIANT:
+                GenericVariantBuilder variant = new GenericVariantBuilder(false);
+                variant.appendNull();
+                return variant.result();
+            case BLOB:
+                return Blob.fromData(new byte[0]);
+            case GEOMETRY:
+            case GEOGRAPHY:
+                // Little-endian WKB for an empty geometry collection.
+                return new byte[] {1, 7, 0, 0, 0, 0, 0, 0, 0};
+            case ARRAY:
+                return new GenericArray(new Object[0]);
+            case VECTOR:
+                VectorType vectorType = (VectorType) type;
+                long valueBytes =
+                        (long) vectorType.getLength()
+                                * BinaryVector.getPrimitiveElementSize(vectorType.getElementType());
+                int alignedBytes = Math.toIntExact((valueBytes + 7) / 8 * 8);
+                BinaryVector vector = new BinaryVector(vectorType.getLength());
+                vector.pointTo(MemorySegment.allocateHeapMemory(alignedBytes), 0, alignedBytes);
+                return vector;
+            case MULTISET:
+            case MAP:
+                return new GenericMap(Collections.emptyMap());
+            case ROW:
+                return deletedRow((RowType) type);
+            default:
+                throw new UnsupportedOperationException("Unsupported type: " + type);
         }
     }
 

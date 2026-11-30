@@ -103,6 +103,7 @@ public final class DataEvolutionMaterializedTableRefresh {
     public static final String SOURCE_ROW_ID = "source_row_id";
 
     private static final int MAX_TARGET_LOOKUP_RANGES = 128;
+    private static final int MAX_TARGET_LOOKUP_VALUES_PER_COLUMN = 128;
     private static final long MAX_TARGET_LOOKUP_BYTES = 16L * 1024 * 1024;
     private static final int TARGET_ROW_OVERHEAD_BYTES = 128;
 
@@ -151,7 +152,10 @@ public final class DataEvolutionMaterializedTableRefresh {
         Snapshot base = target.snapshotManager().latestSnapshot();
         MaterializedSource version =
                 new MaterializedSource(
-                        source, inputColumns, base == null ? null : base.refreshState());
+                        source,
+                        inputColumns,
+                        MaterializedSource.sourceIdentity(source),
+                        base == null ? null : base.refreshState());
         Snapshot head = version.head;
         FileStoreTable input = version.input;
         RowType outputType = target.rowType();
@@ -390,7 +394,8 @@ public final class DataEvolutionMaterializedTableRefresh {
         RowType type = target.rowType();
         RowType readType = rowTypeWithRowId(type);
         Predicate filter =
-                ProjectedRowDelta.deleteFilter(type, remaining.keySet(), MAX_TARGET_LOOKUP_RANGES);
+                ProjectedRowDelta.deleteFilter(
+                        type, remaining.keySet(), MAX_TARGET_LOOKUP_VALUES_PER_COLUMN);
         ReadBuilder builder = atSnapshot(target, base).newReadBuilder().withReadType(readType);
         if (filter != null) {
             builder.withFilter(filter);
@@ -626,13 +631,17 @@ public final class DataEvolutionMaterializedTableRefresh {
 
     static void validateTarget(FileStoreTable table) {
         CoreOptions options = table.coreOptions();
+        checkArgument(
+                options.dataEvolutionEnabled() && options.deletionVectorsEnabled(),
+                "Expected a Data Evolution target with deletion vectors.");
         String format = options.fileFormatString();
         checkArgument(
-                options.dataEvolutionEnabled()
-                        && options.deletionVectorsEnabled()
-                        && (CoreOptions.FILE_FORMAT_PARQUET.equals(format)
-                                || RowFileFormatFactory.IDENTIFIER.equals(format)),
-                "Expected a Parquet or ROW Data Evolution target with deletion vectors.");
+                CoreOptions.FILE_FORMAT_PARQUET.equals(format)
+                        || RowFileFormatFactory.IDENTIFIER.equals(format)
+                        || CoreOptions.FILE_FORMAT_ORC.equals(format)
+                        || CoreOptions.FILE_FORMAT_AVRO.equals(format),
+                "Materialized table file format %s is unsupported. Use Parquet, ROW, ORC, or Avro.",
+                format);
         checkArgument(
                 table.rowType().getFields().stream()
                         .noneMatch(

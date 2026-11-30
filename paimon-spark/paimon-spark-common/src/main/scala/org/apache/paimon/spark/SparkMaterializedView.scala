@@ -271,10 +271,11 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
             table.rowType().getFieldNames.containsAll(columns),
             "The materialized table definition can use only physical source columns.")
           requireBlobData(table, table.rowType().project(columns), "source")
+          val partitionKeys = table.partitionKeys().asScala.toSet
           val scanPredicate = filters
             .flatMap(splitConjunctivePredicates)
             .filter(f => f.references.nonEmpty && f.references.subsetOf(relation.outputSet))
-            .filter(canPruneWith)
+            .filter(canPruneWith(_, partitionKeys))
             .reduceOption(And)
             .flatMap(
               convertConditionToPaimonPredicate(
@@ -309,15 +310,22 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     case _ => false
   }
 
-  // Restrict pruning to direct scalar predicates with Spark-compatible comparison semantics.
-  private def canPruneWith(filter: Expression): Boolean = !filter.exists {
-    case attribute: AttributeReference => !supportsNativeComparison(attribute.dataType)
-    case Literal(value: UTF8String, _) => UTF8String.fromString(value.toString) != value
-    case _: BinaryComparison | _: In | _: IsNull | _: IsNotNull | _: And | _: Or | _: Not |
-        _: Literal =>
-      false
-    case _ => true
-  }
+  // String file statistics can change the order of malformed UTF-8. String partition values
+  // are compared directly, and only need a losslessly converted literal.
+  def supportsFileComparison(dataType: SparkDataType): Boolean =
+    supportsNativeComparison(dataType) && dataType != StringType
+
+  private def canPruneWith(filter: Expression, partitionKeys: Set[String]): Boolean =
+    !filter.exists {
+      case attribute: AttributeReference =>
+        !supportsFileComparison(attribute.dataType) &&
+        !(attribute.dataType == StringType && partitionKeys.contains(attribute.name))
+      case Literal(value: UTF8String, _) => UTF8String.fromString(value.toString) != value
+      case _: BinaryComparison | _: In | _: IsNull | _: IsNotNull | _: And | _: Or | _: Not |
+          _: Literal =>
+        false
+      case _ => true
+    }
 
   private def outputSchema(projects: Seq[NamedExpression]): StructType =
     StructType(projects.map(e => StructField(e.name, e.dataType, e.nullable)))

@@ -21,19 +21,28 @@ package org.apache.paimon.spark.sql
 import org.apache.paimon.Snapshot
 import org.apache.paimon.catalog.Identifier
 import org.apache.paimon.fs.Path
+import org.apache.paimon.predicate.PredicateBuilder
 import org.apache.paimon.reader.RecordReaderIterator
-import org.apache.paimon.spark.PaimonSparkTestBase
+import org.apache.paimon.spark.{PaimonSparkTestBase, SparkCatalog}
+import org.apache.paimon.spark.catalog.WithPaimonCatalog
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.SpecialFields.{rowTypeWithRowId, ROW_ID}
+import org.apache.paimon.table.source.DataSplit
 import org.apache.paimon.utils.Range
 
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.Row
 
+import java.nio.file.{Files, Paths}
+import java.nio.file.attribute.FileTime
 import java.util.Collections
 
 import scala.collection.JavaConverters._
 
 class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
+
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set("spark.driver.maxResultSize", "512k")
 
   test("refresh an inner join after both sides change, a key moves and a DV removes matches") {
     withTable("events", "annotations", "pose_mv") {
@@ -202,6 +211,86 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
     }
   }
 
+  test("prune changed nonpartition files before counting affected keys") {
+    withTable("events", "annotations", "pose_mv") {
+      createSources("INT")
+      sql("INSERT INTO events VALUES (1, 7, 10)")
+      sql("INSERT INTO annotations VALUES (11, 7, 1)")
+      val query =
+        """SELECT e.id, e.value + a.value AS score FROM events e JOIN annotations a ON e.k = a.k
+          |WHERE e.value > 0""".stripMargin
+      val first = createAndCheck(query)
+      val initialIds = rowIds("id")
+      sql(
+        "INSERT INTO events SELECT /*+ COALESCE(1) */ CAST(id + 3 AS INT), " +
+          "CAST(id + 8 AS INT), -10 FROM range(129)")
+      sql("INSERT INTO events VALUES (2, 7, -10)")
+      val excluded = refreshAndCheck(query)
+      assert(excluded.nextRowId() == first.nextRowId())
+      assert(rowIds("id") == initialIds)
+
+      sql("UPDATE events SET value = 20 WHERE id = 2")
+      val included = refreshAndCheck(query)
+      assert(included.nextRowId() == excluded.nextRowId().longValue() + 1L)
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 11), Row(2, 21)))
+
+      sql("UPDATE events SET value = -10 WHERE id = 2")
+      val removed = refreshAndCheck(query)
+      assert(removed.nextRowId() == included.nextRowId())
+      assert(rowIds("id") == initialIds)
+    }
+  }
+
+  Seq(("a leading constant", 1, "1 AS marker, "), ("more than 128 old rows", 129, "")).foreach {
+    case (scenario, fanout, prefix) =>
+      test(s"prune unrelated target files with $scenario") {
+        withTable("events", "annotations", "pose_mv") {
+          createSources(
+            "INT",
+            splitOptions = ", 'source.split.target-size' = '1 b', 'scan.max-splits-per-task' = '1'")
+          sql("INSERT INTO events VALUES (1, 8, 20), (2, 7, 10)")
+          sql("INSERT INTO annotations VALUES (11, 8, 1)")
+          sql(s"INSERT INTO annotations SELECT CAST(id + 20 AS INT), 7, 1 FROM range($fanout)")
+          val query =
+            s"SELECT ${prefix}e.id, a.id AS annotation_id, e.value FROM events e " +
+              "JOIN annotations a ON e.k = a.k"
+          val initial = createAndCheck(query)
+          val stableId = rowIds("id").find(_._1 == 1).get._2
+          val target = table("pose_mv")
+          val idIndex = target.rowType().getFieldIndex("id")
+          val stableFile = target
+            .store()
+            .newScan()
+            .plan()
+            .files()
+            .asScala
+            .map(_.file())
+            .find(_.valueStats().minValues().getInt(idIndex) == 1)
+            .get
+          assert(stableFile.rowCount() == 1L)
+          val filter = new PredicateBuilder(target.rowType()).equal(idIndex, Int.box(2))
+          val candidates = target
+            .newReadBuilder()
+            .withFilter(filter)
+            .newScan()
+            .plan()
+            .splits()
+            .asScala
+            .flatMap(_.asInstanceOf[DataSplit].dataFiles().asScala.map(_.fileName()))
+          assert(candidates.nonEmpty && !candidates.contains(stableFile.fileName()))
+
+          sql("UPDATE events SET value = 30 WHERE id = 2")
+          val refreshed = withUnavailableFile(target, stableFile.fileName()) {
+            sql("REFRESH MATERIALIZED VIEW pose_mv")
+            checkProgress()
+          }
+          assert(refreshed.nextRowId() == initial.nextRowId().longValue() + fanout)
+          checkResultAndProgress(query)
+          assert(rowIds("id").contains(1 -> stableId))
+        }
+      }
+  }
+
   test("keep signed-zero matches when Spark evaluates the WHERE condition") {
     // Keep the WHERE above the join to exercise the refresher's own file pruning.
     val rules = Seq(
@@ -223,6 +312,123 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
         sql("UPDATE annotations SET value = 2 WHERE id = 11")
         refreshAndCheck(query)
         checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 12), Row(2, 22)))
+      }
+    }
+  }
+
+  test("apply Spark equality to both signed-zero source partitions") {
+    withTable("events", "annotations", "pose_mv") {
+      createSources("INT", partitioned = true, partitionType = "DOUBLE")
+      sql("INSERT INTO events VALUES (1, 7, 10, -0.0D)")
+      sql("INSERT INTO events VALUES (2, 7, 20, 0.0D)")
+      sql("INSERT INTO events VALUES (3, 8, 30, 0.0D)")
+      sql("INSERT INTO annotations VALUES (11, 7, 1, 0.0D), (12, 8, 3, 0.0D)")
+      val query =
+        """SELECT e.id, e.value + a.value AS score FROM events e JOIN annotations a ON e.k = a.k
+          |WHERE e.p = 0.0D""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW pose_mv AS $query")
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 11), Row(2, 21), Row(3, 33)))
+      val first = checkProgress()
+      val stable = rowIds("id").find(_._1 == 3).get
+
+      sql("UPDATE annotations SET value = 2 WHERE id = 11")
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 12), Row(2, 22), Row(3, 33)))
+      val refreshed = checkProgress()
+      assert(refreshed.id() == first.id() + 1L)
+      assert(refreshed.nextRowId() == first.nextRowId().longValue() + 2L)
+      assert(rowIds("id").contains(stable))
+    }
+  }
+
+  test("refresh a join on exact string bytes outside Parquet string bounds") {
+    withTable("events", "annotations", "pose_mv") {
+      createSources("STRING")
+      sql("INSERT INTO events VALUES (1, CAST(X'FF' AS STRING), 10)")
+      sql("INSERT INTO events VALUES (2, 'steady', 20)")
+      sql("INSERT INTO annotations VALUES (11, CAST(X'FF' AS STRING), 1)")
+      sql("INSERT INTO annotations VALUES (12, 'steady', 2)")
+      val query =
+        "SELECT e.id, e.value + a.value AS score FROM events e JOIN annotations a ON e.k = a.k"
+      val first = createAndCheck(query)
+      val stable = rowIds("id").find(_._1 == 2).get
+
+      sql("UPDATE events SET value = 20 WHERE id = 1")
+      val refreshed = refreshAndCheck(query)
+      assert(refreshed.nextRowId() == first.nextRowId().longValue() + 1L)
+      assert(rowIds("id").contains(stable))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 21), Row(2, 22)))
+    }
+  }
+
+  test("track same-named filesystem sources in different warehouses independently") {
+    withTempDir {
+      warehouse =>
+        withSparkSQLConf(
+          "spark.sql.catalog.other" -> classOf[SparkCatalog].getName,
+          "spark.sql.catalog.other.warehouse" -> warehouse.getCanonicalPath) {
+          sql(s"CREATE DATABASE other.$dbName0")
+          val remote = s"other.$dbName0.events"
+          withTable("events", remote, "pose_mv") {
+            createSources("INT", names = Seq("events", remote))
+            sql("INSERT INTO events VALUES (1, 7, 10), (2, 8, 20)")
+            sql(s"INSERT INTO $remote VALUES (11, 7, 1), (12, 8, 2)")
+            val left = table("events")
+            val right = spark.sessionState.catalogManager
+              .catalog("other")
+              .asInstanceOf[WithPaimonCatalog]
+              .paimonCatalog()
+              .getTable(Identifier.create(dbName0, "events"))
+              .asInstanceOf[FileStoreTable]
+            val schema = Paths.get(right.location().toUri.getPath, "schema", "schema-0")
+            Files.setLastModifiedTime(
+              schema,
+              FileTime.fromMillis(left.schemaManager().earliestCreationTime()))
+            assert(left.uuid() == right.uuid())
+            val query =
+              s"SELECT e.id, e.value + a.value AS score FROM events e JOIN $remote a ON e.k = a.k"
+            sql(s"CREATE MATERIALIZED VIEW pose_mv AS $query")
+            checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 11), Row(2, 22)))
+            val first = table("pose_mv").latestSnapshot().get()
+            val state = first.refreshState()
+            val cursors = state.sourceSnapshotUuids().asScala.map(_.swap).toMap
+            val leftCursor = cursors(left.latestSnapshot().get().uuid())
+            val rightCursor = cursors(right.latestSnapshot().get().uuid())
+            assert(leftCursor != rightCursor)
+            val stable = rowIds("id").find(_._1 == 2).get
+
+            sql(s"UPDATE $remote SET value = 3 WHERE id = 11")
+            sql("REFRESH MATERIALIZED VIEW pose_mv")
+            checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 13), Row(2, 22)))
+            val refreshed = table("pose_mv").latestSnapshot().get()
+            assert(refreshed.id() == first.id() + 1L)
+            assert(refreshed.nextRowId() == first.nextRowId().longValue() + 1L)
+            assert(rowIds("id").contains(stable))
+            val progress = refreshed.refreshState()
+            assert(progress.sourceSnapshots().get(leftCursor) == left.latestSnapshot().get().id())
+            assert(progress.sourceSnapshots().get(rightCursor) == right.latestSnapshot().get().id())
+            assert(
+              progress
+                .sourceSnapshotUuids()
+                .get(rightCursor) == right.latestSnapshot().get().uuid())
+          }
+        }
+    }
+  }
+
+  test("reject the same source reached through two local warehouse paths") {
+    withSparkSQLConf(
+      "spark.sql.catalog.path_alias" -> classOf[SparkCatalog].getName,
+      "spark.sql.catalog.path_alias.warehouse" -> tempDBDir.getCanonicalFile.toURI.toString) {
+      withTable("events", "pose_mv") {
+        createSources("INT", names = Seq("events"))
+        val failure = intercept[IllegalArgumentException] {
+          sql(
+            s"CREATE MATERIALIZED VIEW pose_mv AS SELECT e.id FROM events e " +
+              s"JOIN path_alias.$dbName0.events a ON e.k = a.k")
+        }
+        assert(failure.getMessage.contains("two distinct sources"))
+        assert(!spark.catalog.tableExists("pose_mv"))
       }
     }
   }
@@ -285,7 +491,42 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
     }
   }
 
-  private def createSources(keyType: String, partitioned: Boolean = false): Unit = {
+  test("rebuild before collecting a delta that exceeds the Spark driver result limit") {
+    withTable("events", "annotations", "pose_mv") {
+      createSources("INT")
+      sql("ALTER TABLE events ADD COLUMNS (payload STRING)")
+      sql("""
+            |INSERT INTO events
+            |SELECT CAST(id AS INT), 7, CAST(id AS INT),
+            |  concat_ws('', transform(sequence(0, 23), i -> sha2(concat(id, '/', i), 256)))
+            |FROM range(2048)
+            |""".stripMargin)
+      sql("INSERT INTO annotations VALUES (11, 7, 1)")
+      sql("""
+            |CREATE MATERIALIZED VIEW pose_mv AS
+            |SELECT e.id, e.payload, a.id AS version FROM events e JOIN annotations a ON e.k = a.k
+            |""".stripMargin)
+      val first = checkProgress()
+      checkAnswer(sql("SELECT count(*) FROM pose_mv"), Row(2048L))
+
+      sql("INSERT INTO annotations VALUES (12, 7, 2)")
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
+      checkAnswer(
+        sql("SELECT version, count(*) FROM pose_mv GROUP BY version"),
+        Seq(Row(11, 2048L), Row(12, 2048L)))
+      val rebuilt = checkProgress()
+      assert(rebuilt.id() == first.id() + 1L)
+      assert(rebuilt.commitKind() == Snapshot.CommitKind.OVERWRITE)
+      assert(rebuilt.nextRowId() == first.nextRowId().longValue() + 4096L)
+    }
+  }
+
+  private def createSources(
+      keyType: String,
+      partitioned: Boolean = false,
+      splitOptions: String = "",
+      partitionType: String = "INT",
+      names: Seq[String] = Seq("events", "annotations")): Unit = {
     val properties = """
                        |'row-tracking.enabled' = 'true',
                        |'data-evolution.enabled' = 'true',
@@ -293,12 +534,13 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
                        |'write-only' = 'true'
                        |""".stripMargin
     val fields =
-      if (partitioned) s"id INT, k $keyType, value INT, p INT"
+      if (partitioned) s"id INT, k $keyType, value INT, p $partitionType"
       else
         s"id INT, k $keyType, value INT"
     val partitionSpec = if (partitioned) " PARTITIONED BY (p)" else ""
-    Seq("events", "annotations").foreach {
-      name => sql(s"CREATE TABLE $name ($fields)$partitionSpec TBLPROPERTIES ($properties)")
+    names.foreach {
+      name =>
+        sql(s"CREATE TABLE $name ($fields)$partitionSpec TBLPROPERTIES ($properties$splitOptions)")
     }
   }
 
@@ -350,7 +592,7 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
     finally rows.close()
   }
 
-  private def withUnavailableFile(table: FileStoreTable, name: String)(read: => Unit): Unit = {
+  private def withUnavailableFile[T](table: FileStoreTable, name: String)(read: => T): T = {
     val io = table.fileIO()
     val original = io.listFiles(table.location(), true).find(_.getPath.getName == name).get.getPath
     val saved = new Path(table.location(), "unrelated-data-backup")

@@ -24,6 +24,7 @@ import org.apache.paimon.data.serializer.InternalRowSerializer
 import org.apache.paimon.memory.{MemorySegment, MemorySegmentUtils}
 import org.apache.paimon.predicate.{Predicate, PredicateBuilder}
 import org.apache.paimon.spark.data.SparkInternalRow
+import org.apache.paimon.spark.read.PaimonSplitScanBuilder
 import org.apache.paimon.spark.write.{PaimonV2DataWriter, WriteTaskResult}
 import org.apache.paimon.table.{BlobDescriptorReaderFactory, FileStoreTable, KnownSplitsTable}
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedJoinRefresh.{JoinQuery, Source}
@@ -34,10 +35,13 @@ import org.apache.paimon.utils.InternalRowUtils
 import org.apache.spark.sql.{DataFrame, PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, InSet}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan}
+import org.apache.spark.sql.connector.expressions.filter.{Predicate => SparkPredicate}
+import org.apache.spark.sql.connector.read.ScanBuilder
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{abs, col, length, sum}
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
 import org.apache.spark.sql.types.{DecimalType, StructType}
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.storage.StorageLevel
 
 import java.util.{Collections, HashMap => JHashMap, List => JList, Map => JMap, Optional, Set => JSet}
@@ -52,7 +56,11 @@ final private[spark] class SparkMaterializedInnerJoin(
     output: StructType)
   extends JoinQuery {
 
-  private val maxDriverDeltaBytes = 16L * 1024 * 1024
+  private val maxDriverDeltaBytes = {
+    val deltaLimit = 16L * 1024 * 1024
+    val resultLimit = spark.sparkContext.getConf.getSizeAsBytes("spark.driver.maxResultSize", "0")
+    if (resultLimit > 0) math.min(deltaLimit, resultLimit) else deltaLimit
+  }
 
   override def write(
       target: FileStoreTable,
@@ -156,20 +164,32 @@ final private[spark] class SparkMaterializedInnerJoin(
     val reader = table.newReadBuilder()
     predicate.foreach(reader.withFilter(_))
     val keyType = table.rowType().project(key.name)
-    keys.foreach {
-      values =>
-        val getter = InternalRowUtils.createNullCheckingFieldGetter(keyType.getTypeAt(0), 0)
-        reader.withFilter(
-          new PredicateBuilder(table.rowType()).in(
-            table.rowType().getFieldIndex(key.name),
-            values.asScala.iterator.map(getter.getFieldOrNull).toList.asJava))
+    if (
+      SparkMaterializedView.supportsFileComparison(key.dataType) ||
+      table.partitionKeys().contains(key.name)
+    ) {
+      keys.foreach {
+        values =>
+          val getter = InternalRowUtils.createNullCheckingFieldGetter(keyType.getTypeAt(0), 0)
+          reader.withFilter(
+            new PredicateBuilder(table.rowType()).in(
+              table.rowType().getFieldIndex(key.name),
+              values.asScala.iterator.map(getter.getFieldOrNull).toList.asJava))
+      }
     }
     // Known splits keep the captured read schema, including after a schema-only change.
     val splits = reader.newScan().plan().splits().asScala.toArray
-    val pinned = SparkShimLoader.shim.copyDataSourceV2Relation(
-      relation,
-      SparkTable(KnownSplitsTable.create(table, splits)),
-      relation.output)
+    val input = KnownSplitsTable.create(table, splits)
+    val sparkTable = new SparkTable(input) {
+      override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+        new PaimonSplitScanBuilder(input) {
+          // Split planning already applied safe pruning. Catalyst evaluates the exact predicates.
+          override def pushPredicates(predicates: Array[SparkPredicate]): Array[SparkPredicate] =
+            predicates
+        }
+    }
+    val pinned =
+      SparkShimLoader.shim.copyDataSourceV2Relation(relation, sparkTable, relation.output)
     keys match {
       case Some(values) =>
         val row = SparkInternalRow.create(keyType)

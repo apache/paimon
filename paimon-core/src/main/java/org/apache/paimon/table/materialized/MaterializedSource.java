@@ -60,7 +60,10 @@ final class MaterializedSource {
     private final String schemaVersion;
 
     MaterializedSource(
-            FileStoreTable table, List<String> columns, @Nullable RefreshState previous) {
+            FileStoreTable table,
+            List<String> columns,
+            String identity,
+            @Nullable RefreshState previous) {
         checkCurrentSchema(table, "source");
         this.table = table;
         SnapshotManager snapshots = table.snapshotManager();
@@ -70,7 +73,7 @@ final class MaterializedSource {
         this.input = head == null ? table : atSnapshot(table, head);
         validateBlobFields(input, columns, "source");
         this.inputType = input.rowType().project(columns);
-        this.identity = table.uuid() + "@" + snapshots.branch();
+        this.identity = identity;
         // A rollback can also make a numeric read schema ID reusable.
         this.schemaVersion =
                 input.schema().id()
@@ -99,6 +102,16 @@ final class MaterializedSource {
             this.start =
                     candidate != null && previousUuid.equals(candidate.uuid()) ? candidate : null;
         }
+    }
+
+    static String sourceIdentity(FileStoreTable table) {
+        return table.uuid() + "@" + table.snapshotManager().branch();
+    }
+
+    static String qualifyIdentity(String identity, FileStoreTable table) {
+        return identity
+                + ":"
+                + Hashing.sha256().hashString(table.location().toString(), StandardCharsets.UTF_8);
     }
 
     long headId() {

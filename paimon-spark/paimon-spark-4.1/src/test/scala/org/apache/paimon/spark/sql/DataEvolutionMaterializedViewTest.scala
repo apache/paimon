@@ -19,20 +19,24 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.{CoreOptions, Snapshot, TableType}
+import org.apache.paimon.append.dataevolution.{DataEvolutionCompactCoordinator, DataEvolutionCompactionCommitPreparation}
 import org.apache.paimon.catalog.Identifier
 import org.apache.paimon.format.blob.BlobFileFormat.isBlobFile
 import org.apache.paimon.io.DataFileMeta
 import org.apache.paimon.reader.RecordReaderIterator
-import org.apache.paimon.spark.PaimonSparkTestBase
+import org.apache.paimon.spark.{PaimonSparkTestBase, SparkCatalog}
+import org.apache.paimon.spark.catalog.WithPaimonCatalog
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.SpecialFields.{rowTypeWithRowId, ROW_ID}
-import org.apache.paimon.table.source.DataSplit
+import org.apache.paimon.table.sink.CommitMessage
+import org.apache.paimon.table.source.{DataSplit, EndOfScanException}
 import org.apache.paimon.types.VectorType.isVectorStoreFile
 import org.apache.paimon.utils.DataEvolutionUtils
 
 import org.apache.spark.sql.{AnalysisException, Row}
 
 import scala.collection.JavaConverters._
+import scala.collection.mutable.ArrayBuffer
 
 class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
 
@@ -388,20 +392,142 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
     }
   }
 
-  test("preserve row IDs after sparse DV deletes") {
+  test("retain Spark comparison semantics when filtering Parquet materialized view data") {
+    withTable("events", "pose_mv") {
+      sql(
+        s"CREATE TABLE events (id INT, magnitude DOUBLE, raw BINARY) TBLPROPERTIES ($dataEvolutionOptions)")
+      sql("INSERT INTO events VALUES (1, -0.0D, X'80')")
+      sql("INSERT INTO events VALUES (2, 0.0D, X'81')")
+      sql(
+        "INSERT INTO events SELECT /*+ COALESCE(1) */ * FROM VALUES " +
+          "(3, 1.0D, X'82'), (4, 2.0D, X'C280')")
+      createMaterializedView("id, magnitude, CAST(raw AS STRING) AS value")
+      checkAnswer(sql("SELECT id FROM pose_mv WHERE magnitude = 0.0D"), Seq(Row(1), Row(2)))
+      checkAnswer(sql("SELECT count(*) FROM pose_mv WHERE magnitude = 0.0D"), Row(2L))
+      checkAnswer(sql("SELECT id FROM pose_mv WHERE value = CAST(X'80' AS STRING)"), Row(1))
+      checkAnswer(sql("SELECT id FROM pose_mv WHERE value = CAST(X'C280' AS STRING)"), Row(4))
+    }
+  }
+
+  Seq("orc", "avro", "row").foreach {
+    format =>
+      test(s"bootstrap and refresh using the catalog's $format default") {
+        withFileFormatCatalog(format) {
+          catalogName =>
+            val source = s"$catalogName.default.events"
+            val view = s"$catalogName.default.pose_mv"
+            val filtered = s"$catalogName.default.filtered_mv"
+            withTable(source, view, filtered) {
+              sql(s"CREATE TABLE $source (id INT, value INT) TBLPROPERTIES ($dataEvolutionOptions)")
+              sql(
+                s"INSERT INTO $source SELECT /*+ COALESCE(1) */ * FROM VALUES (1, 10), (2, 20), (3, 30)")
+              val query = s"SELECT id, named_struct('value', value) AS details FROM $source"
+              sql(s"CREATE MATERIALIZED VIEW $view AS $query")
+              val filteredQuery = s"SELECT id, map(2, value, 1, id) AS numbered_values, " +
+                s"map('z', value, 'a', id) AS named_values FROM $source WHERE id > 0"
+              sql(s"CREATE MATERIALIZED VIEW $filtered AS $filteredQuery")
+              checkAnswer(sql(s"SELECT * FROM $view"), sql(query).collect().toSeq)
+              val catalog = spark.sessionState.catalogManager
+                .catalog(catalogName)
+                .asInstanceOf[WithPaimonCatalog]
+                .paimonCatalog()
+              val input =
+                catalog
+                  .getTable(Identifier.create("default", "events"))
+                  .asInstanceOf[FileStoreTable]
+              val target =
+                catalog
+                  .getTable(Identifier.create("default", "pose_mv"))
+                  .asInstanceOf[FileStoreTable]
+              val projected = catalog
+                .getTable(Identifier.create("default", "filtered_mv"))
+                .asInstanceOf[FileStoreTable]
+              assert(target.coreOptions().fileFormatString() == format)
+              val first = target.latestSnapshot().get()
+              val firstProjected = projected.latestSnapshot().get()
+
+              sql(s"UPDATE $source SET value = 21 WHERE id = 2")
+              sql(s"DELETE FROM $source WHERE id = 1")
+              sql(s"REFRESH MATERIALIZED VIEW $view")
+              sql(s"REFRESH MATERIALIZED VIEW $filtered")
+              checkAnswer(sql(s"SELECT * FROM $view"), Seq(Row(2, Row(21)), Row(3, Row(30))))
+              checkAnswer(sql(s"SELECT * FROM $filtered"), sql(filteredQuery).collect().toSeq)
+              val head = input.latestSnapshot().get()
+              val latest = target.latestSnapshot().get()
+              assert(latest.id() == first.id() + 1L)
+              assert(latest.nextRowId() == first.nextRowId())
+              assert(
+                latest.refreshState().sourceSnapshots().values().asScala.toSeq == Seq(head.id()))
+              val latestProjected = projected.latestSnapshot().get()
+              assert(latestProjected.nextRowId() == firstProjected.nextRowId().longValue() + 1L)
+              assert(latestProjected.refreshState() == latest.refreshState())
+            }
+        }
+      }
+  }
+
+  test("reject a text catalog default that cannot preserve SQL NULL") {
+    withFileFormatCatalog("text") {
+      catalogName =>
+        withTable("events", s"$catalogName.default.pose_mv") {
+          sql(s"CREATE TABLE events (value STRING) TBLPROPERTIES ($dataEvolutionOptions)")
+          sql("INSERT INTO events VALUES (NULL), ('')")
+          assertCreateRejected(
+            s"SELECT value FROM paimon.$dbName0.events",
+            "Materialized table file format text",
+            s"$catalogName.default.pose_mv")
+        }
+    }
+  }
+
+  test("preserve row IDs after sparse DV deletes and normal compaction") {
     withTable("events", "pose_mv") {
       sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
-      val projection = "id, named_struct('constant', 1) AS details"
+      val projection = "id, named_struct('constant', 1, 'values', array(id)) AS details"
       createMaterializedView(projection)
       assert(!sql("SELECT details FROM pose_mv").schema("details").nullable)
-      sql("INSERT INTO events SELECT /*+ COALESCE(1) */ CAST(id AS INT) FROM range(384)")
+      sql("INSERT INTO events SELECT /*+ COALESCE(1) */ CAST(id AS INT) FROM range(192)")
+      sql("INSERT INTO events SELECT /*+ COALESCE(1) */ CAST(id AS INT) FROM range(192, 384)")
       val initial = refreshAndCheck(projection)
       val targetIds = rowIds("pose_mv")
       assert(targetIds == rowIds("events"))
       sql("DELETE FROM events WHERE id % 2 = 0")
       val refreshed = refreshAndCheck(projection)
       assert(refreshed.nextRowId() == initial.nextRowId())
-      assert(rowIds("pose_mv") == targetIds.filter { case (id, _) => id % 2 == 1 })
+      val survivingIds = targetIds.filter { case (id, _) => id % 2 == 1 }
+      assert(rowIds("pose_mv") == survivingIds)
+
+      val target = table("pose_mv").copy(Map("compaction.min.file-num" -> "2").asJava)
+      val coordinator = new DataEvolutionCompactCoordinator(target, false, false, refreshed)
+      val messages = ArrayBuffer.empty[CommitMessage]
+      intercept[EndOfScanException] {
+        while (true) {
+          messages ++= coordinator.plan().asScala.map(_.doCompact(target, "compact"))
+        }
+      }
+      assert(messages.nonEmpty)
+      messages ++= new DataEvolutionCompactionCommitPreparation(target, refreshed)
+        .prepare(messages.asJava)
+        .asScala
+      val commit = target.newBatchWriteBuilder().newCommit()
+      try commit.commit(messages.asJava)
+      finally commit.close()
+
+      checkAnswer(
+        sql("SELECT * FROM pose_mv"),
+        sql(s"SELECT $projection FROM events").collect().toSeq)
+      assert(rowIds("pose_mv") == survivingIds)
+      val compacted = target.latestSnapshot().get()
+      assert(compacted.commitKind() == Snapshot.CommitKind.COMPACT)
+      assert(compacted.nextRowId() == initial.nextRowId())
+      checkProgress(compacted, table("events").latestSnapshot().get())
+
+      sql("DELETE FROM events WHERE id % 2 = 1")
+      val emptied = refreshAndCheck(projection)
+      assert(emptied.nextRowId() == compacted.nextRowId())
+      sql("INSERT INTO events VALUES (384)")
+      refreshAndCheck(projection)
+      assert(rowIds("pose_mv") == rowIds("events"))
     }
   }
 
@@ -602,16 +728,34 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
 
   private def refreshScalars(): Snapshot = refreshAndCheck(scalarProjection)
 
-  private def assertCreateRejected(definition: String, message: String): Unit = {
+  private def withFileFormatCatalog(format: String)(testBody: String => Unit): Unit = {
+    withTempDir {
+      warehouse =>
+        val catalog = s"${format}_catalog"
+        withSparkSQLConf(
+          s"spark.sql.catalog.$catalog" -> classOf[SparkCatalog].getName,
+          s"spark.sql.catalog.$catalog.warehouse" -> warehouse.getCanonicalPath,
+          s"spark.sql.catalog.$catalog.table-default.file.format" -> format
+        ) {
+          sql(s"CREATE DATABASE IF NOT EXISTS $catalog.default")
+          testBody(catalog)
+        }
+    }
+  }
+
+  private def assertCreateRejected(
+      definition: String,
+      message: String,
+      view: String = "pose_mv"): Unit = {
     val failure = intercept[Exception] {
-      sql(s"CREATE MATERIALIZED VIEW pose_mv AS $definition").collect()
+      sql(s"CREATE MATERIALIZED VIEW $view AS $definition").collect()
     }
     assert(
       Iterator
         .iterate[Throwable](failure)(_.getCause)
         .takeWhile(_ != null)
         .exists(error => Option(error.getMessage).exists(_.contains(message))))
-    assert(!spark.catalog.tableExists("pose_mv"))
+    assert(!spark.catalog.tableExists(view))
   }
 
   private def refreshAndCheck(projection: String, predicate: String = ""): Snapshot = {

@@ -24,19 +24,22 @@ import org.apache.paimon.annotation.Experimental;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
-import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.TableCommitImpl;
-import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RowRangeIndex;
 
 import javax.annotation.Nullable;
 
 import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -83,11 +86,21 @@ public final class DataEvolutionMaterializedJoinRefresh {
         checkCurrentSchema(target, "target");
         Snapshot base = target.snapshotManager().latestSnapshot();
         RefreshState previous = base == null ? null : base.refreshState();
-        MaterializedSource leftHead = new MaterializedSource(left.table, left.columns, previous);
-        MaterializedSource rightHead = new MaterializedSource(right.table, right.columns, previous);
         checkArgument(
-                !leftHead.identity.equals(rightHead.identity),
+                !sameSource(left.table, right.table),
                 "A materialized INNER JOIN requires two distinct sources.");
+        String leftId = MaterializedSource.sourceIdentity(left.table);
+        String rightId = MaterializedSource.sourceIdentity(right.table);
+        if (leftId.equals(rightId)) {
+            // Filesystem catalogs can assign the same fallback UUID to tables in different
+            // warehouses.
+            leftId = MaterializedSource.qualifyIdentity(leftId, left.table);
+            rightId = MaterializedSource.qualifyIdentity(rightId, right.table);
+        }
+        MaterializedSource leftHead =
+                new MaterializedSource(left.table, left.columns, leftId, previous);
+        MaterializedSource rightHead =
+                new MaterializedSource(right.table, right.columns, rightId, previous);
         RefreshState state = MaterializedSource.progress(leftHead, rightHead);
         if (leftHead.unchanged && rightHead.unchanged && state.equals(previous)) {
             return;
@@ -105,6 +118,23 @@ public final class DataEvolutionMaterializedJoinRefresh {
                     after.contains(null) ? Collections.emptyList() : query.write(target, after);
             publish(commit, messages, state, user);
         }
+    }
+
+    private static boolean sameSource(FileStoreTable left, FileStoreTable right)
+            throws IOException {
+        if (!left.snapshotManager().branch().equals(right.snapshotManager().branch())) {
+            return false;
+        }
+        String uuid = left.catalogEnvironment().uuid();
+        if (left.location().equals(right.location())
+                || (uuid != null && uuid.equals(right.catalogEnvironment().uuid()))) {
+            return true;
+        }
+        return left.fileIO() instanceof LocalFileIO
+                && right.fileIO() instanceof LocalFileIO
+                && Files.isSameFile(
+                        LocalFileIO.INSTANCE.toFile(left.location()).toPath(),
+                        LocalFileIO.INSTANCE.toFile(right.location()).toPath());
     }
 
     private Optional<Map<BinaryRow, Long>> planDelta(
@@ -142,19 +172,21 @@ public final class DataEvolutionMaterializedJoinRefresh {
         }
         RowType keyType = source.inputType.project(definition.key);
         InternalRowSerializer serializer = new InternalRowSerializer(keyType);
+        RowRangeIndex changedRows = RowRangeIndex.create(changes.get());
         long keyBytes = keys.stream().mapToLong(BinaryRow::getSizeInBytes).sum();
         for (FileStoreTable table : Arrays.asList(source.before(), source.after())) {
             if (table == null) {
                 continue;
             }
-            ReadBuilder read =
-                    table.newReadBuilder()
+            // Apply the one-sided WHERE to split planning. Only the key is needed in the reader.
+            TableScan scan =
+                    table.newScan()
                             .withReadType(keyType)
-                            .withRowRanges(changes.get())
-                            .withPartitionFilter(definition.partitionFilter);
+                            .withRowRangeIndex(changedRows)
+                            .withFilter(definition.scanPredicate);
             try (RecordReaderIterator<InternalRow> rows =
                     new RecordReaderIterator<>(
-                            read.newRead().createReader(read.newScan().plan()))) {
+                            table.newRead().withReadType(keyType).createReader(scan.plan()))) {
                 while (rows.hasNext()) {
                     InternalRow row = rows.next();
                     if (row.isNullAt(0)) {
@@ -181,7 +213,6 @@ public final class DataEvolutionMaterializedJoinRefresh {
         private final List<String> columns;
         private final String key;
         @Nullable private final Predicate scanPredicate;
-        @Nullable private final PartitionPredicate partitionFilter;
 
         public Source(
                 FileStoreTable table,
@@ -193,12 +224,6 @@ public final class DataEvolutionMaterializedJoinRefresh {
             this.columns = new ArrayList<>(columns);
             this.key = key;
             this.scanPredicate = scanPredicate;
-            this.partitionFilter =
-                    scanPredicate == null
-                            ? null
-                            : PartitionPredicate.splitPartitionPredicate(
-                                            scanPredicate, table.rowType(), table.partitionKeys())
-                                    .orElse(null);
         }
 
         @Nullable
