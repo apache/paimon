@@ -43,11 +43,10 @@ The statement creates an unpartitioned ROW Data Evolution backing table with
 `type=materialized-table` and deletion vectors, then populates it synchronously.
 In Spark, the view exposes the columns of the `SELECT`.
 Paimon stores the query in the backing table's `materialized-table.definition-query`
-property. Backing files preserve source row IDs through their `firstRowId` and row count.
-Deletion vectors hide positions where the source row is deleted or the query filter excludes it.
-
-A Flink connector with Spark materialized view support reads the backing table. Use Spark SQL
-to create and refresh the view.
+property. Without a `WHERE` clause, backing files preserve source row IDs through their
+`firstRowId` and row count. Deletion vectors hide positions of deleted source rows.
+With a `WHERE` clause, the backing table stores only rows that satisfy the filter and allocates
+its own row IDs.
 
 ```sql
 CREATE TABLE paimon.default.events (
@@ -84,12 +83,14 @@ REFRESH MATERIALIZED VIEW paimon.default.pose_mv;
 SELECT * FROM paimon.default.pose_mv ORDER BY id;
 ```
 
-The refresh pins the latest source snapshot, rebuilds the affected target row-ID ranges on the
-Spark driver, and commits the new source progress with the refreshed data. It handles
-partial-column updates and deletion-vector changes. An unchanged source keeps the current
-target snapshot.
-Paimon can rebuild the view if the source read schema changes or the required source snapshot
-history is unavailable.
+The refresh pins the latest source snapshot and evaluates changes on the Spark driver.
+For queries without `WHERE`, it rebuilds affected target row-ID ranges. For filtered queries,
+it evaluates the affected rows in the previous and current source snapshots, then applies
+the change in the count of each projected result. Both paths handle partial-column updates
+and deletion-vector changes. Paimon commits the refreshed data and source progress in the
+same target snapshot. An unchanged source keeps the current target snapshot.
+Paimon can rebuild the view when the source read schema changes, the required source history
+is unavailable, or filtered changes exceed the in-memory budget.
 
 Run refreshes for a given view one at a time and use the same SQL session settings, such as
 the session time zone, for creation and refresh. Use `DROP TABLE` to remove the
