@@ -40,6 +40,7 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.operation.FileStoreCommit.CommitLockAcquisitionException;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
@@ -242,9 +243,14 @@ public final class DataEvolutionMaterializedTableRefresh {
                 if (!deletes.files.isEmpty()) {
                     prepareDeletions(base, deletes.files, messages);
                 }
-                commit.commitRefresh(messages, state);
             } catch (Exception | Error failure) {
-                if (!commit.snapshotPublicationAttempted()) {
+                abort(commit, messages, failure);
+                throw failure;
+            }
+            try {
+                commit.commitRefresh(messages, state);
+            } catch (CommitLockAcquisitionException failure) {
+                if (commitUser.equals(failure.commitUser())) {
                     abort(commit, messages, failure);
                 }
                 throw failure;

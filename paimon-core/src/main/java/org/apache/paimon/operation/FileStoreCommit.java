@@ -77,9 +77,6 @@ public interface FileStoreCommit extends AutoCloseable {
             boolean checkAppendFiles,
             @Nullable RefreshState refreshState);
 
-    /** Whether this committer has attempted to publish a snapshot. */
-    boolean snapshotPublicationAttempted();
-
     /**
      * Overwrite from manifest committable and partition.
      *
@@ -154,4 +151,19 @@ public interface FileStoreCommit extends AutoCloseable {
 
     @Override
     void close();
+
+    /** A refresh couldn't acquire the lock for any commit attempt. */
+    final class CommitLockAcquisitionException extends RuntimeException {
+
+        private final String commitUser;
+
+        CommitLockAcquisitionException(String message, Throwable cause, String commitUser) {
+            super(message, cause);
+            this.commitUser = commitUser;
+        }
+
+        public String commitUser() {
+            return commitUser;
+        }
+    }
 }

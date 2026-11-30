@@ -493,11 +493,6 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         return generatedSnapshot;
     }
 
-    @Override
-    public boolean snapshotPublicationAttempted() {
-        return snapshotCommit.publicationAttempted();
-    }
-
     private void reportCommit(
             List<ManifestEntry> appendTableFiles,
             List<ManifestEntry> appendChangelogFiles,
@@ -1198,6 +1193,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         String.format(
                                 "Commit failed for table %s after %s millis with %s retries, there maybe exist commit conflicts between multiple jobs.",
                                 tableName, options.commitTimeout(), retryCount);
+                if (refreshState != null
+                        && retryResult == null
+                        && failure instanceof Lock.AcquisitionException) {
+                    throw new CommitLockAcquisitionException(message, failure, commitUser);
+                }
                 throw new RuntimeException(message, failure);
             }
 

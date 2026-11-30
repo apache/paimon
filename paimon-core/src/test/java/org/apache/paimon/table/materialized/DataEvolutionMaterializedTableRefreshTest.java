@@ -436,7 +436,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
         FileStoreTable noLock =
                 new AppendOnlyFileStoreTable(
                                 target.fileIO(), target.location(), target.schema(), unavailable)
-                        .copy(new Options().set(CoreOptions.COMMIT_MAX_RETRIES, 0).toMap());
+                        .copy(new Options().set(CoreOptions.COMMIT_MAX_RETRIES, 1).toMap());
         DataEvolutionMaterializedTableRefresh blocked =
                 new DataEvolutionMaterializedTableRefresh(
                         source, noLock, INPUT_COLUMNS, this::project);

@@ -229,11 +229,6 @@ public class TableCommitImpl implements InnerTableCommit {
                 refreshState);
     }
 
-    /** Whether this committer has attempted to publish a snapshot. */
-    public boolean snapshotPublicationAttempted() {
-        return commit.snapshotPublicationAttempted();
-    }
-
     @Override
     public void truncateTable() {
         checkCommitted();
