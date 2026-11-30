@@ -156,7 +156,7 @@ under the License.
             <td><h5>write.parallelism</h5></td>
             <td style="word-wrap: break-word;">(none)</td>
             <td>Integer</td>
-            <td>For fixed-bucket tables, a positive value sets the number of shuffle partitions for the write. If the option is unset, zero, or negative, Spark determines the write shuffle parallelism for each statement using its usual planning rules.</td>
+            <td>For fixed-bucket tables, a positive value sets the number of shuffle partitions for the write. If the option is unset, zero, or negative, Spark determines the write shuffle parallelism for each statement using its usual planning rules. Supports table, session and DataSource write options with the standard option precedence.</td>
         </tr>
         <tr>
             <td><h5>write.use-v2-write</h5></td>

@@ -95,7 +95,8 @@ public class SparkConnectorOptions {
                     .withDescription(
                             "For fixed-bucket tables, a positive value sets the number of shuffle partitions for the write. "
                                     + "If the option is unset, zero, or negative, Spark determines the write shuffle "
-                                    + "parallelism for each statement using its usual planning rules.");
+                                    + "parallelism for each statement using its usual planning rules. "
+                                    + "Supports table, session and DataSource write options with the standard option precedence.");
 
     public static final ConfigOption<Boolean> USE_V2_WRITE =
             key("write.use-v2-write")
