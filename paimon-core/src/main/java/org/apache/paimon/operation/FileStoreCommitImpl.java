@@ -125,7 +125,6 @@ import java.util.stream.Collectors;
 
 import static java.util.Collections.emptyList;
 import static java.util.Collections.emptyMap;
-import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.manifest.ManifestEntry.nullableRecordCount;
 import static org.apache.paimon.manifest.ManifestEntry.recordCountAdd;
@@ -514,21 +513,6 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         attempts,
                         lastCommittedSnapshotId);
         commitMetrics.reportCommit(commitStats);
-    }
-
-    private <T extends FileEntry> boolean containsFileDeletionOrDeletionVectors(
-            List<T> appendFileEntries, List<IndexManifestEntry> appendIndexFiles) {
-        for (T appendFileEntry : appendFileEntries) {
-            if (appendFileEntry.kind().equals(FileKind.DELETE)) {
-                return true;
-            }
-        }
-        for (IndexManifestEntry appendIndexFile : appendIndexFiles) {
-            if (appendIndexFile.indexFile().indexType().equals(DELETION_VECTORS_INDEX)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     @Override
@@ -1680,16 +1664,12 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 properties, latestMaxSequenceNumber, deltaFiles);
             }
 
+            // An overwrite can change the rows through deletion vectors alone.
             if (refreshState == null
                     && latestSnapshot != null
-                    && latestSnapshot.refreshState() != null
                     && !resetSnapshotStateForRtas
-                    && (commitKind == CommitKind.COMPACT
-                            || commitKind == CommitKind.ANALYZE
-                            || (commitKind == CommitKind.APPEND
-                                    && deltaFiles.isEmpty()
-                                    && !containsFileDeletionOrDeletionVectors(
-                                            deltaFiles, indexFiles)))) {
+                    && commitKind != CommitKind.OVERWRITE
+                    && (commitKind == CommitKind.COMPACT || deltaFiles.isEmpty())) {
                 refreshState = latestSnapshot.refreshState();
             }
 
@@ -2050,6 +2030,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         targetSnapshot.statistics(),
                         targetSnapshot.properties(),
                         nextRowId,
+                        null,
                         null);
 
         // The rollback is an overwrite from the previous latest to the target, so the base files,

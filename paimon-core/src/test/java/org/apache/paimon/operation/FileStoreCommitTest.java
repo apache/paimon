@@ -1954,8 +1954,9 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
         BinaryRow partition = gen.getPartition(gen.next());
 
         store.commitData(generateDataList(1), s -> partition, kv -> 0);
+        RefreshState refreshState = new RefreshState(Collections.singletonMap("events@main", 7L));
         try (FileStoreCommitImpl commit = store.newCommit()) {
-            commit.commit(indexCommittable(partition, "stale-index", 0, 0), false);
+            commit.commit(indexCommittable(partition, "stale-index", 0, 0), false, refreshState);
         }
 
         Snapshot latestSnapshot = checkNotNull(store.snapshotManager().latestSnapshot());
@@ -1967,11 +1968,14 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
         try (FileStoreCommitImpl commit = store.newCommit()) {
             commit.commitStatistics(fakeStats, Long.MAX_VALUE);
         }
+        assertThat(checkNotNull(store.snapshotManager().latestSnapshot()).refreshState())
+                .isEqualTo(refreshState);
 
         try (FileStoreCommitImpl truncateCommit = store.newCommit()) {
             truncateCommit.withOperation(Snapshot.Operation.TRUNCATE);
             truncateCommit.truncateTable(1L);
         }
+        assertThat(checkNotNull(store.snapshotManager().latestSnapshot()).refreshState()).isNull();
 
         List<KeyValue> replacement = generateDataList(1);
         store.commitDataImpl(
@@ -3526,6 +3530,7 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
                             previousSnapshot == null ? null : previousSnapshot.statistics(),
                             previousSnapshot == null ? null : previousSnapshot.properties(),
                             previousSnapshot == null ? null : previousSnapshot.nextRowId(),
+                            null,
                             null);
             assertThat(
                             delegate.commit(
