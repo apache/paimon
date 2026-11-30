@@ -1,0 +1,358 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.paimon.table.materialized;
+
+import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.append.dataevolution.DataEvolutionNormalCompactTask;
+import org.apache.paimon.append.dataevolution.DataEvolutionRowIdReassigner;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.deletionvectors.BitmapDeletionVector;
+import org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.index.IndexFileMeta;
+import org.apache.paimon.io.CompactIncrement;
+import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataIncrement;
+import org.apache.paimon.manifest.FileKind;
+import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.manifest.ManifestFileMeta;
+import org.apache.paimon.manifest.ManifestList;
+import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.TableTestBase;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.sink.TableCommitImpl;
+import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.Split;
+import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.TraceableFileIO;
+
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Collectors;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Tests for planning changed row ranges from Data Evolution snapshots. */
+public class DataEvolutionChangePlannerTest extends TableTestBase {
+
+    @Test
+    public void testPlansDependentColumnsAndAppends() throws Exception {
+        FileStoreTable source = createUnpartitionedSource();
+        Snapshot initial = append(source, GenericRow.of(10, 100), GenericRow.of(11, 110));
+
+        Snapshot unrelated =
+                update(source, 0, "annotation", GenericRow.of(101), GenericRow.of(111));
+        assertThat(plan(source, initial, unrelated, "value")).hasValue(Collections.emptyList());
+
+        Snapshot updated = update(source, 0, "value", GenericRow.of(20), GenericRow.of(21));
+        assertThat(plan(source, unrelated, updated, "value"))
+                .hasValue(Collections.singletonList(new Range(0, 1)));
+
+        Snapshot appended = append(source, GenericRow.of(30, 300));
+        assertThat(plan(source, updated, appended))
+                .hasValue(Collections.singletonList(new Range(2, 2)));
+        assertThat(plan(source, unrelated, appended, "value"))
+                .hasValue(Collections.singletonList(new Range(0, 2)));
+    }
+
+    @Test
+    public void testPlansOnlyChangedDeletionVectorPositions() throws Exception {
+        FileStoreTable source = createUnpartitionedSource();
+        Snapshot initial =
+                append(
+                        source,
+                        GenericRow.of(10, 100),
+                        GenericRow.of(11, 110),
+                        GenericRow.of(12, 120));
+        DataSplit split = onlySplit(source);
+
+        Snapshot firstDelete = delete(source, split, 1);
+        ManifestList manifests = source.store().manifestListFactory().create();
+        assertThat(manifests.readDeltaManifests(firstDelete)).isEmpty();
+        assertThat(plan(source, initial, firstDelete))
+                .hasValue(Collections.singletonList(new Range(1, 1)));
+
+        Snapshot secondDelete = delete(source, split, 2);
+        assertThat(plan(source, firstDelete, secondDelete))
+                .hasValue(Collections.singletonList(new Range(2, 2)));
+        assertThat(plan(source, initial, secondDelete))
+                .hasValue(Collections.singletonList(new Range(1, 2)));
+    }
+
+    @Test
+    public void testDvAnchorLookupSkipsUnrelatedPartitionManifests() throws Exception {
+        FileStoreTable source = createPartitionedSource();
+        Snapshot affected = append(source, GenericRow.of(7, 10), GenericRow.of(7, 11));
+        Snapshot before = append(source, GenericRow.of(9, 20), GenericRow.of(9, 21));
+        ManifestList manifests = source.store().manifestListFactory().create();
+        Set<String> affectedManifests =
+                manifests.readDataManifests(affected).stream()
+                        .map(ManifestFileMeta::fileName)
+                        .collect(Collectors.toSet());
+        Set<String> unrelatedManifests =
+                manifests.readDataManifests(before).stream()
+                        .map(ManifestFileMeta::fileName)
+                        .filter(name -> !affectedManifests.contains(name))
+                        .collect(Collectors.toSet());
+        assertThat(unrelatedManifests).isNotEmpty();
+
+        DataSplit split =
+                source.newReadBuilder().newScan().plan().splits().stream()
+                        .map(data -> (DataSplit) data)
+                        .filter(data -> data.partition().getInt(0) == 7)
+                        .findFirst()
+                        .orElseThrow(AssertionError::new);
+        Snapshot after = delete(source, split, 1);
+        Set<String> opened = ConcurrentHashMap.newKeySet();
+        FileStoreTable observed =
+                FileStoreTableFactory.create(
+                        new TraceableFileIO() {
+                            @Override
+                            public SeekableInputStream newInputStream(Path path)
+                                    throws IOException {
+                                opened.add(path.getName());
+                                return super.newInputStream(path);
+                            }
+                        },
+                        source.location());
+
+        assertThat(plan(observed, before, after))
+                .hasValue(Collections.singletonList(new Range(1, 1)));
+        assertThat(opened).containsAnyElementsOf(affectedManifests);
+        assertThat(opened).doesNotContainAnyElementsOf(unrelatedManifests);
+    }
+
+    @Test
+    public void testPlansPartitionOverwriteAndTruncate() throws Exception {
+        FileStoreTable source = createPartitionedSource();
+        append(source, GenericRow.of(7, 10), GenericRow.of(7, 11));
+        Snapshot before = append(source, GenericRow.of(9, 20), GenericRow.of(9, 21));
+        BatchWriteBuilder overwrite =
+                source.newBatchWriteBuilder().withOverwrite(Collections.singletonMap("p", "7"));
+        try (BatchTableWrite write = overwrite.newWrite();
+                BatchTableCommit commit = overwrite.newCommit()) {
+            write.write(GenericRow.of(7, 12));
+            commit.commit(write.prepareCommit());
+        }
+        Snapshot overwritten = latest(source);
+        assertThat(plan(source, before, overwritten, "value"))
+                .hasValue(Arrays.asList(new Range(0, 1), new Range(4, 4)));
+
+        try (TableCommitImpl commit = source.newCommit("truncate")) {
+            commit.truncatePartitions(
+                    Collections.singletonList(Collections.singletonMap("p", "9")));
+        }
+        assertThat(plan(source, overwritten, latest(source), "value"))
+                .hasValue(Collections.singletonList(new Range(2, 3)));
+    }
+
+    @Test
+    public void testPlansNoChangesForCompaction() throws Exception {
+        FileStoreTable source = createUnpartitionedSource();
+        append(source, GenericRow.of(10, 100));
+        Snapshot before = update(source, 0, "value", GenericRow.of(20));
+        DataSplit split = onlySplit(source);
+        DataEvolutionNormalCompactTask task =
+                new DataEvolutionNormalCompactTask(
+                        split.partition(),
+                        new ArrayList<>(split.dataFiles()),
+                        Collections.emptyList(),
+                        false);
+        try (BatchTableCommit commit = source.newBatchWriteBuilder().newCommit()) {
+            commit.commit(Collections.singletonList(task.doCompact(source, "compact")));
+        }
+        Snapshot compacted = latest(source);
+        assertThat(compacted.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
+        assertThat(plan(source, before, compacted, "value")).hasValue(Collections.emptyList());
+    }
+
+    @Test
+    public void testRequiresFullRefreshWhenIntermediateSnapshotIsMissing() throws Exception {
+        FileStoreTable source = createUnpartitionedSource();
+        Snapshot initial = append(source, GenericRow.of(10, 100));
+        Snapshot intermediate = append(source, GenericRow.of(11, 110));
+        Snapshot end = append(source, GenericRow.of(12, 120));
+        source.snapshotManager().deleteSnapshot(intermediate.id());
+
+        assertThat(plan(source, initial, end, "value")).isEmpty();
+    }
+
+    @Test
+    public void testRequiresFullRefreshWhenDeltaManifestIsMissing() throws Exception {
+        FileStoreTable source = createUnpartitionedSource();
+        Snapshot initial = append(source, GenericRow.of(10, 100));
+        Snapshot end = append(source, GenericRow.of(11, 110));
+        ManifestList manifests = source.store().manifestListFactory().create();
+        ManifestFileMeta delta = manifests.readDeltaManifests(end).get(0);
+        Path deltaPath = source.store().pathFactory().toManifestFilePath(delta.fileName());
+        assertThat(source.fileIO().delete(deltaPath, false)).isTrue();
+
+        assertThat(plan(source, initial, end, "value")).isEmpty();
+    }
+
+    @Test
+    public void testRequiresFullRefreshAfterSchemaChange() throws Exception {
+        FileStoreTable source = createUnpartitionedSource();
+        Snapshot initial = append(source, GenericRow.of(10, 100));
+        catalog.alterTable(identifier(), SchemaChange.addColumn("extra", DataTypes.INT()), false);
+        FileStoreTable evolved = getTableDefault();
+        Snapshot end = append(evolved, GenericRow.of(11, 110, 1));
+
+        assertThat(plan(evolved, initial, end, "value")).isEmpty();
+    }
+
+    @Test
+    public void testRequiresFullRefreshAfterRowIdReassignment() throws Exception {
+        FileStoreTable source = createPartitionedSource();
+        append(source, GenericRow.of(7, 10));
+        append(source, GenericRow.of(9, 20));
+        Snapshot before = append(source, GenericRow.of(7, 11));
+        assertThat(new DataEvolutionRowIdReassigner(source).reassign().reassigned).isTrue();
+
+        assertThat(plan(source, before, latest(source), "value")).isEmpty();
+    }
+
+    private FileStoreTable createUnpartitionedSource() throws Exception {
+        return createSource(
+                Schema.newBuilder()
+                        .column("value", DataTypes.INT())
+                        .column("annotation", DataTypes.INT()));
+    }
+
+    private FileStoreTable createPartitionedSource() throws Exception {
+        return createSource(
+                Schema.newBuilder()
+                        .column("p", DataTypes.INT())
+                        .column("value", DataTypes.INT())
+                        .partitionKeys("p")
+                        .option(CoreOptions.MANIFEST_MERGE_MIN_COUNT.key(), "1000"));
+    }
+
+    private FileStoreTable createSource(Schema.Builder schema) throws Exception {
+        catalog.createTable(
+                identifier(),
+                schema.option(CoreOptions.BUCKET.key(), "-1")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true")
+                        .option(CoreOptions.WRITE_ONLY.key(), "true")
+                        .build(),
+                false);
+        return getTableDefault();
+    }
+
+    private Snapshot append(FileStoreTable source, InternalRow... rows) throws Exception {
+        write(source, rows);
+        return latest(source);
+    }
+
+    private static Snapshot update(
+            FileStoreTable source, long firstRowId, String column, InternalRow... rows)
+            throws Exception {
+        BatchWriteBuilder builder = source.newBatchWriteBuilder();
+        try (BatchTableWrite write =
+                        builder.newWrite().withWriteType(source.rowType().project(column));
+                BatchTableCommit commit = builder.newCommit()) {
+            for (InternalRow row : rows) {
+                write.write(row);
+            }
+            List<CommitMessage> messages = write.prepareCommit();
+            assertThat(messages).hasSize(1);
+            List<DataFileMeta> files =
+                    ((CommitMessageImpl) messages.get(0)).newFilesIncrement().newFiles();
+            assertThat(files).hasSize(1);
+            files.set(0, files.get(0).assignFirstRowId(firstRowId));
+            commit.commit(messages);
+        }
+        return latest(source);
+    }
+
+    private static Snapshot delete(FileStoreTable source, DataSplit split, long position)
+            throws Exception {
+        Snapshot before = latest(source);
+        assertThat(split.dataFiles()).hasSize(1);
+        BaseAppendDeleteFileMaintainer maintainer =
+                BaseAppendDeleteFileMaintainer.forUnawareAppend(
+                        source.store().newIndexFileHandler(), before, split.partition());
+        BitmapDeletionVector deletion = new BitmapDeletionVector();
+        deletion.delete(position);
+        maintainer.notifyNewDeletionVector(split.dataFiles().get(0).fileName(), deletion);
+        List<IndexFileMeta> added = new ArrayList<>();
+        List<IndexFileMeta> removed = new ArrayList<>();
+        for (IndexManifestEntry index : maintainer.persist()) {
+            (index.kind() == FileKind.ADD ? added : removed).add(index.indexFile());
+        }
+        try (BatchTableCommit commit = source.newBatchWriteBuilder().newCommit()) {
+            commit.commit(
+                    Collections.singletonList(
+                            new CommitMessageImpl(
+                                            split.partition(),
+                                            split.bucket(),
+                                            null,
+                                            new DataIncrement(
+                                                    Collections.emptyList(),
+                                                    Collections.emptyList(),
+                                                    Collections.emptyList(),
+                                                    added,
+                                                    removed),
+                                            CompactIncrement.emptyIncrement())
+                                    .withCheckFromSnapshot(before.id())));
+        }
+        return latest(source);
+    }
+
+    private static Optional<List<Range>> plan(
+            FileStoreTable source, Snapshot before, Snapshot end, String... columnNames)
+            throws IOException {
+        Set<Integer> dependencies =
+                Arrays.stream(columnNames)
+                        .map(name -> source.rowType().getField(name).id())
+                        .collect(Collectors.toSet());
+        return new DataEvolutionChangePlanner(source).plan(before, end, dependencies);
+    }
+
+    private static DataSplit onlySplit(FileStoreTable source) {
+        List<Split> splits = source.newReadBuilder().newScan().plan().splits();
+        assertThat(splits).hasSize(1);
+        return (DataSplit) splits.get(0);
+    }
+
+    private static Snapshot latest(FileStoreTable source) {
+        return source.snapshotManager().latestSnapshot();
+    }
+}

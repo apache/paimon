@@ -20,6 +20,7 @@ package org.apache.spark.sql.catalyst.parser.extensions
 
 import org.apache.paimon.spark.catalyst.plans.logical
 import org.apache.paimon.spark.catalyst.plans.logical._
+import org.apache.paimon.spark.commands.{CreatePaimonMaterializedViewCommand, RefreshPaimonMaterializedViewCommand}
 import org.apache.paimon.utils.TimeUtils
 
 import org.antlr.v4.runtime._
@@ -109,6 +110,23 @@ class PaimonSqlExtensionsAstBuilder(delegate: ParserInterface)
       typedVisit[Seq[String]](ctx.source),
       sparkCreateTableLikeCommand(ctx))
   }
+
+  override def visitCreateMaterializedView(ctx: CreateMaterializedViewContext): LogicalPlan =
+    withOrigin(ctx) {
+      val query = ctx.query
+      val definition =
+        query.start.getInputStream.getText(
+          Interval.of(query.start.getStartIndex, query.stop.getStopIndex))
+      CreatePaimonMaterializedViewCommand(
+        typedVisit[Seq[String]](ctx.multipartIdentifier),
+        definition,
+        ctx.EXISTS() != null)
+    }
+
+  override def visitRefreshMaterializedView(ctx: RefreshMaterializedViewContext): LogicalPlan =
+    withOrigin(ctx) {
+      RefreshPaimonMaterializedViewCommand(typedVisit[Seq[String]](ctx.multipartIdentifier))
+    }
 
   /** Create a CREATE OR REPLACE TAG logical command. */
   override def visitCreateOrReplaceTag(ctx: CreateOrReplaceTagContext): CreateOrReplaceTagCommand =
