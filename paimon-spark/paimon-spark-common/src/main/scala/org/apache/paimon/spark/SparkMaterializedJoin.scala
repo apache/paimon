@@ -30,11 +30,11 @@ import org.apache.paimon.table.{BlobDescriptorReaderFactory, FileStoreTable, Kno
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedJoinRefresh.{JoinQuery, Source}
 import org.apache.paimon.table.sink.CommitMessage
 import org.apache.paimon.types.RowType
-import org.apache.paimon.utils.InternalRowUtils
+import org.apache.paimon.utils.{InternalRowUtils, Range}
 
 import org.apache.spark.sql.{DataFrame, PaimonUtils, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression, InSet, IsNull, Or}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression, InSet, IsNull}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, Union}
 import org.apache.spark.sql.connector.expressions.filter.{Predicate => SparkPredicate}
 import org.apache.spark.sql.connector.read.ScanBuilder
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
@@ -85,11 +85,21 @@ final private[spark] class SparkMaterializedJoin(
       outputType: RowType,
       before: JList[FileStoreTable],
       after: JList[FileStoreTable],
-      keys: JSet[BinaryRow]): Optional[JMap[BinaryRow, java.lang.Long]] = {
+      keys: JSet[BinaryRow]): Optional[JMap[BinaryRow, java.lang.Long]] =
+    delta(outputType, before, after, keys, null, null)
+
+  override def delta(
+      outputType: RowType,
+      before: JList[FileStoreTable],
+      after: JList[FileStoreTable],
+      keys: JSet[BinaryRow],
+      leftNullKeyRanges: JList[Range],
+      rightNullKeyRanges: JList[Range]): Optional[JMap[BinaryRow, java.lang.Long]] = {
     import spark.implicits._
     val schema = output
+    val nullKeyRanges = Seq(Option(leftNullKeyRanges), Option(rightNullKeyRanges))
     def signedRows(inputs: JList[FileStoreTable], change: Long): DataFrame = {
-      val rows = result(inputs, Some(keys)).queryExecution.toRdd.mapPartitions {
+      val rows = result(inputs, Some(keys), nullKeyRanges).queryExecution.toRdd.mapPartitions {
         partition =>
           val serializer = new InternalRowSerializer(outputType)
           val wrapper = new SparkInternalRowWrapper(schema, schema.length)
@@ -140,12 +150,16 @@ final private[spark] class SparkMaterializedJoin(
     }
   }
 
-  private def result(inputs: JList[FileStoreTable], keys: Option[JSet[BinaryRow]]): DataFrame = {
+  private def result(
+      inputs: JList[FileStoreTable],
+      keys: Option[JSet[BinaryRow]],
+      nullKeyRanges: Seq[Option[JList[Range]]] = Seq(None, None)): DataFrame = {
     val scans = sides
       .zip(inputs.asScala)
+      .zip(nullKeyRanges)
       .map {
-        case ((relation, key, source), table) =>
-          relation -> scan(relation, key, table, source, keys)
+        case (((relation, key, source), table), ranges) =>
+          relation -> scan(relation, key, table, source, keys, ranges)
       }
       .toMap
     val pinned = plan.transformUp { case relation: DataSourceV2Relation => scans(relation) }
@@ -157,67 +171,70 @@ final private[spark] class SparkMaterializedJoin(
       key: AttributeReference,
       table: FileStoreTable,
       source: Source,
-      keys: Option[JSet[BinaryRow]]): LogicalPlan = {
+      keys: Option[JSet[BinaryRow]],
+      nullKeyRanges: Option[JList[Range]]): LogicalPlan = {
     if (table == null) {
       return LocalRelation(relation.output)
     }
-    val selection = keys.map {
-      values =>
+
+    def scanRows(
+        fileFilter: Option[Predicate],
+        rowFilter: Option[Expression],
+        ranges: Option[JList[Range]] = None): LogicalPlan = {
+      val reader = table.newReadBuilder()
+      Option(source.scanPredicate()).foreach(reader.withFilter(_))
+      fileFilter.foreach(reader.withFilter(_))
+      ranges.foreach(reader.withRowRanges)
+      // Known splits keep the captured read schema, including after a schema-only change.
+      val splits = reader.newScan().plan().splits().asScala.toArray
+      val input = KnownSplitsTable.create(table, splits)
+      val sparkTable = new SparkTable(input) {
+        override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+          new PaimonSplitScanBuilder(input) {
+            // Split planning already applied safe pruning. Catalyst evaluates the exact predicates.
+            override def pushPredicates(predicates: Array[SparkPredicate]): Array[SparkPredicate] =
+              predicates
+          }
+      }
+      val pinned =
+        SparkShimLoader.shim.copyDataSourceV2Relation(relation, sparkTable, relation.output)
+      rowFilter.map(Filter(_, pinned)).getOrElse(pinned)
+    }
+
+    keys match {
+      case None => scanRows(None, None)
+      case Some(values) =>
         val (nullKeys, nonNullKeys) = values.asScala.toSeq.partition(_.isNullAt(0))
-        (nonNullKeys, nullKeys.nonEmpty && source.preservesUnmatchedRows())
-    }
-    if (
-      selection.exists { case (nonNullKeys, includeNull) => nonNullKeys.isEmpty && !includeNull }
-    ) {
-      return LocalRelation(relation.output)
-    }
-    val reader = table.newReadBuilder()
-    Option(source.scanPredicate()).foreach(reader.withFilter(_))
-    val keyType = table.rowType().project(key.name)
-    val canPruneNonNullKeys =
-      SparkMaterializedView.supportsFileComparison(key.dataType) ||
-        table.partitionKeys().contains(key.name)
-    selection.foreach {
-      case (nonNullKeys, includeNull) if nonNullKeys.isEmpty || canPruneNonNullKeys =>
         val builder = new PredicateBuilder(table.rowType())
         val index = table.rowType().getFieldIndex(key.name)
-        val filters = Seq.newBuilder[Predicate]
+        val scans = Seq.newBuilder[LogicalPlan]
         if (nonNullKeys.nonEmpty) {
-          val getter = InternalRowUtils.createNullCheckingFieldGetter(keyType.getTypeAt(0), 0)
-          filters += builder.in(index, nonNullKeys.map(getter.getFieldOrNull).asJava)
-        }
-        if (includeNull) {
-          filters += builder.isNull(index)
-        }
-        reader.withFilter(PredicateBuilder.or(filters.result().asJava))
-      case _ =>
-    }
-    // Known splits keep the captured read schema, including after a schema-only change.
-    val splits = reader.newScan().plan().splits().asScala.toArray
-    val input = KnownSplitsTable.create(table, splits)
-    val sparkTable = new SparkTable(input) {
-      override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
-        new PaimonSplitScanBuilder(input) {
-          // Split planning already applied safe pruning. Catalyst evaluates the exact predicates.
-          override def pushPredicates(predicates: Array[SparkPredicate]): Array[SparkPredicate] =
-            predicates
-        }
-    }
-    val pinned =
-      SparkShimLoader.shim.copyDataSourceV2Relation(relation, sparkTable, relation.output)
-    selection match {
-      case Some((nonNullKeys, includeNull)) =>
-        val filters = Seq.newBuilder[Expression]
-        if (nonNullKeys.nonEmpty) {
+          val keyType = table.rowType().project(key.name)
+          val fileFilter =
+            if (
+              SparkMaterializedView.supportsFileComparison(key.dataType) ||
+              table.partitionKeys().contains(key.name)
+            ) {
+              val getter = InternalRowUtils.createNullCheckingFieldGetter(keyType.getTypeAt(0), 0)
+              builder.in(index, nonNullKeys.map(getter.getFieldOrNull).asJava)
+            } else {
+              builder.isNotNull(index)
+            }
           val row = SparkInternalRow.create(keyType)
           val literals = nonNullKeys.iterator.map(value => row.replace(value).get(0, key.dataType))
-          filters += InSet(key, literals.toSet)
+          scans += scanRows(Some(fileFilter), Some(InSet(key, literals.toSet)))
         }
-        if (includeNull) {
-          filters += IsNull(key)
+        // A NULL key only contributes its own unmatched row. Its peers stay outside this scan.
+        if (
+          nullKeys.nonEmpty && source.preservesUnmatchedRows() && nullKeyRanges.forall(!_.isEmpty)
+        ) {
+          scans += scanRows(Some(builder.isNull(index)), Some(IsNull(key)), nullKeyRanges)
         }
-        Filter(filters.result().reduceLeft(Or), pinned)
-      case None => pinned
+        scans.result() match {
+          case Seq() => LocalRelation(relation.output)
+          case Seq(single) => single
+          case multiple => Union(multiple)
+        }
     }
   }
 }

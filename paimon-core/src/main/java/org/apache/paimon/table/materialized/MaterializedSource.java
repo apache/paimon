@@ -55,6 +55,7 @@ final class MaterializedSource {
     final RowType inputType;
     final String identity;
     final boolean unchanged;
+    final boolean previouslyEmpty;
     @Nullable final Snapshot head;
     @Nullable final Snapshot start;
     private final String schemaVersion;
@@ -87,6 +88,7 @@ final class MaterializedSource {
         boolean sameSchema =
                 previous != null
                         && schemaVersion.equals(previous.sourceSchemaVersions().get(identity));
+        this.previouslyEmpty = sameSchema && Objects.equals(previousId, 0L) && previousUuid == null;
         this.unchanged =
                 sameSchema
                         && Objects.equals(headId(), previousId)
