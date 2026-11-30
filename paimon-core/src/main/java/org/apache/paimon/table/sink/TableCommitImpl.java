@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.sink;
 
+import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.consumer.ConsumerManager;
@@ -219,6 +220,15 @@ public class TableCommitImpl implements InnerTableCommit {
         commit(COMMIT_IDENTIFIER, commitMessages);
     }
 
+    /** Publishes refreshed target data and its progress in the same snapshot. */
+    public void commitRefresh(List<CommitMessage> commitMessages, RefreshState refreshState) {
+        checkCommitted();
+        commitMultiple(
+                singletonList(createManifestCommittable(COMMIT_IDENTIFIER, commitMessages)),
+                false,
+                refreshState);
+    }
+
     @Override
     public void truncateTable() {
         checkCommitted();
@@ -312,10 +322,17 @@ public class TableCommitImpl implements InnerTableCommit {
     }
 
     public void commitMultiple(List<ManifestCommittable> committables, boolean checkAppendFiles) {
+        commitMultiple(committables, checkAppendFiles, null);
+    }
+
+    private void commitMultiple(
+            List<ManifestCommittable> committables,
+            boolean checkAppendFiles,
+            @Nullable RefreshState refreshState) {
         if (overwritePartitionSpec == null && overwriteStaticPartitions == null) {
             int newSnapshots = 0;
             for (ManifestCommittable committable : committables) {
-                newSnapshots += commit.commit(committable, checkAppendFiles);
+                newSnapshots += commit.commit(committable, checkAppendFiles, refreshState);
             }
             if (!committables.isEmpty()) {
                 maintain(
@@ -339,9 +356,10 @@ public class TableCommitImpl implements InnerTableCommit {
             }
             int newSnapshots =
                     overwriteStaticPartitions == null
-                            ? commit.overwritePartition(overwritePartitionSpec, committable)
+                            ? commit.overwritePartition(
+                                    overwritePartitionSpec, committable, refreshState)
                             : commit.overwriteStaticPartitions(
-                                    overwriteStaticPartitions, committable);
+                                    overwriteStaticPartitions, committable, refreshState);
             maintain(
                     committable.identifier(),
                     maintainExecutor,

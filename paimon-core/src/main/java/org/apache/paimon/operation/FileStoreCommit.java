@@ -18,6 +18,7 @@
 
 package org.apache.paimon.operation;
 
+import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.disk.IOManager;
@@ -66,7 +67,15 @@ public interface FileStoreCommit extends AutoCloseable {
     List<ManifestCommittable> filterCommitted(List<ManifestCommittable> committables);
 
     /** Commit from manifest committable with checkAppendFiles. */
-    int commit(ManifestCommittable committable, boolean checkAppendFiles);
+    default int commit(ManifestCommittable committable, boolean checkAppendFiles) {
+        return commit(committable, checkAppendFiles, null);
+    }
+
+    /** Publish refresh progress in the snapshot contributed by the append changes. */
+    int commit(
+            ManifestCommittable committable,
+            boolean checkAppendFiles,
+            @Nullable RefreshState refreshState);
 
     /**
      * Overwrite from manifest committable and partition.
@@ -76,10 +85,27 @@ public interface FileStoreCommit extends AutoCloseable {
      *     note that this partition does not necessarily equal to the partitions of the newly added
      *     key-values. This is just the partition to be cleaned up.
      */
-    int overwritePartition(Map<String, String> partition, ManifestCommittable committable);
+    default int overwritePartition(Map<String, String> partition, ManifestCommittable committable) {
+        return overwritePartition(partition, committable, null);
+    }
+
+    /** Publish refresh progress together with the overwrite changes. */
+    int overwritePartition(
+            Map<String, String> partition,
+            ManifestCommittable committable,
+            @Nullable RefreshState refreshState);
 
     /** Overwrite from manifest committable and specified partitions. */
-    int overwriteStaticPartitions(List<BinaryRow> partitions, ManifestCommittable committable);
+    default int overwriteStaticPartitions(
+            List<BinaryRow> partitions, ManifestCommittable committable) {
+        return overwriteStaticPartitions(partitions, committable, null);
+    }
+
+    /** Publish refresh progress together with the specified partition overwrite. */
+    int overwriteStaticPartitions(
+            List<BinaryRow> partitions,
+            ManifestCommittable committable,
+            @Nullable RefreshState refreshState);
 
     /**
      * Drop multiple partitions. The {@link Snapshot.CommitKind} of generated snapshot is {@link

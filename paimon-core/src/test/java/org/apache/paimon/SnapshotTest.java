@@ -22,7 +22,10 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.tag.Tag;
 import org.apache.paimon.utils.ChangelogManager;
+import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.SnapshotManager;
+
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.node.ObjectNode;
 
 import org.junit.jupiter.api.Test;
 
@@ -34,7 +37,6 @@ import java.util.Map;
 import java.util.UUID;
 
 import static org.apache.paimon.catalog.Identifier.DEFAULT_MAIN_BRANCH;
-import static org.apache.paimon.utils.SnapshotManagerTest.createSnapshotWithMillis;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Test for snapshots. */
@@ -85,33 +87,34 @@ public class SnapshotTest {
         Map<String, Long> sources = new LinkedHashMap<>();
         sources.put("events@main", 7L);
         sources.put("annotations@main", 3_000_000_000L);
-        Snapshot original = createSnapshotWithMillis(1L, 1000L);
-        Snapshot updated = original.withRefreshState(new RefreshState(sources));
+        Snapshot snapshot = snapshotWithRefreshState(new RefreshState(sources));
         sources.put("events@main", 8L);
 
-        assertThat(updated.refreshState().sourceSnapshots())
+        assertThat(snapshot.refreshState().sourceSnapshots())
                 .hasSize(2)
                 .containsEntry("events@main", 7L)
                 .containsEntry("annotations@main", 3_000_000_000L);
-        assertThat(original.refreshState()).isNull();
-        assertThat(updated).isNotEqualTo(original);
-        assertThat(updated.withRefreshState(null)).isEqualTo(original);
-
-        String json = updated.toJson();
+        String json = snapshot.toJson();
         assertThat(json).contains("\"refreshState\"", "\"sourceSnapshots\"");
         Snapshot restored = Snapshot.fromJson(json);
-        assertThat(restored).isEqualTo(updated).hasSameHashCodeAs(updated);
+        assertThat(restored).isEqualTo(snapshot).hasSameHashCodeAs(snapshot);
+
+        ObjectNode legacyJson = JsonSerdeUtil.fromJson(json, ObjectNode.class);
+        legacyJson.remove("refreshState");
+        Snapshot legacy = Snapshot.fromJson(legacyJson.toString());
+        assertThat(legacy.refreshState()).isNull();
+        assertThat(legacy).isNotEqualTo(snapshot);
+
         String extendedJson =
                 json.replace("\"sourceSnapshots\"", "\"futureField\":true,\"sourceSnapshots\"");
-        assertThat(Snapshot.fromJson(extendedJson)).isEqualTo(updated);
+        assertThat(Snapshot.fromJson(extendedJson)).isEqualTo(snapshot);
     }
 
     @Test
     public void testRefreshStateInTagAndChangelog() {
         Snapshot snapshot =
-                createSnapshotWithMillis(1L, 1000L)
-                        .withRefreshState(
-                                new RefreshState(Collections.singletonMap("events@main", 7L)));
+                snapshotWithRefreshState(
+                        new RefreshState(Collections.singletonMap("events@main", 7L)));
 
         Changelog changelog = new Changelog(snapshot);
         assertThat(Changelog.fromJson(changelog.toJson()).refreshState())
@@ -121,6 +124,33 @@ public class SnapshotTest {
                 Tag.fromSnapshotAndTagTtl(
                         snapshot, Duration.ofHours(1), LocalDateTime.of(2025, 1, 1, 0, 0));
         assertThat(Tag.fromJson(tag.toJson()).trimToSnapshot()).isEqualTo(snapshot);
+    }
+
+    private static Snapshot snapshotWithRefreshState(RefreshState refreshState) {
+        return new Snapshot(
+                1L,
+                0L,
+                "m-0",
+                null,
+                "m-1",
+                null,
+                null,
+                null,
+                null,
+                "user",
+                null,
+                0L,
+                Snapshot.CommitKind.APPEND,
+                1000L,
+                10L,
+                10L,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                refreshState);
     }
 
     @Test

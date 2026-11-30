@@ -231,7 +231,8 @@ public class Snapshot implements Serializable {
             @Nullable String statistics,
             @Nullable Map<String, String> properties,
             @Nullable Long nextRowId,
-            @Nullable Operation operation) {
+            @Nullable Operation operation,
+            @Nullable RefreshState refreshState) {
         this(
                 CURRENT_VERSION,
                 UUID.randomUUID().toString(),
@@ -257,7 +258,7 @@ public class Snapshot implements Serializable {
                 properties,
                 nextRowId,
                 operation,
-                null);
+                refreshState);
     }
 
     @JsonCreator
@@ -452,38 +453,6 @@ public class Snapshot implements Serializable {
     @Nullable
     public RefreshState refreshState() {
         return refreshState;
-    }
-
-    public Snapshot withRefreshState(@Nullable RefreshState state) {
-        if (Objects.equals(refreshState, state)) {
-            return this;
-        }
-        return new Snapshot(
-                version,
-                uuid,
-                id,
-                schemaId,
-                baseManifestList,
-                baseManifestListSize,
-                deltaManifestList,
-                deltaManifestListSize,
-                changelogManifestList,
-                changelogManifestListSize,
-                indexManifest,
-                commitUser,
-                writerVersion,
-                commitIdentifier,
-                commitKind,
-                timeMillis,
-                totalRecordCount,
-                deltaRecordCount,
-                changelogRecordCount,
-                watermark,
-                statistics,
-                properties,
-                nextRowId,
-                operation,
-                state);
     }
 
     public String toJson() {
