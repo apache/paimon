@@ -84,7 +84,7 @@ def _partition_from_row(
 
 
 def _data_files_in_path(file_io, path: str) -> List[str]:
-    """The data files that an overwrite of the directory replaces, as _delete_data_files_in_path deletes them."""
+    """The data files of the directory and its subdirectories, which an overwrite of the directory replaces."""
     try:
         infos = file_io.list_status(path)
     except Exception:

@@ -581,9 +581,14 @@ def test_lone_surrogates_read_as_question_marks():
 
 
 def test_decodes_malformed_utf8_like_java():
-    # Java replaces the encoded surrogate ED A0 80 with one character, not one per byte.
+    # Java replaces an encoded surrogate, such as ED A0 80, with one character, not one per byte.
     fields = _fields(pa.schema([('s', pa.string())]))
-    assert JsonReader(fields, None, {}).read(b'{"s":"a\xed\xa0\x80b"}\n').column('s').to_pylist() == ['a\ufffdb']
+    cases = [(b'a\xed\xa0\x80b', 'a\ufffdb'), (b'a\xed\xa0b', 'a\ufffdb'), (b'\xed\xa0\x80\xed\xbf\xbf', '\ufffd' * 2),
+             (b'\xff\xfeb', '\ufffd\ufffdb'), (b'a\xe2\x82', 'a\ufffd'), (b'\xf0\x9f\x98\x80', '\U0001f600')]
+    data = b''.join(b'{"s":"' + text + b'"}\n' for text, _ in cases * 1000)
+    assert JsonReader(fields, None, {}).read(data).column('s').to_pylist() == [text for _, text in cases] * 1000
+    # A file that ends in a malformed sequence.
+    assert JsonReader(fields, None, {'json.ignore-parse-errors': 'true'}).read(b'{"s":"a"}\n\xed\xa0').num_rows == 1
 
 
 @pytest.mark.parametrize('line', [b'{"d":1e9999999999999999999}', b'{"d":' + b'[' * 100000 + b']' * 100000 + b'}'])
