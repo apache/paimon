@@ -36,7 +36,7 @@ import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, Functio
 import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BinaryComparison, EqualTo, Expression, In, IsNotNull, IsNull, Literal, NamedExpression, Not, Or, Predicate, SubqueryExpression, Unevaluable, UnsafeProjection, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
-import org.apache.spark.sql.catalyst.plans.Inner
+import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, LogicalPlan, Project, SubqueryAlias}
 import org.apache.spark.sql.catalyst.trees.TreePattern
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
@@ -54,7 +54,9 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
 
   private val SelectRequirement =
     "The materialized table definition must be a SELECT with an optional WHERE over one " +
-      "Paimon table or an equality INNER JOIN of two Paimon tables."
+      "Paimon table or an equality JOIN of two Paimon tables."
+  private val JoinTypes: Set[JoinType] =
+    Set(Inner, LeftOuter, RightOuter, FullOuter, LeftSemi, LeftAnti)
   // SQL variables were introduced in Spark 4. Keep this check compatible with Spark 3.
   private val VariableReferencePattern = TreePattern.values.find(_.toString == "VARIABLE_REFERENCE")
 
@@ -175,15 +177,15 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
             Join(
               left: DataSourceV2Relation,
               right: DataSourceV2Relation,
-              Inner,
+              joinType,
               Some(EqualTo(a: AttributeReference, b: AttributeReference)),
               _))
-          if sourceNames.size == 2 && matchesSource(
+          if JoinTypes.contains(joinType) && sourceNames.size == 2 && matchesSource(
             left,
             sourceNames.head,
             session.conf.resolver) &&
             matchesSource(right, sourceNames(1), session.conf.resolver) =>
-        bindInnerJoin(spark, plan, projects, filters, left, right, a, b)
+        bindJoin(spark, plan, projects, filters, joinType, left, right, a, b)
       case _ => throw new IllegalArgumentException(SelectRequirement)
     }
   }
@@ -237,11 +239,12 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     )
   }
 
-  private def bindInnerJoin(
+  private def bindJoin(
       spark: SparkSession,
       plan: LogicalPlan,
       projects: Seq[NamedExpression],
       filters: Seq[Expression],
+      joinType: JoinType,
       left: DataSourceV2Relation,
       right: DataSourceV2Relation,
       a: AttributeReference,
@@ -250,7 +253,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     require(
       left.outputSet.contains(leftKey) && right.outputSet.contains(rightKey) &&
         leftKey.dataType == rightKey.dataType && supportsNativeComparison(leftKey.dataType),
-      "A materialized INNER JOIN requires equality between two same-type physical scalar keys."
+      "A materialized JOIN requires equality between two same-type physical scalar keys."
     )
 
     val references = (projects ++ filters ++ Seq(leftKey, rightKey))
@@ -262,7 +265,9 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
 
     def source(
         relation: DataSourceV2Relation,
-        key: AttributeReference): DataEvolutionMaterializedJoinRefresh.Source =
+        key: AttributeReference,
+        pruneWhere: Boolean,
+        preservesUnmatchedRows: Boolean): DataEvolutionMaterializedJoinRefresh.Source =
       relation.table match {
         case SparkTable(table: FileStoreTable) =>
           val columns =
@@ -271,30 +276,44 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
             table.rowType().getFieldNames.containsAll(columns),
             "The materialized table definition can use only physical source columns.")
           requireBlobData(table, table.rowType().project(columns), "source")
-          val partitionKeys = table.partitionKeys().asScala.toSet
-          val scanPredicate = filters
-            .flatMap(splitConjunctivePredicates)
-            .filter(f => f.references.nonEmpty && f.references.subsetOf(relation.outputSet))
-            .filter(canPruneWith(_, partitionKeys))
-            .reduceOption(And)
-            .flatMap(
-              convertConditionToPaimonPredicate(
-                _,
-                relation.output,
-                table.rowType(),
-                ignorePartialFailure = true))
+          val scanPredicate = if (pruneWhere) {
+            val partitionKeys = table.partitionKeys().asScala.toSet
+            filters
+              .flatMap(splitConjunctivePredicates)
+              .filter(f => f.references.nonEmpty && f.references.subsetOf(relation.outputSet))
+              .filter(canPruneWith(_, partitionKeys))
+              .reduceOption(And)
+              .flatMap(
+                convertConditionToPaimonPredicate(
+                  _,
+                  relation.output,
+                  table.rowType(),
+                  ignorePartialFailure = true))
+          } else None
           new DataEvolutionMaterializedJoinRefresh.Source(
             table,
             columns,
             key.name,
-            scanPredicate.orNull)
+            scanPredicate.orNull,
+            preservesUnmatchedRows)
         case _ => throw new IllegalArgumentException(SelectRequirement)
       }
 
-    val lhs = source(left, leftKey)
-    val rhs = source(right, rightKey)
+    // A WHERE on a null-extended side can observe which rows originally matched.
+    val lhs = source(
+      left,
+      leftKey,
+      pruneWhere = joinType != RightOuter && joinType != FullOuter,
+      preservesUnmatchedRows =
+        joinType == LeftOuter || joinType == FullOuter || joinType == LeftAnti
+    )
+    val rhs = source(
+      right,
+      rightKey,
+      pruneWhere = joinType == Inner || joinType == RightOuter,
+      preservesUnmatchedRows = joinType == RightOuter || joinType == FullOuter)
     val output = outputSchema(projects)
-    val query = new SparkMaterializedInnerJoin(
+    val query = new SparkMaterializedJoin(
       spark,
       plan,
       Seq((left, leftKey, lhs), (right, rightKey, rhs)),
@@ -392,7 +411,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     case alias: SubqueryAlias =>
       val (child, name) = qualifySource(alias.child, catalog, namespace)
       (alias.copy(child = child), name)
-    case join: Join if join.joinType == Inner =>
+    case join: Join if JoinTypes.contains(join.joinType) =>
       val (left, leftNames) = qualifySource(join.left, catalog, namespace)
       val (right, rightNames) = qualifySource(join.right, catalog, namespace)
       (join.copy(left = left, right = right), leftNames ++ rightNames)

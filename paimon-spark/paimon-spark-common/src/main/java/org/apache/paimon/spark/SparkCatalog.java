@@ -901,6 +901,10 @@ public class SparkCatalog extends SparkBaseCatalog
         if (PRIMARY_KEY_IDENTIFIER.equals(alterKey)) {
             throw new UnsupportedOperationException("Alter primary key is not supported");
         }
+        if (MATERIALIZED_TABLE_DEFINITION_QUERY.key().equals(alterKey)) {
+            throw new UnsupportedOperationException(
+                    "Recreate the materialized view to change its query definition.");
+        }
     }
 
     @Override

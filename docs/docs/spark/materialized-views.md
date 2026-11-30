@@ -28,7 +28,7 @@ a frequently queried projection, such as values extracted from a VARIANT column.
 
 Use Spark 4.1 with a [Paimon catalog](./catalogs) and the Paimon Spark SQL extensions.
 The query can select columns and deterministic Spark built-in expressions from one
-[Data Evolution table](../multimodal-table/data-evolution) or from an equality `INNER JOIN`
+[Data Evolution table](../multimodal-table/data-evolution) or from an equality join
 of two Data Evolution tables. Both forms support an optional `WHERE` clause.
 Use the current branch head of each source. Unqualified source names resolve in the view's
 database. Qualify a source name when it is in another database or catalog.
@@ -95,30 +95,38 @@ is unavailable, or filtered changes exceed the in-memory budget.
 
 Run refreshes for a given view one at a time and use the same SQL session settings, such as
 the session time zone, for creation and refresh. Use `DROP TABLE` to remove the
-materialization.
+materialization. Recreate the view to change its query definition.
 
 ## Join two Data Evolution tables
 
-The join uses one equality between physical columns of the same type. Supported key types
-include integral types, booleans, dates, decimals, and strings with binary collation.
-The SELECT can omit the join key, and the result can contain duplicate rows.
+Supported join types are `INNER`, `LEFT OUTER`, `RIGHT OUTER`, `FULL OUTER`,
+`LEFT SEMI`, and `LEFT ANTI`. Use one `=` predicate between physical columns of the
+same type. Supported key types include integral types, booleans, dates, decimals, and
+strings with binary collation. The SELECT can omit the join key, and the result can
+contain duplicate rows.
 
 With Data Evolution tables named `events` and `annotations`, create and refresh a view as follows.
 
 ```sql
 CREATE MATERIALIZED VIEW paimon.default.annotated_events AS
 SELECT e.id, a.label
-FROM events AS e INNER JOIN annotations AS a ON e.id = a.event_id
+FROM events AS e LEFT OUTER JOIN annotations AS a ON e.id = a.event_id
 WHERE e.enabled;
 
 REFRESH MATERIALIZED VIEW paimon.default.annotated_events;
 ```
 
 Paimon reads join keys from affected row-ID ranges in the previous and current snapshots of
-both sources. Eligible single-source predicates prune files when collecting keys and
-evaluating the old and new joins. Paimon also prunes files using affected keys when
-the file comparison matches Spark semantics. Spark applies the exact WHERE and key
-conditions to the selected rows. Paimon then applies the change in multiplicity of each result row.
+both sources and evaluates the old and new join results for those keys. For outer joins
+and left anti joins, Paimon reads unmatched NULL-key rows within the affected row-ID ranges
+of each input that contributes unmatched rows. A source without a snapshot is treated as empty.
+After a saved empty position, the source's current live rows contribute affected keys when its
+first snapshot becomes available.
+
+Eligible single-source WHERE predicates prune inputs whose columns retain their values in
+the join output. Paimon also prunes files by affected keys when file comparisons match Spark
+semantics. Spark evaluates the exact WHERE on the join results, including null-extended rows.
+Paimon applies the change in multiplicity of each projected row.
 Both source positions are committed with the refreshed data in one target snapshot.
 Paimon rebuilds the view when the source history or schema requires it, or when the
 affected keys or projected changes exceed the incremental budget. The budget for collecting

@@ -60,7 +60,7 @@ import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTabl
 import static org.apache.paimon.utils.ExceptionUtils.findThrowable;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
-/** Plans a two-source equi-inner-join refresh and commits its projected-row changes. */
+/** Plans a two-source equi-join refresh and commits its projected-row changes. */
 @Experimental
 public final class DataEvolutionMaterializedJoinRefresh {
 
@@ -88,7 +88,7 @@ public final class DataEvolutionMaterializedJoinRefresh {
         RefreshState previous = base == null ? null : base.refreshState();
         checkArgument(
                 !sameSource(left.table, right.table),
-                "A materialized INNER JOIN requires two distinct sources.");
+                "A materialized JOIN requires two distinct sources.");
         String leftId = MaterializedSource.sourceIdentity(left.table);
         String rightId = MaterializedSource.sourceIdentity(right.table);
         if (leftId.equals(rightId)) {
@@ -113,9 +113,14 @@ public final class DataEvolutionMaterializedJoinRefresh {
                 return;
             }
         }
+        boolean hasLeftSnapshot = after.get(0) != null;
+        boolean hasRightSnapshot = after.get(1) != null;
+        boolean canProduceRows =
+                (hasLeftSnapshot && (hasRightSnapshot || left.preservesUnmatchedRows))
+                        || (hasRightSnapshot && right.preservesUnmatchedRows);
         try (TableCommitImpl commit = newCommit(target, user, true)) {
             List<CommitMessage> messages =
-                    after.contains(null) ? Collections.emptyList() : query.write(target, after);
+                    canProduceRows ? query.write(target, after) : Collections.emptyList();
             publish(commit, messages, state, user);
         }
     }
@@ -145,14 +150,25 @@ public final class DataEvolutionMaterializedJoinRefresh {
             throws Exception {
         try {
             Set<BinaryRow> keys = new HashSet<>();
-            if (!collectKeys(leftHead, left, keys) || !collectKeys(rightHead, right, keys)) {
+            Optional<List<Range>> leftNullKeyRanges = collectKeys(leftHead, left, keys);
+            if (!leftNullKeyRanges.isPresent()) {
+                return Optional.empty();
+            }
+            Optional<List<Range>> rightNullKeyRanges = collectKeys(rightHead, right, keys);
+            if (!rightNullKeyRanges.isPresent()) {
                 return Optional.empty();
             }
             if (keys.isEmpty()) {
                 return Optional.of(Collections.emptyMap());
             }
             List<FileStoreTable> before = Arrays.asList(leftHead.before(), rightHead.before());
-            return query.delta(target.rowType(), before, after, keys);
+            return query.delta(
+                    target.rowType(),
+                    before,
+                    after,
+                    keys,
+                    leftNullKeyRanges.get(),
+                    rightNullKeyRanges.get());
         } catch (Exception e) {
             if (findThrowable(e, FileNotFoundException.class).isPresent()) {
                 return Optional.empty();
@@ -161,19 +177,35 @@ public final class DataEvolutionMaterializedJoinRefresh {
         }
     }
 
-    private static boolean collectKeys(
+    /**
+     * Collects affected keys and returns the ranges for this input's unmatched NULL keys. An absent
+     * result requests a full refresh.
+     */
+    private static Optional<List<Range>> collectKeys(
             MaterializedSource source, Source definition, Set<BinaryRow> keys) throws Exception {
         Optional<List<Range>> changes = source.changes();
-        if (!changes.isPresent()) {
-            return false;
+        List<Range> ranges;
+        if (changes.isPresent()) {
+            ranges = changes.get();
+        } else {
+            // All live rows at the current head are new to a previously empty input.
+            Long nextRowId = source.head == null ? null : source.head.nextRowId();
+            if (!source.previouslyEmpty || nextRowId == null) {
+                return Optional.empty();
+            }
+            ranges =
+                    nextRowId == 0
+                            ? Collections.emptyList()
+                            : Collections.singletonList(new Range(0, nextRowId - 1));
         }
-        if (changes.get().isEmpty()) {
-            return true;
+        if (ranges.isEmpty()) {
+            return Optional.of(Collections.emptyList());
         }
         RowType keyType = source.inputType.project(definition.key);
         InternalRowSerializer serializer = new InternalRowSerializer(keyType);
-        RowRangeIndex changedRows = RowRangeIndex.create(changes.get());
+        RowRangeIndex changedRows = RowRangeIndex.create(ranges);
         long keyBytes = keys.stream().mapToLong(BinaryRow::getSizeInBytes).sum();
+        boolean nullKeyChanged = false;
         for (FileStoreTable table : Arrays.asList(source.before(), source.after())) {
             if (table == null) {
                 continue;
@@ -190,7 +222,10 @@ public final class DataEvolutionMaterializedJoinRefresh {
                 while (rows.hasNext()) {
                     InternalRow row = rows.next();
                     if (row.isNullAt(0)) {
-                        continue;
+                        if (!definition.preservesUnmatchedRows) {
+                            continue;
+                        }
+                        nullKeyChanged = true;
                     }
                     BinaryRow value = serializer.toBinaryRow(row);
                     if (keys.contains(value)) {
@@ -198,13 +233,13 @@ public final class DataEvolutionMaterializedJoinRefresh {
                     }
                     keyBytes += value.getSizeInBytes();
                     if (keys.size() == MAX_JOIN_KEYS || keyBytes > MAX_JOIN_KEY_BYTES) {
-                        return false;
+                        return Optional.empty();
                     }
                     keys.add(value.copy());
                 }
             }
         }
-        return true;
+        return Optional.of(nullKeyChanged ? ranges : Collections.emptyList());
     }
 
     /** A source with the columns needed by the query and a necessary predicate for pruning. */
@@ -213,28 +248,46 @@ public final class DataEvolutionMaterializedJoinRefresh {
         private final List<String> columns;
         private final String key;
         @Nullable private final Predicate scanPredicate;
+        private final boolean preservesUnmatchedRows;
 
         public Source(
                 FileStoreTable table,
                 List<String> columns,
                 String key,
                 @Nullable Predicate scanPredicate) {
+            this(table, columns, key, scanPredicate, false);
+        }
+
+        public Source(
+                FileStoreTable table,
+                List<String> columns,
+                String key,
+                @Nullable Predicate scanPredicate,
+                boolean preservesUnmatchedRows) {
             checkArgument(columns.contains(key), "Expected the join key in the input columns.");
             this.table = table;
             this.columns = new ArrayList<>(columns);
             this.key = key;
             this.scanPredicate = scanPredicate;
+            this.preservesUnmatchedRows = preservesUnmatchedRows;
         }
 
         @Nullable
         public Predicate scanPredicate() {
             return scanPredicate;
         }
+
+        public boolean preservesUnmatchedRows() {
+            return preservesUnmatchedRows;
+        }
     }
 
     /** Evaluates a bound query at pinned snapshots in left-to-right source order. */
     public interface JoinQuery {
-        /** Stage the complete result in the target, using a write-only writer. */
+        /**
+         * Stage the complete result in the target, using a write-only writer. A null input denotes
+         * a source without a snapshot and is evaluated as an empty relation.
+         */
         List<CommitMessage> write(FileStoreTable target, List<FileStoreTable> inputs)
                 throws Exception;
 
@@ -248,5 +301,21 @@ public final class DataEvolutionMaterializedJoinRefresh {
                 List<FileStoreTable> after,
                 Set<BinaryRow> keys)
                 throws Exception;
+
+        /**
+         * Evaluates the key union at both snapshots. A NULL key in the union is scoped to the given
+         * row ranges on each input. An empty list skips that input's NULL scan, and a null list
+         * allows all of its NULL keys.
+         */
+        default Optional<Map<BinaryRow, Long>> delta(
+                RowType outputType,
+                List<FileStoreTable> before,
+                List<FileStoreTable> after,
+                Set<BinaryRow> keys,
+                @Nullable List<Range> leftNullKeyRanges,
+                @Nullable List<Range> rightNullKeyRanges)
+                throws Exception {
+            return delta(outputType, before, after, keys);
+        }
     }
 }

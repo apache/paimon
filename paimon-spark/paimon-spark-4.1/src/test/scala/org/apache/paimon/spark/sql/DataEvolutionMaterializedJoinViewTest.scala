@@ -18,7 +18,7 @@
 
 package org.apache.paimon.spark.sql
 
-import org.apache.paimon.Snapshot
+import org.apache.paimon.{CoreOptions, Snapshot}
 import org.apache.paimon.catalog.Identifier
 import org.apache.paimon.fs.Path
 import org.apache.paimon.predicate.PredicateBuilder
@@ -43,6 +43,305 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
 
   override protected def sparkConf: SparkConf =
     super.sparkConf.set("spark.driver.maxResultSize", "512k")
+
+  Seq(
+    ("LEFT OUTER", "events", "annotations", "e", "a"),
+    ("RIGHT OUTER", "annotations", "events", "a", "e")).foreach {
+    case (join, preserved, peer, primary, secondary) =>
+      test(s"refresh a $join join with an empty peer and changes to unmatched rows") {
+        withTable("events", "annotations", "pose_mv") {
+          createSources("INT")
+          sql(s"INSERT INTO $preserved VALUES (1, 7, 10), (2, NULL, 20), (3, 9, 30)")
+          val query = s"SELECT $primary.id AS id, $primary.value AS value, " +
+            s"$secondary.id AS peer_id FROM events e $join JOIN annotations a ON e.k = a.k"
+          val initial = createAndCheck(query)
+          checkAnswer(
+            sql("SELECT * FROM pose_mv"),
+            Seq(Row(1, 10, null), Row(2, 20, null), Row(3, 30, null)))
+
+          val stable = rowIds("id").find(_._1 == 3).get
+
+          sql(s"INSERT INTO $peer VALUES (11, 20, 1), (12, 7, 2), (13, NULL, 3)")
+          val matched = refreshAndCheck(query)
+          assert(matched.nextRowId() == initial.nextRowId().longValue() + 1L)
+          assert(rowIds("id").contains(stable))
+          checkAnswer(
+            sql("SELECT * FROM pose_mv"),
+            Seq(Row(1, 10, 12), Row(2, 20, null), Row(3, 30, null)))
+
+          sql(s"UPDATE $preserved SET value = 21 WHERE id = 2")
+          val updatedNull = refreshAndCheck(query)
+          assert(updatedNull.nextRowId() == matched.nextRowId().longValue() + 1L)
+          val beforeNullPeerDelete = rowIds("id").toMap
+          sql(s"DELETE FROM $peer WHERE id = 13")
+          val nullPeerDeleted = refreshAndCheck(query)
+          assert(nullPeerDeleted.nextRowId() == updatedNull.nextRowId())
+          assert(rowIds("id").toMap == beforeNullPeerDelete)
+
+          val beforeDelete = table(peer).latestSnapshot().get()
+          sql(s"DELETE FROM $peer WHERE id = 12")
+          assert(table(peer).latestSnapshot().get().indexManifest() != beforeDelete.indexManifest())
+          val unmatched = refreshAndCheck(query)
+          assert(unmatched.nextRowId() == nullPeerDeleted.nextRowId().longValue() + 1L)
+          checkAnswer(
+            sql("SELECT * FROM pose_mv"),
+            Seq(Row(1, 10, null), Row(2, 21, null), Row(3, 30, null)))
+          assert(rowIds("id").contains(stable))
+        }
+      }
+  }
+
+  test("refresh FULL OUTER NULL keys without reading an unaffected NULL group") {
+    withTable("events", "annotations", "pose_mv") {
+      createSources("INT")
+      sql("INSERT INTO events VALUES (1, NULL, 10)")
+      sql("INSERT INTO events VALUES (3, NULL, 30)")
+      sql("INSERT INTO events VALUES (2, 7, 20)")
+      sql("INSERT INTO annotations VALUES (11, NULL, 1)")
+      sql("INSERT INTO annotations VALUES (13, NULL, 3)")
+      sql("INSERT INTO annotations VALUES (12, 7, 2)")
+      val query =
+        """SELECT e.id AS event_id, a.id AS annotation_id, coalesce(e.value, a.value) AS value
+          |FROM events e FULL OUTER JOIN annotations a ON e.k = a.k""".stripMargin
+
+      def fileAtRowId(input: FileStoreTable, rowId: Long): String = input
+        .store()
+        .newScan()
+        .withRowRanges(Collections.singletonList(new Range(rowId, rowId)))
+        .plan()
+        .files()
+        .get(0)
+        .file()
+        .fileName()
+
+      val events = table("events")
+      val annotations = table("annotations")
+      val leftNullFile = fileAtRowId(events, 0L)
+      val stableLeftNullFile = fileAtRowId(events, 1L)
+      val rightNullFile = fileAtRowId(annotations, 0L)
+      val stableRightNullFile = fileAtRowId(annotations, 1L)
+      val initial = createAndCheck(query)
+      val originalRightId = rowIds("annotation_id").find(_._1 == 11).get
+
+      sql("UPDATE events SET value = 11 WHERE id = 1")
+      withUnavailableFile(annotations, rightNullFile) {
+        withUnavailableFile(events, stableLeftNullFile) {
+          sql("REFRESH MATERIALIZED VIEW pose_mv")
+        }
+      }
+      val refreshed = checkResultAndProgress(query)
+      assert(refreshed.id() == initial.id() + 1L)
+      assert(refreshed.nextRowId() == initial.nextRowId().longValue() + 1L)
+      assert(rowIds("annotation_id").contains(originalRightId))
+      val originalLeftId = rowIds("event_id").find(_._1 == 1).get
+
+      sql("UPDATE annotations SET k = NULL WHERE id = 12")
+      withUnavailableFile(events, leftNullFile) {
+        withUnavailableFile(annotations, stableRightNullFile) {
+          sql("REFRESH MATERIALIZED VIEW pose_mv")
+        }
+      }
+      val moved = checkResultAndProgress(query)
+      assert(moved.id() == refreshed.id() + 1L)
+      assert(moved.nextRowId() == refreshed.nextRowId().longValue() + 2L)
+      assert(rowIds("event_id").contains(originalLeftId))
+      assert(rowIds("annotation_id").contains(originalRightId))
+    }
+  }
+
+  test("refresh a FULL OUTER join through first matches and moves to NULL on both inputs") {
+    withTable("events", "annotations", "pose_mv") {
+      createSources("INT")
+      sql("INSERT INTO events VALUES (1, 7, 10), (2, NULL, 20), (3, 9, 30)")
+      sql("INSERT INTO annotations VALUES (11, 8, 1), (12, NULL, 2), (13, 9, 3)")
+      val query =
+        """SELECT e.id AS event_id, a.id AS annotation_id
+          |FROM events e FULL OUTER JOIN annotations a ON e.k = a.k""".stripMargin
+      val initial = createAndCheck(query)
+      val stable = rowIds("event_id").find(_._1 == 3).get
+      checkAnswer(
+        sql("SELECT * FROM pose_mv"),
+        Seq(Row(1, null), Row(2, null), Row(null, 11), Row(null, 12), Row(3, 13)))
+
+      sql("INSERT INTO events VALUES (4, 8, 40)")
+      sql("INSERT INTO annotations VALUES (14, 7, 4)")
+      val paired = refreshAndCheck(query)
+      assert(paired.nextRowId() == initial.nextRowId().longValue() + 2L)
+      checkAnswer(
+        sql("SELECT * FROM pose_mv"),
+        Seq(Row(1, 14), Row(4, 11), Row(2, null), Row(null, 12), Row(3, 13)))
+
+      sql("UPDATE events SET k = NULL WHERE id = 4")
+      sql("UPDATE annotations SET k = NULL WHERE id = 14")
+      val unpaired = refreshAndCheck(query)
+      assert(unpaired.nextRowId() == paired.nextRowId().longValue() + 4L)
+      checkAnswer(
+        sql("SELECT * FROM pose_mv"),
+        Seq(
+          Row(1, null),
+          Row(2, null),
+          Row(4, null),
+          Row(null, 11),
+          Row(null, 12),
+          Row(null, 14),
+          Row(3, 13)))
+
+      sql("DELETE FROM events WHERE id = 2")
+      sql("DELETE FROM annotations WHERE id = 12")
+      val deleted = refreshAndCheck(query)
+      assert(deleted.nextRowId() == unpaired.nextRowId())
+      assert(rowIds("event_id").contains(stable))
+    }
+  }
+
+  Seq("LEFT OUTER", "FULL OUTER").foreach {
+    join =>
+      test(s"evaluate WHERE against the null-extended rows of a $join join") {
+        withTable("events", "annotations", "pose_mv") {
+          createSources("INT")
+          sql("INSERT INTO events VALUES (1, 7, 10), (2, 8, 20)")
+          sql("INSERT INTO annotations VALUES (11, 7, 1)")
+          val query =
+            s"""SELECT e.id FROM events e $join JOIN annotations a ON e.k = a.k
+               |WHERE a.value IS NULL""".stripMargin
+          val initial = createAndCheck(query)
+          checkAnswer(sql("SELECT * FROM pose_mv"), Row(2))
+          val stable = rowIds("id").head
+
+          sql("UPDATE annotations SET value = NULL WHERE id = 11")
+          val included = refreshAndCheck(query)
+          assert(included.nextRowId() == initial.nextRowId().longValue() + 1L)
+          checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1), Row(2)))
+          sql("UPDATE annotations SET value = 1 WHERE id = 11")
+          val excluded = refreshAndCheck(query)
+          assert(excluded.nextRowId() == included.nextRowId())
+          assert(rowIds("id") == Seq(stable))
+        }
+      }
+  }
+
+  test("preserve duplicate projected FULL OUTER results without the join key") {
+    withTable("events", "annotations", "pose_mv") {
+      createSources("INT")
+      sql("INSERT INTO events VALUES (1, 7, 10), (2, 8, 10), (3, 80, 999), (4, NULL, 5)")
+      sql("INSERT INTO annotations VALUES (12, 9, 20), (13, 80, 800), (14, NULL, 5)")
+      val query = """SELECT coalesce(e.value, a.value) AS value
+                    |FROM events e FULL OUTER JOIN annotations a ON e.k = a.k""".stripMargin
+      val initial = createAndCheck(query)
+      val initialIds = rowIds("value").toSet
+
+      sql("INSERT INTO annotations VALUES (11, 7, 100)")
+      val matched = refreshAndCheck(query)
+      assert(matched.nextRowId() == initial.nextRowId())
+      assert(rowIds("value").toSet == initialIds)
+
+      sql("DELETE FROM events WHERE id = 1")
+      val unmatched = refreshAndCheck(query)
+      assert(unmatched.nextRowId() == matched.nextRowId().longValue() + 1L)
+      checkAnswer(
+        sql("SELECT * FROM pose_mv"),
+        Seq(Row(5), Row(5), Row(10), Row(20), Row(100), Row(999)))
+
+      val beforeMove = rowIds("value").toSet
+      sql("UPDATE annotations SET k = NULL WHERE id = 12")
+      assert(refreshAndCheck(query).nextRowId() == unmatched.nextRowId())
+      assert(rowIds("value").toSet == beforeMove)
+    }
+  }
+
+  Seq("LEFT SEMI", "LEFT ANTI").foreach {
+    join =>
+      test(s"refresh a $join join when peer membership changes") {
+        withTable("events", "annotations", "pose_mv") {
+          createSources("INT")
+          sql("INSERT INTO events VALUES (1, 7, 10), (2, 8, 20), (3, NULL, 30), (4, 9, 40)")
+          sql("INSERT INTO annotations VALUES (11, 7, 1), (12, 7, 2), (13, NULL, 3), (14, 9, 4)")
+          val semi = join == "LEFT SEMI"
+          val query =
+            s"SELECT e.id, e.value FROM events e $join JOIN annotations a ON e.k = a.k"
+          val initial = createAndCheck(query)
+          val initialIds = rowIds("id").toMap
+          checkAnswer(
+            sql("SELECT * FROM pose_mv"),
+            if (semi) Seq(Row(1, 10), Row(4, 40)) else Seq(Row(2, 20), Row(3, 30)))
+
+          sql("DELETE FROM annotations WHERE id = 11")
+          val duplicate = refreshAndCheck(query)
+          assert(duplicate.nextRowId() == initial.nextRowId())
+          assert(rowIds("id").toMap == initialIds)
+
+          sql("DELETE FROM annotations WHERE id = 12")
+          val last = refreshAndCheck(query)
+          assert(last.nextRowId() == duplicate.nextRowId().longValue() + (if (semi) 0L else 1L))
+          sql("INSERT INTO annotations VALUES (15, 7, 5)")
+          val first = refreshAndCheck(query)
+          assert(first.nextRowId() == last.nextRowId().longValue() + (if (semi) 1L else 0L))
+
+          sql("UPDATE annotations SET k = 8 WHERE id = 15")
+          val moved = refreshAndCheck(query)
+          assert(moved.nextRowId() == first.nextRowId().longValue() + 1L)
+          val stableId = if (semi) 4 else 3
+          assert(rowIds("id").toMap.apply(stableId) == initialIds(stableId))
+
+          sql("UPDATE events SET value = 31 WHERE id = 3")
+          val updated = refreshAndCheck(query)
+          assert(updated.nextRowId() == moved.nextRowId().longValue() + (if (semi) 0L else 1L))
+          checkAnswer(
+            sql("SELECT * FROM pose_mv"),
+            if (semi) Seq(Row(2, 20), Row(4, 40)) else Seq(Row(1, 10), Row(3, 31)))
+        }
+      }
+  }
+
+  test("require one ordinary equality for an outer or existence join") {
+    withTable("events", "annotations", "pose_mv") {
+      createSources("INT")
+      val joins = Seq(
+        "LEFT OUTER JOIN annotations a ON e.k <=> a.k",
+        "FULL OUTER JOIN annotations a ON e.k = a.k AND e.id = a.id",
+        "LEFT ANTI JOIN annotations a ON e.k < a.k"
+      )
+      joins.foreach {
+        join =>
+          val failure = intercept[IllegalArgumentException] {
+            sql(s"CREATE MATERIALIZED VIEW pose_mv AS SELECT e.id FROM events e $join")
+          }
+          assert(failure.getMessage.contains("an equality JOIN of two Paimon tables"))
+          assert(!spark.catalog.tableExists("pose_mv"))
+      }
+    }
+  }
+
+  test("require recreating the materialized view to change its join") {
+    withTable("events", "annotations", "pose_mv") {
+      createSources("INT")
+      sql("INSERT INTO events VALUES (1, 7, 10), (2, 8, 20)")
+      sql("INSERT INTO annotations VALUES (11, 7, 1)")
+      val query = "SELECT e.id FROM events e INNER JOIN annotations a ON e.k = a.k"
+      val initial = createAndCheck(query)
+      val outer = "SELECT e.id FROM events e LEFT OUTER JOIN annotations a ON e.k = a.k"
+      val property = CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY.key()
+      Seq(s"SET TBLPROPERTIES ('$property' = '$outer')", s"UNSET TBLPROPERTIES ('$property')")
+        .foreach {
+          change =>
+            val failure = intercept[Exception] {
+              sql(s"ALTER TABLE pose_mv $change")
+            }
+            assert(
+              Iterator
+                .iterate[Throwable](failure)(_.getCause)
+                .takeWhile(_ != null)
+                .exists(
+                  error =>
+                    Option(error.getMessage).exists(
+                      _.contains("Recreate the materialized view to change its query definition"))))
+        }
+
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(1))
+      assert(checkProgress() == initial)
+    }
+  }
 
   test("refresh an inner join after both sides change, a key moves and a DV removes matches") {
     withTable("events", "annotations", "pose_mv") {
@@ -571,10 +870,10 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
     }.toMap
     val state = snapshot.refreshState()
     assert(state.sourceSnapshots().asScala.toMap == sources.map {
-      case (key, value) => key -> Long.box(value.id())
+      case (key, value) => key -> Long.box(Option(value).map(_.id()).getOrElse(0L))
     })
-    assert(state.sourceSnapshotUuids().asScala.toMap == sources.map {
-      case (key, value) => key -> value.uuid()
+    assert(state.sourceSnapshotUuids().asScala.toMap == sources.collect {
+      case (key, value) if value != null => key -> value.uuid()
     })
     assert(state.sourceSchemaVersions().asScala.keySet == sources.keySet)
     snapshot
@@ -588,7 +887,7 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
     val readType = rowTypeWithRowId(target.rowType()).project(Seq(field, ROW_ID.name()).asJava)
     val reader = target.newReadBuilder().withReadType(readType)
     val rows = new RecordReaderIterator(reader.newRead().createReader(reader.newScan().plan()))
-    try rows.asScala.map(row => row.getInt(0) -> row.getLong(1)).toList
+    try rows.asScala.filterNot(_.isNullAt(0)).map(row => row.getInt(0) -> row.getLong(1)).toList
     finally rows.close()
   }
 
