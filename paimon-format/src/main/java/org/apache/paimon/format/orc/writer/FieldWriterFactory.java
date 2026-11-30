@@ -210,10 +210,9 @@ public class FieldWriterFactory implements DataTypeVisitor<FieldWriter> {
             org.apache.paimon.data.Timestamp timestamp =
                     getters.getTimestamp(columnId, timestampType.getPrecision());
             TimestampColumnVector vector = (TimestampColumnVector) column;
-            // Store the proleptic wall clock. The writer is opened with useUTCTimestamp, so ORC
-            // keeps these millis instead of shifting them by the JVM zone or the Julian cutover.
-            vector.setIsUTC(true);
-            vector.set(rowId, OrcTimestampUtil.toSqlTimestamp(timestamp));
+            // Floor the second into vec.time. ORC divides that field by 1000 toward zero, which
+            // turns the last fractional second before the epoch into the following second.
+            OrcTimestampUtil.writeWallClock(vector, rowId, timestamp);
             // Timestamp consists of milliseconds (long - 8 bytes) and nanos (int - 4 bytes)
             return 12;
         };

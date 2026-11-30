@@ -559,6 +559,13 @@ public class OrcReaderFactory implements FormatReaderFactory {
         readerOptions.filesystem(new HadoopReadOnlyFileSystem(fileIO));
 
         return new ReaderImpl(hPath, readerOptions) {
+            {
+                // Use the file's own calendar. New files are proleptic and already store proleptic
+                // millis; converting them again shifts dates before 1582. Older files are hybrid,
+                // and converting those would change values that were stored shifted.
+                this.options.convertToProlepticGregorian(writerUsedProlepticGregorian());
+            }
+
             @Override
             public RecordReader rows(Options options) throws IOException {
                 return new RecordReaderImpl(this, options, selection);

@@ -93,6 +93,7 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
             List<TypeDescription> columnTypes = schema.getChildren();
 
             SimpleColStatsCollector[] collectors = SimpleColStatsCollector.create(statsCollectors);
+            boolean prolepticWallClock = reader.writerUsedProlepticGregorian();
 
             return Pair.of(
                     IntStream.range(0, rowType.getFieldCount())
@@ -109,7 +110,8 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
                                                     field,
                                                     columnStatistics[colId],
                                                     rowCount,
-                                                    collectors[i]);
+                                                    collectors[i],
+                                                    prolepticWallClock);
                                         }
                                     })
                             .toArray(SimpleColStats[]::new),
@@ -121,7 +123,8 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
             DataField field,
             ColumnStatistics stats,
             long rowCount,
-            SimpleColStatsCollector collector) {
+            SimpleColStatsCollector collector,
+            boolean prolepticWallClock) {
         long nullCount = rowCount - stats.getNumberOfValues();
         if (nullCount == rowCount) {
             // all nulls
@@ -137,7 +140,7 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
 
         SimpleColStats fieldStats;
         try {
-            fieldStats = toFieldStats(field, stats, nullCount);
+            fieldStats = toFieldStats(field, stats, nullCount, prolepticWallClock);
         } catch (Exception e) {
             LOG.warn("Failed to extract field stats for field {}", field, e);
             fieldStats = new SimpleColStats(null, null, nullCount);
@@ -146,7 +149,8 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
         return collector.convert(fieldStats);
     }
 
-    private SimpleColStats toFieldStats(DataField field, ColumnStatistics stats, long nullCount) {
+    private SimpleColStats toFieldStats(
+            DataField field, ColumnStatistics stats, long nullCount, boolean prolepticWallClock) {
         switch (field.type().getTypeRoot()) {
             case CHAR:
             case VARCHAR:
@@ -227,8 +231,8 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
                 assertStatsClass(field, stats, TimestampColumnStatistics.class);
                 TimestampColumnStatistics timestampStats = (TimestampColumnStatistics) stats;
                 return new SimpleColStats(
-                        wallClockTimestamp(timestampStats.getMinimumUTC()),
-                        wallClockTimestamp(timestampStats.getMaximumUTC()),
+                        wallClockTimestamp(timestampStats.getMinimumUTC(), prolepticWallClock),
+                        wallClockTimestamp(timestampStats.getMaximumUTC(), prolepticWallClock),
                         nullCount);
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
                 assertStatsClass(field, stats, TimestampColumnStatistics.class);
@@ -252,11 +256,17 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
      * {@link OrcTimestampUtil}). {@link java.sql.Timestamp#toLocalDateTime()} would interpret those
      * millis in the JVM zone.
      */
-    private static Timestamp wallClockTimestamp(java.sql.Timestamp timestamp) {
+    private static Timestamp wallClockTimestamp(
+            java.sql.Timestamp timestamp, boolean prolepticWallClock) {
         if (timestamp == null) {
             return null;
         }
-        return OrcTimestampUtil.fromEpochMillis(timestamp.getTime(), timestamp.getNanos());
+        long time = timestamp.getTime();
+        int nanos = timestamp.getNanos();
+        if (prolepticWallClock) {
+            time = OrcTimestampUtil.restoreWallClockMillis(time, nanos);
+        }
+        return OrcTimestampUtil.fromEpochMillis(time, nanos);
     }
 
     /**
