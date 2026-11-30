@@ -52,7 +52,9 @@ public class RowDataChannelComputer implements ChannelComputer<InternalRow> {
     public void setup(int numChannels) {
         this.numChannels = numChannels;
         this.extractor =
-                suppliedExtractor == null ? new FixedBucketRowKeyExtractor(schema) : suppliedExtractor;
+                suppliedExtractor == null
+                        ? new FixedBucketRowKeyExtractor(schema)
+                        : suppliedExtractor;
     }
 
     @Override
