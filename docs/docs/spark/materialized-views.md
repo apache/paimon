@@ -43,10 +43,11 @@ The statement creates an unpartitioned ROW Data Evolution backing table with
 `type=materialized-table` and deletion vectors, then populates it synchronously.
 In Spark, the view exposes the columns of the `SELECT`.
 Paimon stores the query in the backing table's `materialized-table.definition-query`
-property and maintains the reserved `source_row_id` column internally.
+property. Backing files preserve source row IDs through their `firstRowId` and row count.
+Deletion vectors hide positions where the source row is deleted or the query filter excludes it.
 
-A Flink connector with Spark materialized view support reads the physical backing schema,
-including `source_row_id`. Use Spark SQL to create and refresh the view.
+A Flink connector with Spark materialized view support reads the backing table. Use Spark SQL
+to create and refresh the view.
 
 ```sql
 CREATE TABLE paimon.default.events (
@@ -83,9 +84,10 @@ REFRESH MATERIALIZED VIEW paimon.default.pose_mv;
 SELECT * FROM paimon.default.pose_mv ORDER BY id;
 ```
 
-The refresh pins the latest source snapshot, evaluates changed rows on the Spark driver,
-and commits the new source progress with the refreshed data. It handles partial-column
-updates and deletion-vector changes. An unchanged source keeps the current target snapshot.
+The refresh pins the latest source snapshot, rebuilds the affected target row-ID ranges on the
+Spark driver, and commits the new source progress with the refreshed data. It handles
+partial-column updates and deletion-vector changes. An unchanged source keeps the current
+target snapshot.
 Paimon can rebuild the view if the source read schema changes or the required source snapshot
 history is unavailable.
 
