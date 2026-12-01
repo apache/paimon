@@ -67,6 +67,7 @@ import org.apache.paimon.operation.commit.RowIdConflictChecker;
 import org.apache.paimon.operation.commit.RowTrackingCommitUtils.RowTrackingAssigned;
 import org.apache.paimon.operation.commit.SnapshotConflictChecker;
 import org.apache.paimon.operation.commit.SnapshotConflictChecker.BucketCompactionConflictException;
+import org.apache.paimon.operation.commit.SnapshotConflictChecker.StrictModeHistoryExpiredException;
 import org.apache.paimon.operation.commit.SuccessCommitResult;
 import org.apache.paimon.operation.metrics.CommitMetrics;
 import org.apache.paimon.operation.metrics.CommitStats;
@@ -1674,7 +1675,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                             changes,
                             rebasedReassignments,
                             compactionBaselines);
-        } catch (BucketCompactionConflictException e) {
+        } catch (BucketCompactionConflictException | StrictModeHistoryExpiredException e) {
             if (committingCompactRecovery) {
                 throw new StaleCompactRecoveryException(e);
             }

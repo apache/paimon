@@ -33,6 +33,7 @@ import org.apache.paimon.utils.SnapshotManager;
 
 import javax.annotation.Nullable;
 
+import java.io.FileNotFoundException;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -147,12 +148,25 @@ public class SnapshotConflictChecker {
             List<BinaryRow> newChangedPartitions,
             Set<Long> rebasedReassignments) {
         Set<BinaryRow> newPartitions = new HashSet<>(newChangedPartitions);
+        boolean checkedEarliest = false;
         for (long id = lastSafeSnapshot + 1; id < newSnapshotId; id++) {
             if ((newCommitKind == CommitKind.COMPACT || newCommitKind == CommitKind.APPEND)
                     && rebasedReassignments.contains(id)) {
                 continue;
             }
-            Snapshot snapshot = snapshotManager.snapshot(id);
+            if (!checkedEarliest) {
+                checkedEarliest = true;
+                checkStrictModeSnapshotNotExpired(newSnapshotId, id, null);
+            }
+            Snapshot snapshot;
+            try {
+                snapshot = snapshotManager.snapshot(id);
+            } catch (RuntimeException e) {
+                if (e.getCause() instanceof FileNotFoundException) {
+                    checkStrictModeSnapshotNotExpired(newSnapshotId, id, e);
+                }
+                throw e;
+            }
             if (snapshot.commitUser().equals(commitUser)) {
                 continue;
             }
@@ -277,6 +291,27 @@ public class SnapshotConflictChecker {
                 || !withoutFileIndex(before.get(0)).equals(withoutFileIndex(after.get(0)));
     }
 
+    private void checkStrictModeSnapshotNotExpired(
+            long newSnapshotId, long snapshotId, @Nullable RuntimeException cause) {
+        Long earliest = snapshotManager.earliestSnapshotId();
+        if (earliest != null && snapshotId < earliest) {
+            // Snapshot expiration removed the history strict mode must check.
+            String message =
+                    String.format(
+                            "Cannot check strict mode when committing snapshot %d: snapshot %d "
+                                    + "after last safe snapshot %d has expired (earliest snapshot is %d). "
+                                    + "Giving up committing as %s is true.",
+                            newSnapshotId,
+                            snapshotId,
+                            lastSafeSnapshot,
+                            earliest,
+                            CoreOptions.COMMIT_STRICT_MODE_ENABLED.key());
+            throw cause == null
+                    ? new StrictModeHistoryExpiredException(message)
+                    : new StrictModeHistoryExpiredException(message, cause);
+        }
+    }
+
     /**
      * Another user's COMPACT or OVERWRITE changed a bucket after the compaction writer restored its
      * state, or the snapshots needed to check this have expired, so the compaction may have been
@@ -288,6 +323,23 @@ public class SnapshotConflictChecker {
 
         public BucketCompactionConflictException(String message) {
             super(message);
+        }
+    }
+
+    /**
+     * Snapshots after {@link CoreOptions#COMMIT_LAST_SAFE_SNAPSHOT} have expired, so strict mode
+     * can no longer check concurrent commits against the missing history.
+     */
+    public static class StrictModeHistoryExpiredException extends RuntimeException {
+
+        private static final long serialVersionUID = 1L;
+
+        public StrictModeHistoryExpiredException(String message) {
+            super(message);
+        }
+
+        public StrictModeHistoryExpiredException(String message, Throwable cause) {
+            super(message, cause);
         }
     }
 

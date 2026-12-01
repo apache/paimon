@@ -45,6 +45,7 @@ import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.mergetree.compact.DeduplicateMergeFunction;
 import org.apache.paimon.operation.commit.ConflictDetection;
+import org.apache.paimon.operation.commit.SnapshotConflictChecker.StrictModeHistoryExpiredException;
 import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReaderIterator;
@@ -1060,7 +1061,184 @@ public class FileStoreCommitRecoveryTest {
                 .containsExactlyInAnyOrder("1:10", "2:20", "4:40");
     }
 
+    @Test
+    public void testRecoverHalfCommittedIdentifierAfterStrictModeHistoryExpired() throws Exception {
+        FileStoreTable table =
+                createPrimaryKeyDvTable(LocalFileIO.create(), CoreOptions.FILE_FORMAT_PARQUET);
+        List<CommitMessage> pendingMessages = prepareHalfCommittedDvCompactionAtSnapshot3(table);
+
+        // Normal retention expires snapshots 1-3, leaving snapshot 4 (writer APPEND) as earliest.
+        table.newExpireSnapshots()
+                .config(
+                        ExpireConfig.builder()
+                                .snapshotRetainMax(1)
+                                .snapshotRetainMin(1)
+                                .snapshotTimeRetain(Duration.ZERO)
+                                .build())
+                .expire();
+        assertThat(table.snapshotManager().earliestSnapshotId()).isEqualTo(4L);
+
+        Map<String, String> strictOptions = new HashMap<>();
+        strictOptions.put(CoreOptions.COMMIT_STRICT_MODE_ENABLED.key(), "true");
+        strictOptions.put(CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(), "2");
+        FileStoreTable strictTable = table.copy(strictOptions);
+
+        // Two fresh committers both drop the optional compact phase instead of failing on the
+        // expired snapshot 3.
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try (TableCommitImpl freshCommit = strictTable.newCommit("writer")) {
+                assertThat(
+                                freshCommit.filterAndCommit(
+                                        Collections.singletonMap(2L, pendingMessages)))
+                        .isZero();
+            }
+            assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(4L);
+            assertThat(table.snapshotManager().latestSnapshot().commitKind())
+                    .isEqualTo(Snapshot.CommitKind.APPEND);
+        }
+
+        assertThat(readRowsAfterFullCompaction(table))
+                .containsExactlyInAnyOrder("1:10", "2:20", "4:40");
+    }
+
+    @Test
+    public void testOrdinaryCommitFailsWhenStrictModeHistoryExpired() throws Exception {
+        FileStoreTable table =
+                createPrimaryKeyDvTable(LocalFileIO.create(), CoreOptions.FILE_FORMAT_PARQUET);
+        List<CommitMessage> pendingMessages = prepareHalfCommittedDvCompactionAtSnapshot3(table);
+
+        table.newExpireSnapshots()
+                .config(
+                        ExpireConfig.builder()
+                                .snapshotRetainMax(1)
+                                .snapshotRetainMin(1)
+                                .snapshotTimeRetain(Duration.ZERO)
+                                .build())
+                .expire();
+        assertThat(table.snapshotManager().earliestSnapshotId()).isEqualTo(4L);
+
+        Map<String, String> strictOptions = new HashMap<>();
+        strictOptions.put(CoreOptions.COMMIT_STRICT_MODE_ENABLED.key(), "true");
+        strictOptions.put(CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(), "2");
+        FileStoreTable strictTable = table.copy(strictOptions);
+
+        // An ordinary (non-recovery) COMPACT commit still fails when strict-mode history expired.
+        try (TableCommitImpl commit = strictTable.newCommit("writer")) {
+            assertThatThrownBy(() -> commit.commit(3, singlePhase(pendingMessages, true)))
+                    .isInstanceOf(StrictModeHistoryExpiredException.class)
+                    .hasMessageContaining("snapshot 3")
+                    .hasMessageContaining("earliest snapshot is 4")
+                    .hasMessageContaining(CoreOptions.COMMIT_STRICT_MODE_ENABLED.key());
+        }
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(4L);
+
+        // An ordinary APPEND commit also fails when strict-mode history has expired.
+        List<CommitMessage> newAppend;
+        try (IOManager ioManager = new IOManagerImpl(tempDir.toString());
+                StreamTableWrite writer = table.newWrite("writer").withIOManager(ioManager)) {
+            writer.write(GenericRow.of(5, 50L));
+            newAppend = writer.prepareCommit(false, 4);
+        }
+        try (TableCommitImpl commit = strictTable.newCommit("writer")) {
+            assertThatThrownBy(() -> commit.commit(4, newAppend))
+                    .isInstanceOf(StrictModeHistoryExpiredException.class)
+                    .hasMessageContaining("snapshot 3")
+                    .hasMessageContaining("earliest snapshot is 4")
+                    .hasMessageContaining(CoreOptions.COMMIT_STRICT_MODE_ENABLED.key());
+        }
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(4L);
+    }
+
+    @Test
+    public void testRecoverHalfCommittedIdentifierPropagatesStrictModeSnapshotReadFailure()
+            throws Exception {
+        FileIO fileIO = spy(LocalFileIO.create());
+        FileStoreTable table = createPrimaryKeyDvTable(fileIO, CoreOptions.FILE_FORMAT_PARQUET);
+        List<CommitMessage> pendingMessages = prepareHalfCommittedDvCompactionAtSnapshot3(table);
+        assertThat(table.snapshotManager().earliestSnapshotId()).isEqualTo(1L);
+
+        Map<String, String> strictOptions = new HashMap<>();
+        strictOptions.put(CoreOptions.COMMIT_STRICT_MODE_ENABLED.key(), "true");
+        strictOptions.put(CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(), "2");
+        FileStoreTable strictTable = table.copy(strictOptions);
+
+        Path snapshot3Path = table.snapshotManager().snapshotPath(3L);
+        doThrow(new IOException("Snapshot read failed")).when(fileIO).newInputStream(snapshot3Path);
+        try (TableCommitImpl freshCommit = strictTable.newCommit("writer")) {
+            assertThatThrownBy(
+                            () ->
+                                    freshCommit.filterAndCommit(
+                                            Collections.singletonMap(2L, pendingMessages)))
+                    .isNotInstanceOf(StrictModeHistoryExpiredException.class)
+                    .hasRootCauseInstanceOf(IOException.class)
+                    .hasRootCauseMessage("Snapshot read failed");
+        }
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(4L);
+        assertThat(table.snapshotManager().latestSnapshot().commitKind())
+                .isEqualTo(Snapshot.CommitKind.APPEND);
+
+        // Once the transient read failure clears, recovery completes normally.
+        doCallRealMethod().when(fileIO).newInputStream(snapshot3Path);
+        try (TableCommitImpl freshCommit = strictTable.newCommit("writer")) {
+            assertThat(freshCommit.filterAndCommit(Collections.singletonMap(2L, pendingMessages)))
+                    .isEqualTo(1);
+        }
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(5L);
+        assertThat(table.snapshotManager().latestSnapshot().commitKind())
+                .isEqualTo(Snapshot.CommitKind.COMPACT);
+    }
+
+    private List<CommitMessage> prepareHalfCommittedDvCompactionAtSnapshot3(FileStoreTable table)
+            throws Exception {
+        List<CommitMessage> pendingMessages;
+        try (IOManager ioManager = new IOManagerImpl(tempDir.toString())) {
+            try (StreamTableWrite seedWrite = table.newWrite("seed").withIOManager(ioManager);
+                    TableCommitImpl seedCommit = table.newCommit("seed")) {
+                seedWrite.write(GenericRow.of(1, 10L));
+                seedWrite.write(GenericRow.of(4, 40L));
+                seedCommit.commit(1, seedWrite.prepareCommit(true, 1));
+            }
+            assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(2L);
+
+            // Another writer publishes an empty APPEND as snapshot 3.
+            try (TableCommitImpl otherCommit = table.newCommit("other").ignoreEmptyCommit(false)) {
+                otherCommit.commit(1, Collections.emptyList());
+            }
+            assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(3L);
+            assertThat(table.snapshotManager().latestSnapshot().commitKind())
+                    .isEqualTo(Snapshot.CommitKind.APPEND);
+
+            // Checkpoint 2 of "writer" is prepared against snapshot 3.
+            try (StreamTableWrite writer = table.newWrite("writer").withIOManager(ioManager)) {
+                writer.write(GenericRow.of(2, 20L));
+                pendingMessages = writer.prepareCommit(true, 2);
+            }
+        }
+        assertThat(pendingMessages)
+                .singleElement()
+                .satisfies(
+                        message -> {
+                            assertThat(message.checkFromSnapshot()).isEqualTo(3L);
+                            assertThat(((CommitMessageImpl) message).compactIncrement().isEmpty())
+                                    .isFalse();
+                        });
+
+        // Only the APPEND phase of checkpoint 2 is published as snapshot 4.
+        try (TableCommitImpl commit = table.newCommit("writer")) {
+            commit.commit(2, singlePhase(pendingMessages, false));
+        }
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(4L);
+        assertThat(table.snapshotManager().latestSnapshot().commitKind())
+                .isEqualTo(Snapshot.CommitKind.APPEND);
+        return pendingMessages;
+    }
+
     private FileStoreTable createPrimaryKeyDvTable() throws Exception {
+        return createPrimaryKeyDvTable(LocalFileIO.create(), CoreOptions.FILE_FORMAT_AVRO);
+    }
+
+    private FileStoreTable createPrimaryKeyDvTable(FileIO fileIO, String fileFormat)
+            throws Exception {
         RowType rowType =
                 RowType.of(
                         new DataType[] {DataTypes.INT(), DataTypes.BIGINT()},
@@ -1069,20 +1247,21 @@ public class FileStoreCommitRecoveryTest {
         options.set(CoreOptions.PATH, tempDir.toString());
         options.set(CoreOptions.BUCKET, 1);
         options.set(CoreOptions.DELETION_VECTORS_ENABLED, true);
-        options.set(CoreOptions.FILE_FORMAT, CoreOptions.FILE_FORMAT_AVRO);
-        options.set(CoreOptions.FILE_COMPRESSION, "null");
+        options.set(CoreOptions.FILE_FORMAT, fileFormat);
+        if (CoreOptions.FILE_FORMAT_AVRO.equals(fileFormat)) {
+            options.set(CoreOptions.FILE_COMPRESSION, "null");
+        }
         Path path = new Path(tempDir.toString());
         TableSchema schema =
                 SchemaUtils.forceCommit(
-                        new FileSystemSchemaManager(LocalFileIO.create(), path),
+                        new FileSystemSchemaManager(fileIO, path),
                         new Schema(
                                 rowType.getFields(),
                                 Collections.emptyList(),
                                 Collections.singletonList("k"),
                                 options.toMap(),
                                 ""));
-        return FileStoreTableFactory.create(
-                LocalFileIO.create(), path, schema, CatalogEnvironment.empty());
+        return FileStoreTableFactory.create(fileIO, path, schema, CatalogEnvironment.empty());
     }
 
     /**
