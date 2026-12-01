@@ -19,6 +19,7 @@
 package org.apache.paimon.spark
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, EqualTo, Literal, Not}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LocalRelation, LogicalPlan, Project, Union}
@@ -32,8 +33,8 @@ private[spark] object SparkQueryDistinctChanges {
       spark: SparkSession,
       before: LogicalPlan,
       after: LogicalPlan,
-      unchanged: => LogicalPlan): Option[LogicalPlan] =
-    fromSummary(spark, summarize(before, after), unchanged)
+      survivors: (LogicalPlan, Option[Seq[InternalRow]]) => LogicalPlan): Option[LogicalPlan] =
+    fromSummary(spark, summarize(before, after), survivors)
 
   def summarize(before: LogicalPlan, after: LogicalPlan): LogicalPlan = {
     def signed(input: LogicalPlan, direction: Long): LogicalPlan =
@@ -50,7 +51,7 @@ private[spark] object SparkQueryDistinctChanges {
   def fromSummary(
       spark: SparkSession,
       summary: LogicalPlan,
-      unchanged: => LogicalPlan): Option[LogicalPlan] = {
+      survivors: (LogicalPlan, Option[Seq[InternalRow]]) => LogicalPlan): Option[LogicalPlan] = {
     val keys = summary.output.dropRight(2)
     val minDirection = summary.output(keys.size)
     val maxDirection = summary.output.last
@@ -62,16 +63,16 @@ private[spark] object SparkQueryDistinctChanges {
     if (sample.exists(_.isEmpty)) {
       return None
     }
-    val survivors = unchanged
-    val (dirty, remaining) = sample.filter(_.length <= MaxLiteralKeys) match {
-      case Some(rows) =>
-        val captured = rows.toSeq
+    val localRows = sample.filter(_.length <= MaxLiteralKeys).map(_.toSeq)
+    val unchanged = survivors(candidates, localRows)
+    val (dirty, remaining) = localRows match {
+      case Some(captured) =>
         val restricted = SparkMaterializedQueryRefresh
-          .localKeyFilter(survivors.output, captured)
-          .map(Filter(_, survivors))
-          .getOrElse(survivors)
+          .localKeyFilter(unchanged.output, captured)
+          .map(Filter(_, unchanged))
+          .getOrElse(unchanged)
         (LocalRelation(candidates.output, captured), restricted)
-      case None => (candidates, survivors)
+      case None => (candidates, unchanged)
     }
     val surviving = Project(remaining.output :+ Alias(Literal(0L), "direction")(), remaining)
     val combined = Union(Seq(dirty, surviving))

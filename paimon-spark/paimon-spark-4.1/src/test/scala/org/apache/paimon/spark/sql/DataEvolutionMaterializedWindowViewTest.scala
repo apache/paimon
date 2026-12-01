@@ -525,6 +525,145 @@ class DataEvolutionMaterializedWindowViewTest extends DataEvolutionMaterializedQ
     }
   }
 
+  test("skip an unused ANSI sort expression during window refresh") {
+    withSQLConf("spark.sql.ansi.enabled" -> "true") {
+      withTable("events", "pose_mv") {
+        sql(s"CREATE TABLE events (id INT, g INT) TBLPROPERTIES ($dataEvolutionOptions)")
+        insertEvents("(1, 7), (2, 7)")
+        val definition = """SELECT id FROM (
+                           | SELECT id, row_number() OVER (
+                           |   PARTITION BY g ORDER BY CAST('bad' AS INT)
+                           | ) AS unused FROM events
+                           |) ranked""".stripMargin
+        checkAnswer(sql(definition), Seq(Row(1), Row(2)))
+        createView(definition)
+        val initial = targetSnapshot
+        val stable = targetSql("SELECT id, _ROW_ID FROM pose_mv").collect().toSeq
+
+        insertEvents("(3, 7)")
+        val refreshed = checkQueryRefresh("*", definition, Seq("events"))
+        assert(refreshed.id() == initial.id() + 1)
+        assert(refreshed.nextRowId() == initial.nextRowId().longValue() + 1)
+        checkAnswer(targetSql("SELECT id, _ROW_ID FROM pose_mv WHERE id IN (1, 2)"), stable)
+      }
+    }
+  }
+
+  test("check DISTINCT window ties only in candidate partitions") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT, g INT, score INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, 7, 20), (2, 7, 10)")
+      insertEvents("(3, 80, 50), (4, 80, 50)")
+      val source = table("events")
+      val unrelated = deltaFiles(source, source.snapshotManager().latestSnapshot()).head.fileName()
+      val definition = """SELECT DISTINCT g, id FROM (
+                         | SELECT g, id, row_number() OVER (
+                         |   PARTITION BY g ORDER BY score DESC
+                         | ) AS rn FROM events
+                         |) ranked WHERE rn = 1""".stripMargin
+      createView(definition)
+      val initial = targetSnapshot
+      def unchanged = targetSql("SELECT id, _ROW_ID FROM pose_mv WHERE g = 80")
+      val stable = unchanged.head()
+
+      sql("UPDATE events SET score = 30 WHERE id = 2")
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
+      val updated = targetSnapshot
+      assert(updated.id() == initial.id() + 1)
+      checkSourcePositions(updated, Seq("events"))
+      checkAnswer(sql("SELECT id FROM pose_mv WHERE g = 7"), Row(2))
+      checkAnswer(unchanged, stable)
+
+      sql("UPDATE events SET score = 40 WHERE id = 1")
+      withUnavailableDataFile(source, unrelated) {
+        sql("REFRESH MATERIALIZED VIEW pose_mv")
+      }
+      val refreshed = targetSnapshot
+      assert(refreshed.id() == updated.id() + 1)
+      assert(refreshed.nextRowId() == updated.nextRowId().longValue() + 1)
+      checkSourcePositions(refreshed, Seq("events"))
+      checkAnswer(sql("SELECT id FROM pose_mv WHERE g = 7"), Row(1))
+      checkAnswer(unchanged, stable)
+    }
+  }
+
+  test("scope DISTINCT window survivors by fixed-width columns of mixed keys") {
+    withTable("events", "pose_mv") {
+      sql(
+        s"CREATE TABLE events (id INT, g INT, score INT, label STRING) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, 7, 20, 'initial'), (2, 7, 10, 'promoted')")
+      insertEvents("(3, 80, 50, 'tied'), (4, 80, 50, 'tied')")
+      val source = table("events")
+      val unrelated = deltaFiles(source, source.snapshotManager().latestSnapshot()).head.fileName()
+      val definition = """SELECT DISTINCT g, label FROM (
+                         | SELECT g, label, row_number() OVER (
+                         |   PARTITION BY g ORDER BY score DESC
+                         | ) AS rn FROM events
+                         |) ranked WHERE rn = 1""".stripMargin
+      createView(definition)
+      val initial = targetSnapshot
+      val stable = targetSql("SELECT _ROW_ID FROM pose_mv WHERE g = 80").head()
+
+      sql("UPDATE events SET score = 30 WHERE id = 2")
+      val refreshed = checkQueryRefreshWithoutFile("events", unrelated, definition)
+      assert(refreshed.id() == initial.id() + 1)
+      assert(refreshed.nextRowId() == initial.nextRowId().longValue() + 1)
+      checkAnswer(sql("SELECT label FROM pose_mv WHERE g = 7"), Row("promoted"))
+      checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE g = 80"), stable)
+    }
+  }
+
+  test("keep rows needed for ranking when checking DISTINCT survivors") {
+    withTable("events", "annotations", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT, g INT, score INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      sql(s"CREATE TABLE annotations (id INT, g INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, 7, 20), (2, 7, 10)")
+      sql("INSERT INTO annotations VALUES (2, 7)")
+      val definition = """SELECT DISTINCT g, id FROM (
+                         | SELECT g, id FROM (
+                         |   SELECT g, id, row_number() OVER (
+                         |     PARTITION BY g ORDER BY score DESC
+                         |   ) AS rn FROM events
+                         | ) ranked WHERE rn = 1
+                         | UNION ALL SELECT g, id FROM annotations
+                         |) candidates""".stripMargin
+      createView(definition)
+      val initial = targetSnapshot
+      val stable = targetSql("SELECT _ROW_ID FROM pose_mv WHERE id = 1").head()
+
+      deleteWithDv(2, "annotations")
+      val refreshed = checkQueryRefresh("*", definition, Seq("events", "annotations"))
+      assert(refreshed.id() == initial.id() + 1)
+      assert(refreshed.nextRowId() == initial.nextRowId())
+      checkAnswer(sql("SELECT g, id FROM pose_mv"), Row(7, 1))
+      checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE id = 1"), stable)
+    }
+  }
+
+  test("keep a guarded DISTINCT projection above its window") {
+    withSQLConf("spark.sql.ansi.enabled" -> "true") {
+      withTable("events", "pose_mv") {
+        sql(
+          s"CREATE TABLE events (id INT, g STRING, score INT, label STRING) TBLPROPERTIES ($dataEvolutionOptions)")
+        insertEvents("(1, '7', 20, 'winner'), (2, '7', 10, 'second'), (3, '7', 5, 'third')")
+        insertEvents("(4, 'bad', 50, 'single')")
+        val definition = """SELECT DISTINCT CAST(g AS INT) AS group_id, label FROM (
+                           | SELECT g, label, row_number() OVER (
+                           |   PARTITION BY g ORDER BY score DESC
+                           | ) AS rn FROM events
+                           |) ranked WHERE rn = 2""".stripMargin
+        createView(definition)
+        val initial = targetSnapshot
+        checkAnswer(sql("SELECT * FROM pose_mv"), Row(7, "second"))
+
+        sql("UPDATE events SET score = 30 WHERE id = 3")
+        val refreshed = checkQueryRefresh("*", definition, Seq("events"))
+        assert(refreshed.id() == initial.id() + 1)
+        checkAnswer(sql("SELECT * FROM pose_mv"), Row(7, "winner"))
+      }
+    }
+  }
+
   test("keep a guarded ANSI cast inside the original window query") {
     withSQLConf("spark.sql.ansi.enabled" -> "true") {
       withTable("events", "pose_mv") {

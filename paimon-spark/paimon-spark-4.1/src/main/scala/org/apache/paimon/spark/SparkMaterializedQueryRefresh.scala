@@ -29,10 +29,11 @@ import org.apache.spark.sql.{AnalysisException, PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.{InternalRow => CatalystRow}
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, BinaryComparison, Coalesce, EqualNullSafe, EqualTo, ExplodeBase, Expression, GreaterThan, In, Inline, InSet, IsNotNull, IsNull, JsonTuple, Literal, MetadataAttribute, Not, Or, Stack}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Count, Max, Min, Sum}
-import org.apache.spark.sql.catalyst.optimizer.{PullupCorrelatedPredicates, PushDownPredicates, RewritePredicateSubquery}
+import org.apache.spark.sql.catalyst.optimizer.{ColumnPruning, PullupCorrelatedPredicates, PushDownPredicates, RewritePredicateSubquery}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Expand, Filter, Generate, GlobalLimit, HintInfo, Join, JoinHint, Limit, LocalLimit, LocalRelation, LogicalPlan, Project, SetOperation, SHUFFLE_MERGE, Sort, Union, Window}
+import org.apache.spark.sql.catalyst.trees.TreePattern.WINDOW
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
@@ -40,6 +41,7 @@ import org.apache.spark.sql.types.{DoubleType, FloatType, StringType, TimestampN
 
 import java.util.{List => JList, Map => JMap}
 
+import scala.annotation.tailrec
 import scala.collection.JavaConverters._
 import scala.collection.mutable
 import scala.util.control.NoStackTrace
@@ -165,7 +167,7 @@ private[spark] object SparkMaterializedQueryRefresh {
                 () => strategy.write(versions, sink))
             }
           } catch {
-            case TiedWindowOrder => sink.rebuild("A replayed window has tied order keys.")
+            case fallback: WindowReplayFallback => sink.rebuild(fallback.getMessage)
           } finally {
             renderer.releaseCachedPlans()
           }
@@ -222,7 +224,9 @@ private[spark] object SparkMaterializedQueryRefresh {
     def write(inputs: Seq[Input], sink: Target): Unit
   }
 
-  private case object TiedWindowOrder extends RuntimeException with NoStackTrace
+  private class WindowReplayFallback(reason: String)
+    extends RuntimeException(reason)
+    with NoStackTrace
 
   private object FullQuery extends Strategy {
     override val incremental: Boolean = false
@@ -328,9 +332,10 @@ private[spark] object SparkMaterializedQueryRefresh {
 
   private[spark] def localKeyFilter(
       expressions: Seq[Expression],
-      rows: Seq[CatalystRow]): Option[Expression] = {
+      rows: Seq[CatalystRow],
+      matchTuples: Boolean = true): Option[Expression] = {
     val columns = expressions.zipWithIndex.filter { case (column, _) => canPushKeyFilter(column) }
-    if (columns.size > 1 && rows.size <= MaxKeyPredicateTerms / columns.size) {
+    if (matchTuples && columns.size > 1 && rows.size <= MaxKeyPredicateTerms / columns.size) {
       rows
         .map {
           row =>
@@ -464,14 +469,23 @@ private[spark] object SparkMaterializedQueryRefresh {
       if (affected) inside else Not(Coalesce(Seq(inside, Literal(false))))
     }
 
+    private def optimizerRuleEnabled(rule: String): Boolean =
+      !spark.sessionState.conf.optimizerExcludedRules.exists {
+        rules => rules.split(",").exists(_.trim == rule)
+      }
+
+    private def pruneWindowOutputs(plan: LogicalPlan): LogicalPlan =
+      if (plan.containsPattern(WINDOW) && optimizerRuleEnabled(ColumnPruning.ruleName)) {
+        ColumnPruning(plan)
+      } else plan
+
     def strategy(query: LogicalPlan): Strategy = {
       if (query.subqueriesAll.nonEmpty) return FullQuery
-      val pushdownExcluded = spark.sessionState.conf.optimizerExcludedRules.exists {
-        rules => rules.split(",").exists(_.trim == PushDownPredicates.ruleName)
-      }
+      val pruned = pruneWindowOutputs(query)
       val plan =
-        if (needsSetInputFilter(query) && !pushdownExcluded) PushDownPredicates(query)
-        else query
+        if (needsSetInputFilter(pruned) && optimizerRuleEnabled(PushDownPredicates.ruleName)) {
+          PushDownPredicates(pruned)
+        } else pruned
       // Key collection must see the same guards as the original query, including under ANSI mode.
       if (needsSetInputFilter(plan)) FullQuery
       else {
@@ -493,15 +507,16 @@ private[spark] object SparkMaterializedQueryRefresh {
     }
 
     // A key probe runs independently of the surrounding query and must preserve its evaluation.
-    private def canProbeKeys(plan: LogicalPlan): Boolean = !plan.exists {
-      node =>
-        node.expressions.exists(_.exists {
-          case _: Attribute | _: Literal | _: Alias | _: BinaryComparison | _: In | _: InSet |
-              _: And | _: Or | _: Not | _: IsNull | _: IsNotNull =>
-            false
-          case _ => true
-        })
-    }
+    private def canProbeKeys(plan: LogicalPlan): Boolean =
+      !plan.exists(node => !canProbeExpressions(node.expressions))
+
+    private def canProbeExpressions(expressions: Seq[Expression]): Boolean =
+      !expressions.exists(_.exists {
+        case _: Attribute | _: Literal | _: Alias | _: BinaryComparison | _: In | _: InSet |
+            _: And | _: Or | _: Not | _: IsNull | _: IsNotNull =>
+          false
+        case _ => true
+      })
 
     private def rowStrategy(original: LogicalPlan): Strategy = {
       if (!canFindChanges(original)) {
@@ -564,8 +579,17 @@ private[spark] object SparkMaterializedQueryRefresh {
         }
 
     private def verifyWindowOrder(plan: LogicalPlan): LogicalPlan = {
-      plan.foreachUp {
+      val pruned = pruneWindowOutputs(plan)
+      pruned.foreachUp {
         case window: Window if SparkMaterializedWindowRefresh.needsUniqueOrder(window) =>
+          if (
+            !window.orderSpec.forall(_.child match {
+              case _: AttributeReference | _: Literal => true
+              case _ => false
+            })
+          ) {
+            throw new WindowReplayFallback("A window order expression cannot be probed safely.")
+          }
           // A different tie order could reproduce different rows from the previous snapshot.
           val keys = (window.partitionSpec ++ window.orderSpec.map(_.child)).map {
             key => Alias(key, "window_key")()
@@ -574,11 +598,11 @@ private[spark] object SparkMaterializedQueryRefresh {
           val count = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "peers")()
           val grouped = Aggregate(input.output, input.output :+ count, input)
           if (hasRows(Filter(GreaterThan(count.toAttribute, Literal(1L)), grouped))) {
-            throw TiedWindowOrder
+            throw new WindowReplayFallback("A replayed window has tied order keys.")
           }
         case _ =>
       }
-      plan
+      pruned
     }
 
     private def finiteWindowStrategy(original: LogicalPlan): Option[Strategy] = original match {
@@ -846,7 +870,8 @@ private[spark] object SparkMaterializedQueryRefresh {
               spark,
               replay(keyRows(rows.changed), inputs, before = true),
               replay(keyRows(rows.changed), inputs, before = false),
-              pinSurvivors(keyRows(rows.remaining), inputs)
+              (candidates, localRows) =>
+                pinSurvivors(keyRows(rows.remaining), inputs, candidates, localRows)
             )
             .flatMap(delta => lookupKeys(Project(delta.output.dropRight(1), delta)))
       }
@@ -978,15 +1003,62 @@ private[spark] object SparkMaterializedQueryRefresh {
       Join(input, keys.plan, if (affected) LeftSemi else LeftAnti, condition, hint)
     }
 
-    private def pinSurvivors(plan: LogicalPlan, inputs: Seq[Input]): LogicalPlan = {
+    private def pinSurvivors(
+        plan: LogicalPlan,
+        inputs: Seq[Input],
+        candidates: LogicalPlan,
+        localRows: Option[Seq[CatalystRow]]): LogicalPlan = {
       val pinned = pin(plan, inputs, before = false).transformUp {
         // An unchanged NOT IN can reach the survivor scan without probing its right side.
         case join: Join
             if notInKeys(join).exists { case (_, key) => hasNullKey(join.right, key) } =>
           LocalRelation(join.output)
       }
-      verifyWindowOrder(pinned)
+      if (!pinned.containsPattern(WINDOW)) return pinned
+
+      // A candidate filter must not make Spark evaluate a guarded projection earlier.
+      val unsafeProjection = pinned.exists {
+        case project: Project => !canProbeExpressions(project.projectList)
+        case _ => false
+      }
+      if (unsafeProjection || !optimizerRuleEnabled(PushDownPredicates.ruleName)) {
+        return verifyWindowOrder(pinned)
+      }
+
+      // Keep per-column predicates separate so Spark can move partition keys through Window.
+      val filter = localRows match {
+        case Some(rows) => localKeyFilter(pinned.output, rows, matchTuples = false)
+        case None =>
+          val positions = pinned.output.zipWithIndex.collect {
+            case (key, index) if canPushKeyFilter(key) => index
+          }
+          if (positions.nonEmpty && positions.size < pinned.output.size) {
+            val keys = Distinct(Project(positions.map(candidates.output), candidates))
+            compactSample(spark, keys, MaxLocalKeys + 1)
+              .filter(_.length <= MaxLocalKeys)
+              .flatMap(
+                rows =>
+                  localKeyFilter(positions.map(pinned.output), rows.toSeq, matchTuples = false))
+          } else None
+      }
+      val scoped = filter
+        .map(
+          condition =>
+            pushDownSurvivorFilters(
+              Filter(condition, pinned),
+              spark.sessionState.conf.optimizerMaxIterations))
+        .getOrElse(pinned)
+      verifyWindowOrder(scoped)
     }
+
+    @tailrec
+    private def pushDownSurvivorFilters(plan: LogicalPlan, passes: Int): LogicalPlan =
+      if (passes <= 0) plan
+      else {
+        val rewritten = PushDownPredicates(plan)
+        if (rewritten.fastEquals(plan)) rewritten
+        else pushDownSurvivorFilters(rewritten, passes - 1)
+      }
 
     private def hasNullKey(plan: LogicalPlan, key: AttributeReference): Boolean =
       key.nullable && hasRows(Filter(IsNull(key), plan))
@@ -1025,7 +1097,9 @@ private[spark] object SparkMaterializedQueryRefresh {
                           spark,
                           replay(rows.changed, inputs, before = true),
                           replay(rows.changed, inputs, before = false),
-                          pinSurvivors(rows.remaining, inputs)))
+                          (candidates, localRows) =>
+                            pinSurvivors(rows.remaining, inputs, candidates, localRows)
+                        ))
                     delta.foreach {
                       plan =>
                         val signed = cache(plan)
