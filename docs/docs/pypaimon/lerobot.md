@@ -450,6 +450,24 @@ Retry only after cleanup is confirmed. If an upload or rename result is uncertai
 outstanding requests before checking `meta/info.json` and removing an unpublished
 Dataset prefix; otherwise use another Object Table.
 
+## Merge stored Datasets
+
+Merge stored Datasets into one new Dataset:
+
+```python
+dataset_id = conn.merge_lerobot_datasets(
+    "robot_merged", "robot_data_frames",
+    dataset_ids=["<dataset-a-uuid>", "<dataset-b-uuid>"],
+    dataset_name="combined", source_tag="train", tag_name="merged",
+)
+```
+
+Omit `dataset_ids` to merge all in UUID order. Frame/Episode indices and task IDs
+are rebuilt. Output copies data to a new group; sources remain unchanged.
+FPS, robot type, feature contracts, and Dataset extension values must agree.
+Pause source writes or pass a consistent `source_tag`.
+Selected Episode metadata is sorted in temporary files with bounded memory.
+
 ## Capture LeRobot frames directly into Paimon
 
 `PaimonLeRobotWriter` implements the write-side surface used by LeRobot's
