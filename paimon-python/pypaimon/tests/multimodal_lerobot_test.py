@@ -2730,9 +2730,14 @@ class LeRobotValidationTest(unittest.TestCase):
             "task_index": {"dtype": "int64", "shape": [1]},
         }
         _validate_v3_required_features({"features": features})
+        _validate_v3_required_features({"features": {
+            **features, "timestamp": {"dtype": "float64", "shape": [1]},
+        }})
 
         for name, replacement in (
-                ("timestamp", {"dtype": "float64", "shape": [1]}),
+                ("timestamp", {"dtype": "float16", "shape": [1]}),
+                ("timestamp", {"dtype": "int64", "shape": [1]}),
+                ("timestamp", {"dtype": "float64", "shape": [2]}),
                 ("frame_index", {"dtype": "int32", "shape": [1]}),
                 ("episode_index", {"dtype": "int64", "shape": [2]})):
             with self.subTest(name=name):

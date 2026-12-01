@@ -152,6 +152,8 @@ for optional Episode remuxing.
 
 `load_from_lerobot` imports a local directory, FileIO URI, or Hugging Face
 repository into the [three-table model](#data-model) above.
+`timestamp` accepts `float32` or `float64` with shape `[1]` and retains its
+source dtype; sources in the same table group must use the same dtype.
 
 Frames with a null `subtask_index` are imported. `PaimonLeRobotDataset[index]`
 returns `None` for `subtask_index` and `subtask`. DataLoader batches use a
