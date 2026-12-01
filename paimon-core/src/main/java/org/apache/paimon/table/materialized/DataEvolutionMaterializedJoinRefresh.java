@@ -117,8 +117,7 @@ public final class DataEvolutionMaterializedJoinRefresh {
         }
     }
 
-    private static boolean sameSource(FileStoreTable left, FileStoreTable right)
-            throws IOException {
+    static boolean sameSource(FileStoreTable left, FileStoreTable right) throws IOException {
         if (!left.snapshotManager().branch().equals(right.snapshotManager().branch())) {
             return false;
         }
