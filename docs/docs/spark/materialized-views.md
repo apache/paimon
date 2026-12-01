@@ -27,29 +27,32 @@ A materialized view stores the results of a query in a Paimon table. Use it to p
 a frequently queried projection, such as values extracted from a VARIANT column.
 
 Use Spark 4.1 with a [Paimon catalog](./catalogs) and the Paimon Spark SQL extensions.
-The query can project or deduplicate columns and deterministic Spark built-in expressions from one
-[Data Evolution table](../multimodal-table/data-evolution), join two Data Evolution tables
-on equal keys, or aggregate one Data Evolution table with an optional `GROUP BY`. Each form supports
-an optional `WHERE` clause.
+The query uses deterministic Spark built-in expressions over one or more
+[Data Evolution tables](../multimodal-table/data-evolution). It can combine projections, filters,
+joins, grouping, set operations, row generators, and supported window functions.
 Use the current branch head of each source. Unqualified source names resolve in the view's
 database. Qualify a source name when it is in another database or catalog.
 
 ## Create a materialized view
 
 ```sql
-CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name AS query;
+CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name
+  [PARTITIONED BY (column_name [, ...])]
+  AS query;
 ```
 
-The statement creates an unpartitioned Data Evolution backing table with
-`type=materialized-table` and deletion vectors, then populates it synchronously.
+The statement creates a Data Evolution backing table with `type=materialized-table` and deletion
+vectors, then populates it synchronously. The backing table is unpartitioned by default.
+Columns in `PARTITIONED BY` must appear in the query output. Source and target partitioning are
+independent.
 The backing table inherits the catalog's file format. It supports Parquet, ROW, ORC,
 and Avro. Paimon uses Parquet by default.
 In Spark, the view exposes the columns of the `SELECT`.
 Paimon stores the query in the backing table's `materialized-table.definition-query`
-property. For a plain `SELECT` over one source table with no `WHERE` or `DISTINCT`, the backing
-files preserve source row IDs through their `firstRowId` and row count. Deletion vectors hide
-positions of deleted source rows. Filtered projections, distinct projections, joins, and
-aggregates allocate target row IDs.
+property. For an unpartitioned projection of one source with no `WHERE` or `DISTINCT`, the
+backing files preserve source row IDs through their `firstRowId` and row count. Deletion vectors
+hide positions of deleted source rows. Other query shapes and partitioned backing tables allocate
+target row IDs.
 
 ```sql
 CREATE TABLE paimon.default.events (
@@ -86,14 +89,19 @@ REFRESH MATERIALIZED VIEW paimon.default.pose_mv;
 SELECT * FROM paimon.default.pose_mv ORDER BY id;
 ```
 
-For a single-source projection without `DISTINCT`, the refresh pins the latest source snapshot
-and evaluates changes on the Spark driver. A query without `WHERE` rebuilds affected target
-row-ID ranges. A filtered query evaluates the affected rows in the previous and current source
-snapshots, then applies the change in the count of each projected result. Both paths handle
-partial-column updates and deletion-vector changes. Paimon commits the refreshed data and source
-progress in the same target snapshot. An unchanged source keeps the current target snapshot.
-Paimon can rebuild the view when the source read schema changes, the required source history
-is unavailable, or filtered changes exceed the in-memory budget.
+Each refresh pins a snapshot of each participating source. Paimon derives changed row-ID
+ranges from the saved and current source snapshots, including partial-column updates and
+deletion-vector changes. A row-ID-aligned projection rebuilds affected target ranges. Other
+queries can compare the affected rows or groups in the two versions and apply changes in
+result multiplicity. Spark can compute large deltas and match projected deletions against the
+target in parallel.
+
+Paimon commits the refreshed data and each source's snapshot ID, snapshot UUID, and schema
+version in the same target snapshot. Supported stateful aggregates also save their accumulator
+state there. A refresh with no change to any source position keeps the current target snapshot.
+A refresh can rebuild from the pinned current inputs when required history is unavailable, a
+source snapshot is replaced, its read schema changes, the incremental plan exceeds a resource
+budget, or replay cannot reproduce the previous result exactly.
 
 Run refreshes for a given view one at a time and use the same SQL session settings, such as
 the session time zone, for creation and refresh. Use `DROP TABLE` to remove the
@@ -115,17 +123,17 @@ membership check. When a few changed tuples have physical keys, file statistics 
 search for surviving copies. Spark filters the surviving tuples by the candidate keys before
 the shuffle. The target rows for unchanged tuples keep their row IDs.
 
-Projections of boolean, integer, date, and decimal values can refresh incrementally.
-Other projected types use full Spark evaluation. Missing history, read schema changes,
-and large projected deltas can also trigger a rebuild.
+Single-source distinct projections of boolean, integer, date, decimal, and timestamp values
+can refresh incrementally. Other types on this path use full Spark evaluation. Compound
+distinct queries can keep candidate tuples and survivor checks in distributed Spark plans.
 
-## Join two Data Evolution tables
+## Join Data Evolution tables
 
-Supported join types are `INNER`, `LEFT OUTER`, `RIGHT OUTER`, `FULL OUTER`,
-`LEFT SEMI`, and `LEFT ANTI`. Use one `=` predicate between physical columns of the
-same type. Supported key types include integral types, booleans, dates, decimals, and
-strings with binary collation. The SELECT can omit the join key, and the result can
-contain duplicate rows.
+Supported join types include `INNER`, `LEFT OUTER`, `RIGHT OUTER`, `FULL OUTER`,
+`LEFT SEMI`, and `LEFT ANTI`. Queries can join multiple tables and use nonrecursive
+common table expressions. Equi-joins can use composite keys and null-safe equality
+(`<=>`). Inner joins can also use non-equality conditions. The SELECT can omit join
+keys, and the result can contain duplicate rows.
 
 With Data Evolution tables named `events` and `annotations`, create and refresh a view as follows.
 
@@ -138,28 +146,34 @@ WHERE e.enabled;
 REFRESH MATERIALIZED VIEW paimon.default.annotated_events;
 ```
 
-Paimon reads join keys from affected row-ID ranges in the previous and current snapshots of
-both sources and evaluates the old and new join results for those keys. For outer joins
-and left anti joins, Paimon reads unmatched NULL-key rows within the affected row-ID ranges
-of each input that contributes unmatched rows. A source without a snapshot is treated as empty.
-After a saved empty position, the source's current live rows contribute affected keys when its
-first snapshot becomes available.
+Spark can evaluate changed inner-join pairs without producing unchanged matches for the same
+key. For a full outer join, a first or last match can also add or remove null-extended rows on
+the other side. Semi and anti joins can skip work when a changed lookup key retains another
+matching row. A source without a snapshot is treated as empty.
 
 Eligible single-source WHERE predicates prune inputs whose columns retain their values in
 the join output. Paimon also prunes files by affected keys when file comparisons match Spark
 semantics. Spark evaluates the exact WHERE on the join results, including null-extended rows.
 Paimon applies the change in multiplicity of each projected row.
-Both source positions are committed with the refreshed data in one target snapshot.
-Paimon rebuilds the view when the source history or schema requires it, or when the
-affected keys or projected changes exceed the incremental budget. The budget for collecting
-projected changes also respects Spark's `spark.driver.maxResultSize` setting.
+SQL predicates such as `EXISTS`, `NOT EXISTS`, `IN`, and `NOT IN` can also use incremental
+plans. When the right side of `NOT IN` gains or loses its last NULL, refresh accounts for the
+change in which left rows pass the predicate. It can determine when a remaining right NULL
+keeps the output empty or clear the target when a NULL first suppresses the entire result.
 
-## Aggregate a Data Evolution table
+## Set operations and row generators
 
-Use `GROUP BY` with one physical column of an integral, boolean, date, decimal, or
-`STRING` type with binary collation. Supported aggregate functions are `COUNT`, `SUM`, `AVG`,
-`MIN`, `MAX`, and `COUNT(DISTINCT ...)`. The query can use `WHERE`, `HAVING`, and
-aggregate `FILTER` clauses. It can also omit the grouping key from the SELECT list.
+Incremental plans can combine `UNION ALL`, `UNION DISTINCT`, `INTERSECT`, and `EXCEPT`,
+including `ALL` variants for intersection and difference. Refresh applies Spark's tuple
+equality and preserves the number of copies specified by each set operator. `PIVOT`,
+`UNPIVOT`, and built-in generators such as `explode`, `inline`, and `variant_explode` can
+also participate. A lateral built-in generator can expand each affected row independently.
+
+## Grouped aggregates
+
+`GROUP BY` can use multiple keys or deterministic expressions, including `ROLLUP`, `CUBE`,
+and `GROUPING SETS`. Supported aggregate functions include `COUNT`, `SUM`, `AVG`,
+`MIN`, `MAX`, and `COUNT(DISTINCT ...)`. A query can use `WHERE`, `HAVING`, and aggregate
+`FILTER` clauses. It can omit grouping keys and aggregate state from the SELECT list.
 
 ```sql
 CREATE MATERIALIZED VIEW paimon.default.event_counts AS
@@ -170,11 +184,11 @@ GROUP BY enabled;
 REFRESH MATERIALIZED VIEW paimon.default.event_counts;
 ```
 
-Paimon reads affected grouping keys from changed row-ID ranges in the previous and current
-source snapshots. Spark evaluates the aggregates over the complete groups for those keys,
-including all rows that share a NULL key. Eligible key and WHERE predicates prune unrelated
-source files. Paimon applies the change in multiplicity of each projected row and commits it
-with the source position in the same target snapshot.
+Spark can maintain counts and exact numeric measures using changed inputs and available
+target values. When it needs to recompute complete groups, it uses the affected keys and,
+where possible, key and WHERE predicates that prune unrelated files. For grouping sets with
+a grand total, refresh can maintain the total through scalar state while refreshing the
+affected detail groups separately.
 
 Refresh can rebuild the view when the required history is unavailable, the read schema changes,
 or the affected keys or projected changes exceed the incremental budget. It also rebuilds when
@@ -183,7 +197,7 @@ the previous aggregate values cannot be reproduced exactly. Examples include flo
 
 ## Scalar aggregates
 
-A scalar aggregate operates on all qualifying rows of one Data Evolution table. Use
+A scalar aggregate operates on all qualifying rows of its input query. Use
 `COUNT`, `COUNT(DISTINCT ...)`, `SUM`, `AVG`, `MIN`, or `MAX`. A query can combine these
 aggregates and use `WHERE`, `HAVING`, and aggregate `FILTER` clauses.
 
@@ -200,7 +214,7 @@ Paimon saves the counts and exact sums needed to refresh `COUNT`, integer `SUM` 
 `AVG`, and decimal `SUM`. Refresh subtracts the contributions in the previous snapshot
 and adds the contributions in the current snapshot for the changed row-ID ranges.
 
-For `MIN` and `MAX` over boolean, integer, date, or decimal values, Paimon saves the current
+For `MIN` and `MAX` over boolean, integer, date, decimal, or timestamp values, Paimon saves the current
 extremum. A change that removes the current extremum triggers a search for another row with the
 same value or the next qualifying value. File statistics can prune files outside the search
 bounds for physical columns. When equality cannot prune files, Spark can check for surviving
@@ -222,3 +236,22 @@ unavailable, or the accumulator cannot reproduce Spark's result exactly. Floatin
 `SUM` and `AVG` and decimal `AVG` use full evaluation to preserve Spark's arithmetic
 and rounding behavior. A query also uses full evaluation if it contains `MIN` or `MAX`
 over another input type.
+
+## Windows and Top-K
+
+Refresh can recompute affected window partitions, including queries that omit their
+partition keys. Row-local frames and supported `RANGE BETWEEN CURRENT ROW AND CURRENT ROW`
+frames can also refresh without partitioning. With a single integral sort key, selected
+bounded `ROWS` and `RANGE` frames can refresh by reading the affected sort-key bands and
+the neighbors needed to evaluate their frames.
+
+A global `ROW_NUMBER` filtered by a constant upper bound can refresh incrementally when
+the query projects the rank and supported sort keys. Refresh can skip changes beyond the
+stored cutoff. Changes that affect the prefix, including entries, deletion-vector removals,
+and rows tied at the boundary, can recompute the current prefix and compare it with the
+stored rows.
+
+Spark can rebuild from the current snapshots when a window shape needs a global scan,
+when replay can choose different rows among tied keys, or when the affected keys or frame
+context exceed the driver budget. Use an explicit tie breaker in the window's `ORDER BY`
+when the order among peers affects the result.
