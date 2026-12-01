@@ -285,6 +285,48 @@ public class MongoDBSyncTableActionITCase extends MongoDBActionITCaseBase {
 
     @Test
     @Timeout(60)
+    public void testSpecifiedModeRejectsDeleteWithoutPartitionValue() throws Exception {
+        String mongoDatabase = createRecordsToMongoDB("event-insert", "table/event");
+
+        Map<String, String> mongodbConfig = getBasicMongoDBConfig();
+        mongodbConfig.put("database", mongoDatabase);
+        mongodbConfig.put("collection", "event");
+        mongodbConfig.put("field.name", "_id,name");
+        mongodbConfig.put("parser.path", "$._id,$.name");
+        mongodbConfig.put("schema.start.mode", "specified");
+
+        MongoDBSyncTableAction action =
+                syncTableActionBuilder(mongodbConfig)
+                        .withPartitionKeys("name")
+                        .withTableConfig(getBasicTableConfig())
+                        .build();
+        JobClient client = runActionWithDefaultEnv(action);
+
+        FileStoreTable table = getFileStoreTable(tableName);
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.STRING().notNull(), DataTypes.STRING()},
+                        new String[] {"_id", "name"});
+        List<String> primaryKeys = Collections.singletonList("_id");
+        List<String> expected =
+                Arrays.asList(
+                        "+I[100000000000000000000101, scooter]",
+                        "+I[100000000000000000000102, car battery]",
+                        "+I[100000000000000000000103, 12-pack drill bits]");
+        waitForResult(client, expected, table, rowType, primaryKeys);
+
+        // The delete event carries only the _id, so the row in partition '12-pack drill bits'
+        // cannot be retracted. The job must fail instead of committing a no-op delete.
+        writeRecordsToMongoDB("event-delete", mongoDatabase, "table/event");
+        assertThatThrownBy(() -> client.getJobExecutionResult().get())
+                .satisfies(
+                        anyCauseMatches(
+                                IllegalStateException.class, "partition key 'name' is needed"));
+        waitForResult(expected, table, rowType, primaryKeys);
+    }
+
+    @Test
+    @Timeout(60)
     public void testMongoDBCDCOperations() throws Exception {
         writeRecordsToMongoDB("event-insert", database, "table/event");
 

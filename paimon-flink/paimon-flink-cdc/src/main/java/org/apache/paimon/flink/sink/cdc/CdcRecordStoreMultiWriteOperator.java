@@ -60,6 +60,7 @@ import static org.apache.paimon.flink.sink.cdc.CdcRecordStoreWriteOperator.LOG_C
 import static org.apache.paimon.flink.sink.cdc.CdcRecordStoreWriteOperator.MAX_RETRY_NUM_TIMES;
 import static org.apache.paimon.flink.sink.cdc.CdcRecordStoreWriteOperator.RETRY_SLEEP_TIME;
 import static org.apache.paimon.flink.sink.cdc.CdcRecordStoreWriteOperator.SKIP_CORRUPT_RECORD;
+import static org.apache.paimon.flink.sink.cdc.CdcRecordUtils.checkPartialRetraction;
 import static org.apache.paimon.flink.sink.cdc.CdcRecordUtils.toGenericRow;
 
 /**
@@ -165,6 +166,7 @@ public class CdcRecordStoreMultiWriteOperator
         Identifier tableId = Identifier.create(databaseName, tableName);
 
         FileStoreTable table = getTable(tableId);
+        checkPartialRetraction(record.record(), table);
 
         int retryCnt = table.coreOptions().toConfiguration().get(MAX_RETRY_NUM_TIMES);
         boolean skipCorruptRecord = table.coreOptions().toConfiguration().get(SKIP_CORRUPT_RECORD);

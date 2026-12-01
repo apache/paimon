@@ -54,16 +54,40 @@ The action uses `_id` to identify records. Updates carry the resulting document,
 events may contain only the document identity, so other document fields cannot replace `_id`
 as the record key.
 
-Partition keys have the same limitation. A delete, and the retraction written for an update or a
-replace, carries only the document key (`_id`, plus the shard key of a sharded collection), so its
-other fields are NULL. If a partition key is another document field, or a computed column of one,
-the retraction goes to the default partition and misses the stored row: a deleted document stays
-in the table, and a document whose partition value changes keeps its old row next to the new one.
-By default the primary key is `_id` alone, so such a table cannot use the default `bucket = -1`;
-set a fixed `bucket`. A computed column of `_id` does not have this problem, because it is
-computed from `_id` again. All of this applies to `mongodb_sync_database` too. There, adding the
-partition key to `--primary_keys` does not help: the NULL partition value then fails the job at the
-first delete, update or replace.
+The same limitation applies to applying deletes. A delete, and the retraction written for an
+update or a replace, carries only the document key (`_id`, plus the shard key of a sharded
+collection), so its other fields are NULL. The retraction cannot remove the stored row when the
+table needs another field to apply it:
+
+- a partition key, a primary key field or a `sequence.field`, unless it is a field of the
+  document key, a computed column of such fields, a constant, or a column the action does not
+  write;
+- the `aggregation` merge engine without `aggregation.remove-record-on-delete`, unless every
+  non-key field sets `fields.<field>.ignore-retract`;
+- the `partial-update` merge engine with a `sequence-group`.
+
+With `schema.start.mode=specified`, such a table fails the job at the first delete, update or
+replace. The action reads a document key field only through a path of plain property names, such as
+`$.region`. The document key holds a nested shard key field under its dotted name, such as
+`"location.region"`, so a table partitioned by a nested shard key fails too. A document without its
+shard key field has no such field in the document key either, so a table partitioned by the shard
+key fails at its delete, update or replace too. To keep the job running, set `ignore-delete = true`
+if the error message suggests it, and accept that a deleted document keeps its row, and that a
+document whose partition value changes keeps its old row next to the new one. With the `aggregation`
+merge engine, each update is then merged into the stored values without retracting the old ones, so
+a function such as `sum` counts both. With `schema.start.mode=dynamic`, the retraction is written
+anyway and misses the stored row in the same way. For a primary key field, it fails the job on the
+NOT NULL check instead, or, with `primary-key.nullable = true`, removes the row of a document that
+lacks the field.
+
+With `changelog-producer = input`, the changelog carries each retraction as it arrives, with NULL
+values in the fields the document key lacks. Use `lookup` or `full-compaction` to produce the
+stored row as the retracted value.
+
+By default the primary key is `_id` alone, so a table partitioned by another field cannot use the
+default `bucket = -1`; set a fixed `bucket`. All of this applies to `mongodb_sync_database` too.
+There, adding the partition key to `--primary_keys` does not help: the NULL partition value then
+fails the job at the first delete, update or replace, with or without `ignore-delete`.
 
 | `--mongodb_conf` option | Behavior |
 | --- | --- |
