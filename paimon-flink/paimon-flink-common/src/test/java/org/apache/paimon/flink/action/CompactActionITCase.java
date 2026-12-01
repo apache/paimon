@@ -742,8 +742,7 @@ public class CompactActionITCase extends CompactActionITCaseBase {
             partitions.add("k=" + i);
         }
 
-        // repairing that the ut don't specify the real partition of table
-        runActionForUnawareTable(false, partitions);
+        runAction(false, true, partitions, false);
 
         // first compaction, snapshot will be 3.
         checkFileAndRowSize(table, 3L, 0L, 1, 6);
@@ -1322,11 +1321,6 @@ public class CompactActionITCase extends CompactActionITCaseBase {
 
     private void runAction(boolean isStreaming) throws Exception {
         runAction(isStreaming, false, Collections.emptyList());
-    }
-
-    private void runActionForUnawareTable(boolean isStreaming, List<String> extra)
-            throws Exception {
-        runAction(isStreaming, true, extra);
     }
 
     private void runActionForUnawareTable(boolean isStreaming) throws Exception {
