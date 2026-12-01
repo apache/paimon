@@ -46,6 +46,9 @@ public class CompactActionFactory implements ActionFactory {
 
     @Override
     public Optional<Action> create(MultipleParameterToolAdapter params) {
+        Preconditions.checkArgument(
+                !params.has(PARTITION) || !params.has(WHERE),
+                "partitions and where cannot be used together.");
         String database = params.getRequired(DATABASE);
         String table = params.getRequired(TABLE);
         Map<String, String> catalogConfig = catalogConfigMap(params);

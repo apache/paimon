@@ -121,6 +121,8 @@ CALL sys.compact(
 
 Run the following command to submit a compaction job for the table.
 
+Use either `--partition` or `--where` to select partitions. Specifying both is rejected.
+
 ```bash
 <FLINK_HOME>/bin/flink run \
     /path/to/paimon-flink-action-@@VERSION@@.jar \
