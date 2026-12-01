@@ -35,6 +35,7 @@ import numpy as np
 
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.data.generic_variant import GenericVariant
+from pypaimon.filesystem.caching_file_io import CachingFileIO
 from pypaimon.filesystem.local_file_io import FuseLocalFileIO
 from pypaimon.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
 from pypaimon.multimodal.lerobot.dataset import _component_table, _read_arrow
@@ -159,6 +160,10 @@ def export_to_lerobot(connection, table_name, *, output_table,
 
 
 def _upload_to_object_table(stage, prefix, file_io):
+    backend = file_io
+    while isinstance(backend, CachingFileIO):
+        backend = backend._delegate
+    is_fuse = isinstance(backend, FuseLocalFileIO)
     if _prefix_has_files(file_io, prefix):
         raise FileExistsError(prefix)
     info = stage / "meta/info.json"
@@ -195,7 +200,7 @@ def _upload_to_object_table(stage, prefix, file_io):
             raise RuntimeError(
                 "LeRobot export info.json status is uncertain: %s"
                 % info_uri) from read_error
-        if isinstance(file_io, FuseLocalFileIO) and isinstance(error, OSError):
+        if is_fuse and isinstance(error, OSError):
             # LocalFileIO.rename converts OSError to False. An OSError from
             # try_to_write_atomic itself therefore happened before rename.
             _clean_failed_upload(prefix, uploaded, file_io, error)
@@ -221,7 +226,7 @@ def _upload_to_object_table(stage, prefix, file_io):
                 "LeRobot export info.json status is uncertain: %s"
                 % info_uri) from read_error
         error = OSError("LeRobot export could not publish info.json: %s" % info_uri)
-        if isinstance(file_io, FuseLocalFileIO):
+        if is_fuse:
             _clean_failed_upload(prefix, uploaded, file_io, error)
             raise error
         # OSS's rename fallback can report False for a copy that completes
@@ -576,7 +581,7 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                 # Video is re-encoded; original per-Episode values describe
                 # the source MP4 rather than the exported video.
                 for name, computed in video_stats.items():
-                    existing_stats.setdefault(name, {}).update(computed.result())
+                    existing_stats[name] = computed.result()
                 episode_stats.append({"episode_index": episode_index,
                                       "stats": existing_stats})
         if parquet_writer is not None:
@@ -590,7 +595,7 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
         else:
             if version == "v2.0" and v20_video_stats:
                 for name, computed in v20_video_stats.items():
-                    source_stats.setdefault(name, {}).update(computed.result())
+                    source_stats[name] = computed.result()
                 (stage / "meta/stats.json").write_text(
                     json.dumps(source_stats, ensure_ascii=False), encoding="utf-8")
             for key, pixel_format in encoded_video_formats.items():

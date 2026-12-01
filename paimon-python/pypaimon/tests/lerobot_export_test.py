@@ -35,6 +35,7 @@ import pypaimon.multimodal as pm
 from pypaimon import Schema
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
+from pypaimon.filesystem.caching_file_io import CachingFileIO
 from pypaimon.filesystem.local_file_io import FuseLocalFileIO
 from pypaimon.multimodal.lerobot import PaimonLeRobotWriter
 from pypaimon.multimodal.lerobot import export as export_module
@@ -116,6 +117,15 @@ def _target_object_table(conn, file_io):
         conn.catalog, "get_table",
         side_effect=lambda name: table if str(name) == "default.exports"
         else original_get(name))
+
+
+def _fuse_target(root, cached):
+    file_io = FuseLocalFileIO("oss://test-bucket/lerobot", str(root))
+    if not cached:
+        return file_io
+    options = Options({"local-cache.enabled": "true", "local-cache.max-size": "1 mb"})
+    return CachingFileIO.wrap_with_caching_if_needed(
+        file_io, options, CachingFileIO.create_cache_manager(options))
 
 
 def _export_to_disk(conn, table_name, path, **kwargs):
@@ -324,11 +334,15 @@ def test_export_video_stats_match_decoded_output(tmp_path, version):
     info_path.write_text(json.dumps(info))
     stats_path = original / "meta/stats.json"
     stats = json.loads(stats_path.read_text())
-    stats["camera"] = {"count": [5]}
+    stats["camera"] = {
+        "count": [5], "q01": [[[0.0]]] * 3, "q99": [[[1.0]]] * 3,
+    }
     stats_path.write_text(json.dumps(stats))
     episode_path = original / "meta/episodes/chunk-000/file-000.parquet"
     episodes = pq.read_table(episode_path).append_column(
         "stats/camera/count", pa.array([[999], [999]]))
+    episodes = episodes.append_column(
+        "stats/camera/q99", pa.array([[[[1.0]]] * 3] * 2))
     pq.write_table(episodes, episode_path)
 
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
@@ -338,6 +352,7 @@ def test_export_video_stats_match_decoded_output(tmp_path, version):
              (output / "meta/episodes_stats.jsonl").read_text().splitlines()]
             if version == "v2.1" else
             [json.loads((output / "meta/stats.json").read_text())["camera"]])
+    assert json.loads((output / "meta/stats.json").read_text())["action"] == stats["action"]
     for row_index, row in enumerate(rows):
         actual = export_module._RunningImageStats()
         episode_indices = ([row_index] if version == "v2.1" else [0, 1])
@@ -347,7 +362,8 @@ def test_export_video_stats_match_decoded_output(tmp_path, version):
             with av.open(str(encoded)) as container:
                 for frame in container.decode(video=0):
                     actual.update_pixels(frame.to_ndarray(format="rgb24"))
-        for name in ("min", "max", "mean", "std", "count"):
+        assert set(row) == {"min", "max", "mean", "std", "count"}
+        for name in row:
             assert np.allclose(row[name], actual.result()[name])
 
 
@@ -797,12 +813,13 @@ def test_export_uses_object_table_wrapped_file_io(tmp_path):
     assert output + "/meta/info.json" in target.objects
 
 
-def test_export_to_fuse_object_table(tmp_path):
+@pytest.mark.parametrize("cached", [False, True])
+def test_export_to_fuse_object_table(tmp_path, cached):
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("robot", source(tmp_path / "input"))
     fuse_root = tmp_path / "fuse"
     fuse_root.mkdir()
-    fuse = FuseLocalFileIO("oss://test-bucket/lerobot", str(fuse_root))
+    fuse = _fuse_target(fuse_root, cached)
     with _target_object_table(conn, fuse):
         output = conn.export_to_lerobot("robot", output_table="exports")
     dataset_id = conn.get_table("robot_datasets").scan().to_arrow()["id"][0].as_py()
@@ -834,12 +851,13 @@ def test_export_to_fuse_retries_after_interrupted_upload(tmp_path, error_type):
     assert (fuse_root / dataset_id / "meta/info.json").exists()
 
 
-def test_export_to_fuse_retries_after_info_rename_error(tmp_path):
+@pytest.mark.parametrize("cached", [False, True])
+def test_export_to_fuse_retries_after_info_rename_error(tmp_path, cached):
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("robot", source(tmp_path / "input"))
     fuse_root = tmp_path / "fuse"
     fuse_root.mkdir()
-    fuse = FuseLocalFileIO("oss://test-bucket/lerobot", str(fuse_root))
+    fuse = _fuse_target(fuse_root, cached)
     dataset_id = conn.get_table("robot_datasets").scan().to_arrow()["id"][0].as_py()
     original_rename = Path.rename
     failed = [False]
@@ -860,12 +878,13 @@ def test_export_to_fuse_retries_after_info_rename_error(tmp_path):
     assert (fuse_root / dataset_id / "meta/info.json").exists()
 
 
-def test_export_to_fuse_retries_after_empty_directory_cleanup_error(tmp_path):
+@pytest.mark.parametrize("cached", [False, True])
+def test_export_to_fuse_retries_after_empty_directory_cleanup_error(tmp_path, cached):
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("robot", source(tmp_path / "input"))
     fuse_root = tmp_path / "fuse"
     fuse_root.mkdir()
-    fuse = FuseLocalFileIO("oss://test-bucket/lerobot", str(fuse_root))
+    fuse = _fuse_target(fuse_root, cached)
     dataset_id = conn.get_table("robot_datasets").scan().to_arrow()["id"][0].as_py()
     original_rename = Path.rename
     original_rmdir = Path.rmdir
@@ -894,12 +913,13 @@ def test_export_to_fuse_retries_after_empty_directory_cleanup_error(tmp_path):
     assert (fuse_root / dataset_id / "meta/info.json").exists()
 
 
-def test_export_to_fuse_retries_after_empty_nested_directory(tmp_path):
+@pytest.mark.parametrize("cached", [False, True])
+def test_export_to_fuse_retries_after_empty_nested_directory(tmp_path, cached):
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("robot", source(tmp_path / "input"))
     fuse_root = tmp_path / "fuse"
     fuse_root.mkdir()
-    fuse = FuseLocalFileIO("oss://test-bucket/lerobot", str(fuse_root))
+    fuse = _fuse_target(fuse_root, cached)
     dataset_id = conn.get_table("robot_datasets").scan().to_arrow()["id"][0].as_py()
     original_rename = Path.rename
     original_rmdir = Path.rmdir
@@ -928,12 +948,13 @@ def test_export_to_fuse_retries_after_empty_nested_directory(tmp_path):
     assert (fuse_root / dataset_id / "meta/info.json").exists()
 
 
-def test_export_to_fuse_cleans_pre_publish_marker_error(tmp_path):
+@pytest.mark.parametrize("cached", [False, True])
+def test_export_to_fuse_cleans_pre_publish_marker_error(tmp_path, cached):
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("robot", source(tmp_path / "input"))
     fuse_root = tmp_path / "fuse"
     fuse_root.mkdir()
-    fuse = FuseLocalFileIO("oss://test-bucket/lerobot", str(fuse_root))
+    fuse = _fuse_target(fuse_root, cached)
     dataset_id = conn.get_table("robot_datasets").scan().to_arrow()["id"][0].as_py()
     original_open = __import__("builtins").open
     failed = [False]
