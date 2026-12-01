@@ -77,8 +77,10 @@ public final class DataEvolutionMaterializedQueryRefresh {
 
     private final FileStoreTable target;
     private final List<Source> sources;
+    private final List<Integer> bindingOrder;
 
-    public DataEvolutionMaterializedQueryRefresh(FileStoreTable target, List<Source> sources) {
+    public DataEvolutionMaterializedQueryRefresh(
+            FileStoreTable target, List<Source> sources, List<Integer> bindingOrder) {
         validateTarget(target);
         validateReadScope(target, "target");
         for (Source source : sources) {
@@ -86,34 +88,47 @@ public final class DataEvolutionMaterializedQueryRefresh {
         }
         this.target = target;
         this.sources = new ArrayList<>(sources);
+        this.bindingOrder = new ArrayList<>(bindingOrder);
     }
 
     public void refresh(QueryWriter writer) throws Exception {
         checkCurrentSchema(target, "target");
         Snapshot base = target.snapshotManager().latestSnapshot();
         RefreshState previous = base == null ? null : base.refreshState();
-        Map<String, Long> identityCounts =
+        List<String> identities =
                 sources.stream()
-                        .collect(
-                                Collectors.groupingBy(
-                                        source -> MaterializedSource.sourceIdentity(source.table),
-                                        Collectors.counting()));
-        List<Input> inputs = new ArrayList<>();
-        for (Source source : sources) {
-            String identity = MaterializedSource.sourceIdentity(source.table);
+                        .map(source -> MaterializedSource.sourceIdentity(source.table))
+                        .collect(Collectors.toList());
+        Map<String, Long> identityCounts =
+                identities.stream().collect(Collectors.groupingBy(id -> id, Collectors.counting()));
+        for (int i = 0; i < sources.size(); i++) {
+            String identity = identities.get(i);
             if (identityCounts.get(identity) > 1) {
-                identity = MaterializedSource.qualifyIdentity(identity, source.table);
+                identities.set(
+                        i, MaterializedSource.qualifyIdentity(identity, sources.get(i).table));
             }
+        }
+        List<String> bindings =
+                bindingOrder.stream().map(identities::get).collect(Collectors.toList());
+        if (previous != null && !bindings.equals(previous.sourceBindings())) {
+            previous = null;
+        }
+
+        List<Input> inputs = new ArrayList<>();
+        for (int i = 0; i < sources.size(); i++) {
+            Source source = sources.get(i);
             inputs.add(
                     new Input(
                             new MaterializedSource(
-                                    source.table, source.columns, identity, previous)));
+                                    source.table, source.columns, identities.get(i), previous)));
         }
         MaterializedSource[] versions =
                 inputs.stream().map(input -> input.version).toArray(MaterializedSource[]::new);
+        RefreshState progress =
+                MaterializedSource.progress(Collections.emptyList(), bindings, versions);
         if (previous != null
                 && inputs.stream().allMatch(input -> input.version.unchanged)
-                && MaterializedSource.progress(versions).equals(previous)) {
+                && progress.equals(previous)) {
             return;
         }
 
@@ -128,18 +143,18 @@ public final class DataEvolutionMaterializedQueryRefresh {
         }
 
         try {
-            commit(base, versions, inputs, overwrite, writer);
+            commit(base, progress, inputs, overwrite, writer);
         } catch (RebuildRequiredException rebuild) {
             if (overwrite) {
                 throw rebuild;
             }
-            commit(base, versions, inputs, true, writer);
+            commit(base, progress, inputs, true, writer);
         }
     }
 
     private void commit(
             @Nullable Snapshot base,
-            MaterializedSource[] versions,
+            RefreshState progress,
             List<Input> inputs,
             boolean overwrite,
             QueryWriter writer)
@@ -159,17 +174,12 @@ public final class DataEvolutionMaterializedQueryRefresh {
                 abort(commit, sink.messages, failure);
                 throw failure;
             }
-            DataEvolutionMaterializedTableRefresh.publish(
-                    commit, sink.messages, MaterializedSource.progress(versions), user);
+            DataEvolutionMaterializedTableRefresh.publish(commit, sink.messages, progress, user);
         }
     }
 
     public static boolean sameSource(FileStoreTable left, FileStoreTable right) throws IOException {
         return DataEvolutionMaterializedJoinRefresh.sameSource(left, right);
-    }
-
-    public static void rebuild(String reason) {
-        throw new RebuildRequiredException(reason, null);
     }
 
     /** Reads changed inputs before staging output. An expired file requires a full refresh. */
@@ -231,8 +241,6 @@ public final class DataEvolutionMaterializedQueryRefresh {
 
     /** Stages additions and deletes from the baseline snapshot for a single commit. */
     public static final class Target {
-        public static final int MAX_PROJECTED_DELETE_VALUES = 256;
-
         private final FileStoreTable table;
         @Nullable private final Snapshot base;
         private final List<CommitMessage> messages = new ArrayList<>();
@@ -253,7 +261,7 @@ public final class DataEvolutionMaterializedQueryRefresh {
         }
 
         public void rebuild(String reason) {
-            DataEvolutionMaterializedQueryRefresh.rebuild(reason);
+            throw new RebuildRequiredException(reason, null);
         }
 
         /** Plans the pinned target rows and their physical locations for distributed deletion. */
@@ -278,7 +286,7 @@ public final class DataEvolutionMaterializedQueryRefresh {
         }
 
         /** Deletes exactly the requested multiplicity of each projected row. */
-        public void deleteCopies(Map<ByteArrayKey, Long> copies) throws Exception {
+        public void deleteCopies(Map<ByteArrayKey, Long> copies, long budget) throws Exception {
             if (copies.isEmpty()) {
                 return;
             }
@@ -296,6 +304,26 @@ public final class DataEvolutionMaterializedQueryRefresh {
             if (!findProjectedDeletes(table, base, delta, deletes)) {
                 rebuild("Projected rows from the previous source snapshots could not be matched.");
             }
+            long bytes = 0;
+            for (Map.Entry<BinaryRow, Map<String, DeletionVector>> partition :
+                    deletes.files.entrySet()) {
+                int partitionBytes =
+                        SerializationUtils.serializeBinaryRow(partition.getKey()).length;
+                for (Map.Entry<String, DeletionVector> file : partition.getValue().entrySet()) {
+                    bytes +=
+                            deletionVectorBytes(
+                                    partitionBytes,
+                                    file.getKey(),
+                                    DeletionVector.serializeToBytes(file.getValue()).length);
+                    if (bytes > budget) {
+                        rebuild("Projected deletions exceed the driver budget.");
+                    }
+                }
+            }
+        }
+
+        public static long deletionVectorBytes(int partitionBytes, String anchor, int vectorBytes) {
+            return partitionBytes + 4L * anchor.length() + vectorBytes + 256L;
         }
     }
 

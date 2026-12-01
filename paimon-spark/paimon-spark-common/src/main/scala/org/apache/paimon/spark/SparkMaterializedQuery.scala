@@ -38,8 +38,9 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression, InSet}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan}
 import org.apache.spark.sql.connector.expressions.{Expression => V2Expression, Literal => V2Literal, NamedReference}
+import org.apache.spark.sql.connector.expressions.aggregate.Aggregation
 import org.apache.spark.sql.connector.expressions.filter.{Predicate => SparkPredicate}
-import org.apache.spark.sql.connector.read.ScanBuilder
+import org.apache.spark.sql.connector.read.{Scan, ScanBuilder}
 import org.apache.spark.sql.connector.write.WriterCommitMessage
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{abs, col, length, sum}
@@ -57,7 +58,8 @@ private[spark] object SparkMaterializedQuery {
 
   def pinnedRelation(
       relation: DataSourceV2Relation,
-      input: FileStoreTable): DataSourceV2Relation = {
+      input: FileStoreTable,
+      ranges: Option[JList[Range]] = None): DataSourceV2Relation = {
     val partitions = input.partitionKeys().asScala.toSet
     def column(field: NamedReference): Option[AttributeReference] = field.fieldNames() match {
       case Array(name) => relation.output.find(_.name == name)
@@ -86,6 +88,14 @@ private[spark] object SparkMaterializedQuery {
     val table = new SparkTable(input) {
       override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
         new PaimonScanBuilder(input) {
+          override def pushAggregation(aggregation: Aggregation): Boolean =
+            ranges.isEmpty && super.pushAggregation(aggregation)
+
+          override def build(): Scan = super.build() match {
+            case scan: PaimonScan if ranges.isDefined => scan.copy(rowRanges = ranges)
+            case scan => scan
+          }
+
           override def pushPredicates(predicates: Array[SparkPredicate]): Array[SparkPredicate] = {
             val (safe, residual) = predicates.partition(supports)
             val unsupported = super.pushPredicates(safe)

@@ -37,7 +37,9 @@ class RefreshStateTest {
 
         assertThat(state).isEqualTo(new RefreshState(Collections.singletonMap("source", 2L)));
         assertThat(state.scalarAggregates()).isEmpty();
-        assertThat(JsonSerdeUtil.toJson(state)).doesNotContain("scalarAggregates");
+        assertThat(state.sourceBindings()).isEmpty();
+        assertThat(JsonSerdeUtil.toJson(state))
+                .doesNotContain("scalarAggregates", "sourceBindings");
     }
 
     @Test
@@ -56,12 +58,14 @@ class RefreshStateTest {
                         Collections.singletonMap("source", 2L),
                         Collections.singletonMap("source", "snapshot-uuid"),
                         Collections.singletonMap("source", "schema-version"),
-                        aggregates);
+                        aggregates,
+                        Collections.singletonList("source"));
         aggregates.clear();
 
         assertThat(state.scalarAggregates()).containsExactly(count, sum, minimum);
         RefreshState restored =
                 JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(state), RefreshState.class);
         assertThat(restored).isEqualTo(state).hasSameHashCodeAs(state);
+        assertThat(restored.sourceBindings()).containsExactly("source");
     }
 }

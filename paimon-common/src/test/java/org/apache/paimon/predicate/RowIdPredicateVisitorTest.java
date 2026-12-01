@@ -85,36 +85,6 @@ public class RowIdPredicateVisitorTest {
     }
 
     @Test
-    public void testComparisonRangesUnderOr() {
-        Predicate inclusive =
-                PredicateBuilder.and(
-                        builder.greaterOrEqual(rowIdIndex, 10L),
-                        builder.lessOrEqual(rowIdIndex, 20L));
-        Predicate exclusive =
-                PredicateBuilder.and(
-                        builder.greaterThan(rowIdIndex, 29L), builder.lessThan(rowIdIndex, 41L));
-        Predicate filter =
-                PredicateBuilder.or(
-                        Arrays.asList(inclusive, exclusive, builder.equal(rowIdIndex, 50L)));
-        assertThat(filter.visit(visitor))
-                .contains(Arrays.asList(new Range(10, 20), new Range(30, 40), new Range(50, 50)));
-    }
-
-    @Test
-    public void testComparisonRangesAtLongLimits() {
-        assertThat(builder.greaterThan(rowIdIndex, Long.MAX_VALUE).visit(visitor))
-                .contains(Collections.emptyList());
-        assertThat(builder.lessThan(rowIdIndex, Long.MIN_VALUE).visit(visitor))
-                .contains(Collections.emptyList());
-        assertThat(builder.greaterOrEqual(rowIdIndex, Long.MAX_VALUE).visit(visitor))
-                .contains(Collections.singletonList(new Range(Long.MAX_VALUE, Long.MAX_VALUE)));
-        assertThat(builder.lessOrEqual(rowIdIndex, Long.MIN_VALUE).visit(visitor))
-                .contains(Collections.singletonList(new Range(Long.MIN_VALUE, Long.MIN_VALUE)));
-        assertThat(builder.greaterThan(rowIdIndex, null).visit(visitor))
-                .contains(Collections.emptyList());
-    }
-
-    @Test
     public void testInWithNullLiterals() {
         Predicate smallIn = builder.in(rowIdIndex, Arrays.asList(1L, null, 2L));
         assertThat(assertDoesNotThrow(() -> smallIn.visit(visitor)))

@@ -26,6 +26,7 @@ import org.apache.paimon.spark.commands.BucketExpression.quote
 import org.apache.paimon.spark.read.{BinPackingSplits, VariantExtractionInfo}
 import org.apache.paimon.table.{BucketMode, FileStoreTable, InnerTable}
 import org.apache.paimon.table.source.{DataSplit, Split}
+import org.apache.paimon.utils.Range
 
 import org.apache.spark.sql.PaimonUtils.fieldReference
 import org.apache.spark.sql.connector.expressions._
@@ -33,6 +34,8 @@ import org.apache.spark.sql.connector.expressions.filter.{Predicate => SparkPred
 import org.apache.spark.sql.connector.read.{SupportsReportOrdering, SupportsReportPartitioning, SupportsRuntimeV2Filtering}
 import org.apache.spark.sql.connector.read.partitioning.{KeyGroupedPartitioning, Partitioning, UnknownPartitioning}
 import org.apache.spark.sql.types.StructType
+
+import java.util.{List => JList}
 
 import scala.collection.JavaConverters._
 
@@ -49,7 +52,8 @@ case class PaimonScan(
     override val pushedVariantExtractions: Map[Seq[String], Seq[VariantExtractionInfo]] = Map.empty,
     override val pushedMapSelectedKeys: Map[String, Seq[String]] = Map.empty,
     preserveDataGrouping: Boolean = false,
-    override val pushedBucketFilters: Seq[Predicate] = Seq.empty)
+    override val pushedBucketFilters: Seq[Predicate] = Seq.empty,
+    override val rowRanges: Option[JList[Range]] = None)
   extends PaimonBaseScan(table)
   with SupportsReportPartitioning
   with SupportsReportOrdering {

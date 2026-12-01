@@ -63,29 +63,20 @@ public class RowIdPredicateVisitor implements PredicateVisitor<Optional<List<Ran
                 return Optional.of(Range.toRanges(rowIds));
             } else if (function instanceof Between) {
                 List<Object> literals = predicate.literals();
-                return bounds((Long) literals.get(0), (Long) literals.get(1));
-            } else if (function instanceof GreaterOrEqual || function instanceof GreaterThan) {
-                Long from = (Long) predicate.literals().get(0);
-                if (function instanceof GreaterThan && from != null) {
-                    from = from == Long.MAX_VALUE ? null : from + 1;
+                if (literals.get(0) == null || literals.get(1) == null) {
+                    return Optional.of(new ArrayList<>());
                 }
-                return bounds(from, Long.MAX_VALUE);
-            } else if (function instanceof LessOrEqual || function instanceof LessThan) {
-                Long to = (Long) predicate.literals().get(0);
-                if (function instanceof LessThan && to != null) {
-                    to = to == Long.MIN_VALUE ? null : to - 1;
+                long from = (Long) literals.get(0);
+                long to = (Long) literals.get(1);
+                // BETWEEN with inverted bounds (SQL allows BETWEEN 10 AND 5) is empty.
+                if (from > to) {
+                    // Mutable: the Or union path accumulates into the returned list.
+                    return Optional.of(new ArrayList<>());
                 }
-                return bounds(Long.MIN_VALUE, to);
+                return Optional.of(Collections.singletonList(new Range(from, to)));
             }
         }
         return Optional.empty();
-    }
-
-    private static Optional<List<Range>> bounds(Long from, Long to) {
-        if (from == null || to == null || from > to) {
-            return Optional.of(Collections.emptyList());
-        }
-        return Optional.of(Collections.singletonList(new Range(from, to)));
     }
 
     @Override

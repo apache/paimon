@@ -21,10 +21,9 @@ package org.apache.paimon.spark
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedQueryRefresh
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedQueryRefresh.{Input, Source, Target}
-import org.apache.paimon.utils.Range
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, EqualTo, Expression, GreaterThanOrEqual, LessThanOrEqual, Literal, MetadataAttribute, Or}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, MetadataAttribute}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, Project, Union}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 
@@ -34,9 +33,6 @@ import scala.collection.mutable
 /** Builds snapshot-pinned Spark plans for compound projections. */
 private[spark] object SparkMaterializedQueryRefresh {
 
-  private val RowId = "_ROW_ID"
-  private val MaxRowRangeDisjunctions = 128
-
   def bind(spark: SparkSession, query: LogicalPlan): FileStoreTable => Unit = {
     require(
       query.exists(_.isInstanceOf[Union]) && !query.exists {
@@ -45,7 +41,8 @@ private[spark] object SparkMaterializedQueryRefresh {
       },
       "Query refresh requires UNION ALL over Data Evolution tables."
     )
-    val relations = query.collect { case relation: DataSourceV2Relation => relation }.distinct
+    val bindings = query.collect { case relation: DataSourceV2Relation => relation }
+    val relations = bindings.distinct
     require(relations.nonEmpty, "Query refresh requires a Data Evolution source.")
     val tables = relations.map {
       relation =>
@@ -94,8 +91,9 @@ private[spark] object SparkMaterializedQueryRefresh {
         new Source(table, columns.asJava)
     }.toList
     val renderer = new QueryPlans(spark, indexes)
+    val bindingOrder = bindings.map(relation => Int.box(indexes(relation))).asJava
     target =>
-      new DataEvolutionMaterializedQueryRefresh(target, sources.asJava).refresh(
+      new DataEvolutionMaterializedQueryRefresh(target, sources.asJava, bindingOrder).refresh(
         (inputs, full, sink) => {
           val versions = inputs.asScala.toSeq
           if (full) {
@@ -131,28 +129,23 @@ private[spark] object SparkMaterializedQueryRefresh {
 
   private class QueryPlans(spark: SparkSession, indexes: Map[DataSourceV2Relation, Int]) {
 
-    private def input(relation: DataSourceV2Relation, inputs: Seq[Input]): Input = {
-      // Adding row ID metadata retains the resolved physical attributes of the original relation.
-      val index = indexes.getOrElse(
-        relation,
-        indexes.collectFirst {
-          case (original, index)
-              if original.table == relation.table &&
-                original.output.forall(relation.outputSet.contains) =>
-            index
-        }.get)
-      inputs(index)
-    }
-
-    def pin(plan: LogicalPlan, inputs: Seq[Input], before: Boolean): LogicalPlan =
+    def pin(
+        plan: LogicalPlan,
+        inputs: Seq[Input],
+        before: Boolean,
+        changedOnly: Boolean = false): LogicalPlan =
       plan.transformDown {
         case relation: DataSourceV2Relation =>
-          val version = input(relation, inputs)
-          val table = if (before) version.before() else version.after()
+          val version = inputs(indexes(relation))
+          val ranges = if (changedOnly) Some(version.ranges()) else None
+          val table =
+            if (ranges.exists(_.isEmpty)) null
+            else if (before) version.before()
+            else version.after()
           if (table == null) {
             LocalRelation(relation.output)
           } else {
-            SparkMaterializedQuery.pinnedRelation(relation, table)
+            SparkMaterializedQuery.pinnedRelation(relation, table, ranges)
           }
       }
 
@@ -162,63 +155,14 @@ private[spark] object SparkMaterializedQueryRefresh {
       sink.addFiles(execution.write(sink.writeTable(), PaimonUtils.createDataset(spark, plan)))
     }
 
-    private def asScan(plan: LogicalPlan): LogicalPlan = {
-      val relation = plan.asInstanceOf[DataSourceV2Relation]
-      relation.withMetadataColumns()
-    }
-
-    private def rowId(plan: LogicalPlan): Attribute =
-      plan.output.find(_.name == RowId).getOrElse {
-        throw new IllegalArgumentException("Expected a row-tracking source.")
-      }
-
     def writeChanges(query: LogicalPlan, inputs: Seq[Input], sink: Target): Unit = {
-      affectedPlan(query, inputs).foreach {
-        plan =>
-          SparkMaterializedRowChanges.stage(
-            spark,
-            pin(plan, inputs, before = true),
-            pin(plan, inputs, before = false),
-            sink)
+      if (inputs.exists(!_.ranges().isEmpty)) {
+        SparkMaterializedRowChanges.stage(
+          spark,
+          pin(query, inputs, before = true, changedOnly = true),
+          pin(query, inputs, before = false, changedOnly = true),
+          sink)
       }
     }
-
-    private def affectedPlan(plan: LogicalPlan, inputs: Seq[Input]): Option[LogicalPlan] =
-      plan match {
-        case relation: DataSourceV2Relation =>
-          val ranges = input(relation, inputs).ranges()
-          if (ranges.isEmpty) {
-            None
-          } else {
-            val scan = asScan(relation)
-            val id = rowId(scan)
-            val condition = Range
-              .coalesceSorted(ranges, MaxRowRangeDisjunctions)
-              .asScala
-              .map {
-                range =>
-                  val start = range.from
-                  val end = range.to
-                  if (start == end) EqualTo(id, Literal(start))
-                  else
-                    And(GreaterThanOrEqual(id, Literal(start)), LessThanOrEqual(id, Literal(end)))
-              }
-              .reduceLeft[Expression](Or)
-            Some(Project(relation.output, Filter(condition, scan)))
-          }
-        case unary @ (_: Project | _: Filter) =>
-          affectedPlan(unary.children.head, inputs).map(child => unary.withNewChildren(Seq(child)))
-        case branches: Union =>
-          val children = branches.children.zip(branches.children.map(affectedPlan(_, inputs)))
-          if (children.forall(_._2.isEmpty)) {
-            None
-          } else {
-            val changed = children.map {
-              case (child, rows) => rows.getOrElse(LocalRelation(child.output))
-            }
-            Some(branches.copy(children = changed))
-          }
-        case _ => throw new IllegalArgumentException("Expected an incremental query input.")
-      }
   }
 }

@@ -45,6 +45,8 @@ import scala.collection.JavaConverters._
 /** Applies the multiset difference of two projections without exposing their maintenance keys. */
 private[spark] object SparkMaterializedRowChanges {
 
+  private val MaxLocalDeleteRows = 256L
+
   def stage(spark: SparkSession, before: LogicalPlan, after: LogicalPlan, sink: Target): Unit = {
     val writeTable = sink.writeTable()
     val rowType = writeTable.rowType()
@@ -60,26 +62,20 @@ private[spark] object SparkMaterializedRowChanges {
           .persist(StorageLevel.MEMORY_AND_DISK))
     try {
       val deleted = changes.filter(_._2._1 < 0).mapValues(change => Math.negateExact(change._1))
-      val limit = Target.MAX_PROJECTED_DELETE_VALUES
-      val budget = maxDriverBytes(spark)
-      val maxKeyBytes = math.max(0L, budget / 2 / (limit + 1) - 128L)
-      val sample = DataEvolutionMaterializedQueryRefresh.readChangedInputs(
-        () =>
-          deleted
-            .map {
-              case pair @ (key, _) => if (key.bytes().length <= maxKeyBytes) Some(pair) else None
+      val budget = maxDriverBytes(spark) / 2 - 4096L
+      DataEvolutionMaterializedQueryRefresh
+        .readChangedInputs(() => summarizeDeletes(deleted, budget))
+        .foreach {
+          summary =>
+            summary.keys match {
+              case Some(keys) =>
+                sink.deleteCopies(
+                  keys.iterator.map { case (key, copies) => key -> Long.box(copies) }.toMap.asJava,
+                  budget)
+              case None =>
+                deleteDistributed(spark, deleted, summary.copies, budget, sink, writeTable)
             }
-            .coalesce(1)
-            .take(limit + 1))
-      if (sample.length <= limit && sample.forall(_.isDefined)) {
-        sink.deleteCopies(
-          sample.iterator.flatten
-            .map { case (key, copies) => key -> java.lang.Long.valueOf(copies) }
-            .toMap
-            .asJava)
-      } else {
-        deleteDistributed(spark, deleted, sink, writeTable)
-      }
+        }
       val added = changes.values.flatMap {
         case (count, row) if count > 0 =>
           Iterator.iterate(0L)(_ + 1L).takeWhile(_ < count).map(_ => row.get)
@@ -91,6 +87,34 @@ private[spark] object SparkMaterializedRowChanges {
     }
   }
 
+  case class DeleteSummary(copies: Long, bytes: Long, keys: Option[Vector[(ByteArrayKey, Long)]])
+
+  def summarizeDeletes(deleted: RDD[(ByteArrayKey, Long)], budget: Long): Option[DeleteSummary] = {
+    deleted
+      .map {
+        case entry @ (key, copies) =>
+          val bytes = 128L + key.bytes().length
+          val keys =
+            if (copies <= MaxLocalDeleteRows && bytes <= budget) Some(Vector(entry)) else None
+          0 -> DeleteSummary(copies, bytes, keys)
+      }
+      // The map tasks combine bounded summaries before the shuffle.
+      .reduceByKey(
+        (left, right) => {
+          val copies = Math.addExact(left.copies, right.copies)
+          val bytes = Math.addExact(left.bytes, right.bytes)
+          val keys = if (copies <= MaxLocalDeleteRows && bytes <= budget) {
+            for (a <- left.keys; b <- right.keys) yield a ++ b
+          } else None
+          DeleteSummary(copies, bytes, keys)
+        },
+        1
+      )
+      .values
+      .take(1)
+      .headOption
+  }
+
   private def maxDriverBytes(spark: SparkSession): Long = {
     val configured = spark.sparkContext.getConf.getSizeAsBytes("spark.driver.maxResultSize", "0")
     val limit = 16L * 1024 * 1024
@@ -100,13 +124,13 @@ private[spark] object SparkMaterializedRowChanges {
   private def deleteDistributed(
       spark: SparkSession,
       deleted: RDD[(ByteArrayKey, Long)],
+      expected: Long,
+      budget: Long,
       sink: Target,
       table: FileStoreTable): Unit = {
     import spark.implicits._
     DataEvolutionMaterializedQueryRefresh.readChangedInputs(
       () => {
-        val budget = maxDriverBytes(spark)
-        val expected = deleted.values.treeAggregate(0L)(Math.addExact, Math.addExact, depth = 4)
         val bitmap64 = table.coreOptions().deletionVectorBitmap64()
         val requested = deleted
           .map { case (key, copies) => (key.bytes(), copies) }
@@ -137,14 +161,14 @@ private[spark] object SparkMaterializedRowChanges {
           val (matched, bytes) = vectors
             .map {
               case (partition, anchor, vector, count) =>
-                (count.toLong, partition.length.toLong + 4L * anchor.length + vector.length + 256L)
+                (count.toLong, Target.deletionVectorBytes(partition.length, anchor, vector.length))
             }
             .treeAggregate((0L, 0L))(addTotals, addTotals, depth = 4)
           // Each value is capped at its requested count. The total verifies every value.
           if (matched != expected) {
             sink.rebuild("Projected rows from the previous source snapshots could not be matched.")
           }
-          if (bytes > budget / 2 - 4096L) {
+          if (bytes > budget) {
             sink.rebuild("Projected deletions exceed the driver budget.")
           }
           vectors.coalesce(1).collect().foreach {
