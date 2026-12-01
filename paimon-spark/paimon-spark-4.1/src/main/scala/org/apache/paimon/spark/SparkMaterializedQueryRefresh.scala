@@ -46,8 +46,7 @@ private[spark] object SparkMaterializedQueryRefresh {
       },
       "Query refresh requires UNION ALL over Data Evolution tables."
     )
-    val bindings = query.collect { case relation: DataSourceV2Relation => relation }
-    val relations = bindings.distinct
+    val relations = query.collect { case relation: DataSourceV2Relation => relation }.distinct
     require(relations.nonEmpty, "Query refresh requires a Data Evolution source.")
     val tables = relations.map {
       relation =>
@@ -96,9 +95,8 @@ private[spark] object SparkMaterializedQueryRefresh {
         new Source(table, columns.asJava)
     }.toList
     val renderer = new QueryPlans(spark, indexes)
-    val bindingOrder = bindings.map(relation => Int.box(indexes(relation))).asJava
     target =>
-      new DataEvolutionMaterializedQueryRefresh(target, sources.asJava, bindingOrder).refresh(
+      new DataEvolutionMaterializedQueryRefresh(target, sources.asJava).refresh(
         (inputs, full, sink) => {
           val versions = inputs.asScala.toSeq
           if (full) {

@@ -145,8 +145,6 @@ class DataEvolutionMaterializedDistinctViewTest extends PaimonSparkTestBase {
     val target = table("distinct_mv").snapshotManager().latestSnapshot()
     val state = target.refreshState()
     assert(state.sourceSnapshots().get(identity) == head.map(_.id()).getOrElse(0L))
-    assert(Option(state.sourceSnapshotUuids().get(identity)) == head.map(_.uuid()))
-    assert(state.sourceSchemaVersions().containsKey(identity))
     target
   }
 

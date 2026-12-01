@@ -57,23 +57,12 @@ abstract class DataEvolutionMaterializedQueryTestBase extends PaimonSparkTestBas
   protected def targetSnapshot: Snapshot = table("pose_mv").snapshotManager().latestSnapshot()
 
   protected def checkSourcePositions(snapshot: Snapshot, sources: Seq[String]): Unit = {
-    val current = sources.map {
+    val positions = sources.map {
       name =>
         val source = table(name)
-        sourceIdentity(source) -> (source, Option(source.snapshotManager().latestSnapshot()))
+        sourceIdentity(source) -> Option(source.snapshotManager().latestSnapshot()).fold(0L)(_.id())
     }
-    val state = snapshot.refreshState()
-    val positions = current.map { case (identity, (_, head)) => identity -> head.fold(0L)(_.id()) }
-    assert(state.sourceSnapshots().asScala.toMap == positions.toMap)
-    val uuids = current.flatMap {
-      case (identity, (_, head)) => head.map(value => identity -> value.uuid())
-    }
-    assert(state.sourceSnapshotUuids().asScala.toMap == uuids.toMap)
-    assert(state.sourceSchemaVersions().asScala.keySet == current.map(_._1).toSet)
-    current.foreach {
-      case (identity, (source, _)) =>
-        assert(state.sourceSchemaVersions().get(identity).startsWith(s"${source.schema().id()}:"))
-    }
+    assert(snapshot.refreshState().sourceSnapshots().asScala.toMap == positions.toMap)
   }
 
   protected def insertEvents(rows: String): Unit = {

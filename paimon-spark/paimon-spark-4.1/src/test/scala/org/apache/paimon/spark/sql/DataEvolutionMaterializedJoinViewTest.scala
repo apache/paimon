@@ -670,7 +670,8 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
           val remote = s"other.$dbName0.events"
           withTable("events", remote, "pose_mv") {
             createSources("INT", names = Seq("events", remote))
-            sql("INSERT INTO events VALUES (1, 7, 10), (2, 8, 20)")
+            sql("INSERT INTO events VALUES (1, 7, 10)")
+            sql("INSERT INTO events VALUES (2, 8, 20)")
             sql(s"INSERT INTO $remote VALUES (11, 7, 1), (12, 8, 2)")
             val left = table("events")
             val right = spark.sessionState.catalogManager
@@ -690,9 +691,9 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
             checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 11), Row(2, 22)))
             val first = table("pose_mv").latestSnapshot().get()
             val state = first.refreshState()
-            val cursors = state.sourceSnapshotUuids().asScala.map(_.swap).toMap
-            val leftCursor = cursors(left.latestSnapshot().get().uuid())
-            val rightCursor = cursors(right.latestSnapshot().get().uuid())
+            val cursors = state.sourceSnapshots().asScala.map(_.swap).toMap
+            val leftCursor = cursors(left.latestSnapshot().get().id())
+            val rightCursor = cursors(right.latestSnapshot().get().id())
             assert(leftCursor != rightCursor)
             val stable = rowIds("id").find(_._1 == 2).get
 
@@ -706,10 +707,6 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
             val progress = refreshed.refreshState()
             assert(progress.sourceSnapshots().get(leftCursor) == left.latestSnapshot().get().id())
             assert(progress.sourceSnapshots().get(rightCursor) == right.latestSnapshot().get().id())
-            assert(
-              progress
-                .sourceSnapshotUuids()
-                .get(rightCursor) == right.latestSnapshot().get().uuid())
           }
         }
     }
@@ -872,10 +869,6 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
     assert(state.sourceSnapshots().asScala.toMap == sources.map {
       case (key, value) => key -> Long.box(Option(value).map(_.id()).getOrElse(0L))
     })
-    assert(state.sourceSnapshotUuids().asScala.toMap == sources.collect {
-      case (key, value) if value != null => key -> value.uuid()
-    })
-    assert(state.sourceSchemaVersions().asScala.keySet == sources.keySet)
     snapshot
   }
 

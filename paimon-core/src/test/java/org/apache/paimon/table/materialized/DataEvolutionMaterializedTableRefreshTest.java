@@ -69,8 +69,6 @@ import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 
-import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caffeine;
-
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -254,35 +252,6 @@ public class DataEvolutionMaterializedTableRefreshTest {
                 .containsOnly(entry(0L, 100F), entry(1L, 110F), entry(2L, 120F));
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testRebuildsAfterReusingSourceSnapshotId(boolean advanceHead) throws Exception {
-        Snapshot first = append(source, event(10, 100, true));
-        Snapshot original = append(source, event(11, 110, true));
-        source.setSnapshotCache(Caffeine.newBuilder().build());
-        DataEvolutionMaterializedTableRefresh refresh = refresh(this::project);
-        assertThat(refresh.refresh()).isEqualTo(original.id());
-        assertThat(readTarget(target)).containsOnly(entry(0L, 100F), entry(1L, 110F));
-
-        FileStoreTable writer = FileStoreTableFactory.create(source.fileIO(), source.location());
-        writer.rollbackTo(first.id());
-        Snapshot replacement = append(writer, event(11, 130, true));
-        assertThat(replacement.id()).isEqualTo(original.id());
-        assertThat(replacement.uuid()).isNotEqualTo(original.uuid());
-        Snapshot head = advanceHead ? append(writer, event(12, 140, true)) : replacement;
-
-        assertThat(refresh.refresh()).isEqualTo(head.id());
-        assertProgress(head);
-        assertThat(latest(target).commitKind()).isEqualTo(Snapshot.CommitKind.OVERWRITE);
-        Map<Long, Float> expected = new HashMap<>();
-        expected.put(0L, 100F);
-        expected.put(1L, 130F);
-        if (advanceHead) {
-            expected.put(2L, 140F);
-        }
-        assertThat(readTarget(target)).containsExactlyInAnyOrderEntriesOf(expected);
-    }
-
     @Test
     void testAlignedRefreshRestoresFilteredRowsAndHistoricalRanges() throws Exception {
         target = createAlignedTarget();
@@ -348,8 +317,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
                         "rename_source",
                         dataEvolutionSchema()
                                 .column("a", DataTypes.INT())
-                                .column("b", DataTypes.INT())
-                                .column("c", DataTypes.INT()));
+                                .column("b", DataTypes.INT()));
         target =
                 createTable(
                         "rename_target",
@@ -357,7 +325,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
                                 .column(SOURCE_ROW_ID, DataTypes.BIGINT().notNull())
                                 .column("value", DataTypes.INT())
                                 .option(CoreOptions.FILE_FORMAT.key(), "row"));
-        Snapshot head = append(source, GenericRow.of(10, 20, 30));
+        Snapshot head = append(source, GenericRow.of(10, 20));
         List<String> columns = Collections.singletonList("a");
         DataEvolutionMaterializedTableRefresh.Projection project =
                 row -> GenericRow.of(row.getInt(0));
@@ -378,36 +346,6 @@ public class DataEvolutionMaterializedTableRefreshTest {
                                 .refresh())
                 .isEqualTo(head.id());
         assertThat(readIntValues(target)).containsExactly(20);
-        assertProgress(head);
-
-        long renamedSchemaId = source.schema().id();
-        source.rollbackSchema(head.schemaId());
-        catalog.alterTable(identifier, SchemaChange.renameColumn("a", "old_a"), false);
-        catalog.alterTable(identifier, SchemaChange.renameColumn("c", "a"), false);
-        source = (FileStoreTable) catalog.getTable(identifier);
-        assertThat(source.schema().id()).isEqualTo(renamedSchemaId);
-        assertThat(latest(source)).isEqualTo(head);
-
-        assertThat(
-                        new DataEvolutionMaterializedTableRefresh(source, target, columns, project)
-                                .refresh())
-                .isEqualTo(head.id());
-        assertThat(readIntValues(target)).containsExactly(30);
-        assertProgress(head);
-    }
-
-    @Test
-    void testRebuildsFromIdOnlyProgress() throws Exception {
-        Snapshot head = append(source, event(10, 100, true));
-        try (TableCommitImpl commit = target.newCommit("id-only")) {
-            commit.commitRefresh(
-                    Collections.emptyList(),
-                    new RefreshState(Collections.singletonMap(sourceId(), head.id())));
-        }
-        assertThat(readTarget(target)).isEmpty();
-
-        assertThat(refresh(this::project).refresh()).isEqualTo(head.id());
-        assertThat(readTarget(target)).containsOnly(entry(0L, 100F));
         assertProgress(head);
     }
 
@@ -643,8 +581,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
                         output,
                         Collections.singletonList(
                                 new DataEvolutionMaterializedQueryRefresh.Source(
-                                        source, Collections.singletonList("id"))),
-                        Collections.singletonList(0));
+                                        source, Collections.singletonList("id"))));
         AtomicInteger attempts = new AtomicInteger();
         DataEvolutionMaterializedQueryRefresh.QueryWriter writer =
                 (inputs, full, sink) -> {
@@ -894,11 +831,6 @@ public class DataEvolutionMaterializedTableRefreshTest {
         String sourceId = sourceId();
         assertThat(progress.sourceSnapshots())
                 .containsExactlyEntriesOf(Collections.singletonMap(sourceId, head.id()));
-        assertThat(progress.sourceSnapshotUuids())
-                .containsExactlyEntriesOf(Collections.singletonMap(sourceId, head.uuid()));
-        assertThat(progress.sourceSchemaVersions()).containsOnlyKeys(sourceId);
-        assertThat(progress.sourceSchemaVersions().get(sourceId))
-                .startsWith(source.schema().id() + ":");
     }
 
     private String sourceId() {

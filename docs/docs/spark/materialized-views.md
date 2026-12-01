@@ -92,13 +92,16 @@ and evaluates changes on the Spark driver. A query without `WHERE` rebuilds affe
 row-ID ranges. A filtered query evaluates the affected rows in the previous and current source
 snapshots, then applies the change in the count of each projected result. Both paths handle
 partial-column updates and deletion-vector changes. Paimon commits the refreshed data and source
-progress in the same target snapshot. An unchanged source keeps the current target snapshot.
+progress in the same target snapshot. An unchanged source snapshot keeps the current target
+snapshot when it uses the current read schema.
 Paimon can rebuild the view when the source read schema changes, the required source history
 is unavailable, or filtered changes exceed the in-memory budget.
 
 Run refreshes for a given view one at a time and use the same SQL session settings, such as
 the session time zone, for creation and refresh. Use `DROP TABLE` to remove the
 materialization. Recreate the view to change its query definition.
+Recreate the view after a source rollback that reuses snapshot IDs or a rename that makes the
+definition resolve to different tables.
 
 ## Combine projections with UNION ALL
 
@@ -115,8 +118,8 @@ Both inputs are Data Evolution tables. Paimon evaluates the affected row-ID rang
 source at its previous and current snapshots. Spark applies the difference in result
 multiplicity across the branches, so identical copies that move between sources can retain
 their existing target rows. Paimon commits every source position with the refreshed data
-in one snapshot. It can rebuild if history is unavailable, the read schema changes, or a
-source name resolves to a different table.
+in one snapshot. It can rebuild if history is unavailable, the read schema changes, or the set
+of source tables changes.
 
 ## Distinct projections
 
@@ -215,31 +218,8 @@ WHERE enabled;
 REFRESH MATERIALIZED VIEW paimon.default.event_totals;
 ```
 
-Paimon saves the counts and exact sums needed to refresh `COUNT`, integer `SUM` and
-`AVG`, and decimal `SUM`. Refresh subtracts the contributions in the previous snapshot
-and adds the contributions in the current snapshot for the changed row-ID ranges.
-
-For `MIN` and `MAX` over boolean, integer, date, or decimal values, Paimon saves the current
-extremum. A change that removes the current extremum triggers a search for another row with the
-same value or the next qualifying value. File statistics can prune files outside the search
-bounds for physical columns. When equality cannot prune files, Spark can check for surviving
-copies in the same scan that looks for replacement values.
-
-For `COUNT(DISTINCT ...)`, Spark checks whether tuples found only before or only after a change
-also occur among unchanged rows. The count follows the resulting membership changes. Tuples
-with a NULL argument do not contribute to the count. A small set of fixed-width physical keys
-can prune unrelated files. Other candidate key sets stay in Spark's distributed execution.
-Replay supports column and literal DISTINCT arguments with ordinary comparisons or boolean
-tests in aggregate filters. Queries with computed DISTINCT arguments or other filtered
-expressions use full evaluation to preserve Spark's evaluation order.
-
-Paimon stores the intermediate aggregate row in a file referenced by the target snapshot.
-The snapshot publishes the result, intermediate state, and source position together, including
-when the projected value stays the same or `HAVING` hides the result.
-
-Paimon rebuilds the scalar result if the read schema changes, the required history is
-unavailable, the intermediate state is missing when needed, or the accumulator cannot
-reproduce Spark's result exactly. Floating-point
-`SUM` and `AVG` and decimal `AVG` use full evaluation to preserve Spark's arithmetic
-and rounding behavior. A query also uses full evaluation if it contains `MIN` or `MAX`
-over another input type.
+Refresh pins the current source snapshot. Spark evaluates the complete scalar query when
+qualifying rows may have changed, when the read schema changes, or when the required source
+history is unavailable. Paimon replaces the result and commits the source position in the same
+target snapshot. If changed row-ID ranges and eligible `WHERE` predicates establish that the
+result is unaffected, Paimon advances only the source position.

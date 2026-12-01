@@ -29,26 +29,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 class RefreshStateTest {
 
     @Test
-    void readsSourceProgressWithoutOptionalFields() {
+    void roundTripsSourceProgress() {
         RefreshState state =
                 JsonSerdeUtil.fromJson("{\"sourceSnapshots\":{\"source\":2}}", RefreshState.class);
 
         assertThat(state).isEqualTo(new RefreshState(Collections.singletonMap("source", 2L)));
-        assertThat(state.sourceBindings()).isEmpty();
-        assertThat(JsonSerdeUtil.toJson(state)).doesNotContain("sourceBindings");
-    }
-
-    @Test
-    void roundTripsSourceProgressAndBindings() {
-        RefreshState state =
-                new RefreshState(
-                        Collections.singletonMap("source", 2L),
-                        Collections.singletonMap("source", "snapshot-uuid"),
-                        Collections.singletonMap("source", "schema-version"),
-                        Collections.singletonList("source"));
-        RefreshState restored =
-                JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(state), RefreshState.class);
-        assertThat(restored).isEqualTo(state).hasSameHashCodeAs(state);
-        assertThat(restored.sourceBindings()).containsExactly("source");
+        assertThat(JsonSerdeUtil.toFlatJson(state))
+                .isEqualTo("{\"sourceSnapshots\":{\"source\":2}}");
     }
 }
