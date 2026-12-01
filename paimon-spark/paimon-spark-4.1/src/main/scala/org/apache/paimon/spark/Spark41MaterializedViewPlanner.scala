@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.analysis.{FunctionRegistry, Resolver, Unres
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, AttributeReference, BaseGroupingSets, Exists, Expression, Generator, InSubquery, LateralSubquery, ListQuery, Not, OuterReference, SubqueryExpression, UnresolvedWindowExpression, WindowExpression}
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, ReplaceExpressions}
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Filter, Generate, Join, LateralJoin, LogicalPlan, OneRowRelation, Project, SetOperation, SubqueryAlias, Union, Unpivot, UnresolvedWith, WithCTE, WithWindowDefinition}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Filter, Generate, GlobalLimit, Join, LateralJoin, LocalLimit, LogicalPlan, OneRowRelation, Project, SetOperation, Sort, SubqueryAlias, Union, Unpivot, UnresolvedWith, WithCTE, WithWindowDefinition}
 import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 
@@ -60,7 +60,7 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
     val compound = parsed.exists {
       case _: Union | _: SetOperation | _: Generate | _: Join | _: LateralJoin | _: Unpivot |
           _: UnresolvedTVFAliases | _: UnresolvedTableValuedFunction | _: UnresolvedWith |
-          _: WithWindowDefinition =>
+          _: WithWindowDefinition | _: GlobalLimit =>
         true
       case node if node.expressions.exists(_.exists {
             case _: WindowExpression | _: UnresolvedWindowExpression => true
@@ -244,7 +244,7 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
         filter.copy(condition = condition, child = qualify(filter.child))
       case _: Project | _: SubqueryAlias | _: Distinct | _: SetOperation | _: Union | _: Generate |
           _: Join | _: Aggregate | _: UnresolvedHaving | _: UnresolvedSubqueryColumnAliases |
-          _: WithWindowDefinition =>
+          _: WithWindowDefinition | _: GlobalLimit | _: LocalLimit | _: Sort =>
         qualifyChildren(plan)
       case lateral: LateralJoin =>
         lateral.copy(

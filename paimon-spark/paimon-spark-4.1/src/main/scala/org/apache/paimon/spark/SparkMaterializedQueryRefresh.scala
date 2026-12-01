@@ -32,7 +32,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.optimizer.{PullupCorrelatedPredicates, PushDownPredicates, RewritePredicateSubquery}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Expand, Filter, Generate, HintInfo, Join, JoinHint, Limit, LocalRelation, LogicalPlan, Project, SetOperation, SHUFFLE_MERGE, Union, Window}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Expand, Filter, Generate, GlobalLimit, HintInfo, Join, JoinHint, Limit, LocalLimit, LocalRelation, LogicalPlan, Project, SetOperation, SHUFFLE_MERGE, Sort, Union, Window}
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
@@ -53,9 +53,11 @@ private[spark] object SparkMaterializedQueryRefresh {
   private val SelectRequirement = "Query refresh requires a SELECT over Data Evolution tables."
 
   def bind(spark: SparkSession, query: LogicalPlan): FileStoreTable => Unit = {
+    val orderedLimit = SparkMaterializedTopKRefresh.orderedLimitOperators(query)
     query.foreachWithSubqueries {
       case _: Project | _: Filter | _: Distinct | _: Expand | _: SetOperation | _: Union |
           _: DataSourceV2Relation | _: Window =>
+      case node @ (_: GlobalLimit | _: LocalLimit | _: Sort) if orderedLimit.exists(_ eq node) =>
       case join: Join =>
         require(
           joinKeys(join).nonEmpty,
@@ -475,7 +477,8 @@ private[spark] object SparkMaterializedQueryRefresh {
       else {
         distinctStrategy(plan).getOrElse {
           val rows = rowStrategy(plan)
-          if (rows.incremental) rows else finiteWindowStrategy(plan).getOrElse(FullQuery)
+          if (rows.incremental) rows
+          else topKStrategy(plan).orElse(finiteWindowStrategy(plan)).getOrElse(FullQuery)
         }
       }
     }
@@ -522,6 +525,43 @@ private[spark] object SparkMaterializedQueryRefresh {
 
     private def replay(plan: LogicalPlan, inputs: Seq[Input], before: Boolean): LogicalPlan =
       verifyWindowOrder(pin(plan, inputs, before))
+
+    private def topKStrategy(query: LogicalPlan): Option[Strategy] =
+      SparkMaterializedTopKRefresh
+        .bind(query)
+        .filter(prefix => canProbeKeys(prefix.input) && canFindChanges(prefix.input))
+        .map {
+          prefix =>
+            new Strategy {
+              override def write(inputs: Seq[Input], sink: Target): Unit = {
+                def take(plan: LogicalPlan): Option[CatalystRow] =
+                  compactSample(spark, plan, 1).getOrElse {
+                    sink.rebuild("The top-K boundary exceeds the driver budget.")
+                    Array.empty[CatalystRow]
+                  }.headOption
+
+                affectedPlan(prefix.input, inputs).foreach {
+                  changed =>
+                    val target =
+                      DataSourceV2Relation.create(SparkTable(sink.readTable()), None, None)
+                    val previousBound =
+                      prefix.previousBound(target, pin(prefix.input, inputs, before = true), take)
+                    if (
+                      previousBound.forall(
+                        bound => hasRows(Filter(bound, atBothSnapshots(changed, inputs))))
+                    ) {
+                      val current = pin(prefix.input, inputs, before = false)
+                      // The persisted target records the rows actually chosen among ties.
+                      SparkMaterializedRowChanges.stage(
+                        spark,
+                        target,
+                        prefix.refresh(current, previousBound, take),
+                        sink)
+                    }
+                }
+              }
+            }
+        }
 
     private def verifyWindowOrder(plan: LogicalPlan): LogicalPlan = {
       plan.foreachUp {

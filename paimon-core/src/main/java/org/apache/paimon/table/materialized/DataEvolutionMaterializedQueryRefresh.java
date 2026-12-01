@@ -259,6 +259,14 @@ public final class DataEvolutionMaterializedQueryRefresh {
             return table;
         }
 
+        /** Reads the target snapshot used to compute this refresh. */
+        public FileStoreTable readTable() {
+            if (base == null) {
+                rebuild("Missing target snapshot for projected row lookup.");
+            }
+            return atSnapshot(table, base);
+        }
+
         public void addFiles(List<CommitMessage> messages) {
             this.messages.addAll(messages);
         }
@@ -269,10 +277,7 @@ public final class DataEvolutionMaterializedQueryRefresh {
 
         /** Plans the pinned target rows and their physical locations for distributed deletion. */
         public TargetDeletionScan deletionScan() {
-            if (base == null) {
-                rebuild("Missing target snapshot for projected row deletion.");
-            }
-            return new TargetDeletionScan(atSnapshot(table, base));
+            return new TargetDeletionScan(readTable());
         }
 
         /** Stages a vector of positions selected from the pinned target. */
