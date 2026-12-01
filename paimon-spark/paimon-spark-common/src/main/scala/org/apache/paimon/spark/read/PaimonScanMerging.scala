@@ -20,12 +20,16 @@ package org.apache.paimon.spark.read
 
 import org.apache.paimon.table.Table
 
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.connector.catalog.TableCapability
 
 /**
- * Capabilities that let Spark merge scans of a Paimon table. None before Spark 4.3; the Spark 4.3
- * build replaces this object.
+ * Capabilities that let Spark merge scans of a Paimon table, and a rule that applies a statement's
+ * options to them. None before Spark 4.3; the Spark 4.3 build replaces this object.
  */
-object PaimonScanMerging {
+object PaimonScanMerging extends Rule[LogicalPlan] {
   def capabilities(table: Table): Seq[TableCapability] = Seq.empty
+
+  override def apply(plan: LogicalPlan): LogicalPlan = plan
 }
