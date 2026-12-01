@@ -98,9 +98,8 @@ abstract class PaimonBaseScan(table: InnerTable)
 
     val candidates = super.filterAttributes()
     table match {
-      // A fallback or chain scan can have different masks on each branch.
-      case _: FallbackReadFileStoreTable => candidates
-      case _: FileStoreTable if coreOptions.queryAuthEnabled() && candidates.nonEmpty =>
+      case fileTable: FileStoreTable
+          if candidates.nonEmpty && queryAuthEnabledOnAnyBranch(fileTable) =>
         // Spark can ask during logical optimization, before a SQL execution starts.
         val masks = queryAuthMaskedColumns
         if (masks.isPresent) {
@@ -232,6 +231,13 @@ abstract class PaimonBaseScan(table: InnerTable)
 object PaimonBaseScan {
 
   private case class SearchResult(result: GlobalIndexResult, snapshot: Snapshot)
+
+  private def queryAuthEnabledOnAnyBranch(table: FileStoreTable): Boolean = table match {
+    case fallback: FallbackReadFileStoreTable =>
+      queryAuthEnabledOnAnyBranch(fallback.wrapped()) || queryAuthEnabledOnAnyBranch(
+        fallback.other())
+    case _ => table.coreOptions().queryAuthEnabled()
+  }
 
   private[spark] def withSearchResult(
       scan: InnerTableScan,

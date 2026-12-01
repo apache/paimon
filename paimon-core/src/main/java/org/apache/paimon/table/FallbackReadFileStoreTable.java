@@ -55,6 +55,7 @@ import org.apache.paimon.utils.Filter;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.SegmentsCache;
+import org.apache.paimon.utils.SetUtils;
 import org.apache.paimon.utils.TypeUtils;
 
 import org.slf4j.Logger;
@@ -345,6 +346,11 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
     private static class EmptyBranchScan implements DataTableScan {
 
         @Override
+        public Optional<Set<String>> queryAuthMaskedColumns() {
+            return Optional.of(Collections.emptySet());
+        }
+
+        @Override
         public DataTableScan withShard(int indexOfThisSubtask, int numberOfParallelSubtasks) {
             return this;
         }
@@ -563,6 +569,18 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
             this.scanCreator = scanCreator;
             this.mainScan = scanCreator.apply(wrappedTable);
             this.fallbackScan = scanCreator.apply(fallbackTable);
+        }
+
+        @Override
+        public Optional<Set<String>> queryAuthMaskedColumns() {
+            // A partition filter is forwarded to both scans, so either branch can rule out a key.
+            Optional<Set<String>> mainMasks = mainScan.queryAuthMaskedColumns();
+            if (!mainMasks.isPresent()) {
+                return Optional.empty();
+            }
+            return fallbackScan
+                    .queryAuthMaskedColumns()
+                    .map(fallbackMasks -> SetUtils.union(mainMasks.get(), fallbackMasks));
         }
 
         @Override
