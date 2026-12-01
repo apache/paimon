@@ -18,6 +18,7 @@
 
 import logging
 from bisect import bisect_left
+from functools import partial
 from pathlib import Path
 
 from pypaimon.multimodal.lerobot.loader import (
@@ -28,7 +29,54 @@ from pypaimon.multimodal.lerobot.source import (
 )
 
 
-_CANCEL_DRAIN_SECONDS = 1.0
+class _PreparedFiles:
+    """Own prepared files until the driver acknowledges receiving them."""
+
+    def __init__(self, table):
+        self.table = table
+        self.pending = {}
+        self.aborted = False
+
+    def register(self, key, messages):
+        self.pending[key] = messages
+        if self.aborted:
+            from pypaimon.multimodal.lerobot.loader import _abort_messages
+            _abort_messages(self.table, messages)
+            del self.pending[key]
+
+    def acknowledge(self, key):
+        self.pending.pop(key, None)
+
+    def abort(self):
+        from pypaimon.multimodal.lerobot.loader import _abort_messages
+        # Registering after failure must also remove the late worker's files.
+        self.aborted = True
+        messages = [message for group in self.pending.values() for message in group]
+        _abort_messages(self.table, messages)
+        self.pending.clear()
+
+
+def _register_prepared(owner, key, messages):
+    import ray
+    ray.get(owner.register.remote(key, messages))
+
+
+def _abort_preparation(ray, owner, pending, table, messages):
+    # The actor is not cancelled with the workers. Mark failure first, so a
+    # worker preparing after the driver returns also has its files removed.
+    try:
+        ray.get(owner.abort.remote())
+    except Exception:
+        logging.exception("Failed to abort unacknowledged LeRobot files.")
+    for task in pending:
+        try:
+            ray.cancel(task)
+        except Exception:
+            logging.exception("Failed to cancel LeRobot import task.")
+    try:
+        _abort_messages(table, messages)
+    except Exception:
+        logging.exception("Failed to abort prepared LeRobot files.")
 
 
 def _require_ray():
@@ -82,6 +130,10 @@ def _task_groups(info, episodes, video_fields, parallelism):
 def _prepare_group(table, source_path, source_options, info, schema,
                    batch_size, metadata, video_fields, episode_indices, transform=None):
     messages = None
+    owner = metadata.get("_prepared_files")
+    on_prepared = (partial(_register_prepared, owner,
+                           (metadata["_source_ordinal"], episode_indices[0]))
+                   if owner is not None else None)
     try:
         with _resolved_source(source_path, source_options) as (source, current_info):
             if current_info != info:
@@ -90,13 +142,15 @@ def _prepare_group(table, source_path, source_options, info, schema,
             try:
                 messages = _prepare_dataset(
                     table, dataset, info, source, schema, batch_size,
-                    metadata, video_fields, episode_indices, transform=transform)
+                    metadata, video_fields, episode_indices, transform=transform,
+                    on_prepared=on_prepared)
             finally:
                 dataset.close()
         return messages
     except BaseException:
-        # Retain ownership until both the dataset and source have closed.
-        if messages is not None:
+        # With a registry, ownership outlives this worker, including source
+        # closing and Ray result serialization. Only the driver acknowledges it.
+        if messages is not None and owner is None:
             try:
                 _abort_messages(table, messages)
             except Exception:
@@ -114,46 +168,29 @@ def _write_dataset_ray(table, dataset, info, source, source_schema, batch_size,
         # Share only validated metadata, never the driver's dataset or open streams.
         table_ref = ray.put(table.raw_table)
         info_ref = ray.put(info)
+        owner = ray.remote(num_cpus=0)(_PreparedFiles).remote(table_ref)
         metadata_ref = ray.put({
             "episodes": metadata["episodes"],
             "subtask_indices": metadata["subtask_indices"],
+            "_prepared_files": owner,
+            "_source_ordinal": 0,
         })
         prepare = ray.remote(num_cpus=1, max_retries=0)(_prepare_group)
-        pending = []
+        pending = {}
         messages = []
         try:
             for group in groups:
-                pending.append(prepare.remote(
+                pending[prepare.remote(
                     table_ref, source.path, source_options, info_ref,
-                    source_schema, batch_size, metadata_ref, video_fields, group))
+                    source_schema, batch_size, metadata_ref, video_fields, group)] = (0, group[0])
             while pending:
-                ready, _ = ray.wait(pending, num_returns=1)
-                messages.extend(ray.get(ready[0]))
-                pending.remove(ready[0])
+                ready, _ = ray.wait(list(pending), num_returns=1)
+                task = ready[0]
+                key = pending.pop(task)
+                messages.extend(ray.get(task))
+                ray.get(owner.acknowledge.remote(key))
         except BaseException:
-            # Soft cancellation raises KeyboardInterrupt in running Ray tasks,
-            # allowing their writer cleanup to run. Never wait without a bound.
-            for task in pending:
-                try:
-                    ray.cancel(task)
-                except Exception:
-                    logging.exception("Failed to cancel LeRobot import task.")
-            if pending:
-                try:
-                    ready, _ = ray.wait(
-                        pending, num_returns=len(pending),
-                        timeout=_CANCEL_DRAIN_SECONDS)
-                    for task in ready:
-                        try:
-                            messages.extend(ray.get(task, timeout=0))
-                        except Exception:
-                            pass
-                except Exception:
-                    logging.exception("Failed to drain cancelled LeRobot tasks.")
-            try:
-                _abort_messages(table.raw_table, messages)
-            except Exception:
-                logging.exception("Failed to abort prepared LeRobot files.")
+            _abort_preparation(ray, owner, pending, table.raw_table, messages)
             raise
 
         return _commit_messages(table_commit, messages)
@@ -176,6 +213,7 @@ def _prepare_merged_source(table, source_path, source_options, info, schema,
 def _prepare_sources_ray(table, plans, source_options, batch_size, parallelism):
     ray = _require_ray()
     table_ref = ray.put(table)
+    owner = ray.remote(num_cpus=0)(_PreparedFiles).remote(table_ref)
     prepare = ray.remote(num_cpus=1, max_retries=0)(_prepare_merged_source)
 
     def arguments():
@@ -184,15 +222,18 @@ def _prepare_sources_ray(table, plans, source_options, batch_size, parallelism):
             metadata_ref = ray.put({
                 "episodes": plan["metadata"]["episodes"],
                 "subtask_indices": plan["metadata"]["subtask_indices"],
+                "_prepared_files": owner,
+                "_source_ordinal": ordinal,
             })
             mapping_ref = ray.put({key: plan[key] for key in (
                 "dataset_id", "frame_offset", "episode_offset",
                 "task_index", "subtask_index") if key in plan})
             for group in _task_groups(plan["info"], plan["dataset"]._episodes,
                                       plan["videos"], parallelism):
-                yield ordinal, (table_ref, plan["source"].path, source_options,
-                                info_ref, plan["schema"], batch_size, metadata_ref,
-                                plan["videos"], mapping_ref, group)
+                args = (table_ref, plan["source"].path, source_options,
+                        info_ref, plan["schema"], batch_size, metadata_ref,
+                        plan["videos"], mapping_ref, group)
+                yield (ordinal, group[0]), args
 
     tasks = iter(arguments())
     pending, messages = {}, []
@@ -205,36 +246,19 @@ def _prepare_sources_ray(table, plans, source_options, batch_size, parallelism):
                 if item is None:
                     exhausted = True
                 else:
-                    ordinal, args = item
-                    pending[prepare.remote(*args)] = ordinal
+                    key, args = item
+                    pending[prepare.remote(*args)] = key
             if not pending:
                 break
             ready, _ = ray.wait(list(pending), num_returns=1)
             task = ready[0]
+            key = pending.pop(task)
             prepared, stats = ray.get(task)
             messages.extend(prepared)
-            ordinal = pending.pop(task)
+            ordinal = key[0]
             plans[ordinal]["control_stats"].update(stats)
+            ray.get(owner.acknowledge.remote(key))
         return messages
     except BaseException:
-        for task in pending:
-            try:
-                ray.cancel(task)
-            except Exception:
-                logging.exception("Failed to cancel LeRobot import task.")
-        if pending:
-            try:
-                ready, _ = ray.wait(list(pending), num_returns=len(pending), timeout=_CANCEL_DRAIN_SECONDS)
-                for task in ready:
-                    try:
-                        prepared, _ = ray.get(task, timeout=0)
-                        messages.extend(prepared)
-                    except Exception:
-                        pass
-            except Exception:
-                logging.exception("Failed to drain cancelled LeRobot tasks.")
-        try:
-            _abort_messages(table, messages)
-        except Exception:
-            logging.exception("Failed to abort prepared LeRobot files.")
+        _abort_preparation(ray, owner, pending, table, messages)
         raise

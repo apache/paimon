@@ -109,7 +109,7 @@ def _abort_messages(table, messages):
 
 def _prepare_dataset(
         table, dataset, info, source, source_schema, batch_size, metadata,
-        video_fields=(), episode_indices=None, transform=None):
+        video_fields=(), episode_indices=None, transform=None, on_prepared=None):
     from pypaimon.common.options import CoreOptions
     remux_videos = table.options.options.get(CoreOptions.WRITE_LEROBOT_REMUX_EPISODES)
     if video_fields and remux_videos:
@@ -211,6 +211,13 @@ def _prepare_dataset(
                 % (expected_rows, row_count))
         messages = table_write.prepare_commit()
         prepared = True
+        if on_prepared is not None:
+            # Transfer ownership before writer.close(), which can also fail.
+            try:
+                on_prepared(messages)
+            except BaseException:
+                _abort_messages(table, messages)
+                raise
         return messages
     except BaseException:
         if table_write is not None and not prepared:
@@ -222,9 +229,9 @@ def _prepare_dataset(
                 try:
                     table_write.close()
                 except BaseException:
-                    # prepare_commit handed off these files; writer.abort() no
-                    # longer owns them, and no caller has received the messages.
-                    if messages is not None:
+                    # Without a callback, no caller has received these files
+                    # and writer.abort() no longer owns them after prepare.
+                    if messages is not None and on_prepared is None:
                         try:
                             _abort_messages(table, messages)
                         except Exception:

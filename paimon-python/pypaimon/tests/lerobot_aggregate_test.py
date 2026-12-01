@@ -2207,6 +2207,8 @@ def test_ray_groups_within_each_source(setup, ray_cluster, multiple):
     def track_remote(**options):
         def decorate(function):
             worker = remote(**options)(function)
+            if isinstance(function, type):
+                return worker
 
             class TrackedWorker:
                 def remote(self, *args):

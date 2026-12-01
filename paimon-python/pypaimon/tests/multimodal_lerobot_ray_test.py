@@ -85,8 +85,8 @@ def _wait_for_worker_cleanup(test, tasks):
     import ray
 
     if tasks:
-        # The driver bounds cancellation draining to one second. A cancelled
-        # sibling can still be running its finally blocks when import raises.
+        # A cancelled sibling can still be closing an unprepared writer after
+        # the driver has aborted all registered and acknowledged files.
         _, pending = ray.wait(list(tasks), num_returns=len(tasks), timeout=10)
         test.assertFalse(pending, "Cancelled workers did not finish cleanup")
 
@@ -586,14 +586,12 @@ class LeRobotRayImportTest(unittest.TestCase):
                     from pypaimon.write.table_write import BatchTableWrite
                     from pypaimon.write.write_dispatch import NativeBatchTableWrite
 
-                    if args[-1][0] != 0:
-                        return _prepare_merged_source(*args)
-
                     def failing_close(original):
                         def fail_close(write):
                             original(write)
-                            trace.write_text(json.dumps(
-                                [path.name for path in _bucket_files(args[0])]))
+                            with trace.open("a") as record:
+                                record.write(json.dumps(
+                                    [path.name for path in _bucket_files(args[0])]) + "\n")
                             raise error_type("injected writer close")
                         return fail_close
 
@@ -607,13 +605,120 @@ class LeRobotRayImportTest(unittest.TestCase):
                         self.conn.load_from_lerobot(
                             table_name, self.source, parallelism=2)
                 _wait_for_worker_cleanup(self, tasks)
-                before = json.loads(trace.read_text())
+                before = [name for line in trace.read_text().splitlines() for name in json.loads(line)]
                 self.assertTrue(any(name.endswith(".parquet") for name in before), before)
                 self.assertFalse(any(".vector." in name for name in before), before)
                 self.assertTrue(any(name.endswith(".blob") for name in before), before)
                 table = self.conn.get_table(table_name + "_frames").raw_table
                 self.assertIsNone(table.snapshot_manager().get_latest_snapshot())
                 self.assertEqual([], _bucket_files(table))
+
+    def test_cancel_after_preparing_before_delivering_result_aborts_files(self):
+        self._source()
+        prepared = self.root / "sibling_prepared.json"
+        stopped = self.root / "sibling_stopped"
+        from pypaimon.multimodal.lerobot.ray_loader import _prepare_merged_source
+
+        def prepare(*args):
+            if args[-1][0] == 0:
+                deadline = time.monotonic() + 30
+                while not prepared.exists():
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("Sibling did not prepare its files")
+                    time.sleep(0.01)
+                raise ValueError("failure before sibling result delivery")
+            result = _prepare_merged_source(*args)
+            prepared.write_text(json.dumps([str(path) for path in _bucket_files(args[0])]))
+            try:
+                # Files are prepared, but the Ray task has not delivered its
+                # result. Cancellation here must not lose their cleanup owner.
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    time.sleep(0.01)
+                return result
+            finally:
+                stopped.touch()
+
+        with _track_ray_tasks() as tasks, \
+                patch("pypaimon.multimodal.lerobot.ray_loader._prepare_merged_source", prepare):
+            with self.assertRaisesRegex(Exception, "failure before sibling result delivery"):
+                self.conn.load_from_lerobot(
+                    "undelivered", self.source, parallelism=2, tag_name="imported")
+        table = self.conn.get_table("undelivered_frames").raw_table
+        self.assertEqual([], _bucket_files(table))
+        _wait_for_worker_cleanup(self, tasks)
+        self.assertTrue(stopped.exists())
+        before = json.loads(prepared.read_text())
+        self.assertTrue(any(path.endswith(".parquet") for path in before), before)
+        self.assertTrue(any(path.endswith(".blob") for path in before), before)
+        self.assertIsNone(table.snapshot_manager().get_latest_snapshot())
+        self.assertFalse(table.tag_manager().tag_exists("imported"))
+        self.assertEqual([], _bucket_files(table))
+
+    def test_files_prepared_after_driver_failure_are_aborted(self):
+        self._source()
+        started = self.root / "late_worker_started"
+        release = self.root / "release_late_worker"
+        prepared = self.root / "late_worker_files.json"
+        from pypaimon.multimodal.lerobot.ray_loader import _prepare_merged_source
+
+        def prepare(*args):
+            if args[-1][0] == 0:
+                deadline = time.monotonic() + 30
+                while not started.exists():
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("Late worker did not start")
+                    time.sleep(0.01)
+                raise ValueError("failure before late worker prepares")
+            started.touch()
+            deadline = time.monotonic() + 30
+            while not release.exists():
+                if time.monotonic() > deadline:
+                    raise TimeoutError("Late worker was not released")
+                time.sleep(0.01)
+            # Record actual file creation before handing ownership over.
+            from pypaimon.write.table_write import BatchTableWrite
+            from pypaimon.write.write_dispatch import NativeBatchTableWrite
+
+            def recorded(original):
+                def commit(write):
+                    messages = original(write)
+                    prepared.write_text(json.dumps([str(path) for path in _bucket_files(args[0])]))
+                    return messages
+                return commit
+
+            with patch.object(BatchTableWrite, "prepare_commit", recorded(BatchTableWrite.prepare_commit)), \
+                    patch.object(NativeBatchTableWrite, "prepare_commit",
+                                 recorded(NativeBatchTableWrite.prepare_commit)):
+                return _prepare_merged_source(*args)
+
+        try:
+            with _track_ray_tasks() as tasks, \
+                    patch("ray.cancel"), \
+                    patch("pypaimon.multimodal.lerobot.ray_loader._prepare_merged_source", prepare):
+                # Simulate a worker that has not observed soft cancellation.
+                # The driver must return without waiting for it to prepare.
+                with self.assertRaisesRegex(Exception, "failure before late worker prepares"):
+                    self.conn.load_from_lerobot("late", self.source, parallelism=2)
+            self.assertFalse(prepared.exists())
+        finally:
+            release.touch()
+            _wait_for_worker_cleanup(self, tasks)
+        import ray
+        successful = []
+        for task in tasks:
+            try:
+                successful.append(ray.get(task))
+            except ray.exceptions.RayTaskError as error:
+                self.assertIn("failure before late worker prepares", str(error))
+        self.assertEqual(1, len(successful))
+        self.assertTrue(successful[0][0])
+        files = json.loads(prepared.read_text())
+        self.assertTrue(any(path.endswith(".parquet") for path in files), files)
+        self.assertTrue(any(path.endswith(".blob") for path in files), files)
+        table = self.conn.get_table("late_frames").raw_table
+        self.assertIsNone(table.snapshot_manager().get_latest_snapshot())
+        self.assertEqual([], _bucket_files(table))
 
     def test_interrupt_during_result_delivery_aborts_ready_task(self):
         import ray
@@ -648,17 +753,15 @@ class LeRobotRayImportTest(unittest.TestCase):
             from contextlib import contextmanager
             from pypaimon.multimodal.lerobot import ray_loader
 
-            if args[-1][0] != 0:
-                return ray_loader._prepare_merged_source(*args)
-
             original = ray_loader._resolved_source
 
             @contextmanager
             def interrupted_source(*source_args):
                 with original(*source_args) as source:
                     yield source
-                trace.write_text(json.dumps(
-                    [path.name for path in _bucket_files(args[0])]))
+                with trace.open("a") as record:
+                    record.write(json.dumps(
+                        [path.name for path in _bucket_files(args[0])]) + "\n")
                 raise KeyboardInterrupt("interrupted source close")
 
             with patch.object(ray_loader, "_resolved_source", interrupted_source):
@@ -669,7 +772,7 @@ class LeRobotRayImportTest(unittest.TestCase):
             with self.assertRaisesRegex(BaseException, "interrupted source close"):
                 self.conn.load_from_lerobot("source_close", self.source, parallelism=2)
         _wait_for_worker_cleanup(self, tasks)
-        self.assertTrue(json.loads(trace.read_text()))
+        self.assertTrue([name for line in trace.read_text().splitlines() for name in json.loads(line)])
         table = self.conn.get_table("source_close_frames").raw_table
         self.assertIsNone(table.snapshot_manager().get_latest_snapshot())
         self.assertEqual([], _bucket_files(table))
