@@ -177,7 +177,8 @@ private[spark] object SparkMaterializedQueryRefresh {
     try {
       RewritePredicateSubquery(PullupCorrelatedPredicates(query))
     } catch {
-      case _: AnalysisException => query
+      // The complete optimizer can eliminate a predicate before the standalone rewrite.
+      case _: AnalysisException | _: NoSuchElementException => query
     }
   }
 

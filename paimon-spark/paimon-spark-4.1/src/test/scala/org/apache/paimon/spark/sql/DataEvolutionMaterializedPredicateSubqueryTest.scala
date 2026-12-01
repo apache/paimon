@@ -398,6 +398,29 @@ class DataEvolutionMaterializedPredicateSubqueryTest
     }
   }
 
+  test("replay a predicate Spark prunes before rewriting its correlation") {
+    withTable("events", "annotations", "pose_mv") {
+      createSources("id INT, k INT", "id INT, k INT")
+      insertEvents("(1, 7)")
+      sql("INSERT INTO annotations VALUES (11, 9)")
+      val definition =
+        """SELECT e.id FROM events e
+          |WHERE false AND EXISTS (
+          |  SELECT a.id FROM annotations a WHERE a.k = e.k OR true
+          |)""".stripMargin
+      checkAnswer(sql(definition), Seq.empty)
+      createView(definition)
+      val first = targetSnapshot
+      checkSourcePositions(first, Sources)
+      checkAnswer(sql("SELECT id FROM pose_mv"), Seq.empty)
+
+      sql("INSERT INTO annotations VALUES (12, 7)")
+      val refreshed = refresh(definition)
+      assert(refreshed.id() == first.id() + 1L)
+      assert(refreshed.nextRowId() == first.nextRowId())
+    }
+  }
+
   test("reject source metadata used by a predicate subquery") {
     withTable("events", "annotations", "pose_mv") {
       createSources("id INT", "id INT")
