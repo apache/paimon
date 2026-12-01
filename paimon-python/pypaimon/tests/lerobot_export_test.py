@@ -286,6 +286,55 @@ def test_export_v21_video_stats_read_by_legacy_reader(tmp_path):
     assert metadata.stats["camera"]["count"].item() == 5
 
 
+def test_export_v21_video_stats_match_decoded_output(tmp_path):
+    av = pytest.importorskip("av")
+    original = Path(source(tmp_path / "input", video=True)[7:])
+    video_path = original / "videos/camera/chunk-000/file-000.mp4"
+    checkerboard = np.zeros((16, 16, 3), dtype=np.uint8)
+    checkerboard[::2, ::2, 0] = 255
+    checkerboard[1::2, 1::2, 0] = 255
+    checkerboard[::2, 1::2, 2] = 255
+    checkerboard[1::2, ::2, 2] = 255
+    with av.open(str(video_path), mode="w") as container:
+        stream = container.add_stream("libx264", rate=10)
+        stream.width, stream.height = 16, 16
+        stream.pix_fmt = "yuv444p"
+        for _ in range(5):
+            frame = av.VideoFrame.from_ndarray(checkerboard, format="rgb24")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    info_path = original / "meta/info.json"
+    info = json.loads(info_path.read_text())
+    info["features"]["camera"]["shape"] = [16, 16, 3]
+    info["features"]["camera"]["info"]["video.pix_fmt"] = "yuv444p"
+    info_path.write_text(json.dumps(info))
+    stats_path = original / "meta/stats.json"
+    stats = json.loads(stats_path.read_text())
+    stats["camera"] = {"count": [5]}
+    stats_path.write_text(json.dumps(stats))
+    episode_path = original / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(episode_path).append_column(
+        "stats/camera/count", pa.array([[999], [999]]))
+    pq.write_table(episodes, episode_path)
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", original.as_uri())
+    output = _export_to_disk(conn, "robot", tmp_path / "v2.1", version="v2.1")
+    rows = [json.loads(line)["stats"]["camera"] for line in
+            (output / "meta/episodes_stats.jsonl").read_text().splitlines()]
+    for episode_index, row in enumerate(rows):
+        encoded = output / ("videos/chunk-000/camera/episode_%06d.mp4"
+                            % episode_index)
+        actual = export_module._RunningImageStats()
+        with av.open(str(encoded)) as container:
+            for frame in container.decode(video=0):
+                actual.update_pixels(frame.to_ndarray(format="rgb24"))
+        for name in ("min", "max", "mean", "std", "count"):
+            assert np.allclose(row[name], actual.result()[name])
+
+
 @pytest.mark.parametrize("version", ["v2.0", "v2.1"])
 def test_export_v2_preserves_odd_rgb_video_dimensions(tmp_path, version):
     av = pytest.importorskip("av")
@@ -795,6 +844,40 @@ def test_export_to_fuse_retries_after_info_rename_error(tmp_path):
     assert (fuse_root / dataset_id / "meta/info.json").exists()
 
 
+def test_export_to_fuse_retries_after_empty_directory_cleanup_error(tmp_path):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "input"))
+    fuse_root = tmp_path / "fuse"
+    fuse_root.mkdir()
+    fuse = FuseLocalFileIO("oss://test-bucket/lerobot", str(fuse_root))
+    dataset_id = conn.get_table("robot_datasets").scan().to_arrow()["id"][0].as_py()
+    original_rename = Path.rename
+    original_rmdir = Path.rmdir
+    failed = [False]
+
+    def fail_info_rename(path, target):
+        if str(target).endswith("/meta/info.json"):
+            raise OSError("injected rename EIO")
+        return original_rename(path, target)
+
+    def fail_root_rmdir(path):
+        if path == fuse_root / dataset_id and not failed[0]:
+            failed[0] = True
+            raise OSError("injected rmdir EIO")
+        return original_rmdir(path)
+
+    with _target_object_table(conn, fuse):
+        with mock.patch.object(Path, "rename", fail_info_rename), \
+                mock.patch.object(Path, "rmdir", fail_root_rmdir):
+            with pytest.raises(OSError, match="could not publish info.json"):
+                conn.export_to_lerobot("robot", output_table="exports")
+        assert failed[0]
+        assert (fuse_root / dataset_id).is_dir()
+        assert not list((fuse_root / dataset_id).iterdir())
+        conn.export_to_lerobot("robot", output_table="exports")
+    assert (fuse_root / dataset_id / "meta/info.json").exists()
+
+
 def test_export_to_fuse_accepts_published_info_after_false_rename(tmp_path):
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("robot", source(tmp_path / "input"))
@@ -1051,6 +1134,29 @@ def test_export_checks_info_after_lost_upload_response(tmp_path):
                                side_effect=interrupted_info):
             prefix = conn.export_to_lerobot("robot", output_table="exports")
     assert prefix + "/meta/info.json" in target.objects
+
+
+def test_export_keeps_payload_after_uncertain_info_write(tmp_path):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "input"))
+    target = MemoryOss()
+    pending = []
+
+    def delayed_info(uri, content):
+        pending.append((uri, content.encode("utf-8")))
+        raise OSError("OSS response timed out")
+
+    with _target_object_table(conn, target):
+        with mock.patch.object(target, "try_to_write_atomic",
+                               side_effect=delayed_info):
+            with pytest.raises(RuntimeError, match="status is uncertain"):
+                conn.export_to_lerobot("robot", output_table="exports")
+    assert len(pending) == 1
+    info_uri, content = pending[0]
+    prefix = info_uri.rsplit("/meta/info.json", 1)[0]
+    assert any(key.startswith(prefix + "/data/") for key in target.objects)
+    target.objects[info_uri] = content
+    assert any(key.startswith(prefix + "/data/") for key in target.objects)
 
 
 @pytest.mark.parametrize("exact", [True, False])

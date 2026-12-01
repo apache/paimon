@@ -34,6 +34,7 @@ import numpy as np
 
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.data.generic_variant import GenericVariant
+from pypaimon.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
 from pypaimon.multimodal.lerobot.dataset import _component_table, _read_arrow
 from pypaimon.multimodal.lerobot.loader import _VIDEO_TIMESTAMP_TOLERANCE
 from pypaimon.multimodal.lerobot.metadata import (
@@ -176,12 +177,9 @@ def _upload_to_object_table(stage, prefix, file_io):
         raise
     info_uri = prefix + "/meta/info.json"
     try:
-        if not file_io.try_to_write_atomic(
-                info_uri, info.read_text(encoding="utf-8")):
-            raise OSError("LeRobot export could not publish info.json: %s" % info_uri)
+        published = file_io.try_to_write_atomic(
+            info_uri, info.read_text(encoding="utf-8"))
     except BaseException as error:
-        if isinstance(error, FileExistsError):
-            raise
         # The final response may be lost after a complete object was published.
         try:
             if file_io.exists(info_uri):
@@ -195,8 +193,29 @@ def _upload_to_object_table(stage, prefix, file_io):
             raise RuntimeError(
                 "LeRobot export info.json status is uncertain: %s"
                 % info_uri) from read_error
+        # OSS may complete a timed-out PUT after the existence check. Deleting
+        # the payload now could leave a published info.json without its data.
+        raise RuntimeError(
+            "LeRobot export info.json status is uncertain; uploaded files "
+            "were retained: %s" % info_uri) from error
+    if not published:
+        # A false result is definite for the attempted write, but a marker
+        # from another response may already have been published.
+        try:
+            if file_io.exists(info_uri):
+                with file_io.new_input_stream(info_uri) as stream:
+                    if stream.read() == info.read_bytes():
+                        return
+                raise RuntimeError(
+                    "LeRobot export info.json differs from the attempted "
+                    "publication: %s" % info_uri)
+        except (OSError, KeyError) as read_error:
+            raise RuntimeError(
+                "LeRobot export info.json status is uncertain: %s"
+                % info_uri) from read_error
+        error = OSError("LeRobot export could not publish info.json: %s" % info_uri)
         _clean_failed_upload(prefix, uploaded, file_io, error)
-        raise
+        raise error
 
 
 def _clean_failed_upload(prefix, uris, file_io, error):
@@ -231,7 +250,17 @@ def _clean_failed_upload(prefix, uris, file_io, error):
 
 
 def _prefix_has_files(file_io, prefix):
-    return file_io.exists(prefix) or bool(file_io.list_status(prefix))
+    # FUSE may leave an empty directory after a failed cleanup. It has no
+    # published files and can be reused by a later attempt.
+    exists = file_io.exists(prefix)
+    try:
+        return bool(file_io.list_status(prefix))
+    except LegacyOssDirectoryListingError:
+        # Old OSS backends cannot list directories; an existing prefix must
+        # still be treated as occupied.
+        if exists:
+            return True
+        raise
 
 
 def _upload_file(path, uri, file_io):
@@ -394,13 +423,13 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                 name: _RunningImageStats() for name in stats_names
                 if _needs_episode_stats(existing_stats, name) and name in image_keys
             } if version == "v2.1" else {}
-            missing_video_stats = {
+            video_stats = {
                 name: _RunningImageStats() for name in stats_names
-                if _needs_episode_stats(existing_stats, name) and name in video_keys
+                if name in video_keys
             } if version == "v2.1" else {}
             media_samples = set(np.round(np.linspace(
                 0, end - begin - 1, _image_sample_count(end - begin)
-            )).astype(int)) if missing_image_stats or missing_video_stats else set()
+            )).astype(int)) if missing_image_stats or video_stats else set()
             if version.startswith("v2."):
                 data_path = stage / _V2_DATA_PATH.format(
                     episode_chunk=episode_index // 1000,
@@ -470,7 +499,7 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                         _copy_video(reader.file_io, payload, cached)
                     pixel_format = _encode_episode_video(
                         cached, video_path, descriptors, info["fps"],
-                        missing_video_stats.get(key), media_samples)
+                        video_stats.get(key), media_samples)
                     if key in encoded_video_formats \
                             and encoded_video_formats[key] != pixel_format:
                         raise ValueError(
@@ -503,13 +532,16 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                     episode[prefix + "from_timestamp"] = start
                     episode[prefix + "to_timestamp"] = start + len(descriptors) / info["fps"]
             if version.startswith("v2."):
-                for group in (missing_stats, missing_image_stats,
-                              missing_video_stats):
+                for group in (missing_stats, missing_image_stats):
                     for name, computed in group.items():
                         current = existing_stats.setdefault(name, {})
                         for key, value in computed.result().items():
                             if current.get(key) is None:
                                 current[key] = value
+                # Video is re-encoded; original per-Episode values describe
+                # the source MP4 rather than the exported video.
+                for name, computed in video_stats.items():
+                    existing_stats.setdefault(name, {}).update(computed.result())
                 episode_stats.append({"episode_index": episode_index,
                                       "stats": existing_stats})
         if parquet_writer is not None:
@@ -830,8 +862,6 @@ def _encode_episode_video(source_path, output_path, descriptors, fps,
         for ordinal, frame in enumerate(source.decode(video=0)):
             while position < len(wanted) and wanted[position] == ordinal:
                 pixels = frame.to_ndarray(format="rgb24")
-                if statistics is not None and position in sample_indices:
-                    statistics.update_pixels(pixels)
                 encoded = av.VideoFrame.from_ndarray(
                     pixels, format="rgb24")
                 encoded.pts = position
@@ -844,4 +874,11 @@ def _encode_episode_video(source_path, output_path, descriptors, fps,
             raise ValueError("LeRobot video descriptor points beyond the MP4 frames.")
         for packet in stream.encode():
             target.mux(packet)
+    if statistics is not None:
+        # The encoder may change pixels (notably yuv444p to yuv420p). LeRobot
+        # will normalize decoded output frames, so sample those same pixels.
+        with av.open(str(output_path)) as exported:
+            for index, frame in enumerate(exported.decode(video=0)):
+                if index in sample_indices:
+                    statistics.update_pixels(frame.to_ndarray(format="rgb24"))
     return pixel_format
