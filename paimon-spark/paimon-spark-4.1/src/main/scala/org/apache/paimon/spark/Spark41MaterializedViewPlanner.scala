@@ -22,10 +22,10 @@ import org.apache.paimon.table.FileStoreTable
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.{FunctionRegistry, Resolver, UnresolvedFunction, UnresolvedGenerator, UnresolvedHaving, UnresolvedRelation, UnresolvedSubqueryColumnAliases, UnresolvedTableValuedFunction, UnresolvedTVFAliases}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, AttributeReference, BaseGroupingSets, Exists, Expression, Generator, InSubquery, LateralSubquery, ListQuery, Not, OuterReference, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, AttributeReference, BaseGroupingSets, Exists, Expression, Generator, InSubquery, LateralSubquery, ListQuery, Not, OuterReference, SubqueryExpression, UnresolvedWindowExpression, WindowExpression}
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, ReplaceExpressions}
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Filter, Generate, Join, LateralJoin, LogicalPlan, OneRowRelation, Project, SetOperation, SubqueryAlias, Union, Unpivot, UnresolvedWith, WithCTE}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Filter, Generate, Join, LateralJoin, LogicalPlan, OneRowRelation, Project, SetOperation, SubqueryAlias, Union, Unpivot, UnresolvedWith, WithCTE, WithWindowDefinition}
 import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 
@@ -59,7 +59,13 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
       parsed: LogicalPlan): (LogicalPlan, Seq[Seq[String]]) = {
     val compound = parsed.exists {
       case _: Union | _: SetOperation | _: Generate | _: Join | _: LateralJoin | _: Unpivot |
-          _: UnresolvedTVFAliases | _: UnresolvedTableValuedFunction | _: UnresolvedWith =>
+          _: UnresolvedTVFAliases | _: UnresolvedTableValuedFunction | _: UnresolvedWith |
+          _: WithWindowDefinition =>
+        true
+      case node if node.expressions.exists(_.exists {
+            case _: WindowExpression | _: UnresolvedWindowExpression => true
+            case _ => false
+          }) =>
         true
       case filter: Filter => filter.condition.exists(_.isInstanceOf[SubqueryExpression])
       case aggregate: Aggregate =>
@@ -83,8 +89,13 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
     val qualified = qualifySource(parsed, catalog, namespace, resolver, Nil, names)
     foreachPlan(qualified) {
       node =>
+        // QueryPlan.expressions does not traverse the map of named window specifications.
+        val expressions = node match {
+          case window: WithWindowDefinition => node.expressions ++ window.windowDefinitions.values
+          case _ => node.expressions
+        }
         require(
-          !node.expressions.exists(_.exists {
+          !expressions.exists(_.exists {
             case function: UnresolvedFunction =>
               !SparkMaterializedView.isBuiltin(function.nameParts)
             case generator: UnresolvedGenerator =>
@@ -96,7 +107,7 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
         )
         val predicates = predicateSubqueries(node)
         require(
-          !node.expressions.exists(_.exists {
+          !expressions.exists(_.exists {
             case subquery: SubqueryExpression if predicates.contains(subquery) => false
             case _: LateralSubquery if node.isInstanceOf[LateralJoin] => false
             case _: SubqueryExpression => true
@@ -232,7 +243,8 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
         }
         filter.copy(condition = condition, child = qualify(filter.child))
       case _: Project | _: SubqueryAlias | _: Distinct | _: SetOperation | _: Union | _: Generate |
-          _: Join | _: Aggregate | _: UnresolvedHaving | _: UnresolvedSubqueryColumnAliases =>
+          _: Join | _: Aggregate | _: UnresolvedHaving | _: UnresolvedSubqueryColumnAliases |
+          _: WithWindowDefinition =>
         qualifyChildren(plan)
       case lateral: LateralJoin =>
         lateral.copy(

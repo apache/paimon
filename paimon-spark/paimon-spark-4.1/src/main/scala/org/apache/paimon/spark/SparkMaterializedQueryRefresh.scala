@@ -27,11 +27,12 @@ import org.apache.paimon.utils.Range
 
 import org.apache.spark.sql.{AnalysisException, PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.{InternalRow => CatalystRow}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, BinaryComparison, Coalesce, EqualNullSafe, EqualTo, ExplodeBase, Expression, In, Inline, InSet, IsNotNull, IsNull, JsonTuple, Literal, MetadataAttribute, Not, Or, Stack}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, BinaryComparison, Coalesce, EqualNullSafe, EqualTo, ExplodeBase, Expression, GreaterThan, In, Inline, InSet, IsNotNull, IsNull, JsonTuple, Literal, MetadataAttribute, Not, Or, Stack}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Count, Max, Min, Sum}
 import org.apache.spark.sql.catalyst.optimizer.{PullupCorrelatedPredicates, PushDownPredicates, RewritePredicateSubquery}
+import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Expand, Filter, Generate, HintInfo, Join, JoinHint, Limit, LocalRelation, LogicalPlan, Project, SetOperation, SHUFFLE_MERGE, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Expand, Filter, Generate, HintInfo, Join, JoinHint, Limit, LocalRelation, LogicalPlan, Project, SetOperation, SHUFFLE_MERGE, Union, Window}
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
@@ -41,6 +42,7 @@ import java.util.{List => JList, Map => JMap}
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable
+import scala.util.control.NoStackTrace
 
 /** Builds snapshot-pinned Spark plans for multi-row queries. */
 private[spark] object SparkMaterializedQueryRefresh {
@@ -53,7 +55,7 @@ private[spark] object SparkMaterializedQueryRefresh {
   def bind(spark: SparkSession, query: LogicalPlan): FileStoreTable => Unit = {
     query.foreachWithSubqueries {
       case _: Project | _: Filter | _: Distinct | _: Expand | _: SetOperation | _: Union |
-          _: DataSourceV2Relation =>
+          _: DataSourceV2Relation | _: Window =>
       case join: Join =>
         require(
           joinKeys(join).nonEmpty,
@@ -160,6 +162,8 @@ private[spark] object SparkMaterializedQueryRefresh {
               DataEvolutionMaterializedQueryRefresh.readChangedInputs(
                 () => strategy.write(versions, sink))
             }
+          } catch {
+            case TiedWindowOrder => sink.rebuild("A replayed window has tied order keys.")
           } finally {
             renderer.releaseCachedPlans()
           }
@@ -215,6 +219,8 @@ private[spark] object SparkMaterializedQueryRefresh {
     def incremental: Boolean = true
     def write(inputs: Seq[Input], sink: Target): Unit
   }
+
+  private case object TiedWindowOrder extends RuntimeException with NoStackTrace
 
   private object FullQuery extends Strategy {
     override val incremental: Boolean = false
@@ -466,7 +472,12 @@ private[spark] object SparkMaterializedQueryRefresh {
         else query
       // Key collection must see the same guards as the original query, including under ANSI mode.
       if (needsSetInputFilter(plan)) FullQuery
-      else distinctStrategy(plan).getOrElse(rowStrategy(plan))
+      else {
+        distinctStrategy(plan).getOrElse {
+          val rows = rowStrategy(plan)
+          if (rows.incremental) rows else finiteWindowStrategy(plan).getOrElse(FullQuery)
+        }
+      }
     }
 
     private def needsSetInputFilter(plan: LogicalPlan): Boolean = plan.exists {
@@ -504,10 +515,84 @@ private[spark] object SparkMaterializedQueryRefresh {
     private def stageDifference(plan: LogicalPlan, inputs: Seq[Input], sink: Target): Unit = {
       SparkMaterializedRowChanges.stage(
         spark,
-        pin(plan, inputs, before = true),
-        pin(plan, inputs, before = false),
+        replay(plan, inputs, before = true),
+        replay(plan, inputs, before = false),
         sink)
     }
+
+    private def replay(plan: LogicalPlan, inputs: Seq[Input], before: Boolean): LogicalPlan =
+      verifyWindowOrder(pin(plan, inputs, before))
+
+    private def verifyWindowOrder(plan: LogicalPlan): LogicalPlan = {
+      plan.foreachUp {
+        case window: Window if SparkMaterializedWindowRefresh.needsUniqueOrder(window) =>
+          // A different tie order could reproduce different rows from the previous snapshot.
+          val keys = (window.partitionSpec ++ window.orderSpec.map(_.child)).map {
+            key => Alias(key, "window_key")()
+          }
+          val input = Project(keys, window.child)
+          val count = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "peers")()
+          val grouped = Aggregate(input.output, input.output :+ count, input)
+          if (hasRows(Filter(GreaterThan(count.toAttribute, Literal(1L)), grouped))) {
+            throw TiedWindowOrder
+          }
+        case _ =>
+      }
+      plan
+    }
+
+    private def finiteWindowStrategy(original: LogicalPlan): Option[Strategy] = original match {
+      case PhysicalOperation(_, _, window: Window)
+          if canProbeKeys(window.child) && canFindChanges(window.child) =>
+        SparkMaterializedWindowRefresh.bind(window).map {
+          scope =>
+            new Strategy {
+              override def write(inputs: Seq[Input], sink: Target): Unit = {
+                def sample(plan: LogicalPlan, limit: Int): Array[CatalystRow] =
+                  compactSample(spark, plan, limit).getOrElse {
+                    sink.rebuild("The window key sample exceeds the driver budget.")
+                    Array.empty[CatalystRow]
+                  }
+
+                affectedPlan(window.child, inputs).foreach {
+                  changed =>
+                    val keys = Distinct(Project(Seq(scope.key), atBothSnapshots(changed, inputs)))
+                    val changedKeys = sample(keys, scope.changedKeyLimit + 1)
+                    if (changedKeys.length > scope.changedKeyLimit) {
+                      sink.rebuild("Too many changed sort keys for local window refresh.")
+                    } else if (changedKeys.nonEmpty) {
+                      scope.restrict(
+                        pin(window.child, inputs, before = true),
+                        pin(window.child, inputs, before = false),
+                        changedKeys,
+                        sample) match {
+                        case Some((before, after)) =>
+                          def replaceWindow(plan: LogicalPlan): LogicalPlan =
+                            original.transformDown { case node if node eq window => plan }
+                          SparkMaterializedRowChanges.stage(
+                            spark,
+                            replaceWindow(before),
+                            replaceWindow(after),
+                            sink)
+                        case None => sink.rebuild("Unable to bound the affected window frames.")
+                      }
+                    }
+                }
+              }
+            }
+        }
+      case _ => None
+    }
+
+    private def windowKeys(window: Window): Option[Seq[Expression]] =
+      SparkMaterializedWindowRefresh.refreshKeys(window).filter {
+        keys =>
+          keys.isEmpty || (canProbeKeys(window.child) && keys.forall {
+            case key: AttributeReference => supportedKey(key)
+            case _ => false
+          } && (!SparkMaterializedWindowRefresh.needsUniqueOrder(window) ||
+            window.orderSpec.forall(order => supportedKey(order.child))))
+      }
 
     private def canFindChanges(plan: LogicalPlan): Boolean = plan match {
       case _: DataSourceV2Relation => true
@@ -515,6 +600,8 @@ private[spark] object SparkMaterializedQueryRefresh {
         plan.children.forall(canFindChanges)
       case distinct: Distinct =>
         stableDistinctKeys(distinct) && canSplitPartitions(distinct.output, distinct.child)
+      case window: Window =>
+        windowKeys(window).isDefined && canFindChanges(window.child)
       case aggregate: Aggregate =>
         val groups = aggregate.groupingExpressions
         groups.forall {
@@ -585,6 +672,10 @@ private[spark] object SparkMaterializedQueryRefresh {
           }
         case distinct: Distinct =>
           splitPartitions(distinct, distinct.output, inputs)
+        case window: Window =>
+          val keys = windowKeys(window).get
+          if (keys.isEmpty) splitUnary(window, inputs)
+          else splitPartitions(window, keys, inputs)
         case aggregate: Aggregate =>
           splitPartitions(aggregate, aggregate.groupingExpressions, inputs)
         case set: SetOperation =>
@@ -617,7 +708,7 @@ private[spark] object SparkMaterializedQueryRefresh {
       if (!rightChanged && !leftChanged) return None
 
       def state(before: Boolean): NotInRight = {
-        val right = pin(join.right, inputs, before)
+        val right = replay(join.right, inputs, before)
         if (hasNullKey(right, rightKey)) NullRight
         else if (hasRows(right)) NonNullRight
         else EmptyRight
@@ -713,9 +804,10 @@ private[spark] object SparkMaterializedQueryRefresh {
           SparkQueryDistinctChanges
             .plan(
               spark,
-              pin(keyRows(rows.changed), inputs, before = true),
-              pin(keyRows(rows.changed), inputs, before = false),
-              pinSurvivors(keyRows(rows.remaining), inputs))
+              replay(keyRows(rows.changed), inputs, before = true),
+              replay(keyRows(rows.changed), inputs, before = false),
+              pinSurvivors(keyRows(rows.remaining), inputs)
+            )
             .flatMap(delta => lookupKeys(Project(delta.output.dropRight(1), delta)))
       }
 
@@ -787,7 +879,7 @@ private[spark] object SparkMaterializedQueryRefresh {
             changed =>
               Seq(-1L, 1L).map {
                 direction =>
-                  val pinned = pin(changed, inputs, before = direction < 0L)
+                  val pinned = replay(changed, inputs, before = direction < 0L)
                   val (left, right) = if (index == 0) (direction, 0L) else (0L, direction)
                   val leftDelta = Alias(Literal(left), "left_delta")()
                   val rightDelta = Alias(Literal(right), "right_delta")()
@@ -846,13 +938,15 @@ private[spark] object SparkMaterializedQueryRefresh {
       Join(input, keys.plan, if (affected) LeftSemi else LeftAnti, condition, hint)
     }
 
-    private def pinSurvivors(plan: LogicalPlan, inputs: Seq[Input]): LogicalPlan =
-      pin(plan, inputs, before = false).transformUp {
+    private def pinSurvivors(plan: LogicalPlan, inputs: Seq[Input]): LogicalPlan = {
+      val pinned = pin(plan, inputs, before = false).transformUp {
         // An unchanged NOT IN can reach the survivor scan without probing its right side.
         case join: Join
             if notInKeys(join).exists { case (_, key) => hasNullKey(join.right, key) } =>
           LocalRelation(join.output)
       }
+      verifyWindowOrder(pinned)
+    }
 
     private def hasNullKey(plan: LogicalPlan, key: AttributeReference): Boolean =
       key.nullable && hasRows(Filter(IsNull(key), plan))
@@ -889,8 +983,8 @@ private[spark] object SparkMaterializedQueryRefresh {
                       () =>
                         SparkQueryDistinctChanges.plan(
                           spark,
-                          pin(rows.changed, inputs, before = true),
-                          pin(rows.changed, inputs, before = false),
+                          replay(rows.changed, inputs, before = true),
+                          replay(rows.changed, inputs, before = false),
                           pinSurvivors(rows.remaining, inputs)))
                     delta.foreach {
                       plan =>
@@ -916,7 +1010,7 @@ private[spark] object SparkMaterializedQueryRefresh {
     }
 
     private def atBothSnapshots(plan: LogicalPlan, inputs: Seq[Input]): LogicalPlan =
-      Union(Seq(pin(plan, inputs, before = true), pin(plan, inputs, before = false)))
+      Union(Seq(replay(plan, inputs, before = true), replay(plan, inputs, before = false)))
 
     private def changedPartitionKeys(
         groups: Seq[Expression],
