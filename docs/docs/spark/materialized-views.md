@@ -30,27 +30,31 @@ Use Spark 4.1 with a [Paimon catalog](./catalogs) and the Paimon Spark SQL exten
 The query can project or deduplicate columns and deterministic Spark built-in expressions from one
 [Data Evolution table](../multimodal-table/data-evolution), join two Data Evolution tables
 on equal keys, or aggregate one Data Evolution table with an optional `GROUP BY`. It can also
-combine projections and filters from multiple Data Evolution tables with `UNION ALL`.
-Each form supports an optional `WHERE` clause.
+combine projections and filters from multiple Data Evolution tables with set operations
+and expand rows with built-in generators. Each form supports an optional `WHERE` clause.
 Use the current branch head of each source. Unqualified source names resolve in the view's
 database. Qualify a source name when it is in another database or catalog.
 
 ## Create a materialized view
 
 ```sql
-CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name AS query;
+CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name
+  [PARTITIONED BY (column_name [, ...])]
+  AS query;
 ```
 
-The statement creates an unpartitioned Data Evolution backing table with
-`type=materialized-table` and deletion vectors, then populates it synchronously.
+The statement creates a Data Evolution backing table with `type=materialized-table` and deletion
+vectors, then populates it synchronously. The backing table is unpartitioned by default.
+Columns in `PARTITIONED BY` must appear in the query output. Source and target partitioning are
+independent.
 The backing table inherits the catalog's file format. It supports Parquet, ROW, ORC,
 and Avro. Paimon uses Parquet by default.
 In Spark, the view exposes the columns of the `SELECT`.
 Paimon stores the query in the backing table's `materialized-table.definition-query`
-property. For a plain `SELECT` over one source table with no `WHERE` or `DISTINCT`, the backing
-files preserve source row IDs through their `firstRowId` and row count. Deletion vectors hide
-positions of deleted source rows. Filtered projections, distinct projections, joins, and
-aggregates allocate target row IDs.
+property. For an unpartitioned projection of one source with no `WHERE` or `DISTINCT`, the
+backing files preserve source row IDs through their `firstRowId` and row count. Deletion vectors
+hide positions of deleted source rows. Other query shapes and partitioned backing tables
+allocate target row IDs.
 
 ```sql
 CREATE TABLE paimon.default.events (
@@ -88,9 +92,10 @@ SELECT * FROM paimon.default.pose_mv ORDER BY id;
 ```
 
 For a single-source projection without `DISTINCT`, the refresh pins the latest source snapshot
-and evaluates changes on the Spark driver. A query without `WHERE` rebuilds affected target
-row-ID ranges. A filtered query evaluates the affected rows in the previous and current source
-snapshots, then applies the change in the count of each projected result. Both paths handle
+and evaluates changes on the Spark driver. An unpartitioned view whose query omits `WHERE`
+rebuilds affected target row-ID ranges. A filtered query or a partitioned view evaluates the
+affected rows in the previous and current source snapshots, then applies the change in the
+count of each projected result. Both paths handle
 partial-column updates and deletion-vector changes. Paimon commits the refreshed data and source
 progress in the same target snapshot. An unchanged source keeps the current target snapshot.
 Paimon can rebuild the view when the source read schema changes, the required source history
@@ -134,9 +139,19 @@ membership check. When a few changed tuples have physical keys, file statistics 
 search for surviving copies. Spark filters the surviving tuples by the candidate keys before
 the shuffle. The target rows for unchanged tuples keep their row IDs.
 
-Projections of boolean, integer, date, and decimal values can refresh incrementally.
-Other projected types use full Spark evaluation. Missing history, read schema changes,
-and large projected deltas can also trigger a rebuild.
+Single-source distinct projections of boolean, integer, date, decimal, and timestamp values
+can refresh incrementally. Other types on this path use full Spark evaluation. Compound
+distinct queries can keep candidate tuples and survivor checks in distributed Spark plans.
+
+## Set operations and row generators
+
+Incremental plans can combine `UNION ALL`, `UNION DISTINCT`, `INTERSECT`, and `EXCEPT`,
+including `ALL` variants for intersection and difference. Refresh applies Spark's tuple
+equality and preserves the number of copies specified by each set operator.
+For intersection and difference, refresh reevaluates the affected tuples in both inputs.
+Tuples with types outside the incremental comparison path use a full refresh.
+`UNPIVOT` and built-in generators such as `explode`, `inline`, and `variant_explode` can
+also participate. A lateral built-in generator can expand each affected row independently.
 
 ## Join two Data Evolution tables
 
