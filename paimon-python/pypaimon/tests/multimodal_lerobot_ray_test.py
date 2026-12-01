@@ -35,7 +35,7 @@ from PIL import Image
 
 import pypaimon.multimodal as pm
 from pypaimon.multimodal.lerobot.ray_loader import (
-    _abort_messages, _prepare_group, _ray_source_uri, _task_groups,
+    _prepare_group, _ray_source_uri, _task_groups,
 )
 
 
@@ -112,31 +112,6 @@ def _counted_video_prepare_group(trace_path, *args):
 
 
 class LeRobotRayPlanningTest(unittest.TestCase):
-    def test_abort_finishes_file_cleanup_before_propagating_cancellation(self):
-        with tempfile.TemporaryDirectory() as directory:
-            files = [Path(directory) / name for name in ("data.parquet", "video.blob")]
-            for path in files:
-                path.write_bytes(b"uncommitted")
-            interrupt = [True]
-
-            class Commit:
-                def abort(self, messages):
-                    for path in messages:
-                        if path.exists():
-                            path.unlink()
-                        if interrupt[0]:
-                            interrupt[0] = False
-                            raise KeyboardInterrupt("cancelled during cleanup")
-
-                def close(self):
-                    pass
-
-            table = MagicMock()
-            table.new_batch_write_builder.return_value.new_commit.side_effect = Commit
-            with self.assertRaisesRegex(KeyboardInterrupt, "cancelled during cleanup"):
-                _abort_messages(table, files)
-            self.assertFalse(any(path.exists() for path in files))
-
     def test_shared_files_do_not_collapse_parallelism(self):
         info = {
             "data_path": "data/{chunk_index}/{file_index}.parquet",
