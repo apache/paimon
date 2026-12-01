@@ -51,13 +51,7 @@ from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=None,
                            dataset_name=None, batch_size=1024, options=None,
                            source_tag=None, tag_name=None):
-    """Merge stored Datasets, in input order, into a new three-table group.
-
-    The result has one new Dataset UUID, continuous frame/Episode indices, and
-    unified task vocabularies. Sources are unchanged. FPS, robot type, and
-    feature contracts must match. Pause source writes or select ``source_tag``.
-    Requires ``pypaimon[lerobot]``. Returns the new Dataset UUID.
-    """
+    """Merge stored Datasets into a new group and return its Dataset UUID."""
     if sys.version_info < (3, 10):
         raise RuntimeError("merge_lerobot_datasets requires Python 3.10 or newer.")
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
@@ -107,8 +101,7 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
         if _feature_contract(info["features"]) != _feature_contract(first["features"]):
             raise ValueError("Merged Datasets must have the same feature contracts.")
     info = _merged_source_info(selected, tasks, subtasks or None)
-    # Keep a valid external layout for subsequent LeRobot exports. Physical
-    # source-file coordinates are remapped below, without changing MP4 bytes.
+    # Remap file coordinates for subsequent LeRobot exports.
     for key in ("data_path", "video_path", "chunks_size"):
         if key in first:
             info[key] = first[key]
@@ -150,8 +143,7 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
     episode_schema = _target_schema(source["episodes"])
     metadata = {"episodes_schema": episode_schema,
                 "datasets_table": pa.Table.from_pylist([dataset], schema=dataset_schema)}
-    # Open the indexed reader before creating output tables, including its
-    # authorization checks and optional dependency validation.
+    # Validate indexed reads before creating output tables.
     with ExitStack() as stack:
         reader = _PaimonTableFrameReader(source["frames"], columns=frame_schema.names)
         stack.callback(reader.close)

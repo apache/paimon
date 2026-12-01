@@ -197,11 +197,7 @@ class MultimodalConnection:
             self, table_name: str, source_table: str, *, dataset_ids=None,
             dataset_name=None, batch_size=1024, options=None,
             source_tag=None, tag_name=None):
-        """Merge stored Datasets into one new Dataset in a new table group.
-
-        Dataset IDs select sources in merge order; omit them to select all.
-        Source data is unchanged. Returns the new Dataset UUID.
-        """
+        """Merge stored Datasets into a new group; return its Dataset UUID."""
         from pypaimon.multimodal.lerobot import merge_lerobot_datasets
         return merge_lerobot_datasets(
             self, table_name, source_table, dataset_ids=dataset_ids,

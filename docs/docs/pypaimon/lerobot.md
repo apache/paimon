@@ -407,7 +407,7 @@ to 64 MiB and 65,536 packets; unsupported timestamps fail the import.
 
 ## Merge stored Datasets
 
-Create one new Dataset from Datasets already stored in a table group:
+Merge stored Datasets into one new Dataset:
 
 ```python
 dataset_id = conn.merge_lerobot_datasets(
@@ -417,12 +417,10 @@ dataset_id = conn.merge_lerobot_datasets(
 )
 ```
 
-Omit `dataset_ids` to select all in UUID order. The new group contains one
-Dataset UUID, continuous frame/Episode indices, and unified tasks/subtasks;
-original tables remain unchanged. The output owns new data files and consumes
-additional storage; media is copied from Paimon without returning to the original
-source. FPS, robot type, feature contracts, and Dataset extension
-values must agree. Pause source writes or read a consistent `source_tag`.
+Omit `dataset_ids` to merge all in UUID order. Frame/Episode indices and task IDs
+are rebuilt. Output copies data to a new group; sources remain unchanged.
+FPS, robot type, feature contracts, and Dataset extension values must agree.
+Pause source writes or pass a consistent `source_tag`.
 
 ## Capture LeRobot frames directly into Paimon
 
