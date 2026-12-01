@@ -321,6 +321,72 @@ def test_conflicting_timestamp_types_rejected(tmp_path, first_dtype, second_dtyp
         assert conn.catalog.list_databases() == []
 
 
+def annotate_episode_tasks(uri, repeated):
+    root = Path(uri[7:])
+    tasks = pq.read_table(root / "meta/tasks.parquet")["task"].to_pylist()
+    annotations = [[tasks[1], tasks[0]], [tasks[1]]]
+    if repeated:
+        annotations[0].append(tasks[1])
+        annotations[1].append(tasks[1])
+    path = root / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(path)
+    pq.write_table(episodes.set_column(
+        episodes.schema.get_field_index("tasks"), "tasks", pa.array(annotations)), path)
+    return annotations
+
+
+@pytest.mark.parametrize("import_parallelism", [1, 2], indirect=True)
+@pytest.mark.parametrize("mode", ["single", "merge", "append"])
+@pytest.mark.parametrize("repeated", [False, True])
+def test_episode_task_annotations_are_preserved(tmp_path, import_parallelism, mode, repeated):
+    sources = [source(tmp_path / "a"), source(tmp_path / "b", tasks=("place", "stack"))]
+    if mode == "single":
+        sources = sources[:1]
+    expected = [tasks for uri in sources for tasks in annotate_episode_tasks(uri, repeated)]
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", sources if mode == "merge" else sources[0],
+                           batch_size=1, parallelism=import_parallelism)
+    if mode == "append":
+        conn.append_to_lerobot("robot", sources[1], batch_size=1, parallelism=import_parallelism)
+    assert episode_rows(conn, "robot_episodes")["tasks"].to_pylist() == expected
+    assert frame_rows(conn, "robot_frames")["task_index"].to_pylist() == [0, 0, 1, 1, 1] * len(sources)
+
+
+@pytest.mark.parametrize("video", [False, True])
+@pytest.mark.parametrize("repeated", [False, True])
+def test_episode_task_annotations_in_training(tmp_path, video, repeated):
+    pytest.importorskip("torch")
+    pytest.importorskip("datasets")
+    uri = source(tmp_path / "input", video=video)
+    expected = annotate_episode_tasks(uri, repeated)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri, batch_size=1)
+    dataset = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"), video_backend="pyav")
+    try:
+        samples = dataset.reader.get_items(list(range(5)))
+        assert [sample["task"] for sample in samples] == ["pick"] * 2 + ["place"] * 3
+        batch = next(iter(dataset.to_dataloader(batch_size=5, num_workers=0)))
+        assert batch["task_index"].flatten().tolist() == [0, 0, 1, 1, 1]
+    finally:
+        dataset.close()
+    assert episode_rows(conn, "robot_episodes")["tasks"].to_pylist() == expected
+
+
+@pytest.mark.parametrize("kind", ["unknown", "undeclared"])
+def test_episode_task_validation_still_rejects_invalid_references(tmp_path, kind):
+    uri = source(tmp_path / "input")
+    path = Path(uri[7:]) / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(path)
+    first_tasks = ["unknown", "pick"] if kind == "unknown" else ["place"]
+    pq.write_table(episodes.set_column(
+        episodes.schema.get_field_index("tasks"), "tasks",
+        pa.array([first_tasks, ["place"]])), path)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    message = "unknown task" if kind == "unknown" else "outside Episode"
+    with pytest.raises(ValueError, match=message):
+        conn.load_from_lerobot("robot", uri, batch_size=1)
+
+
 @pytest.mark.parametrize("source_as_list", [False, True])
 def test_single_source_accepts_string_episode_tasks(setup, source_as_list):
     conn, sources = setup

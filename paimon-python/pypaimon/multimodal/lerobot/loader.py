@@ -351,7 +351,7 @@ def _validate_frame_controls(
 
 
 def _validate_episode_tasks(episode_index, expected, actual):
-    if actual != expected:
+    if not actual.issubset(expected):
         raise ValueError(
             "LeRobot Episode %d declares task indices %s but its "
             "frames use %s."
