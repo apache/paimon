@@ -21,15 +21,26 @@ package org.apache.paimon.flink.action;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BlobDescriptor;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.flink.dataevolution.DataEvolutionPartialWriteOperator;
 import org.apache.paimon.flink.sink.Committable;
+import org.apache.paimon.flink.sink.CommittableTypeInfo;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.table.BlobDescriptorReaderFactory;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.SpecialFields;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.types.RowType;
 
+import org.apache.flink.api.common.ExecutionConfig;
+import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness;
 import org.apache.flink.table.functions.ScalarFunction;
 import org.apache.flink.table.planner.factories.TestValuesTableFactory;
@@ -46,6 +57,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -1697,12 +1709,29 @@ public class DataEvolutionMergeIntoActionITCase extends ActionITCaseBase {
     }
 
     @Test
-    public void testIdleDirectRowIdWriterDoesNotReadDeletionVectorManifest() throws Exception {
+    public void testDirectRowIdWriterScansDeletionVectorManifestOnce() throws Exception {
         sEnv.executeSql(
-                "CREATE TABLE dv_target (id INT, v INT) "
+                "CREATE TABLE dv_target (id INT, v INT, p INT) PARTITIONED BY (p) "
                         + "WITH ('bucket' = '-1', 'row-tracking.enabled' = 'true', "
-                        + "'data-evolution.enabled' = 'true', 'deletion-vectors.enabled' = 'true')");
-        insertInto("dv_target", "(1, 1)", "(2, 2)");
+                        + "'data-evolution.enabled' = 'true', 'deletion-vectors.enabled' = 'true', "
+                        + "'sink.parallelism' = '1')");
+        FileStoreTable target = getFileStoreTable("dv_target");
+        BatchWriteBuilder builder = target.newBatchWriteBuilder();
+        List<Row> expected = new ArrayList<>();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            for (int p = 0; p < 9; p++) {
+                write.write(GenericRow.of(1, 1, p));
+                write.write(GenericRow.of(2, 2, p));
+                expected.add(changelogRow("+I", 1, p == 0 ? 11 : 1, p));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        List<Row> updates =
+                collect(
+                        "SELECT _ROW_ID, v + 10 FROM `dv_target$row_tracking` "
+                                + "WHERE (id = 2 AND p < 8) OR (id = 1 AND p = 0) ORDER BY _ROW_ID");
+        assertEquals(9, updates.size());
         createAction(
                         DeleteAction.class,
                         "delete",
@@ -1718,28 +1747,94 @@ public class DataEvolutionMergeIntoActionITCase extends ActionITCaseBase {
                         "1")
                 .run();
 
-        FileStoreTable table = getFileStoreTable("dv_target");
+        String filesQuery =
+                "SELECT file_path, first_row_id, record_count, `partition` FROM `dv_target$files`";
+        List<Row> originalFiles = collect(filesQuery);
+        assertEquals(9, originalFiles.size(), originalFiles::toString);
+        CountingIndexManifestFileIO fileIO = new CountingIndexManifestFileIO();
+        FileStoreTable table = FileStoreTableFactory.create(fileIO, target.location());
         Snapshot snapshot = table.snapshotManager().latestSnapshot();
-        Path manifest =
+        fileIO.manifest =
                 table.store().newIndexFileHandler().indexManifestFilePath(snapshot.indexManifest());
-        Path hiddenManifest = new Path(manifest.getParent(), manifest.getName() + ".hidden");
+        table.store()
+                .newIndexFileHandler()
+                .scan("DELETION_VECTORS")
+                .forEach(entry -> fileIO.deletionVectorOpens.put(entry.indexFile().fileName(), 0));
+        assertEquals(9, fileIO.deletionVectorOpens.size());
+        fileIO.manifestOpens = 0;
+
         RowType sourceType = RowType.of(table.rowType().getFields().get(1), SpecialFields.ROW_ID);
+        try (OneInputStreamOperatorTestHarness<InternalRow, Committable> idle =
+                        partialWriter(table, snapshot, sourceType);
+                OneInputStreamOperatorTestHarness<InternalRow, Committable> active =
+                        partialWriter(table, snapshot, sourceType)) {
+            idle.open();
+            idle.endInput();
+            assertTrue(idle.getOutput().isEmpty());
+            active.open();
+            assertEquals(0, fileIO.manifestOpens);
+            Collections.reverse(updates);
+            for (Row update : updates) {
+                active.processElement(
+                        new StreamRecord<>(GenericRow.of(update.getField(1), update.getField(0))));
+            }
+            active.endInput();
+            assertEquals(1, fileIO.manifestOpens);
+            assertEquals(8, fileIO.deletionVectorOpens.values().stream().mapToInt(i -> i).sum());
+            assertEquals(
+                    8, fileIO.deletionVectorOpens.values().stream().filter(i -> i == 1).count());
+
+            assertEquals(1, active.getOutput().size());
+            Committable committable = active.extractOutputValues().get(0);
+            try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+                commit.commit(Collections.singletonList(committable.commitMessage()));
+            }
+        }
+
+        testBatchRead("SELECT id, v, p FROM dv_target", expected);
+        List<Row> mergedFiles = collect(filesQuery);
+        assertTrue(mergedFiles.containsAll(originalFiles));
+        assertEquals(10, mergedFiles.size());
+        mergedFiles.removeAll(originalFiles);
+        Row written = mergedFiles.get(0);
+        assertEquals(2L, written.getField(2));
+        assertTrue(
+                originalFiles.stream()
+                        .anyMatch(
+                                file ->
+                                        file.getField(1).equals(written.getField(1))
+                                                && file.getField(3).equals(written.getField(3))));
+    }
+
+    private OneInputStreamOperatorTestHarness<InternalRow, Committable> partialWriter(
+            FileStoreTable table, Snapshot snapshot, RowType sourceType) throws Exception {
         DataEvolutionPartialWriteOperator operator =
                 new DataEvolutionPartialWriteOperator(
                         table,
                         sourceType,
                         Collections.singletonList("v"),
                         snapshot.id(),
-                        null,
-                        true);
-        assertTrue(table.fileIO().rename(manifest, hiddenManifest));
-        try (OneInputStreamOperatorTestHarness<InternalRow, Committable> harness =
-                new OneInputStreamOperatorTestHarness<>(operator)) {
-            harness.open();
-            harness.endInput();
-            assertTrue(harness.getOutput().isEmpty());
-        } finally {
-            assertTrue(table.fileIO().rename(hiddenManifest, manifest));
+                        BlobDescriptorReaderFactory.create(table),
+                        true,
+                        1);
+        OneInputStreamOperatorTestHarness<InternalRow, Committable> harness =
+                new OneInputStreamOperatorTestHarness<>(operator);
+        harness.setup(new CommittableTypeInfo().createSerializer(new ExecutionConfig()));
+        return harness;
+    }
+
+    private static class CountingIndexManifestFileIO extends LocalFileIO {
+        private Path manifest;
+        private int manifestOpens;
+        private final Map<String, Integer> deletionVectorOpens = new HashMap<>();
+
+        @Override
+        public SeekableInputStream newInputStream(Path path) throws IOException {
+            if (path.equals(manifest)) {
+                manifestOpens++;
+            }
+            deletionVectorOpens.computeIfPresent(path.getName(), (name, count) -> count + 1);
+            return super.newInputStream(path);
         }
     }
 

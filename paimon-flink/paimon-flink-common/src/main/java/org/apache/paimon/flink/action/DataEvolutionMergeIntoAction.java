@@ -31,7 +31,6 @@ import org.apache.paimon.flink.sink.CommittableTypeInfo;
 import org.apache.paimon.flink.sink.CommitterOperatorFactory;
 import org.apache.paimon.flink.sink.NoopCommittableStateManager;
 import org.apache.paimon.flink.sink.StoreCommitter;
-import org.apache.paimon.flink.sorter.SortOperator;
 import org.apache.paimon.flink.utils.FlinkCalciteClasses;
 import org.apache.paimon.flink.utils.InternalTypeInfo;
 import org.apache.paimon.io.DataFileMeta;
@@ -686,9 +685,7 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
 
     public DataStream<Committable> writePartialColumns(
             DataStream<Tuple2<Long, RowData>> shuffled, RowType rowType, int sinkParallelism) {
-        // 1. sort data by row id
         InternalTypeInfo<InternalRow> typeInfo = InternalTypeInfo.fromRowType(rowType);
-        RowType sortType = rowType.project(SpecialFields.ROW_ID.name());
         FileStoreTable storeTable = (FileStoreTable) table;
         UriReaderFactory blobDescriptorReaderFactory =
                 BlobDescriptorReaderFactory.create(storeTable);
@@ -701,7 +698,7 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
         Set<Integer> materializedBlobFields = materializedBlobFieldIndexes(rowType);
         // Carry descriptor bytes through the sort. Resolving the URI here throws before the blob
         // writer can apply blob-write-null-on-fetch-failure.
-        DataStream<InternalRow> sorted =
+        DataStream<InternalRow> rows =
                 shuffled.map(
                                 t ->
                                         FlinkRowWrapper.fromUriReaderFactory(
@@ -713,24 +710,10 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
                                                 materializedBlobFields,
                                                 true),
                                 typeInfo)
-                        .setParallelism(sinkParallelism)
-                        .transform(
-                                "SORT BY _ROW_ID",
-                                typeInfo,
-                                new SortOperator(
-                                        sortType,
-                                        rowType,
-                                        coreOptions.writeBufferSize(),
-                                        coreOptions.pageSize(),
-                                        coreOptions.localSortMaxNumFileHandles(),
-                                        coreOptions.spillCompressOptions(),
-                                        sinkParallelism,
-                                        coreOptions.writeBufferSpillDiskSize()))
                         .setParallelism(sinkParallelism);
 
-        // 2. write partial columns
-        return sorted.transform(
-                        "PARTIAL WRITE COLUMNS",
+        return rows.transform(
+                        "SORT BY _ROW_ID AND PARTIAL WRITE COLUMNS",
                         new CommittableTypeInfo(),
                         new DataEvolutionPartialWriteOperator(
                                 storeTable,
@@ -738,7 +721,8 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
                                 writePaths,
                                 baseSnapshotId,
                                 blobDescriptorReaderFactory,
-                                directRowIdSource))
+                                directRowIdSource,
+                                sinkParallelism))
                 .setParallelism(sinkParallelism);
     }
 
