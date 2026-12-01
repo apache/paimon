@@ -18,6 +18,7 @@
 
 package org.apache.paimon.separated;
 
+import org.apache.paimon.CoreOptions.MergeEngine;
 import org.apache.paimon.KeyValue;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
@@ -57,6 +58,8 @@ import org.apache.paimon.utils.IteratorRecordReader;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -74,6 +77,7 @@ import static org.apache.paimon.CoreOptions.DELETION_VECTORS_MERGE_ON_READ;
 import static org.apache.paimon.CoreOptions.FILE_FORMAT;
 import static org.apache.paimon.CoreOptions.LOCAL_KV_DB_BLOCK_SIZE;
 import static org.apache.paimon.CoreOptions.MERGE_ENGINE;
+import static org.apache.paimon.CoreOptions.MergeEngine.DEDUPLICATE;
 import static org.apache.paimon.CoreOptions.PK_CLUSTERING_OVERRIDE;
 import static org.apache.paimon.CoreOptions.PRIMARY_KEY_NULLABLE;
 import static org.apache.paimon.CoreOptions.SORT_SPILL_THRESHOLD;
@@ -81,6 +85,7 @@ import static org.apache.paimon.CoreOptions.WRITE_ONLY;
 import static org.apache.paimon.table.BucketMode.POSTPONE_BUCKET;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 class ClusteringTableTest {
 
@@ -143,6 +148,76 @@ class ClusteringTableTest {
                                         .isEqualTo(POSTPONE_BUCKET));
     }
 
+    @ParameterizedTest
+    @EnumSource(names = {"DEDUPLICATE", "FIRST_ROW"})
+    public void testMergeOnReadWithClusteredAndLevelZeroFiles(MergeEngine mergeEngine)
+            throws Exception {
+        Table target = createMergeOnReadTable(mergeEngine);
+        writeRows(target, Arrays.asList(GenericRow.of(1, 300), GenericRow.of(2, 200)));
+        assertThat(readRowsWithFileLevels(target, 1))
+                .containsExactlyInAnyOrder(GenericRow.of(1, 300), GenericRow.of(2, 200));
+
+        Table writeOnly = target.copy(singletonMap(WRITE_ONLY.key(), "true"));
+        boolean useLatest = mergeEngine == DEDUPLICATE;
+        writeRows(writeOnly, Arrays.asList(GenericRow.of(1, 20), GenericRow.of(3, 400)));
+        assertThat(readRowsWithFileLevels(target, 0, 1))
+                .containsExactlyInAnyOrder(
+                        GenericRow.of(1, useLatest ? 20 : 300),
+                        GenericRow.of(2, 200),
+                        GenericRow.of(3, 400));
+
+        writeRows(writeOnly, Arrays.asList(GenericRow.of(1, 30), GenericRow.of(3, 450)));
+        assertThat(readRowsWithFileLevels(target, 0, 0, 1))
+                .containsExactlyInAnyOrder(
+                        GenericRow.of(1, useLatest ? 30 : 300),
+                        GenericRow.of(2, 200),
+                        GenericRow.of(3, useLatest ? 450 : 400));
+
+        writeRows(writeOnly, Arrays.asList(GenericRow.of(1, 40), GenericRow.of(3, 500)));
+        Table spillRead = target.copy(singletonMap(SORT_SPILL_THRESHOLD.key(), "2"));
+        assertThat(readRowsWithFileLevels(spillRead, 0, 0, 0, 1))
+                .containsExactlyInAnyOrder(
+                        GenericRow.of(1, useLatest ? 40 : 300),
+                        GenericRow.of(2, 200),
+                        GenericRow.of(3, useLatest ? 500 : 400));
+    }
+
+    @ParameterizedTest
+    @EnumSource(names = {"DEDUPLICATE", "FIRST_ROW"})
+    public void testMergeOnReadWithOnlyLevelZeroFiles(MergeEngine mergeEngine) throws Exception {
+        Table target =
+                createMergeOnReadTable(mergeEngine).copy(singletonMap(WRITE_ONLY.key(), "true"));
+        writeRows(target, singletonList(GenericRow.of(1, 300)));
+        assertThat(readRowsWithFileLevels(target, 0)).containsExactly(GenericRow.of(1, 300));
+
+        writeRows(target, Arrays.asList(GenericRow.of(1, 20), GenericRow.of(2, 200)));
+        assertThat(readRowsWithFileLevels(target, 0, 0))
+                .containsExactlyInAnyOrder(
+                        GenericRow.of(1, mergeEngine == DEDUPLICATE ? 20 : 300),
+                        GenericRow.of(2, 200));
+    }
+
+    @Test
+    public void testMergeOnReadSeparatesDisjointClusteredFiles() throws Exception {
+        Table target = createMergeOnReadTable(DEDUPLICATE);
+        writeRows(target, singletonList(GenericRow.of(1, 100)));
+        writeRows(target, singletonList(GenericRow.of(10, 1)));
+
+        Table writeOnly = target.copy(singletonMap(WRITE_ONLY.key(), "true"));
+        writeRows(writeOnly, singletonList(GenericRow.of(1, 200)));
+        writeRows(writeOnly, singletonList(GenericRow.of(1, 300)));
+
+        ReadBuilder readBuilder = target.newReadBuilder();
+        List<Split> splits = readBuilder.newScan().plan().splits();
+        assertThat(splits)
+                .extracting(
+                        split -> ((DataSplit) split).rawConvertible(),
+                        split -> ((DataSplit) split).dataFiles().size())
+                .containsExactlyInAnyOrder(tuple(true, 1), tuple(false, 3));
+        assertThat(readRows(readBuilder, splits))
+                .containsExactlyInAnyOrder(GenericRow.of(1, 300), GenericRow.of(10, 1));
+    }
+
     @Test
     public void testMergeOnReadSerializesKeyOnlyDelete() throws Exception {
         Identifier identifier = Identifier.create("default", "not_null_values");
@@ -170,7 +245,7 @@ class ClusteringTableTest {
         List<Integer> values = new ArrayList<>();
         readBuilder
                 .newRead()
-                .createReader(readBuilder.newScan().plan())
+                .createReader(singleSplitWithFileLevels(readBuilder, 0, 1))
                 .forEachRemaining(row -> values.add(row.getInt(2)));
         assertThat(values).containsExactly(456);
     }
@@ -184,8 +259,7 @@ class ClusteringTableTest {
         PrimaryKeyFileStoreTable target =
                 (PrimaryKeyFileStoreTable)
                         table.copy(singletonMap(DELETION_VECTORS_MERGE_ON_READ.key(), "true"));
-        List<Split> splits = target.newReadBuilder().newScan().plan().splits();
-        assertThat(splits).hasSize(1);
+        DataSplit split = singleSplitWithFileLevels(target.newReadBuilder(), 0, 1);
 
         KeyValue postponed =
                 new KeyValue().replace(GenericRow.of(1), RowKind.INSERT, GenericRow.of(1, 300));
@@ -194,7 +268,7 @@ class ClusteringTableTest {
                         .newRead()
                         .withIOManager(ioManager)
                         .createPostponeMergeReader(
-                                (DataSplit) splits.get(0),
+                                split,
                                 new IteratorRecordReader<>(singletonList(postponed).iterator()));
         List<Integer> values = new ArrayList<>();
         reader.forEachRemaining(record -> values.add(record.value().getInt(1)));
@@ -231,7 +305,7 @@ class ClusteringTableTest {
         List<Integer> values = new ArrayList<>();
         readBuilder
                 .newRead()
-                .createReader(readBuilder.newScan().plan())
+                .createReader(singleSplitWithFileLevels(readBuilder, 0, 1))
                 .forEachRemaining(row -> values.add(row.getInt(2)));
         assertThat(values).containsExactlyInAnyOrder(1, 200, 300, 400);
     }
@@ -1408,6 +1482,24 @@ class ClusteringTableTest {
         }
     }
 
+    private Table createMergeOnReadTable(MergeEngine mergeEngine) throws Exception {
+        Identifier identifier = Identifier.create("default", "merge_on_read");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .primaryKey("a")
+                        .option(BUCKET.key(), "1")
+                        .option(CLUSTERING_COLUMNS.key(), "b")
+                        .option(PK_CLUSTERING_OVERRIDE.key(), "true")
+                        .option(DELETION_VECTORS_ENABLED.key(), "true")
+                        .option(DELETION_VECTORS_MERGE_ON_READ.key(), "true")
+                        .option(MERGE_ENGINE.key(), mergeEngine.toString())
+                        .build();
+        catalog.createTable(identifier, schema, false);
+        return catalog.getTable(identifier);
+    }
+
     private Table createFirstRowTableWithLowSpillThreshold() throws Exception {
         Identifier identifier = Identifier.create("default", "first_row_spill_table");
         Schema schema =
@@ -1599,6 +1691,33 @@ class ClusteringTableTest {
 
     private List<GenericRow> readRows() throws Exception {
         return readRows(table);
+    }
+
+    private List<GenericRow> readRowsWithFileLevels(Table targetTable, Integer... levels)
+            throws Exception {
+        ReadBuilder readBuilder = targetTable.newReadBuilder();
+        return readRows(readBuilder, singletonList(singleSplitWithFileLevels(readBuilder, levels)));
+    }
+
+    private List<GenericRow> readRows(ReadBuilder readBuilder, List<Split> splits)
+            throws Exception {
+        List<GenericRow> rows = new ArrayList<>();
+        readBuilder
+                .newRead()
+                .withIOManager(ioManager)
+                .createReader(splits)
+                .forEachRemaining(row -> rows.add(GenericRow.of(row.getInt(0), row.getInt(1))));
+        return rows;
+    }
+
+    private DataSplit singleSplitWithFileLevels(ReadBuilder readBuilder, Integer... levels) {
+        List<Split> splits = readBuilder.newScan().plan().splits();
+        assertThat(splits).hasSize(1);
+        DataSplit split = (DataSplit) splits.get(0);
+        assertThat(split.dataFiles())
+                .extracting(DataFileMeta::level)
+                .containsExactlyInAnyOrder(levels);
+        return split;
     }
 
     private List<GenericRow> readRows(Table targetTable) throws Exception {
