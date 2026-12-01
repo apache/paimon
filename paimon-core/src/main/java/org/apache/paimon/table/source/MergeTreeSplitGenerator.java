@@ -59,53 +59,20 @@ public class MergeTreeSplitGenerator implements SplitGenerator {
 
     public MergeTreeSplitGenerator(
             Comparator<InternalRow> keyComparator, CoreOptions options, RowType keyType) {
-        this(
-                keyComparator,
-                options.splitTargetSize(),
-                options.splitOpenFileCost(),
-                options.deletionVectorsEnabled(),
-                options.mergeEngine(),
-                options.pkClusteringMergeOnRead(),
+        this.keyComparator = keyComparator;
+        this.targetSplitSize = options.splitTargetSize();
+        this.openFileCost = options.splitOpenFileCost();
+        this.deletionVectorsEnabled = options.deletionVectorsEnabled();
+        this.mergeEngine = options.mergeEngine();
+        this.pkClusteringMergeOnRead = options.pkClusteringMergeOnRead();
+        this.clusteringKeyStatsArity =
                 keyType.getFieldTypes().stream()
                                 .allMatch(
                                         type ->
                                                 PushDownUtils.minmaxAvailable(type)
                                                         && !type.isAnyOf(FLOAT, DOUBLE))
                         ? keyType.getFieldCount()
-                        : 0);
-    }
-
-    public MergeTreeSplitGenerator(
-            Comparator<InternalRow> keyComparator,
-            long targetSplitSize,
-            long openFileCost,
-            boolean deletionVectorsEnabled,
-            MergeEngine mergeEngine) {
-        this(
-                keyComparator,
-                targetSplitSize,
-                openFileCost,
-                deletionVectorsEnabled,
-                mergeEngine,
-                false,
-                0);
-    }
-
-    private MergeTreeSplitGenerator(
-            Comparator<InternalRow> keyComparator,
-            long targetSplitSize,
-            long openFileCost,
-            boolean deletionVectorsEnabled,
-            MergeEngine mergeEngine,
-            boolean pkClusteringMergeOnRead,
-            int clusteringKeyStatsArity) {
-        this.keyComparator = keyComparator;
-        this.targetSplitSize = targetSplitSize;
-        this.openFileCost = openFileCost;
-        this.deletionVectorsEnabled = deletionVectorsEnabled;
-        this.mergeEngine = mergeEngine;
-        this.pkClusteringMergeOnRead = pkClusteringMergeOnRead;
-        this.clusteringKeyStatsArity = clusteringKeyStatsArity;
+                        : 0;
     }
 
     @Override

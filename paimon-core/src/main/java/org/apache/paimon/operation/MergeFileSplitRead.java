@@ -55,6 +55,7 @@ import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.ProjectedRow;
+import org.apache.paimon.utils.TypeUtils;
 import org.apache.paimon.utils.UserDefinedSeqComparator;
 
 import javax.annotation.Nullable;
@@ -83,6 +84,7 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
     private final CoreOptions options;
     private final TableSchema tableSchema;
     private final RowType keyType;
+    private final RowType physicalValueType;
     private final FileIO fileIO;
     private final KeyValueFileReaderFactory.Builder readerFactoryBuilder;
     private final Comparator<InternalRow> keyComparator;
@@ -111,6 +113,7 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
         this.options = options;
         this.tableSchema = schema;
         this.keyType = keyType;
+        this.physicalValueType = valueType;
         this.readerFactoryBuilder = readerFactoryBuilder;
         this.fileIO = readerFactoryBuilder.fileIO();
         this.keyComparator = keyComparator;
@@ -145,15 +148,11 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
         RowType adjustedReadType = adjustReadType(readType);
 
         readerFactoryBuilder.withReadValueType(adjustedReadType);
-        RowType bufferType = adjustedReadType;
-        if (options.pkClusteringMergeOnRead()) {
-            // The clustering merge buffers key-only deletes that can omit projected values.
-            bufferType =
-                    adjustedReadType.copy(
-                            adjustedReadType.getFields().stream()
-                                    .map(field -> field.copy(true))
-                                    .collect(Collectors.toList()));
-        }
+        // The clustering merge buffers key-only deletes that can omit projected values.
+        RowType bufferType =
+                options.pkClusteringMergeOnRead()
+                        ? TypeUtils.withNullableFieldsFrom(adjustedReadType, physicalValueType)
+                        : adjustedReadType;
         mergeSorter.setProjectedValueType(bufferType);
 
         // reset rather than latch: this method may be called again
