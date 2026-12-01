@@ -37,6 +37,7 @@ import org.apache.paimon.utils.ThreadUtils;
 
 import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Cache;
 import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caffeine;
+import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Expiry;
 import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Scheduler;
 import org.apache.paimon.shade.guava30.com.google.common.collect.ImmutableMap;
 import org.apache.paimon.shade.guava30.com.google.common.collect.Maps;
@@ -49,6 +50,7 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 import static org.apache.paimon.options.CatalogOptions.FILE_IO_ALLOW_CACHE;
 import static org.apache.paimon.rest.RESTApi.TOKEN_EXPIRATION_SAFE_TIME_MILLIS;
@@ -67,12 +69,13 @@ public class RESTTokenFileIO implements FileIO {
                     .defaultValue(false)
                     .withDescription("Whether to support data token provided by the REST server.");
 
+    private static final long TOKEN_EXPIRE_GRACE_MILLIS = TimeUnit.MINUTES.toMillis(5);
+
     private static final Cache<RESTToken, FileIO> FILE_IO_CACHE =
             Caffeine.newBuilder()
                     .maximumSize(1000)
-                    .expireAfterAccess(10, TimeUnit.HOURS)
-                    .removalListener(
-                            (ignored, value, cause) -> IOUtils.closeQuietly((FileIO) value))
+                    .expireAfter(new TokenExpiry(System::currentTimeMillis))
+                    .removalListener((ignored, value, cause) -> IOUtils.closeQuietly(value))
                     .scheduler(
                             Scheduler.forScheduledExecutorService(
                                     Executors.newSingleThreadScheduledExecutor(
@@ -363,5 +366,44 @@ public class RESTTokenFileIO implements FileIO {
     public RESTToken validToken() {
         tryToRefreshToken();
         return token;
+    }
+
+    /**
+     * Expires a cached {@link FileIO} shortly after its token expires, so expired credentials do
+     * not stay cached and long-lived tokens are not evicted early. Tokens with {@code
+     * Long.MAX_VALUE} expiration never expire by time and are bounded only by the maximum size.
+     */
+    static class TokenExpiry implements Expiry<RESTToken, FileIO> {
+
+        private final LongSupplier clockMillis;
+
+        TokenExpiry(LongSupplier clockMillis) {
+            this.clockMillis = clockMillis;
+        }
+
+        @Override
+        public long expireAfterCreate(RESTToken key, FileIO value, long currentTime) {
+            long expireAtMillis = key.expireAtMillis();
+            if (expireAtMillis == Long.MAX_VALUE) {
+                return Long.MAX_VALUE;
+            }
+            long remaining = Math.max(0L, expireAtMillis - clockMillis.getAsLong());
+            // toNanos saturates; clamp before adding grace to avoid overflow
+            return TimeUnit.MILLISECONDS.toNanos(
+                    Math.min(remaining, Long.MAX_VALUE - TOKEN_EXPIRE_GRACE_MILLIS)
+                            + TOKEN_EXPIRE_GRACE_MILLIS);
+        }
+
+        @Override
+        public long expireAfterUpdate(
+                RESTToken key, FileIO value, long currentTime, long currentDuration) {
+            return expireAfterCreate(key, value, currentTime);
+        }
+
+        @Override
+        public long expireAfterRead(
+                RESTToken key, FileIO value, long currentTime, long currentDuration) {
+            return currentDuration;
+        }
     }
 }

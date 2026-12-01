@@ -28,6 +28,7 @@ import java.time.Duration;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -115,6 +116,31 @@ class PluginFileIOTest {
         assertThat(actual.next()).isSameAs(status);
         assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(original);
         assertThatThrownBy(actual::hasNext).isSameAs(failure);
+        assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(original);
+    }
+
+    @Test
+    void testCloseForwardsToDelegateWithPluginClassLoader() throws IOException {
+        FileIO delegate = mock(FileIO.class);
+        ClassLoader pluginClassLoader = new ClassLoader() {};
+        TestPluginFileIO fileIO = new TestPluginFileIO(delegate, pluginClassLoader);
+        ClassLoader original = Thread.currentThread().getContextClassLoader();
+        doAnswer(
+                        ignored -> {
+                            assertThat(Thread.currentThread().getContextClassLoader())
+                                    .isSameAs(pluginClassLoader);
+                            return null;
+                        })
+                .when(delegate)
+                .close();
+
+        Path path = new Path("s3://bucket/table");
+        when(delegate.exists(path)).thenReturn(true);
+        assertThat(fileIO.exists(path)).isTrue();
+
+        fileIO.close();
+        fileIO.close();
+        verify(delegate).close();
         assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(original);
     }
 
