@@ -30,10 +30,12 @@ from urllib.parse import urlparse
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pyarrow.fs as pafs
 import numpy as np
 
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.data.generic_variant import GenericVariant
+from pypaimon.filesystem.local_file_io import FuseLocalFileIO
 from pypaimon.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
 from pypaimon.multimodal.lerobot.dataset import _component_table, _read_arrow
 from pypaimon.multimodal.lerobot.loader import _VIDEO_TIMESTAMP_TOLERANCE
@@ -193,6 +195,11 @@ def _upload_to_object_table(stage, prefix, file_io):
             raise RuntimeError(
                 "LeRobot export info.json status is uncertain: %s"
                 % info_uri) from read_error
+        if isinstance(file_io, FuseLocalFileIO) and isinstance(error, OSError):
+            # LocalFileIO.rename converts OSError to False. An OSError from
+            # try_to_write_atomic itself therefore happened before rename.
+            _clean_failed_upload(prefix, uploaded, file_io, error)
+            raise
         # OSS may complete a timed-out PUT after the existence check. Deleting
         # the payload now could leave a published info.json without its data.
         raise RuntimeError(
@@ -214,8 +221,14 @@ def _upload_to_object_table(stage, prefix, file_io):
                 "LeRobot export info.json status is uncertain: %s"
                 % info_uri) from read_error
         error = OSError("LeRobot export could not publish info.json: %s" % info_uri)
-        _clean_failed_upload(prefix, uploaded, file_io, error)
-        raise error
+        if isinstance(file_io, FuseLocalFileIO):
+            _clean_failed_upload(prefix, uploaded, file_io, error)
+            raise error
+        # OSS's rename fallback can report False for a copy that completes
+        # later, so False does not prove the payload can be deleted.
+        raise RuntimeError(
+            "LeRobot export info.json status is uncertain; uploaded files "
+            "were retained: %s" % info_uri) from error
 
 
 def _clean_failed_upload(prefix, uris, file_io, error):
@@ -250,17 +263,28 @@ def _clean_failed_upload(prefix, uris, file_io, error):
 
 
 def _prefix_has_files(file_io, prefix):
-    # FUSE may leave an empty directory after a failed cleanup. It has no
-    # published files and can be reused by a later attempt.
+    # FUSE may leave empty nested directories after a failed cleanup. Only
+    # objects/files reserve the Dataset prefix.
     exists = file_io.exists(prefix)
-    try:
-        return bool(file_io.list_status(prefix))
-    except LegacyOssDirectoryListingError:
-        # Old OSS backends cannot list directories; an existing prefix must
-        # still be treated as occupied.
-        if exists:
-            return True
-        raise
+    pending = [prefix]
+    while pending:
+        path = pending.pop()
+        try:
+            entries = file_io.list_status(path)
+        except LegacyOssDirectoryListingError:
+            # Old OSS backends cannot list directories; an existing prefix
+            # must still be treated as occupied.
+            if exists:
+                return True
+            raise
+        for entry in entries:
+            if getattr(entry, "type", None) == pafs.FileType.Directory:
+                if entry.path == path:
+                    return True
+                pending.append(entry.path)
+            else:
+                return True
+    return False
 
 
 def _upload_file(path, uri, file_io):
@@ -404,6 +428,12 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
     v3_video_times = {}
     episode_stats = []
     source_stats = json.loads(source["stats"]) if source["stats"] else {}
+    v20_video_stats = {
+        name: _RunningImageStats() for name in video_keys
+    } if version == "v2.0" else {}
+    v20_samples = set(np.round(np.linspace(
+        0, info["total_frames"] - 1, _image_sample_count(info["total_frames"])
+    )).astype(int)) if v20_video_stats else set()
     encoded_video_formats = {}
     source_video_cache = stage / ".source-videos"
     try:
@@ -430,6 +460,8 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
             media_samples = set(np.round(np.linspace(
                 0, end - begin - 1, _image_sample_count(end - begin)
             )).astype(int)) if missing_image_stats or video_stats else set()
+            v20_episode_samples = {index - begin for index in v20_samples
+                                   if begin <= index < end}
             if version.startswith("v2."):
                 data_path = stage / _V2_DATA_PATH.format(
                     episode_chunk=episode_index // 1000,
@@ -499,7 +531,10 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                         _copy_video(reader.file_io, payload, cached)
                     pixel_format = _encode_episode_video(
                         cached, video_path, descriptors, info["fps"],
-                        video_stats.get(key), media_samples)
+                        (video_stats.get(key) if version == "v2.1"
+                         else v20_video_stats.get(key)),
+                        (media_samples if version == "v2.1"
+                         else v20_episode_samples))
                     if key in encoded_video_formats \
                             and encoded_video_formats[key] != pixel_format:
                         raise ValueError(
@@ -553,6 +588,11 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                 output_info["total_videos"] = sum(
                     len(files) for files in v3_video_files.values())
         else:
+            if version == "v2.0" and v20_video_stats:
+                for name, computed in v20_video_stats.items():
+                    source_stats.setdefault(name, {}).update(computed.result())
+                (stage / "meta/stats.json").write_text(
+                    json.dumps(source_stats, ensure_ascii=False), encoding="utf-8")
             for key, pixel_format in encoded_video_formats.items():
                 feature = output_info["features"][key]
                 for name in ("info", "video_info"):

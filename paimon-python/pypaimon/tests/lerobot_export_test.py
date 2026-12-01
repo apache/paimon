@@ -246,7 +246,7 @@ def test_export_v21_partial_stats_read_by_legacy_reader(tmp_path):
     assert metadata.stats["action"]["count"].item() == 5
 
 
-def _export_v21_video_stats(tmp_path):
+def _export_v21_video_stats(tmp_path, version="v2.1"):
     original = Path(source(tmp_path / "input", video=True, value=40)[7:])
     stats_path = original / "meta/stats.json"
     stats = json.loads(stats_path.read_text())
@@ -262,7 +262,7 @@ def _export_v21_video_stats(tmp_path):
     stats_path.write_text(json.dumps(stats))
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("robot", original.as_uri())
-    return _export_to_disk(conn, "robot", tmp_path / "v2.1", version="v2.1")
+    return _export_to_disk(conn, "robot", tmp_path / version, version=version)
 
 
 def test_export_v21_computes_missing_video_episode_stats(tmp_path):
@@ -286,7 +286,19 @@ def test_export_v21_video_stats_read_by_legacy_reader(tmp_path):
     assert metadata.stats["camera"]["count"].item() == 5
 
 
-def test_export_v21_video_stats_match_decoded_output(tmp_path):
+def test_export_v20_video_stats_read_by_legacy_reader(tmp_path):
+    lerobot = pytest.importorskip("lerobot")
+    if not lerobot.__version__.startswith("0.3."):
+        pytest.skip("This LeRobot version does not read v2.0 metadata.")
+    from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
+
+    output = _export_v21_video_stats(tmp_path, version="v2.0")
+    metadata = LeRobotDatasetMetadata(repo_id="pypaimon/export-video", root=output)
+    assert metadata.stats["camera"]["count"].item() == 5
+
+
+@pytest.mark.parametrize("version", ["v2.0", "v2.1"])
+def test_export_video_stats_match_decoded_output(tmp_path, version):
     av = pytest.importorskip("av")
     original = Path(source(tmp_path / "input", video=True)[7:])
     video_path = original / "videos/camera/chunk-000/file-000.mp4"
@@ -321,16 +333,20 @@ def test_export_v21_video_stats_match_decoded_output(tmp_path):
 
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("robot", original.as_uri())
-    output = _export_to_disk(conn, "robot", tmp_path / "v2.1", version="v2.1")
-    rows = [json.loads(line)["stats"]["camera"] for line in
-            (output / "meta/episodes_stats.jsonl").read_text().splitlines()]
-    for episode_index, row in enumerate(rows):
-        encoded = output / ("videos/chunk-000/camera/episode_%06d.mp4"
-                            % episode_index)
+    output = _export_to_disk(conn, "robot", tmp_path / version, version=version)
+    rows = ([json.loads(line)["stats"]["camera"] for line in
+             (output / "meta/episodes_stats.jsonl").read_text().splitlines()]
+            if version == "v2.1" else
+            [json.loads((output / "meta/stats.json").read_text())["camera"]])
+    for row_index, row in enumerate(rows):
         actual = export_module._RunningImageStats()
-        with av.open(str(encoded)) as container:
-            for frame in container.decode(video=0):
-                actual.update_pixels(frame.to_ndarray(format="rgb24"))
+        episode_indices = ([row_index] if version == "v2.1" else [0, 1])
+        for episode_index in episode_indices:
+            encoded = output / ("videos/chunk-000/camera/episode_%06d.mp4"
+                                % episode_index)
+            with av.open(str(encoded)) as container:
+                for frame in container.decode(video=0):
+                    actual.update_pixels(frame.to_ndarray(format="rgb24"))
         for name in ("min", "max", "mean", "std", "count"):
             assert np.allclose(row[name], actual.result()[name])
 
@@ -878,6 +894,66 @@ def test_export_to_fuse_retries_after_empty_directory_cleanup_error(tmp_path):
     assert (fuse_root / dataset_id / "meta/info.json").exists()
 
 
+def test_export_to_fuse_retries_after_empty_nested_directory(tmp_path):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "input"))
+    fuse_root = tmp_path / "fuse"
+    fuse_root.mkdir()
+    fuse = FuseLocalFileIO("oss://test-bucket/lerobot", str(fuse_root))
+    dataset_id = conn.get_table("robot_datasets").scan().to_arrow()["id"][0].as_py()
+    original_rename = Path.rename
+    original_rmdir = Path.rmdir
+    failed = [False]
+
+    def fail_info_rename(path, target):
+        if str(target).endswith("/meta/info.json"):
+            raise OSError("injected rename EIO")
+        return original_rename(path, target)
+
+    def fail_meta_rmdir(path):
+        if path == fuse_root / dataset_id / "meta" and not failed[0]:
+            failed[0] = True
+            raise OSError("injected rmdir EIO")
+        return original_rmdir(path)
+
+    with _target_object_table(conn, fuse):
+        with mock.patch.object(Path, "rename", fail_info_rename), \
+                mock.patch.object(Path, "rmdir", fail_meta_rmdir):
+            with pytest.raises(OSError, match="could not publish info.json"):
+                conn.export_to_lerobot("robot", output_table="exports")
+        assert failed[0]
+        assert (fuse_root / dataset_id / "meta").is_dir()
+        assert not list((fuse_root / dataset_id / "meta").iterdir())
+        conn.export_to_lerobot("robot", output_table="exports")
+    assert (fuse_root / dataset_id / "meta/info.json").exists()
+
+
+def test_export_to_fuse_cleans_pre_publish_marker_error(tmp_path):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "input"))
+    fuse_root = tmp_path / "fuse"
+    fuse_root.mkdir()
+    fuse = FuseLocalFileIO("oss://test-bucket/lerobot", str(fuse_root))
+    dataset_id = conn.get_table("robot_datasets").scan().to_arrow()["id"][0].as_py()
+    original_open = __import__("builtins").open
+    failed = [False]
+
+    def fail_temp_open(path, *args, **kwargs):
+        if "/.info.json." in str(path) and not failed[0]:
+            failed[0] = True
+            raise OSError("injected temp creation EIO")
+        return original_open(path, *args, **kwargs)
+
+    with _target_object_table(conn, fuse):
+        with mock.patch("builtins.open", side_effect=fail_temp_open):
+            with pytest.raises(OSError, match="temp creation EIO"):
+                conn.export_to_lerobot("robot", output_table="exports")
+        assert failed[0]
+        assert not (fuse_root / dataset_id).exists()
+        conn.export_to_lerobot("robot", output_table="exports")
+    assert (fuse_root / dataset_id / "meta/info.json").exists()
+
+
 def test_export_to_fuse_accepts_published_info_after_false_rename(tmp_path):
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("robot", source(tmp_path / "input"))
@@ -1149,6 +1225,29 @@ def test_export_keeps_payload_after_uncertain_info_write(tmp_path):
     with _target_object_table(conn, target):
         with mock.patch.object(target, "try_to_write_atomic",
                                side_effect=delayed_info):
+            with pytest.raises(RuntimeError, match="status is uncertain"):
+                conn.export_to_lerobot("robot", output_table="exports")
+    assert len(pending) == 1
+    info_uri, content = pending[0]
+    prefix = info_uri.rsplit("/meta/info.json", 1)[0]
+    assert any(key.startswith(prefix + "/data/") for key in target.objects)
+    target.objects[info_uri] = content
+    assert any(key.startswith(prefix + "/data/") for key in target.objects)
+
+
+def test_export_keeps_payload_after_ambiguous_false_info_write(tmp_path):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "input"))
+    target = MemoryOss()
+    pending = []
+
+    def delayed_rename(uri, content):
+        pending.append((uri, content.encode("utf-8")))
+        return False
+
+    with _target_object_table(conn, target):
+        with mock.patch.object(target, "try_to_write_atomic",
+                               side_effect=delayed_rename):
             with pytest.raises(RuntimeError, match="status is uncertain"):
                 conn.export_to_lerobot("robot", output_table="exports")
     assert len(pending) == 1
