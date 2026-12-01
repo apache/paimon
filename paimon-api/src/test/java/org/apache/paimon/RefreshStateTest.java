@@ -45,9 +45,12 @@ class RefreshStateTest {
         ScalarAggregateState count = new ScalarAggregateState(7L, null, null);
         ScalarAggregateState sum =
                 new ScalarAggregateState(2L, "-9223372036854775809", "9223372036854775811");
+        ScalarAggregateState minimum =
+                new ScalarAggregateState(1L, null, null, Long.toString(Long.MIN_VALUE));
         List<ScalarAggregateState> aggregates = new ArrayList<>();
         aggregates.add(count);
         aggregates.add(sum);
+        aggregates.add(minimum);
         RefreshState state =
                 new RefreshState(
                         Collections.singletonMap("source", 2L),
@@ -56,7 +59,7 @@ class RefreshStateTest {
                         aggregates);
         aggregates.clear();
 
-        assertThat(state.scalarAggregates()).containsExactly(count, sum);
+        assertThat(state.scalarAggregates()).containsExactly(count, sum, minimum);
         RefreshState restored =
                 JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(state), RefreshState.class);
         assertThat(restored).isEqualTo(state).hasSameHashCodeAs(state);

@@ -29,7 +29,7 @@ import javax.annotation.Nullable;
 import java.io.Serializable;
 import java.util.Objects;
 
-/** Count and exact unscaled sums for an additive scalar aggregate. */
+/** The count, exact unscaled sums, or extremum of a scalar aggregate. */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public final class ScalarAggregateState implements Serializable {
 
@@ -38,15 +38,22 @@ public final class ScalarAggregateState implements Serializable {
     private final long count;
     @Nullable private final String sum;
     @Nullable private final String absoluteSum;
+    @Nullable private final String extremum;
+
+    public ScalarAggregateState(long count, @Nullable String sum, @Nullable String absoluteSum) {
+        this(count, sum, absoluteSum, null);
+    }
 
     @JsonCreator
     public ScalarAggregateState(
             @JsonProperty("count") long count,
             @JsonProperty("sum") @Nullable String sum,
-            @JsonProperty("absoluteSum") @Nullable String absoluteSum) {
+            @JsonProperty("absoluteSum") @Nullable String absoluteSum,
+            @JsonProperty("extremum") @Nullable String extremum) {
         this.count = count;
         this.sum = sum;
         this.absoluteSum = absoluteSum;
+        this.extremum = extremum;
     }
 
     @JsonGetter("count")
@@ -68,6 +75,13 @@ public final class ScalarAggregateState implements Serializable {
         return absoluteSum;
     }
 
+    @Nullable
+    @JsonGetter("extremum")
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public String extremum() {
+        return extremum;
+    }
+
     @Override
     public boolean equals(Object other) {
         if (!(other instanceof ScalarAggregateState)) {
@@ -76,11 +90,12 @@ public final class ScalarAggregateState implements Serializable {
         ScalarAggregateState that = (ScalarAggregateState) other;
         return count == that.count
                 && Objects.equals(sum, that.sum)
-                && Objects.equals(absoluteSum, that.absoluteSum);
+                && Objects.equals(absoluteSum, that.absoluteSum)
+                && Objects.equals(extremum, that.extremum);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(count, sum, absoluteSum);
+        return Objects.hash(count, sum, absoluteSum, extremum);
     }
 }
