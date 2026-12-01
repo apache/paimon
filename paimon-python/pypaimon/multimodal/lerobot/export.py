@@ -38,6 +38,7 @@ from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.filesystem.caching_file_io import CachingFileIO
 from pypaimon.filesystem.local_file_io import FuseLocalFileIO
 from pypaimon.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
+from pypaimon.multimodal.lerobot.aggregate import _merge_stats
 from pypaimon.multimodal.lerobot.dataset import _component_table, _read_arrow
 from pypaimon.multimodal.lerobot.loader import _VIDEO_TIMESTAMP_TOLERANCE
 from pypaimon.multimodal.lerobot.metadata import (
@@ -603,6 +604,13 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
             if version == "v2.0" and v20_video_stats:
                 for name, computed in v20_video_stats.items():
                     source_stats[name] = computed.result()
+            elif version == "v2.1":
+                for name in video_keys:
+                    parts = [episode["stats"][name] for episode in episode_stats
+                             if name in episode["stats"]]
+                    if parts:
+                        source_stats[name] = _merge_stats(parts)
+            if source["stats"] is not None:
                 (stage / "meta/stats.json").write_text(
                     json.dumps(source_stats, ensure_ascii=False), encoding="utf-8")
             for key, pixel_format in encoded_video_formats.items():

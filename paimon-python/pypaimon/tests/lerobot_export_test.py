@@ -294,6 +294,9 @@ def test_export_v21_video_stats_read_by_legacy_reader(tmp_path):
     output = _export_v21_video_stats(tmp_path)
     metadata = LeRobotDatasetMetadata(repo_id="pypaimon/export-video", root=output)
     assert metadata.stats["camera"]["count"].item() == 5
+    global_stats = json.loads((output / "meta/stats.json").read_text())["camera"]
+    for name in ("min", "max", "mean", "std", "count"):
+        np.testing.assert_allclose(global_stats[name], metadata.stats["camera"][name])
 
 
 def test_export_v20_video_stats_read_by_legacy_reader(tmp_path):
@@ -321,8 +324,10 @@ def test_export_video_stats_match_decoded_output(tmp_path, version):
         stream = container.add_stream("libx264", rate=10)
         stream.width, stream.height = 16, 16
         stream.pix_fmt = "yuv444p"
-        for _ in range(5):
-            frame = av.VideoFrame.from_ndarray(checkerboard, format="rgb24")
+        for index in range(5):
+            pixels = (checkerboard if index < 2 else
+                      np.full((16, 16, 3), (30, 120, 200), dtype=np.uint8))
+            frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
             for packet in stream.encode(frame):
                 container.mux(packet)
         for packet in stream.encode():
@@ -352,7 +357,9 @@ def test_export_video_stats_match_decoded_output(tmp_path, version):
              (output / "meta/episodes_stats.jsonl").read_text().splitlines()]
             if version == "v2.1" else
             [json.loads((output / "meta/stats.json").read_text())["camera"]])
-    assert json.loads((output / "meta/stats.json").read_text())["action"] == stats["action"]
+    global_stats = json.loads((output / "meta/stats.json").read_text())
+    assert global_stats["action"] == stats["action"]
+    all_frames = export_module._RunningImageStats()
     for row_index, row in enumerate(rows):
         actual = export_module._RunningImageStats()
         episode_indices = ([row_index] if version == "v2.1" else [0, 1])
@@ -361,10 +368,15 @@ def test_export_video_stats_match_decoded_output(tmp_path, version):
                                 % episode_index)
             with av.open(str(encoded)) as container:
                 for frame in container.decode(video=0):
-                    actual.update_pixels(frame.to_ndarray(format="rgb24"))
+                    pixels = frame.to_ndarray(format="rgb24")
+                    actual.update_pixels(pixels)
+                    all_frames.update_pixels(pixels)
         assert set(row) == {"min", "max", "mean", "std", "count"}
         for name in row:
             assert np.allclose(row[name], actual.result()[name])
+    assert set(global_stats["camera"]) == {"min", "max", "mean", "std", "count"}
+    for name in global_stats["camera"]:
+        np.testing.assert_allclose(global_stats["camera"][name], all_frames.result()[name])
 
 
 @pytest.mark.parametrize("version", ["v2.0", "v2.1"])
