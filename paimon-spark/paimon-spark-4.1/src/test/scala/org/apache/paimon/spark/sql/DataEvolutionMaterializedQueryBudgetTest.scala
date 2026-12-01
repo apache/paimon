@@ -120,12 +120,15 @@ class DataEvolutionMaterializedQueryBudgetTest extends DataEvolutionMaterialized
       val initial = targetSnapshot
       deleteWithDv(1)
 
-      val updated = withSQLConf(
+      withSQLConf(
         "spark.sql.shuffle.partitions" -> "500",
         "spark.sql.limit.initialNumPartitions" -> "500",
         "spark.sql.adaptive.enabled" -> "false") {
-        checkQueryRefresh("*", definition, Seq("events"))
+        sql("REFRESH MATERIALIZED VIEW pose_mv")
       }
+      val updated = targetSnapshot
+      checkAnswer(sql("SELECT * FROM pose_mv"), sql(definition).collect().toSeq)
+      checkSourcePositions(updated, Seq("events"))
       assert(updated.id() == initial.id() + 1L)
       assert(updated.nextRowId() == initial.nextRowId().longValue() + 1L)
     }
