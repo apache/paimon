@@ -142,6 +142,8 @@ public final class DataEvolutionMaterializedQueryRefresh {
 
         try {
             commit(base, progress, inputs, overwrite, writer);
+        } catch (ClearTargetException clear) {
+            commit(base, progress, inputs, true, (ignored, full, sink) -> {});
         } catch (RebuildRequiredException rebuild) {
             if (overwrite) {
                 throw rebuild;
@@ -304,6 +306,11 @@ public final class DataEvolutionMaterializedQueryRefresh {
             throw new RebuildRequiredException(reason, null);
         }
 
+        /** Publishes an empty result and the pinned source positions with a static overwrite. */
+        public void clear() {
+            throw new ClearTargetException();
+        }
+
         /** Plans the pinned target rows and their physical locations for distributed deletion. */
         public TargetDeletionScan deletionScan() {
             return new TargetDeletionScan(readTable());
@@ -430,6 +437,8 @@ public final class DataEvolutionMaterializedQueryRefresh {
 
         void write(List<Input> inputs, boolean fullRefresh, Target target) throws Exception;
     }
+
+    private static final class ClearTargetException extends RuntimeException {}
 
     private static final class RebuildRequiredException extends RuntimeException {
 

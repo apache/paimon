@@ -490,11 +490,14 @@ private[spark] object SparkMaterializedQueryRefresh {
       // Key collection must see the same guards as the original query, including under ANSI mode.
       if (needsSetInputFilter(plan)) FullQuery
       else {
-        val selected = distinctStrategy(plan).orElse(groupedAggregateStrategy(plan)).getOrElse {
-          val rows = rowStrategy(plan)
-          if (rows.incremental) rows
-          else topKStrategy(plan).orElse(finiteWindowStrategy(plan)).getOrElse(FullQuery)
-        }
+        val selected = distinctStrategy(plan)
+          .orElse(groupedAggregateStrategy(plan))
+          .orElse(fullOuterStrategy(plan))
+          .getOrElse {
+            val rows = rowStrategy(plan)
+            if (rows.incremental) rows
+            else topKStrategy(plan).orElse(finiteWindowStrategy(plan)).getOrElse(FullQuery)
+          }
         if (selected.incremental) withAggregateReplayBounds(plan, selected) else selected
       }
     }
@@ -574,10 +577,30 @@ private[spark] object SparkMaterializedQueryRefresh {
       } else {
         new Strategy {
           override def write(inputs: Seq[Input], sink: Target): Unit = {
-            affectedPlan(original, inputs).foreach(stageDifference(_, inputs, sink))
+            affectedPlan(original, inputs).foreach {
+              affected =>
+                if (emptyNotIn(original, before = false)) sink.clear()
+                else if (emptyNotIn(original, before = true)) {
+                  stage(replay(affected, inputs, before = false), sink)
+                } else stageDifference(affected, inputs, sink)
+            }
           }
         }
       }
+    }
+
+    private def emptyNotIn(plan: LogicalPlan, before: Boolean): Boolean = plan match {
+      case join: Join =>
+        notInReplacements.get(join).exists {
+          case (previous, current) =>
+            (if (before) previous else current) match {
+              case empty: LocalRelation => empty.data.isEmpty
+              case _ => false
+            }
+        }
+      case wrapper @ (_: Project | _: Filter) if canProbeExpressions(wrapper.expressions) =>
+        emptyNotIn(wrapper.children.head, before)
+      case _ => false
     }
 
     private def rowPreservingSource(plan: LogicalPlan): Option[DataSourceV2Relation] = plan match {
@@ -884,12 +907,8 @@ private[spark] object SparkMaterializedQueryRefresh {
         leftKey: AttributeReference,
         rightKey: AttributeReference,
         inputs: Seq[Input]): Option[AffectedRows] = {
-      def changed(plan: LogicalPlan): Boolean = plan.exists {
-        case relation: DataSourceV2Relation => !inputs(indexes(relation)).ranges().isEmpty
-        case _ => false
-      }
-      val rightChanged = changed(join.right)
-      val leftChanged = changed(join.left)
+      val rightChanged = hasChangedInput(join.right, inputs)
+      val leftChanged = hasChangedInput(join.left, inputs)
       if (!rightChanged && !leftChanged) return None
 
       def state(before: Boolean): NotInRight = {
@@ -984,24 +1003,229 @@ private[spark] object SparkMaterializedQueryRefresh {
         inputs: Seq[Input]): Option[KeyLookup] =
       splitAffected(right, inputs).flatMap {
         rows =>
-          def keyRows(plan: LogicalPlan): LogicalPlan =
-            Project(Seq(Alias(key, key.name)()), plan)
-          SparkQueryDistinctChanges
-            .plan(
-              spark,
-              replay(keyRows(rows.changed), inputs, before = true),
-              replay(keyRows(rows.changed), inputs, before = false),
-              (candidates, localRows) =>
-                pinSurvivors(keyRows(rows.remaining), inputs, candidates, localRows)
-            )
+          membershipDelta(rows, Seq(key), Nil, inputs)
             .flatMap(delta => lookupKeys(Project(delta.output.dropRight(1), delta)))
       }
 
+    private def membershipDelta(
+        rows: AffectedRows,
+        keys: Seq[AttributeReference],
+        nonNull: Seq[AttributeReference],
+        inputs: Seq[Input]): Option[LogicalPlan] = {
+      def keyRows(plan: LogicalPlan): LogicalPlan = {
+        val eligible = conjunction(nonNull.map(IsNotNull(_))).map(Filter(_, plan)).getOrElse(plan)
+        Project(keys.map(key => Alias(key, key.name)()), eligible)
+      }
+      SparkQueryDistinctChanges.plan(
+        spark,
+        replay(keyRows(rows.changed), inputs, before = true),
+        replay(keyRows(rows.changed), inputs, before = false),
+        (candidates, localRows) =>
+          pinSurvivors(keyRows(rows.remaining), inputs, candidates, localRows)
+      )
+    }
+
+    private def hasChangedInput(plan: LogicalPlan, inputs: Seq[Input]): Boolean = plan.exists {
+      case relation: DataSourceV2Relation => !inputs(indexes(relation)).ranges().isEmpty
+      case _ => false
+    }
+
+    // Ordinary SQL equality does not match a tuple with a NULL in this component.
+    private def nonNullJoinKeys(join: Join, side: LogicalPlan): Seq[AttributeReference] =
+      join.condition.toSeq.flatMap(_.collect {
+        case EqualTo(left: AttributeReference, right: AttributeReference) =>
+          if (side.outputSet.contains(left)) left else right
+      })
+
     private def splitJoin(join: Join, inputs: Seq[Input]): Option[AffectedRows] = {
       val (leftKeys, rightKeys) = joinKeys(join).unzip
-      val changed = changedJoinKeys(join, leftKeys, rightKeys, inputs)
-      if (changed.isEmpty) return None
-      lookupKeys(Distinct(union(changed))).map(keys => scopeJoin(join, leftKeys, rightKeys, keys))
+      join.joinType match {
+        case Inner =>
+          innerJoinChanges(join, leftKeys, rightKeys, inputs)
+        case LeftOuter | LeftSemi | LeftAnti if !hasChangedInput(join.right, inputs) =>
+          preservedJoinChanges(join, leftKeys, rightKeys, inputs, fromLeft = true)
+        case RightOuter if !hasChangedInput(join.left, inputs) =>
+          preservedJoinChanges(join, leftKeys, rightKeys, inputs, fromLeft = false)
+        case LeftSemi | LeftAnti if !hasChangedInput(join.left, inputs) =>
+          splitAffected(join.right, inputs).flatMap {
+            rows =>
+              membershipDelta(rows, rightKeys, nonNullJoinKeys(join, join.right), inputs)
+                .flatMap(delta => lookupKeys(Project(delta.output.dropRight(1), delta)))
+                .map(keys => scopeJoin(join, leftKeys, rightKeys, keys))
+          }
+        case _ =>
+          val changed = changedJoinKeys(join, leftKeys, rightKeys, inputs)
+          if (changed.isEmpty) None
+          else
+            lookupKeys(Distinct(union(changed))).map(
+              keys => scopeJoin(join, leftKeys, rightKeys, keys))
+      }
+    }
+
+    private def changedKeyLookup(
+        rows: LogicalPlan,
+        keys: Seq[AttributeReference],
+        inputs: Seq[Input]): Option[KeyLookup] =
+      lookupKeys(
+        Distinct(atBothSnapshots(Project(keys.map(key => Alias(key, key.name)()), rows), inputs)))
+
+    private def innerJoinChanges(
+        join: Join,
+        leftKeys: Seq[AttributeReference],
+        rightKeys: Seq[AttributeReference],
+        inputs: Seq[Input]): Option[AffectedRows] = {
+      val left = splitAffected(join.left, inputs)
+      val right = splitAffected(join.right, inputs)
+      lazy val remainingLeft = left.map(_.remaining).getOrElse(join.left)
+      val changed = left.toSeq.flatMap {
+        rows =>
+          changedKeyLookup(rows.changed, leftKeys, inputs).map {
+            lookup =>
+              join.copy(
+                left = rows.changed,
+                right = restrictJoinPeer(join.right, rightKeys, lookup))
+          }
+      } ++ right.toSeq.flatMap {
+        rows =>
+          changedKeyLookup(rows.changed, rightKeys, inputs).map {
+            lookup =>
+              join.copy(
+                left = restrictJoinPeer(remainingLeft, leftKeys, lookup),
+                right = rows.changed)
+          }
+      }
+      // The second branch uses only unchanged left rows, so each pair has one owner.
+      if (changed.isEmpty) None
+      else
+        Some(
+          new AffectedRows(
+            union(changed),
+            join.copy(left = remainingLeft, right = right.map(_.remaining).getOrElse(join.right))))
+    }
+
+    private def preservedJoinChanges(
+        join: Join,
+        leftKeys: Seq[AttributeReference],
+        rightKeys: Seq[AttributeReference],
+        inputs: Seq[Input],
+        fromLeft: Boolean): Option[AffectedRows] = {
+      val (side, peer, keys, peerKeys) =
+        if (fromLeft) (join.left, join.right, leftKeys, rightKeys)
+        else (join.right, join.left, rightKeys, leftKeys)
+      splitAffected(side, inputs).flatMap {
+        rows =>
+          changedKeyLookup(rows.changed, keys, inputs).map {
+            lookup =>
+              def pair(input: LogicalPlan, other: LogicalPlan): Join =
+                if (fromLeft) join.copy(left = input, right = other)
+                else join.copy(left = other, right = input)
+              new AffectedRows(
+                pair(rows.changed, restrictJoinPeer(peer, peerKeys, lookup)),
+                pair(rows.remaining, peer))
+          }
+      }
+    }
+
+    private def fullOuterStrategy(original: LogicalPlan): Option[Strategy] = original match {
+      case PhysicalOperation(_, _, join: Join)
+          if join.joinType == FullOuter && canFindChanges(join) &&
+            join.children.forall(_.isInstanceOf[DataSourceV2Relation]) =>
+        Some(new Strategy {
+          override def write(inputs: Seq[Input], sink: Target): Unit = {
+            fullOuterChanges(join, inputs).foreach {
+              case (before, after) =>
+                def replace(input: LogicalPlan): LogicalPlan =
+                  original.transformDown { case node if node eq join => input }
+                SparkMaterializedRowChanges.stage(spark, replace(before), replace(after), sink)
+            }
+          }
+        })
+      case _ => None
+    }
+
+    private def fullOuterChanges(
+        join: Join,
+        inputs: Seq[Input]): Option[(LogicalPlan, LogicalPlan)] = {
+      val (leftKeys, rightKeys) = joinKeys(join).unzip
+      val left = splitAffected(join.left, inputs)
+      val right = splitAffected(join.right, inputs)
+      if (left.isEmpty && right.isEmpty) return None
+      lazy val stableLeft = left.map(_.remaining).getOrElse(join.left)
+      lazy val stableRight = right.map(_.remaining).getOrElse(join.right)
+
+      def pad(input: LogicalPlan): LogicalPlan = Project(
+        join.output.map {
+          column =>
+            if (input.outputSet.contains(column)) column
+            else
+              Alias(Literal.create(null, column.dataType), column.name)(
+                exprId = column.exprId,
+                qualifier = column.qualifier)
+        },
+        input
+      )
+
+      val changedLeft = left.toSeq.flatMap {
+        rows =>
+          changedKeyLookup(rows.changed, leftKeys, inputs).map {
+            lookup =>
+              join.copy(
+                left = rows.changed,
+                right = restrictJoinPeer(join.right, rightKeys, lookup),
+                joinType = LeftOuter)
+          }
+      }
+      val changedRight = right.toSeq.flatMap {
+        rows =>
+          changedKeyLookup(rows.changed, rightKeys, inputs).toSeq.flatMap {
+            lookup =>
+              val peer = restrictJoinPeer(join.left, leftKeys, lookup)
+              if (left.isEmpty)
+                Seq(join.copy(left = peer, right = rows.changed, joinType = RightOuter))
+              else {
+                val matched = join.copy(
+                  left = restrictJoinPeer(stableLeft, leftKeys, lookup),
+                  right = rows.changed,
+                  joinType = Inner)
+                val unmatched = Join(rows.changed, peer, LeftAnti, join.condition, JoinHint.NONE)
+                Seq(matched, pad(unmatched))
+              }
+          }
+      }
+
+      def boundaries(
+          stable: => LogicalPlan,
+          stableKeys: Seq[AttributeReference],
+          peer: LogicalPlan,
+          peerKeys: Seq[AttributeReference],
+          changes: Option[AffectedRows]): Seq[(Boolean, LogicalPlan)] =
+        changes
+          .flatMap(membershipDelta(_, peerKeys, nonNullJoinKeys(join, peer), inputs))
+          .toSeq
+          .flatMap {
+            delta =>
+              val measured = cache(delta)
+              Seq(true, false).flatMap {
+                before =>
+                  // A first match removes a padded row. Losing the last match adds one.
+                  val direction = if (before) 1L else -1L
+                  val selected = Filter(EqualTo(measured.output.last, Literal(direction)), measured)
+                  lookupKeys(Project(selected.output.dropRight(1), selected)).map {
+                    lookup =>
+                      before -> pad(
+                        pin(restrictJoinPeer(stable, stableKeys, lookup), inputs, before = false))
+                  }
+              }
+          }
+
+      val padded = boundaries(stableLeft, leftKeys, join.right, rightKeys, right) ++
+        boundaries(stableRight, rightKeys, join.left, leftKeys, left)
+      def output(before: Boolean): LogicalPlan = {
+        val branches = (changedLeft ++ changedRight).map(pin(_, inputs, before)) ++
+          padded.collect { case (previous, plan) if previous == before => plan }
+        if (branches.isEmpty) LocalRelation(join.output) else union(branches)
+      }
+      Some(output(before = true) -> output(before = false))
     }
 
     private def changedJoinKeys(
@@ -1023,6 +1247,21 @@ private[spark] object SparkMaterializedQueryRefresh {
         leftKeys: Seq[AttributeReference],
         rightKeys: Seq[AttributeReference],
         keys: KeyLookup): AffectedRows = {
+      def restrict(affected: Boolean): Join = join.copy(
+        left =
+          if (affected) restrictJoinPeer(join.left, leftKeys, keys)
+          else restrictToKeys(join.left, leftKeys, keys, affected = false),
+        right =
+          if (affected) restrictJoinPeer(join.right, rightKeys, keys)
+          else restrictToKeys(join.right, rightKeys, keys, affected = false)
+      )
+      new AffectedRows(restrict(affected = true), restrict(affected = false))
+    }
+
+    private def restrictJoinPeer(
+        child: LogicalPlan,
+        columns: Seq[AttributeReference],
+        keys: KeyLookup): LogicalPlan = {
       // A mixed key can still yield a small file predicate over its fixed-width columns.
       val positions = keys.plan.output.zipWithIndex.collect {
         case (key, index) if canPushKeyFilter(key) => index
@@ -1038,21 +1277,8 @@ private[spark] object SparkMaterializedQueryRefresh {
             .map(_.toSeq)
         } else None
 
-      def restrictInput(
-          child: LogicalPlan,
-          columns: Seq[AttributeReference],
-          affected: Boolean): LogicalPlan = {
-        val filter =
-          pruningRows.filter(_ => affected).flatMap(localKeyFilter(positions.map(columns), _))
-        val input = filter.map(Filter(_, child)).getOrElse(child)
-        restrictToKeys(input, columns, keys, affected)
-      }
-
-      // NULLs also identify groups of unmatched rows. The join still uses its SQL condition.
-      def restrict(affected: Boolean): Join = join.copy(
-        left = restrictInput(join.left, leftKeys, affected),
-        right = restrictInput(join.right, rightKeys, affected))
-      new AffectedRows(restrict(affected = true), restrict(affected = false))
+      val filter = pruningRows.flatMap(localKeyFilter(positions.map(columns), _))
+      restrictToKeys(filter.map(Filter(_, child)).getOrElse(child), columns, keys, affected = true)
     }
 
     private def union(branches: Seq[LogicalPlan]): LogicalPlan =
