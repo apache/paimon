@@ -21,11 +21,11 @@ package org.apache.paimon.spark
 import org.apache.paimon.table.FileStoreTable
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
-import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, FunctionRegistry, UnresolvedFunction, UnresolvedGenerator, UnresolvedRelation, UnresolvedTableValuedFunction, UnresolvedTVFAliases}
-import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Generator, LateralSubquery, OuterReference, SubqueryExpression}
-import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
+import org.apache.spark.sql.catalyst.analysis.{FunctionRegistry, Resolver, UnresolvedFunction, UnresolvedGenerator, UnresolvedHaving, UnresolvedRelation, UnresolvedSubqueryColumnAliases, UnresolvedTableValuedFunction, UnresolvedTVFAliases}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, AttributeReference, BaseGroupingSets, Exists, Expression, Generator, InSubquery, LateralSubquery, ListQuery, Not, OuterReference, SubqueryExpression}
+import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, ReplaceExpressions}
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner}
-import org.apache.spark.sql.catalyst.plans.logical.{Distinct, Filter, Generate, Join, LateralJoin, LogicalPlan, OneRowRelation, Project, SetOperation, SubqueryAlias, Union, Unpivot}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Filter, Generate, Join, LateralJoin, LogicalPlan, OneRowRelation, Project, SetOperation, SubqueryAlias, Union, Unpivot, UnresolvedWith, WithCTE}
 import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 
@@ -59,8 +59,12 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
       parsed: LogicalPlan): (LogicalPlan, Seq[Seq[String]]) = {
     val compound = parsed.exists {
       case _: Union | _: SetOperation | _: Generate | _: Join | _: LateralJoin | _: Unpivot |
-          _: UnresolvedTVFAliases | _: UnresolvedTableValuedFunction =>
+          _: UnresolvedTVFAliases | _: UnresolvedTableValuedFunction | _: UnresolvedWith =>
         true
+      case filter: Filter => filter.condition.exists(_.isInstanceOf[SubqueryExpression])
+      case aggregate: Aggregate =>
+        aggregate.groupingExpressions.size > 1 ||
+        aggregate.groupingExpressions.exists(_.isInstanceOf[BaseGroupingSets])
       case project: Project =>
         project.projectList.exists(_.exists {
           case function: UnresolvedFunction =>
@@ -74,8 +78,9 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
       return SparkMaterializedView.analyzeSimple(spark, catalog, namespace, parsed)
     }
     val session = spark.sessionState
+    val resolver = session.conf.resolver
     val names = mutable.ArrayBuffer.empty[Seq[String]]
-    val qualified = qualifySource(parsed, catalog, namespace, names)
+    val qualified = qualifySource(parsed, catalog, namespace, resolver, Nil, names)
     foreachPlan(qualified) {
       node =>
         require(
@@ -89,8 +94,10 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
           }),
           "The materialized table definition requires Spark built-in functions."
         )
+        val predicates = predicateSubqueries(node)
         require(
           !node.expressions.exists(_.exists {
+            case subquery: SubqueryExpression if predicates.contains(subquery) => false
             case _: LateralSubquery if node.isInstanceOf[LateralJoin] => false
             case _: SubqueryExpression => true
             case _ => false
@@ -114,16 +121,26 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
     }
     val analyzed = lowerLateralGenerators(
       PaimonUtils.createDataset(spark, qualified).queryExecution.analyzed)
-    analyzed.foreach(node => SparkMaterializedView.validateExpressions(node.expressions))
-    val normalized = EliminateSubqueryAliases(ReplaceExpressions(analyzed))
-    normalized.foreach {
-      case relation: DataSourceV2Relation =>
-        require(
-          sources.exists(SparkMaterializedView.matchesSource(relation, _, session.conf.resolver)),
-          SelectRequirement)
-      case node => SparkMaterializedView.validateExpressions(node.expressions)
+    foreachPlan(analyzed) {
+      node => SparkMaterializedView.validateExpressions(node.expressions, predicateSubqueries(node))
     }
-    (normalized, sources)
+    val inlined =
+      if (analyzed.collectWithSubqueries { case cte: WithCTE => cte }.nonEmpty) {
+        InlineCTE(alwaysInline = true).apply(analyzed)
+      } else analyzed
+    val normalized = ReplaceExpressions(inlined).transformUpWithSubqueries {
+      case alias: SubqueryAlias => alias.child
+    }
+    val used = mutable.Set.empty[Seq[String]]
+    normalized.foreachWithSubqueries {
+      case relation: DataSourceV2Relation =>
+        val source = sources.find(SparkMaterializedView.matchesSource(relation, _, resolver))
+        require(source.isDefined, SelectRequirement)
+        used += source.get
+      case node =>
+        SparkMaterializedView.validateExpressions(node.expressions, predicateSubqueries(node))
+    }
+    (normalized, sources.filter(used.contains))
   }
 
   override def bind(spark: SparkSession, plan: LogicalPlan): FileStoreTable => Unit =
@@ -169,20 +186,53 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
     }
   }
 
+  private def predicateSubqueries(plan: LogicalPlan): Set[SubqueryExpression] = {
+    def collect(condition: Expression): Set[SubqueryExpression] = condition match {
+      case And(left, right) => collect(left) ++ collect(right)
+      case exists: Exists => Set(exists)
+      case Not(exists: Exists) => Set(exists)
+      case in: InSubquery => Set(in.query)
+      case Not(in: InSubquery) => Set(in.query)
+      case _ => Set.empty
+    }
+    plan match {
+      case filter: Filter => collect(filter.condition)
+      case _ => Set.empty
+    }
+  }
+
   private def qualifySource(
       plan: LogicalPlan,
       catalog: String,
       namespace: Seq[String],
+      resolver: Resolver,
+      cteNames: Seq[String],
       sources: mutable.ArrayBuffer[Seq[String]]): LogicalPlan = {
-    def qualify(child: LogicalPlan): LogicalPlan =
-      qualifySource(child, catalog, namespace, sources)
+    def qualify(child: LogicalPlan, visible: Seq[String] = cteNames): LogicalPlan =
+      qualifySource(child, catalog, namespace, resolver, visible, sources)
 
     def qualifyChildren(node: LogicalPlan): LogicalPlan =
-      node.withNewChildren(node.children.map(qualify))
+      node.withNewChildren(node.children.map(qualify(_)))
 
     plan match {
-      case _: Project | _: Filter | _: SubqueryAlias | _: Distinct | _: SetOperation | _: Union |
-          _: Generate | _: Join =>
+      case withClause: UnresolvedWith =>
+        require(!withClause.allowRecursion, "Materialized queries require nonrecursive CTEs.")
+        var visible = cteNames
+        val definitions = withClause.cteRelations.map {
+          case (name, alias, options) =>
+            val qualified = alias.copy(child = qualify(alias.child, visible))
+            visible :+= name
+            (name, qualified, options)
+        }
+        withClause.copy(child = qualify(withClause.child, visible), cteRelations = definitions)
+      case filter: Filter =>
+        val condition = filter.condition.transformUp {
+          case exists: Exists => exists.withNewPlan(qualify(exists.plan))
+          case list: ListQuery => list.withNewPlan(qualify(list.plan))
+        }
+        filter.copy(condition = condition, child = qualify(filter.child))
+      case _: Project | _: SubqueryAlias | _: Distinct | _: SetOperation | _: Union | _: Generate |
+          _: Join | _: Aggregate | _: UnresolvedHaving | _: UnresolvedSubqueryColumnAliases =>
         qualifyChildren(plan)
       case lateral: LateralJoin =>
         lateral.copy(
@@ -198,6 +248,9 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
         qualifyChildren(reshaped)
       case relation: UnresolvedRelation if !relation.isStreaming && relation.options.isEmpty =>
         val parts = relation.multipartIdentifier
+        if (parts.size == 1 && cteNames.exists(resolver(_, parts.head))) {
+          return relation
+        }
         val qualified = parts.size match {
           case 1 => Seq(catalog) ++ namespace ++ parts
           case 2 => catalog +: parts

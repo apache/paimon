@@ -155,13 +155,16 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       case None => analyzeSimple(spark, catalog, namespace, parsed)
     }
     def compound(): BoundDefinition = compoundPlanner match {
-      case Some(planner) if plan.exists {
-            case _: Union | _: SetOperation | _: Generate | _: Expand | _: Join => true
+      case Some(planner) if plan.subqueriesAll.nonEmpty || plan.exists {
+            case _: Union | _: SetOperation | _: Generate | _: Expand | _: Join | _: Aggregate =>
+              true
             case _ => false
           } =>
         BoundDefinition(outputSchema(plan.output), planner.bind(spark, plan))
       case _ => throw new IllegalArgumentException(SelectRequirement)
     }
+    if (plan.subqueriesAll.nonEmpty) return compound()
+
     plan match {
       case distinct @ Distinct(PhysicalOperation(projects, filters, relation: DataSourceV2Relation))
           if sourceNames.size == 1 && matchesSource(
@@ -173,7 +176,9 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
             bindDistinct(spark, distinct, projects, filters, relation, table)
           case _ => throw new IllegalArgumentException(SelectRequirement)
         }
-      case MaterializedAggregate(aggregate) if sourceNames.size == 1 =>
+      case MaterializedAggregate(aggregate)
+          if sourceNames.size == 1 && (compoundPlanner.isEmpty ||
+            canBindNativeAggregate(aggregate, sourceNames.head, session.conf.resolver)) =>
         bindAggregate(spark, plan, aggregate, sourceNames.head, session.conf.resolver)
       case PhysicalOperation(projects, filters, relation: DataSourceV2Relation)
           if sourceNames.size == 1 && matchesSource(
@@ -264,6 +269,21 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       val (projects, filters, child, _) = collectProjectsAndFilters(plan, alwaysInline = true)
       Some((projects.getOrElse(child.output), filters, child))
     }
+  }
+
+  private def canBindNativeAggregate(
+      aggregate: Aggregate,
+      sourceName: Seq[String],
+      resolver: Resolver): Boolean = aggregate.child match {
+    case AggregateInputOperation(_, _, source: DataSourceV2Relation)
+        if matchesSource(source, sourceName, resolver) =>
+      aggregate.groupingExpressions match {
+        case Seq() => true
+        case Seq(key: AttributeReference) =>
+          source.outputSet.contains(key) && supportsNativeComparison(key.dataType)
+        case _ => false
+      }
+    case _ => false
   }
 
   private def bindAggregate(
@@ -609,14 +629,20 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     case _ => false
   }
 
-  def validateExpressions(expressions: Seq[Expression]): Unit = {
+  def validateExpressions(expressions: Seq[Expression]): Unit =
+    validateExpressions(expressions, Set.empty)
+
+  def validateExpressions(
+      expressions: Seq[Expression],
+      allowedSubqueries: Set[SubqueryExpression]): Unit = {
     require(
       expressions.forall(
         expression =>
           expression.deterministic && !expression.containsPattern(CURRENT_LIKE) &&
             !VariableReferencePattern.exists(expression.containsPattern(_)) &&
             !expression.exists {
-              case _: SubqueryExpression | _: UserDefinedExpression => true
+              case subquery: SubqueryExpression => !allowedSubqueries.contains(subquery)
+              case _: UserDefinedExpression => true
               // AES encryption can generate a random IV even though Catalyst marks it deterministic.
               case node => node.prettyName == "aes_encrypt"
             }),
