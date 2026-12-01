@@ -34,7 +34,7 @@ from PIL import Image
 
 import pypaimon.multimodal as pm
 from pypaimon.multimodal.lerobot.ray_loader import (
-    _episode_groups, _prepare_group, _ray_source_uri, _task_groups,
+    _prepare_group, _ray_source_uri, _task_groups,
 )
 
 
@@ -61,8 +61,28 @@ def _bucket_files(table):
     return sorted(path for path in bucket.rglob("*") if path.is_file())
 
 
+def _counted_video_prepare_group(trace_path, *args):
+    from pypaimon.execution.python.write.video_format_writer import VideoFormatWriter
+    from pypaimon.multimodal.lerobot.ray_loader import _prepare_merged_source
+
+    original = VideoFormatWriter._write_video_payload
+
+    def record(event):
+        with open(trace_path, "a") as trace:
+            trace.write(json.dumps(event) + "\n")
+
+    def copied(writer, blob):
+        length = original(writer, blob)
+        record({"video": blob.to_descriptor().payload_descriptor.uri, "bytes": length})
+        return length
+
+    record({"episodes": args[-1]})
+    with patch.object(VideoFormatWriter, "_write_video_payload", copied):
+        return _prepare_merged_source(*args)
+
+
 class LeRobotRayPlanningTest(unittest.TestCase):
-    def test_groups_shared_payloads_across_cameras(self):
+    def test_shared_files_do_not_collapse_parallelism(self):
         info = {
             "data_path": "data/{chunk_index}/{file_index}.parquet",
             "video_path": "{video_key}/{chunk_index}/{file_index}.mp4",
@@ -74,15 +94,25 @@ class LeRobotRayPlanningTest(unittest.TestCase):
                 "videos/a/chunk_index": 0, "videos/a/file_index": a,
                 "videos/b/chunk_index": 0, "videos/b/file_index": b,
             })
-        self.assertEqual([[0, 1, 2], [3]],
-                         _episode_groups(info, episodes, ("a", "b")))
-        self.assertEqual([[0], [1], [2], [3]],
-                         _episode_groups(info, episodes, ()))
-        episodes[1]["data/file_index"] = 0
-        self.assertEqual([[0, 1], [2], [3]],
-                         _episode_groups(info, episodes, ()))
-        self.assertEqual([[0, 1, 3], [2]],
+        self.assertEqual([[0, 1], [2, 3]],
+                         _task_groups(info, episodes, ("a", "b"), 2))
+        for episode in episodes:
+            episode["data/file_index"] = 0
+        self.assertEqual([[0, 1], [2, 3]],
                          _task_groups(info, episodes, (), 2))
+
+    def test_frame_balancing_keeps_ranges_contiguous_and_nonempty(self):
+        episodes = [{"length": length} for length in (9, 1, 1, 1, 4, 4)]
+        for parallelism in (1, 2, 3, 6, 10):
+            groups = _task_groups({}, episodes, (), parallelism)
+            self.assertEqual(min(parallelism, len(episodes)), len(groups))
+            self.assertEqual(list(range(len(episodes))),
+                             [index for group in groups for index in group])
+            self.assertTrue(all(group for group in groups))
+        groups = _task_groups({}, episodes, (), 2)
+        weights = [sum(episodes[index]["length"] for index in group) for group in groups]
+        self.assertLessEqual(max(weights) - min(weights), 9)
+        self.assertEqual([], _task_groups({}, [], (), 4))
 
     def test_reject_hub_id(self):
         with self.assertRaisesRegex(ValueError, "Hub repo_id"):
@@ -241,14 +271,140 @@ class LeRobotRayImportTest(unittest.TestCase):
                         str(Path(urlparse(path).path).resolve().relative_to(
                             self.source.resolve()))
                         for path in trace_path.read_text().splitlines())
-                    expected_workers = min(data_files, 2)
+                    expected_workers = 2
                     self.assertEqual(expected_workers, reads["meta/tasks.parquet"])
                     self.assertEqual(
                         expected_workers,
                         reads["meta/episodes/chunk-000/file-000.parquet"])
                     for file_index in range(data_files):
                         self.assertEqual(
-                            1, reads["data/chunk-000/file-%03d.parquet" % file_index])
+                            2 if data_files == 1 else 1,
+                            reads["data/chunk-000/file-%03d.parquet" % file_index])
+
+    def _staggered_video_source(self):
+        import av
+
+        self._source(video=True)
+        info_path = self.source / "meta/info.json"
+        info = json.loads(info_path.read_text())
+        episode_path = self.source / "meta/episodes/chunk-000/file-000.parquet"
+        episodes = pq.read_table(episode_path).to_pylist()
+        for camera, file_ids in (("camera_b", [0, 1, 1, 2]),
+                                 ("camera_c", [0, 0, 0, 0])):
+            info["features"][camera] = dict(info["features"]["camera"])
+            for file_id in sorted(set(file_ids)):
+                episode_ids = [index for index, value in enumerate(file_ids) if value == file_id]
+                begin, end = episode_ids[0] * 2, (episode_ids[-1] + 1) * 2
+                path = self.source / ("videos/%s/chunk-000/file-%03d.mp4" % (camera, file_id))
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with av.open(str(path), "w") as container:
+                    stream = container.add_stream("mpeg4", rate=10)
+                    stream.width = stream.height = 16
+                    stream.pix_fmt = "yuv420p"
+                    for frame_index in range(begin, end):
+                        frame = av.VideoFrame.from_ndarray(
+                            np.full((16, 16, 3), frame_index * 20, dtype=np.uint8), format="rgb24")
+                        for packet in stream.encode(frame):
+                            container.mux(packet)
+                    for packet in stream.encode():
+                        container.mux(packet)
+                for episode_id in episode_ids:
+                    episodes[episode_id].update({
+                        "videos/%s/chunk_index" % camera: 0,
+                        "videos/%s/file_index" % camera: file_id,
+                        "videos/%s/from_timestamp" % camera: (episode_id * 2 - begin) / 10,
+                        "videos/%s/to_timestamp" % camera: ((episode_id + 1) * 2 - begin) / 10,
+                    })
+        info_path.write_text(json.dumps(info))
+        pq.write_table(pa.Table.from_pylist(episodes), episode_path)
+
+    def _check_staggered_video_frames(self, name):
+        import av
+        from pypaimon.multimodal.lerobot import PaimonLeRobotDataset
+
+        episodes = pq.read_table(
+            self.source / "meta/episodes/chunk-000/file-000.parquet").to_pylist()
+        expected = {}
+        for path in self.source.rglob("*.mp4"):
+            with av.open(str(path)) as container:
+                expected[path] = [frame.to_ndarray(format="rgb24").transpose(2, 0, 1)
+                                  for frame in container.decode(video=0)]
+        dataset = PaimonLeRobotDataset(self.conn.get_table(name + "_frames"),
+                                       video_backend="pyav", return_uint8=True)
+        try:
+            self.assertEqual(8, len(dataset))
+            for index in (7, 0, 3, 4, 1, 6, 2, 5):
+                sample = dataset[index]
+                episode = episodes[index // 2]
+                for camera in ("camera", "camera_b", "camera_c"):
+                    path = self.source / ("videos/%s/chunk-000/file-%03d.mp4" % (
+                        camera, episode["videos/%s/file_index" % camera]))
+                    ordinal = round(episode["videos/%s/from_timestamp" % camera] * 10) + index % 2
+                    self.assertTrue(np.array_equal(sample[camera], expected[path][ordinal]),
+                                    (index, camera))
+        finally:
+            dataset.close()
+
+    def test_oversized_videos_reused_across_staggered_episodes(self):
+        from pypaimon.execution.python.write.video_format_writer import VideoFormatWriter
+
+        self._staggered_video_source()
+        copies = []
+        original = VideoFormatWriter._write_video_payload
+
+        def copied(writer, blob):
+            copies.append(blob.to_descriptor().payload_descriptor.uri)
+            return original(writer, blob)
+
+        with patch.object(VideoFormatWriter, "_write_video_payload", copied):
+            self.conn.load_from_lerobot(
+                "reused", self.source.as_uri(), batch_size=1,
+                options={"blob.target-file-size": "1 b"})
+        # Six distinct physical videos across three staggered cameras, rather
+        # than three complete payload copies for each of the four Episodes.
+        self.assertEqual(6, len(copies))
+        self.assertTrue(all(count == 1 for count in Counter(copies).values()))
+        self._check_staggered_video_frames("reused")
+
+    def test_shared_videos_keep_normal_buffer_size_rolling(self):
+        from pypaimon.execution.python.write.writer.dedicated_format_writer import DedicatedFormatWriter
+
+        self._staggered_video_source()
+        flushes = []
+        original = DedicatedFormatWriter._close_current_writers
+
+        def flushed(writer):
+            if not writer._normal_buffer.is_empty:
+                flushes.append(writer._normal_buffer.num_rows)
+            return original(writer)
+
+        with patch.object(DedicatedFormatWriter, "_close_current_writers", flushed):
+            self.conn.load_from_lerobot(
+                "bounded", self.source.as_uri(), batch_size=1,
+                options={"target-file-size": "1 b", "blob.target-file-size": "1 gb"})
+        # The normal-data size limit still flushes at each Episode boundary,
+        # even when all cameras reuse videos and video-size rolling is deferred.
+        self.assertEqual([2, 2, 2, 2], flushes)
+        self._check_staggered_video_frames("bounded")
+
+    def test_parallel_staggered_videos_copy_only_task_boundaries(self):
+        self._staggered_video_source()
+        trace_path = self.root / "video-copies.jsonl"
+
+        def counted_prepare(*args):
+            return _counted_video_prepare_group(str(trace_path), *args)
+
+        with patch("pypaimon.multimodal.lerobot.ray_loader._prepare_merged_source", counted_prepare):
+            self.conn.load_from_lerobot(
+                "parallel_staggered", self.source.as_uri(), batch_size=1, parallelism=2,
+                options={"blob.target-file-size": "1 b"})
+        events = [json.loads(line) for line in trace_path.read_text().splitlines()]
+        self.assertEqual([[0, 1], [2, 3]], sorted(
+            event["episodes"] for event in events if "episodes" in event))
+        copies = Counter(event["video"] for event in events if "video" in event)
+        self.assertEqual([1, 1, 1, 1, 2, 2], sorted(copies.values()))
+        self.assertEqual(8, sum(copies.values()))
+        self._check_staggered_video_frames("parallel_staggered")
 
     def _import_serial(self):
         # FileIO sources use the native Parquet reader, not the LeRobot class.

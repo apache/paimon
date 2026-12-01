@@ -17,6 +17,7 @@
 """Ray workers prepare LeRobot files; only the driver commits snapshots."""
 
 import logging
+from bisect import bisect_left
 from pathlib import Path
 
 from pypaimon.multimodal.lerobot.loader import (
@@ -53,41 +54,29 @@ def _ray_source_uri(source):
         "Parallel import requires a FileIO URI or shared directory, not a Hub repo_id.")
 
 
-def _episode_groups(info, episodes, video_fields):
-    # Keep Episodes sharing a data or video file in the same task.
-    parents = list(range(len(episodes)))
-
-    def root(i):
-        while parents[i] != i:
-            parents[i] = parents[parents[i]]
-            i = parents[i]
-        return i
-
-    owners = {}
-    for i in range(len(episodes)):
-        episode = episodes[i]
-        data_path = _RemoteLeRobotDataset._data_path(episode, info)
-        previous = owners.setdefault(("data", data_path), i)
-        parents[root(i)] = root(previous)
-        for field in video_fields:
-            prefix = "videos/%s/" % field
-            path = info["video_path"].format(
-                video_key=field, chunk_index=episode[prefix + "chunk_index"],
-                file_index=episode[prefix + "file_index"])
-            previous = owners.setdefault(("video", path), i)
-            parents[root(i)] = root(previous)
-    groups = {}
-    for i in range(len(episodes)):
-        groups.setdefault(root(i), []).append(i)
-    return list(groups.values())
-
-
 def _task_groups(info, episodes, video_fields, parallelism):
-    groups = _episode_groups(info, episodes, video_fields)
-    tasks = [[] for _ in range(min(parallelism, len(groups)))]
-    for i, group in enumerate(groups):
-        tasks[i % len(tasks)].extend(group)
-    return [sorted(task) for task in tasks]
+    # Sharing ANY camera file is transitive: staggered camera/data boundaries
+    # can connect an entire dataset. Partition contiguous Episode ranges instead,
+    # balancing frame counts and keeping each worker's file reuse local. Only
+    # files crossing task boundaries need to be read/copied by multiple workers.
+    count = min(parallelism, len(episodes))
+    if count == 0:
+        return []
+    offsets = [0]
+    for episode in episodes:
+        offsets.append(offsets[-1] + max(1, int(episode.get("length", 1))))
+    boundaries = [0]
+    for index in range(1, count):
+        target = (offsets[-1] * index + count - 1) // count
+        lower = boundaries[-1] + 1
+        upper = len(episodes) - (count - index)
+        boundary = min(upper, bisect_left(offsets, target, lower, upper + 1))
+        if boundary > lower and target - offsets[boundary - 1] <= offsets[boundary] - target:
+            boundary -= 1
+        boundaries.append(boundary)
+    boundaries.append(len(episodes))
+    return [list(range(begin, end))
+            for begin, end in zip(boundaries, boundaries[1:])]
 
 
 def _prepare_group(table, source_path, source_options, info, schema,

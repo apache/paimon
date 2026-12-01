@@ -355,8 +355,11 @@ conn.load_from_lerobot(table_name="robot_data", source="oss://source-bucket/lero
                        parallelism=8)
 ```
 
-The default `parallelism=1` uses one process. Ray groups Episodes within each source,
-keeping shared files together and limiting total concurrency to `parallelism`.
+The default `parallelism=1` uses one process. Ray partitions each source into
+contiguous Episode ranges, balancing frame counts and limiting total concurrency
+to `parallelism`. Shared files do not force Episodes into one task. Each worker
+reuses files within its range; files crossing task boundaries may be read or
+copied by more than one worker. Each task requests one CPU from Ray.
 Workers need source and target
 storage access; pass OSS `source_options` as above. Ray accepts FileIO URIs or
 shared directories, not Hub IDs. Keep the source unchanged during import.
@@ -396,8 +399,10 @@ Scalars map to scalar types, numeric tensors to `ARRAY` (nested for higher ranks
 and images to `BLOB`. Tensor shapes remain in the feature metadata; images keep
 their compressed bytes. Previously imported `VECTOR` features remain readable.
 
-Video features map to `BLOB`. Each MP4 is copied once per aligned file group for range
-reads. Imports require a bucket-unaware table and check rolling before each Episode. Use
+Video features map to `BLOB`. Original MP4 payloads are reused across Episodes
+within a writer; a size threshold alone does not roll a shared video at each
+Episode boundary. Normal-data and vector size limits, and explicit row limits,
+still apply at Episode boundaries. Imports require a bucket-unaware table. Use
 `VideoFrameCollator` for scans or `PaimonLeRobotDataset` for training.
 
 By default, imports copy the original videos. Set
