@@ -230,6 +230,24 @@ class DataEvolutionMaterializedSetAndExpansionTest extends DataEvolutionMaterial
       }
   }
 
+  test("incrementally refresh explode in a derived table") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT, items ARRAY<INT>) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, array(1, 2, 3)), (2, array(4))")
+      val definition = "SELECT id, value FROM " +
+        "(SELECT id, explode(items) AS value FROM events) q WHERE value > 1"
+      createView(definition)
+      val initial = checkQueryRefresh("*", definition, Seq("events"))
+      val stable =
+        targetSql("SELECT id, _ROW_ID FROM pose_mv WHERE value IN (3, 4)").collect().toSeq
+
+      sql("UPDATE events SET items = array(1, 3, 5) WHERE id = 1")
+      val refreshed = checkQueryRefresh("*", definition, Seq("events"))
+      assert(refreshed.nextRowId() == initial.nextRowId().longValue() + 1L)
+      checkAnswer(targetSql("SELECT id, _ROW_ID FROM pose_mv WHERE value IN (3, 4)"), stable)
+    }
+  }
+
   Seq("variant_explode", "variant_explode_outer").foreach {
     function =>
       test(s"incrementally refresh rows produced by LATERAL $function") {
@@ -384,6 +402,50 @@ class DataEvolutionMaterializedSetAndExpansionTest extends DataEvolutionMaterial
     }
   }
 
+  test("apply outer filters before evaluating UNION DISTINCT candidate keys") {
+    withSQLConf("spark.sql.ansi.enabled" -> "true") {
+      withTable("events", "annotations", "pose_mv", "fallback_mv") {
+        Seq("events", "annotations").foreach {
+          name =>
+            sql(
+              s"CREATE TABLE $name (label STRING, enabled BOOLEAN) TBLPROPERTIES ($dataEvolutionOptions)")
+        }
+        insertEvents("('7', true)")
+        sql("INSERT INTO annotations VALUES ('9', true)")
+        val union =
+          """SELECT CAST(label AS INT) AS value, enabled FROM events
+            |UNION DISTINCT
+            |SELECT CAST(label AS INT), enabled FROM annotations""".stripMargin
+        val definition = s"SELECT value FROM ($union) keys WHERE enabled"
+        val fallbackDefinition =
+          s"""SELECT value FROM (
+             |  SELECT value, enabled, explode(array(value)) AS item FROM ($union) keys
+             |) expanded WHERE enabled AND item > 1""".stripMargin
+        createView(definition)
+        sql(s"CREATE MATERIALIZED VIEW fallback_mv AS $fallbackDefinition")
+        val initial = targetSnapshot
+        val stable = targetSql("SELECT value, _ROW_ID FROM pose_mv").collect().toSeq
+
+        insertEvents("('invalid', false)")
+        checkAnswer(sql(definition), Seq(Row(7), Row(9)))
+        val filtered = checkQueryRefresh("*", definition, Seq("events", "annotations"))
+        assert(filtered.id() == initial.id() + 1L)
+        assert(filtered.nextRowId() == initial.nextRowId())
+
+        sql("INSERT INTO annotations VALUES ('11', true), ('invalid', NULL)")
+        val refreshed = checkQueryRefresh("*", definition, Seq("events", "annotations"))
+        assert(refreshed.nextRowId() == filtered.nextRowId().longValue() + 1L)
+        checkAnswer(targetSql("SELECT value, _ROW_ID FROM pose_mv WHERE value IN (7, 9)"), stable)
+
+        sql("REFRESH MATERIALIZED VIEW fallback_mv")
+        checkAnswer(sql("SELECT * FROM fallback_mv"), sql(fallbackDefinition).collect().toSeq)
+        val rebuilt = table("fallback_mv").snapshotManager().latestSnapshot()
+        assert(rebuilt.commitKind() == Snapshot.CommitKind.OVERWRITE)
+        checkSourcePositions(rebuilt, Seq("events", "annotations"))
+      }
+    }
+  }
+
   test("refresh a DISTINCT representative with non-binary string equality") {
     withTable("events", "annotations", "pose_mv") {
       Seq("events", "annotations").foreach {
@@ -419,12 +481,14 @@ class DataEvolutionMaterializedSetAndExpansionTest extends DataEvolutionMaterial
         sql(
           s"CREATE TABLE annotations (id INT, weight INT, tag STRING) TBLPROPERTIES ($dataEvolutionOptions)")
         val definition =
-          s"SELECT value, label FROM events $operator $quantifier SELECT weight, tag FROM annotations"
+          s"""SELECT value, label FROM (
+             |  SELECT value, label FROM events $operator $quantifier SELECT weight, tag FROM annotations
+             |) tuples WHERE value IS NULL OR value > 1""".stripMargin
         createView(definition)
         insertEvents(
           "(1, 7, 'duplicate'), (2, 7, 'duplicate'), (3, 7, 'duplicate'), (4, NULL, 'missing'), " +
             "(5, NULL, 'missing'), (6, 8, 'left'), (7, 999, 'stable'), (8, 999, 'stable'), " +
-            "(9, 1000, 'unmatched')")
+            "(9, 1000, 'unmatched'), (10, 1, 'filtered')")
         sql("""
               |INSERT INTO annotations SELECT /*+ COALESCE(1) */ * FROM VALUES
               |(11, 7, 'duplicate'), (12, 7, 'duplicate'), (13, NULL, 'missing'),

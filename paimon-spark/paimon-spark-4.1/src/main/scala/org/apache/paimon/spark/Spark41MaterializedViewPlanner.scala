@@ -40,7 +40,7 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
     "The materialized table definition must be a SELECT over one or more Paimon Data Evolution tables."
   private val LateralGeneratorRequirement =
     "LATERAL refresh requires an INNER or CROSS join with a built-in row generator."
-  private val LateralGenerators = Set(
+  private val RowGenerators = Set(
     "explode",
     "explode_outer",
     "inline",
@@ -61,6 +61,13 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
       case _: Union | _: SetOperation | _: Generate | _: LateralJoin | _: Unpivot |
           _: UnresolvedTVFAliases | _: UnresolvedTableValuedFunction =>
         true
+      case project: Project =>
+        project.projectList.exists(_.exists {
+          case function: UnresolvedFunction =>
+            RowGenerators.contains(function.nameParts.last.toLowerCase(Locale.ROOT)) &&
+            SparkMaterializedView.isBuiltin(function.nameParts)
+          case _ => false
+        })
       case _ => false
     }
     if (!compound) {
@@ -183,7 +190,7 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
           right = lateral.right.withNewPlan(qualify(lateral.right.plan)))
       case function: UnresolvedTableValuedFunction =>
         require(
-          function.name.size == 1 && LateralGenerators.contains(
+          function.name.size == 1 && RowGenerators.contains(
             function.name.head.toLowerCase(Locale.ROOT)),
           LateralGeneratorRequirement)
         qualifyChildren(function)

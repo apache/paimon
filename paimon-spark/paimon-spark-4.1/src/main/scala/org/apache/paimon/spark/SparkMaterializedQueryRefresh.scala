@@ -27,8 +27,9 @@ import org.apache.paimon.utils.Range
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.{InternalRow => CatalystRow}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeSet, Coalesce, EqualNullSafe, EqualTo, ExplodeBase, Expression, Inline, InSet, IsNull, JsonTuple, Literal, MetadataAttribute, Not, Or, Stack}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeSet, BinaryComparison, Coalesce, EqualNullSafe, EqualTo, ExplodeBase, Expression, In, Inline, InSet, IsNotNull, IsNull, JsonTuple, Literal, MetadataAttribute, Not, Or, Stack}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
+import org.apache.spark.sql.catalyst.optimizer.PushDownPredicates
 import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Expand, Filter, Generate, HintInfo, Join, JoinHint, Limit, LocalRelation, LogicalPlan, Project, SetOperation, SHUFFLE_MERGE, Union}
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
@@ -115,7 +116,7 @@ private[spark] object SparkMaterializedQueryRefresh {
         new Source(table, columns.asJava)
     }.toList
     val renderer = new QueryPlans(spark, indexes, tables)
-    val strategy = renderer.distinctStrategy(query).getOrElse(renderer.rowStrategy(query))
+    val strategy = renderer.strategy(query)
     val bindingOrder = bindings.map(relation => Int.box(indexes(relation))).asJava
     target =>
       new DataEvolutionMaterializedQueryRefresh(target, sources.asJava, bindingOrder).refresh(
@@ -360,7 +361,35 @@ private[spark] object SparkMaterializedQueryRefresh {
       if (affected) inside else Not(Coalesce(Seq(inside, Literal(false))))
     }
 
-    def rowStrategy(original: LogicalPlan): Strategy = {
+    def strategy(query: LogicalPlan): Strategy = {
+      val pushdownExcluded = spark.sessionState.conf.optimizerExcludedRules.exists {
+        rules => rules.split(",").exists(_.trim == PushDownPredicates.ruleName)
+      }
+      val plan =
+        if (needsSetInputFilter(query) && !pushdownExcluded) PushDownPredicates(query)
+        else query
+      // Key collection must see the same guards as the original query, including under ANSI mode.
+      if (needsSetInputFilter(plan)) FullQuery
+      else distinctStrategy(plan).getOrElse(rowStrategy(plan))
+    }
+
+    private def needsSetInputFilter(plan: LogicalPlan): Boolean = plan.exists {
+      case filter: Filter =>
+        filter.child.exists {
+          case set @ (_: Distinct | _: SetOperation) =>
+            // Plain attributes and comparisons can be evaluated without the outer filter.
+            set.exists(_.expressions.exists(_.exists {
+              case _: Attribute | _: Literal | _: Alias | _: BinaryComparison | _: In | _: InSet |
+                  _: And | _: Or | _: Not | _: IsNull | _: IsNotNull =>
+                false
+              case _ => true
+            }))
+          case _ => false
+        }
+      case _ => false
+    }
+
+    private def rowStrategy(original: LogicalPlan): Strategy = {
       if (!canFindChanges(original)) {
         FullQuery
       } else {
@@ -532,7 +561,7 @@ private[spark] object SparkMaterializedQueryRefresh {
             .executedPlan
             .executeTake(limit))
 
-    def distinctStrategy(original: LogicalPlan): Option[Strategy] = {
+    private def distinctStrategy(original: LogicalPlan): Option[Strategy] = {
       def distinctOperator(plan: LogicalPlan): Option[Distinct] = plan match {
         case distinct: Distinct => Some(distinct)
         case _: Project | _: Filter => distinctOperator(plan.children.head)
