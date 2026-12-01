@@ -39,7 +39,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.planning.{OperationHelper, PhysicalOperation}
 import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Expand, Filter, Generate, Join, LocalRelation, LogicalPlan, Project, SetOperation, SubqueryAlias, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Expand, Filter, Generate, GlobalLimit, Join, LocalRelation, LogicalPlan, Project, SetOperation, SubqueryAlias, Union, Window}
 import org.apache.spark.sql.catalyst.trees.TreePattern
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
 import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, TableCatalog}
@@ -156,7 +156,8 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     }
     def compound(): BoundDefinition = compoundPlanner match {
       case Some(planner) if plan.subqueriesAll.nonEmpty || plan.exists {
-            case _: Union | _: SetOperation | _: Generate | _: Expand | _: Join | _: Aggregate =>
+            case _: Union | _: SetOperation | _: Generate | _: Expand | _: Join | _: Aggregate |
+                _: Window | _: GlobalLimit =>
               true
             case _ => false
           } =>

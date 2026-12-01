@@ -31,8 +31,9 @@ The query can project or deduplicate columns and deterministic Spark built-in ex
 [Data Evolution table](../multimodal-table/data-evolution), join Data Evolution inputs on
 equal keys, or aggregate one Data Evolution table with an optional `GROUP BY`. It can also
 combine projections and filters from multiple Data Evolution tables with set operations
-and expand rows with built-in generators. Nonrecursive `WITH` clauses can compose these
-queries. A `WHERE` clause can use supported predicate subqueries.
+and expand rows with built-in generators. It can also use Spark window functions.
+Nonrecursive `WITH` clauses can compose these queries. A `WHERE` clause can use
+supported predicate subqueries.
 Use the current branch head of each source. Unqualified source names resolve in the view's
 database. Qualify a source name when it is in another database or catalog.
 
@@ -50,8 +51,8 @@ In Spark, the view exposes the columns of the `SELECT`.
 Paimon stores the query in the backing table's `materialized-table.definition-query`
 property. For a plain `SELECT` over one source table with no `WHERE` or `DISTINCT`, the backing
 files preserve source row IDs through their `firstRowId` and row count. Deletion vectors hide
-positions of deleted source rows. Filtered projections, distinct projections, joins, and
-aggregates allocate target row IDs.
+positions of deleted source rows. Filtered projections, distinct projections, joins,
+aggregates, and windows allocate target row IDs.
 
 ```sql
 CREATE TABLE paimon.default.events (
@@ -223,6 +224,72 @@ can leave membership unchanged. When the right result becomes empty or nonempty,
 refresh also includes NULL left keys. A change between a NULL-blocked and an
 unblocked result can affect all left rows. Refresh skips evaluation of the result at
 a snapshot whose right side blocks it.
+
+## Refresh window functions
+
+Use inline `OVER` clauses or named `WINDOW` specifications. The following view
+keeps the two highest-scoring events in each category.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.top_events_by_category AS
+WITH ranked AS (
+  SELECT id, score, row_number() OVER (
+    PARTITION BY category ORDER BY score DESC, id
+  ) AS position
+  FROM scored_events
+)
+SELECT id, score FROM ranked WHERE position <= 2;
+
+REFRESH MATERIALIZED VIEW paimon.default.top_events_by_category;
+```
+
+For eligible `PARTITION BY` windows, Spark recomputes the partitions touched by
+changes in the previous and current source snapshots. A row moving between
+partitions affects both partitions. Include a unique tie breaker in `ORDER BY`
+when a function such as `row_number` depends on the order of rows with equal keys.
+Rank functions such as `rank` and `dense_rank` can refresh partitions with ties.
+
+Without `PARTITION BY`, a `ROWS BETWEEN CURRENT ROW AND CURRENT ROW` frame can
+refresh row by row. For `COUNT`, supported `MIN` and `MAX`, and sums of
+`TINYINT`, `SMALLINT`, or `INT`, a `RANGE BETWEEN CURRENT ROW AND CURRENT ROW`
+frame can refresh the groups sharing each changed `ORDER BY` tuple, including NULL keys. With a
+single `INT` or `BIGINT` order column, supported finite `ROWS` and `RANGE` frames
+can use file statistics to scan the affected frames and their required neighbors.
+Fixed-offset `LAG` and `LEAD` with `RESPECT NULLS` can use the same neighbor scan.
+Unchanged results keep their target row IDs.
+
+Refresh runs the original query at the current pinned snapshots when it cannot
+safely reevaluate just part of a window. This includes order-sensitive windows
+with tied keys in the required rows, unbounded global frames that depend on rows
+outside those affected by the change, and finite frames that exceed the key or
+neighbor scan limits.
+
+### Refresh a global top-K result
+
+Use a top-level `ORDER BY` with a fixed integer `LIMIT`, or filter a single global
+`ROW_NUMBER()` with a predicate such as `rn <= 10` or `rn < 11`.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.top_events AS
+SELECT id, score FROM scored_events
+ORDER BY score DESC NULLS LAST, id
+LIMIT 10;
+
+REFRESH MATERIALIZED VIEW paimon.default.top_events;
+```
+
+Incremental refresh uses eligible boolean, integer, date, and decimal order
+columns. When the result contains the order columns, refresh can look up the
+previous cutoff in the target snapshot. Otherwise it reads the order columns
+from the previous source snapshots. Changes strictly after that cutoff leave the
+top-K rows alone and still advance the source positions.
+
+When a row enters or leaves the result, Spark finds the new cutoff using the
+order columns before evaluating the projected values. A deletion can refill a
+vacancy from later keys. The refresh compares the new prefix with the rows
+actually stored in the target, including the chosen members of a tie. Include
+a unique tie breaker in `ORDER BY` if the query needs a repeatable order for equal
+keys.
 
 ## Aggregate a Data Evolution table
 
