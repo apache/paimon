@@ -28,7 +28,7 @@ import org.apache.paimon.utils.Range
 import org.apache.spark.sql.{AnalysisException, PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.{InternalRow => CatalystRow}
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, AttributeReference, AttributeSet, BinaryComparison, Cast, Coalesce, EqualNullSafe, EqualTo, ExplodeBase, Expression, GreaterThan, In, Inline, InSet, IsNotNull, IsNull, JsonTuple, Literal, MetadataAttribute, Multiply, Not, Or, Stack}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Count, Max, Min, Sum}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Count, Max, Min, PivotFirst, Sum}
 import org.apache.spark.sql.catalyst.optimizer.{ColumnPruning, PullupCorrelatedPredicates, PushDownPredicates, RewritePredicateSubquery}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
@@ -115,6 +115,7 @@ private[spark] object SparkMaterializedQueryRefresh {
               expression.aggregateFunction match {
                 case _: Count => true
                 case _: Min | _: Max | _: Sum | _: Average => !expression.isDistinct
+                case _: PivotFirst => pivotCells(aggregate)
                 case _ => false
               }
           },
@@ -213,6 +214,24 @@ private[spark] object SparkMaterializedQueryRefresh {
     aggregate.aggregateExpressions.flatMap(_.collect {
       case expression: AggregateExpression => expression
     })
+
+  // Spark lowers PIVOT to two aggregates. Each cell receives one inner group.
+  private def pivotCells(aggregate: Aggregate): Boolean = aggregate.child match {
+    case inner: Aggregate =>
+      val groups = AttributeSet(aggregate.groupingExpressions.flatMap(_.references))
+      val innerGroups = AttributeSet(inner.groupingExpressions.flatMap(_.references))
+      val calls = aggregateFunctions(aggregate)
+      calls.nonEmpty && calls.forall {
+        case AggregateExpression(pivot: PivotFirst, _, false, None, _) =>
+          inner.groupingExpressions.size == aggregate.groupingExpressions.size + 1 &&
+          pivot.pivotColumn.isInstanceOf[AttributeReference] &&
+          innerGroups == (groups ++ pivot.pivotColumn.references) &&
+          pivot.valueColumn.isInstanceOf[AttributeReference] &&
+          inner.outputSet.contains(pivot.valueColumn.asInstanceOf[AttributeReference])
+        case _ => false
+      }
+    case _ => false
+  }
 
   private def lowerPredicateSubqueries(query: LogicalPlan): LogicalPlan = {
     if (query.subqueriesAll.isEmpty) return query
@@ -527,6 +546,7 @@ private[spark] object SparkMaterializedQueryRefresh {
           .orElse(joinCountStrategy(plan))
           .orElse(scalarAggregateStrategy(plan))
           .orElse(groupedAggregateStrategy(plan))
+          .orElse(groupingSetStrategy(plan))
           .orElse(fullOuterStrategy(plan))
           .getOrElse {
             val rows = rowStrategy(plan)
@@ -574,6 +594,9 @@ private[spark] object SparkMaterializedQueryRefresh {
           case _ => left * right + left + right
         }
       case expand: Expand => inputRows(expand.child, inputs) * expand.projections.size
+      case aggregate: Aggregate =>
+        val rows = inputRows(aggregate.child, inputs)
+        if (aggregate.groupingExpressions.isEmpty) rows.max(BigInt(1)) else rows
       case _: Union | _: SetOperation => plan.children.map(inputRows(_, inputs)).sum
       case _: Project | _: Filter | _: Distinct => inputRows(plan.children.head, inputs)
       case _ => BigInt(Long.MaxValue)
@@ -837,6 +860,64 @@ private[spark] object SparkMaterializedQueryRefresh {
       case _ => None
     }
 
+    private def groupingSetStrategy(plan: LogicalPlan): Option[Strategy] = plan match {
+      case aggregate: Aggregate if canFindChanges(aggregate) && canMeasureGroups(aggregate) =>
+        aggregate.child match {
+          case expand: Expand =>
+            for {
+              relation <- rowPreservingSource(expand.child)
+              totals <- SparkGroupingSetTotals.bind(aggregate, expand)
+            } yield new Strategy {
+              override def write(inputs: Seq[Input], sink: Target): Unit = {
+                val version = inputs(indexes(relation))
+                if (
+                  version.allocatedRows() > totals.maxRows ||
+                  !version.hasAtMostAffectedRows(MaxMeasuredChangeRows)
+                ) {
+                  rowStrategy(plan).write(inputs, sink)
+                  return
+                }
+                splitAffected(totals.totalInput, inputs).foreach {
+                  total =>
+                    val before = cache(replay(total.changed, inputs, before = true))
+                    val after = cache(replay(total.changed, inputs, before = false))
+                    val details = affectedPlan(totals.details, inputs)
+                    if (!hasRows(totals.measured.changes(before, after))) {
+                      details.foreach(stageDifference(_, inputs, sink))
+                    } else {
+                      val target =
+                        DataSourceV2Relation.create(SparkTable(sink.readTable()), None, None)
+                      val previous = cache(totals.previous(target))
+                      val updated = totals.refresh.result(
+                        previous,
+                        before,
+                        after,
+                        replay(total.remaining, inputs, before = false),
+                        _ => None,
+                        cache,
+                        plan => compactSample(spark, plan, 1).flatMap(_.headOption),
+                        hasRows)
+                      updated match {
+                        case Some(current) =>
+                          def combine(grand: LogicalPlan, before: Boolean): LogicalPlan =
+                            union(
+                              totals.total(grand) +: details.toSeq.map(replay(_, inputs, before)))
+                          SparkMaterializedRowChanges.stage(
+                            spark,
+                            combine(previous, before = true),
+                            combine(current, before = false),
+                            sink)
+                        case None => sink.rebuild("The grouping-set total needs a new baseline.")
+                      }
+                    }
+                }
+              }
+            }
+          case _ => None
+        }
+      case _ => None
+    }
+
     private def stageGroupChanges(changes: LogicalPlan, keys: Seq[Int], sink: Target)(
         applyChanges: (LogicalPlan, LogicalPlan) => LogicalPlan): Unit = {
       val delta = cache(changes)
@@ -989,13 +1070,15 @@ private[spark] object SparkMaterializedQueryRefresh {
         groups.forall {
           case key: AttributeReference => UnsafeRowUtils.isBinaryStable(key.dataType)
           case _ => false
-        } && canSplitPartitions(groups, aggregate.child) && canProbeKeys(aggregate.child) &&
+        } && canSplitPartitions(groups, aggregate.child) &&
+        (canProbeKeys(aggregate.child) || pivotCells(aggregate)) &&
         aggregateFunctions(aggregate).forall {
           expression =>
             expression.aggregateFunction match {
               case _: Count => true
               case min: Min => supportedKey(min.child)
               case max: Max => supportedKey(max.child)
+              case _: PivotFirst => pivotCells(aggregate)
               case function @ (_: Sum | _: Average) =>
                 SparkMaterializedView.groupReplayRows(function) > 0L
               case _ => false
@@ -1658,11 +1741,17 @@ private[spark] object SparkMaterializedQueryRefresh {
           val measured = operator match {
             case aggregate: Aggregate if canMeasureGroups(aggregate) =>
               for {
-                relation <- rowPreservingSource(aggregate.child)
+                measuredInput <- aggregate.child match {
+                  case expand: Expand =>
+                    rowPreservingSource(expand.child).map(_ -> expand.projections.size)
+                  case child => rowPreservingSource(child).map(_ -> 1)
+                }
+                (relation, copies) = measuredInput
                 version = inputs(indexes(relation))
-                if !version.onlyNewRows() && version.hasAtMostAffectedRows(MaxMeasuredChangeRows)
+                if !version.onlyNewRows() &&
+                  version.hasAtMostAffectedRows(MaxMeasuredChangeRows / copies)
                 plan <- SparkGroupedAggregateRefresh.bindChangedKeys(aggregate)
-                if version.allocatedRows() <= plan.maxSourceRows
+                if version.allocatedRows() <= plan.maxSourceRows / copies
               } yield plan
             case _ => None
           }
@@ -1703,28 +1792,67 @@ private[spark] object SparkMaterializedQueryRefresh {
         expand: Expand,
         groups: Seq[Expression],
         rows: Seq[CatalystRow]): Expand = {
-      val common = groups.zipWithIndex.flatMap {
+      val columns = groups.zipWithIndex.flatMap {
         case (attribute: Attribute, position) =>
           val index = expand.output.indexWhere(_.exprId == attribute.exprId)
-          if (index < 0) None
-          else {
-            val value = expand.projections.head(index)
-            if (
-              value.references.nonEmpty && value.references.subsetOf(expand.child.outputSet) &&
-              expand.projections.forall(projection => projection(index).semanticEquals(value))
-            ) Some(value -> position)
-            else None
-          }
+          if (index >= 0) Some(index -> position) else None
         case _ => None
       }
-      // This is a necessary filter on the source. The join above Expand matches each full key.
-      val sample = rows.map {
-        row =>
-          CatalystRow.fromSeq(common.map { case (value, index) => row.get(index, value.dataType) })
+      val branches = expand.projections.flatMap {
+        projection =>
+          val constants = columns.collect {
+            case (index, position) if projection(index).isInstanceOf[Literal] =>
+              position -> projection(index)
+          }
+          val candidates = rows.filter {
+            row =>
+              constants.forall {
+                case (position, value) =>
+                  val key = Literal.create(row.get(position, value.dataType), value.dataType)
+                  EqualNullSafe(key, value).eval() == true
+              }
+          }
+          if (candidates.isEmpty) None else Some(projection -> candidates)
       }
-      localKeyFilter(common.map(_._1), sample)
-        .map(filter => expand.copy(child = Filter(filter, expand.child)))
-        .getOrElse(expand)
+      if (branches.isEmpty) return expand
+      val scoped = expand.copy(projections = branches.map(_._1))
+
+      def filter(keys: Seq[(Expression, Int)], values: Seq[CatalystRow]): Option[Expression] = {
+        val projected = values.map {
+          row => CatalystRow.fromSeq(keys.map { case (key, index) => row.get(index, key.dataType) })
+        }
+        localKeyFilter(keys.map(_._1), projected, matchTuples = false)
+      }
+
+      // The join above Expand still matches the complete grouping tuple.
+      val common = columns.flatMap {
+        case (index, position) =>
+          val value = scoped.projections.head(index)
+          if (
+            value.references.nonEmpty && value.references.subsetOf(expand.child.outputSet) &&
+            scoped.projections.forall(_(index).semanticEquals(value))
+          ) {
+            Some(value -> position)
+          } else None
+      }
+      val predicate = filter(common, rows).orElse {
+        if (branches.size.toLong * columns.size * rows.size > MaxKeyPredicateTerms) None
+        else {
+          val filters = branches.map {
+            case (projection, values) =>
+              val keys = columns.collect {
+                case (index, position) if projection(index).isInstanceOf[Attribute] =>
+                  projection(index) -> position
+              }
+              filter(keys, values)
+          }
+          if (filters.forall(_.isDefined)) filters.flatten.reduceLeftOption[Expression](Or)
+          else None
+        }
+      }
+      predicate
+        .map(condition => scoped.copy(child = Filter(condition, expand.child)))
+        .getOrElse(scoped)
     }
 
     private def splitPartitions(

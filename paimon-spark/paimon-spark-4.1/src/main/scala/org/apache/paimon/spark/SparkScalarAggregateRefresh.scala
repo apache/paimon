@@ -96,6 +96,9 @@ private[spark] object SparkScalarAggregateRefresh {
   private def count(call: AggregateExpression, child: Expression): AggregateExpression =
     call.copy(aggregateFunction = Count(Seq(child)), resultId = NamedExpression.newExprId)
 
+  def exactNumerator(mean: Expression, count: Expression): Expression =
+    Cast(Rint(Multiply(mean, Cast(count, DoubleType))), LongType)
+
   final class Plan private[SparkScalarAggregateRefresh] (
       aggregate: Aggregate,
       calls: Seq[AggregateExpression],
@@ -260,7 +263,7 @@ private[spark] object SparkScalarAggregateRefresh {
                   val numerator =
                     if (state.sum >= 0) old(state.sum)
                     else
-                      Cast(Rint(Multiply(old(index), Cast(old(state.count), DoubleType))), LongType)
+                      exactNumerator(old(index), old(state.count))
                   val sum = update(numerator, oldPart(index), newPart(index))
                   Divide(
                     Cast(sum, DoubleType),

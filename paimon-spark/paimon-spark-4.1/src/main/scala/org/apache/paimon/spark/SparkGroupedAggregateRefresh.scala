@@ -38,10 +38,7 @@ private[spark] object SparkGroupedAggregateRefresh {
     case _ => None
   }
 
-  private def sameInput(
-      call: AggregateExpression,
-      child: Expression,
-      filter: Option[Expression]): Boolean =
+  def sameInput(call: AggregateExpression, child: Expression, filter: Option[Expression]): Boolean =
     call.aggregateFunction.children match {
       case Seq(value) =>
         value.semanticEquals(child) && ((call.filter, filter) match {
