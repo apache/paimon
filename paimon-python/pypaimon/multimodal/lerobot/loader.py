@@ -158,11 +158,12 @@ def _prepare_dataset(
                 current_episode = episode_index
                 expected_tasks = set(task_indices)
                 observed_tasks = set()
-                if video_fields:
+                if video_fields and remux_videos:
+                    # Remuxed payloads are Episode-local. Otherwise let the writer
+                    # retain shared MP4s until the physical video group changes.
                     table_write.roll_before_group_if_needed(
                         int(source_episode["length"]))
-                    if remux_videos:
-                        video_sources.next_episode()
+                    video_sources.next_episode()
             batch = _read_batch(
                 dataset,
                 info,

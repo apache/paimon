@@ -310,8 +310,13 @@ class LeRobotRayImportTest(unittest.TestCase):
         "PyAV, PyTorch, and datasets are required",
     )
     def test_real_videos_are_readable_after_parallel_import(self):
-        self._source(video=True)
-        self.conn.load_from_lerobot("videos", self.source, parallelism=2, batch_size=1)
+        self._source(video=True, data_files=4)
+        self.conn.load_from_lerobot(
+            "videos", self.source, parallelism=2, batch_size=1,
+            options={"blob.target-file-size": "1 b"})
+        # Each MP4 contains two Episodes; crossing their boundary must not copy it again.
+        self.assertEqual(2, len([path for path in _bucket_files(
+            self.conn.get_table("videos_frames").raw_table) if path.suffix == ".video"]))
         self._import_serial()
         from pypaimon.multimodal.lerobot import PaimonLeRobotDataset
         first = PaimonLeRobotDataset(self.conn.get_table("videos_frames"), video_backend="pyav", return_uint8=True)

@@ -3362,7 +3362,8 @@ class LeRobotValidationTest(unittest.TestCase):
                     side_effect=sample_timestamps,
             ):
                 result = connection.load_from_lerobot(
-                    "frames", temp_dir, batch_size=1)
+                    "frames", temp_dir, batch_size=1,
+                    options={"blob.target-file-size": "1 b"})
 
             self.assertIsNone(result)
             table = connection.get_table("frames_frames")
@@ -3428,19 +3429,20 @@ class LeRobotValidationTest(unittest.TestCase):
                     side_effect=sample_timestamps,
             ):
                 remote_result = connection.load_from_lerobot(
-                    "remote_frames", remote, batch_size=1)
+                    "remote_frames", remote, batch_size=1,
+                    options={"blob.target-file-size": "1 b"})
 
             self.assertIsNone(remote_result)
             opened_videos = [
                 path for path in source_file_io.opened_paths
                 if path.endswith(".mp4")
             ]
-            self.assertEqual(
-                {
+            self.assertCountEqual(
+                [
                     remote + "/videos/" + relative
                     for relative in payloads
-                },
-                set(opened_videos),
+                ],
+                opened_videos,
             )
             self.assertEqual(1, source_file_io.close_count)
             _, remote_bodies = connection.get_table(
@@ -3449,8 +3451,8 @@ class LeRobotValidationTest(unittest.TestCase):
                 ]).read_blobs()
             self.assertEqual(bodies, remote_bodies)
 
-            # Both cameras now share one physical MP4 across Episodes. The
-            # logical Episode boundary must still control normal-file rolling.
+            # Both cameras now share one physical MP4 across Episodes. Keep the
+            # physical group together even when it exceeds the rolling target.
             episodes[1].update({
                 "videos/camera_b/file_index": 0,
                 "videos/camera_b/from_timestamp": 0.2,
@@ -3484,7 +3486,7 @@ class LeRobotValidationTest(unittest.TestCase):
                 for file in split.files
             }.values()
             self.assertEqual(
-                [2, 3],
+                [5],
                 sorted(
                     file.row_count for file in files
                     if not file.file_name.endswith(".video")

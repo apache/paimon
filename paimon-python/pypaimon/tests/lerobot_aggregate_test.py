@@ -1240,6 +1240,63 @@ def test_failure_does_not_publish_root_tag(setup, failure):
     assert all(Path(uri[7:]).is_dir() for uri in sources)
 
 
+@pytest.mark.parametrize("rolling_options", [
+    {"blob.target-file-size": "1 b"},
+    {"target-file-size": "1 b"},
+    {"target-file-row-num": "1"},
+])
+@pytest.mark.parametrize("cameras", [1, 2])
+def test_shared_video_is_copied_once_across_episodes(tmp_path, rolling_options, cameras):
+    from pypaimon.execution.python.write.video_format_writer import VideoFormatWriter
+
+    root = tmp_path / "source"
+    uri = source(root, video=True)
+    video_fields = ["camera"]
+    if cameras == 2:
+        video_fields.append("camera_b")
+        info_path = root / "meta/info.json"
+        info = json.loads(info_path.read_text())
+        info["features"]["camera_b"] = info["features"]["camera"]
+        info_path.write_text(json.dumps(info))
+        path = root / "videos/camera_b/chunk-000/file-000.mp4"
+        path.parent.mkdir(parents=True)
+        path.write_bytes((root / "videos/camera/chunk-000/file-000.mp4").read_bytes())
+        episodes_path = root / "meta/episodes/chunk-000/file-000.parquet"
+        episodes = pq.read_table(episodes_path).to_pylist()
+        for episode in episodes:
+            episode.update({name.replace("videos/camera/", "videos/camera_b/"): value
+                            for name, value in list(episode.items())
+                            if name.startswith("videos/camera/")})
+        pq.write_table(pa.Table.from_pylist(episodes), episodes_path)
+
+    copies = []
+    original_copy = VideoFormatWriter._write_video_payload
+
+    def copy_payload(writer, blob):
+        length = original_copy(writer, blob)
+        copies.append((blob.to_descriptor().payload_descriptor.uri, length))
+        return length
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    with patch.object(VideoFormatWriter, "_write_video_payload", copy_payload):
+        conn.load_from_lerobot("robot", uri, batch_size=1, options=rolling_options)
+
+    expected = [(root / ("videos/%s/chunk-000/file-000.mp4" % name))
+                for name in video_fields]
+    assert sorted(copies) == sorted((path.as_uri(), path.stat().st_size) for path in expected)
+    table = conn.get_table("robot_frames")
+    imported = table.scan().to_arrow().sort_by("index")
+    assert imported.num_rows == 5
+    for name, path in zip(video_fields, expected):
+        descriptors = [VideoFrameDescriptor.deserialize(value.as_py()) for value in imported[name]]
+        assert [descriptor.frame_index for descriptor in descriptors] == list(range(5))
+        assert len({descriptor.payload_descriptor for descriptor in descriptors}) == 1
+        stored = Blob.from_descriptor(
+            table.raw_table.file_io.uri_reader_factory.create(descriptors[0].uri),
+            descriptors[0].payload_descriptor).to_data()
+        assert stored == path.read_bytes()
+
+
 @pytest.mark.parametrize("import_parallelism", [1, 2], indirect=True)
 def test_video_sources_with_identical_paths(tmp_path, import_parallelism):
     pytest.importorskip("datasets")
