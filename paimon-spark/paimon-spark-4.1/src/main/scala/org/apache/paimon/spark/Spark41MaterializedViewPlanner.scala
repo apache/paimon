@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, Functio
 import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Generator, LateralSubquery, OuterReference, SubqueryExpression}
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner}
-import org.apache.spark.sql.catalyst.plans.logical.{Distinct, Filter, Generate, LateralJoin, LogicalPlan, OneRowRelation, Project, SetOperation, SubqueryAlias, Union, Unpivot}
+import org.apache.spark.sql.catalyst.plans.logical.{Distinct, Filter, Generate, Join, LateralJoin, LogicalPlan, OneRowRelation, Project, SetOperation, SubqueryAlias, Union, Unpivot}
 import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 
@@ -58,7 +58,7 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
       namespace: Seq[String],
       parsed: LogicalPlan): (LogicalPlan, Seq[Seq[String]]) = {
     val compound = parsed.exists {
-      case _: Union | _: SetOperation | _: Generate | _: LateralJoin | _: Unpivot |
+      case _: Union | _: SetOperation | _: Generate | _: Join | _: LateralJoin | _: Unpivot |
           _: UnresolvedTVFAliases | _: UnresolvedTableValuedFunction =>
         true
       case project: Project =>
@@ -182,7 +182,7 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
 
     plan match {
       case _: Project | _: Filter | _: SubqueryAlias | _: Distinct | _: SetOperation | _: Union |
-          _: Generate =>
+          _: Generate | _: Join =>
         qualifyChildren(plan)
       case lateral: LateralJoin =>
         lateral.copy(
