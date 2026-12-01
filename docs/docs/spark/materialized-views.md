@@ -163,8 +163,8 @@ the previous aggregate values cannot be reproduced exactly. Examples include flo
 ## Scalar aggregates
 
 A scalar aggregate operates on all qualifying rows of one Data Evolution table. Use
-`COUNT`, `SUM`, or `AVG` without `DISTINCT`. The query supports `WHERE`, `HAVING`,
-and aggregate `FILTER` clauses.
+`COUNT`, `SUM`, `AVG`, `MIN`, or `MAX` without `DISTINCT`. A query can combine these
+aggregates and use `WHERE`, `HAVING`, and aggregate `FILTER` clauses.
 
 ```sql
 CREATE MATERIALIZED VIEW paimon.default.event_totals AS
@@ -178,10 +178,17 @@ REFRESH MATERIALIZED VIEW paimon.default.event_totals;
 Paimon saves the counts and exact sums needed to refresh `COUNT`, integer `SUM` and
 `AVG`, and decimal `SUM`. Refresh subtracts the contributions in the previous snapshot
 and adds the contributions in the current snapshot for the changed row-ID ranges.
-The source position and aggregate state are committed in the same target snapshot,
-including when the projected value stays the same or `HAVING` hides the result.
+
+For `MIN` and `MAX` over boolean, integer, date, or decimal values, Paimon saves the current
+extremum. A change that removes the current extremum triggers a search for another row with the
+same value or the next qualifying value. File statistics can prune files outside the search
+bounds for physical columns.
+
+Paimon commits the source position and aggregate state in the same target snapshot, including
+when the projected value stays the same or `HAVING` hides the result.
 
 Paimon rebuilds the scalar result if the read schema changes, the required history is
 unavailable, or the accumulator cannot reproduce Spark's result exactly. Floating-point
 `SUM` and `AVG` and decimal `AVG` use full evaluation to preserve Spark's arithmetic
-and rounding behavior.
+and rounding behavior. A query also uses full evaluation if it contains `MIN` or `MAX`
+over another input type.
