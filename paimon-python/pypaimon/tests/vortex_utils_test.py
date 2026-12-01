@@ -17,16 +17,25 @@
 
 
 import importlib.util
+import io
 import os
 import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import pyarrow as pa
 
 from pypaimon.common.file_io import FileIO
+from pypaimon.execution.python.write.format_file_writer import write_vortex_file
 from pypaimon.filesystem import vortex_utils
+
+
+class _FailingVortexOutput(io.BytesIO):
+    def write(self, data):
+        super().write(data[:1])
+        raise OSError('write failed')
 
 
 @unittest.skipIf(sys.version_info < (3, 11) or importlib.util.find_spec('vortex') is None,
@@ -45,14 +54,79 @@ class VortexUtilsTest(unittest.TestCase):
         table = pa.table({'id': [1, 2, 3], 'name': ['a', 'b', 'c']})
         vortex_utils.write_vortex_file(self.file_io, path, table)
 
-        first = vortex_utils.open_vortex_file(self.file_io, path)
+        with vortex_utils.open_vortex_file(self.file_io, path) as first:
+            row_count = len(first)
         self.assertIn(path, vortex_utils._footer_cache)
 
         # The second open takes the cached footer and reads the same rows.
-        second = vortex_utils.open_vortex_file(self.file_io, path)
-        self.assertEqual(len(first), len(second))
-        result = second.to_arrow(schema=pa.schema([('id', pa.int64()), ('name', pa.utf8())]))
-        self.assertEqual(result.read_all().to_pydict(), table.to_pydict())
+        with vortex_utils.open_vortex_file(self.file_io, path) as second:
+            self.assertEqual(row_count, len(second))
+            result = second.to_arrow(schema=table.schema).read_all()
+        self.assertEqual(result.to_pydict(), table.to_pydict())
+
+    def test_viewfs_round_trip_uses_file_io_streams(self):
+        path = 'viewfs://cluster/warehouse/vector.vortex'
+        local_path = os.path.join(self.temp_dir, 'vector.vortex')
+        table = pa.table({'vector': pa.array([[1, 2], [3, 4]], type=pa.list_(pa.float32(), 2))})
+        file_io = mock.Mock(spec=FileIO)
+        output = self.file_io.new_output_stream(local_path)
+        file_io.new_output_stream.return_value = output
+
+        vortex_utils.write_vortex_file(file_io, path, table, compact=True, edition='core2025.10.0')
+        file_io.new_output_stream.assert_called_once_with(path)
+        self.assertTrue(output.closed)
+
+        stream = self.file_io.new_input_stream(local_path)
+        file_io.new_input_stream.return_value = stream
+        with vortex_utils.open_vortex_file(file_io, path) as vortex_file:
+            self.assertTrue(vortex_file.to_arrow(schema=table.schema).read_all().equals(table))
+        file_io.new_input_stream.assert_called_once_with(path)
+        self.assertTrue(stream.closed)
+
+    def test_hdfs_write_removes_partial_file_after_stream_closes(self):
+        path = 'hdfs://cluster/warehouse/partial.vortex'
+        stream = _FailingVortexOutput()
+        file_io = mock.Mock(spec=FileIO)
+        file_io.new_output_stream.return_value = stream
+
+        def delete_partial_file(_):
+            self.assertTrue(stream.closed)
+
+        file_io.delete_quietly.side_effect = delete_partial_file
+        with self.assertRaisesRegex(RuntimeError, 'write failed') as raised:
+            write_vortex_file(file_io, path, pa.table({'id': [1]}))
+
+        self.assertIsInstance(raised.exception.__cause__, OSError)
+        file_io.new_output_stream.assert_called_once_with(path)
+        file_io.delete_quietly.assert_called_once_with(path)
+
+    def test_table_hdfs_write_removes_partial_file_once(self):
+        from pypaimon import CatalogFactory, Schema
+        from pypaimon.execution.python.write.writer.data_writer import DataWriter
+
+        catalog = CatalogFactory.create({'warehouse': os.path.join(self.temp_dir, 'wh')})
+        catalog.create_database('db', True)
+        data = pa.table({'id': [1], 'embedding': pa.array([[1, 2]], type=pa.list_(pa.float32(), 2))})
+        catalog.create_table('db.t', Schema.from_pyarrow_schema(data.schema, options={'file.format': 'vortex'}),
+                             False)
+        table = catalog.get_table('db.t')
+        writer = table.new_batch_write_builder().new_write()
+        path = 'hdfs://cluster/warehouse/partial.vortex'
+        stream = _FailingVortexOutput()
+
+        def delete_partial_file(_):
+            self.assertTrue(stream.closed)
+
+        try:
+            writer.write_arrow(data)
+            with mock.patch.object(DataWriter, '_generate_file_path', return_value=path), \
+                    mock.patch.object(table.file_io, 'new_output_stream', return_value=stream), \
+                    mock.patch.object(table.file_io, 'delete_quietly', side_effect=delete_partial_file) as delete:
+                with self.assertRaisesRegex(RuntimeError, 'write failed'):
+                    writer.prepare_commit()
+                delete.assert_called_once_with(path)
+        finally:
+            writer.abort()
 
     def test_store_is_shared_and_keys_are_relative_to_the_bucket(self):
         import vortex
@@ -91,8 +165,8 @@ class VortexUtilsTest(unittest.TestCase):
         pid = os.fork()
         if pid == 0:
             try:
-                vortex_file = vortex_utils.open_vortex_file(self.file_io, path)
-                rows = vortex_file.to_arrow(schema=pa.schema([('id', pa.int64())])).read_all()
+                with vortex_utils.open_vortex_file(self.file_io, path) as vortex_file:
+                    rows = vortex_file.to_arrow(schema=pa.schema([('id', pa.int64())])).read_all()
                 os._exit(0 if rows.column('id').to_pylist() == [1, 2, 3] else 1)
             except BaseException:
                 os._exit(2)
@@ -122,13 +196,11 @@ class VortexUtilsTest(unittest.TestCase):
         vortex_utils.write_vortex_file(self.file_io, compact_path, table, compact=True)
 
         self.assertLess(os.path.getsize(compact_path), os.path.getsize(default_path))
-        compact = vortex_utils.open_vortex_file(self.file_io, compact_path)
-        rows = compact.to_arrow(schema=pa.schema([('email', pa.utf8())])).read_all()
+        with vortex_utils.open_vortex_file(self.file_io, compact_path) as compact:
+            rows = compact.to_arrow(schema=table.schema).read_all()
         self.assertEqual(rows.to_pydict(), table.to_pydict())
 
     def test_table_option_selects_compact_encodings(self):
-        from unittest import mock
-
         from pypaimon import CatalogFactory, Schema
 
         catalog = CatalogFactory.create({'warehouse': os.path.join(self.temp_dir, 'wh')})
@@ -170,8 +242,6 @@ class VortexUtilsTest(unittest.TestCase):
 
     def _written_edition(self, options):
         """Writes a table with ``options`` and returns the edition that the writer was given."""
-        from unittest import mock
-
         from pypaimon import CatalogFactory, Schema
 
         catalog = CatalogFactory.create({'warehouse': os.path.join(self.temp_dir, 'wh')})
