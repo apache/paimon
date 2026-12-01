@@ -21,6 +21,8 @@ package org.apache.paimon.fs;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.utils.FixLenByteArrayOutputStream;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -92,7 +94,11 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
                 }
                 if (event instanceof DataEvent) {
                     DataEvent dataEvent = (DataEvent) event;
-                    out.write(dataEvent.data, 0, dataEvent.length);
+                    // once the caller has failed this stream, skip the queued data so that a
+                    // cancelled close only waits for the underlying stream to be closed
+                    if (exception.get() == null) {
+                        out.write(dataEvent.data, 0, dataEvent.length);
+                    }
                     bufferQueue.add(dataEvent.data);
                 }
                 if (event instanceof FlushEvent) {
@@ -126,9 +132,7 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
                         break;
                     }
                 } catch (InterruptedException e) {
-                    sendEndEvent();
-                    Thread.currentThread().interrupt();
-                    throw new RuntimeException(e);
+                    throw failOnInterrupt(e);
                 }
             }
         } else {
@@ -188,9 +192,7 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
                 }
                 checkException();
             } catch (InterruptedException e) {
-                sendEndEvent();
-                Thread.currentThread().interrupt();
-                throw new RuntimeException(e);
+                throw failOnInterrupt(e);
             }
         }
     }
@@ -200,19 +202,49 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
         if (closed) {
             return;
         }
-        checkException();
-        flushBuffer();
-        sendEndEvent();
+        ExecutionException workerFailure;
         try {
-            this.future.get();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException(e);
-        } catch (ExecutionException e) {
-            throw new RuntimeException(e);
+            checkException();
+            flushBuffer();
+        } finally {
+            // The worker owns the underlying stream, so wait until it has closed it, even if this
+            // call fails or is interrupted. A caller may delete the file after close, and object
+            // stores can publish the file only when the stream is closed.
+            sendEndEvent();
+            workerFailure = awaitWorker();
         }
+        if (workerFailure != null) {
+            throw new RuntimeException(workerFailure);
+        }
+        checkException();
         this.bufferQueue.clear();
         this.closed = true;
+    }
+
+    /**
+     * Waits for the worker to finish. An interrupt does not end the wait: it fails this stream, so
+     * that the worker skips the queued data, and the interrupt status is restored afterwards.
+     */
+    @Nullable
+    private ExecutionException awaitWorker() {
+        boolean interrupted = false;
+        try {
+            while (true) {
+                try {
+                    future.get();
+                    return null;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                    exception.compareAndSet(null, e);
+                } catch (ExecutionException e) {
+                    return e;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     private void sendEndEvent() {
@@ -225,10 +257,20 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
         try {
             eventQueue.put(event);
         } catch (InterruptedException e) {
-            sendEndEvent();
-            Thread.currentThread().interrupt();
-            throw new RuntimeException(e);
+            throw failOnInterrupt(e);
         }
+    }
+
+    /**
+     * Fails this stream after the caller was interrupted. The end event lets the worker close the
+     * underlying stream, and later calls fail instead of waiting for the stopped worker or dropping
+     * data.
+     */
+    private RuntimeException failOnInterrupt(InterruptedException e) {
+        exception.compareAndSet(null, e);
+        sendEndEvent();
+        Thread.currentThread().interrupt();
+        return new RuntimeException(e);
     }
 
     private void checkException() throws IOException {

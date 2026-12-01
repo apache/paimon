@@ -183,9 +183,9 @@ class AsyncPositionOutputStreamTest {
     }
 
     @Test
-    public void testInterruptedWriteFailsFast() throws IOException {
-        AsyncPositionOutputStream out =
-                new AsyncPositionOutputStream(new ByteArrayPositionOutputStream());
+    public void testInterruptedWriteFailsStream() throws IOException {
+        ByteArrayPositionOutputStream byteOut = new ByteArrayPositionOutputStream();
+        AsyncPositionOutputStream out = new AsyncPositionOutputStream(byteOut);
         Thread.currentThread().interrupt();
         try {
             // a cancelled writer, such as an interrupted compaction, must stop writing
@@ -194,7 +194,10 @@ class AsyncPositionOutputStreamTest {
         } finally {
             Thread.interrupted();
         }
-        out.close();
+        // the worker has stopped without the data, so later calls must fail, not drop it or hang
+        assertThatThrownBy(out::close).hasCauseInstanceOf(InterruptedException.class);
+        assertThat(byteOut.closed).isTrue();
+        assertThatThrownBy(out::flush).hasCauseInstanceOf(InterruptedException.class);
     }
 
     private static class ByteArrayPositionOutputStream extends PositionOutputStream {
