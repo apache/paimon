@@ -100,11 +100,23 @@ def _commit_messages(table_commit, messages):
 def _abort_messages(table, messages):
     if not messages:
         return
-    commit = table.new_batch_write_builder().new_commit()
-    try:
-        commit.abort(messages)
-    finally:
-        commit.close()
+    interrupted = None
+    while True:
+        try:
+            commit = table.new_batch_write_builder().new_commit()
+            try:
+                commit.abort(messages)
+            finally:
+                commit.close()
+            break
+        except KeyboardInterrupt as error:
+            # A sibling failure can cancel a worker already cleaning up its
+            # own failure. These messages are known-uncommitted, so retrying
+            # their idempotent deletion is safe. Propagate cancellation only
+            # after every file has had a chance to be removed.
+            interrupted = error
+    if interrupted is not None:
+        raise interrupted
 
 
 def _prepare_dataset(

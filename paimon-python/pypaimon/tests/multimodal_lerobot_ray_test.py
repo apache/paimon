@@ -22,6 +22,7 @@ import tempfile
 import time
 import unittest
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from urllib.parse import urlparse
@@ -34,7 +35,7 @@ from PIL import Image
 
 import pypaimon.multimodal as pm
 from pypaimon.multimodal.lerobot.ray_loader import (
-    _prepare_group, _ray_source_uri, _task_groups,
+    _abort_messages, _prepare_group, _ray_source_uri, _task_groups,
 )
 
 
@@ -61,6 +62,35 @@ def _bucket_files(table):
     return sorted(path for path in bucket.rglob("*") if path.is_file())
 
 
+@contextmanager
+def _track_ray_tasks():
+    import ray
+
+    tasks = set()
+
+    class TrackingRay:
+        def __getattr__(self, name):
+            return getattr(ray, name)
+
+        def wait(self, pending, **kwargs):
+            tasks.update(pending)
+            return ray.wait(pending, **kwargs)
+
+    with patch("pypaimon.multimodal.lerobot.ray_loader._require_ray",
+               return_value=TrackingRay()):
+        yield tasks
+
+
+def _wait_for_worker_cleanup(test, tasks):
+    import ray
+
+    if tasks:
+        # The driver bounds cancellation draining to one second. A cancelled
+        # sibling can still be running its finally blocks when import raises.
+        _, pending = ray.wait(list(tasks), num_returns=len(tasks), timeout=10)
+        test.assertFalse(pending, "Cancelled workers did not finish cleanup")
+
+
 def _counted_video_prepare_group(trace_path, *args):
     from pypaimon.execution.python.write.video_format_writer import VideoFormatWriter
     from pypaimon.multimodal.lerobot.ray_loader import _prepare_merged_source
@@ -82,6 +112,31 @@ def _counted_video_prepare_group(trace_path, *args):
 
 
 class LeRobotRayPlanningTest(unittest.TestCase):
+    def test_abort_finishes_file_cleanup_before_propagating_cancellation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            files = [Path(directory) / name for name in ("data.parquet", "video.blob")]
+            for path in files:
+                path.write_bytes(b"uncommitted")
+            interrupt = [True]
+
+            class Commit:
+                def abort(self, messages):
+                    for path in messages:
+                        if path.exists():
+                            path.unlink()
+                        if interrupt[0]:
+                            interrupt[0] = False
+                            raise KeyboardInterrupt("cancelled during cleanup")
+
+                def close(self):
+                    pass
+
+            table = MagicMock()
+            table.new_batch_write_builder.return_value.new_commit.side_effect = Commit
+            with self.assertRaisesRegex(KeyboardInterrupt, "cancelled during cleanup"):
+                _abort_messages(table, files)
+            self.assertFalse(any(path.exists() for path in files))
+
     def test_shared_files_do_not_collapse_parallelism(self):
         info = {
             "data_path": "data/{chunk_index}/{file_index}.parquet",
@@ -320,7 +375,7 @@ class LeRobotRayImportTest(unittest.TestCase):
 
     def _check_staggered_video_frames(self, name):
         import av
-        from pypaimon.multimodal.lerobot import PaimonLeRobotDataset
+        from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 
         episodes = pq.read_table(
             self.source / "meta/episodes/chunk-000/file-000.parquet").to_pylist()
@@ -329,22 +384,31 @@ class LeRobotRayImportTest(unittest.TestCase):
             with av.open(str(path)) as container:
                 expected[path] = [frame.to_ndarray(format="rgb24").transpose(2, 0, 1)
                                   for frame in container.decode(video=0)]
-        dataset = PaimonLeRobotDataset(self.conn.get_table(name + "_frames"),
-                                       video_backend="pyav", return_uint8=True)
-        try:
-            self.assertEqual(8, len(dataset))
-            for index in (7, 0, 3, 4, 1, 6, 2, 5):
-                sample = dataset[index]
-                episode = episodes[index // 2]
-                for camera in ("camera", "camera_b", "camera_c"):
-                    path = self.source / ("videos/%s/chunk-000/file-%03d.mp4" % (
-                        camera, episode["videos/%s/file_index" % camera]))
-                    ordinal = round(episode["videos/%s/from_timestamp" % camera] * 10) + index % 2
-                    self.assertTrue(np.array_equal(sample[camera], expected[path][ordinal]),
-                                    (index, camera))
-        finally:
-            dataset.close()
+        table = self.conn.get_table(name + "_frames")
+        imported = table.scan().select(
+            ["index", "camera", "camera_b", "camera_c"]).to_arrow().sort_by("index").to_pylist()
+        self.assertEqual(list(range(8)), [row["index"] for row in imported])
+        decoded = {}
+        for index in (7, 0, 3, 4, 1, 6, 2, 5):
+            sample = imported[index]
+            episode = episodes[index // 2]
+            for camera in ("camera", "camera_b", "camera_c"):
+                descriptor = VideoFrameDescriptor.deserialize(sample[camera])
+                payload = descriptor.payload_descriptor
+                if payload not in decoded:
+                    reader = table.raw_table.file_io.uri_reader_factory.create(payload.uri)
+                    data = Blob.from_descriptor(reader, payload).to_data()
+                    with av.open(io.BytesIO(data)) as container:
+                        decoded[payload] = [frame.to_ndarray(format="rgb24").transpose(2, 0, 1)
+                                            for frame in container.decode(video=0)]
+                path = self.source / ("videos/%s/chunk-000/file-%03d.mp4" % (
+                    camera, episode["videos/%s/file_index" % camera]))
+                ordinal = round(episode["videos/%s/from_timestamp" % camera] * 10) + index % 2
+                self.assertTrue(np.array_equal(
+                    decoded[payload][descriptor.frame_index], expected[path][ordinal]),
+                    (index, camera))
 
+    @unittest.skipUnless(importlib.util.find_spec("av"), "PyAV is required")
     def test_oversized_videos_reused_across_staggered_episodes(self):
         from pypaimon.execution.python.write.video_format_writer import VideoFormatWriter
 
@@ -366,6 +430,7 @@ class LeRobotRayImportTest(unittest.TestCase):
         self.assertTrue(all(count == 1 for count in Counter(copies).values()))
         self._check_staggered_video_frames("reused")
 
+    @unittest.skipUnless(importlib.util.find_spec("av"), "PyAV is required")
     def test_shared_videos_keep_normal_buffer_size_rolling(self):
         from pypaimon.execution.python.write.writer.dedicated_format_writer import DedicatedFormatWriter
 
@@ -387,6 +452,7 @@ class LeRobotRayImportTest(unittest.TestCase):
         self.assertEqual([2, 2, 2, 2], flushes)
         self._check_staggered_video_frames("bounded")
 
+    @unittest.skipUnless(importlib.util.find_spec("av"), "PyAV is required")
     def test_parallel_staggered_videos_copy_only_task_boundaries(self):
         self._staggered_video_source()
         trace_path = self.root / "video-copies.jsonl"
@@ -545,6 +611,9 @@ class LeRobotRayImportTest(unittest.TestCase):
                     from pypaimon.write.table_write import BatchTableWrite
                     from pypaimon.write.write_dispatch import NativeBatchTableWrite
 
+                    if args[-1][0] != 0:
+                        return _prepare_merged_source(*args)
+
                     def failing_close(original):
                         def fail_close(write):
                             original(write)
@@ -557,11 +626,12 @@ class LeRobotRayImportTest(unittest.TestCase):
                             patch.object(NativeBatchTableWrite, 'close', failing_close(NativeBatchTableWrite.close)):
                         return _prepare_merged_source(*args)
 
-                with patch("pypaimon.multimodal.lerobot.ray_loader._prepare_merged_source",
-                           prepare):
+                with _track_ray_tasks() as tasks, \
+                        patch("pypaimon.multimodal.lerobot.ray_loader._prepare_merged_source", prepare):
                     with self.assertRaisesRegex(BaseException, "injected writer close"):
                         self.conn.load_from_lerobot(
                             table_name, self.source, parallelism=2)
+                _wait_for_worker_cleanup(self, tasks)
                 before = json.loads(trace.read_text())
                 self.assertTrue(any(name.endswith(".parquet") for name in before), before)
                 self.assertFalse(any(".vector." in name for name in before), before)
@@ -602,6 +672,10 @@ class LeRobotRayImportTest(unittest.TestCase):
         def prepare(*args):
             from contextlib import contextmanager
             from pypaimon.multimodal.lerobot import ray_loader
+
+            if args[-1][0] != 0:
+                return ray_loader._prepare_merged_source(*args)
+
             original = ray_loader._resolved_source
 
             @contextmanager
@@ -615,9 +689,11 @@ class LeRobotRayImportTest(unittest.TestCase):
             with patch.object(ray_loader, "_resolved_source", interrupted_source):
                 return ray_loader._prepare_merged_source(*args)
 
-        with patch("pypaimon.multimodal.lerobot.ray_loader._prepare_merged_source", prepare):
+        with _track_ray_tasks() as tasks, \
+                patch("pypaimon.multimodal.lerobot.ray_loader._prepare_merged_source", prepare):
             with self.assertRaisesRegex(BaseException, "interrupted source close"):
                 self.conn.load_from_lerobot("source_close", self.source, parallelism=2)
+        _wait_for_worker_cleanup(self, tasks)
         self.assertTrue(json.loads(trace.read_text()))
         table = self.conn.get_table("source_close_frames").raw_table
         self.assertIsNone(table.snapshot_manager().get_latest_snapshot())
