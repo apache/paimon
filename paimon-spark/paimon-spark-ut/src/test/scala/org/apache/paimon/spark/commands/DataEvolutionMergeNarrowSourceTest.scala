@@ -19,11 +19,13 @@
 package org.apache.paimon.spark.commands
 
 import org.apache.paimon.catalog.Identifier
-import org.apache.paimon.data.BinaryString
+import org.apache.paimon.data.{BinaryString, GenericRow}
+import org.apache.paimon.manifest.ManifestCommittable
 import org.apache.paimon.schema.FileSystemSchemaManager
 import org.apache.paimon.spark.{PaimonSparkTestBase, SparkTable}
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.table.{FallbackReadFileStoreTable, FileStoreTable}
+import org.apache.paimon.table.sink.TableCommitImpl
 
 import org.apache.spark.scheduler.{SparkListener, SparkListenerBlockUpdated}
 import org.apache.spark.sql.PaimonUtils.createDataset
@@ -247,6 +249,45 @@ class DataEvolutionMergeNarrowSourceTest extends PaimonSparkTestBase with Adapti
       checkAnswer(createDataset(spark, pinned.get), Seq(Row(1, 10, "historical")))
       assert(fileTable(pinned.get).options().get("scan.snapshot-id") == historicalSnapshot.toString)
       assert(fileTable(plan).options().asScala.toMap == originalOptions)
+    }
+  }
+
+  for (mode <- Seq("latest-full", "latest")) {
+    test(s"MERGE respects explicit latest batch mode: $mode") {
+      withTables() {
+        val source = loadTable("source")
+        Seq(1, 2).foreach {
+          id =>
+            val builder = source.newBatchWriteBuilder()
+            val write = builder.newWrite()
+            val commit = builder.newCommit().asInstanceOf[TableCommitImpl]
+            try {
+              write.write(GenericRow.of(id, id * 10, BinaryString.fromString(s"source$id")))
+              commit.commit(new ManifestCommittable(id, Long.box(id * 100L), write.prepareCommit()))
+            } finally {
+              try commit.close()
+              finally write.close()
+            }
+        }
+        sql(s"ALTER TABLE source SET TBLPROPERTIES ('scan.mode'='$mode','scan.watermark'='100')")
+        checkAnswer(sql("SELECT * FROM source"), Seq(Row(1, 10, "source1"), Row(2, 20, "source2")))
+        for (narrow <- Seq(false, true)) {
+          sql(
+            s"""ALTER TABLE target SET TBLPROPERTIES (
+               |'data-evolution.merge-into.join-reuse.narrow-source.enabled'='$narrow')""".stripMargin)
+          sql("TRUNCATE TABLE target")
+          sql("INSERT INTO target VALUES (1,1,'target')")
+          withNarrowPlan(expectNarrow = narrow) {
+            sql("""MERGE INTO target t USING source s ON t.id=s.id
+                  |WHEN MATCHED THEN UPDATE SET value=s.value
+                  |WHEN NOT MATCHED THEN INSERT (id,value,payload)
+                  |VALUES (s.id,s.value,s.insert_payload)""".stripMargin)
+            checkAnswer(
+              sql("SELECT * FROM target"),
+              Seq(Row(1, 10, "target"), Row(2, 20, "source2")))
+          }
+        }
+      }
     }
   }
 

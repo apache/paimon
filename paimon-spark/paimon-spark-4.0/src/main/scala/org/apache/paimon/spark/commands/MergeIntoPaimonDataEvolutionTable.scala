@@ -1547,17 +1547,24 @@ object MergeIntoPaimonDataEvolutionTable {
                       CoreOptions.StartupMode.FROM_SNAPSHOT_FULL
                     )
                       .contains(source.coreOptions().startupMode()) =>
-                // Resolving scan.version can mutate options; never resolve it on the input table.
-                val copied = source.copy(new JHashMap[String, String]())
-                val scanOptions = copied.coreOptions().toConfiguration()
                 val timestampMillis = CoreOptions.SCAN_TIMESTAMP_MILLIS
-                if (!scanOptions.containsKey(timestampMillis.key())) {
-                  // TimeTravelUtil resolves canonical keys, while a batch scan also accepts aliases.
-                  Option(copied.coreOptions().scanTimestampMills())
-                    .foreach(value => scanOptions.set(timestampMillis, value))
+                val (readTable, resolvedSnapshot) = source.coreOptions().startupMode() match {
+                  case CoreOptions.StartupMode.LATEST_FULL | CoreOptions.StartupMode.LATEST =>
+                    // Batch scans in these modes ignore time-travel selectors.
+                    (source, source.latestSnapshot().orElse(null))
+                  case _ =>
+                    // Resolving scan.version can mutate options; work on a private copy.
+                    val copied = source.copy(new JHashMap[String, String]())
+                    val scanOptions = copied.coreOptions().toConfiguration()
+                    if (!scanOptions.containsKey(timestampMillis.key())) {
+                      // TimeTravelUtil only resolves canonical keys.
+                      Option(copied.coreOptions().scanTimestampMills())
+                        .foreach(value => scanOptions.set(timestampMillis, value))
+                    }
+                    (copied, TimeTravelUtil.tryTravelOrLatest(copied))
                 }
-                Option(TimeTravelUtil.tryTravelOrLatest(copied))
-                  .filter(snapshot => copied.snapshotManager().snapshotExists(snapshot.id()))
+                Option(resolvedSnapshot)
+                  .filter(snapshot => readTable.snapshotManager().snapshotExists(snapshot.id()))
                   .flatMap {
                     snapshot =>
                       val options = new JHashMap[String, String]()
@@ -1576,7 +1583,7 @@ object MergeIntoPaimonDataEvolutionTable {
                       } else {
                         // Rollback can reuse a snapshot ID. Keep the resolved snapshot private to
                         // this MERGE so both scans plan from the same manifest lists.
-                        val pinned = copied.copyWithoutTimeTravel(options)
+                        val pinned = readTable.copyWithoutTimeTravel(options)
                         val cache = Caffeine.newBuilder().build[Path, Snapshot]()
                         cache.put(pinned.snapshotManager().snapshotPath(snapshot.id()), snapshot)
                         pinned.setSnapshotCache(cache)
