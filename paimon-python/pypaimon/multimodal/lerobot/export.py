@@ -181,6 +181,13 @@ def _upload_to_object_table(stage, prefix, file_io):
         if not isinstance(error, FileExistsError):
             _clean_failed_upload(prefix, uploaded + ([pending] if pending else []),
                                  file_io, error)
+            if not is_fuse and isinstance(error, Exception):
+                raise RuntimeError(
+                    "LeRobot export upload result is uncertain at %s; objects "
+                    "may still arrive after cleanup. Resolve outstanding uploads "
+                    "and confirm meta/info.json is absent before removing this "
+                    "Dataset prefix, or use another Object Table." % prefix
+                ) from error
         raise
     info_uri = prefix + "/meta/info.json"
     try:

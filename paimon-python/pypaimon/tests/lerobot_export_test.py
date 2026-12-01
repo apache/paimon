@@ -1209,11 +1209,57 @@ def test_export_cleans_unpublished_upload_after_failure(tmp_path):
     with _target_object_table(conn, target):
         with mock.patch.object(export_module, "_upload_file",
                                side_effect=interrupted_upload):
-            with pytest.raises(OSError, match="upload response lost"):
+            with pytest.raises(RuntimeError, match="upload result is uncertain") as error:
                 conn.export_to_lerobot("robot", output_table="exports")
+            assert str(error.value.__cause__) == "upload response lost"
         assert not target.objects
         prefix = conn.export_to_lerobot("robot", output_table="exports")
     assert prefix + "/meta/info.json" in target.objects
+
+
+def test_export_reports_delayed_data_upload_and_manual_recovery(tmp_path):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "input"))
+    target = MemoryOss()
+    pending = []
+    original_output = target.new_output_stream
+
+    def delayed_output(uri):
+        if not uri.endswith(".parquet"):
+            return original_output(uri)
+
+        class Output(io.BytesIO):
+            def close(self):
+                if not self.closed:
+                    pending.append((uri, self.getvalue()))
+                    super().close()
+                    raise OSError("data upload timed out")
+
+        return Output()
+
+    with _target_object_table(conn, target):
+        with mock.patch.object(target, "new_output_stream", side_effect=delayed_output):
+            with pytest.raises(RuntimeError, match="upload result is uncertain") as error:
+                conn.export_to_lerobot("robot", output_table="exports")
+        assert str(error.value.__cause__) == "data upload timed out"
+        assert not target.objects
+        assert len(pending) == 1
+        uri, payload = pending.pop()
+        target.objects[uri] = payload  # The timed-out request finishes after cleanup.
+        dataset_id = conn.get_table("robot_datasets").scan().to_arrow()["id"][0].as_py()
+        prefix = "oss://test-bucket/lerobot/" + dataset_id
+        assert prefix in str(error.value)
+        assert len(target.objects) == 1
+        assert not target.exists(prefix + "/meta/info.json")
+        with pytest.raises(FileExistsError):
+            conn.export_to_lerobot("robot", output_table="exports")
+
+        # No requests remain, and the marker is absent: discard this unpublished
+        # prefix before retrying. Never remove a published Dataset this way.
+        target.delete(prefix, recursive=True)
+        assert conn.export_to_lerobot("robot", output_table="exports") == prefix
+        assert target.exists(prefix + "/meta/info.json")
+        assert any(key.startswith(prefix + "/data/") for key in target.objects)
 
 
 def test_export_checks_info_after_lost_upload_response(tmp_path):

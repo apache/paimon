@@ -420,6 +420,9 @@ re-encodes per-Episode MP4s (requires PyAV; depth video and audio are unsupporte
 The exporter writes to `<Object Table>/<dataset_id>/` and rejects an existing
 directory. Run only one exporter per Dataset ID at a time; use a different Object
 Table for another export of the same Dataset.
+Retry only after cleanup is confirmed. If an upload result is uncertain, resolve
+outstanding requests before checking `meta/info.json` and removing an unpublished
+Dataset prefix; otherwise use another Object Table.
 
 ## Capture LeRobot frames directly into Paimon
 
