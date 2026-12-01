@@ -328,6 +328,32 @@ class DataEvolutionMaterializedTopKViewTest extends DataEvolutionMaterializedQue
     }
   }
 
+  test("incrementally refresh an ordered LIMIT with a foldable integer") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1), (2), (3)")
+      val source = table("events")
+      val oldPrefix = deltaFiles(source, source.snapshotManager().latestSnapshot()).head.fileName()
+      val definition = "SELECT id FROM events ORDER BY id LIMIT 1 + 1"
+      checkAnswer(sql(definition), Seq(Row(1), Row(2)))
+      createView(definition)
+      val initial = targetSnapshot
+      checkSourcePositions(initial, Seq("events"))
+      val stable = targetSql("SELECT _ROW_ID FROM pose_mv WHERE id = 1").head()
+
+      insertEvents("(4)")
+      val unchanged = checkQueryRefreshWithoutFile("events", oldPrefix, definition)
+      assert(unchanged.id() == initial.id() + 1)
+      assert(unchanged.nextRowId() == initial.nextRowId())
+
+      insertEvents("(0)")
+      val promoted = checkQueryRefresh("*", definition, Seq("events"))
+      assert(promoted.nextRowId() == unchanged.nextRowId().longValue() + 1)
+      checkAnswer(sql("SELECT id FROM pose_mv"), Seq(Row(0), Row(1)))
+      checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE id = 1"), stable)
+    }
+  }
+
   test("require a top-level global order for materialized LIMIT") {
     withTable("events", "pose_mv") {
       sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")

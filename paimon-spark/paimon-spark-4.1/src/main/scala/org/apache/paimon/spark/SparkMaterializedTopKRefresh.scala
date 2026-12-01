@@ -25,22 +25,27 @@ import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, Limit, LocalLimit, LogicalPlan, Offset, Project, Sort, Window}
 import org.apache.spark.sql.types.IntegerType
 
+import scala.util.Try
+
 /** Bounds the source scan used to refresh a global top-K result. */
 private[spark] object SparkMaterializedTopKRefresh {
 
   def bind(query: LogicalPlan): Option[Prefix] =
     rowNumber(query).orElse {
-      orderedLimit(query).collect {
-        case limit if limit.size > 0 && supportedOrder(limit.sort.order) =>
-          val keys = limit.sort.order.map(sort => outputIndex(query.output, sort.child))
-          new Prefix(query, limit.sort, limit.sort.order, limit.size, keys, -1)
+      orderedLimit(query).filter(limit => supportedOrder(limit.sort.order)).flatMap {
+        limit =>
+          Try(limit.global.limitExpr.eval()).toOption.collect {
+            case size: Int if size > 0 =>
+              val keys = limit.sort.order.map(sort => outputIndex(query.output, sort.child))
+              new Prefix(query, limit.sort, limit.sort.order, size, keys, -1)
+          }
       }
     }
 
   def orderedLimitOperators(query: LogicalPlan): Seq[LogicalPlan] =
     orderedLimit(query).map(limit => Seq(limit.global, limit.local, limit.sort)).getOrElse(Nil)
 
-  private case class OrderedLimit(global: GlobalLimit, local: LocalLimit, sort: Sort, size: Int)
+  private case class OrderedLimit(global: GlobalLimit, local: LocalLimit, sort: Sort)
 
   private def orderedLimit(query: LogicalPlan): Option[OrderedLimit] = {
     def withoutProjects(plan: LogicalPlan): LogicalPlan = plan match {
@@ -48,14 +53,13 @@ private[spark] object SparkMaterializedTopKRefresh {
       case _ => plan
     }
     withoutProjects(query) match {
-      case global @ GlobalLimit(
-            Literal(size: Int, IntegerType),
-            local @ LocalLimit(Literal(localSize: Int, IntegerType), input))
-          if size >= 0 && size == localSize =>
+      case global @ GlobalLimit(size, local @ LocalLimit(localSize, input))
+          if size.foldable && size.dataType == IntegerType && size.semanticEquals(localSize) =>
+        // Spark has already checked that the limit evaluates to a nonnegative integer.
         // The analyzer may add a projection to hide unselected ORDER BY columns.
         withoutProjects(input) match {
           case sort: Sort if sort.global && sort.order.nonEmpty =>
-            Some(OrderedLimit(global, local, sort, size))
+            Some(OrderedLimit(global, local, sort))
           case _ => None
         }
       case _ => None
