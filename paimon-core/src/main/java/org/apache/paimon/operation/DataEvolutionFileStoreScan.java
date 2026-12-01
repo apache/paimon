@@ -226,8 +226,9 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
      *
      * <p>When every file in the group lacks a requested column (e.g. an ADD COLUMN projection over
      * a row-disjoint pre-ALTER group), one file is kept as a row-count representative so the reader
-     * can emit the right number of NULL-filled rows. A group without a normal file, which a delta
-     * scan or a scan by file creation time can see, is then kept whole.
+     * can emit the right number of NULL-filled rows. A group without a normal file, which delta
+     * scans and scans by file creation time can see, is kept whole unless the files holding read or
+     * filter columns cover all of its row ids.
      *
      * <p>If Deletion-Vector is enabled, we always keep the oldest normal file for each group as the
      * anchor file to lookup corresponding Deletion Files. A delta scan attaches no deletion files,
@@ -268,9 +269,6 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
             boolean deletionVectorsEnabled,
             boolean deltaScan,
             Function<ManifestEntry, Set<Integer>> fileFieldIds) {
-        // Delta scans and scans by file creation time can see a group with no normal file. Delta
-        // splits carry no deletion files, so they need no anchor. With deletion vectors, other
-        // scans do, and retrieveAnchorFile throws on such a group.
         boolean hasNormalFile = !group.stream().allMatch(e -> isDedicatedFile(e.file()));
         ManifestEntry anchor =
                 deletionVectorsEnabled && (hasNormalFile || !deltaScan)
@@ -294,29 +292,35 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
                 }
             }
         }
+        // The reader NULL-fills the rows that a read vector column misses in a vector-store-only
+        // group. A group with blob files and no normal file can still fail, drop rows, or put
+        // values on the wrong row ids on read (#10406, #11513).
+        if (!hasNormalFile) {
+            return rowIdCoverage(kept).equals(rowIdCoverage(group)) ? kept : group;
+        }
         if (anchor != null && !kept.contains(anchor)) {
             kept.add(anchor);
         }
-        // Blob and vector-store files may each cover only a sub-range of their group, and the
-        // reader would derive the group's range from them and drop the other rows, so keep the
-        // anchor.
         if (anchor == null
-                && hasNormalFile
                 && !kept.isEmpty()
                 && kept.stream().allMatch(e -> isDedicatedFile(e.file()))) {
             kept.add(retrieveAnchorFile(group, ManifestEntry::file));
         }
-        if (!kept.isEmpty()) {
-            return kept;
-        }
         // Group must contribute at least one file so the reader sees rowCount and can NULL-fill
         // missing columns for the projection's rows. The representative must be a full-range
         // normal file: a blob or vector-store file covers only a sub-range of the group's row
-        // ids, so the split would silently emit fewer rows than the group contains. Without a
-        // normal file, keep the whole group, as a read type without user fields does.
-        return hasNormalFile
+        // ids, so the split would silently emit fewer rows than the group contains.
+        return kept.isEmpty()
                 ? Collections.singletonList(retrieveAnchorFile(group, ManifestEntry::file))
-                : group;
+                : kept;
+    }
+
+    private static List<Range> rowIdCoverage(List<ManifestEntry> entries) {
+        List<Range> ranges = new ArrayList<>(entries.size());
+        for (ManifestEntry entry : entries) {
+            ranges.add(entry.file().nonNullRowIdRange());
+        }
+        return Range.sortAndMergeOverlap(ranges, true);
     }
 
     private static boolean isDedicatedFile(DataFileMeta file) {

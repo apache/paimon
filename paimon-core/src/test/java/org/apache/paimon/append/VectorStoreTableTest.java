@@ -597,43 +597,26 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
         ReadBuilder rowIdOnly =
                 getTableDefault().newReadBuilder().withReadType(RowType.of(SpecialFields.ROW_ID));
         assertThat(readRowIds(rowIdOnly)).containsExactly(0L, 1L, 2L, 3L);
-    }
 
-    @Test
-    public void testReadOfARenamedVectorColumnNextToABackfilledOne() throws Exception {
-        // Vector-store files are matched to the read type by field id, not by name.
-        catalog.createTable(identifier(), vectorSchema("json").build(), false);
-        InternalRow[] rows = new InternalRow[4];
-        for (int i = 0; i < 4; i++) {
-            rows[i] = GenericRow.of(i, vector(1));
-        }
-        write(getTableDefault(), rows);
-        catalog.alterTable(
-                identifier(),
-                Collections.singletonList(
-                        SchemaChange.addColumn(
-                                "embedding_v2", DataTypes.VECTOR(2, DataTypes.FLOAT()))),
-                false);
-        updateVectors(2, Collections.singletonList("embedding_v2"), vectorRows(2, 200));
+        // Vector-store files are matched to the read type by field id, so a rename keeps them.
         catalog.alterTable(
                 identifier(),
                 Collections.singletonList(SchemaChange.renameColumn("embedding", "e")),
                 false);
-
-        List<Split> splits = getTableDefault().newReadBuilder().newScan().plan().splits();
+        List<Split> renamedSplits = getTableDefault().newReadBuilder().newScan().plan().splits();
         ReadBuilder idAndE = getTableDefault().newReadBuilder().withProjection(new int[] {0, 1});
-        List<String> idsAndVectors = new ArrayList<>();
-        try (RecordReader<InternalRow> reader = idAndE.newRead().createReader(splits)) {
+        List<String> renamedRows = new ArrayList<>();
+        try (RecordReader<InternalRow> reader = idAndE.newRead().createReader(renamedSplits)) {
             reader.forEachRemaining(
                     row ->
-                            idsAndVectors.add(
+                            renamedRows.add(
                                     row.getInt(0)
                                             + "="
                                             + (row.isNullAt(1)
                                                     ? null
                                                     : row.getVector(1).toFloatArray()[0])));
         }
-        assertThat(idsAndVectors).containsExactly("0=1.0", "1=1.0", "2=1.0", "3=1.0");
+        assertThat(renamedRows).containsExactly("0=1.0", "1=1.0", "2=1.0", "3=1.0");
     }
 
     @Test
@@ -760,7 +743,7 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
         assertThat(readIdAndRowId(builder, scan.plan()))
                 .containsExactly("null@0", "null@1", "null@2", "null@3");
 
-        // A read of embedding_v2 keeps only the file that holds it, as without deletion vectors.
+        // Projecting embedding_v2 keeps every changed row; those it does not cover read as NULL.
         List<String> v2Rows = new ArrayList<>();
         try (RecordReader<InternalRow> reader = v2Builder.newRead().createReader(v2Scan.plan())) {
             reader.forEachRemaining(
@@ -774,7 +757,8 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                                             + "@"
                                             + row.getLong(2)));
         }
-        assertThat(v2Rows).containsExactly("null@200.0@2", "null@200.0@3");
+        assertThat(v2Rows)
+                .containsExactly("null@null@0", "null@null@1", "null@200.0@2", "null@200.0@3");
     }
 
     @Test

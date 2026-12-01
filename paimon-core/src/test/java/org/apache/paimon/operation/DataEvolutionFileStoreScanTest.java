@@ -474,6 +474,119 @@ public class DataEvolutionFileStoreScanTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testReadTypePruningKeepsRowIdCoverageOfVectorOnlyGroup(
+            boolean deletionVectorsEnabled) {
+        // Deltas of only vector-store files. Pruning may drop files only while the kept ones still
+        // cover the group's row ids. Here e1 rolled into [0, 1] and [2, 3], and e2 covers [1, 2].
+        Schema schema = createSchema("v", "e1", "e2");
+        TableSchema tableSchema = TableSchema.create(0L, schema);
+        schemas.put(0L, tableSchema);
+
+        ManifestEntry e1Head = vectorEntry("data-e1-0.vector.avro", "e1", 5L, 0L, 2L);
+        ManifestEntry e1Tail = vectorEntry("data-e1-2.vector.avro", "e1", 5L, 2L, 2L);
+        ManifestEntry e2 = vectorEntry("data-e2-1.vector.avro", "e2", 6L, 1L, 2L);
+        List<ManifestEntry> group = Arrays.asList(e1Head, e1Tail, e2);
+        Function<ManifestEntry, Set<Integer>> fieldIds =
+                entry -> fileFieldIds(schemas.get(entry.file().schemaId()), entry.file());
+
+        assertThat(
+                        DataEvolutionFileStoreScan.pruneByReadType(
+                                group,
+                                DataTypes.ROW(DataTypes.FIELD(2, "e2", DataTypes.INT())),
+                                Collections.emptySet(),
+                                deletionVectorsEnabled,
+                                true,
+                                fieldIds))
+                .extracting(e -> e.file().fileName())
+                .containsExactlyInAnyOrder(
+                        "data-e1-0.vector.avro", "data-e1-2.vector.avro", "data-e2-1.vector.avro");
+        // The two adjacent e1 files cover the group on their own.
+        assertThat(
+                        DataEvolutionFileStoreScan.pruneByReadType(
+                                group,
+                                DataTypes.ROW(DataTypes.FIELD(1, "e1", DataTypes.STRING())),
+                                Collections.emptySet(),
+                                deletionVectorsEnabled,
+                                true,
+                                fieldIds))
+                .extracting(e -> e.file().fileName())
+                .containsExactlyInAnyOrder("data-e1-0.vector.avro", "data-e1-2.vector.avro");
+
+        // e1 backfilled for [0, 1] and [3, 3] leaves row 2 uncovered, so the group is kept whole.
+        ManifestEntry e1Last = vectorEntry("data-e1-3.vector.avro", "e1", 5L, 3L, 1L);
+        ManifestEntry e2Full = vectorEntry("data-e2-0.vector.avro", "e2", 6L, 0L, 4L);
+        assertThat(
+                        DataEvolutionFileStoreScan.pruneByReadType(
+                                Arrays.asList(e1Head, e1Last, e2Full),
+                                DataTypes.ROW(DataTypes.FIELD(1, "e1", DataTypes.STRING())),
+                                Collections.emptySet(),
+                                deletionVectorsEnabled,
+                                true,
+                                fieldIds))
+                .extracting(e -> e.file().fileName())
+                .containsExactlyInAnyOrder(
+                        "data-e1-0.vector.avro", "data-e1-3.vector.avro", "data-e2-0.vector.avro");
+    }
+
+    @Test
+    public void testReadTypePruningKeepsRowIdCoverageOfBlobOnlyGroup() {
+        // A delta of only blob files: b1 backfilled for [0, 3], b2 for [2, 3]. Keeping only b2
+        // would drop rows 0 and 1, so the whole group is kept.
+        Schema schema = createSchema("v", "b1", "b2");
+        TableSchema tableSchema = TableSchema.create(0L, schema);
+        schemas.put(0L, tableSchema);
+
+        ManifestEntry b1 =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "data-b1-0.blob",
+                        0L,
+                        new String[] {"b1"},
+                        new String[] {"b1"},
+                        null,
+                        5L,
+                        0L,
+                        4L);
+        ManifestEntry b2 =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "data-b2-2.blob",
+                        0L,
+                        new String[] {"b2"},
+                        new String[] {"b2"},
+                        null,
+                        6L,
+                        2L,
+                        2L);
+
+        assertThat(
+                        DataEvolutionFileStoreScan.pruneByReadType(
+                                Arrays.asList(b1, b2),
+                                DataTypes.ROW(DataTypes.FIELD(2, "b2", DataTypes.INT())),
+                                Collections.emptySet(),
+                                false,
+                                true,
+                                entry ->
+                                        fileFieldIds(
+                                                schemas.get(entry.file().schemaId()),
+                                                entry.file())))
+                .extracting(e -> e.file().fileName())
+                .containsExactlyInAnyOrder("data-b1-0.blob", "data-b2-2.blob");
+    }
+
+    private ManifestEntry vectorEntry(
+            String fileName, String column, long maxSequence, long firstRowId, long rowCount) {
+        return createManifestEntryWithDifferentColsAndFileName(
+                fileName,
+                0L,
+                new String[] {column},
+                new String[] {column},
+                null,
+                maxSequence,
+                firstRowId,
+                rowCount);
+    }
+
     @Test
     public void testEvolutionStatsSingleFile() {
         Schema schema = createSchema("f0", "f1");

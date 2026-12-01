@@ -353,8 +353,8 @@ case class MergeIntoPaimonDataEvolutionTable(
       val map = new mutable.HashMap[Long, List[Long]]()
       val files = tableSplits
         .flatMap(_.dataFiles().asScala)
-        // Blob and vector-store files roll on their own size, so a range may hold several of
-        // them, starting at row ids that are not the first row id of any normal file.
+        // Blob and vector-store files roll on their own size or are backfilled for part of a
+        // range, so they may start at row ids that are not the first row id of any normal file.
         .filter(file => isBlobFile(file.fileName()) || isVectorStoreFile(file.fileName()))
         .sortBy(f => f.firstRowId())
 
@@ -1384,8 +1384,8 @@ case class MergeIntoPaimonDataEvolutionTable(
       .filter(col(FIRST_ROW_ID_NAME).isNotNull)
       .distinct()
       .as[Long]
-      // Keep the range start too: the writer looks the range up by it, and the range's blob or
-      // vector-store files may all start at later row ids.
+      // Keep the range start too, so the range's normal files stay in the touched splits when
+      // all its blob or vector-store files start at later row ids.
       .flatMap(f => f :: firstRowIdToBlobFirstRowIds.getOrElse(f, Nil))
       .collect()
   }
