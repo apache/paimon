@@ -23,6 +23,9 @@ import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
+import org.apache.paimon.globalindex.rtree.RTreeIndexFile.Entry;
+import org.apache.paimon.globalindex.rtree.RTreeSpillBuffer.Codec;
+import org.apache.paimon.globalindex.rtree.RTreeSpillBuffer.Cursor;
 
 import org.davidmoten.hilbert.HilbertCurve;
 import org.davidmoten.hilbert.SmallHilbertCurve;
@@ -30,6 +33,8 @@ import org.davidmoten.hilbert.SmallHilbertCurve;
 import javax.annotation.Nullable;
 
 import java.io.Closeable;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
@@ -37,29 +42,89 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
+import java.util.zip.CRC32;
 
+import static org.apache.paimon.globalindex.rtree.RTreeIndexFile.ROW_BLOCK_BUFFER_BYTES;
+import static org.apache.paimon.globalindex.rtree.RTreeSpillSorter.closeAll;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkState;
 
-/** Buffers only one partition's envelopes, then writes a Hilbert-packed immutable tree. */
+/** Sorts each file's envelopes with bounded memory before streaming its packed R-tree pages. */
 public class RTreeGlobalIndexWriter implements GlobalIndexSingleColumnWriter, Closeable {
+
+    private static final int BUILD_BUFFER_ROWS = 65536;
+    private static final Codec<Long> ROW_CODEC =
+            new Codec<Long>() {
+                @Override
+                public void write(DataOutputStream output, Long value) throws IOException {
+                    output.writeLong(value);
+                }
+
+                @Override
+                public Long read(DataInputStream input) throws IOException {
+                    return input.readLong();
+                }
+            };
+    private static final Codec<Entry> ENTRY_CODEC =
+            new Codec<Entry>() {
+                @Override
+                public void write(DataOutputStream output, Entry entry) throws IOException {
+                    output.writeDouble(entry.box.minX());
+                    output.writeDouble(entry.box.minY());
+                    output.writeDouble(entry.box.maxX());
+                    output.writeDouble(entry.box.maxY());
+                    output.writeLong(entry.id);
+                }
+
+                @Override
+                public Entry read(DataInputStream input) throws IOException {
+                    BoundingBox box =
+                            BoundingBox.of(
+                                    input.readDouble(),
+                                    input.readDouble(),
+                                    input.readDouble(),
+                                    input.readDouble());
+                    return new Entry(box, input.readLong());
+                }
+            };
+    private static final Codec<SortedEntry> SORTED_CODEC =
+            new Codec<SortedEntry>() {
+                @Override
+                public void write(DataOutputStream output, SortedEntry entry) throws IOException {
+                    ENTRY_CODEC.write(output, entry.entry);
+                    output.writeLong(entry.hilbert);
+                }
+
+                @Override
+                public SortedEntry read(DataInputStream input) throws IOException {
+                    return new SortedEntry(ENTRY_CODEC.read(input), input.readLong());
+                }
+            };
+    private static final Comparator<SortedEntry> HILBERT_ORDER =
+            Comparator.comparingLong((SortedEntry entry) -> entry.hilbert)
+                    .thenComparingLong(entry -> entry.entry.id);
 
     private final GlobalIndexFileWriter files;
     private final int pageSize;
     private final int partitionRows;
-    private final List<RTreeIndexFile.Entry> entries = new ArrayList<>();
-    private final List<Long> nulls = new ArrayList<>();
-    private final List<Long> nonNulls = new ArrayList<>();
+    private final int bufferRows;
     private final List<ResultEntry> results = new ArrayList<>();
-    private long firstRow = Long.MAX_VALUE;
-    private long lastRow = -1;
-    private boolean unorderedIds;
+    private Partition partition;
     private boolean finished;
 
     RTreeGlobalIndexWriter(GlobalIndexFileWriter files, int pageSize, int partitionRows) {
+        this(files, pageSize, partitionRows, BUILD_BUFFER_ROWS);
+    }
+
+    RTreeGlobalIndexWriter(
+            GlobalIndexFileWriter files, int pageSize, int partitionRows, int bufferRows) {
+        checkArgument(bufferRows > 0, "R-tree build buffer must hold at least one row.");
         this.files = files;
         this.pageSize = pageSize;
         this.partitionRows = partitionRows;
+        this.bufferRows = bufferRows;
+        this.partition = new Partition();
     }
 
     @Override
@@ -69,19 +134,18 @@ public class RTreeGlobalIndexWriter implements GlobalIndexSingleColumnWriter, Cl
                 relativeRowId >= 0 && relativeRowId < Long.MAX_VALUE,
                 "R-tree relative row ID must be non-negative and less than Long.MAX_VALUE.");
         BoundingBox box = key == null ? null : BoundingBox.fromWkb((byte[]) key);
-        if (nulls.size() + nonNulls.size() == partitionRows) {
+        if (partition.rowCount() == partitionRows) {
             flush();
         }
-        unorderedIds |= relativeRowId <= lastRow;
-        firstRow = Math.min(firstRow, relativeRowId);
-        lastRow = Math.max(lastRow, relativeRowId);
-        if (box == null) {
-            nulls.add(relativeRowId);
-        } else {
-            nonNulls.add(relativeRowId);
-            if (!box.isEmpty()) {
-                entries.add(new RTreeIndexFile.Entry(box, relativeRowId));
+        try {
+            partition.add(box, relativeRowId);
+        } catch (IOException e) {
+            try {
+                close();
+            } catch (UncheckedIOException closeFailure) {
+                e.addSuppressed(closeFailure);
             }
+            throw new UncheckedIOException("Failed to buffer R-tree build records.", e);
         }
     }
 
@@ -94,123 +158,129 @@ public class RTreeGlobalIndexWriter implements GlobalIndexSingleColumnWriter, Cl
     }
 
     private void flush() {
-        if (nulls.isEmpty() && nonNulls.isEmpty()) {
+        if (partition.rowCount() == 0) {
             return;
         }
-        if (unorderedIds) {
-            verifyUniqueIds();
-        }
-        BoundingBox bounds = BoundingBox.empty();
-        for (RTreeIndexFile.Entry entry : entries) {
-            bounds = bounds.union(entry.box);
-        }
-        final BoundingBox totalBounds = bounds;
-        final SmallHilbertCurve curve = HilbertCurve.small().bits(16).dimensions(2);
-        // Compute keys once; comparisons should not recompute a Hilbert value.
-        List<SortedEntry> sorted = new ArrayList<>(entries.size());
-        for (RTreeIndexFile.Entry entry : entries) {
-            BoundingBox box = entry.box;
-            long x =
-                    normalize(
-                            box.minX() / 2 + box.maxX() / 2,
-                            totalBounds.minX(),
-                            totalBounds.maxX());
-            long y =
-                    normalize(
-                            box.minY() / 2 + box.maxY() / 2,
-                            totalBounds.minY(),
-                            totalBounds.maxY());
-            sorted.add(new SortedEntry(entry, curve.index(x, y)));
-        }
-        sorted.sort(
-                Comparator.comparingLong((SortedEntry e) -> e.hilbert)
-                        .thenComparingLong(e -> e.entry.id));
-        entries.clear();
-        for (SortedEntry entry : sorted) {
-            entries.add(entry.entry);
-        }
-
-        RTreeIndexFile.Metadata meta =
-                new RTreeIndexFile.Metadata(
-                        pageSize,
-                        entries.size(),
-                        nulls.size(),
-                        nonNulls.size(),
-                        firstRow,
-                        lastRow,
-                        bounds);
-        String filePath = files.newFilePath("rtree");
-        try (PositionOutputStream output = files.newOutputStream(filePath)) {
-            output.write(meta.bytes);
-            List<RTreeIndexFile.Entry> level = entries;
-            int depth = 0;
-            int pageId = 0;
-            while (!level.isEmpty()) {
-                List<RTreeIndexFile.Entry> parents = new ArrayList<>();
-                for (int start = 0; start < level.size(); start += pageSize) {
-                    int count = Math.min(pageSize, level.size() - start);
-                    byte[] bytes = new byte[RTreeIndexFile.pageBytes(pageSize)];
-                    ByteBuffer page = ByteBuffer.wrap(bytes);
-                    page.putInt(count).putInt(depth);
-                    BoundingBox pageBounds = BoundingBox.empty();
-                    for (int i = start; i < start + count; i++) {
-                        RTreeIndexFile.Entry entry = level.get(i);
-                        RTreeIndexFile.putBox(page, entry.box);
-                        page.putLong(entry.id);
-                        pageBounds = pageBounds.union(entry.box);
-                    }
-                    RTreeIndexFile.checksum(bytes);
-                    output.write(bytes);
-                    parents.add(new RTreeIndexFile.Entry(pageBounds, pageId++));
+        try (Partition current = partition;
+                RTreeSpillSorter<SortedEntry> sorter =
+                        new RTreeSpillSorter<>(bufferRows, SORTED_CODEC, HILBERT_ORDER)) {
+            current.verifyUniqueIds();
+            RTreeIndexFile.Metadata meta = current.metadata();
+            prepareSort(current, sorter);
+            String filePath = files.newFilePath("rtree");
+            try (Cursor<SortedEntry> sorted = sorter.open();
+                    PositionOutputStream output = files.newOutputStream(filePath)) {
+                output.write(meta.bytes);
+                if (meta.items > 0) {
+                    writeLevels(
+                            output, () -> Objects.requireNonNull(sorted.next()).entry, meta.items);
                 }
-                if (parents.size() == 1) {
-                    break;
-                }
-                level = parents;
-                depth++;
+                writeRowBlock(output, current.nulls);
+                writeRowBlock(output, current.nonNulls);
             }
-            writeRowBlock(output, nulls);
-            writeRowBlock(output, nonNulls);
+            results.add(new ResultEntry(filePath, meta.rowCount(), meta.bytes));
         } catch (IOException e) {
             finished = true;
             throw new UncheckedIOException("Failed to write R-tree index.", e);
+        } catch (RuntimeException e) {
+            finished = true;
+            throw e;
         }
-        results.add(new ResultEntry(filePath, meta.rowCount(), meta.bytes));
-        entries.clear();
-        nulls.clear();
-        nonNulls.clear();
-        firstRow = Long.MAX_VALUE;
-        lastRow = -1;
-        unorderedIds = false;
+        partition = new Partition();
     }
 
-    private void verifyUniqueIds() {
-        long[] ids = new long[nulls.size() + nonNulls.size()];
-        int pos = 0;
-        for (long id : nulls) {
-            ids[pos++] = id;
+    private void prepareSort(Partition data, RTreeSpillSorter<SortedEntry> sorter)
+            throws IOException {
+        if (data.entries.size() == 0) {
+            return;
         }
-        for (long id : nonNulls) {
-            ids[pos++] = id;
-        }
-        Arrays.sort(ids);
-        for (int i = 1; i < ids.length; i++) {
-            if (ids[i - 1] == ids[i]) {
-                finished = true;
-                throw new IllegalArgumentException("Duplicate R-tree source row ID.");
+        SmallHilbertCurve curve = HilbertCurve.small().bits(16).dimensions(2);
+        try (Cursor<Entry> input = data.entries.open()) {
+            for (Entry entry = input.next(); entry != null; entry = input.next()) {
+                BoundingBox box = entry.box;
+                long x =
+                        normalize(
+                                box.minX() / 2 + box.maxX() / 2,
+                                data.bounds.minX(),
+                                data.bounds.maxX());
+                long y =
+                        normalize(
+                                box.minY() / 2 + box.maxY() / 2,
+                                data.bounds.minY(),
+                                data.bounds.maxY());
+                sorter.add(new SortedEntry(entry, curve.index(x, y)));
             }
         }
+        data.entries.close();
     }
 
-    private static void writeRowBlock(PositionOutputStream output, List<Long> ids)
+    private void writeLevels(PositionOutputStream output, Cursor<Entry> leaves, int items)
             throws IOException {
-        byte[] block = new byte[ids.size() * Long.BYTES + Integer.BYTES];
-        ByteBuffer buffer = ByteBuffer.wrap(block);
-        for (long id : ids) {
-            buffer.putLong(id);
+        RTreeSpillBuffer<Entry> parents = new RTreeSpillBuffer<>(bufferRows, ENTRY_CODEC);
+        try {
+            long nextPage = writeLevel(output, leaves, items, 0, 0, parents);
+            int depth = 1;
+            while (parents.size() > 1) {
+                RTreeSpillBuffer<Entry> level = parents;
+                parents = new RTreeSpillBuffer<>(bufferRows, ENTRY_CODEC);
+                try (RTreeSpillBuffer<Entry> previous = level;
+                        Cursor<Entry> input = previous.open()) {
+                    nextPage =
+                            writeLevel(output, input, previous.size(), depth++, nextPage, parents);
+                }
+            }
+        } finally {
+            parents.close();
         }
-        RTreeIndexFile.checksum(block);
-        output.write(block);
+    }
+
+    private long writeLevel(
+            PositionOutputStream output,
+            Cursor<Entry> entries,
+            int items,
+            int depth,
+            long pageId,
+            RTreeSpillBuffer<Entry> parents)
+            throws IOException {
+        for (int remaining = items; remaining > 0; ) {
+            int count = Math.min(pageSize, remaining);
+            byte[] bytes = new byte[RTreeIndexFile.pageBytes(pageSize)];
+            ByteBuffer page = ByteBuffer.wrap(bytes);
+            page.putInt(count).putInt(depth);
+            BoundingBox bounds = BoundingBox.empty();
+            for (int i = 0; i < count; i++) {
+                Entry entry = Objects.requireNonNull(entries.next());
+                RTreeIndexFile.putBox(page, entry.box);
+                page.putLong(entry.id);
+                bounds = bounds.union(entry.box);
+            }
+            RTreeIndexFile.checksum(bytes);
+            output.write(bytes);
+            parents.add(new Entry(bounds, pageId++));
+            remaining -= count;
+        }
+        return pageId;
+    }
+
+    private static void writeRowBlock(PositionOutputStream output, RTreeSpillBuffer<Long> ids)
+            throws IOException {
+        CRC32 crc = new CRC32();
+        ByteBuffer buffer =
+                ByteBuffer.allocate(
+                        Math.min(ROW_BLOCK_BUFFER_BYTES, Math.max(1, ids.size()) * Long.BYTES));
+        try (Cursor<Long> input = ids.open()) {
+            for (Long id = input.next(); id != null; id = input.next()) {
+                buffer.putLong(id);
+                if (!buffer.hasRemaining()) {
+                    crc.update(buffer.array());
+                    output.write(buffer.array());
+                    buffer.clear();
+                }
+            }
+        }
+        crc.update(buffer.array(), 0, buffer.position());
+        output.write(buffer.array(), 0, buffer.position());
+        output.write(ByteBuffer.allocate(Integer.BYTES).putInt((int) crc.getValue()).array());
     }
 
     private static long normalize(double center, double min, double max) {
@@ -225,9 +295,81 @@ public class RTreeGlobalIndexWriter implements GlobalIndexSingleColumnWriter, Cl
     @Override
     public void close() {
         finished = true;
-        entries.clear();
-        nulls.clear();
-        nonNulls.clear();
+        try {
+            partition.close();
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to clean up R-tree build records.", e);
+        }
+    }
+
+    private final class Partition implements Closeable {
+        private final RTreeSpillBuffer<Entry> entries =
+                new RTreeSpillBuffer<>(bufferRows, ENTRY_CODEC);
+        private final RTreeSpillBuffer<Long> nulls = new RTreeSpillBuffer<>(bufferRows, ROW_CODEC);
+        private final RTreeSpillBuffer<Long> nonNulls =
+                new RTreeSpillBuffer<>(bufferRows, ROW_CODEC);
+        private BoundingBox bounds = BoundingBox.empty();
+        private long firstRow = Long.MAX_VALUE;
+        private long lastRow = -1;
+        private boolean unorderedIds;
+
+        private int rowCount() {
+            return nulls.size() + nonNulls.size();
+        }
+
+        private void add(@Nullable BoundingBox box, long rowId) throws IOException {
+            unorderedIds |= rowId <= lastRow;
+            firstRow = Math.min(firstRow, rowId);
+            lastRow = Math.max(lastRow, rowId);
+            if (box == null) {
+                nulls.add(rowId);
+            } else {
+                nonNulls.add(rowId);
+                if (!box.isEmpty()) {
+                    bounds = bounds.union(box);
+                    entries.add(new Entry(box, rowId));
+                }
+            }
+        }
+
+        private RTreeIndexFile.Metadata metadata() {
+            return new RTreeIndexFile.Metadata(
+                    pageSize,
+                    entries.size(),
+                    nulls.size(),
+                    nonNulls.size(),
+                    firstRow,
+                    lastRow,
+                    bounds);
+        }
+
+        private void verifyUniqueIds() throws IOException {
+            if (!unorderedIds) {
+                return;
+            }
+            try (RTreeSpillSorter<Long> sorter =
+                    new RTreeSpillSorter<>(bufferRows, ROW_CODEC, Long::compare)) {
+                for (RTreeSpillBuffer<Long> ids : Arrays.asList(nulls, nonNulls)) {
+                    try (Cursor<Long> input = ids.open()) {
+                        for (Long id = input.next(); id != null; id = input.next()) {
+                            sorter.add(id);
+                        }
+                    }
+                }
+                try (Cursor<Long> sorted = sorter.open()) {
+                    long previous = -1;
+                    for (Long id = sorted.next(); id != null; id = sorted.next()) {
+                        checkArgument(id != previous, "Duplicate R-tree source row ID.");
+                        previous = id;
+                    }
+                }
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            closeAll(Arrays.asList(entries, nulls, nonNulls));
+        }
     }
 
     private static final class SortedEntry {

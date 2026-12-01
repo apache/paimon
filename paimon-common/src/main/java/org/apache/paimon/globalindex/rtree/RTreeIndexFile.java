@@ -38,7 +38,8 @@ final class RTreeIndexFile {
     static final int MAGIC = 0x50525431;
     static final int VERSION = 1;
     static final int HEADER_SIZE = 80;
-    static final int MAX_PARTITION_ROWS = 1048576;
+    static final int MAX_PARTITION_ROWS = 10_000_000;
+    static final int ROW_BLOCK_BUFFER_BYTES = 64 * 1024;
 
     private RTreeIndexFile() {}
 
@@ -59,7 +60,7 @@ final class RTreeIndexFile {
     }
 
     private static int[] levelStarts(int items, int pageSize) {
-        int[] starts = new int[Integer.SIZE]; // The row ceiling bounds the depth to 20 levels.
+        int[] starts = new int[Integer.SIZE];
         int levels = 0;
         int start = 0;
         while (items > 0) {

@@ -55,7 +55,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.CRC32;
 
+import static org.apache.paimon.globalindex.rtree.RTreeIndexFile.ROW_BLOCK_BUFFER_BYTES;
 import static org.apache.paimon.utils.FutureUtils.completedExceptionally;
 
 /** Demand-loaded R-tree reader using a shared byte-bounded cache and bounded page batches. */
@@ -346,11 +348,42 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
         if (!nulls) {
             offset += (long) meta.nulls * Long.BYTES + Integer.BYTES;
         }
-        byte[] bytes = access.read(offset, count * Long.BYTES + Integer.BYTES);
-        RTreeIndexFile.verify(bytes);
-        ByteBuffer buffer = ByteBuffer.wrap(bytes);
         RoaringNavigableMap64 seen = new RoaringNavigableMap64();
-        for (int i = 0; i < count; i++) {
+        int length = count * Long.BYTES;
+        if (length + Integer.BYTES <= ROW_BLOCK_BUFFER_BYTES) {
+            byte[] bytes = access.read(offset, length + Integer.BYTES);
+            RTreeIndexFile.verify(bytes);
+            readRowIds(ByteBuffer.wrap(bytes, 0, length), meta, seen);
+        } else {
+            readLargeRowBlock(access.readFrom(offset), count, meta, seen);
+        }
+        result.or(seen);
+    }
+
+    private void readLargeRowBlock(
+            DataInputStream input,
+            int count,
+            RTreeIndexFile.Metadata meta,
+            RoaringNavigableMap64 seen)
+            throws IOException {
+        byte[] bytes = new byte[ROW_BLOCK_BUFFER_BYTES];
+        CRC32 crc = new CRC32();
+        for (int remaining = count; remaining > 0; ) {
+            int length = Math.min(bytes.length, remaining * Long.BYTES);
+            input.readFully(bytes, 0, length);
+            crc.update(bytes, 0, length);
+            readRowIds(ByteBuffer.wrap(bytes, 0, length), meta, seen);
+            remaining -= length / Long.BYTES;
+        }
+        if (input.readInt() != (int) crc.getValue()) {
+            throw new IOException("R-tree checksum mismatch.");
+        }
+    }
+
+    private void readRowIds(
+            ByteBuffer buffer, RTreeIndexFile.Metadata meta, RoaringNavigableMap64 seen)
+            throws IOException {
+        while (buffer.hasRemaining()) {
             long id = buffer.getLong();
             validateRow(id, meta);
             if (seen.contains(id)) {
@@ -358,7 +391,6 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
             }
             seen.add(id);
         }
-        result.or(seen);
     }
 
     private void validateRow(long id, RTreeIndexFile.Metadata meta) throws IOException {
@@ -386,11 +418,15 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
             }
         }
 
-        private byte[] read(long offset, int length) throws IOException {
+        private DataInputStream readFrom(long offset) throws IOException {
             open();
             input.seek(offset);
+            return new DataInputStream(input);
+        }
+
+        private byte[] read(long offset, int length) throws IOException {
             byte[] bytes = new byte[length];
-            new DataInputStream(input).readFully(bytes);
+            readFrom(offset).readFully(bytes);
             return bytes;
         }
 

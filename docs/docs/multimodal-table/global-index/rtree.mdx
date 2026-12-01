@@ -29,8 +29,10 @@ The Java R-tree implementation indexes one `GEOMETRY` column in a
 and `bucket=-1`. Geometry values use 2D OGC WKB; data files use Parquet.
 
 Each source row contributes its XY bounding box and relative row ID. The writer
-sorts envelopes by a 16-bit-per-axis Hilbert key and packs them into an immutable
-tree. Source rows are divided into independent files to bound build memory.
+computes the file's overall bounding box, sorts envelopes by a 16-bit-per-axis
+Hilbert key, then streams the sorted records into an immutable tree. Large builds
+spill temporary records and sorted runs to local disk, with a bounded fan-in for
+merging runs. Each output file has one root.
 Readers prune non-intersecting subtrees and load checksummed pages on demand.
 A byte-bounded page cache is shared by all readers created by the same indexer.
 Reads merge adjacent pages; streams supporting positioned reads also fetch
@@ -150,11 +152,15 @@ Global settings use the `rtree-index.` prefix. Field overrides in
 | Option | Default | Description |
 | --- | --- | --- |
 | `rtree-index.page-size` | `256` | Entries per page, from 2 to 4096. |
-| `rtree-index.partition-row-count` | `65536` | Maximum source rows buffered per file, including null and empty geometries; from 1 to 1048576. |
+| `rtree-index.partition-row-count` | `65536` | Maximum source rows per file, including null and empty geometries, from 1 to 10000000. Large builds spill sorting records to local disk. |
 | `rtree-index.read-cache-size` | `8 MiB` | Maximum cached page bytes across all readers from one indexer. Zero disables caching. Cache keys and other Java object overhead are additional. |
 | `rtree-index.read-batch-size` | `1 MiB` | Maximum page bytes per read batch, from 4 KiB to 16 MiB; at least one page is read. Temporary merge buffers can add another batch of bytes. |
 | `rtree-index.read-file-concurrency` | `4` | Maximum physical index files traversed concurrently across all shards sharing an indexer, including null predicates. A value of 1 serializes file reads within that indexer. |
 | `rtree-index.read-cache-pages` | unset | Legacy shared cache budget in pages of the configured page size. Used only if explicitly set and `read-cache-size` is absent. |
+
+For a larger tree, set `global-index.row-count-per-shard` and
+`rtree-index.partition-row-count` to the same higher value. The first option
+controls the build tasks and the second controls file rolling within each task.
 
 Readers sharing one indexer queue excess file traversals before submitting work to the
 global-index executor. The executor can further limit effective concurrency. Each active
@@ -205,8 +211,8 @@ After the pages, V1 stores the following two blocks in order.
 
 Each empty block stores a four-byte zero CRC. All checksums use CRC-32/IEEE.
 For `P` pages and `R` source rows the exact length is
-`88 + P * (12 + 40 * B) + 8 * R` bytes. Each file contains 1 through 1,048,576
-source rows. With zero source rows the writer produces no file. Page capacity
+`88 + P * (12 + 40 * B) + 8 * R` bytes. Each file supports up to 10,000,000 source
+rows. With zero source rows the writer produces no file. Page capacity
 ranges from 2 through 4096. Each level contains the minimum number of pages
 needed at that capacity. Explicit child IDs identify the pages to visit.
 

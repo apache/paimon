@@ -36,7 +36,7 @@ public class RTreeIndexOptions {
                     .intType()
                     .defaultValue(65536)
                     .withDescription(
-                            "Maximum source rows buffered per R-tree file, from 1 to 1048576.");
+                            "Maximum source rows per R-tree file, from 1 to 10000000. Large builds spill to local disk.");
 
     public static final ConfigOption<Integer> READ_CACHE_PAGES =
             ConfigOptions.key("rtree-index.read-cache-pages")

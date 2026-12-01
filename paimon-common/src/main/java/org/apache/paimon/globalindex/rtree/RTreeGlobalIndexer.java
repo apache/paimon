@@ -57,8 +57,9 @@ public class RTreeGlobalIndexer implements GlobalIndexer {
         int cachePages = options.get(RTreeIndexOptions.READ_CACHE_PAGES);
         checkArgument(pageSize >= 2 && pageSize <= 4096, "R-tree page size must be in [2, 4096].");
         checkArgument(
-                partitionRows >= 1 && partitionRows <= 1048576,
-                "R-tree partition row count must be in [1, 1048576].");
+                partitionRows >= 1 && partitionRows <= RTreeIndexFile.MAX_PARTITION_ROWS,
+                "R-tree partition row count must be in [1, %s].",
+                RTreeIndexFile.MAX_PARTITION_ROWS);
         checkArgument(cachePages >= 0, "R-tree cache page count must be non-negative.");
         long cacheBytes = options.get(RTreeIndexOptions.READ_CACHE_SIZE).getBytes();
         if (!options.contains(RTreeIndexOptions.READ_CACHE_SIZE)

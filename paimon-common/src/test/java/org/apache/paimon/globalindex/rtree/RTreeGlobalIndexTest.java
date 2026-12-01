@@ -1018,11 +1018,13 @@ class RTreeGlobalIndexTest {
         }
     }
 
-    @Test
-    void testUnorderedSourceIds() throws Exception {
+    @ParameterizedTest
+    @ValueSource(ints = {1, 65536})
+    void testUnorderedSourceIds(int bufferRows) throws Exception {
         RTreeGlobalIndexer indexer = indexer(2, 10, 0);
         for (long last : new long[] {3, 5}) {
-            try (RTreeGlobalIndexWriter writer = indexer.createWriter(output)) {
+            try (RTreeGlobalIndexWriter writer =
+                    new RTreeGlobalIndexWriter(output, 2, 10, bufferRows)) {
                 writer.write(null, 5);
                 writer.write(point(0, 0), last);
                 if (last == 5) {
@@ -1069,13 +1071,14 @@ class RTreeGlobalIndexTest {
             assertRows(reader.visitBBoxIntersects(ref, 0, 0, 1, 1), Collections.emptyList());
             assertRows(reader.visitIsNotNull(ref), Collections.singletonList(0L));
         }
-        for (int count : new int[] {1 << 20, (1 << 20) + 1}) {
+        int maxRows = RTreeIndexFile.MAX_PARTITION_ROWS;
+        for (int count : new int[] {maxRows, maxRows + 1}) {
             byte[] header = file.metadata().clone();
             ByteBuffer.wrap(header).putInt(24, count).putLong(36, count - 1);
             RTreeIndexFile.checksum(header);
             GlobalIndexIOMeta manifest =
                     new GlobalIndexIOMeta(file.filePath(), 88L + 8L * count, count, header);
-            if (count == 1 << 20) {
+            if (count == maxRows) {
                 assertThat(RTreeIndexFile.Metadata.read(manifest, count).rowCount())
                         .isEqualTo(count);
             } else {
@@ -1097,14 +1100,16 @@ class RTreeGlobalIndexTest {
                 .decode(Resources.toByteArray(Resources.getResource("rtree/" + name + ".b64")));
     }
 
-    @Test
-    void testMixedInteropFixtures() throws Exception {
+    @ParameterizedTest
+    @ValueSource(ints = {1, 65536})
+    void testMixedInteropFixtures(int bufferRows) throws Exception {
         RTreeGlobalIndexer indexer = indexer(3, 64, 0);
         List<Long> spatial = new ArrayList<>();
         List<Long> nulls = new ArrayList<>();
         List<Long> nonNulls = new ArrayList<>();
         byte[] golden = fixture("mixed-v1");
-        try (RTreeGlobalIndexWriter writer = indexer.createWriter(output)) {
+        try (RTreeGlobalIndexWriter writer =
+                new RTreeGlobalIndexWriter(output, 3, 64, bufferRows)) {
             for (int i = 0; i < 64; i++) {
                 long id = (1L << 33) + i * 13;
                 if (i % 7 == 0) {
@@ -1133,6 +1138,46 @@ class RTreeGlobalIndexTest {
             assertRows(reader.visitBBoxIntersects(ref, -4, -6, 4, 6), spatial);
             assertRows(reader.visitIsNull(ref), nulls);
             assertRows(reader.visitIsNotNull(ref), nonNulls);
+        }
+    }
+
+    @Test
+    void testLargePartitionReadsStreamedRowBlocks() throws Exception {
+        int rowCount = 1_100_000;
+        RTreeGlobalIndexer indexer = indexer(256, RTreeIndexFile.MAX_PARTITION_ROWS, 0);
+        List<GlobalIndexIOMeta> files;
+        try (RTreeGlobalIndexWriter writer = indexer.createWriter(output)) {
+            writer.write(point(1, 1), 0);
+            for (int row = 1; row < rowCount - 1; row++) {
+                writer.write(null, row);
+            }
+            writer.write(point(2, 2), rowCount - 1);
+            files = metas(writer.finish());
+        }
+        assertThat(files).hasSize(1);
+        GlobalIndexIOMeta file = files.get(0);
+        RTreeIndexFile.Metadata meta = RTreeIndexFile.Metadata.read(file, rowCount);
+        assertThat(meta.rowCount()).isEqualTo(rowCount);
+        try (GlobalIndexReader reader = reader(indexer, files, rowCount)) {
+            assertRows(
+                    reader.visitBBoxIntersects(ref, 2, 2, 2, 2),
+                    Collections.singletonList((long) rowCount - 1));
+            assertThat(reader.visitIsNull(ref).join().get().results().getLongCardinality())
+                    .isEqualTo(rowCount - 2L);
+            assertRows(reader.visitIsNotNull(ref), Arrays.asList(0L, (long) rowCount - 1));
+        }
+        try (RandomAccessFile stream =
+                new RandomAccessFile(
+                        java.nio.file.Paths.get(file.filePath().toUri()).toFile(), "rw")) {
+            long checksumOffset = meta.rowsOffset() + (long) meta.nulls * Long.BYTES;
+            stream.seek(checksumOffset);
+            int checksum = stream.readInt();
+            stream.seek(checksumOffset);
+            stream.writeInt(checksum ^ 1);
+        }
+        try (GlobalIndexReader reader = reader(indexer, files, rowCount)) {
+            assertThatThrownBy(() -> reader.visitIsNull(ref).join())
+                    .hasRootCauseMessage("R-tree checksum mismatch.");
         }
     }
 
