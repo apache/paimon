@@ -20,8 +20,10 @@ import io
 import logging
 import math
 import numbers
+import struct
 from array import array
 from bisect import bisect_left
+from fractions import Fraction
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -495,7 +497,7 @@ def _video_frame_descriptors(
         ]
         return cache.descriptors(
             uri, from_timestamp, to_timestamp,
-            [sample_timestamps[ordinal] for ordinal in ordinals])
+            [sample_timestamps[ordinal] for ordinal in ordinals], source_length=length)
     return [
         VideoFrameDescriptor(
             uri,
@@ -537,13 +539,27 @@ def _video_sample_timestamps(dataset, uri):
             input_stream = factory.create(uri).new_input_stream(uri)
             source = input_stream
         try:
-            with av.open(source) as container:
-                stream = container.streams.video[0]
-                values = [
-                    float(packet.pts * (packet.time_base or stream.time_base))
-                    for packet in container.demux(stream)
-                    if packet.pts is not None and not packet.is_discard
-                ]
+            values = None
+            seekable = getattr(input_stream, "seekable", None)
+            if callable(seekable) and seekable():
+                from pypaimon.multimodal.mp4 import _timeline
+                try:
+                    length = input_stream.seek(0, io.SEEK_END)
+                    pts, _, scale, _ = _timeline(input_stream, length)
+                    values = [float(Fraction(int(value), scale)) for value in pts]
+                except (ValueError, io.UnsupportedOperation, EOFError, OverflowError, IndexError, struct.error):
+                    # Fragmented MP4s and unsupported edit lists still use the
+                    # packet scan, with larger reads to amortize remote requests.
+                    input_stream.seek(0)
+            if values is None:
+                options = {"buffer_size": 1024 * 1024} if input_stream is not None else {}
+                with av.open(source, **options) as container:
+                    stream = container.streams.video[0]
+                    values = [
+                        float(packet.pts * (packet.time_base or stream.time_base))
+                        for packet in container.demux(stream)
+                        if packet.pts is not None and not packet.is_discard
+                    ]
         finally:
             if input_stream is not None:
                 input_stream.close()

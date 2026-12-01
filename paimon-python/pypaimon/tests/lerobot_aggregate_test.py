@@ -69,10 +69,36 @@ def test_metadata_writer_fallback_covers_import_and_append(setup):
     with patch.object(aggregate, "_metadata_write_tables",
                       wraps=_metadata_write_tables) as select_writers:
         conn.load_from_lerobot("metadata_writers", sources[0])
-        conn.append_to_lerobot("metadata_writers", sources[1])
+        conn.load_from_lerobot("metadata_writers", sources[1], if_exists="append")
 
     assert select_writers.call_count == 2
     assert rows(conn, "metadata_writers_frames").num_rows == 10
+
+
+def test_if_exists_append_creates_and_extends_one_group(setup):
+    conn, sources = setup
+    options = {"target-file-size": "256 mb"}
+    conn.load_from_lerobot("robot", sources[0], if_exists="append", options=options)
+    with pytest.raises(ValueError, match="already exists"):
+        conn.load_from_lerobot("robot", sources[1])
+    with pytest.raises(ValueError, match="cannot change table options"):
+        conn.load_from_lerobot("robot", sources[1], if_exists="append", options={"target-file-size": "64 mb"})
+    conn.load_from_lerobot("robot", sources[1], if_exists="append", options=options)
+
+    assert set(conn.catalog.list_tables("default")) == {"robot_frames", "robot_episodes", "robot_datasets"}
+    assert rows(conn, "robot_frames").num_rows == 10
+    assert_dataset_uuids(conn, "robot", 2)
+
+
+@pytest.mark.parametrize("component", ["frames", "episodes"])
+def test_if_exists_append_rejects_partial_group(setup, component):
+    conn, sources = setup
+    conn.load_from_lerobot("robot", sources[0])
+    conn.drop_table("robot_" + component)
+    remaining = set(conn.catalog.list_tables("default"))
+    with pytest.raises(ValueError, match="incomplete|missing component tables"):
+        conn.load_from_lerobot("robot", sources[1], if_exists="append")
+    assert set(conn.catalog.list_tables("default")) == remaining
 
 
 def variant_value(value):
@@ -261,7 +287,7 @@ def test_import_preserves_timestamp_dtype(tmp_path, timestamp_dtype, mode, video
     conn.load_from_lerobot(
         "robot", sources if mode == "merge" else sources[0], batch_size=2)
     if mode == "append":
-        conn.append_to_lerobot("robot", sources[1], batch_size=2)
+        conn.load_from_lerobot("robot", sources[1], if_exists="append", batch_size=2)
 
     actual = frame_rows(conn, "robot_frames")
     assert actual.schema.field("timestamp").type == pa.from_numpy_dtype(timestamp_dtype)
@@ -310,7 +336,7 @@ def test_conflicting_timestamp_types_rejected(tmp_path, first_dtype, second_dtyp
         conn.load_from_lerobot("robot", sources[0])
     with pytest.raises(ValueError, match="timestamp"):
         if append:
-            conn.append_to_lerobot("robot", sources[1])
+            conn.load_from_lerobot("robot", sources[1], if_exists="append")
         else:
             conn.load_from_lerobot("robot", sources)
     if append:
@@ -347,7 +373,7 @@ def test_episode_task_annotations_are_preserved(tmp_path, import_parallelism, mo
     conn.load_from_lerobot("robot", sources if mode == "merge" else sources[0],
                            batch_size=1, parallelism=import_parallelism)
     if mode == "append":
-        conn.append_to_lerobot("robot", sources[1], batch_size=1, parallelism=import_parallelism)
+        conn.load_from_lerobot("robot", sources[1], if_exists="append", batch_size=1, parallelism=import_parallelism)
     assert episode_rows(conn, "robot_episodes")["tasks"].to_pylist() == expected
     assert frame_rows(conn, "robot_frames")["task_index"].to_pylist() == [0, 0, 1, 1, 1] * len(sources)
 
@@ -433,7 +459,7 @@ def test_single_source_preserves_feature_quantiles(setup):
 def test_append_source_preserves_existing_indices_and_tags(setup, import_parallelism):
     conn, sources = setup
     conn.load_from_lerobot("robot", [sources[0]], tag_name="before")
-    conn.append_to_lerobot("robot", sources[1], dataset_name="second",
+    conn.load_from_lerobot("robot", sources[1], if_exists="append", dataset_name="second",
                            tag_name="after", batch_size=2,
                            parallelism=import_parallelism)
 
@@ -448,7 +474,7 @@ def test_append_source_preserves_existing_indices_and_tags(setup, import_paralle
     datasets = assert_dataset_uuids(conn, "robot", 2)
     assert datasets["name"].to_pylist() == [None, "second"]
     with pytest.raises(ValueError, match="already exists"):
-        conn.append_to_lerobot("robot", sources[1], tag_name="before")
+        conn.load_from_lerobot("robot", sources[1], if_exists="append", tag_name="before")
     assert rows(conn, "robot_datasets").num_rows == 2
 
     pytest.importorskip("datasets")
@@ -475,7 +501,7 @@ def test_append_rejects_incompatible_source_without_writing(setup):
     info_path.write_text(json.dumps(info))
 
     with pytest.raises(ValueError, match="info.robot_type"):
-        conn.append_to_lerobot("robot", sources[1])
+        conn.load_from_lerobot("robot", sources[1], if_exists="append")
     assert rows(conn, "robot_frames").num_rows == 5
     assert rows(conn, "robot_episodes").num_rows == 2
     assert rows(conn, "robot_datasets").num_rows == 1
@@ -494,7 +520,7 @@ def test_append_rejects_episode_group_plain_column_collision(setup, group_first)
     before = episode_rows(conn, "robot_episodes")["camera_intrinsics"].to_pylist()
 
     with pytest.raises(ValueError, match="VARIANT groups conflict with plain columns"):
-        conn.append_to_lerobot("robot", sources[1])
+        conn.load_from_lerobot("robot", sources[1], if_exists="append")
 
     assert episode_rows(conn, "robot_episodes")["camera_intrinsics"].to_pylist() == before
     assert rows(conn, "robot_frames").num_rows == 5
@@ -509,7 +535,7 @@ def test_append_preserves_episode_group_kind(setup):
         pq.write_table(pq.read_table(path).append_column(
             "camera_intrinsics/head_left", values), path)
     conn.load_from_lerobot("robot", [sources[0]])
-    conn.append_to_lerobot("robot", sources[1])
+    conn.load_from_lerobot("robot", sources[1], if_exists="append")
     actual = episode_rows(conn, "robot_episodes")["camera_intrinsics"].to_pylist()
     assert [variant_value(value) for value in actual] == [
         {"head_left": [0.]}, {"head_left": [1.]},
@@ -520,7 +546,7 @@ def test_append_preserves_episode_group_kind(setup):
 def test_append_preserves_source_episode_stats(setup):
     conn, sources = setup
     conn.load_from_lerobot("robot", [sources[0]])
-    conn.append_to_lerobot("robot", sources[1])
+    conn.load_from_lerobot("robot", sources[1], if_exists="append")
 
     episodes = episode_rows(conn, "robot_episodes").to_pylist()
     task_means = [variant_value(row["stats"])["task_index"]["mean"][0]
@@ -557,7 +583,7 @@ def test_legacy_user_read_control_stats_remains_text(setup, monkeypatch):
         old_writer.setattr(aggregate, "_store_read_control_stats", lambda metadata, plans: None)
         conn.load_from_lerobot("robot", sources[0], extra_dataset_fields=extra)
 
-    conn.append_to_lerobot("robot", sources[1], extra_dataset_fields=extra)
+    conn.load_from_lerobot("robot", sources[1], if_exists="append", extra_dataset_fields=extra)
     datasets = rows(conn, "robot_datasets")
     assert datasets["read_control_stats"].to_pylist() == ["ordinary text"] * 2
     assert aggregate._READ_CONTROL_STATS_COLUMN in datasets.column_names
@@ -589,7 +615,7 @@ def test_append_rejects_legacy_user_column_named_internal_stats(setup, monkeypat
         conn.load_from_lerobot("robot", sources[0], extra_dataset_fields={name: "notes.txt"})
 
     with pytest.raises(ValueError, match="existing column is user-defined"):
-        conn.append_to_lerobot("robot", sources[1])
+        conn.load_from_lerobot("robot", sources[1], if_exists="append")
     assert rows(conn, "robot_frames").num_rows == 5
     assert rows(conn, "robot_episodes").num_rows == 2
     datasets = rows(conn, "robot_datasets")
@@ -603,7 +629,7 @@ def test_append_mixed_fps_group_remains_readable(setup):
     pytest.importorskip("torch")
     conn, sources = setup
     conn.load_from_lerobot("robot", [sources[0]])
-    conn.append_to_lerobot("robot", sources[1])
+    conn.load_from_lerobot("robot", sources[1], if_exists="append")
 
     dataset = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"))
     try:
@@ -634,17 +660,17 @@ def test_append_recovers_after_episode_commit_failure(setup, manual_recovery):
                       if manual_recovery else nullcontext())
     with patch.object(aggregate, "_commit_messages", side_effect=fail_on_episode), recovery_patch:
         with pytest.raises(RuntimeError, match="injected Episode commit failure"):
-            conn.append_to_lerobot("robot", sources[1])
+            conn.load_from_lerobot("robot", sources[1], if_exists="append")
 
     if manual_recovery:
         assert rows(conn, "robot_frames").num_rows == 10
         with pytest.raises(ValueError, match="incomplete frames"):
-            conn.append_to_lerobot("robot", sources[1])
+            conn.load_from_lerobot("robot", sources[1], if_exists="append")
         assert conn.recover_lerobot_append("robot") == ["frames"]
     assert rows(conn, "robot_frames").num_rows == 5
     assert rows(conn, "robot_episodes").num_rows == 2
     assert rows(conn, "robot_datasets").num_rows == 1
-    conn.append_to_lerobot("robot", sources[1])
+    conn.load_from_lerobot("robot", sources[1], if_exists="append")
     assert rows(conn, "robot_frames").num_rows == 10
 
 
@@ -652,8 +678,8 @@ def test_append_twice_keeps_source_keys_and_training_order(setup, tmp_path):
     conn, sources = setup
     third = source(tmp_path / "third", value=40)
     conn.load_from_lerobot("robot", [sources[0]])
-    conn.append_to_lerobot("robot", sources[1])
-    conn.append_to_lerobot("robot", third)
+    conn.load_from_lerobot("robot", sources[1], if_exists="append")
+    conn.load_from_lerobot("robot", third, if_exists="append")
 
     frames = frame_rows(conn, "robot_frames")
     assert frames["dataset_index"].to_pylist() == [0] * 5 + [1] * 5 + [2] * 5
@@ -2571,8 +2597,8 @@ def test_schema_evolution_option_requires_boolean(tmp_path, value):
 
 
 @pytest.mark.parametrize("import_parallelism", [1, 2], indirect=True)
-@pytest.mark.parametrize("via_load", [False, True])
-def test_append_evolves_frame_and_dataset_columns(setup, tmp_path, import_parallelism, via_load):
+@pytest.mark.parametrize("via_module", [False, True])
+def test_append_evolves_frame_and_dataset_columns(setup, tmp_path, import_parallelism, via_module):
     pytest.importorskip("datasets")
     pytest.importorskip("torch")
     conn, sources = setup
@@ -2587,11 +2613,11 @@ def test_append_evolves_frame_and_dataset_columns(setup, tmp_path, import_parall
     (tmp_path / "third/notes.md").write_text("# Third dataset")
     kwargs = dict(parallelism=import_parallelism, tag_name="after", dataset_name="third",
                   extra_dataset_fields={"notes": "notes.md"})
-    if via_load:
+    if via_module:
         from pypaimon.multimodal.lerobot import load_from_lerobot
-        load_from_lerobot(conn, "merged", third, append=True, **kwargs)
+        load_from_lerobot(conn, "merged", third, if_exists="append", **kwargs)
     else:
-        conn.append_to_lerobot("merged", third, **kwargs)
+        conn.load_from_lerobot("merged", third, if_exists="append", **kwargs)
 
     frames = frame_rows(conn, "merged_frames")
     assert frames.slice(0, 10).select(before.column_names).equals(before)
@@ -2634,7 +2660,7 @@ def test_append_missing_optional_columns_uses_existing_schema(setup, tmp_path, s
     third = source(tmp_path / "third")
     add_frame_feature(third, "temperature", "float32", [3.] * 5)
     conn.load_from_lerobot("merged", [sources[0]])
-    conn.append_to_lerobot("merged", [sources[1], third], schema_evolution=schema_evolution)
+    conn.load_from_lerobot("merged", [sources[1], third], if_exists="append", schema_evolution=schema_evolution)
     assert frame_rows(conn, "merged_frames")["temperature"].to_pylist() == (
         [1.] * 5 + [None] * 5 + [3.] * 5)
 
@@ -2651,7 +2677,7 @@ def test_append_disabled_evolution_rejects_new_columns(setup, tmp_path, kind):
         kwargs["extra_dataset_fields"] = {"notes": "notes.md"}
     with patch.object(conn.catalog, "alter_table", side_effect=AssertionError("must not alter")):
         with pytest.raises(ValueError, match="schema_evolution disabled"):
-            conn.append_to_lerobot("merged", sources[1], schema_evolution=False, **kwargs)
+            conn.load_from_lerobot("merged", sources[1], if_exists="append", schema_evolution=False, **kwargs)
     assert rows(conn, "merged_frames").num_rows == 5
     assert rows(conn, "merged_datasets").num_rows == 1
 
@@ -2684,7 +2710,7 @@ def test_append_conflicts_are_rejected_before_any_schema_changes(setup, tmp_path
         pq.write_table(data, path)
     with patch.object(conn.catalog, "alter_table", side_effect=AssertionError("must not alter")):
         with pytest.raises(ValueError, match="incompatible"):
-            conn.append_to_lerobot("merged", third, **kwargs)
+            conn.load_from_lerobot("merged", third, if_exists="append", **kwargs)
     assert "humidity" not in rows(conn, "merged_frames").column_names
     assert rows(conn, "merged_frames").num_rows == 10
     assert rows(conn, "merged_datasets").num_rows == 2
@@ -2707,7 +2733,7 @@ def test_append_nullable_visual_features(tmp_path, import_parallelism, media, ad
         Image.new("RGB", (2, 2), "red").save(content, format="PNG")
         add_frame_feature(sources[int(add_new)], key, "image", [content.getvalue()] * 5, (2, 2, 3))
     conn.load_from_lerobot("merged", [sources[0]])
-    conn.append_to_lerobot("merged", sources[1], parallelism=import_parallelism)
+    conn.load_from_lerobot("merged", sources[1], if_exists="append", parallelism=import_parallelism)
     assert rows(conn, "merged_frames")[key].null_count == 5
     if media == "video":
         assert conn.get_table("merged_frames").raw_table.options.video_frame_fields() == {key}
@@ -2736,7 +2762,7 @@ def test_append_recovery_keeps_new_columns_nullable_and_allows_retry(setup):
 
     with patch.object(aggregate, "_commit_messages", side_effect=fail_on_episode):
         with pytest.raises(RuntimeError, match="injected Episode commit failure"):
-            conn.append_to_lerobot("merged", sources[1])
+            conn.load_from_lerobot("merged", sources[1], if_exists="append")
     assert rows(conn, "merged_frames")["humidity"].to_pylist() == [None] * 5
     assert rows(conn, "merged_datasets").num_rows == 1
     path = Path(sources[1][7:]) / "meta/info.json"
@@ -2745,7 +2771,7 @@ def test_append_recovery_keeps_new_columns_nullable_and_allows_retry(setup):
     changed_info["features"]["humidity"]["dtype"] = "float16"
     path.write_text(json.dumps(changed_info))
     with pytest.raises(ValueError, match="LeRobot feature humidity"):
-        conn.append_to_lerobot("merged", sources[1])
+        conn.load_from_lerobot("merged", sources[1], if_exists="append")
     path.write_text(original_info)
-    conn.append_to_lerobot("merged", sources[1])
+    conn.load_from_lerobot("merged", sources[1], if_exists="append")
     assert frame_rows(conn, "merged_frames")["humidity"].to_pylist() == [None] * 5 + [1.] * 5

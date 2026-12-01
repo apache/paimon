@@ -63,6 +63,48 @@ def test_remux_preserves_requested_frames(video, start, end):
                                       expected[timestamp])
 
 
+def test_remux_uses_larger_input_buffer(video, monkeypatch):
+    stream = io.BytesIO(video.read_bytes())
+    original_open = av.open
+    input_buffers = []
+
+    def opened(source, *args, **kwargs):
+        if source is stream:
+            input_buffers.append(kwargs["buffer_size"])
+        return original_open(source, *args, **kwargs)
+
+    monkeypatch.setattr(av, "open", opened)
+    remux_video_interval(stream, 0, 0.4)
+    assert input_buffers == [1024 * 1024]
+
+
+def test_remux_reuses_remote_source_blocks_between_episodes(video):
+    from unittest.mock import Mock
+
+    from pypaimon.common.uri_reader import FileUriReader
+    from pypaimon.multimodal.video_remux import _EpisodeVideoSources
+    from pypaimon.table.row.blob import VideoFrameDescriptor
+
+    source = video.read_bytes()
+    file_io = Mock()
+    file_io.new_input_stream.side_effect = lambda _: io.BytesIO(source)
+    factory = Mock()
+    factory.create.return_value = FileUriReader(file_io)
+    sources = _EpisodeVideoSources(factory)
+    uri = "oss://bucket/shared.mp4"
+
+    for start, end in ((0.7, 2.3), (2.3, 4.4)):
+        sources.next_episode()
+        descriptors = sources.descriptors(uri, start, end, [start], source_length=len(source))
+        descriptor = VideoFrameDescriptor.deserialize(descriptors[0])
+        expected, mapping = remux_video_interval(str(video), start, end)
+        with sources.new_input_stream(descriptor.uri) as clip:
+            assert clip.read() == expected
+        assert float(mapping[descriptor.frame_index][0]) == start
+
+    file_io.new_input_stream.assert_called_once_with(uri)
+
+
 def test_remux_bounds_output(video):
     with pytest.raises(ValueError, match="memory limit"):
         remux_video_interval(str(video), 0, 5, max_bytes=32)

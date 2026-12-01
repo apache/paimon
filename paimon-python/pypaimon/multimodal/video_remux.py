@@ -20,6 +20,14 @@ import io
 from bisect import bisect_left
 from fractions import Fraction
 from itertools import chain
+from urllib.parse import urlparse
+
+from pypaimon.common.uri_reader import FileUriReader
+from pypaimon.filesystem.caching_file_io import CachingInputStream, LocalMemoryCacheManager
+
+
+_REMUX_INPUT_BUFFER_BYTES = 1024 * 1024
+_REMUX_SOURCE_CACHE_BYTES = 64 * 1024 * 1024
 
 
 class _BoundedBuffer(io.BytesIO):
@@ -60,7 +68,8 @@ def remux_video_interval(source, start, end, max_bytes=64 * 1024 * 1024):
     output = _BoundedBuffer(max_bytes)
     selected = []
     seen_pts = set()
-    with av.open(source) as container:
+    # FileIO streams can issue one remote range request per AVIO read.
+    with av.open(source, buffer_size=_REMUX_INPUT_BUFFER_BYTES) as container:
         if not container.streams.video:
             raise ValueError("Source has no video stream.")
         stream = container.streams.video[0]
@@ -139,11 +148,12 @@ def remux_video_interval(source, start, end, max_bytes=64 * 1024 * 1024):
 
 
 class _EpisodeVideoSources(dict):
-    """URI reader adapter retaining only the active Episode payloads."""
+    """Keep current Episode payloads and a bounded cache of source blocks."""
 
     def __init__(self, delegate):
         super().__init__()
         self.delegate = delegate
+        self._source_cache = LocalMemoryCacheManager(_REMUX_SOURCE_CACHE_BYTES, _REMUX_INPUT_BUFFER_BYTES)
         self.payloads = {}
         self.clips = {}
         self.sequence = 0
@@ -158,13 +168,22 @@ class _EpisodeVideoSources(dict):
         self.clips.clear()
         self.payloads.clear()
 
-    def descriptors(self, uri, start, end, timestamps):
+    def _open_source(self, uri, source_length):
+        reader = self.delegate.create(uri)
+        if (source_length and isinstance(reader, FileUriReader)
+                and urlparse(uri).scheme not in ("", "file")):
+            # Each clip gets its own cursor; adjacent clips can reuse MP4
+            # headers and overlapping GOP data from the same source URI.
+            return CachingInputStream(reader.file_io, uri, self._source_cache, file_size=source_length)
+        return reader.new_input_stream(uri)
+
+    def descriptors(self, uri, start, end, timestamps, *, source_length=None):
         from pypaimon.table.row.blob import VideoFrameDescriptor
 
         key = (uri, start, end)
         clip = self.clips.get(key)
         if clip is None:
-            with self.delegate.create(uri).new_input_stream(uri) as source:
+            with self._open_source(uri, source_length) as source:
                 payload, mapping = remux_video_interval(source, start, end)
             name = "paimon-remux:episode-%d" % self.sequence
             self.sequence += 1

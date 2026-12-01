@@ -24,6 +24,7 @@ import unittest
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from urllib.parse import urlparse
 
@@ -31,6 +32,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+from pyarrow.fs import FileInfo, FileType
 from PIL import Image
 
 import pypaimon.multimodal as pm
@@ -112,6 +114,31 @@ def _counted_video_prepare_group(trace_path, *args):
 
 
 class LeRobotRayPlanningTest(unittest.TestCase):
+    def test_auto_uses_smaller_tasks_for_episode_remux(self):
+        episodes = [{"length": 2}] * 4
+        with patch("pypaimon.multimodal.lerobot.ray_loader._source_bytes", return_value=8 * 1024 ** 3):
+            self.assertEqual([[0, 1, 2, 3]], _task_groups({}, episodes, (), "auto"))
+            self.assertEqual([[0, 1, 2, 3]], _task_groups({}, episodes, (), "auto", remux=True))
+            self.assertEqual([[0, 1], [2, 3]], _task_groups({}, episodes, ("camera",), "auto", remux=True))
+
+    def test_auto_uses_bytes_when_available_and_frames_when_listing_fails(self):
+        episodes = [{"length": 2}] * 4
+        file_io = MagicMock()
+        file_io.list_status.return_value = [FileInfo("data/frames.parquet", FileType.File, size=25)]
+        source = SimpleNamespace(path="oss://bucket/dataset", file_io=file_io)
+        with patch("pypaimon.multimodal.lerobot.ray_loader._AUTO_TASK_BYTES", 10):
+            groups = _task_groups({}, episodes, (), "auto", source=source, data_paths=["data/frames.parquet"])
+            self.assertEqual(3, len(groups))
+            self.assertEqual(list(range(4)), [episode for group in groups for episode in group])
+            file_io.list_status.return_value = [FileInfo("data/frames.parquet", FileType.File, size=21)]
+            self.assertEqual([[0, 1], [2, 3]],
+                             _task_groups({}, episodes, (), "auto", source=source, data_paths=["data/frames.parquet"]))
+            file_io.list_status.side_effect = PermissionError("Listing unavailable")
+            self.assertEqual([[0, 1, 2, 3]],
+                             _task_groups({}, episodes, (), "auto", source=source, data_paths=["data/frames.parquet"]))
+        with patch("pypaimon.multimodal.lerobot.ray_loader._AUTO_TASK_FRAMES", 4):
+            self.assertEqual([[0, 1], [2, 3]], _task_groups({}, episodes, (), "auto"))
+
     def test_shared_files_do_not_collapse_parallelism(self):
         info = {
             "data_path": "data/{chunk_index}/{file_index}.parquet",
@@ -280,7 +307,31 @@ class LeRobotRayImportTest(unittest.TestCase):
                 root / ("data/chunk-000/file-%03d.parquet" % file_index))
         return rows
 
-    def test_source_files_are_read_once_per_worker(self):
+    def test_auto_bounds_outstanding_tasks_across_sources(self):
+        import ray
+
+        sources = []
+        for ordinal in range(2):
+            self.source = self.root / ("source-%d" % ordinal)
+            self._source()
+            sources.append(self.source.as_uri())
+        with patch("pypaimon.multimodal.lerobot.ray_loader._source_bytes", return_value=None), \
+                patch("pypaimon.multimodal.lerobot.ray_loader._AUTO_TASK_FRAMES", 3), \
+                patch.object(ray, "wait", wraps=ray.wait) as wait:
+            self.conn.load_from_lerobot("auto", sources, if_exists="append",
+                                        parallelism="auto", max_parallelism=3)
+        waiting = [call.args[0] for call in wait.call_args_list]
+        self.assertEqual(3, max(map(len, waiting)))
+        self.assertEqual(6, len({task for batch in waiting for task in batch}))
+        self.conn.load_from_lerobot("auto", sources[0], if_exists="append",
+                                    parallelism="auto", max_parallelism=3)
+        table = self.conn.get_table("auto_frames").raw_table
+        builder = table.new_read_builder()
+        frames = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+        self.assertEqual([3] * 8, [count for _, count in sorted(Counter(frames["index"].to_pylist()).items())])
+        self.assertEqual(3, len(set(frames["dataset_id"].to_pylist())))
+
+    def test_workers_share_source_metadata_and_cache_data_files(self):
         trace_path = self.root / "reads.txt"
 
         def counted_prepare(*args):
@@ -301,11 +352,8 @@ class LeRobotRayImportTest(unittest.TestCase):
                         str(Path(urlparse(path).path).resolve().relative_to(
                             self.source.resolve()))
                         for path in trace_path.read_text().splitlines())
-                    expected_workers = 2
-                    self.assertEqual(expected_workers, reads["meta/tasks.parquet"])
-                    self.assertEqual(
-                        expected_workers,
-                        reads["meta/episodes/chunk-000/file-000.parquet"])
+                    self.assertEqual(0, reads["meta/tasks.parquet"])
+                    self.assertEqual(0, reads["meta/episodes/chunk-000/file-000.parquet"])
                     for file_index in range(data_files):
                         self.assertEqual(
                             2 if data_files == 1 else 1,
