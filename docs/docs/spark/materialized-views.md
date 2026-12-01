@@ -31,7 +31,8 @@ The query can project or deduplicate columns and deterministic Spark built-in ex
 [Data Evolution table](../multimodal-table/data-evolution), join Data Evolution inputs on
 equal keys, or aggregate one Data Evolution table with an optional `GROUP BY`. It can also
 combine projections and filters from multiple Data Evolution tables with set operations
-and expand rows with built-in generators. Each form supports an optional `WHERE` clause.
+and expand rows with built-in generators. Nonrecursive `WITH` clauses can compose these
+queries. A `WHERE` clause can use supported predicate subqueries.
 Use the current branch head of each source. Unqualified source names resolve in the view's
 database. Qualify a source name when it is in another database or catalog.
 
@@ -181,14 +182,72 @@ results. When reading keys separately could change the evaluation of an input ex
 refresh runs the original query at the current pinned source snapshots.
 
 Paimon can prune source files by affected keys when file comparisons match Spark
-semantics. Spark can keep larger key sets distributed. Refresh applies the change in
-multiplicity of each projected row and commits every source position with the refreshed
+semantics. A mixed key can use a bounded sample of its fixed-width columns for file
+pruning. Spark compares the full key and can keep larger key sets distributed. Refresh
+applies the change in multiplicity of each projected row and commits every source position with the refreshed
 data in one target snapshot. A source without a snapshot is treated as empty. Refresh
 can rebuild the view if history is missing, the read schema changes, or the result
 changes exceed the refresh budget. The driver budget also respects
 `spark.driver.maxResultSize`.
 
+## Use common table expressions and predicate subqueries
+
+Use nonrecursive `WITH` clauses to name intermediate results. Spark resolves CTE
+names using the session's name resolution rules and inlines the CTEs. The view tracks
+the Data Evolution tables referenced by the resulting query. Multiple references to
+the same source share one position.
+
+Use `EXISTS`, `NOT EXISTS`, `IN`, and `NOT IN` as predicates in `WHERE`. You can
+combine them with other predicates using `AND`.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.unannotated_events AS
+WITH active AS (SELECT id FROM events WHERE enabled)
+SELECT id
+FROM active
+WHERE id NOT IN (SELECT event_id FROM annotations);
+
+REFRESH MATERIALIZED VIEW paimon.default.unannotated_events;
+```
+
+When Spark can lower a predicate to supported equalities, refresh uses the same
+affected-key plan as a semi or anti join. Refresh pins the original query, including
+its subqueries, for shapes that require full evaluation. Examples include tuple
+`NOT IN`, correlated `NOT IN` with an additional join condition, and subquery
+expressions whose evaluation depends on an input filter.
+
+For an eligible single-column `NOT IN`, refresh checks whether the right result is
+empty, contains a NULL, or has only non-NULL keys. With non-NULL keys on the right,
+the affected keys determine which non-NULL left rows change. A duplicate right key
+can leave membership unchanged. When the right result becomes empty or nonempty,
+refresh also includes NULL left keys. A change between a NULL-blocked and an
+unblocked result can affect all left rows. Refresh skips evaluation of the result at
+a snapshot whose right side blocks it.
+
 ## Aggregate a Data Evolution table
+
+### Compound groups
+
+Spark can group by several scalar columns and can group the result of a supported
+composition such as a join, set operation, predicate subquery, or CTE. Use
+`GROUPING SETS`, `ROLLUP`, or `CUBE` to combine levels of grouping. The following
+view counts events by ID and by enabled status.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.event_counts AS
+SELECT enabled, id, grouping_id(enabled, id) AS level, count(*) AS event_count
+FROM events
+GROUP BY GROUPING SETS ((enabled, id), (enabled));
+```
+
+For `COUNT`, `COUNT(DISTINCT ...)`, and supported `MIN` and `MAX` inputs, refresh
+recomputes the affected groups at the previous and current snapshots. Spark uses
+the full grouping key, including the grouping level for grouped subtotals. The SELECT
+can omit grouping columns. When a column is shared by all grouping sets, its values
+can prune unrelated files. A grand total can require the full input. Compound groups
+with `SUM` or `AVG` use full Spark evaluation.
+
+### Simple groups
 
 Use `GROUP BY` with one physical column of an integral, boolean, date, decimal, or
 `STRING` type with binary collation. Supported aggregate functions are `COUNT`, `SUM`, `AVG`,
