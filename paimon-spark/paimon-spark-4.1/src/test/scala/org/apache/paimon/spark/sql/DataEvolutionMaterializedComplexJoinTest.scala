@@ -75,6 +75,40 @@ class DataEvolutionMaterializedComplexJoinTest extends DataEvolutionMaterialized
     }
   }
 
+  test("prune files by the fixed-width part of a mixed join key") {
+    withTable("events", "annotations", "pose_mv") {
+      sql(
+        s"CREATE TABLE events (id INT, k INT, tag STRING, score INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      sql(
+        s"CREATE TABLE annotations (id INT, k INT, tag STRING) TBLPROPERTIES ($dataEvolutionOptions)")
+      // Keep the changed and unchanged keys in separate source row-ID ranges.
+      insertEvents("(1, 7, 'match', 10)")
+      insertEvents("(2, 8, 'match', 20)")
+      sql("INSERT INTO annotations VALUES (11, 7, 'match'), (12, 7, 'different')")
+      sql("INSERT INTO annotations VALUES (13, 8, 'match')")
+      val annotations = table("annotations")
+      val unrelated = deltaFiles(annotations, annotations.latestSnapshot().get()).head.fileName()
+      val definition =
+        """SELECT e.id AS event, a.id AS annotation, e.score
+          |FROM events e JOIN annotations a ON e.tag <=> a.tag AND e.k = a.k""".stripMargin
+      createView(definition)
+      val initial = targetSnapshot
+      val stable = targetSql("SELECT _ROW_ID FROM pose_mv WHERE event = 2").head()
+
+      sql("UPDATE events SET score = 11 WHERE id = 1")
+      val refreshed = withUnavailableDataFile(annotations, unrelated) {
+        sql("REFRESH MATERIALIZED VIEW pose_mv")
+        targetSnapshot
+      }
+      assert(refreshed.id() == initial.id() + 1L)
+      assert(refreshed.nextRowId() == initial.nextRowId().longValue() + 1L)
+      assert(
+        checkQueryRefresh("*", definition, Seq("events", "annotations")).id() == refreshed.id())
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 11, 11), Row(2, 13, 20)))
+      checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE event = 2"), stable)
+    }
+  }
+
   test("refresh full outer join results by their complete coalesced key") {
     withTable("events", "annotations", "pose_mv") {
       Seq("events", "annotations").foreach {

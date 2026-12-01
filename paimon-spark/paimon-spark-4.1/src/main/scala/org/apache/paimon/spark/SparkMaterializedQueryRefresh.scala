@@ -535,10 +535,35 @@ private[spark] object SparkMaterializedQueryRefresh {
 
       lookupKeys(Distinct(atBothSnapshots(union(changed), inputs))).map {
         keys =>
+          // A mixed key can still yield a small file predicate over its fixed-width columns.
+          val positions = keys.plan.output.zipWithIndex.collect {
+            case (key, index) if canPushKeyFilter(key) => index
+          }
+          val pruningRows =
+            if (
+              keys.localRows.isEmpty && positions.nonEmpty &&
+              positions.size < keys.plan.output.size
+            ) {
+              val projected = Distinct(Project(positions.map(keys.plan.output), keys.plan))
+              compactSample(spark, projected, MaxLocalKeys + 1)
+                .filter(_.length <= MaxLocalKeys)
+                .map(_.toSeq)
+            } else None
+
+          def restrictInput(
+              child: LogicalPlan,
+              columns: Seq[AttributeReference],
+              affected: Boolean): LogicalPlan = {
+            val filter =
+              pruningRows.filter(_ => affected).flatMap(localKeyFilter(positions.map(columns), _))
+            val input = filter.map(Filter(_, child)).getOrElse(child)
+            restrictToKeys(input, columns, keys, affected)
+          }
+
           // NULLs also identify groups of unmatched rows. The join still uses its SQL condition.
           def restrict(affected: Boolean): Join = join.copy(
-            left = restrictToKeys(join.left, leftKeys, keys, affected),
-            right = restrictToKeys(join.right, rightKeys, keys, affected))
+            left = restrictInput(join.left, leftKeys, affected),
+            right = restrictInput(join.right, rightKeys, affected))
           new AffectedRows(restrict(affected = true), restrict(affected = false))
       }
     }
