@@ -27,7 +27,7 @@ A materialized view stores the results of a query in a Paimon table. Use it to p
 a frequently queried projection, such as values extracted from a VARIANT column.
 
 Use Spark 4.1 with a [Paimon catalog](./catalogs) and the Paimon Spark SQL extensions.
-The query can project columns and deterministic Spark built-in expressions from one
+The query can project or deduplicate columns and deterministic Spark built-in expressions from one
 [Data Evolution table](../multimodal-table/data-evolution), join two Data Evolution tables
 on equal keys, or aggregate one Data Evolution table with an optional `GROUP BY`. Each form supports
 an optional `WHERE` clause.
@@ -48,7 +48,7 @@ In Spark, the view exposes the columns of the `SELECT`.
 Paimon stores the query in the backing table's `materialized-table.definition-query`
 property. For a single-source projection without `WHERE`, backing files preserve source row IDs
 through their `firstRowId` and row count. Deletion vectors hide positions of deleted source
-rows. Filtered projections, joins, and aggregates allocate target row IDs.
+rows. Filtered projections, distinct projections, joins, and aggregates allocate target row IDs.
 
 ```sql
 CREATE TABLE paimon.default.events (
@@ -97,6 +97,25 @@ is unavailable, or filtered changes exceed the in-memory budget.
 Run refreshes for a given view one at a time and use the same SQL session settings, such as
 the session time zone, for creation and refresh. Use `DROP TABLE` to remove the
 materialization. Recreate the view to change its query definition.
+
+## Distinct projections
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.enabled_event_ids AS
+SELECT DISTINCT id FROM events WHERE enabled;
+
+REFRESH MATERIALIZED VIEW paimon.default.enabled_event_ids;
+```
+
+For a distinct projection over one Data Evolution table, Spark evaluates projected tuples
+in the changed row-ID ranges. Paimon inserts a tuple when its first occurrence appears and
+removes it when its last occurrence disappears. Spark compares NULL values as equal for this
+membership check. When a few changed tuples have physical keys, file statistics can prune the
+search for surviving copies. The target rows for unchanged tuples keep their row IDs.
+
+Projections of boolean, integer, date, and decimal values can refresh incrementally.
+Other projected types use full Spark evaluation. Missing history, read schema changes,
+and large projected deltas can also trigger a rebuild.
 
 ## Join two Data Evolution tables
 
@@ -163,7 +182,7 @@ the previous aggregate values cannot be reproduced exactly. Examples include flo
 ## Scalar aggregates
 
 A scalar aggregate operates on all qualifying rows of one Data Evolution table. Use
-`COUNT`, `SUM`, `AVG`, `MIN`, or `MAX` without `DISTINCT`. A query can combine these
+`COUNT`, `COUNT(DISTINCT ...)`, `SUM`, `AVG`, `MIN`, or `MAX`. A query can combine these
 aggregates and use `WHERE`, `HAVING`, and aggregate `FILTER` clauses.
 
 ```sql
@@ -182,7 +201,16 @@ and adds the contributions in the current snapshot for the changed row-ID ranges
 For `MIN` and `MAX` over boolean, integer, date, or decimal values, Paimon saves the current
 extremum. A change that removes the current extremum triggers a search for another row with the
 same value or the next qualifying value. File statistics can prune files outside the search
-bounds for physical columns.
+bounds for physical columns. When equality cannot prune files, Spark can check for surviving
+copies in the same scan that looks for replacement values.
+
+For `COUNT(DISTINCT ...)`, Spark checks whether tuples found only before or only after a change
+also occur among unchanged rows. The count follows the resulting membership changes. Tuples
+with a NULL argument do not contribute to the count. A small set of fixed-width physical keys
+can prune unrelated files. Other candidate key sets stay in Spark's distributed execution.
+Replay supports column and literal DISTINCT arguments with ordinary comparisons or boolean
+tests in aggregate filters. Queries with computed DISTINCT arguments or other filtered
+expressions use full evaluation to preserve Spark's evaluation order.
 
 Paimon commits the source position and aggregate state in the same target snapshot, including
 when the projected value stays the same or `HAVING` hides the result.
