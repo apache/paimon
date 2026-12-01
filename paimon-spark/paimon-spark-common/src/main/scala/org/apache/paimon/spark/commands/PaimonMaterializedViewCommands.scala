@@ -30,12 +30,19 @@ import scala.collection.JavaConverters._
 case class CreatePaimonMaterializedViewCommand(
     name: Seq[String],
     definition: String,
-    ifNotExists: Boolean)
+    ifNotExists: Boolean,
+    partitionColumns: Seq[String])
   extends LeafRunnableCommand {
 
   override def run(sparkSession: SparkSession): Seq[Row] = {
     val (catalog, ident) = PaimonMaterializedViewCommands.resolve(sparkSession, name)
-    SparkMaterializedView.create(sparkSession, catalog, ident, definition, ifNotExists)
+    SparkMaterializedView.create(
+      sparkSession,
+      catalog,
+      ident,
+      definition,
+      ifNotExists,
+      partitionColumns)
     Nil
   }
 }

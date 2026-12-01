@@ -269,7 +269,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
       assertCreateRejected(
         "SELECT (SELECT max(id) FROM events) AS id FROM events",
-        "over one Paimon table")
+        "materialized table definition")
     }
   }
 

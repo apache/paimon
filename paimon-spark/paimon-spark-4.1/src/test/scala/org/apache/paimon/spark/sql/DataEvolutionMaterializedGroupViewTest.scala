@@ -265,12 +265,10 @@ class DataEvolutionMaterializedGroupViewTest extends PaimonSparkTestBase {
     }
   }
 
-  test("reject grouping shapes and aggregate functions outside the supported scope") {
+  test("reject unsupported single-key aggregate functions") {
     withTable("events", "group_mv") {
       createEvents()
       val unsupported = Seq(
-        "SELECT g, enabled, COUNT(*) FROM events GROUP BY g, enabled",
-        "SELECT g + 1, COUNT(*) FROM events GROUP BY g + 1",
         "SELECT g, FIRST(v) FROM events GROUP BY g",
         "SELECT g, SUM(DISTINCT v) FROM events GROUP BY g"
       )

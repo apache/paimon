@@ -36,14 +36,8 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.util.TypeUtils
-import org.apache.spark.sql.connector.expressions.{Expression => V2Expression, Literal => V2Literal, NamedReference}
-import org.apache.spark.sql.connector.expressions.filter.{Predicate => SparkPredicate}
-import org.apache.spark.sql.connector.read.ScanBuilder
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.paimon.shims.SparkShimLoader
-import org.apache.spark.sql.types.{BooleanType, ByteType, DateType, Decimal, DecimalType, DoubleType, IntegerType, LongType, ShortType, StringType, StructType}
-import org.apache.spark.sql.util.CaseInsensitiveStringMap
-import org.apache.spark.unsafe.types.UTF8String
+import org.apache.spark.sql.types.{BooleanType, ByteType, DateType, Decimal, DecimalType, DoubleType, IntegerType, LongType, ShortType, StructType, TimestampNTZType, TimestampType}
 
 import java.math.{BigDecimal => JBigDecimal}
 import java.util.{Collections, List => JList, Optional}
@@ -86,28 +80,12 @@ final private[spark] class SparkMaterializedScalar(
         }
     }
     val canReplay =
-      !aggregateCalls.exists(_.isDistinct) || aggregateCalls.forall(safeDistinctInputs)
+      SparkMaterializedScalar.supportsDistinctReplay(aggregateCalls)
     if (canReplay && supported.forall(_.isDefined)) supported.flatten else Nil
   }
   private val measuredSlots = slots.filterNot(_.isInstanceOf[DistinctCountSlot])
   private val changeMeasures =
     measuredSlots.zipWithIndex.flatMap { case (slot, index) => slot.measures(index) }
-
-  private def safeDistinctInputs(call: AggregateExpression): Boolean = {
-    // Spark can evaluate DISTINCT keys and filtered operands inside Expand before FILTER or
-    // null rejection. Leave computed operands that can fail to the original Spark aggregate.
-    val simpleOperands = call.aggregateFunction.children.forall {
-      case _: AttributeReference | _: Literal => true
-      case _ => false
-    }
-    (!call.isDistinct && call.filter.isEmpty || simpleOperands) &&
-    call.filter.forall(!_.exists {
-      case _: AttributeReference | _: Literal | _: BinaryComparison | _: In | _: And | _: Or |
-          _: Not | _: IsNotNull | _: IsNull =>
-        false
-      case _ => true
-    })
-  }
 
   override def bootstrap(target: FileStoreTable, input: FileStoreTable): Result = {
     val initialized =
@@ -278,52 +256,9 @@ final private[spark] class SparkMaterializedScalar(
     if (input == null) {
       return pin(plan, input, None)
     }
-    val partitions = input.partitionKeys().asScala.toSet
-    val table = new SparkTable(input) {
-      override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
-        new PaimonScanBuilder(input) {
-          override def pushPredicates(predicates: Array[SparkPredicate]): Array[SparkPredicate] = {
-            val (safe, residual) = predicates.partition(canPushFilter(_, partitions))
-            val unsupported = super.pushPredicates(safe)
-            hasPostScanPredicates = hasPostScanPredicates || residual.nonEmpty
-            unsupported ++ residual
-          }
-        }
-    }
-    // Preserve both the pinned read schema and Spark's normal aggregate pushdown.
-    val scan = SparkShimLoader.shim.copyDataSourceV2Relation(relation, table, relation.output)
+    val scan = SparkMaterializedQuery.pinnedRelation(relation, input)
     plan.transformUp { case source: DataSourceV2Relation if source == relation => scan }
   }
-
-  // Catalyst simplifies filters before handing them to the scan builder. Keep predicates
-  // whose file comparisons can differ from Spark's equality or ordering as residuals.
-  private def canPushFilter(expression: V2Expression, partitions: Set[String]): Boolean =
-    expression match {
-      case filter: SparkPredicate if filter.name() == "IS_NULL" || filter.name() == "IS_NOT_NULL" =>
-        filter.children() match {
-          case Array(field: NamedReference) => sourceColumn(field).isDefined
-          case _ => false
-        }
-      case field: NamedReference =>
-        sourceColumn(field).exists {
-          attribute =>
-            SparkMaterializedView.supportsFileComparison(attribute.dataType) ||
-            (attribute.dataType == StringType && partitions.contains(attribute.name))
-        }
-      case literal: V2Literal[_] =>
-        literal.value() match {
-          case value: UTF8String => UTF8String.fromString(value.toString) == value
-          case _ => true
-        }
-      case filter: SparkPredicate => filter.children().forall(canPushFilter(_, partitions))
-      case _ => false
-    }
-
-  private def sourceColumn(field: NamedReference): Option[AttributeReference] =
-    field.fieldNames() match {
-      case Array(name) => relation.output.find(_.name == name)
-      case _ => None
-    }
 
   private def dataset(query: LogicalPlan): DataFrame = PaimonUtils.createDataset(spark, query)
 
@@ -349,19 +284,7 @@ final private[spark] class SparkMaterializedScalar(
     try {
       evaluate
     } catch {
-      case NonFatal(error)
-          if ExceptionUtils
-            .findThrowable(
-              error,
-              (cause: Throwable) =>
-                cause match {
-                  case sparkError: SparkThrowable =>
-                    Option(sparkError.getSqlState).exists(
-                      state => state.startsWith("22") || state == "P0001")
-                  case _ => false
-                }
-            )
-            .isPresent =>
+      case NonFatal(error) if SparkMaterializedScalar.isEvaluationError(error) =>
         // Replay may evaluate an expression that the original Spark plan would prune.
         None
     }
@@ -382,7 +305,10 @@ final private[spark] class SparkMaterializedScalar(
       call: AggregateExpression,
       child: Expression,
       minimum: Boolean): Option[Slot] =
-    if (SparkMaterializedView.supportsFileComparison(child.dataType)) {
+    if (
+      SparkMaterializedView.supportsFileComparison(child.dataType) ||
+      child.dataType == TimestampType || child.dataType == TimestampNTZType
+    ) {
       Some(ExtremumSlot(call, child, minimum))
     } else {
       None
@@ -528,7 +454,7 @@ final private[spark] class SparkMaterializedScalar(
             case ByteType => encoded.toByte
             case ShortType => encoded.toShort
             case IntegerType | DateType => encoded.toInt
-            case LongType => encoded.toLong
+            case LongType | TimestampType | TimestampNTZType => encoded.toLong
             case decimal: DecimalType =>
               val exact = new JBigDecimal(BigInt(encoded).bigInteger, decimal.scale)
               Decimal(exact, decimal.precision, decimal.scale)
@@ -643,4 +569,39 @@ final private[spark] class SparkMaterializedScalar(
       }
     }
   }
+}
+
+private[spark] object SparkMaterializedScalar {
+  def supportsDistinctReplay(calls: Seq[AggregateExpression]): Boolean =
+    !calls.exists(_.isDistinct) || calls.forall(safeDistinctInputs)
+
+  private def safeDistinctInputs(call: AggregateExpression): Boolean = {
+    // Spark can evaluate DISTINCT keys and filtered operands inside Expand before FILTER or
+    // null rejection. Leave computed operands that can fail to the original Spark aggregate.
+    val simpleOperands = call.aggregateFunction.children.forall {
+      case _: AttributeReference | _: Literal => true
+      case _ => false
+    }
+    (!call.isDistinct && call.filter.isEmpty || simpleOperands) &&
+    call.filter.forall(!_.exists {
+      case _: AttributeReference | _: Literal | _: BinaryComparison | _: In | _: And | _: Or |
+          _: Not | _: IsNotNull | _: IsNull =>
+        false
+      case _ => true
+    })
+  }
+
+  def isEvaluationError(error: Throwable): Boolean =
+    ExceptionUtils
+      .findThrowable(
+        error,
+        (cause: Throwable) =>
+          cause match {
+            case sparkError: SparkThrowable =>
+              Option(sparkError.getSqlState).exists(
+                state => state.startsWith("22") || state == "P0001")
+            case _ => false
+          }
+      )
+      .isPresent
 }

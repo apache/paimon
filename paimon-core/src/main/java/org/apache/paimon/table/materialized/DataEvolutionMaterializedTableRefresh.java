@@ -378,7 +378,7 @@ public final class DataEvolutionMaterializedTableRefresh {
         }
     }
 
-    private static boolean findProjectedDeletes(
+    static boolean findProjectedDeletes(
             FileStoreTable target, Snapshot base, Map<BinaryRow, Long> delta, TargetDeletes deletes)
             throws Exception {
         Map<BinaryRow, Long> remaining = new HashMap<>();
@@ -539,7 +539,7 @@ public final class DataEvolutionMaterializedTableRefresh {
         return (DataSplit) split;
     }
 
-    private static void prepareDeletions(
+    static void prepareDeletions(
             FileStoreTable target,
             Snapshot base,
             Map<BinaryRow, Map<String, DeletionVector>> deletes,
@@ -590,8 +590,7 @@ public final class DataEvolutionMaterializedTableRefresh {
                 .withOverwrite(Collections.emptyMap());
     }
 
-    private static void abort(
-            TableCommitImpl commit, List<CommitMessage> messages, Throwable failure) {
+    static void abort(TableCommitImpl commit, List<CommitMessage> messages, Throwable failure) {
         try {
             commit.abort(messages);
         } catch (RuntimeException | Error cleanupFailure) {
@@ -758,11 +757,11 @@ public final class DataEvolutionMaterializedTableRefresh {
         }
     }
 
-    private static final class TargetRowLocations {
-        private final BinaryRow partition;
+    static final class TargetRowLocations {
+        final BinaryRow partition;
         private final TreeMap<Long, DataFileMeta> anchors = new TreeMap<>();
 
-        private TargetRowLocations(Split split) {
+        TargetRowLocations(Split split) {
             DataSplit dataSplit = dataSplit(split);
             this.partition = dataSplit.partition();
             RangeHelper<DataFileMeta> groups = new RangeHelper<>(DataFileMeta::nonNullRowIdRange);
@@ -772,7 +771,7 @@ public final class DataEvolutionMaterializedTableRefresh {
             }
         }
 
-        private Map.Entry<Long, DataFileMeta> anchor(long rowId) {
+        Map.Entry<Long, DataFileMeta> anchor(long rowId) {
             Map.Entry<Long, DataFileMeta> entry = anchors.floorEntry(rowId);
             checkState(
                     entry != null && rowId - entry.getKey() < entry.getValue().rowCount(),
@@ -782,24 +781,28 @@ public final class DataEvolutionMaterializedTableRefresh {
         }
     }
 
-    private static final class TargetDeletes implements Consumer<TargetRow> {
+    static final class TargetDeletes implements Consumer<TargetRow> {
         private final boolean bitmap64;
-        private final Map<BinaryRow, Map<String, DeletionVector>> files = new HashMap<>();
+        final Map<BinaryRow, Map<String, DeletionVector>> files = new HashMap<>();
 
-        private TargetDeletes(boolean bitmap64) {
+        TargetDeletes(boolean bitmap64) {
             this.bitmap64 = bitmap64;
         }
 
         @Override
         public void accept(TargetRow row) {
-            files.computeIfAbsent(row.partition, ignored -> new HashMap<>())
+            add(row.partition, row.anchor, row.position);
+        }
+
+        void add(BinaryRow partition, String anchor, long position) {
+            files.computeIfAbsent(partition, ignored -> new HashMap<>())
                     .computeIfAbsent(
-                            row.anchor,
+                            anchor,
                             ignored ->
                                     bitmap64
                                             ? new Bitmap64DeletionVector()
                                             : new BitmapDeletionVector())
-                    .delete(row.position);
+                    .delete(position);
         }
     }
 }

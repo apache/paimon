@@ -30,6 +30,7 @@ import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.materialized.{DataEvolutionMaterializedDistinctRefresh, DataEvolutionMaterializedGroupRefresh, DataEvolutionMaterializedJoinRefresh, DataEvolutionMaterializedScalarRefresh, DataEvolutionMaterializedTableRefresh}
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.{Projection, SOURCE_ROW_ID}
 import org.apache.paimon.types.{DataType, DataTypeChecks, DataTypeRoot, RowType}
+import org.apache.paimon.utils.StringUtils
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
@@ -43,11 +44,13 @@ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Filter,
 import org.apache.spark.sql.catalyst.trees.TreePattern
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
 import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, TableCatalog}
-import org.apache.spark.sql.connector.expressions.Transform
+import org.apache.spark.sql.connector.expressions.Expressions
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
 import org.apache.spark.sql.types.{BooleanType, ByteType, DataType => SparkDataType, DateType, DecimalType, IntegerType, LongType, ShortType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
+
+import java.util.ServiceLoader
 
 import scala.annotation.tailrec
 import scala.collection.JavaConverters._
@@ -64,13 +67,16 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     Set(Inner, LeftOuter, RightOuter, FullOuter, LeftSemi, LeftAnti)
   // SQL variables were introduced in Spark 4. Keep this check compatible with Spark 3.
   private val VariableReferencePattern = TreePattern.values.find(_.toString == "VARIABLE_REFERENCE")
+  private lazy val compoundPlanner =
+    ServiceLoader.load(classOf[SparkMaterializedViewPlanner]).iterator().asScala.toSeq.headOption
 
   def create(
       spark: SparkSession,
       catalog: StagingTableCatalog,
       identifier: Identifier,
       definition: String,
-      ifNotExists: Boolean): Unit = {
+      ifNotExists: Boolean,
+      partitionColumns: Seq[String]): Unit = {
     if (catalog.tableExists(identifier) || viewExists(catalog, identifier)) {
       if (ifNotExists) return
       throw new TableAlreadyExistsException(identifier)
@@ -92,7 +98,8 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     )
     val staged =
       try {
-        catalog.stageCreate(identifier, query.output, Array.empty[Transform], properties.asJava)
+        val partitions = partitionColumns.map(name => Expressions.identity(StringUtils.quote(name)))
+        catalog.stageCreate(identifier, query.output, partitions.toArray, properties.asJava)
       } catch {
         case _: TableAlreadyExistsException if ifNotExists => return
       }
@@ -145,11 +152,70 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
 
     val session = spark.sessionState
     val namespace = identifier.namespace().toSeq
+    val parsed = PaimonUtils.parseQueryCompat(session.sqlParser, definition)
+    val (plan, sourceNames) = compoundPlanner match {
+      case Some(planner) => planner.analyze(spark, catalog, namespace, parsed)
+      case None => analyzeSimple(spark, catalog, namespace, parsed)
+    }
+    def compound(): BoundDefinition = compoundPlanner match {
+      case Some(planner) => BoundDefinition(outputSchema(plan.output), planner.bind(spark, plan))
+      case None => throw new IllegalArgumentException(SelectRequirement)
+    }
+    plan match {
+      case _ if compoundPlanner.exists(_.prefer(plan)) => compound()
+      case distinct @ Distinct(PhysicalOperation(projects, filters, relation: DataSourceV2Relation))
+          if sourceNames.size == 1 && matchesSource(
+            relation,
+            sourceNames.head,
+            session.conf.resolver) =>
+        relation.table match {
+          case SparkTable(table: FileStoreTable) =>
+            bindDistinct(spark, distinct, projects, filters, relation, table)
+          case _ => throw new IllegalArgumentException(SelectRequirement)
+        }
+      case MaterializedAggregate(aggregate)
+          if sourceNames.size == 1 &&
+            simpleAggregate(aggregate, sourceNames.head, session.conf.resolver) =>
+        bindAggregate(spark, plan, aggregate, sourceNames.head, session.conf.resolver)
+      case PhysicalOperation(projects, filters, relation: DataSourceV2Relation)
+          if sourceNames.size == 1 && matchesSource(
+            relation,
+            sourceNames.head,
+            session.conf.resolver) =>
+        relation.table match {
+          case SparkTable(table: FileStoreTable) =>
+            bindProjection(projects, filters, relation, table)
+          case _ => throw new IllegalArgumentException(SelectRequirement)
+        }
+      case PhysicalOperation(
+            projects,
+            filters,
+            Join(
+              left: DataSourceV2Relation,
+              right: DataSourceV2Relation,
+              joinType,
+              Some(EqualTo(a: AttributeReference, b: AttributeReference)),
+              _))
+          if JoinTypes.contains(joinType) && sourceNames.size == 2 && matchesSource(
+            left,
+            sourceNames.head,
+            session.conf.resolver) &&
+            matchesSource(right, sourceNames(1), session.conf.resolver) =>
+        bindJoin(spark, plan, projects, filters, joinType, left, right, a, b)
+      case _ => compound()
+    }
+  }
+
+  private def analyzeSimple(
+      spark: SparkSession,
+      catalog: String,
+      namespace: Seq[String],
+      query: LogicalPlan): (LogicalPlan, Seq[Seq[String]]) = {
     def qualifyAggregate(aggregate: Aggregate): (Aggregate, Seq[Seq[String]]) = {
       val (child, names) = qualifySource(aggregate.child, catalog, namespace)
       (aggregate.copy(child = child), names)
     }
-    val (parsed, sourceNames) = PaimonUtils.parseQueryCompat(session.sqlParser, definition) match {
+    val (parsed, sourceNames) = query match {
       case distinct @ Distinct(select: Project) =>
         val (child, names) = qualifySource(select.child, catalog, namespace)
         (distinct.copy(child = select.copy(child = child)), names)
@@ -178,48 +244,24 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     )
     val analyzed = PaimonUtils.createDataset(spark, parsed).queryExecution.analyzed
     analyzed.foreach(plan => validateExpressions(plan.expressions))
-    val plan = EliminateSubqueryAliases(ReplaceExpressions(analyzed))
-    plan match {
-      case distinct @ Distinct(PhysicalOperation(projects, filters, relation: DataSourceV2Relation))
-          if sourceNames.size == 1 && matchesSource(
-            relation,
-            sourceNames.head,
-            session.conf.resolver) =>
-        relation.table match {
-          case SparkTable(table: FileStoreTable) =>
-            bindDistinct(spark, distinct, projects, filters, relation, table)
-          case _ => throw new IllegalArgumentException(SelectRequirement)
-        }
-      case MaterializedAggregate(aggregate) if sourceNames.size == 1 =>
-        bindAggregate(spark, plan, aggregate, sourceNames.head, session.conf.resolver)
-      case PhysicalOperation(projects, filters, relation: DataSourceV2Relation)
-          if sourceNames.size == 1 && matchesSource(
-            relation,
-            sourceNames.head,
-            session.conf.resolver) =>
-        relation.table match {
-          case SparkTable(table: FileStoreTable) =>
-            bindProjection(projects, filters, relation, table)
-          case _ => throw new IllegalArgumentException(SelectRequirement)
-        }
-      case PhysicalOperation(
-            projects,
-            filters,
-            Join(
-              left: DataSourceV2Relation,
-              right: DataSourceV2Relation,
-              joinType,
-              Some(EqualTo(a: AttributeReference, b: AttributeReference)),
-              _))
-          if JoinTypes.contains(joinType) && sourceNames.size == 2 && matchesSource(
-            left,
-            sourceNames.head,
-            session.conf.resolver) &&
-            matchesSource(right, sourceNames(1), session.conf.resolver) =>
-        bindJoin(spark, plan, projects, filters, joinType, left, right, a, b)
-      case _ => throw new IllegalArgumentException(SelectRequirement)
-    }
+    (EliminateSubqueryAliases(ReplaceExpressions(analyzed)), sourceNames)
   }
+
+  private def simpleAggregate(
+      aggregate: Aggregate,
+      sourceName: Seq[String],
+      resolver: Resolver): Boolean =
+    aggregate.child match {
+      case AggregateInputOperation(_, _, source: DataSourceV2Relation)
+          if matchesSource(source, sourceName, resolver) =>
+        aggregate.groupingExpressions match {
+          case Nil => true
+          case Seq(key: AttributeReference) =>
+            supportsNativeComparison(key.dataType) && source.outputSet.contains(key)
+          case _ => false
+        }
+      case _ => false
+    }
 
   private object MaterializedAggregate {
     @tailrec
@@ -365,7 +407,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
 
   // Spark can aggregate in a different order after pruning. Bound intermediate sums so
   // replayed before-images cannot change through rounding or accumulator overflow.
-  private def groupReplayRows(function: AggregateFunction): Long = function match {
+  private[spark] def groupReplayRows(function: AggregateFunction): Long = function match {
     case _: Count => Long.MaxValue
     case min: Min => if (supportsNativeComparison(min.child.dataType)) Long.MaxValue else 0L
     case max: Max => if (supportsNativeComparison(max.child.dataType)) Long.MaxValue else 0L
@@ -441,7 +483,8 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       target => {
         val refresher =
           new DataEvolutionMaterializedTableRefresh(source, target, columns, boundProjection)
-        if (filter.isDefined) refresher.refreshFiltered() else refresher.refresh()
+        if (filter.isDefined || !target.partitionKeys().isEmpty) refresher.refreshFiltered()
+        else refresher.refresh()
       }
     )
   }
@@ -575,7 +618,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     }
   }
 
-  private def isBuiltin(parts: Seq[String]): Boolean = parts match {
+  def isBuiltin(parts: Seq[String]): Boolean = parts match {
     case Seq(name) => FunctionRegistry.builtin.functionExists(FunctionIdentifier(name))
     case Seq(catalog, namespace, name)
         if catalog.equalsIgnoreCase("system") && namespace.equalsIgnoreCase("builtin") =>
@@ -583,14 +626,17 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     case _ => false
   }
 
-  private def validateExpressions(expressions: Seq[Expression]): Unit = {
+  def validateExpressions(
+      expressions: Seq[Expression],
+      allowedSubqueries: Expression => Boolean = _ => false): Unit = {
     require(
       expressions.forall(
         expression =>
           expression.deterministic && !expression.containsPattern(CURRENT_LIKE) &&
             !VariableReferencePattern.exists(expression.containsPattern(_)) &&
             !expression.exists {
-              case _: SubqueryExpression | _: UserDefinedExpression => true
+              case subquery: SubqueryExpression => !allowedSubqueries(subquery)
+              case _: UserDefinedExpression => true
               // AES encryption can generate a random IV even though Catalyst marks it deterministic.
               case node => node.prettyName == "aes_encrypt"
             }),
@@ -598,7 +644,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     )
   }
 
-  private def requireBlobData(table: FileStoreTable, readType: RowType, role: String): Unit = {
+  def requireBlobData(table: FileStoreTable, readType: RowType, role: String): Unit = {
     require(
       !(table.coreOptions().blobAsDescriptor() && containsBlob(readType)),
       s"The materialized table $role cannot read BLOB descriptors."
@@ -638,7 +684,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     case _ => throw new IllegalArgumentException(SelectRequirement)
   }
 
-  private def matchesSource(
+  def matchesSource(
       relation: DataSourceV2Relation,
       name: Seq[String],
       resolver: Resolver): Boolean = {

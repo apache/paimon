@@ -293,22 +293,16 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
       }
   }
 
-  test("require one ordinary equality for an outer or existence join") {
+  test("require an equality for an outer or existence join") {
     withTable("events", "annotations", "pose_mv") {
       createSources("INT")
-      val joins = Seq(
-        "LEFT OUTER JOIN annotations a ON e.k <=> a.k",
-        "FULL OUTER JOIN annotations a ON e.k = a.k AND e.id = a.id",
-        "LEFT ANTI JOIN annotations a ON e.k < a.k"
-      )
-      joins.foreach {
-        join =>
-          val failure = intercept[IllegalArgumentException] {
-            sql(s"CREATE MATERIALIZED VIEW pose_mv AS SELECT e.id FROM events e $join")
-          }
-          assert(failure.getMessage.contains("an equality JOIN of two Paimon tables"))
-          assert(!spark.catalog.tableExists("pose_mv"))
+      val failure = intercept[IllegalArgumentException] {
+        sql("""CREATE MATERIALIZED VIEW pose_mv AS
+              |SELECT e.id FROM events e LEFT ANTI JOIN annotations a ON e.k < a.k
+              |""".stripMargin)
       }
+      assert(failure.getMessage.contains("requires equality on physical columns"))
+      assert(!spark.catalog.tableExists("pose_mv"))
     }
   }
 

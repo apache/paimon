@@ -31,46 +31,128 @@ import org.apache.paimon.table.sink.CommitMessage
 import org.apache.paimon.types.RowType
 import org.apache.paimon.utils.{InternalRowUtils, Range}
 
+import org.apache.spark.TaskContext
+import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{DataFrame, PaimonUtils, SparkSession}
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression, InSet}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan}
+import org.apache.spark.sql.connector.expressions.{Expression => V2Expression, Literal => V2Literal, NamedReference}
 import org.apache.spark.sql.connector.expressions.filter.{Predicate => SparkPredicate}
 import org.apache.spark.sql.connector.read.ScanBuilder
+import org.apache.spark.sql.connector.write.WriterCommitMessage
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{abs, col, length, sum}
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
-import org.apache.spark.sql.types.{DecimalType, StructType}
+import org.apache.spark.sql.types.{DecimalType, StringType, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.storage.StorageLevel
+import org.apache.spark.unsafe.types.UTF8String
 
 import java.util.{Collections, HashMap => JHashMap, List => JList, Map => JMap, Optional}
 
 import scala.collection.JavaConverters._
 
+private[spark] object SparkMaterializedQuery {
+
+  def pinnedRelation(
+      relation: DataSourceV2Relation,
+      input: FileStoreTable): DataSourceV2Relation = {
+    val partitions = input.partitionKeys().asScala.toSet
+    def column(field: NamedReference): Option[AttributeReference] = field.fieldNames() match {
+      case Array(name) => relation.output.find(_.name == name)
+      case _ => None
+    }
+    def supports(expression: V2Expression): Boolean = expression match {
+      case filter: SparkPredicate if filter.name() == "IS_NULL" || filter.name() == "IS_NOT_NULL" =>
+        filter.children() match {
+          case Array(field: NamedReference) => column(field).isDefined
+          case _ => false
+        }
+      case field: NamedReference =>
+        column(field).exists {
+          attribute =>
+            SparkMaterializedView.supportsFileComparison(attribute.dataType) ||
+            (attribute.dataType == StringType && partitions.contains(attribute.name))
+        }
+      case literal: V2Literal[_] =>
+        literal.value() match {
+          case value: UTF8String => UTF8String.fromString(value.toString) == value
+          case _ => true
+        }
+      case filter: SparkPredicate => filter.children().forall(supports)
+      case _ => false
+    }
+    val table = new SparkTable(input) {
+      override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+        new PaimonScanBuilder(input) {
+          override def pushPredicates(predicates: Array[SparkPredicate]): Array[SparkPredicate] = {
+            val (safe, residual) = predicates.partition(supports)
+            val unsupported = super.pushPredicates(safe)
+            hasPostScanPredicates = hasPostScanPredicates || residual.nonEmpty
+            unsupported ++ residual
+          }
+        }
+    }
+    SparkShimLoader.shim.copyDataSourceV2Relation(relation, table, relation.output)
+  }
+}
+
 /** Pins source scans and computes projected-row changes for materialized queries. */
 final private[spark] class SparkMaterializedQuery(spark: SparkSession, output: StructType) {
 
+  private val driverResultLimit =
+    spark.sparkContext.getConf.getSizeAsBytes("spark.driver.maxResultSize", "0")
+
   private val maxDriverDeltaBytes = {
     val deltaLimit = 16L * 1024 * 1024
-    val resultLimit = spark.sparkContext.getConf.getSizeAsBytes("spark.driver.maxResultSize", "0")
-    if (resultLimit > 0) math.min(deltaLimit, resultLimit) else deltaLimit
+    if (driverResultLimit > 0) math.min(deltaLimit, driverResultLimit) else deltaLimit
   }
 
-  def write(target: FileStoreTable, rows: => DataFrame): JList[CommitMessage] = {
+  def write(target: FileStoreTable, rows: => DataFrame): JList[CommitMessage] =
+    writeRows(target, rows.queryExecution.toRdd)
+
+  def writeRows(target: FileStoreTable, rows: => RDD[InternalRow]): JList[CommitMessage] = {
     val table = target.copy(Collections.singletonMap(WRITE_ONLY.key(), "true"))
     val writeBuilder = table.newBatchWriteBuilder()
     val options = table.coreOptions()
     val uriReaderFactory = BlobDescriptorReaderFactory.create(table)
     val schema = output
-    val messages = rows.queryExecution.toRdd
-      .mapPartitions {
-        rows =>
-          val writer = PaimonV2DataWriter(writeBuilder, schema, schema, options, uriReaderFactory)
-          PaimonUtils.withFailureCleanup(rows.foreach(writer.write))(writer.close())
-          Iterator.single(writer.commit)
+    val input = rows
+    // Leave room for task result and writer metadata even when partitions emit no data.
+    val taskLimit = math.max(1L, driverResultLimit / 4096L)
+    val bounded = if (driverResultLimit > 0L && input.getNumPartitions > taskLimit) {
+      input.coalesce(taskLimit.toInt)
+    } else input
+    val writes = bounded.mapPartitions {
+      rows =>
+        val writer = PaimonV2DataWriter(writeBuilder, schema, schema, options, uriReaderFactory)
+        val result = PaimonUtils.withFailureCleanup {
+          rows.foreach(writer.write)
+          writer.commit
+        }(writer.close())
+        Iterator.single(result: WriterCommitMessage)
+    }
+    val completed = new Array[WriterCommitMessage](writes.getNumPartitions)
+    def messages: JList[CommitMessage] = WriteTaskResult.merge(completed.toSeq).asJava
+
+    // Keep each successful task's messages so a later task failure can abort those files.
+    PaimonUtils.withFailureCleanup {
+      writes.context.runJob(
+        writes,
+        (_: TaskContext, result: Iterator[WriterCommitMessage]) => result.next(),
+        writes.partitions.indices,
+        (index: Int, result: WriterCommitMessage) => completed(index) = result
+      )
+      messages
+    } {
+      val staged = messages
+      if (!staged.isEmpty) {
+        val commit = writeBuilder.newCommit()
+        try commit.abort(staged)
+        finally commit.close()
       }
-      .collect()
-    WriteTaskResult.merge(messages.toSeq).asJava
+    }
   }
 
   def delta(
