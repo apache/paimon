@@ -255,6 +255,7 @@ refresh row by row. For `COUNT`, supported `MIN` and `MAX`, and sums of
 frame can refresh the groups sharing each changed `ORDER BY` tuple, including NULL keys. With a
 single `INT` or `BIGINT` order column, supported finite `ROWS` and `RANGE` frames
 can use file statistics to scan the affected frames and their required neighbors.
+Fixed-offset `LAG` and `LEAD` with `RESPECT NULLS` can use the same neighbor scan.
 Unchanged results keep their target row IDs.
 
 Refresh runs the original query at the current pinned snapshots when it cannot
@@ -262,6 +263,33 @@ safely reevaluate just part of a window. This includes order-sensitive windows
 with tied keys in the required rows, unbounded global frames that depend on rows
 outside those affected by the change, and finite frames that exceed the key or
 neighbor scan limits.
+
+### Refresh a global top-K result
+
+Use a top-level `ORDER BY` with a fixed integer `LIMIT`, or filter a single global
+`ROW_NUMBER()` with a predicate such as `rn <= 10` or `rn < 11`.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.top_events AS
+SELECT id, score FROM scored_events
+ORDER BY score DESC NULLS LAST, id
+LIMIT 10;
+
+REFRESH MATERIALIZED VIEW paimon.default.top_events;
+```
+
+Incremental refresh uses eligible boolean, integer, date, and decimal order
+columns. When the result contains the order columns, refresh can look up the
+previous cutoff in the target snapshot. Otherwise it reads the order columns
+from the previous source snapshots. Changes strictly after that cutoff leave the
+top-K rows alone and still advance the source positions.
+
+When a row enters or leaves the result, Spark finds the new cutoff using the
+order columns before evaluating the projected values. A deletion can refill a
+vacancy from later keys. The refresh compares the new prefix with the rows
+actually stored in the target, including the chosen members of a tie. Include
+a unique tie breaker in `ORDER BY` if the query needs a repeatable order for equal
+keys.
 
 ## Aggregate a Data Evolution table
 
