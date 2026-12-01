@@ -384,8 +384,6 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
     output_info = copy.deepcopy(info)
     output_info.setdefault("robot_type", None)
     if version.startswith("v2."):
-        if version == "v2.0" and source["stats"] is None:
-            raise ValueError("LeRobot v2.0 export requires source-level statistics.")
         for key in video_keys:
             feature = info["features"][key]
             for details in (feature, feature.get("info"),
@@ -441,6 +439,12 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
     v3_video_times = {}
     episode_stats = []
     source_stats = json.loads(source["stats"]) if source["stats"] else {}
+    if version == "v2.0" and source["stats"] is None:
+        parts = [_episode_stats(episode) for episode in episodes]
+        source_stats = {
+            name: _merge_stats([part.get(name, {}) for part in parts])
+            for name in set().union(*parts) - set(video_keys)
+        }
     v20_video_stats = {
         name: _RunningImageStats() for name in video_keys
     } if version == "v2.0" else {}
@@ -610,7 +614,7 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                              if name in episode["stats"]]
                     if parts:
                         source_stats[name] = _merge_stats(parts)
-            if source["stats"] is not None:
+            if source["stats"] is not None or version == "v2.0":
                 (stage / "meta/stats.json").write_text(
                     json.dumps(source_stats, ensure_ascii=False), encoding="utf-8")
             for key, pixel_format in encoded_video_formats.items():

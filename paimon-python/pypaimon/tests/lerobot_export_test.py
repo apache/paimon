@@ -771,14 +771,47 @@ def test_export_preserves_extra_dataset_text(tmp_path):
         "id"][0].as_py()
 
 
-def test_export_v20_requires_source_statistics(tmp_path):
-    original = Path(source(tmp_path / "input")[7:])
+@pytest.mark.parametrize("video", [False, True])
+def test_export_v20_aggregates_episode_statistics(tmp_path, video):
+    original = Path(source(tmp_path / "input", video=video)[7:])
+    expected = json.loads((original / "meta/stats.json").read_text())
+    episode_path = original / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(episode_path).to_pylist()
+    frames = pq.read_table(original / "data/chunk-000/file-000.parquet").to_pylist()
+    for episode in episodes:
+        rows = [row for row in frames
+                if row["episode_index"] == episode["episode_index"]]
+        for name in ("action", "observation.state"):
+            values = np.asarray([row[name] for row in rows])
+            stats = {"min": values.min(0).tolist(), "max": values.max(0).tolist(),
+                     "mean": values.mean(0).tolist(), "std": values.std(0).tolist(),
+                     "count": [len(rows)]}
+            for key, value in stats.items():
+                episode["stats/%s/%s" % (name, key)] = value
+        if video:
+            for key in ("min", "max", "mean", "std"):
+                episode["stats/camera/" + key] = [[[1.0]]] * 3
+            episode["stats/camera/count"] = [len(rows)]
+    pq.write_table(pa.Table.from_pylist(episodes), episode_path)
     (original / "meta/stats.json").unlink()
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("robot", original.as_uri())
-    with pytest.raises(ValueError, match="requires source-level statistics"):
-        _export_to_disk(conn, "robot", tmp_path / "v20", version="v2.0")
-    assert not (tmp_path / "v20").exists()
+    assert conn.get_table("robot_datasets").scan().to_arrow()["stats"].to_pylist() == [None]
+    output = _export_to_disk(conn, "robot", tmp_path / "v20", version="v2.0")
+    actual = json.loads((output / "meta/stats.json").read_text())
+    for name, stats in expected.items():
+        assert set(actual[name]) == {"min", "max", "mean", "std", "count"}
+        for key in actual[name]:
+            np.testing.assert_allclose(actual[name][key], stats[key])
+    if video:
+        av = pytest.importorskip("av")
+        decoded_stats = export_module._RunningImageStats()
+        for path in sorted(output.glob("videos/**/*.mp4")):
+            with av.open(str(path)) as container:
+                for frame in container.decode(video=0):
+                    decoded_stats.update_pixels(frame.to_ndarray(format="rgb24"))
+        for key, value in decoded_stats.result().items():
+            np.testing.assert_allclose(actual["camera"][key], value)
 
 
 @pytest.mark.parametrize("version", ["v3.0", "v2.1"])
