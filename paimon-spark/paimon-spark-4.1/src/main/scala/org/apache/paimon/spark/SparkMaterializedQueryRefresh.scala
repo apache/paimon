@@ -1492,12 +1492,23 @@ private[spark] object SparkMaterializedQueryRefresh {
         leftKeys: Seq[AttributeReference],
         rightKeys: Seq[AttributeReference],
         inputs: Seq[Input]): Seq[LogicalPlan] = {
-      val changed = Seq(join.left -> leftKeys, join.right -> rightKeys).flatMap {
-        case (side, keys) =>
-          affectedPlan(side, inputs).map {
-            rows => Project(keys.map(key => Alias(key, key.name)()), rows)
+      val leftKeepsNull = join.joinType == LeftOuter || join.joinType == LeftAnti ||
+        join.joinType == FullOuter
+      val rightKeepsNull = join.joinType == RightOuter || join.joinType == FullOuter
+      val changed =
+        Seq((join.left, leftKeys, leftKeepsNull), (join.right, rightKeys, rightKeepsNull))
+          .flatMap {
+            case (side, keys, keepsNull) =>
+              affectedPlan(side, inputs).map {
+                rows =>
+                  val eligible = if (!keepsNull && notInKeys(join).isEmpty) {
+                    conjunction(nonNullJoinKeys(join, side).map(IsNotNull(_)))
+                      .map(Filter(_, rows))
+                      .getOrElse(rows)
+                  } else rows
+                  Project(keys.map(key => Alias(key, key.name)()), eligible)
+              }
           }
-      }
       if (changed.isEmpty) Nil else Seq(atBothSnapshots(union(changed), inputs))
     }
 

@@ -25,6 +25,8 @@ import org.apache.spark.sql.catalyst.plans.Cross
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LogicalPlan, OneRowRelation, Project}
 import org.apache.spark.sql.types.{ByteType, DoubleType, IntegerType, LongType, ShortType}
 
+import scala.collection.mutable
+
 /** Applies scalar changes using only the values stored in the target snapshot. */
 private[spark] object SparkScalarAggregateRefresh {
 
@@ -170,20 +172,32 @@ private[spark] object SparkScalarAggregateRefresh {
           }
       }
 
-      val expired =
-        if (probes.isEmpty) Some(Seq.empty[Int])
+      val extrema = probes.collect {
+        case (index, _) if (calls(index).aggregateFunction match {
+              case min: Min => min.child.isInstanceOf[AttributeReference]
+              case max: Max => max.child.isInstanceOf[AttributeReference]
+              case _ => false
+            }) =>
+          index
+      }
+      val cutoffs = extrema.zipWithIndex.map {
+        case (index, position) => index -> (probes.size + position * 2)
+      }.toMap
+      val measured =
+        if (probes.isEmpty) Some(InternalRow.empty)
         else {
-          val flags =
-            Project(probes.map { case (_, condition) => Alias(condition, "reprobe")() }, values)
-          sample(flags).map {
-            row =>
-              probes.zipWithIndex.collect { case ((index, _), i) if row.getBoolean(i) => index }
-          }
+          val flags = probes.map { case (_, condition) => Alias(condition, "reprobe")() }
+          val bounds = extrema.flatMap(index => Seq(old(index), newPart(index)))
+          sample(Project(flags ++ bounds, values))
         }
 
-      expired.map {
-        indexes =>
+      measured.map {
+        row =>
+          val indexes = probes.zipWithIndex.collect {
+            case ((index, _), position) if row.getBoolean(position) => index
+          }
           lazy val survivors = remaining
+          val oldValues = mutable.Map.empty[Expression, Boolean]
           val replacements = indexes.flatMap {
             index =>
               val call = calls(index)
@@ -191,25 +205,22 @@ private[spark] object SparkScalarAggregateRefresh {
                 case sum: Sum => Some((index, count(call, sum.child), Option.empty[Expression]))
                 case extreme =>
                   val key = extreme.children.head
-                  val cutoff =
-                    if (
-                      key.isInstanceOf[AttributeReference] &&
-                      SparkMaterializedQueryRefresh.canPushKeyFilter(key)
-                    ) {
-                      sample(Project(Seq(old(index), newPart(index)), values))
-                    } else None
+                  val cutoff = cutoffs.get(index)
                   val survivingOld = cutoff.exists {
-                    row =>
-                      val oldValue = Literal.create(row.get(0, key.dataType), key.dataType)
+                    position =>
+                      val oldValue = Literal.create(row.get(position, key.dataType), key.dataType)
                       val equality = EqualTo(key, oldValue)
                       val condition = call.filter.map(And(_, equality)).getOrElse(equality)
-                      hasRows(Filter(condition, survivors))
+                      oldValues.getOrElseUpdate(
+                        condition.canonicalized,
+                        hasRows(Filter(condition, survivors)))
                   }
                   if (survivingOld) None
                   else {
-                    val bound = cutoff.filterNot(_.isNullAt(1)).map {
-                      row =>
-                        val value = Literal.create(row.get(1, key.dataType), key.dataType)
+                    val bound = cutoff.filterNot(position => row.isNullAt(position + 1)).map {
+                      position =>
+                        val value =
+                          Literal.create(row.get(position + 1, key.dataType), key.dataType)
                         extreme match {
                           case _: Min => LessThanOrEqual(key, value)
                           case _ => GreaterThanOrEqual(key, value)

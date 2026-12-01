@@ -18,6 +18,8 @@
 
 package org.apache.paimon.spark.sql
 
+import org.apache.paimon.Snapshot
+
 import org.apache.spark.sql.Row
 
 class DataEvolutionMaterializedScalarDeltaTest extends DataEvolutionMaterializedQueryTestBase {
@@ -74,23 +76,23 @@ class DataEvolutionMaterializedScalarDeltaTest extends DataEvolutionMaterialized
       val source = table("events")
       val cold = deltaFiles(source, source.snapshotManager().latestSnapshot()).head.fileName()
       insertEvents("(3, 3), (4, 3)")
-      val definition = "SELECT min(v) AS lo FROM events"
+      val definition = "SELECT min(v) AS lo, min(v) AS repeated_lo FROM events"
       createView(definition)
       val initial = targetSnapshot
 
       deleteWithDv(3)
       val duplicate = checkQueryRefreshWithoutFile("events", cold, definition)
       assert(duplicate.nextRowId() == initial.nextRowId())
-      checkAnswer(sql("SELECT * FROM pose_mv"), Row(3))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(3, 3))
 
       sql("UPDATE events SET v = 5 WHERE id = 4")
       val replaced = checkQueryRefreshWithoutFile("events", cold, definition)
       assert(replaced.nextRowId() == duplicate.nextRowId().longValue() + 1L)
-      checkAnswer(sql("SELECT * FROM pose_mv"), Row(5))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(5, 5))
 
       deleteWithDv(4)
       checkQueryRefresh("*", definition, Seq("events"))
-      checkAnswer(sql("SELECT * FROM pose_mv"), Row(100))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(100, 100))
     }
   }
 
@@ -110,7 +112,7 @@ class DataEvolutionMaterializedScalarDeltaTest extends DataEvolutionMaterialized
       createView(definition)
       val initial = targetSnapshot
 
-      def refresh(): org.apache.paimon.Snapshot = {
+      def refresh(): Snapshot = {
         val result = withUnavailableDataFile(source, cold) {
           sql("REFRESH MATERIALIZED VIEW pose_mv")
           targetSnapshot
@@ -130,6 +132,26 @@ class DataEvolutionMaterializedScalarDeltaTest extends DataEvolutionMaterialized
       val removed = refresh()
       assert(removed.nextRowId() == duplicate.nextRowId().longValue() + 1L)
       checkAnswer(sql("SELECT * FROM pose_mv"), Row(2L))
+    }
+  }
+
+  test("skip unchanged inputs when a wide distinct tuple has no changed candidates") {
+    withTable("events", "pose_mv") {
+      sql(s"""CREATE TABLE events (id INT, name STRING, enabled BOOLEAN)
+             |TBLPROPERTIES ($dataEvolutionOptions)""".stripMargin)
+      insertEvents("(1, 'unchanged', true)")
+      val source = table("events")
+      val cold = deltaFiles(source, source.snapshotManager().latestSnapshot()).head.fileName()
+      insertEvents("(2, 'before', false), (3, 'active', true)")
+      val definition = "SELECT count(DISTINCT name) FILTER (WHERE enabled) AS n FROM events"
+      createView(definition)
+      val initial = targetSnapshot
+
+      sql("UPDATE events SET name = 'after' WHERE id = 2")
+      val unchanged = checkQueryRefreshWithoutFile("events", cold, definition)
+      assert(unchanged.id() == initial.id() + 1L)
+      assert(unchanged.nextRowId() == initial.nextRowId())
+      checkAnswer(sql("SELECT n FROM pose_mv"), Row(2L))
     }
   }
 

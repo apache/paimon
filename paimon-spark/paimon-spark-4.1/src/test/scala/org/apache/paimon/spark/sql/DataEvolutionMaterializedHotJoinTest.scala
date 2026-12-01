@@ -57,6 +57,37 @@ class DataEvolutionMaterializedHotJoinTest extends DataEvolutionMaterializedQuer
     }
   }
 
+  for (kind <- Seq("LEFT", "RIGHT")) {
+    test(s"skip ordinary NULL changes on the non-preserved side of a $kind join") {
+      withTable("events", "annotations", "pose_mv") {
+        val schema = s"(id INT, k INT) TBLPROPERTIES ($dataEvolutionOptions)"
+        sql(s"CREATE TABLE events $schema")
+        sql(s"CREATE TABLE annotations $schema")
+        insertEvents("(1, NULL)")
+        sql("INSERT INTO annotations VALUES (11, 7)")
+        val (left, right) =
+          if (kind == "LEFT") ("events", "annotations") else ("annotations", "events")
+        val definition =
+          s"SELECT l.id AS lid, r.id AS rid FROM $left l $kind JOIN $right r ON l.k = r.k"
+        createView(definition)
+        val initial = targetSnapshot
+        val source = table("events")
+        val preserved =
+          deltaFiles(source, source.snapshotManager().latestSnapshot()).head.fileName()
+
+        sql("INSERT INTO annotations VALUES (12, NULL)")
+        val updated = withUnavailableDataFile(source, preserved) {
+          sql("REFRESH MATERIALIZED VIEW pose_mv")
+          targetSnapshot
+        }
+        assert(
+          checkQueryRefresh("*", definition, Seq("events", "annotations")).id() == updated.id())
+        assert(updated.id() == initial.id() + 1L)
+        assert(updated.nextRowId() == initial.nextRowId())
+      }
+    }
+  }
+
   test("refresh full outer first and last matches with both sources changed") {
     withTable("events", "annotations", "pose_mv") {
       val schema = s"(id INT, k INT, tag INT) TBLPROPERTIES ($dataEvolutionOptions)"
