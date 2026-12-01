@@ -226,6 +226,14 @@ final class MaterializedSource {
                         : Collections.singletonList(new Range(0, nextRowId - 1)));
     }
 
+    List<Range> unchangedRanges(List<Range> changes) {
+        // An incremental plan requires monotonic row IDs. All unchanged rows existed at start.
+        Long nextRowId = start == null ? null : start.nextRowId();
+        return nextRowId == null || nextRowId == 0L
+                ? Collections.emptyList()
+                : new Range(0, nextRowId - 1).exclude(changes);
+    }
+
     boolean hasCandidateChanges(@Nullable Predicate scanPredicate, List<Range> ranges) {
         if (ranges.isEmpty()) {
             return false;

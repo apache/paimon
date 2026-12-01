@@ -26,10 +26,13 @@ import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.utils.{ExceptionUtils, Range}
 
 import org.apache.spark.SparkConf
+import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted}
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.paimon.Utils
 
 import java.math.{BigDecimal => JBigDecimal}
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicLong
 
 import scala.collection.JavaConverters._
 
@@ -38,6 +41,9 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
   private val dataEvolutionProperties =
     "TBLPROPERTIES ('data-evolution.enabled'='true', 'row-tracking.enabled'='true', " +
       "'deletion-vectors.enabled'='true', 'write-only'='true')"
+
+  private val wideKey =
+    "CONCAT_WS('', TRANSFORM(SEQUENCE(1, 20000), n -> SHA2(CAST(n AS STRING), 256)))"
 
   override protected def sparkConf: SparkConf =
     super.sparkConf.set("spark.driver.maxResultSize", "512k")
@@ -387,10 +393,336 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
     }
   }
 
-  test("reject scalar DISTINCT and extrema outside the supported scope") {
+  test("refresh scalar extrema through duplicate DV deletions and null transitions") {
     withTable("events", "scalar_mv") {
       createEvents()
-      Seq("COUNT(DISTINCT v)", "MIN(v)", "MAX(v)").foreach {
+      val query = "SELECT MIN(v) AS low, MAX(v) AS high FROM events"
+      val empty = createAndCheck(query)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(null, null))
+      assert(empty.refreshState().scalarAggregates().asScala.forall(_.extremum() == null))
+
+      sql("""INSERT INTO events
+            |SELECT CAST(id AS INT), CASE id WHEN 1 THEN 5 WHEN 2 THEN 10 ELSE 50 END,
+            |true, 1, 0 FROM range(1, 4, 1, 1)
+            |""".stripMargin)
+      sql("INSERT INTO events VALUES (4, 5, true, 1, 0), (5, NULL, true, 1, 0)")
+      val initial = refreshAndCheck(query, empty)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(5, 50))
+
+      val source = table("events")
+      val index = source.snapshotManager().latestSnapshot().indexManifest()
+      sql("DELETE FROM events WHERE id = 1")
+      assert(table("events").snapshotManager().latestSnapshot().indexManifest() != index)
+      val duplicate = refreshAndCheck(query, initial)
+      assert(duplicate.nextRowId() == initial.nextRowId())
+      assert(
+        duplicate.refreshState().scalarAggregates() == initial.refreshState().scalarAggregates())
+
+      sql("DELETE FROM events WHERE id = 4")
+      val replacement = refreshAndCheck(query, duplicate)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(10, 50))
+
+      sql("UPDATE events SET v = -2 WHERE id = 3")
+      val moved = refreshAndCheck(query, replacement)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(-2, 10))
+
+      sql("DELETE FROM events WHERE id = 2 OR id = 3")
+      val cleared = refreshAndCheck(query, moved)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(null, null))
+      assert(cleared.refreshState().scalarAggregates().asScala.forall(_.extremum() == null))
+    }
+  }
+
+  test("share replacement scans with separate bounds and skip files outside the candidate ranges") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("""INSERT INTO events
+            |SELECT CAST(id AS INT), CASE WHEN id = 1 THEN 0 ELSE 50 END,
+            |true, 1, 0 FROM range(1, 3, 1, 1)
+            |""".stripMargin)
+      sql("""INSERT INTO events
+            |SELECT CAST(id AS INT), CASE WHEN id = 3 THEN 2 ELSE 47 END,
+            |true, 1, 0 FROM range(3, 5, 1, 1)
+            |""".stripMargin)
+      sql("""INSERT INTO events
+            |SELECT CAST(id AS INT), CAST(id * 10 - 30 AS INT),
+            |true, 1, 0 FROM range(5, 7, 1, 1)
+            |""".stripMargin)
+      val query = "SELECT MIN(v) AS low, MAX(v) AS high, SUM(v) AS total FROM events"
+      val initial = createAndCheck(query)
+      val source = table("events")
+      val unrelated = fileAtRowId(source, 4L)
+
+      sql("UPDATE events SET v = CASE WHEN id = 1 THEN 1 ELSE 40 END WHERE id IN (1, 2)")
+      withUnavailableFile(source, unrelated) {
+        sql("REFRESH MATERIALIZED VIEW scalar_mv")
+      }
+      checkResult(query)
+      val refreshed = checkProgress()
+      assert(refreshed.id() == initial.id() + 1L)
+      assert(refreshed.nextRowId() == initial.nextRowId() + 1L)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(1, 47, 140L))
+    }
+  }
+
+  test("refresh filtered extrema with guarded operands and HAVING") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("""INSERT INTO events VALUES (1, 0, false, 1, 0), (2, 2, true, 1, 0),
+            |(3, 4, true, 1, 0), (4, 1, true, NULL, 0)""".stripMargin)
+      val query =
+        """SELECT MAX(10 DIV v) FILTER (WHERE enabled) AS high
+          |FROM events WHERE marker IS NOT NULL HAVING COUNT(*) > 0""".stripMargin
+      val initial = createAndCheck(query)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(5L))
+
+      sql("UPDATE events SET enabled = false WHERE id = 2")
+      val filtered = refreshAndCheck(query, initial)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(2L))
+      assert(filtered.refreshState().scalarAggregates().asScala.exists(_.extremum() == "2"))
+
+      sql("DELETE FROM events WHERE marker IS NOT NULL")
+      val hidden = refreshAndCheck(query, filtered)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Seq.empty)
+      sql("UPDATE events SET marker = 1 WHERE id = 4")
+      refreshAndCheck(query, hidden)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(10L))
+    }
+  }
+
+  test("read unchanged rows once when computed extrema cannot prune by equality") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("""INSERT INTO events
+            |SELECT CAST(id AS INT), CAST(id AS INT), true, 1, 0 FROM range(0, 512, 1, 1)
+            |""".stripMargin)
+      sql("""INSERT INTO events
+            |SELECT CAST(id AS INT), CAST(id AS INT), true, 1, 0 FROM range(512, 1024, 1, 1)
+            |""".stripMargin)
+      val query = "SELECT MIN(v % 1100) AS low, MAX(v % 1100) AS high FROM events"
+      val initial = createAndCheck(query)
+      sql("DELETE FROM events WHERE id IN (0, 1023)")
+
+      val records = stageMetric("internal.metrics.input.recordsRead") {
+        sql("REFRESH MATERIALIZED VIEW scalar_mv")
+      }
+      // Allow the two changed ranges to be read in addition to the one replacement scan.
+      assert(records > 0 && records <= 1032L)
+      checkResult(query)
+      assert(checkProgress().id() == initial.id() + 1L)
+    }
+  }
+
+  test("replay exact bigint and decimal extrema with date and boolean results") {
+    withTable("events", "scalar_mv") {
+      sql(
+        s"""CREATE TABLE events (id INT, v BIGINT, amount DECIMAL(38, 20), day DATE, active BOOLEAN)
+           |$dataEvolutionProperties""".stripMargin)
+      sql("""INSERT INTO events VALUES
+            |(1, -9223372036854775808L, -999999999999999999.00000000000000000001,
+            |DATE '1969-12-31', false),
+            |(2, 1L, 0.00000000000000000001, DATE '2025-01-01', true)""".stripMargin)
+      val query =
+        """SELECT MIN(v) AS low, MIN(amount) AS low_amount, MAX(amount) AS high_amount,
+          |MIN(day) AS first_day, MAX(active) AS any_active FROM events""".stripMargin
+      val initial = createAndCheck(query)
+      assert(initial.refreshState().scalarAggregates().asScala.forall(_.extremum() != null))
+
+      sql("UPDATE events SET active = false WHERE id = 2")
+      val boolean = refreshAndCheck(query, initial)
+      checkAnswer(
+        sql("SELECT low, low_amount, any_active FROM scalar_mv"),
+        Row(Long.MinValue, new JBigDecimal("-999999999999999999.00000000000000000001"), false))
+      sql("DELETE FROM events WHERE id = 1")
+      val refreshed = refreshAndCheck(query, boolean)
+      checkAnswer(
+        sql("SELECT low, low_amount, first_day FROM scalar_mv"),
+        Row(1L, new JBigDecimal("0.00000000000000000001"), java.sql.Date.valueOf("2025-01-01")))
+      assert(refreshed.refreshState().scalarAggregates().asScala.forall(_.extremum() != null))
+    }
+  }
+
+  test("rebuild scalar string extrema without collecting their values on the driver") {
+    withTable("events", "scalar_mv") {
+      createEvents("STRING")
+      sql(s"INSERT INTO events SELECT 1, CONCAT('a', $wideKey), true, 1, 0")
+      sql("CREATE MATERIALIZED VIEW scalar_mv AS SELECT MAX(v) AS high FROM events")
+      val initial = checkProgress()
+      assert(initial.refreshState().scalarAggregates().isEmpty)
+      checkAnswer(sql("SELECT LENGTH(high) FROM scalar_mv"), Row(1280001))
+
+      sql("INSERT INTO events VALUES (2, 'z', true, 1, 0)")
+      sql("REFRESH MATERIALIZED VIEW scalar_mv")
+      val refreshed = checkProgress()
+      assert(refreshed.id() == initial.id() + 1L)
+      assert(refreshed.refreshState().scalarAggregates().isEmpty)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row("z"))
+    }
+  }
+
+  test("incrementally count distinct tuples with FILTER and DV duplicate removal") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("""INSERT INTO events
+            |SELECT CAST(id AS INT), CASE WHEN id < 3 THEN 2 ELSE 3 END, true, 1, 0
+            |FROM range(1, 4, 1, 1)""".stripMargin)
+      sql("INSERT INTO events VALUES (4, 2, true, NULL, 0), (5, 9, false, 1, 0)")
+      sql("INSERT INTO events VALUES (6, 100, true, 100, 0)")
+      val query =
+        """SELECT COUNT(DISTINCT v, marker) FILTER (WHERE enabled) AS pairs,
+          |COUNT(DISTINCT v) FILTER (WHERE enabled) AS values_seen
+          |FROM events HAVING COUNT(*) > 0""".stripMargin
+      val initial = createAndCheck(query)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(3L, 3L))
+      val source = table("events")
+      val unrelated = fileAtRowId(source, 5L)
+      val index = source.snapshotManager().latestSnapshot().indexManifest()
+
+      sql("DELETE FROM events WHERE id = 1")
+      assert(table("events").snapshotManager().latestSnapshot().indexManifest() != index)
+      withUnavailableFile(source, unrelated) {
+        sql("REFRESH MATERIALIZED VIEW scalar_mv")
+      }
+      checkResult(query)
+      val duplicate = checkProgress()
+      assert(duplicate.id() == initial.id() + 1L)
+      assert(duplicate.nextRowId() == initial.nextRowId())
+
+      sql("DELETE FROM events WHERE id = 2")
+      withUnavailableFile(source, unrelated) {
+        sql("REFRESH MATERIALIZED VIEW scalar_mv")
+      }
+      checkResult(query)
+      val removed = checkProgress()
+      assert(removed.id() == duplicate.id() + 1L)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(2L, 3L))
+
+      sql("UPDATE events SET marker = 10 WHERE id = 4")
+      val added = refreshAndCheck(query, removed)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(3L, 3L))
+      assert(added.refreshState().scalarAggregates().asScala.forall(_.count() > 0L))
+    }
+  }
+
+  test("refresh distinct scalar counts with a distributed key set") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("""INSERT INTO events
+            |SELECT CAST(id AS INT), CAST(id AS INT), true, 1, 0 FROM range(1, 193, 1, 1)
+            |""".stripMargin)
+      val query = "SELECT COUNT(DISTINCT v) AS n, MIN(v) AS low, SUM(id) AS total FROM events"
+      val initial = createAndCheck(query)
+      sql("""INSERT INTO events
+            |SELECT CAST(id + 1000 AS INT), CAST(id AS INT), true, 1, 0
+            |FROM range(1, 257, 1, 1)""".stripMargin)
+      val appended = refreshAndCheck(query, initial)
+      checkAnswer(sql("SELECT n, low FROM scalar_mv"), Row(256L, 1))
+      assert(appended.refreshState().scalarAggregates().size() == 3)
+
+      sql("DELETE FROM events WHERE id > 1000")
+      refreshAndCheck(query, appended)
+      checkAnswer(sql("SELECT n, low FROM scalar_mv"), Row(192L, 1))
+    }
+  }
+
+  test("count floating point keys using Spark equality in a distributed probe") {
+    withTable("events", "scalar_mv") {
+      createEvents("DOUBLE")
+      sql("INSERT INTO events VALUES (1, -0.0D, true, 1, 0), (2, double('NaN'), true, 1, 0)")
+      val query = "SELECT COUNT(DISTINCT v) AS n FROM events"
+      val initial = createAndCheck(query)
+      sql("INSERT INTO events VALUES (3, 0.0D, true, 1, 0), (4, double('NaN'), true, 1, 0)")
+      val same = refreshAndCheck(query, initial)
+      assert(same.nextRowId() == initial.nextRowId())
+      assert(same.refreshState().scalarAggregates().get(0).count() == 2L)
+
+      sql("DELETE FROM events WHERE id = 1 OR id = 4")
+      val duplicates = refreshAndCheck(query, same)
+      assert(duplicates.nextRowId() == same.nextRowId())
+      sql("DELETE FROM events WHERE id = 2")
+      refreshAndCheck(query, duplicates)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(1L))
+    }
+  }
+
+  test("probe wide distinct keys within the Spark driver result limit") {
+    withTable("events", "scalar_mv") {
+      createEvents("STRING")
+      sql(s"INSERT INTO events SELECT 1, CONCAT('a', $wideKey), true, 1, 0")
+      val query = "SELECT COUNT(DISTINCT v) AS n FROM events"
+      val initial = createAndCheck(query)
+
+      sql(s"INSERT INTO events SELECT 2, CONCAT('a', $wideKey), true, 1, 0")
+      val duplicate = refreshAndCheck(query, initial)
+      assert(duplicate.nextRowId() == initial.nextRowId())
+      sql(s"INSERT INTO events SELECT 3, CONCAT('b', $wideKey), true, 1, 0")
+      val added = refreshAndCheck(query, duplicate)
+      assert(added.refreshState().scalarAggregates().get(0).count() == 2L)
+    }
+  }
+
+  test("match non-null distinct tuples containing a nested floating point key") {
+    withTable("events", "scalar_mv") {
+      sql(s"CREATE TABLE events (id INT, obj STRUCT<a: DOUBLE, b: INT>) $dataEvolutionProperties")
+      sql("INSERT INTO events VALUES (1, STRUCT(-0.0D, 1))")
+      val query = "SELECT COUNT(DISTINCT obj, 1) AS n FROM events"
+      val initial = createAndCheck(query)
+      sql("INSERT INTO events VALUES (2, STRUCT(0.0D, 1))")
+      val duplicate = refreshAndCheck(query, initial)
+      assert(duplicate.nextRowId() == initial.nextRowId())
+      sql("INSERT INTO events VALUES (3, STRUCT(CAST(NULL AS DOUBLE), 2)), (4, NULL)")
+      refreshAndCheck(query, duplicate)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(2L))
+    }
+  }
+
+  test("bound distinct membership probes for sampled and constant keys") {
+    withTable("events", "scalar_mv", "constant_mv") {
+      createEvents()
+      sql("""INSERT INTO events
+            |SELECT CAST(id AS INT), CAST((id % 1024) * 4 + (id DIV 1024) AS INT), true, 1, 0
+            |FROM range(0, 4096, 1, 4)""".stripMargin)
+      val query = "SELECT COUNT(DISTINCT v) AS n FROM events"
+      val initial = createAndCheck(query)
+      sql("CREATE MATERIALIZED VIEW constant_mv AS SELECT COUNT(DISTINCT 1) AS n FROM events")
+      sql("INSERT INTO events VALUES (4096, 2000, true, 1, 0)")
+      val records = stageMetric("internal.metrics.shuffle.write.recordsWritten") {
+        sql("REFRESH MATERIALIZED VIEW scalar_mv")
+      }
+      assert(records > 0 && records < 128L)
+      checkResult(query)
+      assert(checkProgress().id() == initial.id() + 1L)
+      val read = stageMetric("internal.metrics.input.recordsRead") {
+        sql("REFRESH MATERIALIZED VIEW constant_mv")
+      }
+      assert(read > 0 && read < 128L)
+      checkAnswer(sql("SELECT * FROM constant_mv"), Row(1L))
+      checkProgress("constant_mv")
+    }
+  }
+
+  test("preserve native Spark errors for computed DISTINCT inputs under FILTER") {
+    withTable("events", "scalar_mv") {
+      createEvents("STRING")
+      sql("INSERT INTO events VALUES (1, '10', true, 1, 0)")
+      val query =
+        "SELECT COUNT(DISTINCT CAST(v AS INT)) FILTER (WHERE enabled) AS n FROM events"
+      val initial = createAndCheck(query)
+      assert(initial.refreshState().scalarAggregates().isEmpty)
+
+      sql("INSERT INTO events VALUES (2, 'invalid', false, 1, 0)")
+      val native = intercept[Exception](sql(query).collect())
+      val refresh = intercept[Exception](sql("REFRESH MATERIALIZED VIEW scalar_mv"))
+      assert(native.getMessage.contains("CAST_INVALID_INPUT"))
+      assert(refresh.getMessage.contains("CAST_INVALID_INPUT"))
+      assert(table("scalar_mv").snapshotManager().latestSnapshot().id() == initial.id())
+    }
+  }
+
+  test("reject unsupported scalar aggregate functions and DISTINCT qualifiers") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      Seq("SUM(DISTINCT v)", "MIN(DISTINCT v)", "FIRST(v)").foreach {
         aggregate =>
           val failure = intercept[IllegalArgumentException] {
             sql(s"CREATE MATERIALIZED VIEW scalar_mv AS SELECT $aggregate FROM events")
@@ -405,6 +737,24 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
     sql(s"""CREATE TABLE events (
            |  id INT, v $valueType, enabled BOOLEAN, marker INT, unrelated INT
            |) $dataEvolutionProperties""".stripMargin)
+
+  private def stageMetric(name: String)(run: => Unit): Long = {
+    val records = new AtomicLong()
+    val listener = new SparkListener {
+      override def onStageCompleted(event: SparkListenerStageCompleted): Unit =
+        event.stageInfo.accumulables.valuesIterator
+          .filter(_.name.contains(name))
+          .flatMap(_.value)
+          .foreach(value => records.addAndGet(value.asInstanceOf[Long]))
+    }
+    Utils.waitUntilEventEmpty(spark)
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      run
+      Utils.waitUntilEventEmpty(spark)
+    } finally spark.sparkContext.removeSparkListener(listener)
+    records.get()
+  }
 
   private def createAndCheck(query: String): Snapshot = {
     sql(s"CREATE MATERIALIZED VIEW scalar_mv AS $query")
