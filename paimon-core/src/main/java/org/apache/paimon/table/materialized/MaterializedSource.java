@@ -264,6 +264,13 @@ final class MaterializedSource {
 
     static RefreshState progress(
             List<ScalarAggregateState> aggregates, MaterializedSource... sources) {
+        return progress(aggregates, Collections.emptyList(), sources);
+    }
+
+    static RefreshState progress(
+            List<ScalarAggregateState> aggregates,
+            List<String> bindings,
+            MaterializedSource... sources) {
         Map<String, Long> heads = new LinkedHashMap<>();
         Map<String, String> uuids = new LinkedHashMap<>();
         Map<String, String> schemas = new LinkedHashMap<>();
@@ -274,7 +281,7 @@ final class MaterializedSource {
             }
             schemas.put(source.identity, source.schemaVersion);
         }
-        return new RefreshState(heads, uuids, schemas, aggregates);
+        return new RefreshState(heads, uuids, schemas, aggregates, bindings);
     }
 
     @Nullable

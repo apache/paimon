@@ -44,6 +44,7 @@ public final class RefreshState implements Serializable {
     private final Map<String, String> sourceSnapshotUuids;
     private final Map<String, String> sourceSchemaVersions;
     private final List<ScalarAggregateState> scalarAggregates;
+    private final List<String> sourceBindings;
 
     public RefreshState(Map<String, Long> sourceSnapshots) {
         this(sourceSnapshots, null, null);
@@ -56,21 +57,27 @@ public final class RefreshState implements Serializable {
         this(sourceSnapshots, sourceSnapshotUuids, sourceSchemaVersions, null);
     }
 
+    public RefreshState(
+            Map<String, Long> sourceSnapshots,
+            @Nullable Map<String, String> sourceSnapshotUuids,
+            @Nullable Map<String, String> sourceSchemaVersions,
+            @Nullable List<ScalarAggregateState> scalarAggregates) {
+        this(sourceSnapshots, sourceSnapshotUuids, sourceSchemaVersions, scalarAggregates, null);
+    }
+
     @JsonCreator
     public RefreshState(
             @JsonProperty("sourceSnapshots") Map<String, Long> sourceSnapshots,
             @JsonProperty("sourceSnapshotUuids") @Nullable Map<String, String> sourceSnapshotUuids,
             @JsonProperty("sourceSchemaVersions") @Nullable
                     Map<String, String> sourceSchemaVersions,
-            @JsonProperty("scalarAggregates") @Nullable
-                    List<ScalarAggregateState> scalarAggregates) {
+            @JsonProperty("scalarAggregates") @Nullable List<ScalarAggregateState> scalarAggregates,
+            @JsonProperty("sourceBindings") @Nullable List<String> sourceBindings) {
         this.sourceSnapshots = Collections.unmodifiableMap(new LinkedHashMap<>(sourceSnapshots));
         this.sourceSnapshotUuids = copyOptionalMap(sourceSnapshotUuids);
         this.sourceSchemaVersions = copyOptionalMap(sourceSchemaVersions);
-        this.scalarAggregates =
-                scalarAggregates == null || scalarAggregates.isEmpty()
-                        ? Collections.emptyList()
-                        : Collections.unmodifiableList(new ArrayList<>(scalarAggregates));
+        this.scalarAggregates = copyOptionalList(scalarAggregates);
+        this.sourceBindings = copyOptionalList(sourceBindings);
     }
 
     @JsonGetter("sourceSnapshots")
@@ -96,6 +103,13 @@ public final class RefreshState implements Serializable {
         return scalarAggregates == null ? Collections.emptyList() : scalarAggregates;
     }
 
+    /** Physical source identities in query input order, including repeated references. */
+    @JsonGetter("sourceBindings")
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
+    public List<String> sourceBindings() {
+        return sourceBindings == null ? Collections.emptyList() : sourceBindings;
+    }
+
     @Override
     public boolean equals(Object other) {
         if (!(other instanceof RefreshState)) {
@@ -105,18 +119,29 @@ public final class RefreshState implements Serializable {
         return sourceSnapshots.equals(that.sourceSnapshots)
                 && sourceSnapshotUuids().equals(that.sourceSnapshotUuids())
                 && sourceSchemaVersions().equals(that.sourceSchemaVersions())
-                && scalarAggregates().equals(that.scalarAggregates());
+                && scalarAggregates().equals(that.scalarAggregates())
+                && sourceBindings().equals(that.sourceBindings());
     }
 
     @Override
     public int hashCode() {
         return Objects.hash(
-                sourceSnapshots, sourceSnapshotUuids(), sourceSchemaVersions(), scalarAggregates());
+                sourceSnapshots,
+                sourceSnapshotUuids(),
+                sourceSchemaVersions(),
+                scalarAggregates(),
+                sourceBindings());
     }
 
     private static <T> Map<String, T> copyOptionalMap(@Nullable Map<String, T> values) {
         return values == null || values.isEmpty()
                 ? Collections.emptyMap()
                 : Collections.unmodifiableMap(new LinkedHashMap<>(values));
+    }
+
+    private static <T> List<T> copyOptionalList(@Nullable List<T> values) {
+        return values == null || values.isEmpty()
+                ? Collections.emptyList()
+                : Collections.unmodifiableList(new ArrayList<>(values));
     }
 }

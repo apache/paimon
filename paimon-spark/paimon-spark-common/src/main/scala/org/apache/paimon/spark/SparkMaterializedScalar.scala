@@ -36,14 +36,8 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.util.TypeUtils
-import org.apache.spark.sql.connector.expressions.{Expression => V2Expression, Literal => V2Literal, NamedReference}
-import org.apache.spark.sql.connector.expressions.filter.{Predicate => SparkPredicate}
-import org.apache.spark.sql.connector.read.ScanBuilder
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.paimon.shims.SparkShimLoader
-import org.apache.spark.sql.types.{BooleanType, ByteType, DateType, Decimal, DecimalType, DoubleType, IntegerType, LongType, ShortType, StringType, StructType}
-import org.apache.spark.sql.util.CaseInsensitiveStringMap
-import org.apache.spark.unsafe.types.UTF8String
+import org.apache.spark.sql.types.{BooleanType, ByteType, DateType, Decimal, DecimalType, DoubleType, IntegerType, LongType, ShortType, StructType}
 
 import java.math.{BigDecimal => JBigDecimal}
 import java.util.{Collections, List => JList, Optional}
@@ -278,52 +272,9 @@ final private[spark] class SparkMaterializedScalar(
     if (input == null) {
       return pin(plan, input, None)
     }
-    val partitions = input.partitionKeys().asScala.toSet
-    val table = new SparkTable(input) {
-      override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
-        new PaimonScanBuilder(input) {
-          override def pushPredicates(predicates: Array[SparkPredicate]): Array[SparkPredicate] = {
-            val (safe, residual) = predicates.partition(canPushFilter(_, partitions))
-            val unsupported = super.pushPredicates(safe)
-            hasPostScanPredicates = hasPostScanPredicates || residual.nonEmpty
-            unsupported ++ residual
-          }
-        }
-    }
-    // Preserve both the pinned read schema and Spark's normal aggregate pushdown.
-    val scan = SparkShimLoader.shim.copyDataSourceV2Relation(relation, table, relation.output)
+    val scan = SparkMaterializedQuery.pinnedRelation(relation, input)
     plan.transformUp { case source: DataSourceV2Relation if source == relation => scan }
   }
-
-  // Catalyst simplifies filters before handing them to the scan builder. Keep predicates
-  // whose file comparisons can differ from Spark's equality or ordering as residuals.
-  private def canPushFilter(expression: V2Expression, partitions: Set[String]): Boolean =
-    expression match {
-      case filter: SparkPredicate if filter.name() == "IS_NULL" || filter.name() == "IS_NOT_NULL" =>
-        filter.children() match {
-          case Array(field: NamedReference) => sourceColumn(field).isDefined
-          case _ => false
-        }
-      case field: NamedReference =>
-        sourceColumn(field).exists {
-          attribute =>
-            SparkMaterializedView.supportsFileComparison(attribute.dataType) ||
-            (attribute.dataType == StringType && partitions.contains(attribute.name))
-        }
-      case literal: V2Literal[_] =>
-        literal.value() match {
-          case value: UTF8String => UTF8String.fromString(value.toString) == value
-          case _ => true
-        }
-      case filter: SparkPredicate => filter.children().forall(canPushFilter(_, partitions))
-      case _ => false
-    }
-
-  private def sourceColumn(field: NamedReference): Option[AttributeReference] =
-    field.fieldNames() match {
-      case Array(name) => relation.output.find(_.name == name)
-      case _ => None
-    }
 
   private def dataset(query: LogicalPlan): DataFrame = PaimonUtils.createDataset(spark, query)
 

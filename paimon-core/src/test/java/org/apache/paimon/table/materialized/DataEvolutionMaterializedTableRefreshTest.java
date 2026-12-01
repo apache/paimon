@@ -634,6 +634,54 @@ public class DataEvolutionMaterializedTableRefreshTest {
     }
 
     @Test
+    void testQueryRebuildsWhenTheStartingSnapshotExpiresAfterPlanning() throws Exception {
+        Snapshot initial = append(source, event(10, 100, true));
+        FileStoreTable output =
+                createTable("query_result", dataEvolutionSchema().column("id", DataTypes.INT()));
+        DataEvolutionMaterializedQueryRefresh refresh =
+                new DataEvolutionMaterializedQueryRefresh(
+                        output,
+                        Collections.singletonList(
+                                new DataEvolutionMaterializedQueryRefresh.Source(
+                                        source, Collections.singletonList("id"))),
+                        Collections.singletonList(0));
+        AtomicInteger attempts = new AtomicInteger();
+        DataEvolutionMaterializedQueryRefresh.QueryWriter writer =
+                (inputs, full, sink) -> {
+                    if (!full) {
+                        attempts.incrementAndGet();
+                        source.snapshotManager().deleteSnapshot(initial.id());
+                        DataEvolutionMaterializedQueryRefresh.readChangedInputs(
+                                () -> inputs.get(0).before().newReadBuilder().newScan().plan());
+                        return;
+                    }
+                    ReadBuilder read =
+                            inputs.get(0).after().newReadBuilder().withReadType(output.rowType());
+                    try (RecordReaderIterator<InternalRow> rows =
+                                    new RecordReaderIterator<>(
+                                            read.newRead().createReader(read.newScan().plan()));
+                            BatchTableWrite write =
+                                    sink.writeTable().newBatchWriteBuilder().newWrite()) {
+                        while (rows.hasNext()) {
+                            write.write(rows.next());
+                        }
+                        sink.addFiles(write.prepareCommit());
+                    }
+                };
+        refresh.refresh(writer);
+        Snapshot head = append(source, event(11, 110, true));
+        refresh.refresh(writer);
+
+        assertThat(attempts.get()).isEqualTo(1);
+        Snapshot rebuilt = latest(output);
+        assertThat(rebuilt.id()).isEqualTo(2);
+        assertThat(rebuilt.commitKind()).isEqualTo(Snapshot.CommitKind.OVERWRITE);
+        assertThat(rebuilt.totalRecordCount()).isEqualTo(2);
+        assertThat(rebuilt.refreshState().sourceSnapshots())
+                .containsOnly(entry(sourceId(), head.id()));
+    }
+
+    @Test
     void testRebuildToEmptyOverwritesAllTargetPartitions() throws Exception {
         target =
                 createTable(

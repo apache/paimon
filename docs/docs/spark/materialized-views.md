@@ -29,8 +29,9 @@ a frequently queried projection, such as values extracted from a VARIANT column.
 Use Spark 4.1 with a [Paimon catalog](./catalogs) and the Paimon Spark SQL extensions.
 The query can project or deduplicate columns and deterministic Spark built-in expressions from one
 [Data Evolution table](../multimodal-table/data-evolution), join two Data Evolution tables
-on equal keys, or aggregate one Data Evolution table with an optional `GROUP BY`. Each form supports
-an optional `WHERE` clause.
+on equal keys, or aggregate one Data Evolution table with an optional `GROUP BY`. It can also
+combine projections and filters from multiple Data Evolution tables with `UNION ALL`.
+Each form supports an optional `WHERE` clause.
 Use the current branch head of each source. Unqualified source names resolve in the view's
 database. Qualify a source name when it is in another database or catalog.
 
@@ -98,6 +99,24 @@ is unavailable, or filtered changes exceed the in-memory budget.
 Run refreshes for a given view one at a time and use the same SQL session settings, such as
 the session time zone, for creation and refresh. Use `DROP TABLE` to remove the
 materialization. Recreate the view to change its query definition.
+
+## Combine projections with UNION ALL
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.all_events AS
+SELECT id, payload FROM events WHERE enabled
+UNION ALL
+SELECT id, payload FROM archived_events WHERE enabled;
+
+REFRESH MATERIALIZED VIEW paimon.default.all_events;
+```
+
+Both inputs are Data Evolution tables. Paimon evaluates the affected row-ID ranges in each
+source at its previous and current snapshots. Spark applies the difference in result
+multiplicity across the branches, so identical copies that move between sources can retain
+their existing target rows. Paimon commits every source position with the refreshed data
+in one snapshot. It can rebuild if history is unavailable, the read schema changes, or a
+source name resolves to a different table.
 
 ## Distinct projections
 
