@@ -29,9 +29,9 @@ a frequently queried projection, such as values extracted from a VARIANT column.
 Use Spark 4.1 with a [Paimon catalog](./catalogs) and the Paimon Spark SQL extensions.
 The query can project or deduplicate columns and deterministic Spark built-in expressions from one
 [Data Evolution table](../multimodal-table/data-evolution), join Data Evolution inputs on
-equal keys, or aggregate one Data Evolution table with an optional `GROUP BY`. It can also
-combine projections and filters from multiple Data Evolution tables with set operations
-and expand rows with built-in generators. It can also use Spark window functions.
+equal keys, or aggregate their results with an optional `GROUP BY`. It can also combine
+projections and filters from multiple Data Evolution tables with set operations, expand
+rows with built-in generators, and use Spark window functions.
 Nonrecursive `WITH` clauses can compose these queries. A `WHERE` clause can use
 supported predicate subqueries.
 Use the current branch head of each source. Unqualified source names resolve in the view's
@@ -177,10 +177,18 @@ REFRESH MATERIALIZED VIEW paimon.default.annotated_events;
 ```
 
 Paimon collects affected key tuples from changed row-ID ranges in the previous and
-current source snapshots. Spark evaluates the join for those tuples at both snapshots,
-preserving the NULL semantics of `=` and `<=>` and applying the WHERE to the join
-results. When reading keys separately could change the evaluation of an input expression,
-refresh runs the original query at the current pinned source snapshots.
+current source snapshots. For an eligible inner join, every changed pair includes a
+changed row from at least one side. Spark processes the two sides separately and
+assigns pairs that change on both sides to one input. This avoids replaying pairs
+of unchanged rows at the same key. For an eligible full outer join of two tables,
+Spark also updates unchanged rows whose key gains its first match or loses its last.
+Semi and anti joins can use the same first-match and last-match checks when only
+their right input changes.
+
+Refresh preserves the NULL semantics of `=` and `<=>` and applies the WHERE to
+the join results. When reading keys separately could change the evaluation of an
+input expression, refresh runs the original query at the current pinned source
+snapshots.
 
 Paimon can prune source files by affected keys when file comparisons match Spark
 semantics. A mixed key can use a bounded sample of its fixed-width columns for file
@@ -222,8 +230,10 @@ empty, contains a NULL, or has only non-NULL keys. With non-NULL keys on the rig
 the affected keys determine which non-NULL left rows change. A duplicate right key
 can leave membership unchanged. When the right result becomes empty or nonempty,
 refresh also includes NULL left keys. A change between a NULL-blocked and an
-unblocked result can affect all left rows. Refresh skips evaluation of the result at
-a snapshot whose right side blocks it.
+unblocked result can affect all left rows. If a right-side NULL blocks the entire
+view, refresh can clear the result through an empty overwrite and advance both
+source positions. When the last blocking NULL disappears, refresh populates the
+view from the current inputs.
 
 ## Refresh window functions
 
@@ -310,9 +320,9 @@ GROUP BY GROUPING SETS ((enabled, id), (enabled));
 For `COUNT`, `COUNT(DISTINCT ...)`, and eligible `MIN`, `MAX`, `SUM`, and `AVG`
 inputs, refresh can recompute the affected groups at the previous and current
 snapshots. Spark uses the full grouping key, including the grouping level for
-grouped subtotals. The SELECT can omit grouping columns. When a column is shared
-by all grouping sets, its values can prune unrelated files. A grand total can
-require the full input.
+grouped subtotals. The SELECT can omit grouping columns. Refresh can
+prune grouping sets whose constant keys cannot match the changed keys and use the
+remaining grouping sets to prune source files.
 
 For an eligible grouped projection with the group keys and an unfiltered row
 count, refresh can apply signed count changes and sums of `TINYINT`, `SMALLINT`,
@@ -325,9 +335,16 @@ unchanged source files within an affected group.
 
 When a small set of source changes leaves the row counts, non-NULL counts,
 and contributing sums unchanged, refresh can skip eligible groups even if the
-query hides their keys or uses `HAVING`. Refresh uses the original pinned query
-when Spark's numerical result cannot be replayed exactly. Floating-point inputs
-and potentially overflowing sums are examples.
+query hides their keys or uses `HAVING`. This can also skip a grand total during
+a group-key move. For a complete grouping-set result that projects `COUNT(*)`
+and compatible integer measures, refresh can derive a hidden grand total from
+the target values. Each input row contributes once to each grouping set.
+An eligible average needs a matching non-NULL count. The refresh updates the total
+and replays affected detail groups in one commit.
+
+Refresh uses the original pinned query when Spark's numerical result cannot be
+replayed exactly. Floating-point inputs and potentially overflowing sums are
+examples.
 
 ### Simple groups
 
@@ -356,23 +373,48 @@ or the affected keys or projected changes exceed the incremental budget. It also
 the previous aggregate values cannot be reproduced exactly. Examples include floating-point
 `SUM` and `AVG`, and sums whose accumulator can overflow given the source size and value type.
 
+## Pivot grouped results
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.event_status_totals AS
+SELECT id, active_count, inactive_count
+FROM (SELECT id, enabled FROM events)
+PIVOT (COUNT(*) FOR enabled IN (true AS active_count, false AS inactive_count));
+
+REFRESH MATERIALIZED VIEW paimon.default.event_status_totals;
+```
+
+An eligible grouped `PIVOT` refreshes the groups affected by source changes.
+Rows whose pivot value is outside the listed cells still contribute to group
+existence. A pivot without grouping columns uses the original pinned query.
+
 ## Scalar aggregates
 
-A scalar aggregate operates on all qualifying rows of one Data Evolution table. Use
-`COUNT`, `COUNT(DISTINCT ...)`, `SUM`, `AVG`, `MIN`, or `MAX`. A query can combine these
-aggregates and use `WHERE`, `HAVING`, and aggregate `FILTER` clauses.
+A scalar aggregate operates on all qualifying rows of a Data Evolution input or
+a supported compound query. Use `COUNT`, `COUNT(DISTINCT ...)`, `SUM`, `AVG`, `MIN`, or
+`MAX`. A query can combine these aggregates and use `WHERE`, `HAVING`, and aggregate
+`FILTER` clauses.
 
 ```sql
 CREATE MATERIALIZED VIEW paimon.default.event_totals AS
-SELECT COUNT(*) AS events, SUM(id) AS id_sum, AVG(id) AS average_id
+SELECT COUNT(*) AS events, COUNT(id) AS id_count, SUM(id) AS id_sum, AVG(id) AS average_id
 FROM events
 WHERE enabled;
 
 REFRESH MATERIALIZED VIEW paimon.default.event_totals;
 ```
 
-Refresh pins the current source snapshot. Spark evaluates the complete scalar query when
-qualifying rows may have changed, when the read schema changes, or when the required source
-history is unavailable. Paimon replaces the result and commits the source position in the same
-target snapshot. If changed row-ID ranges and eligible `WHERE` predicates establish that the
-result is unaffected, Paimon advances only the source position.
+Refresh can apply changes to projected counts and exact sums of `TINYINT`,
+`SMALLINT`, or `INT` values using the previous target snapshot. An eligible
+`AVG` uses a matching non-NULL count and a sum that is projected or can be
+recovered exactly. For supported fixed-width extrema, Spark searches unchanged
+rows when a deleted or updated value may remove the previous extreme.
+`COUNT(DISTINCT ...)` checks for surviving copies of each affected non-NULL tuple.
+An eligible `COUNT(*)` over an inner equijoin multiplies per-key row counts so the
+refresh can avoid enumerating matching pairs.
+
+When numerical bounds, SQL evaluation, or missing projected aggregate values
+require complete evaluation, Spark runs the original query at the pinned source
+snapshots. Schema changes and missing history can also trigger a rebuild.
+Paimon commits the result and all source positions together. If a check proves
+that the scalar result is unchanged, refresh advances only the source positions.
