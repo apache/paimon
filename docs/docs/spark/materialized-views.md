@@ -46,9 +46,10 @@ The backing table inherits the catalog's file format. It supports Parquet, ROW, 
 and Avro. Paimon uses Parquet by default.
 In Spark, the view exposes the columns of the `SELECT`.
 Paimon stores the query in the backing table's `materialized-table.definition-query`
-property. For a single-source projection without `WHERE`, backing files preserve source row IDs
-through their `firstRowId` and row count. Deletion vectors hide positions of deleted source
-rows. Filtered projections, distinct projections, joins, and aggregates allocate target row IDs.
+property. For a plain `SELECT` over one source table with no `WHERE` or `DISTINCT`, the backing
+files preserve source row IDs through their `firstRowId` and row count. Deletion vectors hide
+positions of deleted source rows. Filtered projections, distinct projections, joins, and
+aggregates allocate target row IDs.
 
 ```sql
 CREATE TABLE paimon.default.events (
@@ -85,12 +86,12 @@ REFRESH MATERIALIZED VIEW paimon.default.pose_mv;
 SELECT * FROM paimon.default.pose_mv ORDER BY id;
 ```
 
-For a single-source projection, the refresh pins the latest source snapshot and evaluates changes on
-the Spark driver. A query without `WHERE` rebuilds affected target row-ID ranges. A filtered
-query evaluates the affected rows in the previous and current source snapshots, then applies
-the change in the count of each projected result. Both paths handle partial-column updates
-and deletion-vector changes. Paimon commits the refreshed data and source progress in the
-same target snapshot. An unchanged source keeps the current target snapshot.
+For a single-source projection without `DISTINCT`, the refresh pins the latest source snapshot
+and evaluates changes on the Spark driver. A query without `WHERE` rebuilds affected target
+row-ID ranges. A filtered query evaluates the affected rows in the previous and current source
+snapshots, then applies the change in the count of each projected result. Both paths handle
+partial-column updates and deletion-vector changes. Paimon commits the refreshed data and source
+progress in the same target snapshot. An unchanged source keeps the current target snapshot.
 Paimon can rebuild the view when the source read schema changes, the required source history
 is unavailable, or filtered changes exceed the in-memory budget.
 
@@ -111,7 +112,8 @@ For a distinct projection over one Data Evolution table, Spark evaluates project
 in the changed row-ID ranges. Paimon inserts a tuple when its first occurrence appears and
 removes it when its last occurrence disappears. Spark compares NULL values as equal for this
 membership check. When a few changed tuples have physical keys, file statistics can prune the
-search for surviving copies. The target rows for unchanged tuples keep their row IDs.
+search for surviving copies. Spark filters the surviving tuples by the candidate keys before
+the shuffle. The target rows for unchanged tuples keep their row IDs.
 
 Projections of boolean, integer, date, and decimal values can refresh incrementally.
 Other projected types use full Spark evaluation. Missing history, read schema changes,
