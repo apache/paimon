@@ -307,12 +307,27 @@ FROM events
 GROUP BY GROUPING SETS ((enabled, id), (enabled));
 ```
 
-For `COUNT`, `COUNT(DISTINCT ...)`, and supported `MIN` and `MAX` inputs, refresh
-recomputes the affected groups at the previous and current snapshots. Spark uses
-the full grouping key, including the grouping level for grouped subtotals. The SELECT
-can omit grouping columns. When a column is shared by all grouping sets, its values
-can prune unrelated files. A grand total can require the full input. Compound groups
-with `SUM` or `AVG` use full Spark evaluation.
+For `COUNT`, `COUNT(DISTINCT ...)`, and eligible `MIN`, `MAX`, `SUM`, and `AVG`
+inputs, refresh can recompute the affected groups at the previous and current
+snapshots. Spark uses the full grouping key, including the grouping level for
+grouped subtotals. The SELECT can omit grouping columns. When a column is shared
+by all grouping sets, its values can prune unrelated files. A grand total can
+require the full input.
+
+For an eligible grouped projection with the group keys and an unfiltered row
+count, refresh can apply signed count changes and sums of `TINYINT`, `SMALLINT`,
+or `INT` values to the values stored in the target snapshot. `SUM` needs a
+matching count of non-NULL input values. `AVG` can reuse a matching sum and
+count. The aggregate arguments and their `FILTER` conditions must match.
+For an eligible single-source append, refresh can merge projected counts,
+integer sums, and extrema with the stored values. These paths can skip
+unchanged source files within an affected group.
+
+When a small set of source changes leaves the row counts, non-NULL counts,
+and contributing sums unchanged, refresh can skip eligible groups even if the
+query hides their keys or uses `HAVING`. Refresh uses the original pinned query
+when Spark's numerical result cannot be replayed exactly. Floating-point inputs
+and potentially overflowing sums are examples.
 
 ### Simple groups
 
