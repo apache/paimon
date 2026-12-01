@@ -19,24 +19,21 @@
 package org.apache.paimon.table.materialized;
 
 import org.apache.paimon.RefreshState;
-import org.apache.paimon.ScalarAggregateState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.annotation.Experimental;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.TableCommitImpl;
-import org.apache.paimon.utils.Range;
 
 import javax.annotation.Nullable;
 
 import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Optional;
 import java.util.UUID;
-import java.util.function.Supplier;
 
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.checkCurrentSchema;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.newCommit;
@@ -77,89 +74,39 @@ public final class DataEvolutionMaterializedScalarRefresh {
         MaterializedSource version =
                 new MaterializedSource(
                         source, columns, MaterializedSource.sourceIdentity(source), previous);
-        if (version.unchanged) {
+        if (version.unchanged && version.start != null) {
             return;
         }
 
+        // The scalar result can depend on the read schema even before the first source snapshot.
+        boolean overwrite = version.start == null || needsOverwrite(version);
         String user = "materialized-table-" + UUID.randomUUID();
-        try (TableCommitImpl commit = newCommit(target, user, true)) {
-            Result planned = previous == null ? null : planResult(query, version, previous);
-            Result result = planned == null ? query.bootstrap(target, version.after()) : planned;
-            if (!result.overwrite) {
-                commit.withOverwrite(null);
-            }
-            RefreshState state = MaterializedSource.progress(result.aggregates, version);
-            publish(commit, result.messages, state, user);
+        try (TableCommitImpl commit = newCommit(target, user, overwrite)) {
+            List<CommitMessage> messages =
+                    overwrite ? query.write(target, version.after()) : Collections.emptyList();
+            publish(commit, messages, MaterializedSource.progress(version), user);
         }
     }
 
-    @Nullable
-    private Result planResult(ScalarQuery query, MaterializedSource version, RefreshState previous)
-            throws Exception {
+    private boolean needsOverwrite(MaterializedSource version) throws IOException {
         try {
-            Optional<List<Range>> ranges = version.changesWithEmptyStart();
-            if (!ranges.isPresent()) {
-                return null;
-            }
-            List<ScalarAggregateState> aggregates = previous.scalarAggregates();
-            if (ranges.get().isEmpty()
-                    || (aggregates.isEmpty()
-                            && !version.hasCandidateChanges(scanPredicate, ranges.get()))) {
-                return new Result(Collections.emptyList(), aggregates, false);
-            }
-            return aggregates.isEmpty()
-                    ? null
-                    : query.advance(
-                                    target,
-                                    aggregates,
-                                    version.before(),
-                                    version.after(),
-                                    ranges.get(),
-                                    () -> version.unchangedRanges(ranges.get()))
-                            .orElse(null);
-        } catch (Exception e) {
+            return version.changes()
+                    .map(ranges -> version.hasCandidateChanges(scanPredicate, ranges))
+                    .orElse(true);
+        } catch (IOException | RuntimeException e) {
             if (findThrowable(e, FileNotFoundException.class).isPresent()) {
-                return null;
+                return true;
             }
             throw e;
         }
     }
 
-    /** Evaluates the scalar result at pinned source snapshots. */
+    /** Evaluates the scalar result at a pinned source snapshot. */
+    @FunctionalInterface
     public interface ScalarQuery {
 
-        /** Evaluates the complete result. A null input denotes an empty source. */
-        Result bootstrap(FileStoreTable target, @Nullable FileStoreTable input) throws Exception;
-
-        /** Advances the saved state using the pinned snapshots, or requests a rebuild. */
-        Optional<Result> advance(
-                FileStoreTable target,
-                List<ScalarAggregateState> aggregates,
-                @Nullable FileStoreTable before,
-                @Nullable FileStoreTable after,
-                List<Range> changes,
-                Supplier<List<Range>> unchanged)
+        /** Writes the complete result. A null input denotes an empty source. */
+        List<CommitMessage> write(FileStoreTable target, @Nullable FileStoreTable input)
                 throws Exception;
-    }
-
-    /** The resulting aggregate state and optional replacement of the single projected row. */
-    public static final class Result {
-
-        private final List<CommitMessage> messages;
-        private final List<ScalarAggregateState> aggregates;
-        private final boolean overwrite;
-
-        /**
-         * If overwrite is false only the refresh state changes. Otherwise the staged messages
-         * replace the result.
-         */
-        public Result(
-                List<CommitMessage> messages,
-                List<ScalarAggregateState> aggregates,
-                boolean overwrite) {
-            this.messages = messages;
-            this.aggregates = aggregates;
-            this.overwrite = overwrite;
-        }
     }
 }

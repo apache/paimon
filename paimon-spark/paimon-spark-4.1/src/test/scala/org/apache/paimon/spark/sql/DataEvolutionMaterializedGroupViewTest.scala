@@ -317,8 +317,6 @@ class DataEvolutionMaterializedGroupViewTest extends PaimonSparkTestBase {
     val state = snapshot.refreshState()
     assert(
       state.sourceSnapshots().asScala.toMap == Map(identity -> latest.map(_.id()).getOrElse(0L)))
-    assert(state.sourceSnapshotUuids().asScala.toMap == latest.map(s => identity -> s.uuid()).toMap)
-    assert(state.sourceSchemaVersions().asScala.keySet == Set(identity))
     snapshot
   }
 

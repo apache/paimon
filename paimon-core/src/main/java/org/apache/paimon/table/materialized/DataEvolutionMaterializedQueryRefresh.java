@@ -53,6 +53,7 @@ import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -77,10 +78,8 @@ public final class DataEvolutionMaterializedQueryRefresh {
 
     private final FileStoreTable target;
     private final List<Source> sources;
-    private final List<Integer> bindingOrder;
 
-    public DataEvolutionMaterializedQueryRefresh(
-            FileStoreTable target, List<Source> sources, List<Integer> bindingOrder) {
+    public DataEvolutionMaterializedQueryRefresh(FileStoreTable target, List<Source> sources) {
         validateTarget(target);
         validateReadScope(target, "target");
         for (Source source : sources) {
@@ -88,7 +87,6 @@ public final class DataEvolutionMaterializedQueryRefresh {
         }
         this.target = target;
         this.sources = new ArrayList<>(sources);
-        this.bindingOrder = new ArrayList<>(bindingOrder);
     }
 
     public void refresh(QueryWriter writer) throws Exception {
@@ -112,9 +110,8 @@ public final class DataEvolutionMaterializedQueryRefresh {
                         i, MaterializedSource.qualifyIdentity(identity, sources.get(i).table));
             }
         }
-        List<String> bindings =
-                bindingOrder.stream().map(identities::get).collect(Collectors.toList());
-        if (previous != null && !bindings.equals(previous.sourceBindings())) {
+        if (previous != null
+                && !previous.sourceSnapshots().keySet().equals(new HashSet<>(identities))) {
             previous = null;
         }
 
@@ -128,11 +125,8 @@ public final class DataEvolutionMaterializedQueryRefresh {
         }
         MaterializedSource[] versions =
                 inputs.stream().map(input -> input.version).toArray(MaterializedSource[]::new);
-        RefreshState progress =
-                MaterializedSource.progress(Collections.emptyList(), bindings, versions);
-        if (previous != null
-                && inputs.stream().allMatch(input -> input.version.unchanged)
-                && progress.equals(previous)) {
+        RefreshState progress = MaterializedSource.progress(versions);
+        if (previous != null && inputs.stream().allMatch(input -> input.version.unchanged)) {
             return;
         }
 

@@ -39,7 +39,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.planning.{OperationHelper, PhysicalOperation}
 import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Expand, Filter, Generate, Join, LogicalPlan, Project, SetOperation, SubqueryAlias, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Expand, Filter, Generate, Join, LocalRelation, LogicalPlan, Project, SetOperation, SubqueryAlias, Union}
 import org.apache.spark.sql.catalyst.trees.TreePattern
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
 import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, TableCatalog}
@@ -340,22 +340,23 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
           },
           "A scalar materialized view supports COUNT, SUM, AVG, MIN, and MAX. Only COUNT may use DISTINCT."
         )
+        val execution = new SparkMaterializedQuery(spark, output)
+        val writer: DataEvolutionMaterializedScalarRefresh.ScalarQuery = (target, input) => {
+          val pinned = if (input == null) {
+            LocalRelation(relation.output)
+          } else {
+            SparkMaterializedQuery.pinnedRelation(relation, input)
+          }
+          val result = plan.transformUp {
+            case source: DataSourceV2Relation if source == relation => pinned
+          }
+          execution.write(target, PaimonUtils.createDataset(spark, result))
+        }
         BoundDefinition(
           output,
-          target => {
-            val query = new SparkMaterializedScalar(
-              spark,
-              plan,
-              aggregate,
-              aggregates,
-              relation,
-              scan,
-              output,
-              target.rowType())
+          target =>
             new DataEvolutionMaterializedScalarRefresh(table, target, columns, scan.orNull)
-              .refresh(query)
-          }
-        )
+              .refresh(writer))
     }
   }
 

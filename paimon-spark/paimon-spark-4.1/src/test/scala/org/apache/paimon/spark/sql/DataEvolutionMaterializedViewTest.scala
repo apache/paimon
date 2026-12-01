@@ -286,7 +286,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
     }
   }
 
-  test("bootstrap with the latest source schema after DDL alone") {
+  test("bootstrap and refresh with the latest source schema after DDL alone") {
     withTable("events", "pose_mv") {
       sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
       sql("INSERT INTO events VALUES (1)")
@@ -301,7 +301,11 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       val bootstrap = table("pose_mv").snapshotManager().latestSnapshot()
       checkProgress(bootstrap, head)
       sql("REFRESH MATERIALIZED VIEW pose_mv")
-      assert(table("pose_mv").snapshotManager().latestSnapshot() == bootstrap)
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(1, null))
+      val refreshed = table("pose_mv").snapshotManager().latestSnapshot()
+      assert(refreshed.id() == bootstrap.id() + 1L)
+      assert(refreshed.commitKind() == Snapshot.CommitKind.OVERWRITE)
+      checkProgress(refreshed, head)
     }
   }
 
@@ -778,8 +782,6 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
     val sourceId = s"${sourceTable.uuid()}@${sourceTable.snapshotManager().branch()}"
     val progress = target.refreshState()
     assert(progress.sourceSnapshots().asScala.toMap == Map(sourceId -> Long.box(source.id())))
-    assert(progress.sourceSnapshotUuids().get(sourceId) == source.uuid())
-    assert(progress.sourceSchemaVersions().containsKey(sourceId))
   }
 
   private def rowIds(name: String): Map[Int, Long] = {
