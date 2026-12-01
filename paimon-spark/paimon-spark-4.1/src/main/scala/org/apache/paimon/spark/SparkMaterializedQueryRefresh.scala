@@ -26,25 +26,45 @@ import org.apache.paimon.table.source.{InnerTableScan, ReadBuilder, ReadBuilderI
 import org.apache.paimon.utils.Range
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, MetadataAttribute}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, Project, Union}
+import org.apache.spark.sql.catalyst.{InternalRow => CatalystRow}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeSet, BinaryComparison, Coalesce, EqualNullSafe, EqualTo, ExplodeBase, Expression, In, Inline, InSet, IsNotNull, IsNull, JsonTuple, Literal, MetadataAttribute, Not, Or, Stack}
+import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
+import org.apache.spark.sql.catalyst.optimizer.PushDownPredicates
+import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Expand, Filter, Generate, HintInfo, Join, JoinHint, Limit, LocalRelation, LogicalPlan, Project, SetOperation, SHUFFLE_MERGE, Union}
+import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.paimon.shims.SparkShimLoader
+import org.apache.spark.sql.types.{DoubleType, FloatType, StringType, TimestampNTZType, TimestampType}
 
 import java.util.{List => JList, Map => JMap}
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable
 
-/** Builds snapshot-pinned Spark plans for compound projections. */
+/** Builds snapshot-pinned Spark plans for multi-row queries. */
 private[spark] object SparkMaterializedQueryRefresh {
+
+  private val MaxLocalKeys = 128
+  private val MaxKeyPredicateTerms = 256
+  private val DistributedLookupHint = JoinHint(None, Some(HintInfo(Some(SHUFFLE_MERGE))))
 
   def bind(spark: SparkSession, query: LogicalPlan): FileStoreTable => Unit = {
     require(
-      query.exists(_.isInstanceOf[Union]) && !query.exists {
-        case _: Project | _: Filter | _: Union | _: DataSourceV2Relation => false
+      !query.exists {
+        case _: Project | _: Filter | _: Distinct | _: Expand | _: SetOperation | _: Union |
+            _: DataSourceV2Relation =>
+          false
+        case generate: Generate =>
+          generate.generator match {
+            case _: ExplodeBase | _: Inline | _: JsonTuple | _: Stack => false
+            case generator =>
+              !generator
+                .isInstanceOf[org.apache.spark.sql.catalyst.expressions.variant.VariantExplode]
+          }
         case _ => true
       },
-      "Query refresh requires UNION ALL over Data Evolution tables."
+      "Query refresh requires a SELECT over Data Evolution tables."
     )
     val bindings = query.collect { case relation: DataSourceV2Relation => relation }
     val relations = bindings.distinct
@@ -95,19 +115,26 @@ private[spark] object SparkMaterializedQueryRefresh {
         val columns = relations.filter(indexes(_) == index).flatMap(referencedColumns).distinct
         new Source(table, columns.asJava)
     }.toList
-    val renderer = new QueryPlans(spark, indexes)
+    val renderer = new QueryPlans(spark, indexes, tables)
+    val strategy = renderer.strategy(query)
     val bindingOrder = bindings.map(relation => Int.box(indexes(relation))).asJava
     target =>
       new DataEvolutionMaterializedQueryRefresh(target, sources.asJava, bindingOrder).refresh(
+        strategy.incremental,
         (inputs, full, sink) => {
           val versions = inputs.asScala.toSeq
-          if (full) {
-            renderer.stage(renderer.pin(query, versions, before = false), sink)
-          } else {
-            DataEvolutionMaterializedQueryRefresh.readChangedInputs(
-              () => renderer.writeChanges(query, versions, sink))
+          try {
+            if (full) {
+              renderer.stage(renderer.pin(query, versions, before = false), sink)
+            } else {
+              DataEvolutionMaterializedQueryRefresh.readChangedInputs(
+                () => strategy.write(versions, sink))
+            }
+          } finally {
+            renderer.releaseCachedPlans()
           }
-        })
+        }
+      )
   }
 
   private def sourceAttributes(plan: LogicalPlan, required: AttributeSet): Seq[Attribute] = {
@@ -121,16 +148,120 @@ private[spark] object SparkMaterializedQueryRefresh {
         val expressions =
           project.projectList.filter(expression => required.contains(expression.toAttribute))
         sourceAttributes(project.child, AttributeSet(expressions.flatMap(_.references)))
+      case expand: Expand =>
+        val selected = positions
+        val expressions = expand.projections.flatMap(projection => selected.map(projection(_)))
+        sourceAttributes(expand.child, AttributeSet(expressions.flatMap(_.references)))
       case union: Union =>
         val selected = positions
         union.children.flatMap(
           child => sourceAttributes(child, AttributeSet(selected.map(child.output(_)))))
+      case _: SetOperation | _: Distinct =>
+        // Every field can affect the multiplicity even when an outer SELECT drops the field.
+        plan.children.flatMap(child => sourceAttributes(child, child.outputSet))
       case _ =>
-        // Filter conditions can add columns that the SELECT does not project.
+        // Filter and generator expressions can add columns the SELECT does not project.
         val needed = required ++ plan.references
         plan.children.flatMap(child => sourceAttributes(child, needed))
     }
   }
+
+  private trait Strategy {
+    def incremental: Boolean = true
+    def write(inputs: Seq[Input], sink: Target): Unit
+  }
+
+  private object FullQuery extends Strategy {
+    override val incremental: Boolean = false
+    override def write(inputs: Seq[Input], sink: Target): Unit =
+      throw new IllegalStateException("Expected a full query refresh.")
+  }
+
+  private[spark] def canPushKeyFilter(expression: Expression): Boolean =
+    SparkMaterializedView.supportsFileComparison(expression.dataType)
+
+  private def supportedKey(expression: Expression): Boolean = expression.dataType match {
+    case StringType | TimestampType | TimestampNTZType => true
+    case _ => canPushKeyFilter(expression)
+  }
+
+  // Equivalent keys with different bytes can expose different values in an outer projection.
+  private def stableDistinctKeys(distinct: Distinct): Boolean =
+    distinct.output.forall(key => UnsafeRowUtils.isBinaryStable(key.dataType))
+
+  def compactSample(
+      spark: SparkSession,
+      plan: LogicalPlan,
+      limit: Int): Option[Array[CatalystRow]] = {
+    val compact = plan.output.forall {
+      attribute =>
+        attribute.dataType match {
+          case TimestampType | TimestampNTZType | FloatType | DoubleType => true
+          case _ => canPushKeyFilter(attribute)
+        }
+    }
+    val budget = spark.sparkContext.getConf.getSizeAsBytes("spark.driver.maxResultSize", "0")
+    val bytes = (64L + 24L * plan.output.size) * limit
+    if (!compact || (budget > 0L && bytes > budget / 2 - 4096L)) None
+    else
+      Some(
+        DataEvolutionMaterializedQueryRefresh.readChangedInputs(
+          () =>
+            PaimonUtils
+              .createDataset(spark, plan)
+              .coalesce(1)
+              .queryExecution
+              .executedPlan
+              .executeTake(limit)))
+  }
+
+  private def conjunction(expressions: Seq[Expression]): Option[Expression] =
+    expressions.reduceLeftOption(And)
+
+  private def keyFilter(key: Expression, values: Set[Any]): Expression = {
+    val nonNull = values - null
+    if (nonNull.isEmpty) {
+      if (values.contains(null)) IsNull(key) else Literal(false)
+    } else {
+      val in = InSet(key, nonNull)
+      if (values.contains(null)) Or(IsNull(key), in) else in
+    }
+  }
+
+  private[spark] def localKeyFilter(
+      expressions: Seq[Expression],
+      rows: Seq[CatalystRow]): Option[Expression] = {
+    val columns = expressions.zipWithIndex.filter { case (column, _) => canPushKeyFilter(column) }
+    if (columns.size > 1 && rows.size <= MaxKeyPredicateTerms / columns.size) {
+      rows
+        .map {
+          row =>
+            columns
+              .map {
+                case (column, index) =>
+                  if (row.isNullAt(index)) IsNull(column)
+                  else
+                    EqualTo(
+                      column,
+                      Literal.create(row.get(index, column.dataType), column.dataType))
+              }
+              .reduceLeft[Expression](And)
+        }
+        .reduceLeftOption[Expression](Or)
+    } else {
+      conjunction(columns.map {
+        case (column, index) =>
+          val values = rows.iterator.map[Any](_.get(index, column.dataType)).toSet
+          keyFilter(column, values)
+      })
+    }
+  }
+
+  private class AffectedRows(val changed: LogicalPlan, complement: => LogicalPlan) {
+    lazy val remaining: LogicalPlan = complement
+  }
+
+  private case class KeyLookup(plan: LogicalPlan, localRows: Option[Seq[CatalystRow]])
 
   final private case class RowRangeTable(input: FileStoreTable, ranges: JList[Range])
     extends DelegatedFileStoreTable(input) {
@@ -169,26 +300,43 @@ private[spark] object SparkMaterializedQueryRefresh {
       super.newScan().asInstanceOf[InnerTableScan].withRowRanges(ranges)
   }
 
-  private class QueryPlans(spark: SparkSession, indexes: Map[DataSourceV2Relation, Int]) {
+  private class QueryPlans(
+      spark: SparkSession,
+      indexes: Map[DataSourceV2Relation, Int],
+      tables: Map[DataSourceV2Relation, FileStoreTable]) {
 
-    def pin(
-        plan: LogicalPlan,
-        inputs: Seq[Input],
-        before: Boolean,
-        changedOnly: Boolean = false): LogicalPlan =
+    private val cachedPlanReleases = mutable.ArrayBuffer.empty[() => Unit]
+
+    def releaseCachedPlans(): Unit = {
+      try {
+        cachedPlanReleases.reverseIterator.foreach(_())
+      } finally {
+        cachedPlanReleases.clear()
+      }
+    }
+
+    private def cache(plan: LogicalPlan): LogicalPlan = {
+      val (data, release) = DataEvolutionMaterializedQueryRefresh.readChangedInputs(
+        () => SparkShimLoader.shim.classicApi.createDiskCachedDataset(spark, plan))
+      cachedPlanReleases += release
+      data.queryExecution.analyzed
+    }
+
+    def pin(plan: LogicalPlan, inputs: Seq[Input], before: Boolean): LogicalPlan =
       plan.transformDown {
         case relation: DataSourceV2Relation =>
-          val version = inputs(indexes(relation))
-          val ranges = if (changedOnly) Some(version.ranges()) else None
-          val table =
-            if (ranges.exists(_.isEmpty)) null
-            else if (before) version.before()
-            else version.after()
+          val (source, ranges) = relation.table match {
+            case SparkTable(RowRangeTable(table, ranges)) =>
+              (relation.copy(table = SparkTable(table)), Some(ranges))
+            case _ => (relation, None)
+          }
+          val version = inputs(indexes(source))
+          val table = if (before) version.before() else version.after()
           if (table == null) {
             LocalRelation(relation.output)
           } else {
             SparkMaterializedQuery.pinnedRelation(
-              relation,
+              source,
               ranges.map(RowRangeTable(table, _)).getOrElse(table),
               allowAggregation = ranges.isEmpty)
           }
@@ -200,14 +348,336 @@ private[spark] object SparkMaterializedQueryRefresh {
       sink.addFiles(execution.write(sink.writeTable(), PaimonUtils.createDataset(spark, plan)))
     }
 
-    def writeChanges(query: LogicalPlan, inputs: Seq[Input], sink: Target): Unit = {
-      if (inputs.exists(!_.ranges().isEmpty)) {
-        SparkMaterializedRowChanges.stage(
-          spark,
-          pin(query, inputs, before = true, changedOnly = true),
-          pin(query, inputs, before = false, changedOnly = true),
-          sink)
+    private def selectRows(relation: DataSourceV2Relation, ranges: JList[Range]): LogicalPlan = {
+      if (ranges.isEmpty) {
+        LocalRelation(relation.output)
+      } else {
+        relation.copy(table = SparkTable(RowRangeTable(tables(relation), ranges)))
       }
     }
+
+    private def keyScope(key: Expression, values: Set[Any], affected: Boolean): Expression = {
+      val inside = keyFilter(key, values)
+      if (affected) inside else Not(Coalesce(Seq(inside, Literal(false))))
+    }
+
+    def strategy(query: LogicalPlan): Strategy = {
+      val pushdownExcluded = spark.sessionState.conf.optimizerExcludedRules.exists {
+        rules => rules.split(",").exists(_.trim == PushDownPredicates.ruleName)
+      }
+      val plan =
+        if (needsSetInputFilter(query) && !pushdownExcluded) PushDownPredicates(query)
+        else query
+      // Key collection must see the same guards as the original query, including under ANSI mode.
+      if (needsSetInputFilter(plan)) FullQuery
+      else distinctStrategy(plan).getOrElse(rowStrategy(plan))
+    }
+
+    private def needsSetInputFilter(plan: LogicalPlan): Boolean = plan.exists {
+      case filter: Filter =>
+        filter.child.exists {
+          case set @ (_: Distinct | _: SetOperation) =>
+            // Plain attributes and comparisons can be evaluated without the outer filter.
+            set.exists(_.expressions.exists(_.exists {
+              case _: Attribute | _: Literal | _: Alias | _: BinaryComparison | _: In | _: InSet |
+                  _: And | _: Or | _: Not | _: IsNull | _: IsNotNull =>
+                false
+              case _ => true
+            }))
+          case _ => false
+        }
+      case _ => false
+    }
+
+    private def rowStrategy(original: LogicalPlan): Strategy = {
+      if (!canFindChanges(original)) {
+        FullQuery
+      } else {
+        new Strategy {
+          override def write(inputs: Seq[Input], sink: Target): Unit = {
+            affectedPlan(original, inputs).foreach(stageDifference(_, inputs, sink))
+          }
+        }
+      }
+    }
+
+    private def stageDifference(plan: LogicalPlan, inputs: Seq[Input], sink: Target): Unit = {
+      SparkMaterializedRowChanges.stage(
+        spark,
+        pin(plan, inputs, before = true),
+        pin(plan, inputs, before = false),
+        sink)
+    }
+
+    private def canFindChanges(plan: LogicalPlan): Boolean = plan match {
+      case _: DataSourceV2Relation => true
+      case _: Project | _: Filter | _: Expand | _: Generate | _: Union =>
+        plan.children.forall(canFindChanges)
+      case distinct: Distinct =>
+        stableDistinctKeys(distinct) && canSplitPartitions(distinct.output, distinct.child)
+      case set: SetOperation =>
+        set.output.forall(supportedKey) && set.children.forall(canFindChanges)
+      case _ => false
+    }
+
+    private def affectedPlan(plan: LogicalPlan, inputs: Seq[Input]): Option[LogicalPlan] =
+      splitAffected(plan, inputs).map(_.changed)
+
+    private def canSplitPartitions(groups: Seq[Expression], child: LogicalPlan): Boolean =
+      groups.nonEmpty && groups.forall(supportedKey) && canFindChanges(child)
+
+    private def splitUnary(operator: LogicalPlan, inputs: Seq[Input]): Option[AffectedRows] =
+      splitAffected(operator.children.head, inputs).map {
+        rows =>
+          new AffectedRows(
+            operator.withNewChildren(Seq(rows.changed)),
+            operator.withNewChildren(Seq(rows.remaining)))
+      }
+
+    /** The two plans partition the input multiset at either snapshot. */
+    private def splitAffected(plan: LogicalPlan, inputs: Seq[Input]): Option[AffectedRows] =
+      plan match {
+        case relation: DataSourceV2Relation =>
+          val version = inputs(indexes(relation))
+          val ranges = version.ranges()
+          if (ranges.isEmpty) {
+            None
+          } else {
+            Some(
+              new AffectedRows(
+                selectRows(relation, ranges),
+                selectRows(relation, version.unchangedRanges())))
+          }
+        case unary @ (_: Project | _: Filter | _: Expand | _: Generate) =>
+          splitUnary(unary, inputs)
+        case branches: Union =>
+          val children = branches.children.zip(branches.children.map(splitAffected(_, inputs)))
+          if (children.forall(_._2.isEmpty)) {
+            None
+          } else {
+            val changed = children.map {
+              case (child, rows) => rows.map(_.changed).getOrElse(LocalRelation(child.output))
+            }
+            Some(
+              new AffectedRows(
+                branches.copy(children = changed),
+                branches.copy(children = children.map {
+                  case (child, rows) => rows.map(_.remaining).getOrElse(child)
+                })))
+          }
+        case distinct: Distinct =>
+          splitPartitions(distinct, distinct.output, inputs)
+        case set: SetOperation =>
+          changedSetKeys(set, inputs).flatMap(lookupKeys).map {
+            keys =>
+              def restrict(affected: Boolean): LogicalPlan =
+                set.withNewChildren(
+                  set.children.map(child => restrictToKeys(child, child.output, keys, affected)))
+              new AffectedRows(restrict(affected = true), restrict(affected = false))
+          }
+        case _ => throw new IllegalArgumentException("Expected an incremental query input.")
+      }
+
+    private def union(branches: Seq[LogicalPlan]): LogicalPlan =
+      if (branches.size == 1) branches.head else Union(branches)
+
+    private def changedSetKeys(set: SetOperation, inputs: Seq[Input]): Option[LogicalPlan] = {
+      val tagged = set.children.zipWithIndex.flatMap {
+        case (child, index) =>
+          affectedPlan(child, inputs).toSeq.flatMap {
+            changed =>
+              Seq(-1L, 1L).map {
+                direction =>
+                  val pinned = pin(changed, inputs, before = direction < 0L)
+                  val (left, right) = if (index == 0) (direction, 0L) else (0L, direction)
+                  val leftDelta = Alias(Literal(left), "left_delta")()
+                  val rightDelta = Alias(Literal(right), "right_delta")()
+                  Project(pinned.output ++ Seq(leftDelta, rightDelta), pinned)
+              }
+          }
+      }
+      if (tagged.isEmpty) return None
+      val changes = union(tagged)
+      val fields = changes.output.dropRight(2)
+      val counts = changes.output.takeRight(2).map {
+        delta => Alias(Sum(delta).toAggregateExpression(), delta.name)()
+      }
+      // A rewrite can touch a range without changing its copy counts. Cancel within each
+      // operand, since an identical tuple can move from one operand to the other.
+      val changed = Or(
+        Not(EqualTo(counts.head.toAttribute, Literal(0L))),
+        Not(EqualTo(counts.last.toAttribute, Literal(0L))))
+      Some(Project(fields, Filter(changed, Aggregate(fields, fields ++ counts, changes))))
+    }
+
+    private def lookupKeys(keys: LogicalPlan): Option[KeyLookup] = {
+      val sample = compactSample(spark, keys, MaxLocalKeys + 1)
+      if (sample.fold(!hasRows(keys))(_.isEmpty)) return None
+      val localRows = sample.filter(_.length <= MaxLocalKeys).map(_.toSeq)
+      Some(localRows.fold(distributedLookup(keys)) {
+        rows =>
+          val local = LocalRelation(keys.output, rows)
+          KeyLookup(Project(local.output.map(key => Alias(key, key.name)()), local), Some(rows))
+      })
+    }
+
+    private def distributedLookup(keys: LogicalPlan): KeyLookup = {
+      val lookup = cache(keys)
+      KeyLookup(Project(lookup.output.map(key => Alias(key, key.name)()), lookup), None)
+    }
+
+    private def restrictToKeys(
+        child: LogicalPlan,
+        expressions: Seq[Expression],
+        keys: KeyLookup,
+        affected: Boolean): LogicalPlan = {
+      keys.localRows match {
+        case Some(rows) if expressions.size == 1 =>
+          val key = expressions.head
+          val values = rows.iterator.map[Any](_.get(0, key.dataType)).toSet
+          return Filter(keyScope(key, values, affected), child)
+        case _ =>
+      }
+      val condition = conjunction(
+        expressions.zip(keys.plan.output).map { case (value, key) => EqualNullSafe(value, key) })
+      // The join verifies whole tuples even when only part of the filter can be pushed.
+      val filter = keys.localRows.filter(_ => affected).flatMap(localKeyFilter(expressions, _))
+      val input = filter.map(Filter(_, child)).getOrElse(child)
+      val hint = if (keys.localRows.isDefined) JoinHint.NONE else DistributedLookupHint
+      Join(input, keys.plan, if (affected) LeftSemi else LeftAnti, condition, hint)
+    }
+
+    private def hasRows(plan: LogicalPlan): Boolean =
+      takeRows(Project(Seq(Alias(Literal(1), "present")()), plan), 1).nonEmpty
+
+    private def takeRows(plan: LogicalPlan, limit: Int): Array[CatalystRow] =
+      DataEvolutionMaterializedQueryRefresh.readChangedInputs(
+        // Many empty task results can exhaust a small driver budget even for a one-row probe.
+        () =>
+          PaimonUtils
+            .createDataset(spark, Limit(Literal(limit), plan))
+            .coalesce(1)
+            .queryExecution
+            .executedPlan
+            .executeTake(limit))
+
+    private def distinctStrategy(original: LogicalPlan): Option[Strategy] = {
+      def distinctOperator(plan: LogicalPlan): Option[Distinct] = plan match {
+        case distinct: Distinct => Some(distinct)
+        case _: Project | _: Filter => distinctOperator(plan.children.head)
+        case _ => None
+      }
+      distinctOperator(original)
+        .filter(operator => stableDistinctKeys(operator) && canFindChanges(operator.child))
+        .map {
+          distinct =>
+            new Strategy {
+              override def write(inputs: Seq[Input], sink: Target): Unit = {
+                splitAffected(distinct.child, inputs).foreach {
+                  rows =>
+                    val delta = DataEvolutionMaterializedQueryRefresh.readChangedInputs(
+                      () =>
+                        SparkQueryDistinctChanges.plan(
+                          spark,
+                          pin(rows.changed, inputs, before = true),
+                          pin(rows.changed, inputs, before = false),
+                          pin(rows.remaining, inputs, before = false)))
+                    delta.foreach {
+                      plan =>
+                        val signed = cache(plan)
+                        def withDirection(direction: Long): LogicalPlan = {
+                          val selected =
+                            Filter(EqualTo(signed.output.last, Literal(direction)), signed)
+                          original.transformDown {
+                            case operator if operator eq distinct =>
+                              Project(signed.output.dropRight(1), selected)
+                          }
+                        }
+                        SparkMaterializedRowChanges.stage(
+                          spark,
+                          withDirection(-1L),
+                          withDirection(1L),
+                          sink)
+                    }
+                }
+              }
+            }
+        }
+    }
+
+    private def atBothSnapshots(plan: LogicalPlan, inputs: Seq[Input]): LogicalPlan =
+      Union(Seq(pin(plan, inputs, before = true), pin(plan, inputs, before = false)))
+
+    private def changedPartitionKeys(
+        groups: Seq[Expression],
+        child: LogicalPlan,
+        inputs: Seq[Input]): Option[KeyLookup] =
+      affectedPlan(child, inputs).flatMap {
+        changed => partitionKeysForChanges(groups, changed, inputs)
+      }
+
+    private def partitionKeysForChanges(
+        groups: Seq[Expression],
+        changed: LogicalPlan,
+        inputs: Seq[Input]): Option[KeyLookup] = {
+      val labels = groups.zipWithIndex.map {
+        case (group, index) => Alias(group, s"partition_$index")()
+      }
+      lookupKeys(Distinct(atBothSnapshots(Project(labels, changed), inputs)))
+    }
+
+    private def restrictPartition(
+        operator: LogicalPlan,
+        groups: Seq[Expression],
+        keys: KeyLookup,
+        affected: Boolean): LogicalPlan = {
+      val child = operator.children.head
+      val input = (child, keys.localRows) match {
+        case (expand: Expand, Some(rows)) if affected => pruneExpand(expand, groups, rows)
+        case _ => child
+      }
+      operator.withNewChildren(Seq(restrictToKeys(input, groups, keys, affected)))
+    }
+
+    private def pruneExpand(
+        expand: Expand,
+        groups: Seq[Expression],
+        rows: Seq[CatalystRow]): Expand = {
+      val common = groups.zipWithIndex.flatMap {
+        case (attribute: Attribute, position) =>
+          val index = expand.output.indexWhere(_.exprId == attribute.exprId)
+          if (index < 0) None
+          else {
+            val value = expand.projections.head(index)
+            if (
+              value.references.nonEmpty && value.references.subsetOf(expand.child.outputSet) &&
+              expand.projections.forall(projection => projection(index).semanticEquals(value))
+            ) Some(value -> position)
+            else None
+          }
+        case _ => None
+      }
+      // This is a necessary filter on the source. The join above Expand matches each full key.
+      val sample = rows.map {
+        row =>
+          CatalystRow.fromSeq(common.map { case (value, index) => row.get(index, value.dataType) })
+      }
+      localKeyFilter(common.map(_._1), sample)
+        .map(filter => expand.copy(child = Filter(filter, expand.child)))
+        .getOrElse(expand)
+    }
+
+    private def splitPartitions(
+        operator: LogicalPlan,
+        groups: Seq[Expression],
+        inputs: Seq[Input]): Option[AffectedRows] =
+      changedPartitionKeys(groups, operator.children.head, inputs).map {
+        keys =>
+          // Each group or partition can be evaluated independently at either snapshot.
+          new AffectedRows(
+            restrictPartition(operator, groups, keys, affected = true),
+            restrictPartition(operator, groups, keys, affected = false))
+      }
+
   }
 }

@@ -20,10 +20,13 @@ package org.apache.paimon.spark.sql
 
 import org.apache.paimon.Snapshot
 import org.apache.paimon.catalog.Identifier
+import org.apache.paimon.data.{GenericRow, Timestamp}
 import org.apache.paimon.fs.Path
 import org.apache.paimon.io.DataFileMeta
+import org.apache.paimon.schema.Schema
 import org.apache.paimon.spark.{PaimonSparkTestBase, SparkTable}
 import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.types.{DataType, DataTypes}
 
 import org.apache.spark.sql.{DataFrame, PaimonUtils}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
@@ -76,6 +79,19 @@ abstract class DataEvolutionMaterializedQueryTestBase extends PaimonSparkTestBas
     }
   }
 
+  protected def checkQueryRefreshWithoutFile(
+      source: String,
+      file: String,
+      definition: String): Snapshot = {
+    val input = table(source)
+    val refreshed = withUnavailableDataFile(input, file) {
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
+      table("pose_mv").snapshotManager().latestSnapshot()
+    }
+    assert(checkQueryRefresh("*", definition, Seq(source)).id() == refreshed.id())
+    refreshed
+  }
+
   protected def insertEvents(rows: String): Unit = {
     sql(s"INSERT INTO events SELECT /*+ COALESCE(1) */ * FROM VALUES $rows")
   }
@@ -91,6 +107,39 @@ abstract class DataEvolutionMaterializedQueryTestBase extends PaimonSparkTestBas
     } finally {
       assert(fileIO.rename(saved, original))
     }
+  }
+
+  protected def createTimestampEvents(timestampType: DataType): Unit = {
+    val schema = Schema
+      .newBuilder()
+      .column("id", DataTypes.INT())
+      .column("captured_at", timestampType)
+      .column("value", DataTypes.INT())
+      .option("file.format", "row")
+      .option("bucket", "-1")
+      .option("row-tracking.enabled", "true")
+      .option("data-evolution.enabled", "true")
+      .option("deletion-vectors.enabled", "true")
+      .option("write-only", "true")
+      .build()
+    paimonCatalog.createTable(Identifier.create(dbName0, "events"), schema, false)
+    val builder = table("events").newBatchWriteBuilder()
+    def append(rows: GenericRow*): Unit = {
+      val write = builder.newWrite()
+      val commit = builder.newCommit()
+      try {
+        rows.foreach(row => write.write(row))
+        commit.commit(write.prepareCommit())
+      } finally {
+        write.close()
+        commit.close()
+      }
+    }
+    // The first two IDs share a Spark microsecond but have different physical timestamp values.
+    append(
+      GenericRow.of(Int.box(1), Timestamp.fromEpochMillis(0, 100), Int.box(10)),
+      GenericRow.of(Int.box(3), Timestamp.fromEpochMillis(1000, 300), Int.box(90)))
+    append(GenericRow.of(Int.box(2), Timestamp.fromEpochMillis(0, 700), Int.box(20)))
   }
 
   protected def deleteWithDv(id: Int, name: String = "events"): Unit = {
