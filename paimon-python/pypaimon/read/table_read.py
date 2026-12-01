@@ -195,7 +195,9 @@ class TableRead:
             parallelism: optional runtime override of the
                 ``read.parallelism`` table option. ``None`` (default) falls
                 back to the table option; when that is also unset the read
-                auto-scales to ``min(number of splits, CPU count)``. ``1``
+                uses the CPU count as the native budget; Core caps actual workers
+                by independent file groups. Python reads use
+                ``min(number of splits, CPU count)``. ``1``
                 keeps reads serial; ``>= 2`` caps the thread pool that reads
                 byte-balanced contiguous split groups concurrently and
                 assembles the final table in input order. An unfiltered row
