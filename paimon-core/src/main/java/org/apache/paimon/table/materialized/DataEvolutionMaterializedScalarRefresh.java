@@ -74,11 +74,12 @@ public final class DataEvolutionMaterializedScalarRefresh {
         MaterializedSource version =
                 new MaterializedSource(
                         source, columns, MaterializedSource.sourceIdentity(source), previous);
-        if (version.unchanged) {
+        if (version.unchanged && version.start != null) {
             return;
         }
 
-        boolean overwrite = needsOverwrite(version);
+        // The scalar result can depend on the read schema even before the first source snapshot.
+        boolean overwrite = version.start == null || needsOverwrite(version);
         String user = "materialized-table-" + UUID.randomUUID();
         try (TableCommitImpl commit = newCommit(target, user, overwrite)) {
             List<CommitMessage> messages =
@@ -89,7 +90,7 @@ public final class DataEvolutionMaterializedScalarRefresh {
 
     private boolean needsOverwrite(MaterializedSource version) throws IOException {
         try {
-            return version.changesWithEmptyStart()
+            return version.changes()
                     .map(ranges -> version.hasCandidateChanges(scanPredicate, ranges))
                     .orElse(true);
         } catch (IOException | RuntimeException e) {

@@ -69,6 +69,29 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
     }
   }
 
+  Seq(false, true).foreach {
+    firstWrite =>
+      val phase = if (firstWrite) "after the first filtered-out write" else "without a snapshot"
+      test(s"refresh a schema-dependent scalar result $phase") {
+        withTable("events", "scalar_mv") {
+          sql(s"""CREATE TABLE events (v INT, replacement BIGINT, region STRING)
+                 |PARTITIONED BY (region) $dataEvolutionProperties""".stripMargin)
+          val query =
+            "SELECT COUNT(*) AS n, typeof(MAX(v)) AS field_type FROM events WHERE region = 'kept'"
+          val initial = createAndCheck(query)
+          checkAnswer(sql("SELECT * FROM scalar_mv"), Row(0L, "int"))
+
+          sql("ALTER TABLE events RENAME COLUMN v TO old_v")
+          sql("ALTER TABLE events RENAME COLUMN replacement TO v")
+          if (firstWrite) {
+            sql("INSERT INTO events VALUES (7, 9, 'excluded')")
+          }
+          refreshAndCheck(query, initial)
+          checkAnswer(sql("SELECT * FROM scalar_mv"), Row(0L, "bigint"))
+        }
+      }
+  }
+
   test("refresh scalar aggregates after a DV deletion") {
     withTable("events", "scalar_mv") {
       createEvents()
