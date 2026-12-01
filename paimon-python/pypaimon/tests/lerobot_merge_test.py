@@ -1,0 +1,256 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+import json
+import shutil
+import sys
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+pytest.importorskip("torch")
+
+import pypaimon.multimodal as pm
+from pypaimon.multimodal.lerobot.reader import _PaimonTableFrameReader
+from pypaimon.multimodal.table import _target_schema
+from pypaimon.tests.lerobot_aggregate_test import source, rows, variant_value
+
+
+pytestmark = pytest.mark.skipif(sys.version_info < (3, 10), reason="LeRobot requires Python 3.10+")
+
+
+def stored(tmp_path, video=False, fps=10):
+    uris = [source(tmp_path / "a", video=video),
+            source(tmp_path / "b", video=video, value=100, fps=fps,
+                   tasks=("place", "stack"), subtasks=("grasp", "release"))]
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("stored", uris, dataset_name=["a", "b"], tag_name="original")
+    ids = rows(conn, "stored_datasets").sort_by("id")["id"].to_pylist()
+    return conn, ids, uris
+
+
+@pytest.mark.parametrize("video", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_merge_stored_datasets(tmp_path, video, reverse):
+    conn, ids, uris = stored(tmp_path, video)
+    order = ids[::-1] if reverse else ids
+    before = {name: rows(conn, "stored_" + name) for name in ("frames", "episodes", "datasets")}
+    for uri in uris:
+        shutil.rmtree(Path(uri[7:]))
+    new_id = conn.merge_lerobot_datasets(
+        "merged", "stored_frames", dataset_ids=order if reverse else None,
+        dataset_name="combined", batch_size=1, source_tag="original", tag_name="result")
+    assert new_id not in ids
+    assert uuid.UUID(new_id).version == 7
+    datasets = rows(conn, "merged_datasets").to_pylist()
+    assert len(datasets) == 1
+    assert datasets[0]["id"] == new_id
+    assert datasets[0]["name"] == "combined"
+    assert _target_schema(conn.get_table("merged_datasets").raw_table).equals(
+        _target_schema(conn.get_table("stored_datasets").raw_table), check_metadata=True)
+    info = json.loads(datasets[0]["info"])
+    assert (info["total_frames"], info["total_episodes"], info["total_tasks"]) == (10, 4, 3)
+    actual = rows(conn, "merged_frames").sort_by("index")
+    assert actual["index"].to_pylist() == list(range(10))
+    assert actual["episode_index"].to_pylist() == [0, 0, 1, 1, 1, 2, 2, 3, 3, 3]
+    assert actual["frame_index"].to_pylist() == [0, 1, 0, 1, 2] * 2
+    expected_tasks = ([0, 0, 1, 1, 1, 2, 2, 0, 0, 0] if reverse
+                      else [0, 0, 1, 1, 1, 1, 1, 2, 2, 2])
+    assert actual["task_index"].to_pylist() == expected_tasks
+    expected_states = [row for identifier in order
+                       for row in before["frames"].filter(
+                           pa.compute.equal(before["frames"]["dataset_id"], identifier)).sort_by("index")
+                       ["observation.state"].to_pylist()]
+    assert actual["observation.state"].to_pylist() == expected_states
+    episodes = rows(conn, "merged_episodes").sort_by("episode_index").to_pylist()
+    assert [row["dataset_from_index"] for row in episodes] == [0, 2, 5, 7]
+    assert [row["dataset_to_index"] for row in episodes] == [2, 5, 7, 10]
+    stats = json.loads(datasets[0]["stats"])
+    assert stats["index"]["mean"] == [4.5]
+    np.testing.assert_allclose(stats["task_index"]["mean"], [np.mean(expected_tasks)])
+    for episode in episodes:
+        values = actual.slice(episode["dataset_from_index"], episode["length"])
+        for name in ("index", "episode_index", "task_index", "subtask_index"):
+            np.testing.assert_allclose(variant_value(episode["stats"])[name]["mean"],
+                                       [np.mean(values[name].to_numpy())])
+    for name, original in before.items():
+        assert rows(conn, "stored_" + name).equals(original)
+    if video:
+        from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
+        file_io = conn.get_table("merged_frames").raw_table.file_io
+        for index, identifier in enumerate(order):
+            original = before["frames"].filter(pa.compute.equal(
+                before["frames"]["dataset_id"], identifier)).sort_by("index")
+            descriptors = [VideoFrameDescriptor.deserialize(value.as_py())
+                           for value in actual["camera"].slice(index * 5, 5)]
+            assert [value.frame_index for value in descriptors] == list(range(5))
+            assert Blob.from_descriptor_bytes(actual["camera"][index * 5].as_py(), file_io=file_io).to_data() == \
+                Blob.from_descriptor_bytes(original["camera"][0].as_py(), file_io=file_io).to_data()
+            assert descriptors[0].uri != VideoFrameDescriptor.deserialize(original["camera"][0].as_py()).uri
+        assert [variant_value(row["videos"])["camera/file_index"] for row in episodes] == [0, 0, 1, 1]
+
+
+def test_merge_subset_and_tag_isolation(tmp_path):
+    conn, ids, uris = stored(tmp_path)
+    conn.append_to_lerobot("stored", source(tmp_path / "c", value=200))
+    conn.merge_lerobot_datasets("subset", "stored", dataset_ids=[ids[1]], source_tag="original", batch_size=2)
+    actual = rows(conn, "subset_frames").sort_by("index")
+    assert actual["index"].to_pylist() == list(range(5))
+    assert actual["observation.state"][0].as_py()[0] == 100
+    assert len(rows(conn, "stored_datasets")) == 3
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"batch_size": 0}, {"batch_size": True}, {"dataset_ids": []},
+    {"dataset_ids": "bad"}, {"dataset_ids": ["bad"]}, {"dataset_ids": ["a", "a"]},
+    {"dataset_name": ""}, {"source_tag": "missing"},
+])
+def test_merge_invalid_arguments_do_not_create_tables(tmp_path, kwargs):
+    conn, _, _ = stored(tmp_path)
+    with pytest.raises((ValueError, KeyError)):
+        conn.merge_lerobot_datasets("invalid", "stored", **kwargs)
+    assert not any("invalid" in str(name) for name in conn.catalog.list_tables("default"))
+
+
+def test_merge_rejects_mixed_fps_before_creating_tables(tmp_path):
+    conn, _, _ = stored(tmp_path, fps=30)
+    with pytest.raises(ValueError, match="same fps"):
+        conn.merge_lerobot_datasets("invalid", "stored")
+    assert not any("invalid" in str(name) for name in conn.catalog.list_tables("default"))
+
+
+@pytest.mark.python_write
+def test_merge_aborts_prepared_files_after_read_failure(tmp_path):
+    conn, _, _ = stored(tmp_path)
+    original = _PaimonTableFrameReader.read_keys
+    calls = 0
+
+    def failed(reader, keys, columns):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            assert list((tmp_path / "warehouse").glob("default.db/failed_frames/bucket-0/*.parquet"))
+            raise OSError("injected source read")
+        return original(reader, keys, columns)
+
+    with patch.object(_PaimonTableFrameReader, "read_keys", failed):
+        with pytest.raises(OSError, match="injected source read"):
+            conn.merge_lerobot_datasets("failed", "stored", batch_size=1,
+                                        options={"target-file-row-num": "1"})
+    for name in ("frames", "episodes", "datasets"):
+        table = conn.get_table("failed_" + name).raw_table
+        assert table.snapshot_manager().get_latest_snapshot() is None
+        assert not list(Path(table.table_path.removeprefix("file://")).rglob("*.parquet"))
+
+
+def test_merge_training_samples_match_source(tmp_path):
+    pytest.importorskip("datasets")
+    conn, _, _ = stored(tmp_path, video=True)
+    conn.merge_lerobot_datasets("merged", "stored", batch_size=2)
+    source_reader = pm.PaimonLeRobotDataset(conn.get_table("stored_frames"), video_backend="pyav")
+    result = pm.PaimonLeRobotDataset(conn.get_table("merged_frames"), video_backend="pyav")
+    try:
+        for index in (0, 4, 5, 9):
+            for name in ("camera", "observation.state", "action", "index", "episode_index", "task_index"):
+                np.testing.assert_array_equal(result[index][name], source_reader[index][name])
+    finally:
+        source_reader.close()
+        result.close()
+
+
+def test_merge_retains_episode_extensions_and_annotations(tmp_path):
+    uris = [source(tmp_path / name) for name in ("a", "b")]
+    for uri in uris:
+        root = Path(uri[7:])
+        (root / "annotation.json").write_text('{"team":"robotics"}')
+        path = root / "meta/episodes/chunk-000/file-000.parquet"
+        episodes = pq.read_table(path)
+        episodes = episodes.set_column(episodes.schema.get_field_index("tasks"), "tasks",
+                                       pa.array([["pick", "place", "place"], ["place"]]))
+        episodes = episodes.append_column("vendor_note", pa.array(["first", "second"]))
+        for group in ("data", "videos"):
+            episodes = episodes.append_column(group + "/vendor/chunk_index", pa.array([42, 42]))
+            episodes = episodes.append_column(group + "/vendor/file_index", pa.array([99, 99]))
+        episodes = episodes.append_column("vendor_map", pa.array(
+            [[("key", 1)], [("key", 2)]], type=pa.map_(pa.string(), pa.int64())))
+        pq.write_table(episodes, path)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("stored", uris, extra_dataset_fields={"annotation": "annotation.json"})
+    conn.merge_lerobot_datasets("merged", "stored", batch_size=2)
+    episodes = rows(conn, "merged_episodes").sort_by("episode_index")
+    assert episodes["vendor_note"].to_pylist() == ["first", "second"] * 2
+    assert episodes["vendor_map"].to_pylist() == [[("key", 1)], [("key", 2)]] * 2
+    assert episodes["tasks"].to_pylist() == [["pick", "place", "place"], ["place"]] * 2
+    for group in ("data", "videos"):
+        assert all(variant_value(value.as_py())["vendor/chunk_index"] == 42 for value in episodes[group])
+        assert all(variant_value(value.as_py())["vendor/file_index"] == 99 for value in episodes[group])
+    assert rows(conn, "merged_datasets")["annotation"].to_pylist() == ['{"team":"robotics"}']
+    conn.append_to_lerobot("merged", source(tmp_path / "c"))
+    assert rows(conn, "merged_frames").num_rows == 15
+    assert rows(conn, "merged_datasets").num_rows == 2
+
+
+def test_merge_image_payloads_without_original_files(tmp_path):
+    import io
+    image = pytest.importorskip("PIL.Image")
+    uri = source(tmp_path / "a", timestamp_dtype="float64")
+    root = Path(uri[7:])
+    image_bytes = io.BytesIO()
+    image.new("RGB", (16, 16), (255, 0, 0)).save(image_bytes, format="PNG")
+    payload = image_bytes.getvalue()
+    info = json.loads((root / "meta/info.json").read_text())
+    info["features"]["camera"] = {"dtype": "image", "shape": [16, 16, 3]}
+    (root / "meta/info.json").write_text(json.dumps(info))
+    path = root / "data/chunk-000/file-000.parquet"
+    data = pq.read_table(path).append_column("camera", pa.array([payload] * 5))
+    pq.write_table(data, path)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("stored", uri)
+    shutil.rmtree(root)
+    conn.merge_lerobot_datasets("merged", "stored", batch_size=2)
+    for component in ("frames", "episodes", "datasets"):
+        conn.catalog.drop_table("default.stored_" + component, False)
+    _, bodies = conn.get_table("merged_frames").scan().select(["index", "camera"]).read_blobs()
+    assert bodies["camera"] == [payload] * 5
+    assert rows(conn, "merged_frames")["timestamp"].type == pa.float64()
+
+
+def test_merge_existing_output_keeps_source_and_output(tmp_path):
+    conn, _, _ = stored(tmp_path)
+    conn.merge_lerobot_datasets("merged", "stored")
+    before = rows(conn, "merged_frames")
+    with pytest.raises(ValueError, match="already exists"):
+        conn.merge_lerobot_datasets("merged", "stored")
+    assert rows(conn, "merged_frames").equals(before)
+    assert rows(conn, "stored_frames").num_rows == 10
+
+
+def test_merge_rejects_unowned_control_stats_column(tmp_path):
+    from pypaimon.schema.schema_change import SchemaChange
+    from pypaimon.multimodal.lerobot.aggregate import _READ_CONTROL_STATS_COLUMN
+
+    conn, _, _ = stored(tmp_path)
+    conn.catalog.alter_table("default.stored_datasets", [SchemaChange.update_column_comment(
+        _READ_CONTROL_STATS_COLUMN, "business extension")])
+    with pytest.raises(ValueError, match="conflicts with internal control statistics"):
+        conn.merge_lerobot_datasets("invalid", "stored")
+    assert not any("invalid" in str(name) for name in conn.catalog.list_tables("default"))

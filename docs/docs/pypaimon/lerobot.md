@@ -405,6 +405,25 @@ By default, imports copy the original videos. Set
 re-encoding (requires PyAV 14.2+), retaining decoding dependencies. Each clip is limited
 to 64 MiB and 65,536 packets; unsupported timestamps fail the import.
 
+## Merge stored Datasets
+
+Create one new Dataset from Datasets already stored in a table group:
+
+```python
+dataset_id = conn.merge_lerobot_datasets(
+    "robot_merged", "robot_data_frames",
+    dataset_ids=["<dataset-a-uuid>", "<dataset-b-uuid>"],
+    dataset_name="combined", source_tag="train", tag_name="merged",
+)
+```
+
+Omit `dataset_ids` to select all in UUID order. The new group contains one
+Dataset UUID, continuous frame/Episode indices, and unified tasks/subtasks;
+original tables remain unchanged. The output owns new data files and consumes
+additional storage; media is copied from Paimon without returning to the original
+source. FPS, robot type, feature contracts, and Dataset extension
+values must agree. Pause source writes or read a consistent `source_tag`.
+
 ## Capture LeRobot frames directly into Paimon
 
 `PaimonLeRobotWriter` implements the write-side surface used by LeRobot's
