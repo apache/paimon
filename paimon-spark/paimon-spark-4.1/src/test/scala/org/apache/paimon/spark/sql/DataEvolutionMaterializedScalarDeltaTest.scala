@@ -155,6 +155,36 @@ class DataEvolutionMaterializedScalarDeltaTest extends DataEvolutionMaterialized
     }
   }
 
+  test("skip unchanged inputs for a single-source scalar HAVING") {
+    withTable("events", "pose_mv") {
+      sql(s"""CREATE TABLE events (id INT, v INT, enabled BOOLEAN)
+             |TBLPROPERTIES ($dataEvolutionOptions)""".stripMargin)
+      insertEvents("(1, 2, true), (2, 8, true)")
+      val source = table("events")
+      val cold = deltaFiles(source, source.snapshotManager().latestSnapshot()).head.fileName()
+      insertEvents("(3, 4, true), (4, 6, true), (5, 100, false)")
+      val definition = "SELECT avg(v) AS mean FROM events WHERE enabled HAVING count(v) > 3"
+      createView(definition)
+      val initial = targetSnapshot
+      val stable = targetSql("SELECT _ROW_ID FROM pose_mv").head()
+
+      sql("UPDATE events SET v = 10 - v WHERE id IN (3, 4)")
+      val unchanged = checkQueryRefreshWithoutFile("events", cold, definition)
+      assert(unchanged.id() == initial.id() + 1L)
+      assert(unchanged.nextRowId() == initial.nextRowId())
+      checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv"), stable)
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(5.0))
+
+      deleteWithDv(3)
+      checkQueryRefresh("*", definition, Seq("events"))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq.empty[Row])
+
+      insertEvents("(6, 9, true)")
+      checkQueryRefresh("*", definition, Seq("events"))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(5.75))
+    }
+  }
+
   test("reuse scalar results under HAVING when all measured values are unchanged") {
     withTable("events", "annotations", "pose_mv") {
       val schema = s"(id INT, v INT) TBLPROPERTIES ($dataEvolutionOptions)"

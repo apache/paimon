@@ -27,7 +27,7 @@ import org.apache.paimon.utils.Range
 
 import org.apache.spark.sql.{AnalysisException, PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.{InternalRow => CatalystRow}
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, AttributeReference, AttributeSet, BinaryComparison, Cast, Coalesce, EqualNullSafe, EqualTo, ExplodeBase, Expression, GreaterThan, In, Inline, InSet, IsNotNull, IsNull, JsonTuple, Literal, MetadataAttribute, Multiply, Not, Or, Stack}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, AttributeReference, AttributeSet, BinaryComparison, Cast, Coalesce, EqualNullSafe, EqualTo, ExplodeBase, Expression, GreaterThan, In, Inline, InSet, IsNotNull, IsNull, JsonTuple, Literal, MetadataAttribute, Multiply, Not, Or, Predicate, Stack}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Count, Max, Min, PivotFirst, Sum}
 import org.apache.spark.sql.catalyst.optimizer.{ColumnPruning, PullupCorrelatedPredicates, PushDownPredicates, RewritePredicateSubquery}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
@@ -77,12 +77,37 @@ private[spark] object SparkMaterializedQueryRefresh {
       call => call.aggregateFunction.children ++ call.filter.toSeq
     })
 
+  private def bindScalarProbe(
+      aggregate: Aggregate,
+      wrappers: Seq[Expression]): Option[SparkGroupedAggregateRefresh.Plan] =
+    if (
+      aggregate.groupingExpressions.isEmpty && canProbeKeys(aggregate.child) &&
+      canMeasureGroups(aggregate) && canProbeExpressions(wrappers)
+    ) SparkGroupedAggregateRefresh.bindChangedKeys(aggregate)
+    else None
+
   def preferIncrementalQuery(plan: LogicalPlan): Boolean = plan match {
     case aggregate: Aggregate if canProbeKeys(aggregate.child) && canMeasureGroups(aggregate) =>
       SparkScalarAggregateRefresh.bind(aggregate).isDefined ||
       SparkGroupedAggregateRefresh.bind(aggregate).isDefined ||
       (aggregate.groupingExpressions.nonEmpty &&
         SparkGroupedAggregateRefresh.bindAppend(aggregate).isDefined)
+    case PhysicalOperation(projects, filters, aggregate: Aggregate) if plan ne aggregate =>
+      // Keep schema-dependent constants on the native path even before the first snapshot.
+      val projectedMeasures = aggregate.aggregateExpressions.forall {
+        case Alias(_: AggregateExpression, _) => true
+        case _ => false
+      }
+      val aliasesOnly = projects.forall {
+        case _: Attribute | Alias(_: Attribute, _) => true
+        case _ => false
+      }
+      val measureFilters = !filters.exists(_.exists {
+        case predicate: Predicate => predicate.references.isEmpty
+        case _ => false
+      })
+      projectedMeasures && aliasesOnly && measureFilters &&
+      bindScalarProbe(aggregate, projects ++ filters).isDefined
     case PhysicalOperation(projects, filters, join: Join) =>
       joinKeys(join).nonEmpty && canProbeExpressions(projects ++ filters)
     case _ => false
@@ -706,11 +731,15 @@ private[spark] object SparkMaterializedQueryRefresh {
           .map(Filter(_, plan))
           .getOrElse(plan)
 
+      // Each tuple position needs a distinct output even when it uses the same input column.
+      def aliasKeys(columns: Seq[AttributeReference]): Seq[Alias] =
+        columns.zipWithIndex.map { case (key, index) => Alias(key, s"${key.name}_$index")() }
+
       splitAffected(side, inputs).flatMap {
         rows =>
           def signed(before: Boolean, sign: Long): LogicalPlan =
             Project(
-              keys :+ Alias(Literal(sign), "direction")(),
+              aliasKeys(keys) :+ Alias(Literal(sign), "direction")(),
               eligible(pin(rows.changed, inputs, before), side))
           val changes = union(Seq(signed(before = true, -1L), signed(before = false, 1L)))
           val direction = Alias(Sum(changes.output.last).toAggregateExpression(), "key_change")()
@@ -724,8 +753,10 @@ private[spark] object SparkMaterializedQueryRefresh {
               // delta(L join R) = delta(L) join R_after + L_before join delta(R).
               val scoped = restrictJoinPeer(eligible(peer, peer), peerKeys, lookup)
               val count = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "peer_count")()
-              val peers =
-                Aggregate(peerKeys, peerKeys :+ count, pin(scoped, inputs, before = !fromLeft))
+              val peers = Aggregate(
+                peerKeys.distinct,
+                aliasKeys(peerKeys) :+ count,
+                pin(scoped, inputs, before = !fromLeft))
               val condition = conjunction(delta.output.dropRight(1).zip(peers.output).map {
                 case (left, right) => EqualNullSafe(left, right)
               })
@@ -772,10 +803,8 @@ private[spark] object SparkMaterializedQueryRefresh {
             }
         }
       case PhysicalOperation(projects, filters, aggregate: Aggregate)
-          if aggregate.groupingExpressions.isEmpty && canFindChanges(aggregate.child) &&
-            canProbeKeys(aggregate.child) && canMeasureGroups(aggregate) &&
-            canProbeExpressions(projects ++ filters) =>
-        SparkGroupedAggregateRefresh.bindChangedKeys(aggregate).map {
+          if (plan ne aggregate) && canFindChanges(aggregate.child) =>
+        bindScalarProbe(aggregate, projects ++ filters).map {
           measured =>
             new Strategy {
               override def write(inputs: Seq[Input], sink: Target): Unit = {

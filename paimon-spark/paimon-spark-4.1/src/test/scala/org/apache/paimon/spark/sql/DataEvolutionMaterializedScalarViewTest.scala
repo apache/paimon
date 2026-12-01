@@ -92,6 +92,22 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       }
   }
 
+  test("refresh a schema-dependent HAVING result without a source snapshot") {
+    withTable("events", "scalar_mv") {
+      sql(s"""CREATE TABLE events (v DECIMAL(9, 2), replacement INT) $dataEvolutionProperties""")
+      val query =
+        """SELECT COUNT(*) AS n, typeof(SUM(v)) AS field_type
+          |FROM events HAVING COUNT(*) >= 0""".stripMargin
+      val initial = createAndCheck(query)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(0L, "decimal(19,2)"))
+
+      sql("ALTER TABLE events RENAME COLUMN v TO old_v")
+      sql("ALTER TABLE events RENAME COLUMN replacement TO v")
+      refreshAndCheck(query, initial)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(0L, "bigint"))
+    }
+  }
+
   test("refresh scalar aggregates after a DV deletion") {
     withTable("events", "scalar_mv") {
       createEvents()

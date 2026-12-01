@@ -188,6 +188,31 @@ class DataEvolutionMaterializedHotJoinTest extends DataEvolutionMaterializedQuer
     }
   }
 
+  test("count an inner join with a repeated column in its key tuple") {
+    withTable("events", "annotations", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT, k1 INT, k2 INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      sql(s"CREATE TABLE annotations (id INT, k INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, 7, 7), (2, 7, 8), (3, 8, 8), (4, NULL, NULL)")
+      sql("INSERT INTO annotations VALUES (11, 7), (12, 7), (13, NULL)")
+      val definition = """SELECT count(*) AS n FROM events e JOIN annotations a
+                         |ON e.k1 = a.k AND e.k2 = a.k""".stripMargin
+      createView(definition)
+      val initial = targetSnapshot
+      checkAnswer(sql("SELECT n FROM pose_mv"), Row(2L))
+
+      sql("UPDATE events SET k2 = 7 WHERE id = 2")
+      sql("INSERT INTO annotations VALUES (14, 8), (15, 7)")
+      val updated = checkQueryRefresh("*", definition, Seq("events", "annotations"))
+      assert(updated.id() == initial.id() + 1L)
+      assert(updated.nextRowId() == initial.nextRowId().longValue() + 1L)
+      checkAnswer(sql("SELECT n FROM pose_mv"), Row(7L))
+
+      deleteWithDv(11, "annotations")
+      checkQueryRefresh("*", definition, Seq("events", "annotations"))
+      checkAnswer(sql("SELECT n FROM pose_mv"), Row(5L))
+    }
+  }
+
   test("clear a NOT IN result without scanning the previous left or target rows") {
     withTable("events", "annotations", "pose_mv") {
       val schema = s"(id INT, k INT) TBLPROPERTIES ($dataEvolutionOptions)"
