@@ -124,11 +124,18 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
     episodes = _read_arrow(source["episodes"])
     if episodes.num_rows != ranges[-1][2]:
         raise ValueError("Source Episodes and Dataset metadata disagree.")
+    episode_order = pc.sort_indices(
+        episodes.select(["dataset_id", "episode_index"]),
+        sort_keys=[("dataset_id", "ascending"), ("episode_index", "ascending")])
+    episode_ranges = {row["id"]: (bounds[1], bounds[2]) for row, bounds in zip(sources, ranges)}
     episode_groups = []
     for identifier, source_info in zip(ids, infos):
-        rows = episodes.filter(pc.equal(episodes["dataset_id"], identifier)).sort_by("episode_index")
+        begin, end = episode_ranges[identifier]
+        rows = episodes.take(episode_order.slice(begin, end - begin))
         expected = 0
-        if rows.num_rows != source_info["total_episodes"]:
+        if rows.num_rows != source_info["total_episodes"] \
+                or rows["dataset_id"].null_count \
+                or not pc.all(pc.equal(rows["dataset_id"], identifier)).as_py():
             raise ValueError("Source Dataset %s has missing Episodes." % identifier)
         for ordinal, row in enumerate(rows.select([
                 "episode_index", "dataset_from_index", "dataset_to_index", "length"]).to_pylist()):
