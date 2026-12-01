@@ -22,6 +22,7 @@ import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.format.FileFormat;
 import org.apache.paimon.format.SimpleStatsCollector;
 import org.apache.paimon.format.avro.AvroFileFormat;
+import org.apache.paimon.format.row.RowFileFormat;
 import org.apache.paimon.statistics.NoneSimpleColStatsCollector;
 import org.apache.paimon.statistics.SimpleColStatsCollector;
 import org.apache.paimon.types.RowType;
@@ -35,8 +36,7 @@ import java.util.List;
  * supports writing bundles of records.
  *
  * <p>This interface also provides utilities to construct a {@link FileWriterContext} with
- * appropriate statistics collection (collector-based for Avro, extractor-based for others), so
- * implementations can focus on rolling logic and I/O.
+ * appropriate statistics collection, so implementations can focus on rolling logic and I/O.
  */
 public interface RollingFileWriter<T, R> extends FileWriter<T, List<R>> {
 
@@ -66,7 +66,7 @@ public interface RollingFileWriter<T, R> extends FileWriter<T, List<R>> {
         if (isDisabled) {
             return SimpleStatsProducer.disabledProducer();
         }
-        if (fileFormat instanceof AvroFileFormat) {
+        if (fileFormat instanceof AvroFileFormat || fileFormat instanceof RowFileFormat) {
             SimpleStatsCollector collector = new SimpleStatsCollector(rowType, statsCollectors);
             return SimpleStatsProducer.fromCollector(collector);
         }

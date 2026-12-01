@@ -30,8 +30,8 @@ Use Spark 4.1 with a [Paimon catalog](./catalogs) and the Paimon Spark SQL exten
 The query can project or deduplicate columns and deterministic Spark built-in expressions from one
 [Data Evolution table](../multimodal-table/data-evolution), join two Data Evolution tables
 on equal keys, or aggregate one Data Evolution table with an optional `GROUP BY`. It can also
-combine projections and filters from multiple Data Evolution tables with `UNION ALL`.
-Each form supports an optional `WHERE` clause.
+combine projections and filters from multiple Data Evolution tables with set operations
+and expand rows with built-in generators. Each form supports an optional `WHERE` clause.
 Use the current branch head of each source. Unqualified source names resolve in the view's
 database. Qualify a source name when it is in another database or catalog.
 
@@ -137,9 +137,19 @@ membership check. When a few changed tuples have physical keys, file statistics 
 search for surviving copies. Spark filters the surviving tuples by the candidate keys before
 the shuffle. The target rows for unchanged tuples keep their row IDs.
 
-Projections of boolean, integer, date, and decimal values can refresh incrementally.
-Other projected types use full Spark evaluation. Missing history, read schema changes,
-and large projected deltas can also trigger a rebuild.
+Single-source distinct projections of boolean, integer, date, decimal, and timestamp values
+can refresh incrementally. Other types on this path use full Spark evaluation. Compound
+distinct queries can keep candidate tuples and survivor checks in distributed Spark plans.
+
+## Set operations and row generators
+
+Incremental plans can combine `UNION ALL`, `UNION DISTINCT`, `INTERSECT`, and `EXCEPT`,
+including `ALL` variants for intersection and difference. Refresh applies Spark's tuple
+equality and preserves the number of copies specified by each set operator.
+For intersection and difference, refresh reevaluates the affected tuples in both inputs.
+Tuples with types outside the incremental comparison path use a full refresh.
+`UNPIVOT` and built-in generators such as `explode`, `inline`, and `variant_explode` can
+also participate. A lateral built-in generator can expand each affected row independently.
 
 ## Join two Data Evolution tables
 

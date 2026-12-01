@@ -90,6 +90,10 @@ public final class DataEvolutionMaterializedQueryRefresh {
     }
 
     public void refresh(QueryWriter writer) throws Exception {
+        refresh(true, writer);
+    }
+
+    public void refresh(boolean incremental, QueryWriter writer) throws Exception {
         checkCurrentSchema(target, "target");
         Snapshot base = target.snapshotManager().latestSnapshot();
         RefreshState previous = base == null ? null : base.refreshState();
@@ -126,7 +130,7 @@ public final class DataEvolutionMaterializedQueryRefresh {
             return;
         }
 
-        boolean overwrite = previous == null;
+        boolean overwrite = !incremental || previous == null;
         if (!overwrite) {
             for (Input input : inputs) {
                 if (!input.plan()) {
@@ -230,6 +234,11 @@ public final class DataEvolutionMaterializedQueryRefresh {
 
         public List<Range> ranges() {
             return ranges;
+        }
+
+        /** Row IDs outside the change ranges that could be present in either snapshot. */
+        public List<Range> unchangedRanges() {
+            return version.unchangedRanges(ranges);
         }
     }
 

@@ -79,14 +79,15 @@ def variant_value(value):
     return None if value is None else GenericVariant.from_arrow_struct(value).to_python()
 
 
-def source(root, tasks=("pick", "place"), subtasks=("reach", "grasp"), video=False, value=0, fps=10, frames=5):
+def source(root, tasks=("pick", "place"), subtasks=("reach", "grasp"), video=False, value=0, fps=10, frames=5,
+           timestamp_dtype="float32"):
     root.mkdir(parents=True)
     meta = root / "meta"
     (meta / "episodes/chunk-000").mkdir(parents=True)
     (root / "data/chunk-000").mkdir(parents=True)
     features = {key: {"dtype": "int64", "shape": [1], "names": None}
                 for key in ("index", "episode_index", "frame_index", "task_index", "subtask_index")}
-    features["timestamp"] = {"dtype": "float32", "shape": [1], "names": None}
+    features["timestamp"] = {"dtype": timestamp_dtype, "shape": [1], "names": None}
     features["observation.state"] = {"dtype": "float32", "shape": [2], "names": ["x", "y"]}
     features["action"] = {"dtype": "float32", "shape": [2], "names": ["x", "y"]}
     if video:
@@ -136,9 +137,8 @@ def source(root, tasks=("pick", "place"), subtasks=("reach", "grasp"), video=Fal
             episode["stats/%s/q50" % name] = [0.0]
         episodes.append(episode)
     data = pa.Table.from_pylist(rows)
-    # Source float32 timestamps must match the training feature contract.
     data = data.set_column(data.schema.get_field_index("timestamp"), "timestamp",
-                           data["timestamp"].cast(pa.float32()))
+                           data["timestamp"].cast(pa.from_numpy_dtype(timestamp_dtype)))
     pq.write_table(data, root / "data/chunk-000/file-000.parquet")
     pq.write_table(pa.Table.from_pylist(episodes), meta / "episodes/chunk-000/file-000.parquet")
     for kind, texts in (("task", tasks), ("subtask", subtasks)):
@@ -242,6 +242,83 @@ def test_import_uses_group_prefix(setup, multiple):
     assert rows(conn, "robot_frames").num_rows == (10 if multiple else 5)
     assert set(conn.create_lerobot_tag("robot", "training")) == {
         "frames", "episodes", "datasets"}
+
+
+@pytest.mark.parametrize("timestamp_dtype", ["float32", "float64"])
+@pytest.mark.parametrize("mode", ["single", "merge", "append"])
+@pytest.mark.parametrize("video", [False, True])
+@pytest.mark.parametrize("source_kind", ["uri", "path"])
+def test_import_preserves_timestamp_dtype(tmp_path, timestamp_dtype, mode, video, source_kind):
+    sources = [source(tmp_path / str(index), fps=30, video=video,
+                      timestamp_dtype=timestamp_dtype)
+               for index in range(1 if mode == "single" else 2)]
+    expected = [value for uri in sources for value in pq.read_table(
+        Path(uri[7:]) / "data/chunk-000/file-000.parquet")["timestamp"].to_pylist()]
+    if source_kind == "path":
+        pytest.importorskip("lerobot")
+        sources = [str(Path(uri[7:])) for uri in sources]
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot(
+        "robot", sources if mode == "merge" else sources[0], batch_size=2)
+    if mode == "append":
+        conn.append_to_lerobot("robot", sources[1], batch_size=2)
+
+    actual = frame_rows(conn, "robot_frames")
+    assert actual.schema.field("timestamp").type == pa.from_numpy_dtype(timestamp_dtype)
+    assert actual["timestamp"].to_pylist() == expected
+    for info in rows(conn, "robot_datasets")["info"].to_pylist():
+        assert json.loads(info)["features"]["timestamp"]["dtype"] == timestamp_dtype
+    if video:
+        assert [VideoFrameDescriptor.deserialize(value).frame_index
+                for value in actual["camera"].to_pylist()] == list(range(5)) * len(sources)
+
+
+@pytest.mark.parametrize("timestamp_dtype", ["float32", "float64"])
+@pytest.mark.parametrize("video", [False, True])
+def test_timestamp_dtype_in_training_samples(tmp_path, timestamp_dtype, video):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("datasets")
+    uri = source(tmp_path / "input", fps=30, video=video,
+                 timestamp_dtype=timestamp_dtype)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri, batch_size=2)
+    expected = pq.read_table(
+        Path(uri[7:]) / "data/chunk-000/file-000.parquet")["timestamp"].to_pylist()
+    dataset = pm.PaimonLeRobotDataset(
+        conn.get_table("robot_frames"), video_backend="pyav")
+    try:
+        samples = dataset.reader.get_items(list(range(5)))
+        assert [sample["timestamp"].item() for sample in samples] == expected
+        assert all(sample["timestamp"].dtype == getattr(torch, timestamp_dtype)
+                   for sample in samples)
+        batch = next(iter(dataset.to_dataloader(batch_size=5, num_workers=0)))
+        assert batch["timestamp"].dtype == getattr(torch, timestamp_dtype)
+        assert batch["timestamp"].flatten().tolist() == expected
+    finally:
+        dataset.close()
+
+
+@pytest.mark.parametrize("append", [False, True])
+@pytest.mark.parametrize("first_dtype,second_dtype", [
+    ("float32", "float64"), ("float64", "float32"),
+])
+def test_conflicting_timestamp_types_rejected(tmp_path, first_dtype, second_dtype, append):
+    sources = [source(tmp_path / str(index), timestamp_dtype=dtype)
+               for index, dtype in enumerate((first_dtype, second_dtype))]
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    if append:
+        conn.load_from_lerobot("robot", sources[0])
+    with pytest.raises(ValueError, match="timestamp"):
+        if append:
+            conn.append_to_lerobot("robot", sources[1])
+        else:
+            conn.load_from_lerobot("robot", sources)
+    if append:
+        assert rows(conn, "robot_frames").num_rows == 5
+        assert rows(conn, "robot_episodes").num_rows == 2
+        assert rows(conn, "robot_datasets").num_rows == 1
+    else:
+        assert conn.catalog.list_databases() == []
 
 
 @pytest.mark.parametrize("source_as_list", [False, True])

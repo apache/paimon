@@ -78,13 +78,14 @@ def _validate_v3_required_features(info):
     if "subtask_index" in features:
         expected["subtask_index"] = "int64"
     for name, dtype in expected.items():
+        dtypes = (dtype, "float64") if name == "timestamp" else (dtype,)
         feature = features.get(name)
         if not isinstance(feature, dict) \
-                or str(feature.get("dtype", "")) != dtype \
+                or str(feature.get("dtype", "")) not in dtypes \
                 or _feature_shape(feature, name) != (1,):
             raise ValueError(
                 "LeRobot V3 required feature %s must have dtype=%s and "
-                "shape=[1]." % (name, dtype))
+                "shape=[1]." % (name, " or ".join(dtypes)))
 
 
 def _video_feature_names(info):
