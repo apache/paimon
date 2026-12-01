@@ -156,7 +156,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     }
     def compound(): BoundDefinition = compoundPlanner match {
       case Some(planner) if plan.exists {
-            case _: Union | _: SetOperation | _: Generate | _: Expand => true
+            case _: Union | _: SetOperation | _: Generate | _: Expand | _: Join => true
             case _ => false
           } =>
         BoundDefinition(outputSchema(plan.output), planner.bind(spark, plan))
@@ -194,10 +194,11 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
               joinType,
               Some(EqualTo(a: AttributeReference, b: AttributeReference)),
               _))
-          if JoinTypes.contains(joinType) && sourceNames.size == 2 && matchesSource(
-            left,
-            sourceNames.head,
-            session.conf.resolver) &&
+          if JoinTypes.contains(joinType) && sourceNames.size == 2 &&
+            (compoundPlanner.isEmpty || supportsNativeComparison(a.dataType)) && matchesSource(
+              left,
+              sourceNames.head,
+              session.conf.resolver) &&
             matchesSource(right, sourceNames(1), session.conf.resolver) =>
         bindJoin(spark, plan, projects, filters, joinType, left, right, a, b)
       case _ => compound()

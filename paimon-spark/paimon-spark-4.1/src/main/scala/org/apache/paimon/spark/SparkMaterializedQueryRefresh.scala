@@ -27,10 +27,10 @@ import org.apache.paimon.utils.Range
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.{InternalRow => CatalystRow}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeSet, BinaryComparison, Coalesce, EqualNullSafe, EqualTo, ExplodeBase, Expression, In, Inline, InSet, IsNotNull, IsNull, JsonTuple, Literal, MetadataAttribute, Not, Or, Stack}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, BinaryComparison, Coalesce, EqualNullSafe, EqualTo, ExplodeBase, Expression, In, Inline, InSet, IsNotNull, IsNull, JsonTuple, Literal, MetadataAttribute, Not, Or, Stack}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
 import org.apache.spark.sql.catalyst.optimizer.PushDownPredicates
-import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Expand, Filter, Generate, HintInfo, Join, JoinHint, Limit, LocalRelation, LogicalPlan, Project, SetOperation, SHUFFLE_MERGE, Union}
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
@@ -54,6 +54,12 @@ private[spark] object SparkMaterializedQueryRefresh {
       !query.exists {
         case _: Project | _: Filter | _: Distinct | _: Expand | _: SetOperation | _: Union |
             _: DataSourceV2Relation =>
+          false
+        case join: Join =>
+          require(
+            joinKeys(join).nonEmpty,
+            "A materialized JOIN requires a conjunction of same-type scalar equalities between its inputs."
+          )
           false
         case generate: Generate =>
           generate.generator match {
@@ -181,6 +187,38 @@ private[spark] object SparkMaterializedQueryRefresh {
   private def supportedKey(expression: Expression): Boolean = expression.dataType match {
     case StringType | TimestampType | TimestampNTZType => true
     case _ => canPushKeyFilter(expression)
+  }
+
+  private def joinKeys(join: Join): Seq[(AttributeReference, AttributeReference)] = {
+    def orient(
+        a: AttributeReference,
+        b: AttributeReference): Seq[(AttributeReference, AttributeReference)] = {
+      val (left, right) = if (join.left.outputSet.contains(a)) (a, b) else (b, a)
+      if (
+        join.left.outputSet.contains(left) && join.right.outputSet.contains(right) &&
+        left.dataType == right.dataType && supportedKey(left)
+      ) Seq(left -> right)
+      else Nil
+    }
+
+    def equalities(condition: Expression): Seq[(AttributeReference, AttributeReference)] =
+      condition match {
+        case And(left, right) =>
+          val lhs = equalities(left)
+          val rhs = equalities(right)
+          if (lhs.nonEmpty && rhs.nonEmpty) lhs ++ rhs else Nil
+        case EqualTo(left: AttributeReference, right: AttributeReference) =>
+          orient(left, right)
+        case EqualNullSafe(left: AttributeReference, right: AttributeReference) =>
+          orient(left, right)
+        case _ => Nil
+      }
+
+    join.joinType match {
+      case Inner | LeftOuter | RightOuter | FullOuter | LeftSemi | LeftAnti =>
+        join.condition.toSeq.flatMap(equalities).distinct
+      case _ => Nil
+    }
   }
 
   // Equivalent keys with different bytes can expose different values in an outer projection.
@@ -374,17 +412,21 @@ private[spark] object SparkMaterializedQueryRefresh {
     private def needsSetInputFilter(plan: LogicalPlan): Boolean = plan.exists {
       case filter: Filter =>
         filter.child.exists {
-          case set @ (_: Distinct | _: SetOperation) =>
-            // Plain attributes and comparisons can be evaluated without the outer filter.
-            set.exists(_.expressions.exists(_.exists {
-              case _: Attribute | _: Literal | _: Alias | _: BinaryComparison | _: In | _: InSet |
-                  _: And | _: Or | _: Not | _: IsNull | _: IsNotNull =>
-                false
-              case _ => true
-            }))
+          case set @ (_: Distinct | _: SetOperation) => !canProbeKeys(set)
           case _ => false
         }
       case _ => false
+    }
+
+    // A key probe runs independently of the surrounding query and must preserve its evaluation.
+    private def canProbeKeys(plan: LogicalPlan): Boolean = !plan.exists {
+      node =>
+        node.expressions.exists(_.exists {
+          case _: Attribute | _: Literal | _: Alias | _: BinaryComparison | _: In | _: InSet |
+              _: And | _: Or | _: Not | _: IsNull | _: IsNotNull =>
+            false
+          case _ => true
+        })
     }
 
     private def rowStrategy(original: LogicalPlan): Strategy = {
@@ -415,6 +457,9 @@ private[spark] object SparkMaterializedQueryRefresh {
         stableDistinctKeys(distinct) && canSplitPartitions(distinct.output, distinct.child)
       case set: SetOperation =>
         set.output.forall(supportedKey) && set.children.forall(canFindChanges)
+      case join: Join =>
+        joinKeys(join).nonEmpty &&
+        join.children.forall(child => canProbeKeys(child) && canFindChanges(child))
       case _ => false
     }
 
@@ -473,8 +518,30 @@ private[spark] object SparkMaterializedQueryRefresh {
                   set.children.map(child => restrictToKeys(child, child.output, keys, affected)))
               new AffectedRows(restrict(affected = true), restrict(affected = false))
           }
+        case join: Join =>
+          splitJoin(join, inputs)
         case _ => throw new IllegalArgumentException("Expected an incremental query input.")
       }
+
+    private def splitJoin(join: Join, inputs: Seq[Input]): Option[AffectedRows] = {
+      val (leftKeys, rightKeys) = joinKeys(join).unzip
+      val changed = Seq(join.left -> leftKeys, join.right -> rightKeys).flatMap {
+        case (side, keys) =>
+          affectedPlan(side, inputs).map {
+            rows => Project(keys.map(key => Alias(key, key.name)()), rows)
+          }
+      }
+      if (changed.isEmpty) return None
+
+      lookupKeys(Distinct(atBothSnapshots(union(changed), inputs))).map {
+        keys =>
+          // NULLs also identify groups of unmatched rows. The join still uses its SQL condition.
+          def restrict(affected: Boolean): Join = join.copy(
+            left = restrictToKeys(join.left, leftKeys, keys, affected),
+            right = restrictToKeys(join.right, rightKeys, keys, affected))
+          new AffectedRows(restrict(affected = true), restrict(affected = false))
+      }
+    }
 
     private def union(branches: Seq[LogicalPlan]): LogicalPlan =
       if (branches.size == 1) branches.head else Union(branches)

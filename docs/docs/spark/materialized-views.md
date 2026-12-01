@@ -28,8 +28,8 @@ a frequently queried projection, such as values extracted from a VARIANT column.
 
 Use Spark 4.1 with a [Paimon catalog](./catalogs) and the Paimon Spark SQL extensions.
 The query can project or deduplicate columns and deterministic Spark built-in expressions from one
-[Data Evolution table](../multimodal-table/data-evolution), join two Data Evolution tables
-on equal keys, or aggregate one Data Evolution table with an optional `GROUP BY`. It can also
+[Data Evolution table](../multimodal-table/data-evolution), join Data Evolution inputs on
+equal keys, or aggregate one Data Evolution table with an optional `GROUP BY`. It can also
 combine projections and filters from multiple Data Evolution tables with set operations
 and expand rows with built-in generators. Each form supports an optional `WHERE` clause.
 Use the current branch head of each source. Unqualified source names resolve in the view's
@@ -151,40 +151,42 @@ Tuples with types outside the incremental comparison path use a full refresh.
 `UNPIVOT` and built-in generators such as `explode`, `inline`, and `variant_explode` can
 also participate. A lateral built-in generator can expand each affected row independently.
 
-## Join two Data Evolution tables
+## Join Data Evolution inputs
 
 Supported join types are `INNER`, `LEFT OUTER`, `RIGHT OUTER`, `FULL OUTER`,
-`LEFT SEMI`, and `LEFT ANTI`. Use one `=` predicate between physical columns of the
-same type. Supported key types include integral types, booleans, dates, decimals, and
-strings with binary collation. The SELECT can omit the join key, and the result can
-contain duplicate rows.
+`LEFT SEMI`, and `LEFT ANTI`. Join conditions can combine `=` and `<=>` predicates with
+`AND`. Each predicate compares a column from each input, with both columns of the same
+supported type. Key types include integral types, booleans, dates, decimals, timestamps,
+and strings with binary collation. A join input can be a Data Evolution table or a
+derived query using supported projections, filters, set operations, row generators, and
+equality joins. The SELECT can omit the join keys, and the result can contain duplicate
+rows.
 
-With Data Evolution tables named `events` and `annotations`, create and refresh a view as follows.
+The following view joins `events` and `annotations` on their ID and category columns.
 
 ```sql
 CREATE MATERIALIZED VIEW paimon.default.annotated_events AS
 SELECT e.id, a.label
-FROM events AS e LEFT OUTER JOIN annotations AS a ON e.id = a.event_id
+FROM events AS e LEFT OUTER JOIN annotations AS a
+  ON e.id = a.event_id AND e.category <=> a.category
 WHERE e.enabled;
 
 REFRESH MATERIALIZED VIEW paimon.default.annotated_events;
 ```
 
-Paimon reads join keys from affected row-ID ranges in the previous and current snapshots of
-both sources and evaluates the old and new join results for those keys. For outer joins
-and left anti joins, Paimon reads unmatched NULL-key rows within the affected row-ID ranges
-of each input that contributes unmatched rows. A source without a snapshot is treated as empty.
-After a saved empty position, the source's current live rows contribute affected keys when its
-first snapshot becomes available.
+Paimon collects affected key tuples from changed row-ID ranges in the previous and
+current source snapshots. Spark evaluates the join for those tuples at both snapshots,
+preserving the NULL semantics of `=` and `<=>` and applying the WHERE to the join
+results. When reading keys separately could change the evaluation of an input expression,
+refresh runs the original query at the current pinned source snapshots.
 
-Eligible single-source WHERE predicates prune inputs whose columns retain their values in
-the join output. Paimon also prunes files by affected keys when file comparisons match Spark
-semantics. Spark evaluates the exact WHERE on the join results, including null-extended rows.
-Paimon applies the change in multiplicity of each projected row.
-Both source positions are committed with the refreshed data in one target snapshot.
-Paimon rebuilds the view when the source history or schema requires it, or when the
-affected keys or projected changes exceed the incremental budget. The budget for collecting
-projected changes also respects Spark's `spark.driver.maxResultSize` setting.
+Paimon can prune source files by affected keys when file comparisons match Spark
+semantics. Spark can keep larger key sets distributed. Refresh applies the change in
+multiplicity of each projected row and commits every source position with the refreshed
+data in one target snapshot. A source without a snapshot is treated as empty. Refresh
+can rebuild the view if history is missing, the read schema changes, or the result
+changes exceed the refresh budget. The driver budget also respects
+`spark.driver.maxResultSize`.
 
 ## Aggregate a Data Evolution table
 
