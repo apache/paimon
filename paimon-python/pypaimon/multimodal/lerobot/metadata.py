@@ -595,9 +595,8 @@ def _episode_task_indices(names, task_indices, episode_index):
         raise ValueError(
             "LeRobot Episode %d refers to an unknown task." % episode_index
         ) from error
-    if len(set(result)) != len(result):
-        raise ValueError("LeRobot Episode %d repeats a task." % episode_index)
-    return result
+    # This list is only for validation; preserve the original Episode row.
+    return list(dict.fromkeys(result))
 
 
 def _validated_episode_tables(metadata, video_fields=(), check_episode_fps=False):

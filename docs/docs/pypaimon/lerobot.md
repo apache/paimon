@@ -206,8 +206,9 @@ their original names and Paimon-supported Arrow types as columns in `_episodes`;
 unsupported types are rejected before table creation.
 Training metadata reads only Episode controls; query `_episodes` for extensions.
 Episode statistics retain the original source values, including quantiles.
-Training reads skip Episode `stats`. Repeated task/subtask text within one
-source is rejected before creating tables to avoid losing original frame IDs.
+Training reads skip Episode `stats`. Episode `tasks` retains its order and
+duplicates; frames may use a subset of those tasks. Repeated task/subtask text in
+a source vocabulary is rejected to avoid ambiguous frame IDs.
 
 Sources must share robot type and compatible definitions for common features. Each source retains its own
 FPS from `info`; different source frame rates are handled automatically. Use
