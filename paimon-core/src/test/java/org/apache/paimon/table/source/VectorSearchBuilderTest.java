@@ -66,6 +66,7 @@ import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
@@ -74,6 +75,7 @@ import org.apache.paimon.utils.RoaringNavigableMap64;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
@@ -90,6 +92,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 
 import static org.apache.paimon.table.source.DeletionVectorTestUtils.commitDeletionVectors;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -127,6 +130,124 @@ public class VectorSearchBuilderTest extends TableTestBase {
                 .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
                 .option("test.vector.dimension", String.valueOf(DIMENSION))
                 .option("test.vector.metric", "l2");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    public void testVectorSearchRejectsInvalidColumnTypes(String mode) throws Exception {
+        catalog.createTable(
+                identifier(),
+                withVectorSchemaOptions(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.BIGINT())
+                                        .column(
+                                                VECTOR_FIELD_NAME,
+                                                DataTypes.ARRAY(DataTypes.FLOAT()))
+                                        .column("label", DataTypes.STRING())
+                                        .column("int_array", DataTypes.ARRAY(DataTypes.INT())))
+                        .option(CoreOptions.VECTOR_INDEX_SEARCH_MODE.key(), mode)
+                        .build(),
+                false);
+        FileStoreTable table = getTableDefault();
+        for (String column : Arrays.asList("id", "label", "int_array")) {
+            assertInvalidVectorColumn(table, column);
+        }
+
+        float[][] vectors = {{1.0f, 0.0f}, {0.0f, 1.0f}};
+        write(
+                table,
+                GenericRow.of(
+                        101L,
+                        new GenericArray(vectors[0]),
+                        BinaryString.fromString("first"),
+                        new GenericArray(new int[] {1, 0})),
+                GenericRow.of(
+                        102L,
+                        new GenericArray(vectors[1]),
+                        BinaryString.fromString("second"),
+                        new GenericArray(new int[] {0, 1})));
+        buildAndCommitIndex(table, vectors);
+        assertThat(
+                        table.newVectorSearchBuilder()
+                                .withVectorColumn(VECTOR_FIELD_NAME)
+                                .withVector(vectors[0])
+                                .withLimit(1)
+                                .executeLocal()
+                                .results())
+                .containsExactly(0L);
+        for (String column : Arrays.asList("id", "label", "int_array")) {
+            assertInvalidVectorColumn(table, column);
+        }
+    }
+
+    private void assertInvalidVectorColumn(FileStoreTable table, String column) {
+        String message =
+                "Unsupported vector column type: "
+                        + table.rowType().getField(column).type()
+                        + " (column '"
+                        + column
+                        + "')";
+        VectorSearchBuilder single =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn(column)
+                        .withVector(new float[] {1.0f, 0.0f})
+                        .withLimit(1);
+        assertThatThrownBy(single::newVectorScan)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage(message);
+        assertThatThrownBy(single::executeLocal)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage(message);
+        BatchVectorSearchBuilder batch =
+                table.newBatchVectorSearchBuilder()
+                        .withVectorColumn(column)
+                        .withVectors(new float[][] {{1.0f, 0.0f}, {0.0f, 1.0f}})
+                        .withLimit(1);
+        assertThatThrownBy(batch::newVectorScan)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage(message);
+        assertThatThrownBy(batch::executeBatchLocal)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage(message);
+    }
+
+    @ParameterizedTest
+    @MethodSource("supportedVectorColumnTypes")
+    public void testVectorSearchAcceptsSupportedColumnTypesOnEmptyTable(DataType type)
+            throws Exception {
+        catalog.createTable(
+                identifier(),
+                withVectorSchemaOptions(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column(VECTOR_FIELD_NAME, type))
+                        .build(),
+                false);
+        FileStoreTable table = getTableDefault();
+        assertThat(
+                        table.newVectorSearchBuilder()
+                                .withVectorColumn(VECTOR_FIELD_NAME)
+                                .withVector(new float[] {1.0f, 0.0f})
+                                .withLimit(1)
+                                .executeLocal()
+                                .results())
+                .isEmpty();
+        List<GlobalIndexResult> batch =
+                table.newBatchVectorSearchBuilder()
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .withVectors(new float[][] {{1.0f, 0.0f}, {0.0f, 1.0f}})
+                        .withLimit(1)
+                        .executeBatchLocal();
+        assertThat(batch).hasSize(2);
+        assertThat(batch).allSatisfy(result -> assertThat(result.results()).isEmpty());
+    }
+
+    private static Stream<DataType> supportedVectorColumnTypes() {
+        return Stream.of(
+                DataTypes.ARRAY(DataTypes.FLOAT()),
+                DataTypes.VECTOR(DIMENSION, DataTypes.FLOAT()),
+                DataTypes.ARRAY(DataTypes.ARRAY(DataTypes.FLOAT())),
+                DataTypes.ARRAY(DataTypes.VECTOR(DIMENSION, DataTypes.FLOAT())));
     }
 
     @Test
