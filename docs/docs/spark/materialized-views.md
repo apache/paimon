@@ -115,8 +115,8 @@ Both inputs are Data Evolution tables. Paimon evaluates the affected row-ID rang
 source at its previous and current snapshots. Spark applies the difference in result
 multiplicity across the branches, so identical copies that move between sources can retain
 their existing target rows. Paimon commits every source position with the refreshed data
-in one snapshot. It can rebuild from the pinned current snapshots if the required source
-history is unavailable or the read schema changes.
+in one snapshot. It can rebuild if history is unavailable, the read schema changes, or a
+source name resolves to a different table.
 
 ## Distinct projections
 
