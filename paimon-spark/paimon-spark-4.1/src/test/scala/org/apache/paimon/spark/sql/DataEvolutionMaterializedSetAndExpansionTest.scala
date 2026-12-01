@@ -19,8 +19,12 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.Snapshot
+import org.apache.paimon.table.source.DataSplit
+import org.apache.paimon.types.DataTypes
 
 import org.apache.spark.sql.Row
+
+import scala.collection.JavaConverters._
 
 class DataEvolutionMaterializedSetAndExpansionTest extends DataEvolutionMaterializedQueryTestBase {
 
@@ -138,4 +142,394 @@ class DataEvolutionMaterializedSetAndExpansionTest extends DataEvolutionMaterial
       assert(failure.getMessage.contains("can use only physical source columns"))
     }
   }
+  Seq(false, true).foreach {
+    bitmap64 =>
+      test(s"refresh large projected deletions with bitmap64=$bitmap64") {
+        withTable("events", "annotations", "pose_mv") {
+          val layout = "id INT, p INT, q INT, k INT, value INT, enabled BOOLEAN"
+          Seq("events", "annotations").foreach {
+            name => sql(s"CREATE TABLE $name ($layout) TBLPROPERTIES ($dataEvolutionOptions)")
+          }
+          val projection = "k, array(value, CAST(NULL AS INT)) AS readings, p, q"
+          val definition = s"SELECT $projection FROM events WHERE enabled " +
+            s"UNION ALL SELECT $projection FROM annotations WHERE enabled"
+          sql(s"CREATE MATERIALIZED VIEW pose_mv PARTITIONED BY (q, p) AS $definition")
+          sql(s"ALTER TABLE pose_mv SET TBLPROPERTIES ('deletion-vectors.bitmap64' = '$bitmap64')")
+          val input = "CAST(id AS INT), IF(id % 2 = 0, CAST(NULL AS INT), 1), " +
+            "IF(id % 2 = 0, 7, 8), CAST(id % 270 AS INT), " +
+            "IF(id % 5 = 0, CAST(NULL AS INT), CAST(id % 270 AS INT)), true"
+          sql(s"INSERT INTO events SELECT $input FROM range(540)")
+          sql(s"INSERT INTO annotations SELECT $input FROM range(270)")
+          insertEvents(
+            "(996, NULL, 8, 996, 99, true), (997, 1, 7, 997, NULL, true), " +
+              "(998, NULL, 7, 998, 99, true), (999, 1, 8, 999, NULL, true)")
+
+          def refresh(): Snapshot = checkQueryRefresh("*", definition, Seq("events", "annotations"))
+
+          val initial = refresh()
+          val stable = targetSql("SELECT k, _ROW_ID FROM pose_mv WHERE k >= 996").collect().toSeq
+          deleteWithDv(269)
+          val small = refresh()
+          assert(small.nextRowId() == initial.nextRowId())
+          assert(small.indexManifest() != initial.indexManifest())
+          val target = table("pose_mv")
+          val unrelated = target
+            .newReadBuilder()
+            .withPartitionFilter(Map("q" -> "7", "p" -> "1").asJava)
+            .newScan()
+            .plan()
+            .splits()
+            .get(0)
+            .asInstanceOf[DataSplit]
+            .dataFiles()
+            .get(0)
+            .fileName()
+
+          sql("UPDATE events SET enabled = false WHERE id < 540")
+          val deleted = withUnavailableDataFile(target, unrelated) {
+            sql("REFRESH MATERIALIZED VIEW pose_mv")
+            targetSnapshot
+          }
+          assert(refresh().id() == deleted.id())
+          assert(deleted.nextRowId() == small.nextRowId())
+          assert(deleted.indexManifest() != small.indexManifest())
+          checkAnswer(
+            sql("SELECT count(*), count(DISTINCT k) FROM pose_mv WHERE k < 270"),
+            Row(270L, 270L))
+          checkAnswer(targetSql("SELECT k, _ROW_ID FROM pose_mv WHERE k >= 996"), stable)
+
+          sql("UPDATE annotations SET value = coalesce(value, 0) + 1000 WHERE id < 270")
+          val replaced = refresh()
+          assert(replaced.nextRowId() == deleted.nextRowId().longValue() + 270L)
+          assert(replaced.indexManifest() != deleted.indexManifest())
+          checkAnswer(targetSql("SELECT k, _ROW_ID FROM pose_mv WHERE k >= 996"), stable)
+          assert(refresh().id() == replaced.id())
+        }
+      }
+  }
+
+  test("resolve a quoted partition alias using Spark case sensitivity") {
+    withSQLConf("spark.sql.caseSensitive" -> "false") {
+      withTable("events", "pose_mv") {
+        sql(s"CREATE TABLE events (id INT, p INT, value INT) TBLPROPERTIES ($dataEvolutionOptions)")
+        insertEvents("(1, 1, 10), (2, 2, 20), (3, 3, 30)")
+        val definition = "SELECT p AS `pa``rt`, value FROM events"
+        sql(s"CREATE MATERIALIZED VIEW pose_mv PARTITIONED BY (`PA``RT`) AS $definition")
+        val initial = checkQueryRefresh("*", definition, Seq("events"))
+        assert(table("pose_mv").partitionKeys().asScala.toSeq == Seq("pa`rt"))
+        val stable = targetSql("SELECT _ROW_ID FROM pose_mv WHERE `pa``rt` = 3").head()
+        sql("UPDATE events SET p = NULL, value = 15 WHERE id = 1")
+        deleteWithDv(2)
+        val changed = checkQueryRefresh("*", definition, Seq("events"))
+        assert(changed.id() == initial.id() + 1L)
+        assert(changed.nextRowId() == initial.nextRowId().longValue() + 1L)
+        checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE `pa``rt` = 3"), stable)
+      }
+    }
+  }
+
+  Seq(
+    "SELECT id, explode_outer(items) AS value FROM events",
+    "SELECT id, value FROM events LATERAL VIEW OUTER explode(items) e AS value").foreach {
+    definition =>
+      val syntax =
+        if (definition.contains("LATERAL VIEW")) "LATERAL VIEW OUTER" else "explode_outer"
+      test(s"incrementally refresh rows produced by $syntax") {
+        withTable("events", "pose_mv") {
+          sql(
+            s"CREATE TABLE events (id INT, items ARRAY<INT>) TBLPROPERTIES ($dataEvolutionOptions)")
+          createView(definition)
+          insertEvents("(1, array(1, 1, 2)), (2, CAST(array() AS ARRAY<INT>)), (3, NULL)")
+          insertEvents("(4, array(99))")
+          val source = table("events")
+          val unrelated =
+            deltaFiles(source, source.snapshotManager().latestSnapshot()).head.fileName()
+
+          def refresh(): Snapshot = checkQueryRefresh("*", definition, Seq("events"))
+
+          val initial = refresh()
+          val stable = targetSql("SELECT id, _ROW_ID FROM pose_mv WHERE value = 2 OR id <> 1")
+            .collect()
+            .toSeq
+          sql("UPDATE events SET items = array(2, 3) WHERE id = 1")
+          val changed = checkQueryRefreshWithoutFile("events", unrelated, definition)
+          assert(changed.nextRowId() == initial.nextRowId().longValue() + 1L)
+          checkAnswer(
+            targetSql("SELECT id, _ROW_ID FROM pose_mv WHERE value = 2 OR id <> 1"),
+            stable)
+
+          deleteWithDv(1)
+          assert(refresh().nextRowId() == changed.nextRowId())
+          checkAnswer(
+            sql("SELECT id, value FROM pose_mv"),
+            Seq(Row(2, null), Row(3, null), Row(4, 99)))
+        }
+      }
+  }
+
+  Seq("variant_explode", "variant_explode_outer").foreach {
+    function =>
+      test(s"incrementally refresh rows produced by LATERAL $function") {
+        withTable("events", "pose_mv") {
+          sql(
+            s"CREATE TABLE events (id INT, payload VARIANT) TBLPROPERTIES ($dataEvolutionOptions)")
+          val lateral = if (function == "variant_explode") {
+            s", LATERAL $function(e.payload) AS x"
+          } else {
+            s"INNER JOIN LATERAL $function(e.payload) AS x(position, key, value) ON TRUE"
+          }
+          val select = "SELECT e.id, x.key AS metric, CAST(x.value AS INT) AS reading FROM events e"
+          val definition = s"$select $lateral"
+          // Spark's regular lateral rewrite requires no join condition for a VARIANT input.
+          val expected = s"$select, LATERAL $function(e.payload) AS x"
+          createView(definition)
+          insertEvents("""(1, parse_json('{"temperature":10,"load":20}')),
+                         |(2, parse_json('[]')), (3, NULL), (4, parse_json('[99]'))""".stripMargin)
+
+          def refresh(): Snapshot = checkQueryRefresh("*", expected, Seq("events"))
+          def stableRows =
+            targetSql("SELECT id, _ROW_ID FROM pose_mv WHERE id >= 3 OR metric = 'temperature'")
+
+          val initial = refresh()
+          if (function == "variant_explode_outer") {
+            checkAnswer(
+              sql("SELECT * FROM pose_mv WHERE id IN (2, 3)"),
+              Seq(Row(2, null, null), Row(3, null, null)))
+          } else {
+            checkAnswer(sql("SELECT * FROM pose_mv WHERE id IN (2, 3)"), Seq.empty[Row])
+          }
+          val stable = stableRows.collect().toSeq
+          sql(
+            """UPDATE events SET payload = parse_json('{"temperature":10,"rpm":21}') WHERE id = 1""")
+          val changed = refresh()
+          assert(changed.nextRowId() == initial.nextRowId().longValue() + 1L)
+          checkAnswer(stableRows, stable)
+
+          sql("UPDATE events SET payload = parse_json('[30,30]') WHERE id = 2")
+          val expanded = refresh()
+          assert(expanded.nextRowId() == changed.nextRowId().longValue() + 2L)
+          checkAnswer(sql("SELECT * FROM pose_mv WHERE id = 2"), Seq.fill(2)(Row(2, null, 30)))
+          deleteWithDv(1)
+          assert(refresh().nextRowId() == expanded.nextRowId())
+          checkAnswer(stableRows, stable.filter(_.getInt(0) != 1))
+        }
+      }
+  }
+
+  test("incrementally refresh JSON_TUPLE in a lateral view") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT, payload STRING) TBLPROPERTIES ($dataEvolutionOptions)")
+      val definition = "SELECT id, first, second FROM events " +
+        "LATERAL VIEW json_tuple(payload, 'a', 'b') x AS first, second"
+      createView(definition)
+      insertEvents("""(1, '{"a":"1","b":"2"}'), (2, '{"b":"3"}')""")
+
+      def refresh(): Snapshot = checkQueryRefresh("*", definition, Seq("events"))
+
+      val initial = refresh()
+      val stable = targetSql("SELECT _ROW_ID FROM pose_mv WHERE id = 2").head()
+      sql("""UPDATE events SET payload = '{"a":"4"}' WHERE id = 1""")
+      assert(refresh().nextRowId() == initial.nextRowId().longValue() + 1L)
+      checkAnswer(sql("SELECT * FROM pose_mv WHERE id = 1"), Row(1, "4", null))
+      checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE id = 2"), stable)
+    }
+  }
+
+  test("incrementally refresh UNPIVOT as values enter and leave its NULL filter") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT, x INT, y INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      val definition =
+        "SELECT id, metric, reading FROM events UNPIVOT (reading FOR metric IN (x, y))"
+      createView(definition)
+      insertEvents("(1, 4, NULL), (2, 3, 7)")
+
+      def refresh(): Snapshot = checkQueryRefresh("*", definition, Seq("events"))
+
+      val initial = refresh()
+      val stable = targetSql("SELECT _ROW_ID FROM pose_mv WHERE id = 1 AND metric = 'x'").head()
+      sql("UPDATE events SET y = 6 WHERE id = 1")
+      val added = refresh()
+      assert(added.nextRowId() == initial.nextRowId().longValue() + 1L)
+      checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE id = 1 AND metric = 'x'"), stable)
+      sql("UPDATE events SET x = NULL WHERE id = 1")
+      assert(refresh().nextRowId() == added.nextRowId())
+      checkAnswer(sql("SELECT metric, reading FROM pose_mv WHERE id = 1"), Row("y", 6))
+    }
+  }
+
+  test("retain distinct timestamps when another nanosecond copy survives") {
+    withTable("events", "pose_mv") {
+      createTimestampEvents(DataTypes.TIMESTAMP(9))
+      val definition = "SELECT DISTINCT captured_at FROM events"
+      createView(definition)
+
+      def refresh(): Snapshot = checkQueryRefresh("*", definition, Seq("events"))
+
+      val initial = refresh()
+      val stable = targetSql("SELECT _ROW_ID FROM pose_mv").collect().toSeq
+      assert(stable.size == 2)
+      deleteWithDv(1)
+      val oneCopy = refresh()
+      assert(oneCopy.id() == initial.id() + 1L)
+      assert(oneCopy.nextRowId() == initial.nextRowId())
+      checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv"), stable)
+      sql("DELETE FROM events WHERE id = 2")
+      assert(refresh().nextRowId() == oneCopy.nextRowId())
+    }
+  }
+
+  test("refresh UNION DISTINCT when copies move between inputs") {
+    withTable("events", "annotations", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT, value INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      sql(s"CREATE TABLE annotations (id INT, weight INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      val definition = "SELECT value FROM events UNION DISTINCT SELECT weight FROM annotations"
+      createView(definition)
+      insertEvents("(1, 7), (2, 999)")
+      sql("INSERT INTO annotations VALUES (11, 7), (12, 9), (13, NULL)")
+
+      def refresh(): Snapshot = checkQueryRefresh("*", definition, Seq("events", "annotations"))
+
+      val initial = refresh()
+      val seven = targetSql("SELECT _ROW_ID FROM pose_mv WHERE value = 7").head()
+      val missing = targetSql("SELECT _ROW_ID FROM pose_mv WHERE value IS NULL").head()
+      sql("UPDATE annotations SET weight = 8 WHERE id = 11")
+      val oneCopy = refresh()
+      assert(oneCopy.nextRowId() == initial.nextRowId().longValue() + 1L)
+      checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE value = 7"), seven)
+
+      deleteWithDv(1)
+      val removed = refresh()
+      assert(removed.nextRowId() == oneCopy.nextRowId())
+      insertEvents("(3, NULL)")
+      sql("UPDATE annotations SET weight = 11 WHERE id = 13")
+      val moved = refresh()
+      assert(moved.nextRowId() == removed.nextRowId().longValue() + 1L)
+      checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE value IS NULL"), missing)
+
+      sql("INSERT INTO annotations SELECT CAST(id AS INT), CAST(id AS INT) FROM range(100, 250)")
+      val large = refresh()
+      assert(large.nextRowId() == moved.nextRowId().longValue() + 150L)
+      assert(refresh().id() == large.id())
+    }
+  }
+
+  test("refresh a DISTINCT representative with non-binary string equality") {
+    withTable("events", "annotations", "pose_mv") {
+      Seq("events", "annotations").foreach {
+        name =>
+          sql(s"CREATE TABLE $name (id INT, label STRING) TBLPROPERTIES ($dataEvolutionOptions)")
+      }
+      insertEvents("(1, 'A')")
+      sql("INSERT INTO annotations VALUES (2, 'a')")
+      val definition =
+        """SELECT hex(CAST(label AS BINARY)) AS encoded FROM (
+          |  SELECT DISTINCT label FROM (
+          |    SELECT collate(label, 'UTF8_LCASE') AS label FROM events
+          |    UNION ALL
+          |    SELECT collate(label, 'UTF8_LCASE') FROM annotations
+          |  ) labels
+          |) distinct_labels""".stripMargin
+      createView(definition)
+      val initial = targetSnapshot
+      val encoded = sql("SELECT encoded FROM pose_mv").head().getString(0)
+      assert(encoded == "41" || encoded == "61")
+      if (encoded == "41") deleteWithDv(1)
+      else deleteWithDv(2, "annotations")
+      val refreshed = checkQueryRefresh("*", definition, Seq("events", "annotations"))
+      assert(refreshed.id() == initial.id() + 1L)
+    }
+  }
+
+  for (operator <- Seq("INTERSECT", "EXCEPT"); quantifier <- Seq("DISTINCT", "ALL")) {
+    test(s"incrementally refresh $operator $quantifier with duplicate and NULL tuples") {
+      withTable("events", "annotations", "pose_mv") {
+        sql(
+          s"CREATE TABLE events (id INT, value INT, label STRING) TBLPROPERTIES ($dataEvolutionOptions)")
+        sql(
+          s"CREATE TABLE annotations (id INT, weight INT, tag STRING) TBLPROPERTIES ($dataEvolutionOptions)")
+        val definition =
+          s"SELECT value, label FROM events $operator $quantifier SELECT weight, tag FROM annotations"
+        createView(definition)
+        insertEvents(
+          "(1, 7, 'duplicate'), (2, 7, 'duplicate'), (3, 7, 'duplicate'), (4, NULL, 'missing'), " +
+            "(5, NULL, 'missing'), (6, 8, 'left'), (7, 999, 'stable'), (8, 999, 'stable'), " +
+            "(9, 1000, 'unmatched')")
+        sql("""
+              |INSERT INTO annotations SELECT /*+ COALESCE(1) */ * FROM VALUES
+              |(11, 7, 'duplicate'), (12, 7, 'duplicate'), (13, NULL, 'missing'),
+              |(14, 8, 'right'), (15, 999, 'stable')
+              |""".stripMargin)
+
+        val intersect = operator == "INTERSECT"
+        val all = quantifier == "ALL"
+        val copies = (intersect, all) match {
+          case (true, true) => Seq(2L, 1L, 0L, 1L)
+          case (true, false) => Seq(1L, 1L, 0L, 1L)
+          case (false, true) => Seq(1L, 2L, 3L, 1L)
+          case (false, false) => Seq(0L, 0L, 1L, 0L)
+        }
+
+        def refresh(round: Int): Snapshot = {
+          val snapshot = checkQueryRefresh("*", definition, Seq("events", "annotations"))
+          checkAnswer(sql("SELECT count(*) FROM pose_mv WHERE value = 7"), Row(copies(round)))
+          snapshot
+        }
+
+        val initial = refresh(0)
+        def stableRows = targetSql("SELECT value, _ROW_ID FROM pose_mv WHERE value >= 999")
+        val stable = stableRows.collect().toSeq
+        assert(stable.nonEmpty)
+        val before = targetSql("SELECT _ROW_ID FROM pose_mv WHERE value = 7").collect().toSet
+
+        deleteWithDv(11, "annotations")
+        val oneRemoved = refresh(1)
+        val after = targetSql("SELECT _ROW_ID FROM pose_mv WHERE value = 7").collect().toSet
+        assert(after.intersect(before).size.toLong == math.min(copies(0), copies(1)))
+        assert(
+          oneRemoved.nextRowId() == initial.nextRowId().longValue() +
+            math.max(copies(1) - copies(0), 0L))
+
+        deleteWithDv(12, "annotations")
+        refresh(2)
+        sql("UPDATE events SET value = NULL, label = 'missing' WHERE id = 1")
+        sql("UPDATE annotations SET weight = 7, tag = 'duplicate' WHERE id = 13")
+        val bothChanged = refresh(3)
+        checkAnswer(stableRows, stable)
+        val nullCopies = if (intersect) 0L else if (all) 3L else 1L
+        checkAnswer(sql("SELECT count(*) FROM pose_mv WHERE value IS NULL"), Row(nullCopies))
+        assert(refresh(3).id() == bothChanged.id())
+      }
+    }
+  }
+
+  test("refresh INTERSECT ALL over UNION ALL when an unprojected tuple field changes") {
+    withTable("events", "more_events", "annotations", "pose_mv") {
+      Seq("events", "more_events", "annotations").foreach {
+        name =>
+          sql(
+            s"CREATE TABLE $name (id INT, value INT, label STRING) TBLPROPERTIES ($dataEvolutionOptions)")
+      }
+      val definition =
+        """SELECT value FROM (
+          |  (TABLE events UNION ALL TABLE more_events) INTERSECT ALL TABLE annotations
+          |) tuples""".stripMargin
+      createView(definition)
+      insertEvents("(1, 7, 'first'), (2, 999, 'stable')")
+      sql("INSERT INTO more_events VALUES (3, 8, 'old')")
+      sql("INSERT INTO annotations VALUES (1, 7, 'first'), (2, 999, 'stable'), (3, 8, 'old')")
+
+      def refresh(): Snapshot =
+        checkQueryRefresh("*", definition, Seq("events", "more_events", "annotations"))
+
+      val initial = refresh()
+      val stable = targetSql("SELECT _ROW_ID FROM pose_mv WHERE value = 999").head()
+      sql("UPDATE more_events SET label = 'new' WHERE id = 3")
+      assert(refresh().nextRowId() == initial.nextRowId())
+      checkAnswer(sql("SELECT value FROM pose_mv"), Seq(Row(7), Row(999)))
+      sql("UPDATE annotations SET label = 'new' WHERE id = 3")
+      assert(refresh().nextRowId() == initial.nextRowId().longValue() + 1L)
+      checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE value = 999"), stable)
+    }
+  }
+
 }

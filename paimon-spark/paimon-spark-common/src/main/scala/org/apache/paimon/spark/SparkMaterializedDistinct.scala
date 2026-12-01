@@ -30,7 +30,7 @@ import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.plans.logical.Distinct
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{StructType, TimestampNTZType, TimestampType}
 
 import java.util.{List => JList, Map => JMap, Optional}
 import java.util.function.Supplier
@@ -62,7 +62,13 @@ final private[spark] class SparkMaterializedDistinct(
       unchanged: Supplier[JList[Range]]): Optional[JMap[BinaryRow, java.lang.Long]] = {
     // The target applies deltas by exact row bytes. Use a complete result for types
     // whose Spark equivalence classes can have multiple physical representations.
-    if (!keys.forall(key => SparkMaterializedView.supportsFileComparison(key.dataType))) {
+    if (
+      !keys.forall {
+        key =>
+          SparkMaterializedView.supportsFileComparison(key.dataType) ||
+          key.dataType == TimestampType || key.dataType == TimestampNTZType
+      }
+    ) {
       return Optional.empty()
     }
     val signed = membership.delta(plan.child, keys, before, after, changes, unchanged.get())

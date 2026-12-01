@@ -28,6 +28,7 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.memory.MemorySegment;
 import org.apache.paimon.memory.MemorySegmentUtils;
 import org.apache.paimon.mergetree.compact.ConcatRecordReader;
+import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.reader.ReaderSupplier;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.TargetDeletes;
@@ -92,6 +93,10 @@ public final class DataEvolutionMaterializedQueryRefresh {
     }
 
     public void refresh(QueryWriter writer) throws Exception {
+        refresh(true, writer);
+    }
+
+    public void refresh(boolean incremental, QueryWriter writer) throws Exception {
         checkCurrentSchema(target, "target");
         Snapshot base = target.snapshotManager().latestSnapshot();
         RefreshState previous = base == null ? null : base.refreshState();
@@ -132,7 +137,7 @@ public final class DataEvolutionMaterializedQueryRefresh {
             return;
         }
 
-        boolean overwrite = previous == null;
+        boolean overwrite = !incremental || previous == null;
         if (!overwrite) {
             for (Input input : inputs) {
                 if (!input.plan()) {
@@ -237,6 +242,11 @@ public final class DataEvolutionMaterializedQueryRefresh {
         public List<Range> ranges() {
             return ranges;
         }
+
+        /** Row IDs outside the change ranges that could be present in either snapshot. */
+        public List<Range> unchangedRanges() {
+            return version.unchangedRanges(ranges);
+        }
     }
 
     /** Stages additions and deletes from the baseline snapshot for a single commit. */
@@ -266,10 +276,14 @@ public final class DataEvolutionMaterializedQueryRefresh {
 
         /** Plans the pinned target rows and their physical locations for distributed deletion. */
         public TargetDeletionScan deletionScan() {
+            return deletionScan(Collections.emptyList());
+        }
+
+        public TargetDeletionScan deletionScan(List<BinaryRow> partitions) {
             if (base == null) {
                 rebuild("Missing target snapshot for projected row deletion.");
             }
-            return new TargetDeletionScan(atSnapshot(table, base));
+            return new TargetDeletionScan(atSnapshot(table, base), partitions);
         }
 
         /** Stages a vector of positions selected from the pinned target. */
@@ -334,9 +348,14 @@ public final class DataEvolutionMaterializedQueryRefresh {
         private final ReadBuilder builder;
         private final RowType rowType;
 
-        private TargetDeletionScan(FileStoreTable table) {
+        private TargetDeletionScan(FileStoreTable table, List<BinaryRow> partitions) {
             this.rowType = table.rowType();
-            this.builder = table.newReadBuilder().withReadType(rowTypeWithRowId(rowType));
+            this.builder =
+                    table.newReadBuilder()
+                            .withReadType(rowTypeWithRowId(rowType))
+                            .withPartitionFilter(
+                                    PartitionPredicate.fromMultiple(
+                                            table.schema().logicalPartitionType(), partitions));
         }
 
         public List<Split> splits() {

@@ -22,10 +22,12 @@ import org.apache.paimon.data.BinaryRow
 import org.apache.paimon.data.serializer.InternalRowSerializer
 import org.apache.paimon.deletionvectors.{Bitmap64DeletionVector, BitmapDeletionVector, DeletionVector}
 import org.apache.paimon.memory.{MemorySegment, MemorySegmentUtils}
+import org.apache.paimon.schema.TableSchema
 import org.apache.paimon.spark.utils.SparkProcedureUtils
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedQueryRefresh
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedQueryRefresh.{Target, TargetDeletionScan}
+import org.apache.paimon.table.sink.RowPartitionKeyExtractor
 import org.apache.paimon.table.source.SplitSerializer
 import org.apache.paimon.types.RowType
 import org.apache.paimon.utils.{ByteArrayKey, SerializationUtils}
@@ -46,6 +48,7 @@ import scala.collection.JavaConverters._
 private[spark] object SparkMaterializedRowChanges {
 
   private val MaxLocalDeleteRows = 256L
+  private val MaxTargetPartitions = 128
 
   def stage(spark: SparkSession, before: LogicalPlan, after: LogicalPlan, sink: Target): Unit = {
     val writeTable = sink.writeTable()
@@ -64,7 +67,7 @@ private[spark] object SparkMaterializedRowChanges {
       val deleted = changes.filter(_._2._1 < 0).mapValues(change => Math.negateExact(change._1))
       val budget = maxDriverBytes(spark) / 2 - 4096L
       DataEvolutionMaterializedQueryRefresh
-        .readChangedInputs(() => summarizeDeletes(deleted, budget))
+        .readChangedInputs(() => summarizeDeletes(deleted, budget, Some(writeTable.schema())))
         .foreach {
           summary =>
             summary.keys match {
@@ -73,7 +76,7 @@ private[spark] object SparkMaterializedRowChanges {
                   keys.iterator.map { case (key, copies) => key -> Long.box(copies) }.toMap.asJava,
                   budget)
               case None =>
-                deleteDistributed(spark, deleted, summary.copies, budget, sink, writeTable)
+                deleteDistributed(spark, deleted, summary, budget, sink, writeTable)
             }
         }
       val added = changes.values.flatMap {
@@ -87,16 +90,43 @@ private[spark] object SparkMaterializedRowChanges {
     }
   }
 
-  case class DeleteSummary(copies: Long, bytes: Long, keys: Option[Vector[(ByteArrayKey, Long)]])
+  case class DeleteSummary(
+      copies: Long,
+      bytes: Long,
+      keys: Option[Vector[(ByteArrayKey, Long)]],
+      partitions: Option[Set[ByteArrayKey]])
 
-  def summarizeDeletes(deleted: RDD[(ByteArrayKey, Long)], budget: Long): Option[DeleteSummary] = {
+  def summarizeDeletes(
+      deleted: RDD[(ByteArrayKey, Long)],
+      budget: Long,
+      targetSchema: Option[TableSchema] = None): Option[DeleteSummary] = {
+    val partitionSchema = targetSchema.filter {
+      schema =>
+        val keyType = SparkTypeUtils.fromPaimonRowType(schema.logicalPartitionType())
+        val bytes = MaxTargetPartitions * (64L + 24L * keyType.length)
+        keyType.nonEmpty && bytes <= budget &&
+        keyType.forall(field => SparkMaterializedView.supportsFileComparison(field.dataType))
+    }
     deleted
-      .map {
-        case entry @ (key, copies) =>
-          val bytes = 128L + key.bytes().length
-          val keys =
-            if (copies <= MaxLocalDeleteRows && bytes <= budget) Some(Vector(entry)) else None
-          0 -> DeleteSummary(copies, bytes, keys)
+      .mapPartitions {
+        rows =>
+          val extractor = partitionSchema.map {
+            schema => (new RowPartitionKeyExtractor(schema), new BinaryRow(schema.fields().size()))
+          }
+          rows.map {
+            case entry @ (key, copies) =>
+              val bytes = 128L + key.bytes().length
+              val keys =
+                if (copies <= MaxLocalDeleteRows && bytes <= budget) Some(Vector(entry)) else None
+              val partitions = extractor.map {
+                case (partitioner, row) =>
+                  val value = key.bytes()
+                  row.pointTo(MemorySegment.wrap(value), 0, value.length)
+                  Set(new ByteArrayKey(
+                    SerializationUtils.serializeBinaryRow(partitioner.partition(row))))
+              }
+              0 -> DeleteSummary(copies, bytes, keys, partitions)
+          }
       }
       // The map tasks combine bounded summaries before the shuffle.
       .reduceByKey(
@@ -106,7 +136,13 @@ private[spark] object SparkMaterializedRowChanges {
           val keys = if (copies <= MaxLocalDeleteRows && bytes <= budget) {
             for (a <- left.keys; b <- right.keys) yield a ++ b
           } else None
-          DeleteSummary(copies, bytes, keys)
+          val partitions = for {
+            a <- left.partitions
+            b <- right.partitions
+            combined = a ++ b
+            if combined.size <= MaxTargetPartitions
+          } yield combined
+          DeleteSummary(copies, bytes, keys, partitions)
         },
         1
       )
@@ -124,7 +160,7 @@ private[spark] object SparkMaterializedRowChanges {
   private def deleteDistributed(
       spark: SparkSession,
       deleted: RDD[(ByteArrayKey, Long)],
-      expected: Long,
+      summary: DeleteSummary,
       budget: Long,
       sink: Target,
       table: FileStoreTable): Unit = {
@@ -139,7 +175,11 @@ private[spark] object SparkMaterializedRowChanges {
           .partitionBy("encoded_row")
           .orderBy("row_id")
           .rowsBetween(Window.unboundedPreceding, Window.currentRow)
-        val vectors = targetRows(spark, sink.deletionScan())
+        val partitions = summary.partitions.toSeq
+          .flatMap(_.iterator)
+          .map(key => SerializationUtils.deserializeBinaryRow(key.bytes()))
+          .asJava
+        val vectors = targetRows(spark, sink.deletionScan(partitions))
           .join(requested.hint("merge"), Seq("encoded_row"))
           .withColumn("occurrence", count(lit(1)).over(occurrences))
           .where(col("occurrence") <= col("copies"))
@@ -165,7 +205,7 @@ private[spark] object SparkMaterializedRowChanges {
             }
             .treeAggregate((0L, 0L))(addTotals, addTotals, depth = 4)
           // Each value is capped at its requested count. The total verifies every value.
-          if (matched != expected) {
+          if (matched != summary.copies) {
             sink.rebuild("Projected rows from the previous source snapshots could not be matched.")
           }
           if (bytes > budget) {
