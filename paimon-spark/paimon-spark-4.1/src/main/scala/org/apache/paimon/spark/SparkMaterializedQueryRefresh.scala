@@ -618,7 +618,7 @@ private[spark] object SparkMaterializedQueryRefresh {
 
       def state(before: Boolean): NotInRight = {
         val right = pin(join.right, inputs, before)
-        if (rightKey.nullable && hasRows(Filter(IsNull(rightKey), right))) NullRight
+        if (hasNullKey(right, rightKey)) NullRight
         else if (hasRows(right)) NonNullRight
         else EmptyRight
       }
@@ -708,16 +708,14 @@ private[spark] object SparkMaterializedQueryRefresh {
         inputs: Seq[Input]): Option[KeyLookup] =
       splitAffected(right, inputs).flatMap {
         rows =>
-          def keyRows(plan: LogicalPlan, before: Boolean): LogicalPlan = {
-            val projected = Project(Seq(Alias(key, key.name)()), plan)
-            pin(projected, inputs, before)
-          }
+          def keyRows(plan: LogicalPlan): LogicalPlan =
+            Project(Seq(Alias(key, key.name)()), plan)
           SparkQueryDistinctChanges
             .plan(
               spark,
-              keyRows(rows.changed, before = true),
-              keyRows(rows.changed, before = false),
-              keyRows(rows.remaining, before = false))
+              pin(keyRows(rows.changed), inputs, before = true),
+              pin(keyRows(rows.changed), inputs, before = false),
+              pinSurvivors(keyRows(rows.remaining), inputs))
             .flatMap(delta => lookupKeys(Project(delta.output.dropRight(1), delta)))
       }
 
@@ -848,6 +846,17 @@ private[spark] object SparkMaterializedQueryRefresh {
       Join(input, keys.plan, if (affected) LeftSemi else LeftAnti, condition, hint)
     }
 
+    private def pinSurvivors(plan: LogicalPlan, inputs: Seq[Input]): LogicalPlan =
+      pin(plan, inputs, before = false).transformUp {
+        // An unchanged NOT IN can reach the survivor scan without probing its right side.
+        case join: Join
+            if notInKeys(join).exists { case (_, key) => hasNullKey(join.right, key) } =>
+          LocalRelation(join.output)
+      }
+
+    private def hasNullKey(plan: LogicalPlan, key: AttributeReference): Boolean =
+      key.nullable && hasRows(Filter(IsNull(key), plan))
+
     private def hasRows(plan: LogicalPlan): Boolean =
       takeRows(Project(Seq(Alias(Literal(1), "present")()), plan), 1).nonEmpty
 
@@ -882,7 +891,7 @@ private[spark] object SparkMaterializedQueryRefresh {
                           spark,
                           pin(rows.changed, inputs, before = true),
                           pin(rows.changed, inputs, before = false),
-                          pin(rows.remaining, inputs, before = false)))
+                          pinSurvivors(rows.remaining, inputs)))
                     delta.foreach {
                       plan =>
                         val signed = cache(plan)

@@ -32,7 +32,7 @@ private[spark] object SparkQueryDistinctChanges {
       spark: SparkSession,
       before: LogicalPlan,
       after: LogicalPlan,
-      unchanged: LogicalPlan): Option[LogicalPlan] =
+      unchanged: => LogicalPlan): Option[LogicalPlan] =
     fromSummary(spark, summarize(before, after), unchanged)
 
   def summarize(before: LogicalPlan, after: LogicalPlan): LogicalPlan = {
@@ -50,7 +50,7 @@ private[spark] object SparkQueryDistinctChanges {
   def fromSummary(
       spark: SparkSession,
       summary: LogicalPlan,
-      unchanged: LogicalPlan): Option[LogicalPlan] = {
+      unchanged: => LogicalPlan): Option[LogicalPlan] = {
     val keys = summary.output.dropRight(2)
     val minDirection = summary.output(keys.size)
     val maxDirection = summary.output.last
@@ -62,15 +62,16 @@ private[spark] object SparkQueryDistinctChanges {
     if (sample.exists(_.isEmpty)) {
       return None
     }
+    val survivors = unchanged
     val (dirty, remaining) = sample.filter(_.length <= MaxLiteralKeys) match {
       case Some(rows) =>
         val captured = rows.toSeq
         val restricted = SparkMaterializedQueryRefresh
-          .localKeyFilter(unchanged.output, captured)
-          .map(Filter(_, unchanged))
-          .getOrElse(unchanged)
+          .localKeyFilter(survivors.output, captured)
+          .map(Filter(_, survivors))
+          .getOrElse(survivors)
         (LocalRelation(candidates.output, captured), restricted)
-      case None => (candidates, unchanged)
+      case None => (candidates, survivors)
     }
     val surviving = Project(remaining.output :+ Alias(Literal(0L), "direction")(), remaining)
     val combined = Union(Seq(dirty, surviving))

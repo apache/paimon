@@ -22,6 +22,7 @@ import org.apache.paimon.spark.SparkMaterializedRowChanges
 import org.apache.paimon.utils.ByteArrayKey
 
 import org.apache.spark.{SparkConf, TaskContext}
+import org.apache.spark.sql.Row
 
 import scala.collection.JavaConverters._
 
@@ -39,6 +40,53 @@ class DataEvolutionMaterializedQueryBudgetTest extends DataEvolutionMaterialized
     }
     assert(SparkMaterializedRowChanges.summarizeDeletes(deleted, 20 * 1024).isEmpty)
     assert(tasks.value.asScala.toSet == (0 until 8).toSet)
+  }
+
+  test("skip an unchanged NULL-blocked NOT IN when checking DISTINCT copies") {
+    withTable("events", "annotations", "fallback", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT, k STRING) TBLPROPERTIES ($dataEvolutionOptions)")
+      sql(s"CREATE TABLE annotations (k STRING) TBLPROPERTIES ($dataEvolutionOptions)")
+      sql(s"CREATE TABLE fallback (id INT, score INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, 'candidate')")
+      sql("INSERT INTO annotations VALUES (NULL)")
+      val right = table("annotations")
+      val nullFile = deltaFiles(right, right.latestSnapshot().get()).head.fileName()
+      sql("INSERT INTO fallback SELECT /*+ COALESCE(1) */ * FROM VALUES (1, 10), (2, 20)")
+      val definition =
+        """SELECT DISTINCT id FROM (
+          |  SELECT id FROM events WHERE k NOT IN (SELECT k FROM annotations)
+          |  UNION ALL SELECT id FROM fallback WHERE score > 0
+          |) combined""".stripMargin
+      createView(definition)
+      val sources = Seq("events", "annotations", "fallback")
+      val stable = targetSql("SELECT _ROW_ID FROM pose_mv WHERE id = 2").head()
+
+      sql("""INSERT INTO annotations
+            |SELECT sha2(CAST(id AS STRING), 256) FROM range(16000)""".stripMargin)
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
+      val wide = targetSnapshot
+      checkSourcePositions(wide, sources)
+
+      // The changed rows still contribute the same DISTINCT key.
+      sql("UPDATE fallback SET score = 21 WHERE id = 2")
+      val unchanged = withUnavailableDataFile(right, nullFile) {
+        sql("REFRESH MATERIALIZED VIEW pose_mv")
+        targetSnapshot
+      }
+      assert(unchanged.id() == wide.id() + 1L)
+      assert(unchanged.nextRowId() == wide.nextRowId())
+      checkSourcePositions(unchanged, sources)
+
+      // A removed key needs a survivor check, with only the other UNION branch changed.
+      deleteWithDv(1, "fallback")
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
+      val refreshed = targetSnapshot
+      assert(refreshed.id() == unchanged.id() + 1L)
+      assert(refreshed.nextRowId() == unchanged.nextRowId())
+      checkSourcePositions(refreshed, sources)
+      checkAnswer(sql("SELECT id FROM pose_mv"), Row(2))
+      checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE id = 2"), stable)
+    }
   }
 
   for (duplicates <- Seq(false, true)) {
