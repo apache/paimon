@@ -4771,6 +4771,10 @@ public class CoreOptions implements Serializable {
         return options.get(DELETION_VECTORS_MERGE_ON_READ);
     }
 
+    public boolean pkClusteringMergeOnRead() {
+        return pkClusteringOverride() && deletionVectorsEnabled() && deletionVectorsMergeOnRead();
+    }
+
     public boolean batchScanSkipLevel0() {
         if (deletionVectorsEnabled()) {
             return !deletionVectorsMergeOnRead();

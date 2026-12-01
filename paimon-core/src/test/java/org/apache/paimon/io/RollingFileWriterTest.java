@@ -199,10 +199,11 @@ public class RollingFileWriterTest {
         assertThat(files.get(3).rowCount()).isEqualTo(50);
     }
 
-    @Test
-    public void testRollingByRowsWithBundle() throws IOException {
+    @ParameterizedTest
+    @ValueSource(strings = {"avro", "row"})
+    public void testRollingByRowsWithBundle(String format) throws IOException {
         // Bundle-granular cap: a file may overshoot by up to one bundle.
-        initialize("avro", false, 1024L * 1024 * 1024, 100L);
+        initialize(format, false, 1024L * 1024 * 1024, 100L);
         rollingFileWriter.writeBundle(bundle(150));
         rollingFileWriter.writeBundle(bundle(120));
         rollingFileWriter.writeBundle(bundle(30));
@@ -212,6 +213,12 @@ public class RollingFileWriterTest {
         assertThat(files.get(0).rowCount()).isEqualTo(150);
         assertThat(files.get(1).rowCount()).isEqualTo(120);
         assertThat(files.get(2).rowCount()).isEqualTo(30);
+        for (DataFileMeta file : files) {
+            assertThat(file.valueStats().minValues().getInt(0)).isZero();
+            assertThat(file.valueStats().maxValues().getInt(0))
+                    .isEqualTo(Math.toIntExact(file.rowCount() - 1));
+            assertThat(file.valueStats().nullCounts().getLong(0)).isZero();
+        }
     }
 
     private static SingleUseBundleRecords bundle(int rowCount) {

@@ -51,13 +51,15 @@ from pypaimon.api.api_response import (CommitTableResponse, ConfigResponse,
                                        PagedResponse, GetTableSnapshotResponse,
                                        Partition,
                                        AuthTableQueryRequest,
-                                       AuthTableQueryResponse)
+                                       AuthTableQueryResponse,
+                                       SemanticViewDefinition)
 from pypaimon.api.auth import AuthProviderFactory, RESTAuthFunction
 from pypaimon.api.client import HttpClient
 from pypaimon.api.model import CreateModelRequest, GetModelResponse, ListModelsResponse
 from pypaimon.api.resource_paths import ResourcePaths
 from pypaimon.api.rest_exception import NoSuchResourceException, RESTException
 from pypaimon.api.rest_util import RESTUtil
+from pypaimon.api.semantic_view import UpsertSemanticViewRequest
 from pypaimon.api.typedef import T
 from pypaimon.common import user_agent
 from pypaimon.common.options import Options
@@ -748,11 +750,29 @@ class RESTApi:
             self.rest_auth_function,
         )
 
-    def get_semantic_view(self, identifier: Identifier) -> GetSemanticViewResponse:
+    def _semantic_view_path(self, identifier: Identifier) -> str:
         if identifier is None:
             raise ValueError("Identifier cannot be None")
+        return self.resource_paths.semantic_view(identifier.get_database_name(), identifier.get_object_name())
+
+    def upsert_semantic_view(
+            self, identifier: Identifier, definition: SemanticViewDefinition,
+    ) -> GetSemanticViewResponse:
+        response = self.client.post_with_response_type(
+            self._semantic_view_path(identifier),
+            UpsertSemanticViewRequest(definition),
+            GetSemanticViewResponse,
+            self.rest_auth_function,
+            preserve_encoded_dots=True,
+            expected_status=200,
+        )
+        if response is None:
+            raise RESTException("Semantic view response must not be null")
+        return response
+
+    def get_semantic_view(self, identifier: Identifier) -> GetSemanticViewResponse:
         response = self.client.get_with_params(
-            self.resource_paths.semantic_view(identifier.get_database_name(), identifier.get_object_name()),
+            self._semantic_view_path(identifier),
             {},
             GetSemanticViewResponse,
             self.rest_auth_function,
@@ -781,6 +801,14 @@ class RESTApi:
         if response is None:
             raise RESTException("Semantic view list response must not be null")
         return PagedList(response.data(), response.get_next_page_token())
+
+    def delete_semantic_view(self, identifier: Identifier) -> None:
+        self.client.delete(
+            self._semantic_view_path(identifier),
+            self.rest_auth_function,
+            preserve_encoded_dots=True,
+            expected_status=200,
+        )
 
     def list_models(self, database_name: str) -> List[GetModelResponse]:
         self._validate_resource_path_component(database_name, "Database name")

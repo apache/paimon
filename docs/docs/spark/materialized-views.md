@@ -23,15 +23,18 @@ under the License.
 
 # Materialized Views
 
-A materialized view stores the results of a query in a Paimon table. Use it to keep a
-frequently queried projection available in ROW files, such as values extracted from a
-VARIANT column.
+A materialized view stores the results of a query in a Paimon table. Use it to persist
+a frequently queried projection, such as values extracted from a VARIANT column.
 
 Use Spark 4.1 with a [Paimon catalog](./catalogs) and the Paimon Spark SQL extensions.
-The query can select columns and deterministic Spark built-in expressions from one
-[Data Evolution table](../multimodal-table/data-evolution), with an optional `WHERE` clause.
-Use the source's current branch head. Unqualified source names resolve in the view's
-database. Qualify the source name when it is in another database or catalog.
+The query can project or deduplicate columns and deterministic Spark built-in expressions from one
+[Data Evolution table](../multimodal-table/data-evolution), join Data Evolution inputs on
+equal keys, or aggregate one Data Evolution table with an optional `GROUP BY`. It can also
+combine projections and filters from multiple Data Evolution tables with set operations
+and expand rows with built-in generators. Nonrecursive `WITH` clauses can compose these
+queries. A `WHERE` clause can use supported predicate subqueries.
+Use the current branch head of each source. Unqualified source names resolve in the view's
+database. Qualify a source name when it is in another database or catalog.
 
 ## Create a materialized view
 
@@ -39,14 +42,16 @@ database. Qualify the source name when it is in another database or catalog.
 CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name AS query;
 ```
 
-The statement creates an unpartitioned ROW Data Evolution backing table with
+The statement creates an unpartitioned Data Evolution backing table with
 `type=materialized-table` and deletion vectors, then populates it synchronously.
+The backing table inherits the catalog's file format. It supports Parquet, ROW, ORC,
+and Avro. Paimon uses Parquet by default.
 In Spark, the view exposes the columns of the `SELECT`.
 Paimon stores the query in the backing table's `materialized-table.definition-query`
-property. Without a `WHERE` clause, backing files preserve source row IDs through their
-`firstRowId` and row count. Deletion vectors hide positions of deleted source rows.
-With a `WHERE` clause, the backing table stores only rows that satisfy the filter and allocates
-its own row IDs.
+property. For a plain `SELECT` over one source table with no `WHERE` or `DISTINCT`, the backing
+files preserve source row IDs through their `firstRowId` and row count. Deletion vectors hide
+positions of deleted source rows. Filtered projections, distinct projections, joins, and
+aggregates allocate target row IDs.
 
 ```sql
 CREATE TABLE paimon.default.events (
@@ -83,15 +88,209 @@ REFRESH MATERIALIZED VIEW paimon.default.pose_mv;
 SELECT * FROM paimon.default.pose_mv ORDER BY id;
 ```
 
-The refresh pins the latest source snapshot and evaluates changes on the Spark driver.
-For queries without `WHERE`, it rebuilds affected target row-ID ranges. For filtered queries,
-it evaluates the affected rows in the previous and current source snapshots, then applies
-the change in the count of each projected result. Both paths handle partial-column updates
-and deletion-vector changes. Paimon commits the refreshed data and source progress in the
-same target snapshot. An unchanged source keeps the current target snapshot.
+For a single-source projection without `DISTINCT`, the refresh pins the latest source snapshot
+and evaluates changes on the Spark driver. A query without `WHERE` rebuilds affected target
+row-ID ranges. A filtered query evaluates the affected rows in the previous and current source
+snapshots, then applies the change in the count of each projected result. Both paths handle
+partial-column updates and deletion-vector changes. Paimon commits the refreshed data and source
+progress in the same target snapshot. An unchanged source snapshot keeps the current target
+snapshot when it uses the current read schema.
 Paimon can rebuild the view when the source read schema changes, the required source history
 is unavailable, or filtered changes exceed the in-memory budget.
 
 Run refreshes for a given view one at a time and use the same SQL session settings, such as
 the session time zone, for creation and refresh. Use `DROP TABLE` to remove the
-materialization.
+materialization. Recreate the view to change its query definition.
+Recreate the view after a source rollback that reuses snapshot IDs or a rename that makes the
+definition resolve to different tables.
+
+## Combine projections with UNION ALL
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.all_events AS
+SELECT id, payload FROM events WHERE enabled
+UNION ALL
+SELECT id, payload FROM archived_events WHERE enabled;
+
+REFRESH MATERIALIZED VIEW paimon.default.all_events;
+```
+
+Both inputs are Data Evolution tables. Paimon evaluates the affected row-ID ranges in each
+source at its previous and current snapshots. Spark applies the difference in result
+multiplicity across the branches, so identical copies that move between sources can retain
+their existing target rows. Paimon commits every source position with the refreshed data
+in one snapshot. It can rebuild if history is unavailable, the read schema changes, or the set
+of source tables changes.
+
+## Distinct projections
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.enabled_event_ids AS
+SELECT DISTINCT id FROM events WHERE enabled;
+
+REFRESH MATERIALIZED VIEW paimon.default.enabled_event_ids;
+```
+
+For a distinct projection over one Data Evolution table, Spark evaluates projected tuples
+in the changed row-ID ranges. Paimon inserts a tuple when its first occurrence appears and
+removes it when its last occurrence disappears. Spark compares NULL values as equal for this
+membership check. When a few changed tuples have physical keys, file statistics can prune the
+search for surviving copies. Spark filters the surviving tuples by the candidate keys before
+the shuffle. The target rows for unchanged tuples keep their row IDs.
+
+Single-source distinct projections of boolean, integer, date, decimal, and timestamp values
+can refresh incrementally. Other types on this path use full Spark evaluation. Compound
+distinct queries can keep candidate tuples and survivor checks in distributed Spark plans.
+
+## Set operations and row generators
+
+Incremental plans can combine `UNION ALL`, `UNION DISTINCT`, `INTERSECT`, and `EXCEPT`,
+including `ALL` variants for intersection and difference. Refresh applies Spark's tuple
+equality and preserves the number of copies specified by each set operator.
+For intersection and difference, refresh reevaluates the affected tuples in both inputs.
+Tuples with types outside the incremental comparison path use a full refresh.
+`UNPIVOT` and built-in generators such as `explode`, `inline`, and `variant_explode` can
+also participate. A lateral built-in generator can expand each affected row independently.
+
+## Join Data Evolution inputs
+
+Supported join types are `INNER`, `LEFT OUTER`, `RIGHT OUTER`, `FULL OUTER`,
+`LEFT SEMI`, and `LEFT ANTI`. Join conditions can combine `=` and `<=>` predicates with
+`AND`. Each predicate compares a column from each input, with both columns of the same
+supported type. Key types include integral types, booleans, dates, decimals, timestamps,
+and strings with binary collation. A join input can be a Data Evolution table or a
+derived query using supported projections, filters, set operations, row generators, and
+equality joins. The SELECT can omit the join keys, and the result can contain duplicate
+rows.
+
+The following view joins `events` and `annotations` on their ID and category columns.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.annotated_events AS
+SELECT e.id, a.label
+FROM events AS e LEFT OUTER JOIN annotations AS a
+  ON e.id = a.event_id AND e.category <=> a.category
+WHERE e.enabled;
+
+REFRESH MATERIALIZED VIEW paimon.default.annotated_events;
+```
+
+Paimon collects affected key tuples from changed row-ID ranges in the previous and
+current source snapshots. Spark evaluates the join for those tuples at both snapshots,
+preserving the NULL semantics of `=` and `<=>` and applying the WHERE to the join
+results. When reading keys separately could change the evaluation of an input expression,
+refresh runs the original query at the current pinned source snapshots.
+
+Paimon can prune source files by affected keys when file comparisons match Spark
+semantics. A mixed key can use a bounded sample of its fixed-width columns for file
+pruning. Spark compares the full key and can keep larger key sets distributed. Refresh
+applies the change in multiplicity of each projected row and commits every source position with the refreshed
+data in one target snapshot. A source without a snapshot is treated as empty. Refresh
+can rebuild the view if history is missing, the read schema changes, or the result
+changes exceed the refresh budget. The driver budget also respects
+`spark.driver.maxResultSize`.
+
+## Use common table expressions and predicate subqueries
+
+Use nonrecursive `WITH` clauses to name intermediate results. Spark resolves CTE
+names using the session's name resolution rules and inlines the CTEs. The view tracks
+the Data Evolution tables referenced by the resulting query. Multiple references to
+the same source share one position.
+
+Use `EXISTS`, `NOT EXISTS`, `IN`, and `NOT IN` as predicates in `WHERE`. You can
+combine them with other predicates using `AND`.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.unannotated_events AS
+WITH active AS (SELECT id FROM events WHERE enabled)
+SELECT id
+FROM active
+WHERE id NOT IN (SELECT event_id FROM annotations);
+
+REFRESH MATERIALIZED VIEW paimon.default.unannotated_events;
+```
+
+When Spark can lower a predicate to supported equalities, refresh uses the same
+affected-key plan as a semi or anti join. Refresh pins the original query, including
+its subqueries, for shapes that require full evaluation. Examples include tuple
+`NOT IN`, correlated `NOT IN` with an additional join condition, and subquery
+expressions whose evaluation depends on an input filter.
+
+For an eligible single-column `NOT IN`, refresh checks whether the right result is
+empty, contains a NULL, or has only non-NULL keys. With non-NULL keys on the right,
+the affected keys determine which non-NULL left rows change. A duplicate right key
+can leave membership unchanged. When the right result becomes empty or nonempty,
+refresh also includes NULL left keys. A change between a NULL-blocked and an
+unblocked result can affect all left rows. Refresh skips evaluation of the result at
+a snapshot whose right side blocks it.
+
+## Aggregate a Data Evolution table
+
+### Compound groups
+
+Spark can group by several scalar columns and can group the result of a supported
+composition such as a join, set operation, predicate subquery, or CTE. Use
+`GROUPING SETS`, `ROLLUP`, or `CUBE` to combine levels of grouping. The following
+view counts events by ID and by enabled status.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.event_counts AS
+SELECT enabled, id, grouping_id(enabled, id) AS level, count(*) AS event_count
+FROM events
+GROUP BY GROUPING SETS ((enabled, id), (enabled));
+```
+
+For `COUNT`, `COUNT(DISTINCT ...)`, and supported `MIN` and `MAX` inputs, refresh
+recomputes the affected groups at the previous and current snapshots. Spark uses
+the full grouping key, including the grouping level for grouped subtotals. The SELECT
+can omit grouping columns. When a column is shared by all grouping sets, its values
+can prune unrelated files. A grand total can require the full input. Compound groups
+with `SUM` or `AVG` use full Spark evaluation.
+
+### Simple groups
+
+Use `GROUP BY` with one physical column of an integral, boolean, date, decimal, or
+`STRING` type with binary collation. Supported aggregate functions are `COUNT`, `SUM`, `AVG`,
+`MIN`, `MAX`, and `COUNT(DISTINCT ...)`. The query can use `WHERE`, `HAVING`, and
+aggregate `FILTER` clauses. It can also omit the grouping key from the SELECT list.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.event_counts AS
+SELECT enabled, COUNT(*) AS events, COUNT(DISTINCT id) AS event_ids
+FROM events
+GROUP BY enabled;
+
+REFRESH MATERIALIZED VIEW paimon.default.event_counts;
+```
+
+Paimon reads affected grouping keys from changed row-ID ranges in the previous and current
+source snapshots. Spark evaluates the aggregates over the complete groups for those keys,
+including all rows that share a NULL key. Eligible key and WHERE predicates prune unrelated
+source files. Paimon applies the change in multiplicity of each projected row and commits it
+with the source position in the same target snapshot.
+
+Refresh can rebuild the view when the required history is unavailable, the read schema changes,
+or the affected keys or projected changes exceed the incremental budget. It also rebuilds when
+the previous aggregate values cannot be reproduced exactly. Examples include floating-point
+`SUM` and `AVG`, and sums whose accumulator can overflow given the source size and value type.
+
+## Scalar aggregates
+
+A scalar aggregate operates on all qualifying rows of one Data Evolution table. Use
+`COUNT`, `COUNT(DISTINCT ...)`, `SUM`, `AVG`, `MIN`, or `MAX`. A query can combine these
+aggregates and use `WHERE`, `HAVING`, and aggregate `FILTER` clauses.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.event_totals AS
+SELECT COUNT(*) AS events, SUM(id) AS id_sum, AVG(id) AS average_id
+FROM events
+WHERE enabled;
+
+REFRESH MATERIALIZED VIEW paimon.default.event_totals;
+```
+
+Refresh pins the current source snapshot. Spark evaluates the complete scalar query when
+qualifying rows may have changed, when the read schema changes, or when the required source
+history is unavailable. Paimon replaces the result and commits the source position in the same
+target snapshot. If changed row-ID ranges and eligible `WHERE` predicates establish that the
+result is unaffected, Paimon advances only the source position.

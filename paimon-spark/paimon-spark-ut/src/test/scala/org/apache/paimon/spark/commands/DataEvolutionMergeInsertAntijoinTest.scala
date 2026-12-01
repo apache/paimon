@@ -116,6 +116,126 @@ class DataEvolutionMergeInsertAntijoinTest extends PaimonSparkTestBase {
     }
   }
 
+  for ((reuse, persist) <- Seq((false, false), (true, false), (false, true))) {
+    test(s"disjoint INSERT preserves UPDATE, join reuse=$reuse, source persist=$persist") {
+      withReplacementTables {
+        sql(s"""ALTER TABLE target SET TBLPROPERTIES
+               |('data-evolution.merge-into.join-reuse'='$reuse',
+               | 'data-evolution.merge-into.source-persist'='$persist')""".stripMargin)
+        val before = loadTable("target").snapshotManager().latestSnapshotId()
+        val originalRowId = sql("SELECT _ROW_ID FROM target WHERE payload='old'").head().getLong(0)
+        withInsertPlan(expectAntiJoin = false, expectSharedJoin = reuse) {
+          sql("""MERGE INTO target t USING (
+                |  SELECT * FROM VALUES (7,1,'updated','U'),(7,1,'fresh','I'),
+                |    (7,4,'inserted','J'),(7,2,'ignored',CAST(NULL AS STRING))
+                |    AS source(tenant,id,payload,op)
+                |) s ON s.op='U' AND t.tenant=s.tenant AND t.id=s.id
+                |WHEN MATCHED THEN UPDATE SET payload=s.payload
+                |WHEN NOT MATCHED AND s.op='I' THEN INSERT (tenant,id,payload)
+                |  VALUES (s.tenant,s.id,s.payload)
+                |WHEN NOT MATCHED AND 'J'=s.op THEN INSERT (tenant,id,payload)
+                |  VALUES (s.tenant,s.id,s.payload)""".stripMargin).collect()
+        }
+        checkAnswer(
+          sql("SELECT * FROM target"),
+          Seq(
+            Row(7, 1, "updated"),
+            Row(8, 1, "outside"),
+            Row(7, 2, "keep"),
+            Row(7, 1, "fresh"),
+            Row(7, 4, "inserted")))
+        checkAnswer(
+          sql("SELECT _ROW_ID FROM target WHERE payload='updated'"),
+          Seq(Row(originalRowId)))
+        assert(loadTable("target").snapshotManager().latestSnapshotId() == before + 1)
+      }
+    }
+  }
+
+  test("one overlapping INSERT action keeps the anti join and action precedence") {
+    withReplacementTables {
+      withInsertPlan(expectAntiJoin = true) {
+        sql("""MERGE INTO target t USING (
+              |  SELECT * FROM VALUES (7,1,'updated','U'),(7,1,'fresh','I'),(7,4,'new','U')
+              |    AS source(tenant,id,payload,op)
+              |) s ON s.op='U' AND t.tenant=s.tenant AND t.id=s.id
+              |WHEN MATCHED THEN UPDATE SET payload=s.payload
+              |WHEN NOT MATCHED AND s.op='I' THEN INSERT (tenant,id,payload)
+              |  VALUES (s.tenant,s.id,s.payload)
+              |WHEN NOT MATCHED AND s.op='U' THEN INSERT (tenant,id,payload)
+              |  VALUES (s.tenant,s.id,'first')
+              |WHEN NOT MATCHED AND s.op='U' THEN INSERT (tenant,id,payload)
+              |  VALUES (s.tenant,s.id,'second')""".stripMargin).collect()
+      }
+      checkAnswer(
+        sql("SELECT * FROM target"),
+        Seq(
+          Row(7, 1, "updated"),
+          Row(8, 1, "outside"),
+          Row(7, 2, "keep"),
+          Row(7, 1, "fresh"),
+          Row(7, 4, "first")))
+    }
+  }
+
+  test("disjoint INSERT skips the anti join without a matched action") {
+    withReplacementTables {
+      withInsertPlan(expectAntiJoin = false) {
+        sql("""MERGE INTO target t USING (
+              |  SELECT * FROM VALUES (7,1,'existing','U'),(7,1,'fresh','I')
+              |    AS source(tenant,id,payload,op)
+              |) s ON s.op='U' AND t.tenant=s.tenant AND t.id=s.id
+              |WHEN NOT MATCHED AND s.op='I' THEN INSERT (tenant,id,payload)
+              |  VALUES (s.tenant,s.id,s.payload)""".stripMargin).collect()
+      }
+      checkAnswer(
+        sql("SELECT * FROM target"),
+        Seq(Row(7, 1, "old"), Row(8, 1, "outside"), Row(7, 2, "keep"), Row(7, 1, "fresh")))
+    }
+  }
+
+  test("source-only INSERT preserves the not-matched-by-source DELETE") {
+    withReplacementTables {
+      val before = loadTable("target").snapshotManager().latestSnapshotId()
+      sql("""MERGE INTO target t USING (
+            |  SELECT * FROM VALUES (7,1,'updated','U'),(8,1,'fresh','I')
+            |    AS source(tenant,id,payload,op)
+            |) s ON s.op='U' AND t.tenant=s.tenant AND t.id=s.id
+            |WHEN MATCHED THEN UPDATE SET payload=s.payload
+            |WHEN NOT MATCHED AND s.op='I' THEN INSERT (tenant,id,payload)
+            |  VALUES (s.tenant,s.id,s.payload)
+            |WHEN NOT MATCHED BY SOURCE AND t.tenant=8 THEN DELETE""".stripMargin).collect()
+      checkAnswer(
+        sql("SELECT * FROM target"),
+        Seq(Row(7, 1, "updated"), Row(7, 2, "keep"), Row(8, 1, "fresh")))
+      assert(loadTable("target").snapshotManager().latestSnapshotId() == before + 1)
+    }
+  }
+
+  private def withInsertPlan(expectAntiJoin: Boolean, expectSharedJoin: Boolean = false)(
+      body: => Unit): Unit = {
+    val antiJoin = new AtomicBoolean(false)
+    val sharedJoin = new AtomicBoolean(false)
+    val listener = new QueryExecutionListener {
+      override def onSuccess(name: String, qe: QueryExecution, nanos: Long): Unit = {
+        val plan = qe.executedPlan.toString
+        if (plan.contains("LeftAnti")) antiJoin.set(true)
+        if (plan.contains("FullOuter") && plan.contains("InMemoryTableScan")) sharedJoin.set(true)
+      }
+      override def onFailure(name: String, qe: QueryExecution, e: Exception): Unit = {}
+    }
+    Utils.waitUntilEventEmpty(spark)
+    spark.listenerManager.register(listener)
+    try {
+      body
+      Utils.waitUntilEventEmpty(spark)
+      assert(antiJoin.get() == expectAntiJoin)
+      assert(sharedJoin.get() == expectSharedJoin)
+    } finally {
+      spark.listenerManager.unregister(listener)
+    }
+  }
+
   test("failed append leaves the original snapshot visible") {
     withReplacementTables {
       val before = loadTable("target").snapshotManager().latestSnapshotId()
