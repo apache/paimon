@@ -96,10 +96,6 @@ class RowTrackingTest extends RowTrackingTestBase {
     }
   }
 
-  // TODO(#11376): metadata-only DELETE does not apply on Spark 4.2 and 4.3.
-  override protected def excluded: Seq[String] =
-    Seq("Row Tracking: Spark 4.1 restores metadata-only delete fast path")
-
   test("Row Tracking: Spark 4.1 restores metadata-only delete fast path") {
     withSparkSQLConf("spark.paimon.write.use-v2-write" -> "true") {
       withTable("t") {
