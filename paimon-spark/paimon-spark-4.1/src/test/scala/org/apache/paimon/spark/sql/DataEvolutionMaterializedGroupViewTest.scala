@@ -269,7 +269,6 @@ class DataEvolutionMaterializedGroupViewTest extends PaimonSparkTestBase {
     withTable("events", "group_mv") {
       createEvents()
       val unsupported = Seq(
-        "SELECT COUNT(*) FROM events",
         "SELECT g, enabled, COUNT(*) FROM events GROUP BY g, enabled",
         "SELECT g + 1, COUNT(*) FROM events GROUP BY g + 1",
         "SELECT g, FIRST(v) FROM events GROUP BY g",

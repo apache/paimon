@@ -1,0 +1,462 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.paimon.spark.sql
+
+import org.apache.paimon.Snapshot
+import org.apache.paimon.catalog.Identifier
+import org.apache.paimon.fs.Path
+import org.apache.paimon.spark.PaimonSparkTestBase
+import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.utils.{ExceptionUtils, Range}
+
+import org.apache.spark.SparkConf
+import org.apache.spark.sql.Row
+
+import java.math.{BigDecimal => JBigDecimal}
+import java.util.Collections
+
+import scala.collection.JavaConverters._
+
+class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
+
+  private val dataEvolutionProperties =
+    "TBLPROPERTIES ('data-evolution.enabled'='true', 'row-tracking.enabled'='true', " +
+      "'deletion-vectors.enabled'='true', 'write-only'='true')"
+
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set("spark.driver.maxResultSize", "512k")
+
+  test("bootstrap a snapshotless source and maintain SQL null semantics") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      val query =
+        "SELECT COUNT(*) AS n, COUNT(v) AS seen, SUM(v) AS total, AVG(v) AS mean FROM events"
+      val initial = createAndCheck(query)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(0L, 0L, null, null))
+      assert(initial.refreshState().scalarAggregates().size() == 4)
+
+      sql("INSERT INTO events VALUES (1, NULL, true, NULL, 0), (2, 20, true, 1, 0)")
+      val first = refreshAndCheck(query, initial)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(2L, 1L, 20L, 20.0))
+
+      sql("UPDATE events SET v = 10 WHERE id = 1")
+      val updated = refreshAndCheck(query, first)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(2L, 2L, 30L, 15.0))
+
+      sql("DELETE FROM events WHERE id = 1 OR id = 2")
+      val cleared = refreshAndCheck(query, updated)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(0L, 0L, null, null))
+      assert(cleared.refreshState().scalarAggregates().asScala.forall(_.count() == 0L))
+      sql("REFRESH MATERIALIZED VIEW scalar_mv")
+      assert(checkProgress().id() == cleared.id())
+    }
+  }
+
+  test("subtract a DV-deleted row without reading unrelated source files") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("""INSERT INTO events
+            |SELECT CAST(id AS INT), CAST(id * 10 AS INT), true, 1, 0 FROM range(1, 4, 1, 1)
+            |""".stripMargin)
+      sql("INSERT INTO events VALUES (9, 1000, true, 1, 0)")
+      val query = "SELECT COUNT(*) AS n, SUM(v) AS total, AVG(v) AS mean FROM events"
+      val initial = createAndCheck(query)
+      val source = table("events")
+      val index = source.snapshotManager().latestSnapshot().indexManifest()
+      val unrelated = fileAtRowId(source, 3L)
+
+      sql("DELETE FROM events WHERE id = 2")
+      assert(table("events").snapshotManager().latestSnapshot().indexManifest() != index)
+      withUnavailableFile(source, unrelated) {
+        sql("REFRESH MATERIALIZED VIEW scalar_mv")
+      }
+      checkResult(query)
+      val refreshed = checkProgress()
+      assert(refreshed.id() == initial.id() + 1L)
+      checkAnswer(sql("SELECT n, total FROM scalar_mv"), Row(3L, 1040L))
+      assert(refreshed.refreshState().scalarAggregates().asScala.forall(_.count() == 3L))
+    }
+  }
+
+  test("commit hidden state when AVG is unchanged or HAVING hides its result") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      val query =
+        """SELECT AVG(v) AS mean FROM events WHERE enabled
+          |HAVING COUNT(marker) > 0""".stripMargin
+      val empty = createAndCheck(query)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Seq.empty)
+      assert(!empty.refreshState().scalarAggregates().isEmpty)
+
+      sql("INSERT INTO events VALUES (1, 1, true, 1, 0)")
+      val first = refreshAndCheck(query, empty)
+      sql("INSERT INTO events VALUES (2, 1, true, NULL, 0)")
+      val same = refreshAndCheck(query, first)
+      assert(same.nextRowId() == first.nextRowId())
+      assert(same.refreshState().scalarAggregates() != first.refreshState().scalarAggregates())
+
+      sql("UPDATE events SET v = 3 WHERE id = 1")
+      val updated = refreshAndCheck(query, same)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(2.0))
+
+      sql("UPDATE events SET marker = NULL WHERE id = 1")
+      val hidden = refreshAndCheck(query, updated)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Seq.empty)
+      assert(!hidden.refreshState().scalarAggregates().isEmpty)
+
+      sql("UPDATE events SET marker = 5 WHERE id = 2")
+      val visible = refreshAndCheck(query, hidden)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(2.0))
+      sql("UPDATE events SET enabled = false WHERE id = 1")
+      refreshAndCheck(query, visible)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(1.0))
+    }
+  }
+
+  test("maintain aggregate FILTER dependencies and skip changes to unused columns") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("INSERT INTO events VALUES (1, 10, true, 1, 0), (2, 30, true, NULL, 0)")
+      val query =
+        """SELECT COUNT(*) FILTER (WHERE marker IS NULL) AS missing,
+          |SUM(v) FILTER (WHERE enabled) + 1 AS total,
+          |AVG(v) FILTER (WHERE marker IS NOT NULL) AS mean FROM events""".stripMargin
+      val initial = createAndCheck(query)
+
+      sql("UPDATE events SET marker = 1 WHERE id = 2")
+      val changed = refreshAndCheck(query, initial)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(0L, 41L, 20.0))
+
+      sql("UPDATE events SET unrelated = 1 WHERE id = 1")
+      val stateOnly = refreshAndCheck(query, changed)
+      assert(stateOnly.nextRowId() == changed.nextRowId())
+      assert(
+        stateOnly.refreshState().scalarAggregates() == changed.refreshState().scalarAggregates())
+    }
+  }
+
+  test("evaluate aggregate operands only when FILTER accepts their row") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("""INSERT INTO events VALUES (1, 0, false, 1, 0), (2, 2, true, 1, 0),
+            |(3, 4, true, 1, 0)""".stripMargin)
+      val query = "SELECT SUM(10 DIV v) FILTER (WHERE enabled) AS total FROM events"
+      val initial = createAndCheck(query)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(7L))
+      assert(!initial.refreshState().scalarAggregates().isEmpty)
+
+      sql("UPDATE events SET enabled = false WHERE id = 2")
+      val filtered = refreshAndCheck(query, initial)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(2L))
+      assert(!filtered.refreshState().scalarAggregates().isEmpty)
+    }
+  }
+
+  test("use Spark's original evaluation when HAVING rejects a failing projection") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("INSERT INTO events VALUES (1, 0, true, 1, 0)")
+      val query =
+        "SELECT SUM(v) / COUNT(NULL) AS ratio FROM events HAVING COUNT(NULL) > 0"
+      val initial = createAndCheck(query)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Seq.empty)
+
+      sql("INSERT INTO events VALUES (2, 1, true, 1, 0)")
+      refreshAndCheck(query, initial)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Seq.empty)
+    }
+  }
+
+  test("retain aggregate pushdown for optimized predicates when fallback evaluates HAVING") {
+    val conditions = Seq(
+      "region = 'kept'",
+      "region = CONCAT('ke', 'pt')",
+      "region LIKE 'kep%'",
+      "CAST(region AS STRING) = 'kept'",
+      "region = 'kept' AND ABS(1) = 1")
+    conditions.foreach {
+      condition =>
+        withTable("events", "scalar_mv") {
+          sql(s"""CREATE TABLE events (id INT, region STRING) PARTITIONED BY (region)
+                 |$dataEvolutionProperties""".stripMargin)
+          sql("INSERT INTO events VALUES (1, 'kept'), (2, 'excluded')")
+          val query =
+            s"""SELECT CAST(CONCAT(CAST(COUNT(*) AS STRING), 'x') AS INT) AS result
+               |FROM events WHERE $condition HAVING COUNT(*) > 1""".stripMargin
+          val initial = createAndCheck(query)
+          checkAnswer(sql("SELECT * FROM scalar_mv"), Seq.empty)
+
+          sql("INSERT INTO events VALUES (3, 'kept')")
+          val expected = intercept[Exception](sql(query).collect())
+          assert(expected.getMessage.contains("CAST_INVALID_INPUT"))
+          val failure = intercept[Exception](sql("REFRESH MATERIALIZED VIEW scalar_mv"))
+          assert(failure.getMessage.contains("CAST_INVALID_INPUT"))
+          assert(table("scalar_mv").snapshotManager().latestSnapshot().id() == initial.id())
+        }
+    }
+  }
+
+  test("evaluate signed-zero partition equality in Spark during a rebuild") {
+    withTable("events", "scalar_mv") {
+      sql(s"""CREATE TABLE events (id INT, v DOUBLE, p DOUBLE) PARTITIONED BY (p)
+             |$dataEvolutionProperties""".stripMargin)
+      sql("INSERT INTO events VALUES (1, 10.0D, -0.0D)")
+      sql("INSERT INTO events VALUES (2, 20.0D, 0.0D)")
+      sql("""CREATE MATERIALIZED VIEW scalar_mv AS
+            |SELECT SUM(v) AS total FROM events WHERE p = 0.0D""".stripMargin)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(30.0))
+      val initial = checkProgress()
+
+      sql("UPDATE events SET v = 15.0D WHERE id = 1")
+      sql("REFRESH MATERIALIZED VIEW scalar_mv")
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(35.0))
+      assert(checkProgress().id() == initial.id() + 1L)
+    }
+  }
+
+  test("push null checks on floating-point partitions without comparing values") {
+    withTable("events", "scalar_mv") {
+      sql(s"""CREATE TABLE events (id INT, p DOUBLE) PARTITIONED BY (p)
+             |$dataEvolutionProperties""".stripMargin)
+      sql("INSERT INTO events VALUES (1, NULL), (2, 0.0D)")
+      val query =
+        """SELECT CAST(CONCAT(CAST(COUNT(*) AS STRING), 'x') AS INT) AS result
+          |FROM events WHERE p IS NULL HAVING COUNT(*) > 1""".stripMargin
+      createAndCheck(query)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Seq.empty)
+    }
+  }
+
+  test("rebuild when an unused aggregate expression fails during state computation") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("INSERT INTO events VALUES (1, 2, true, 1, 0)")
+      val query =
+        """SELECT COUNT(*) AS n, CASE WHEN FALSE THEN
+          |  SUM(IF(v = 0, CAST(raise_error('unused') AS INT), v))
+          |  ELSE 0L END AS filler FROM events""".stripMargin
+      val initial = createAndCheck(query)
+      assert(!initial.refreshState().scalarAggregates().isEmpty)
+      sql("INSERT INTO events VALUES (2, 0, true, 1, 0)")
+      val rebuilt = refreshAndCheck(query, initial)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(2L, 0L))
+      assert(rebuilt.refreshState().scalarAggregates().isEmpty)
+    }
+  }
+
+  test("write a wide scalar projection within the Spark driver result limit") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("INSERT INTO events VALUES (1, 50000, true, 1, 0)")
+      val query =
+        """SELECT concat_ws('', transform(sequence(1, CAST(SUM(v) AS INT)),
+          |  x -> sha2(CAST(x AS STRING), 256))) AS payload FROM events""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW scalar_mv AS $query")
+      checkAnswer(sql("SELECT length(payload) FROM scalar_mv"), Row(3200000))
+      val initial = checkProgress()
+      assert(!initial.refreshState().scalarAggregates().isEmpty)
+
+      sql("UPDATE events SET v = 51000 WHERE id = 1")
+      sql("REFRESH MATERIALIZED VIEW scalar_mv")
+      checkAnswer(sql("SELECT length(payload) FROM scalar_mv"), Row(3264000))
+      val updated = checkProgress()
+      assert(updated.id() == initial.id() + 1L)
+      assert(!updated.refreshState().scalarAggregates().isEmpty)
+    }
+  }
+
+  test("resume exact BIGINT incremental state after a rebuild") {
+    withTable("events", "scalar_mv") {
+      createEvents("BIGINT")
+      sql("INSERT INTO events VALUES (1, 9223372036854775797L, true, 1, 0)")
+      val query = "SELECT SUM(v) AS total FROM events"
+      val initial = createAndCheck(query)
+      assert(!initial.refreshState().scalarAggregates().isEmpty)
+
+      sql("INSERT INTO events VALUES (2, -20, true, 1, 0)")
+      val overflowRisk = refreshAndCheck(query, initial)
+      assert(overflowRisk.refreshState().scalarAggregates().isEmpty)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(Long.MaxValue - 30L))
+
+      sql("DELETE FROM events WHERE id = 1")
+      val recovered = refreshAndCheck(query, overflowRisk)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(-20L))
+      assert(!recovered.refreshState().scalarAggregates().isEmpty)
+
+      sql("INSERT INTO events VALUES (3, 2, true, 1, 0)")
+      refreshAndCheck(query, recovered)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(-18L))
+    }
+  }
+
+  test("maintain exact decimal sums and preserve Spark decimal AVG rounding") {
+    withTable("events", "scalar_mv", "mean_mv") {
+      createEvents("DECIMAL(10,2)")
+      sql("""INSERT INTO events
+            |SELECT CAST(id AS INT), IF(id = 0, 0.07, 0.00), true, 1, 0
+            |FROM range(0, 160, 1, 1)
+            |""".stripMargin)
+      val query = "SELECT SUM(v) AS total FROM events"
+      val initial = createAndCheck(query)
+      val meanQuery = "SELECT AVG(v) AS mean FROM events"
+      sql(s"CREATE MATERIALIZED VIEW mean_mv AS $meanQuery")
+      checkAnswer(sql("SELECT * FROM mean_mv"), Row(new JBigDecimal("0.000437")))
+      assert(
+        table("mean_mv")
+          .snapshotManager()
+          .latestSnapshot()
+          .refreshState()
+          .scalarAggregates()
+          .isEmpty)
+
+      sql("UPDATE events SET v = 0.08 WHERE id = 0")
+      val updated = refreshAndCheck(query, initial)
+      assert(!updated.refreshState().scalarAggregates().isEmpty)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(new JBigDecimal("0.08")))
+      sql("REFRESH MATERIALIZED VIEW mean_mv")
+      checkAnswer(sql("SELECT * FROM mean_mv"), sql(meanQuery).collect().toSeq)
+      checkProgress("mean_mv")
+    }
+  }
+
+  test("rebuild state when a historical data file is unavailable") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("INSERT INTO events VALUES (1, 3, true, 1, 0)")
+      val query = "SELECT COUNT(*) AS n, SUM(v) AS total FROM events"
+      val initial = createAndCheck(query)
+      val source = table("events")
+      val oldFile = fileAtRowId(source, 0L)
+      sql("INSERT OVERWRITE TABLE events VALUES (2, 9, true, 1, 0)")
+
+      withUnavailableFile(source, oldFile) {
+        sql("REFRESH MATERIALIZED VIEW scalar_mv")
+      }
+      checkResult(query)
+      val rebuilt = checkProgress()
+      assert(rebuilt.id() == initial.id() + 1L)
+      assert(!rebuilt.refreshState().scalarAggregates().isEmpty)
+    }
+  }
+
+  test("leave no staged files when the refresh committer cannot open") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("INSERT INTO events VALUES (1, 10, true, 1, 0)")
+      val query = "SELECT SUM(v) AS total FROM events"
+      val initial = createAndCheck(query)
+      val target = table("scalar_mv")
+      def dataFiles: Set[Path] =
+        target
+          .fileIO()
+          .listFiles(target.location(), true)
+          .map(_.getPath)
+          .filter(_.getName.startsWith("data-"))
+          .toSet
+      val files = dataFiles
+      sql("INSERT INTO events VALUES (2, 20, true, 1, 0)")
+
+      sql(
+        "ALTER TABLE scalar_mv SET TBLPROPERTIES ('commit.callbacks'='example.AbsentCommitCallback')")
+      val failure = intercept[Exception](sql("REFRESH MATERIALIZED VIEW scalar_mv"))
+      assert(ExceptionUtils.findThrowable(failure, classOf[ClassNotFoundException]).isPresent)
+      assert(dataFiles == files)
+      val unchanged = table("scalar_mv").snapshotManager().latestSnapshot()
+      assert(unchanged.id() == initial.id())
+      assert(unchanged.refreshState() == initial.refreshState())
+
+      sql("ALTER TABLE scalar_mv UNSET TBLPROPERTIES ('commit.callbacks')")
+      refreshAndCheck(query, initial)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(30L))
+    }
+  }
+
+  test("reject scalar DISTINCT and extrema outside the supported scope") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      Seq("COUNT(DISTINCT v)", "MIN(v)", "MAX(v)").foreach {
+        aggregate =>
+          val failure = intercept[IllegalArgumentException] {
+            sql(s"CREATE MATERIALIZED VIEW scalar_mv AS SELECT $aggregate FROM events")
+          }
+          assert(failure.getMessage.contains("A scalar materialized view supports"))
+          assert(!spark.catalog.tableExists("scalar_mv"))
+      }
+    }
+  }
+
+  private def createEvents(valueType: String = "INT"): Unit =
+    sql(s"""CREATE TABLE events (
+           |  id INT, v $valueType, enabled BOOLEAN, marker INT, unrelated INT
+           |) $dataEvolutionProperties""".stripMargin)
+
+  private def createAndCheck(query: String): Snapshot = {
+    sql(s"CREATE MATERIALIZED VIEW scalar_mv AS $query")
+    checkResult(query)
+    checkProgress()
+  }
+
+  private def refreshAndCheck(query: String, previous: Snapshot): Snapshot = {
+    sql("REFRESH MATERIALIZED VIEW scalar_mv")
+    checkResult(query)
+    val snapshot = checkProgress()
+    assert(snapshot.id() == previous.id() + 1L)
+    snapshot
+  }
+
+  private def checkResult(query: String): Unit =
+    checkAnswer(sql("SELECT * FROM scalar_mv"), sql(query).collect().toSeq)
+
+  private def checkProgress(name: String = "scalar_mv"): Snapshot = {
+    val source = table("events")
+    val manager = source.snapshotManager()
+    val latest = Option(manager.latestSnapshot())
+    val identity = s"${source.uuid()}@${manager.branch()}"
+    val snapshot = table(name).snapshotManager().latestSnapshot()
+    val state = snapshot.refreshState()
+    assert(
+      state.sourceSnapshots().asScala.toMap == Map(identity -> latest.map(_.id()).getOrElse(0L)))
+    assert(state.sourceSnapshotUuids().asScala.toMap == latest.map(s => identity -> s.uuid()).toMap)
+    assert(state.sourceSchemaVersions().asScala.keySet == Set(identity))
+    snapshot
+  }
+
+  private def table(name: String): FileStoreTable =
+    paimonCatalog.getTable(Identifier.create(dbName0, name)).asInstanceOf[FileStoreTable]
+
+  private def fileAtRowId(input: FileStoreTable, id: Long): String =
+    input
+      .store()
+      .newScan()
+      .withRowRanges(Collections.singletonList(new Range(id, id)))
+      .plan()
+      .files()
+      .get(0)
+      .file()
+      .fileName()
+
+  private def withUnavailableFile[T](input: FileStoreTable, name: String)(read: => T): T = {
+    val io = input.fileIO()
+    val original = io.listFiles(input.location(), true).find(_.getPath.getName == name).get.getPath
+    val saved = new Path(input.location(), "unavailable-data-backup")
+    assert(io.rename(original, saved))
+    try read
+    finally assert(io.rename(saved, original))
+  }
+}

@@ -1,0 +1,376 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.paimon.spark
+
+import org.apache.paimon.ScalarAggregateState
+import org.apache.paimon.data.BinaryRow
+import org.apache.paimon.data.serializer.InternalRowSerializer
+import org.apache.paimon.predicate.Predicate
+import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.table.materialized.DataEvolutionMaterializedScalarRefresh.{Result, ScalarQuery}
+import org.apache.paimon.types.RowType
+import org.apache.paimon.utils.{ExceptionUtils, Range}
+
+import org.apache.spark.SparkThrowable
+import org.apache.spark.sql.{DataFrame, PaimonUtils, SparkSession}
+import org.apache.spark.sql.catalyst.{FunctionIdentifier, InternalRow}
+import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
+import org.apache.spark.sql.catalyst.expressions.{Abs, Alias, AttributeReference, Cast, Expression, ExprId, If, Literal, NamedExpression}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, Average, Count, Sum}
+import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LocalRelation, LogicalPlan, Project}
+import org.apache.spark.sql.connector.expressions.{Expression => V2Expression, Literal => V2Literal, NamedReference}
+import org.apache.spark.sql.connector.expressions.filter.{Predicate => SparkPredicate}
+import org.apache.spark.sql.connector.read.ScanBuilder
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.paimon.shims.SparkShimLoader
+import org.apache.spark.sql.types.{ByteType, Decimal, DecimalType, DoubleType, IntegerType, LongType, ShortType, StringType, StructType}
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.apache.spark.unsafe.types.UTF8String
+
+import java.math.{BigDecimal => JBigDecimal}
+import java.util.{Collections, List => JList, Optional}
+
+import scala.collection.JavaConverters._
+import scala.util.control.NonFatal
+
+/** Evaluates scalar aggregates from exact additive measures on pinned source ranges. */
+final private[spark] class SparkMaterializedScalar(
+    spark: SparkSession,
+    plan: LogicalPlan,
+    aggregate: Aggregate,
+    calls: Seq[AggregateExpression],
+    relation: DataSourceV2Relation,
+    scanPredicate: Option[Predicate],
+    output: StructType,
+    outputType: RowType)
+  extends ScalarQuery {
+
+  private val execution = new SparkMaterializedQuery(spark, output)
+  private val serializer = new InternalRowSerializer(outputType)
+  private val wrapper = new SparkInternalRowWrapper(output, output.length)
+  private val aggregateCalls = calls.distinct
+
+  // The order persisted in the snapshot must be independent of Catalyst expression IDs.
+  private val slots = {
+    val supported = aggregateCalls.sortBy(_.sql).map {
+      call =>
+        call.aggregateFunction match {
+          case count: Count => Some(Slot(call, count.children, None))
+          case sum: Sum => numericSlot(call, sum.child, allowDecimal = true)
+          case avg: Average => numericSlot(call, avg.child, allowDecimal = false)
+          case _ => None
+        }
+    }
+    if (supported.forall(_.isDefined)) supported.flatten else Nil
+  }
+  private val measures = slots.zipWithIndex.flatMap { case (slot, index) => slot.measures(index) }
+  private val offsets = slots.scanLeft(0)((offset, slot) => offset + slot.width)
+
+  override def bootstrap(target: FileStoreTable, input: FileStoreTable): Result = {
+    val initialized =
+      if (slots.isEmpty) None
+      else
+        evaluateState {
+          val results = aggregateCalls.zipWithIndex.map {
+            case (call, index) => Alias(call, s"aggregate_result_$index")()
+          }
+          // Keep the collected values small. Spark writes the SELECT result on the executor.
+          val measured = aggregate.copy(
+            aggregateExpressions = results ++ measures,
+            child = pin(aggregate.child, input, None))
+          val row = collect(ReplaceExpressions(measured)).head
+          val literals = aggregateCalls.zipWithIndex.map {
+            case (call, index) =>
+              call.resultId -> Literal.create(row.get(index, call.dataType), call.dataType)
+          }.toMap
+          val state = read(row, results.size).filter(replay(_).isDefined).getOrElse(Nil)
+          Some(new Result(execution.write(target, dataset(project(literals))), state.asJava, true))
+        }
+    initialized.getOrElse(
+      new Result(
+        execution.write(target, dataset(fullResult(input))),
+        Collections.emptyList(),
+        true))
+  }
+
+  override def advance(
+      target: FileStoreTable,
+      aggregates: JList[ScalarAggregateState],
+      before: FileStoreTable,
+      after: FileStoreTable,
+      ranges: JList[Range]): Optional[Result] = {
+    val previous = aggregates.asScala.toSeq
+    val result = evaluateState {
+      for {
+        oldPlan <- replay(previous)
+        removed <- readChanges(before, ranges)
+        added <- readChanges(after, ranges)
+        updated = slots.indices.map(i => slots(i).advance(previous(i), removed(i), added(i)))
+        newPlan <- replay(updated)
+      } yield {
+        val newRows = dataset(newPlan)
+        if (sameResult(dataset(oldPlan), newRows)) {
+          new Result(Collections.emptyList(), updated.asJava, false)
+        } else {
+          new Result(execution.write(target, newRows), updated.asJava, true)
+        }
+      }
+    }
+    Optional.ofNullable(result.orNull)
+  }
+
+  private def readChanges(
+      input: FileStoreTable,
+      ranges: JList[Range]): Option[Seq[ScalarAggregateState]] = {
+    val measured = aggregate.copy(
+      aggregateExpressions = measures,
+      child = pin(aggregate.child, input, Some(ranges)))
+    read(collect(ReplaceExpressions(measured)).head, 0)
+  }
+
+  private def read(row: InternalRow, start: Int): Option[Seq[ScalarAggregateState]] = {
+    val states = slots.zip(offsets).map { case (slot, offset) => slot.read(row, start + offset) }
+    if (states.forall(_.isDefined)) Some(states.flatten) else None
+  }
+
+  private def replay(states: Seq[ScalarAggregateState]): Option[LogicalPlan] = {
+    if (slots.isEmpty || states.size != slots.size) {
+      return None
+    }
+    val values = slots.zip(states).map { case (slot, state) => slot.value(state) }
+    if (!values.forall(_.isDefined)) {
+      return None
+    }
+    val literals = slots.map(_.call.resultId).zip(values.flatten).toMap
+    Some(project(literals))
+  }
+
+  private def project(literals: Map[ExprId, Literal]): LogicalPlan = {
+    val projects = aggregate.aggregateExpressions.map {
+      expression =>
+        expression
+          .transformDown { case call: AggregateExpression => literals(call.resultId) }
+          .asInstanceOf[NamedExpression]
+    }
+    val rows = LocalRelation(Nil, Seq(InternalRow.empty))
+    plan.transformDown { case node if node eq aggregate => Project(projects, rows) }
+  }
+
+  private def pin(
+      query: LogicalPlan,
+      input: FileStoreTable,
+      ranges: Option[JList[Range]]): LogicalPlan = {
+    val scan = if (input == null) {
+      LocalRelation(relation.output)
+    } else {
+      execution.scan(relation, input, scanPredicate.toSeq, None, ranges)
+    }
+    query.transformUp { case source: DataSourceV2Relation if source == relation => scan }
+  }
+
+  private def fullResult(input: FileStoreTable): LogicalPlan = {
+    if (input == null) {
+      return pin(plan, input, None)
+    }
+    val partitions = input.partitionKeys().asScala.toSet
+    val table = new SparkTable(input) {
+      override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+        new PaimonScanBuilder(input) {
+          override def pushPredicates(predicates: Array[SparkPredicate]): Array[SparkPredicate] = {
+            val (safe, residual) = predicates.partition(canPushFilter(_, partitions))
+            val unsupported = super.pushPredicates(safe)
+            hasPostScanPredicates = hasPostScanPredicates || residual.nonEmpty
+            unsupported ++ residual
+          }
+        }
+    }
+    // Preserve both the pinned read schema and Spark's normal aggregate pushdown.
+    val scan = SparkShimLoader.shim.copyDataSourceV2Relation(relation, table, relation.output)
+    plan.transformUp { case source: DataSourceV2Relation if source == relation => scan }
+  }
+
+  // Catalyst simplifies filters before handing them to the scan builder. Keep predicates
+  // whose file comparisons can differ from Spark's equality or ordering as residuals.
+  private def canPushFilter(expression: V2Expression, partitions: Set[String]): Boolean =
+    expression match {
+      case filter: SparkPredicate if filter.name() == "IS_NULL" || filter.name() == "IS_NOT_NULL" =>
+        filter.children() match {
+          case Array(field: NamedReference) => sourceColumn(field).isDefined
+          case _ => false
+        }
+      case field: NamedReference =>
+        sourceColumn(field).exists {
+          attribute =>
+            SparkMaterializedView.supportsFileComparison(attribute.dataType) ||
+            (attribute.dataType == StringType && partitions.contains(attribute.name))
+        }
+      case literal: V2Literal[_] =>
+        literal.value() match {
+          case value: UTF8String => UTF8String.fromString(value.toString) == value
+          case _ => true
+        }
+      case filter: SparkPredicate => filter.children().forall(canPushFilter(_, partitions))
+      case _ => false
+    }
+
+  private def sourceColumn(field: NamedReference): Option[AttributeReference] =
+    field.fieldNames() match {
+      case Array(name) => relation.output.find(_.name == name)
+      case _ => None
+    }
+
+  private def dataset(query: LogicalPlan): DataFrame = PaimonUtils.createDataset(spark, query)
+
+  private def collect(query: LogicalPlan): Array[InternalRow] =
+    dataset(query).queryExecution.executedPlan.executeCollect()
+
+  private def localRows(result: DataFrame): Option[Seq[BinaryRow]] =
+    result.queryExecution.optimizedPlan match {
+      case local: LocalRelation =>
+        Some(local.data.map(row => serializer.toBinaryRow(wrapper.replace(row)).copy()))
+      case _ => None
+    }
+
+  private def sameResult(before: DataFrame, after: DataFrame): Boolean =
+    (localRows(before), localRows(after)) match {
+      case (Some(oldRows), Some(newRows)) => oldRows == newRows
+      case _ =>
+        val delta = execution.delta(outputType, before, after)
+        delta.isPresent && delta.get().isEmpty
+    }
+
+  private def evaluateState[T](evaluate: => Option[T]): Option[T] =
+    try {
+      evaluate
+    } catch {
+      case NonFatal(error)
+          if ExceptionUtils
+            .findThrowable(
+              error,
+              (cause: Throwable) =>
+                cause match {
+                  case sparkError: SparkThrowable =>
+                    Option(sparkError.getSqlState).exists(
+                      state => state.startsWith("22") || state == "P0001")
+                  case _ => false
+                }
+            )
+            .isPresent =>
+        // Replay may evaluate an expression that the original Spark plan would prune.
+        None
+    }
+
+  private def numericSlot(
+      call: AggregateExpression,
+      child: Expression,
+      allowDecimal: Boolean): Option[Slot] =
+    child.dataType match {
+      case ByteType | ShortType | IntegerType | LongType => Some(Slot(call, Seq(child), Some(0)))
+      case decimal: DecimalType if allowDecimal => Some(Slot(call, Seq(child), Some(decimal.scale)))
+      case _ => None
+    }
+
+  private case class Slot(call: AggregateExpression, args: Seq[Expression], scale: Option[Int]) {
+
+    def width: Int = if (scale.isDefined) 3 else 1
+
+    def measures(index: Int): Seq[NamedExpression] = {
+      def measure(function: AggregateFunction, name: String): NamedExpression =
+        Alias(
+          call.copy(
+            aggregateFunction = function,
+            filter = None,
+            resultId = NamedExpression.newExprId),
+          s"${name}_$index")()
+
+      def trySum(child: Expression): AggregateFunction =
+        FunctionRegistry.builtin
+          .lookupFunction(FunctionIdentifier("try_sum"), Seq(child))
+          .asInstanceOf[AggregateFunction]
+
+      // Keep shared operands conditional so Spark cannot evaluate them before FILTER.
+      val inputs = if (args.isEmpty) Seq(Literal(1)) else args
+      val filtered = call.filter.fold(inputs) {
+        condition => inputs.map(value => If(condition, value, Literal.create(null, value.dataType)))
+      }
+      val count = measure(Count(filtered), "count")
+      scale match {
+        case Some(s) =>
+          val widened = Cast(filtered.head, DecimalType(38, s))
+          Seq(count, measure(trySum(widened), "sum"), measure(trySum(Abs(widened)), "absolute_sum"))
+        case None => Seq(count)
+      }
+    }
+
+    def read(row: InternalRow, offset: Int): Option[ScalarAggregateState] = {
+      val count = row.getLong(offset)
+      scale match {
+        case None => Some(new ScalarAggregateState(count, null, null))
+        case Some(_) if count == 0L => Some(new ScalarAggregateState(0L, "0", "0"))
+        case Some(_) if row.isNullAt(offset + 1) || row.isNullAt(offset + 2) => None
+        case Some(s) =>
+          def unscaled(index: Int): String =
+            row.getDecimal(index, 38, s).toJavaBigDecimal.unscaledValue().toString
+          Some(new ScalarAggregateState(count, unscaled(offset + 1), unscaled(offset + 2)))
+      }
+    }
+
+    def advance(
+        previous: ScalarAggregateState,
+        removed: ScalarAggregateState,
+        added: ScalarAggregateState): ScalarAggregateState = {
+      val count =
+        Math.addExact(Math.subtractExact(previous.count(), removed.count()), added.count())
+      def update(old: String, remove: String, add: String): String =
+        if (old == null) null else (BigInt(old) - BigInt(remove) + BigInt(add)).toString
+      new ScalarAggregateState(
+        count,
+        update(previous.sum(), removed.sum(), added.sum()),
+        update(previous.absoluteSum(), removed.absoluteSum(), added.absoluteSum()))
+    }
+
+    def value(state: ScalarAggregateState): Option[Literal] = {
+      if (state.count() < 0L) {
+        return None
+      }
+      if (scale.isEmpty) {
+        return Some(Literal(state.count()))
+      }
+      if (state.count() == 0L) {
+        return Some(Literal.create(null, call.dataType))
+      }
+      val sum = BigInt(state.sum())
+      val magnitude = BigInt(state.absoluteSum())
+      if (magnitude < sum.abs) {
+        return None
+      }
+      // Bound the accumulator in any merge order, including Spark's partial sums.
+      call.dataType match {
+        case LongType if magnitude <= BigInt(Long.MaxValue) => Some(Literal(sum.longValue))
+        case DoubleType if magnitude <= (BigInt(1) << 53) =>
+          Some(Literal(sum.doubleValue / state.count().toDouble))
+        case decimal: DecimalType if magnitude < BigInt(10).pow(decimal.precision) =>
+          val exact = new JBigDecimal(sum.bigInteger, decimal.scale)
+          Some(Literal.create(Decimal(exact, decimal.precision, decimal.scale), decimal))
+        case _ => None
+      }
+    }
+  }
+}

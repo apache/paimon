@@ -19,6 +19,7 @@
 package org.apache.paimon.table.materialized;
 
 import org.apache.paimon.RefreshState;
+import org.apache.paimon.ScalarAggregateState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
@@ -160,7 +161,7 @@ final class MaterializedSource {
     Optional<List<Range>> collectChangedKeys(
             String key, @Nullable Predicate scanPredicate, Set<BinaryRow> keys, boolean includeNull)
             throws Exception {
-        Optional<List<Range>> changes = keyChangeRanges();
+        Optional<List<Range>> changes = changesWithEmptyStart();
         if (!changes.isPresent()) {
             return Optional.empty();
         }
@@ -209,7 +210,7 @@ final class MaterializedSource {
         return Optional.of(nullKeyChanged ? ranges : Collections.emptyList());
     }
 
-    Optional<List<Range>> keyChangeRanges() throws IOException {
+    Optional<List<Range>> changesWithEmptyStart() throws IOException {
         Optional<List<Range>> changes = changes();
         if (changes.isPresent()) {
             return changes;
@@ -225,7 +226,36 @@ final class MaterializedSource {
                         : Collections.singletonList(new Range(0, nextRowId - 1)));
     }
 
+    boolean hasCandidateChanges(@Nullable Predicate scanPredicate, List<Range> ranges) {
+        if (ranges.isEmpty()) {
+            return false;
+        }
+        if (scanPredicate == null) {
+            return true;
+        }
+        // Prune changed ranges using metadata before deciding whether to rebuild.
+        RowRangeIndex changedRows = RowRangeIndex.create(ranges);
+        return hasChangedSplits(after(), scanPredicate, changedRows)
+                || hasChangedSplits(before(), scanPredicate, changedRows);
+    }
+
+    private static boolean hasChangedSplits(
+            @Nullable FileStoreTable input, Predicate predicate, RowRangeIndex changedRows) {
+        return input != null
+                && !input.newScan()
+                        .withRowRangeIndex(changedRows)
+                        .withFilter(predicate)
+                        .plan()
+                        .splits()
+                        .isEmpty();
+    }
+
     static RefreshState progress(MaterializedSource... sources) {
+        return progress(Collections.emptyList(), sources);
+    }
+
+    static RefreshState progress(
+            List<ScalarAggregateState> aggregates, MaterializedSource... sources) {
         Map<String, Long> heads = new LinkedHashMap<>();
         Map<String, String> uuids = new LinkedHashMap<>();
         Map<String, String> schemas = new LinkedHashMap<>();
@@ -236,7 +266,7 @@ final class MaterializedSource {
             }
             schemas.put(source.identity, source.schemaVersion);
         }
-        return new RefreshState(heads, uuids, schemas);
+        return new RefreshState(heads, uuids, schemas, aggregates);
     }
 
     @Nullable

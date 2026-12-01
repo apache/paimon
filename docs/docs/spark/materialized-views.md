@@ -29,7 +29,7 @@ a frequently queried projection, such as values extracted from a VARIANT column.
 Use Spark 4.1 with a [Paimon catalog](./catalogs) and the Paimon Spark SQL extensions.
 The query can project columns and deterministic Spark built-in expressions from one
 [Data Evolution table](../multimodal-table/data-evolution), join two Data Evolution tables
-on equal keys, or aggregate one Data Evolution table with `GROUP BY`. Each form supports
+on equal keys, or aggregate one Data Evolution table with an optional `GROUP BY`. Each form supports
 an optional `WHERE` clause.
 Use the current branch head of each source. Unqualified source names resolve in the view's
 database. Qualify a source name when it is in another database or catalog.
@@ -48,7 +48,7 @@ In Spark, the view exposes the columns of the `SELECT`.
 Paimon stores the query in the backing table's `materialized-table.definition-query`
 property. For a single-source projection without `WHERE`, backing files preserve source row IDs
 through their `firstRowId` and row count. Deletion vectors hide positions of deleted source
-rows. Filtered projections, joins, and grouped aggregates allocate target row IDs.
+rows. Filtered projections, joins, and aggregates allocate target row IDs.
 
 ```sql
 CREATE TABLE paimon.default.events (
@@ -159,3 +159,29 @@ Refresh can rebuild the view when the required history is unavailable, the read 
 or the affected keys or projected changes exceed the incremental budget. It also rebuilds when
 the previous aggregate values cannot be reproduced exactly. Examples include floating-point
 `SUM` and `AVG`, and sums whose accumulator can overflow given the source size and value type.
+
+## Scalar aggregates
+
+A scalar aggregate operates on all qualifying rows of one Data Evolution table. Use
+`COUNT`, `SUM`, or `AVG` without `DISTINCT`. The query supports `WHERE`, `HAVING`,
+and aggregate `FILTER` clauses.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.event_totals AS
+SELECT COUNT(*) AS events, SUM(id) AS id_sum, AVG(id) AS average_id
+FROM events
+WHERE enabled;
+
+REFRESH MATERIALIZED VIEW paimon.default.event_totals;
+```
+
+Paimon saves the counts and exact sums needed to refresh `COUNT`, integer `SUM` and
+`AVG`, and decimal `SUM`. Refresh subtracts the contributions in the previous snapshot
+and adds the contributions in the current snapshot for the changed row-ID ranges.
+The source position and aggregate state are committed in the same target snapshot,
+including when the projected value stays the same or `HAVING` hides the result.
+
+Paimon rebuilds the scalar result if the read schema changes, the required history is
+unavailable, or the accumulator cannot reproduce Spark's result exactly. Floating-point
+`SUM` and `AVG` and decimal `AVG` use full evaluation to preserve Spark's arithmetic
+and rounding behavior.
