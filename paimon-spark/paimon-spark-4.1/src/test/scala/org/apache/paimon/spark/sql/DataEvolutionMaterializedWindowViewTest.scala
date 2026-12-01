@@ -356,6 +356,56 @@ class DataEvolutionMaterializedWindowViewTest extends DataEvolutionMaterializedQ
     }
   }
 
+  test("refresh bounded LAG and LEAD using neighboring rows") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT, k INT, value INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, 10, 10), (2, 20, 20), (3, 30, 30)")
+      insertEvents("(4, 40, NULL), (5, 50, 50), (6, 60, 60)")
+      insertEvents("(7, 70, 70), (8, 80, 80), (9, 90, 90)")
+      insertEvents("(99, 10000, 10000)")
+      val source = table("events")
+      val distant = deltaFiles(source, source.snapshotManager().latestSnapshot()).head.fileName()
+      val definition = """SELECT id, lag(value, 2, -1) OVER (ORDER BY k) AS before_value,
+                         |  lead(value, 1, -2) RESPECT NULLS OVER (ORDER BY k) AS after_value
+                         |FROM events""".stripMargin
+      createView(definition)
+      val initial = targetSnapshot
+      val stableId = targetSql("SELECT _ROW_ID FROM pose_mv WHERE id = 99").head()
+      checkAnswer(sql("SELECT * FROM pose_mv WHERE id = 3"), Row(3, 10, null))
+
+      insertEvents("(10, 35, 35)")
+      val appended = checkQueryRefreshWithoutFile("events", distant, definition)
+      assert(appended.id() == initial.id() + 1)
+      checkAnswer(sql("SELECT * FROM pose_mv WHERE id = 3"), Row(3, 10, 35))
+
+      deleteWithDv(4)
+      val deleted = checkQueryRefreshWithoutFile("events", distant, definition)
+      assert(deleted.id() == appended.id() + 1)
+      checkAnswer(sql("SELECT * FROM pose_mv WHERE id = 10"), Row(10, 20, 50))
+      checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE id = 99"), stableId)
+    }
+  }
+
+  test("rebuild LAG IGNORE NULLS when a dependency can cross an arbitrary key gap") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT, k INT, value INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, 1, 10)")
+      insertEvents("(2, 2, NULL), (3, 3, NULL)")
+      insertEvents("(4, 10000, 30)")
+      val definition = """SELECT id, lag(value, 1, -1) IGNORE NULLS OVER (ORDER BY k) AS previous
+                         |FROM events""".stripMargin
+      createView(definition)
+      val initial = targetSnapshot
+      checkAnswer(sql("SELECT previous FROM pose_mv WHERE id = 4"), Row(10))
+
+      deleteWithDv(1)
+      val deleted = checkQueryRefresh("*", definition, Seq("events"))
+      assert(deleted.id() == initial.id() + 1)
+      assert(deleted.commitKind() == Snapshot.CommitKind.OVERWRITE)
+      checkAnswer(sql("SELECT previous FROM pose_mv WHERE id = 4"), Row(-1))
+    }
+  }
+
   test("preserve the NULL neighbor of a descending ROWS frame") {
     withTable("events", "pose_mv") {
       sql(s"CREATE TABLE events (id INT, k INT, value INT) TBLPROPERTIES ($dataEvolutionOptions)")

@@ -128,6 +128,8 @@ private[spark] object SparkMaterializedWindowRefresh {
           case _ => false
         }
       case _: NthValue => frameType == RowFrame
+      case offset: FrameLessOffsetWindowFunction =>
+        frameType == RowFrame && !offset.ignoreNulls
       case _ => false
     }
 
