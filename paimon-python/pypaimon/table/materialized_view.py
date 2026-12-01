@@ -15,12 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Single-process, explicitly refreshed projection materializations.
-
-This experimental API has its own versioned definition; it does not implement
-Spark SQL materialized-table metadata or incremental refresh. The caller must
-reserve the destination for this API and coordinate writers across machines.
-"""
+"""Single-node materialized views with explicit full refresh."""
 
 import hashlib
 import json
@@ -42,17 +37,11 @@ _SOURCE_SNAPSHOT = 'python.materialized-view.source-snapshot'
 
 
 class MaterializedView:
-    """A persisted single-source projection, rebuilt in bounded Arrow batches.
+    """Persist a projection and atomically replace its result on refresh.
 
-    ``projection`` has the same syntax as ``ReadBuilder.with_projection``.
-    ``arrays`` optionally packs named projected columns into homogeneous ARRAY
-    columns; the component columns are removed from the output. ``where`` is a
-    Paimon reader predicate string. No Python callable is persisted or executed.
-
-    Full refresh replaces all destination rows in one snapshot commit, together
-    with the source snapshot ID. Readers keep seeing the previous result until
-    that commit succeeds. Overlapping refreshes on the same host/user are rejected. There is no
-    distributed scheduler or cross-host locking protocol.
+    Uses ``ReadBuilder`` projections and predicates. ``arrays`` packs projected
+    columns of the same type, replacing their individual output columns.
+    The destination must be dedicated to this API; locking is local only.
     """
 
     def __init__(self, catalog, identifier):
@@ -62,10 +51,9 @@ class MaterializedView:
     @classmethod
     def create(cls, catalog, identifier, source, projection, *, where=None, arrays=None,
                source_snapshot_id=None, source_tag=None):
-        """Create and populate a new materialization; never overwrite a table.
+        """Create and populate a view, optionally pinned by snapshot ID or tag.
 
-        A failed initial population can leave an empty table with its definition.
-        Reopen it with ``MaterializedView(catalog, identifier)`` and refresh.
+        Existing tables are rejected. Retry failed initial population with refresh().
         """
         if not isinstance(source, str) or not isinstance(identifier, str):
             raise TypeError('source and identifier must be table name strings')
@@ -100,7 +88,7 @@ class MaterializedView:
                         else {'scan.snapshot-id': str(source_snapshot_id)})
             frozen = TimeTravelUtil.resolve_snapshot(source_table.copy(selector))
             definition['frozen'] = dict(id=frozen.id, uuid=frozen.uuid, tag=source_tag)
-        # Round-trip to detach mutable caller-owned dictionaries and lists.
+        # Detach mutable caller-owned inputs.
         encoded = json.dumps(definition)
         definition = json.loads(encoded)
         view = cls(catalog, identifier)
@@ -116,15 +104,13 @@ class MaterializedView:
         return view
 
     def refresh(self):
-        """Recompute from one source snapshot, keeping the old result on failure.
+        """Rebuild from the selected snapshot; retain old results until commit.
 
-        Source schema changes that change the result schema are rejected. The
-        source's retained snapshots must outlive the refresh. Do not mutate or
-        drop/recreate source or destination tables while refreshing.
+        Retain source snapshots during refresh. Result schema changes are rejected.
         """
         table = self.catalog.get_table(self.identifier)
         with self._refresh_lock(table):
-            # Reload after acquiring the lock: an earlier refresh may have committed.
+            # Reload after locking to observe earlier refreshes.
             self._refresh(self.catalog.get_table(self.identifier))
 
     def _refresh(self, table):
@@ -171,8 +157,7 @@ class MaterializedView:
     def _source_identity(table):
         identity = table.catalog_environment.uuid
         if identity is None:
-            # Schema zero is retained for the table's lifetime. Fail closed if
-            # it cannot be read, rather than binding a recreated table by name.
+            # Use creation time to distinguish same-name table generations.
             initial = table.schema_manager.get_schema(0)
             if initial is None:
                 raise ValueError('Cannot establish source table identity')
@@ -183,10 +168,9 @@ class MaterializedView:
     @staticmethod
     @contextmanager
     def _refresh_lock(table):
-        """Advisory same-host/user lock, independent of catalog object identity.
+        """Lock by destination on this host/user, using a shared temp directory.
 
-        Never unlink lock files: another process may already have the same
-        inode open. This is not an object-store or distributed lease.
+        Never unlink the file: another process may already have its inode open.
         """
         try:
             import fcntl
