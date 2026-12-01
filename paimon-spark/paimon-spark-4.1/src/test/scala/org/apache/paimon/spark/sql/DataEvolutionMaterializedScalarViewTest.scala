@@ -21,6 +21,9 @@ package org.apache.paimon.spark.sql
 import org.apache.paimon.Snapshot
 import org.apache.paimon.catalog.Identifier
 import org.apache.paimon.fs.Path
+import org.apache.paimon.manifest.IndexManifestEntry
+import org.apache.paimon.operation.LocalOrphanFilesClean
+import org.apache.paimon.options.ExpireConfig
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.utils.{ExceptionUtils, Range}
@@ -55,7 +58,7 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
         "SELECT COUNT(*) AS n, COUNT(v) AS seen, SUM(v) AS total, AVG(v) AS mean FROM events"
       val initial = createAndCheck(query)
       checkAnswer(sql("SELECT * FROM scalar_mv"), Row(0L, 0L, null, null))
-      assert(initial.refreshState().scalarAggregates().size() == 4)
+      assert(stateFile(initial).nonEmpty)
 
       sql("INSERT INTO events VALUES (1, NULL, true, NULL, 0), (2, 20, true, 1, 0)")
       val first = refreshAndCheck(query, initial)
@@ -68,7 +71,7 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       sql("DELETE FROM events WHERE id = 1 OR id = 2")
       val cleared = refreshAndCheck(query, updated)
       checkAnswer(sql("SELECT * FROM scalar_mv"), Row(0L, 0L, null, null))
-      assert(cleared.refreshState().scalarAggregates().asScala.forall(_.count() == 0L))
+      assert(stateFile(cleared).nonEmpty)
       sql("REFRESH MATERIALIZED VIEW scalar_mv")
       assert(checkProgress().id() == cleared.id())
     }
@@ -96,7 +99,7 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       val refreshed = checkProgress()
       assert(refreshed.id() == initial.id() + 1L)
       checkAnswer(sql("SELECT n, total FROM scalar_mv"), Row(3L, 1040L))
-      assert(refreshed.refreshState().scalarAggregates().asScala.forall(_.count() == 3L))
+      assert(stateFile(refreshed).nonEmpty)
     }
   }
 
@@ -108,14 +111,15 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
           |HAVING COUNT(marker) > 0""".stripMargin
       val empty = createAndCheck(query)
       checkAnswer(sql("SELECT * FROM scalar_mv"), Seq.empty)
-      assert(!empty.refreshState().scalarAggregates().isEmpty)
+      assert(stateFile(empty).nonEmpty)
 
       sql("INSERT INTO events VALUES (1, 1, true, 1, 0)")
       val first = refreshAndCheck(query, empty)
       sql("INSERT INTO events VALUES (2, 1, true, NULL, 0)")
       val same = refreshAndCheck(query, first)
       assert(same.nextRowId() == first.nextRowId())
-      assert(same.refreshState().scalarAggregates() != first.refreshState().scalarAggregates())
+      assert(stateFile(same).nonEmpty)
+      assert(stateFile(same) != stateFile(first))
 
       sql("UPDATE events SET v = 3 WHERE id = 1")
       val updated = refreshAndCheck(query, same)
@@ -124,7 +128,7 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       sql("UPDATE events SET marker = NULL WHERE id = 1")
       val hidden = refreshAndCheck(query, updated)
       checkAnswer(sql("SELECT * FROM scalar_mv"), Seq.empty)
-      assert(!hidden.refreshState().scalarAggregates().isEmpty)
+      assert(stateFile(hidden).nonEmpty)
 
       sql("UPDATE events SET marker = 5 WHERE id = 2")
       val visible = refreshAndCheck(query, hidden)
@@ -152,8 +156,7 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       sql("UPDATE events SET unrelated = 1 WHERE id = 1")
       val stateOnly = refreshAndCheck(query, changed)
       assert(stateOnly.nextRowId() == changed.nextRowId())
-      assert(
-        stateOnly.refreshState().scalarAggregates() == changed.refreshState().scalarAggregates())
+      assert(stateFile(stateOnly) == stateFile(changed))
     }
   }
 
@@ -165,12 +168,12 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       val query = "SELECT SUM(10 DIV v) FILTER (WHERE enabled) AS total FROM events"
       val initial = createAndCheck(query)
       checkAnswer(sql("SELECT * FROM scalar_mv"), Row(7L))
-      assert(!initial.refreshState().scalarAggregates().isEmpty)
+      assert(stateFile(initial).nonEmpty)
 
       sql("UPDATE events SET enabled = false WHERE id = 2")
       val filtered = refreshAndCheck(query, initial)
       checkAnswer(sql("SELECT * FROM scalar_mv"), Row(2L))
-      assert(!filtered.refreshState().scalarAggregates().isEmpty)
+      assert(stateFile(filtered).nonEmpty)
     }
   }
 
@@ -258,11 +261,11 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
           |  SUM(IF(v = 0, CAST(raise_error('unused') AS INT), v))
           |  ELSE 0L END AS filler FROM events""".stripMargin
       val initial = createAndCheck(query)
-      assert(!initial.refreshState().scalarAggregates().isEmpty)
+      assert(stateFile(initial).nonEmpty)
       sql("INSERT INTO events VALUES (2, 0, true, 1, 0)")
       val rebuilt = refreshAndCheck(query, initial)
       checkAnswer(sql("SELECT * FROM scalar_mv"), Row(2L, 0L))
-      assert(rebuilt.refreshState().scalarAggregates().isEmpty)
+      assert(stateFile(rebuilt).isEmpty)
     }
   }
 
@@ -276,14 +279,14 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       sql(s"CREATE MATERIALIZED VIEW scalar_mv AS $query")
       checkAnswer(sql("SELECT length(payload) FROM scalar_mv"), Row(3200000))
       val initial = checkProgress()
-      assert(!initial.refreshState().scalarAggregates().isEmpty)
+      assert(stateFile(initial).nonEmpty)
 
       sql("UPDATE events SET v = 51000 WHERE id = 1")
       sql("REFRESH MATERIALIZED VIEW scalar_mv")
       checkAnswer(sql("SELECT length(payload) FROM scalar_mv"), Row(3264000))
       val updated = checkProgress()
       assert(updated.id() == initial.id() + 1L)
-      assert(!updated.refreshState().scalarAggregates().isEmpty)
+      assert(stateFile(updated).nonEmpty)
     }
   }
 
@@ -293,17 +296,17 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       sql("INSERT INTO events VALUES (1, 9223372036854775797L, true, 1, 0)")
       val query = "SELECT SUM(v) AS total FROM events"
       val initial = createAndCheck(query)
-      assert(!initial.refreshState().scalarAggregates().isEmpty)
+      assert(stateFile(initial).nonEmpty)
 
       sql("INSERT INTO events VALUES (2, -20, true, 1, 0)")
       val overflowRisk = refreshAndCheck(query, initial)
-      assert(overflowRisk.refreshState().scalarAggregates().isEmpty)
+      assert(stateFile(overflowRisk).isEmpty)
       checkAnswer(sql("SELECT * FROM scalar_mv"), Row(Long.MaxValue - 30L))
 
       sql("DELETE FROM events WHERE id = 1")
       val recovered = refreshAndCheck(query, overflowRisk)
       checkAnswer(sql("SELECT * FROM scalar_mv"), Row(-20L))
-      assert(!recovered.refreshState().scalarAggregates().isEmpty)
+      assert(stateFile(recovered).nonEmpty)
 
       sql("INSERT INTO events VALUES (3, 2, true, 1, 0)")
       refreshAndCheck(query, recovered)
@@ -323,17 +326,11 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       val meanQuery = "SELECT AVG(v) AS mean FROM events"
       sql(s"CREATE MATERIALIZED VIEW mean_mv AS $meanQuery")
       checkAnswer(sql("SELECT * FROM mean_mv"), Row(new JBigDecimal("0.000437")))
-      assert(
-        table("mean_mv")
-          .snapshotManager()
-          .latestSnapshot()
-          .refreshState()
-          .scalarAggregates()
-          .isEmpty)
+      assert(stateFile(checkProgress("mean_mv"), "mean_mv").isEmpty)
 
       sql("UPDATE events SET v = 0.08 WHERE id = 0")
       val updated = refreshAndCheck(query, initial)
-      assert(!updated.refreshState().scalarAggregates().isEmpty)
+      assert(stateFile(updated).nonEmpty)
       checkAnswer(sql("SELECT * FROM scalar_mv"), Row(new JBigDecimal("0.08")))
       sql("REFRESH MATERIALIZED VIEW mean_mv")
       checkAnswer(sql("SELECT * FROM mean_mv"), sql(meanQuery).collect().toSeq)
@@ -357,7 +354,58 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       checkResult(query)
       val rebuilt = checkProgress()
       assert(rebuilt.id() == initial.id() + 1L)
-      assert(!rebuilt.refreshState().scalarAggregates().isEmpty)
+      assert(stateFile(rebuilt).nonEmpty)
+    }
+  }
+
+  test("rebuild an unavailable intermediate state row from the pinned source") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("INSERT INTO events VALUES (1, 10, true, 1, 0)")
+      val query = "SELECT SUM(v) AS total FROM events"
+      val initial = createAndCheck(query)
+      val stateName = stateFile(initial).get.indexFile().fileName()
+      sql("INSERT INTO events VALUES (2, 20, true, 1, 0)")
+
+      val rebuilt = withUnavailableFile(table("scalar_mv"), stateName) {
+        refreshAndCheck(query, initial)
+      }
+      assert(stateFile(rebuilt).nonEmpty)
+      assert(stateFile(rebuilt) != stateFile(initial))
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(30L))
+      sql("DELETE FROM events WHERE id = 1")
+      refreshAndCheck(query, rebuilt)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(20L))
+    }
+  }
+
+  test("retain tagged intermediate state until orphan cleanup after tag removal") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("INSERT INTO events VALUES (1, 10, true, 1, 0)")
+      val query = "SELECT AVG(v) AS mean FROM events"
+      val initial = createAndCheck(query)
+      val target = table("scalar_mv")
+      val index = target.store().newIndexFileHandler()
+      val oldState = index.filePath(stateFile(initial).get)
+      target.createTag("initial", initial.id())
+
+      sql("INSERT INTO events VALUES (2, 10, true, 1, 0)")
+      val same = refreshAndCheck(query, initial)
+      assert(same.nextRowId() == initial.nextRowId())
+      val currentState = index.filePath(stateFile(same).get)
+      assert(currentState != oldState)
+      val expire = ExpireConfig.builder().snapshotRetainMin(1).snapshotRetainMax(1).build()
+      assert(target.newExpireSnapshots().config(expire).expire() == 1)
+      new LocalOrphanFilesClean(target, Long.MaxValue).clean()
+      assert(target.fileIO().exists(oldState))
+      target.deleteTag("initial")
+      new LocalOrphanFilesClean(target, Long.MaxValue).clean()
+      assert(!target.fileIO().exists(oldState))
+      assert(target.fileIO().exists(currentState))
+      sql("UPDATE events SET v = 20 WHERE id = 2")
+      refreshAndCheck(query, same)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(15.0))
     }
   }
 
@@ -399,7 +447,7 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       val query = "SELECT MIN(v) AS low, MAX(v) AS high FROM events"
       val empty = createAndCheck(query)
       checkAnswer(sql("SELECT * FROM scalar_mv"), Row(null, null))
-      assert(empty.refreshState().scalarAggregates().asScala.forall(_.extremum() == null))
+      assert(stateFile(empty).nonEmpty)
 
       sql("""INSERT INTO events
             |SELECT CAST(id AS INT), CASE id WHEN 1 THEN 5 WHEN 2 THEN 10 ELSE 50 END,
@@ -415,8 +463,7 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       assert(table("events").snapshotManager().latestSnapshot().indexManifest() != index)
       val duplicate = refreshAndCheck(query, initial)
       assert(duplicate.nextRowId() == initial.nextRowId())
-      assert(
-        duplicate.refreshState().scalarAggregates() == initial.refreshState().scalarAggregates())
+      assert(stateFile(duplicate) == stateFile(initial))
 
       sql("DELETE FROM events WHERE id = 4")
       val replacement = refreshAndCheck(query, duplicate)
@@ -429,7 +476,7 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       sql("DELETE FROM events WHERE id = 2 OR id = 3")
       val cleared = refreshAndCheck(query, moved)
       checkAnswer(sql("SELECT * FROM scalar_mv"), Row(null, null))
-      assert(cleared.refreshState().scalarAggregates().asScala.forall(_.extremum() == null))
+      assert(stateFile(cleared).nonEmpty)
     }
   }
 
@@ -479,7 +526,7 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       sql("UPDATE events SET enabled = false WHERE id = 2")
       val filtered = refreshAndCheck(query, initial)
       checkAnswer(sql("SELECT * FROM scalar_mv"), Row(2L))
-      assert(filtered.refreshState().scalarAggregates().asScala.exists(_.extremum() == "2"))
+      assert(stateFile(filtered).nonEmpty)
 
       sql("DELETE FROM events WHERE marker IS NOT NULL")
       val hidden = refreshAndCheck(query, filtered)
@@ -526,7 +573,7 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
         """SELECT MIN(v) AS low, MIN(amount) AS low_amount, MAX(amount) AS high_amount,
           |MIN(day) AS first_day, MAX(active) AS any_active FROM events""".stripMargin
       val initial = createAndCheck(query)
-      assert(initial.refreshState().scalarAggregates().asScala.forall(_.extremum() != null))
+      assert(stateFile(initial).nonEmpty)
 
       sql("UPDATE events SET active = false WHERE id = 2")
       val boolean = refreshAndCheck(query, initial)
@@ -538,7 +585,7 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       checkAnswer(
         sql("SELECT low, low_amount, first_day FROM scalar_mv"),
         Row(1L, new JBigDecimal("0.00000000000000000001"), java.sql.Date.valueOf("2025-01-01")))
-      assert(refreshed.refreshState().scalarAggregates().asScala.forall(_.extremum() != null))
+      assert(stateFile(refreshed).nonEmpty)
     }
   }
 
@@ -548,14 +595,14 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       sql(s"INSERT INTO events SELECT 1, CONCAT('a', $wideKey), true, 1, 0")
       sql("CREATE MATERIALIZED VIEW scalar_mv AS SELECT MAX(v) AS high FROM events")
       val initial = checkProgress()
-      assert(initial.refreshState().scalarAggregates().isEmpty)
+      assert(stateFile(initial).isEmpty)
       checkAnswer(sql("SELECT LENGTH(high) FROM scalar_mv"), Row(1280001))
 
       sql("INSERT INTO events VALUES (2, 'z', true, 1, 0)")
       sql("REFRESH MATERIALIZED VIEW scalar_mv")
       val refreshed = checkProgress()
       assert(refreshed.id() == initial.id() + 1L)
-      assert(refreshed.refreshState().scalarAggregates().isEmpty)
+      assert(stateFile(refreshed).isEmpty)
       checkAnswer(sql("SELECT * FROM scalar_mv"), Row("z"))
     }
   }
@@ -600,7 +647,7 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       sql("UPDATE events SET marker = 10 WHERE id = 4")
       val added = refreshAndCheck(query, removed)
       checkAnswer(sql("SELECT * FROM scalar_mv"), Row(3L, 3L))
-      assert(added.refreshState().scalarAggregates().asScala.forall(_.count() > 0L))
+      assert(stateFile(added).nonEmpty)
     }
   }
 
@@ -617,7 +664,7 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
             |FROM range(1, 257, 1, 1)""".stripMargin)
       val appended = refreshAndCheck(query, initial)
       checkAnswer(sql("SELECT n, low FROM scalar_mv"), Row(256L, 1))
-      assert(appended.refreshState().scalarAggregates().size() == 3)
+      assert(stateFile(appended).nonEmpty)
 
       sql("DELETE FROM events WHERE id > 1000")
       refreshAndCheck(query, appended)
@@ -634,7 +681,7 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       sql("INSERT INTO events VALUES (3, 0.0D, true, 1, 0), (4, double('NaN'), true, 1, 0)")
       val same = refreshAndCheck(query, initial)
       assert(same.nextRowId() == initial.nextRowId())
-      assert(same.refreshState().scalarAggregates().get(0).count() == 2L)
+      assert(stateFile(same) == stateFile(initial))
 
       sql("DELETE FROM events WHERE id = 1 OR id = 4")
       val duplicates = refreshAndCheck(query, same)
@@ -657,7 +704,7 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       assert(duplicate.nextRowId() == initial.nextRowId())
       sql(s"INSERT INTO events SELECT 3, CONCAT('b', $wideKey), true, 1, 0")
       val added = refreshAndCheck(query, duplicate)
-      assert(added.refreshState().scalarAggregates().get(0).count() == 2L)
+      assert(stateFile(added).nonEmpty)
     }
   }
 
@@ -708,7 +755,7 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       val query =
         "SELECT COUNT(DISTINCT CAST(v AS INT)) FILTER (WHERE enabled) AS n FROM events"
       val initial = createAndCheck(query)
-      assert(initial.refreshState().scalarAggregates().isEmpty)
+      assert(stateFile(initial).isEmpty)
 
       sql("INSERT INTO events VALUES (2, 'invalid', false, 1, 0)")
       val native = intercept[Exception](sql(query).collect())
@@ -789,6 +836,14 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
 
   private def table(name: String): FileStoreTable =
     paimonCatalog.getTable(Identifier.create(dbName0, name)).asInstanceOf[FileStoreTable]
+
+  private def stateFile(
+      snapshot: Snapshot,
+      name: String = "scalar_mv"): Option[IndexManifestEntry] = {
+    val files = table(name).store().newIndexFileHandler().scan(snapshot, "MATERIALIZED_VIEW_STATE")
+    assert(files.size() <= 1)
+    files.asScala.headOption
+  }
 
   private def fileAtRowId(input: FileStoreTable, id: Long): String =
     input

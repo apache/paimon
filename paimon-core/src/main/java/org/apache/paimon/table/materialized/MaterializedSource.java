@@ -19,7 +19,6 @@
 package org.apache.paimon.table.materialized;
 
 import org.apache.paimon.RefreshState;
-import org.apache.paimon.ScalarAggregateState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
@@ -262,15 +261,7 @@ final class MaterializedSource {
         return progress(Collections.emptyList(), sources);
     }
 
-    static RefreshState progress(
-            List<ScalarAggregateState> aggregates, MaterializedSource... sources) {
-        return progress(aggregates, Collections.emptyList(), sources);
-    }
-
-    static RefreshState progress(
-            List<ScalarAggregateState> aggregates,
-            List<String> bindings,
-            MaterializedSource... sources) {
+    static RefreshState progress(List<String> bindings, MaterializedSource... sources) {
         Map<String, Long> heads = new LinkedHashMap<>();
         Map<String, String> uuids = new LinkedHashMap<>();
         Map<String, String> schemas = new LinkedHashMap<>();
@@ -281,7 +272,7 @@ final class MaterializedSource {
             }
             schemas.put(source.identity, source.schemaVersion);
         }
-        return new RefreshState(heads, uuids, schemas, aggregates, bindings);
+        return new RefreshState(heads, uuids, schemas, bindings);
     }
 
     @Nullable

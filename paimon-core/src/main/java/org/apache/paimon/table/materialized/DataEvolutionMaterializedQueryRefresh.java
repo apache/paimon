@@ -124,8 +124,7 @@ public final class DataEvolutionMaterializedQueryRefresh {
         }
         MaterializedSource[] versions =
                 inputs.stream().map(input -> input.version).toArray(MaterializedSource[]::new);
-        RefreshState progress =
-                MaterializedSource.progress(Collections.emptyList(), bindings, versions);
+        RefreshState progress = MaterializedSource.progress(bindings, versions);
         if (previous != null
                 && inputs.stream().allMatch(input -> input.version.unchanged)
                 && progress.equals(previous)) {

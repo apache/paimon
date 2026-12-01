@@ -22,47 +22,30 @@ import org.apache.paimon.utils.JsonSerdeUtil;
 
 import org.junit.jupiter.api.Test;
 
-import java.util.ArrayList;
 import java.util.Collections;
-import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 class RefreshStateTest {
 
     @Test
-    void readsRefreshStateWithoutScalarAggregates() {
+    void readsSourceProgressWithoutOptionalFields() {
         RefreshState state =
                 JsonSerdeUtil.fromJson("{\"sourceSnapshots\":{\"source\":2}}", RefreshState.class);
 
         assertThat(state).isEqualTo(new RefreshState(Collections.singletonMap("source", 2L)));
-        assertThat(state.scalarAggregates()).isEmpty();
         assertThat(state.sourceBindings()).isEmpty();
-        assertThat(JsonSerdeUtil.toJson(state))
-                .doesNotContain("scalarAggregates", "sourceBindings");
+        assertThat(JsonSerdeUtil.toJson(state)).doesNotContain("sourceBindings");
     }
 
     @Test
-    void roundTripsExactScalarAggregateState() {
-        ScalarAggregateState count = new ScalarAggregateState(7L, null, null);
-        ScalarAggregateState sum =
-                new ScalarAggregateState(2L, "-9223372036854775809", "9223372036854775811");
-        ScalarAggregateState minimum =
-                new ScalarAggregateState(1L, null, null, Long.toString(Long.MIN_VALUE));
-        List<ScalarAggregateState> aggregates = new ArrayList<>();
-        aggregates.add(count);
-        aggregates.add(sum);
-        aggregates.add(minimum);
+    void roundTripsSourceProgressAndBindings() {
         RefreshState state =
                 new RefreshState(
                         Collections.singletonMap("source", 2L),
                         Collections.singletonMap("source", "snapshot-uuid"),
                         Collections.singletonMap("source", "schema-version"),
-                        aggregates,
                         Collections.singletonList("source"));
-        aggregates.clear();
-
-        assertThat(state.scalarAggregates()).containsExactly(count, sum, minimum);
         RefreshState restored =
                 JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(state), RefreshState.class);
         assertThat(restored).isEqualTo(state).hasSameHashCodeAs(state);

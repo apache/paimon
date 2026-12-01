@@ -233,11 +233,13 @@ Replay supports column and literal DISTINCT arguments with ordinary comparisons 
 tests in aggregate filters. Queries with computed DISTINCT arguments or other filtered
 expressions use full evaluation to preserve Spark's evaluation order.
 
-Paimon commits the source position and aggregate state in the same target snapshot, including
+Paimon stores the intermediate aggregate row in a file referenced by the target snapshot.
+The snapshot publishes the result, intermediate state, and source position together, including
 when the projected value stays the same or `HAVING` hides the result.
 
 Paimon rebuilds the scalar result if the read schema changes, the required history is
-unavailable, or the accumulator cannot reproduce Spark's result exactly. Floating-point
+unavailable, the intermediate state is missing when needed, or the accumulator cannot
+reproduce Spark's result exactly. Floating-point
 `SUM` and `AVG` and decimal `AVG` use full evaluation to preserve Spark's arithmetic
 and rounding behavior. A query also uses full evaluation if it contains `MIN` or `MAX`
 over another input type.

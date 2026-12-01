@@ -18,10 +18,10 @@
 
 package org.apache.paimon.spark
 
-import org.apache.paimon.ScalarAggregateState
-import org.apache.paimon.data.BinaryRow
+import org.apache.paimon.data.{BinaryRow, InternalRow => PaimonRow}
 import org.apache.paimon.data.serializer.InternalRowSerializer
 import org.apache.paimon.predicate.{Predicate, PredicateBuilder}
+import org.apache.paimon.spark.data.SparkInternalRow
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedScalarRefresh.{Result, ScalarQuery}
 import org.apache.paimon.types.RowType
@@ -37,7 +37,7 @@ import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.types.{BooleanType, ByteType, DateType, Decimal, DecimalType, DoubleType, IntegerType, LongType, ShortType, StructType}
+import org.apache.spark.sql.types.{ByteType, Decimal, DecimalType, DoubleType, IntegerType, LongType, ShortType, StructField, StructType}
 
 import java.math.{BigDecimal => JBigDecimal}
 import java.util.{Collections, List => JList, Optional}
@@ -65,7 +65,7 @@ final private[spark] class SparkMaterializedScalar(
   private lazy val membership =
     new SparkMaterializedDistinctChanges(spark, execution, relation, scanPredicate)
 
-  // The order persisted in the snapshot must be independent of Catalyst expression IDs.
+  // The order persisted in the state row must be independent of Catalyst expression IDs.
   private val slots = {
     val supported = aggregateCalls.sortBy(_.sql).map {
       call =>
@@ -86,6 +86,21 @@ final private[spark] class SparkMaterializedScalar(
   private val measuredSlots = slots.filterNot(_.isInstanceOf[DistinctCountSlot])
   private val changeMeasures =
     measuredSlots.zipWithIndex.flatMap { case (slot, index) => slot.measures(index) }
+  private val stateMeasures = slots.zipWithIndex.map { case (slot, index) => slot.measures(index) }
+  private val stateSchema = StructType(stateMeasures.zipWithIndex.map {
+    case (measures, index) =>
+      val fields = measures.map(m => StructField(m.name, m.dataType, m.nullable))
+      StructField(s"aggregate_$index", StructType(fields), nullable = false)
+  })
+  private val intermediateType = SparkTypeUtils.toPaimonRowType(stateSchema)
+  private val stateReader = SparkInternalRow.create(intermediateType)
+  private val stateWriter = new SparkInternalRowWrapper(stateSchema, stateSchema.length)
+  private val decimalLimit = BigInt(10).pow(38)
+
+  override def stateType(): RowType = intermediateType
+
+  private def stateRow(states: Seq[InternalRow]): PaimonRow =
+    stateWriter.replace(InternalRow.fromSeq(states))
 
   private def safeDistinctInputs(call: AggregateExpression): Boolean = {
     // Spark can evaluate DISTINCT keys and filtered operands inside Expand before FILTER or
@@ -111,34 +126,31 @@ final private[spark] class SparkMaterializedScalar(
           val results = aggregateCalls.zipWithIndex.map {
             case (call, index) => Alias(call, s"aggregate_result_$index")()
           }
-          val measures = slots.zipWithIndex.flatMap { case (slot, index) => slot.measures(index) }
           // Keep the collected values small. Spark writes the SELECT result on the executor.
           val measured = aggregate.copy(
-            aggregateExpressions = results ++ measures,
+            aggregateExpressions = results ++ stateMeasures.flatten,
             child = pin(aggregate.child, input, None))
           val row = collect(ReplaceExpressions(measured)).head
           val literals = aggregateCalls.zipWithIndex.map {
             case (call, index) =>
               call.resultId -> Literal.create(row.get(index, call.dataType), call.dataType)
           }.toMap
-          val state = read(slots, row, results.size).filter(replay(_).isDefined).getOrElse(Nil)
-          Some(new Result(execution.write(target, dataset(project(literals))), state.asJava, true))
+          val state = read(slots, row, results.size).filter(replay(_).isDefined).map(stateRow)
+          Some(new Result(execution.write(target, dataset(project(literals))), state.orNull, true))
         }
     initialized.getOrElse(
-      new Result(
-        execution.write(target, dataset(fullResult(input))),
-        Collections.emptyList(),
-        true))
+      new Result(execution.write(target, dataset(fullResult(input))), null, true))
   }
 
   override def advance(
       target: FileStoreTable,
-      aggregates: JList[ScalarAggregateState],
+      state: PaimonRow,
       before: FileStoreTable,
       after: FileStoreTable,
       ranges: JList[Range],
       unchanged: Supplier[JList[Range]]): Optional[Result] = {
-    val previous = aggregates.asScala.toSeq
+    val row = stateReader.replace(state)
+    val previous = slots.zipWithIndex.map { case (slot, index) => row.getStruct(index, slot.width) }
     val result = evaluateState {
       for {
         oldPlan <- replay(previous)
@@ -149,9 +161,9 @@ final private[spark] class SparkMaterializedScalar(
       } yield {
         val newRows = dataset(newPlan)
         if (sameResult(dataset(oldPlan), newRows)) {
-          new Result(Collections.emptyList(), updated.asJava, false)
+          new Result(Collections.emptyList(), stateRow(updated), false)
         } else {
-          new Result(execution.write(target, newRows), updated.asJava, true)
+          new Result(execution.write(target, newRows), stateRow(updated), true)
         }
       }
     }
@@ -160,7 +172,7 @@ final private[spark] class SparkMaterializedScalar(
 
   private def readChanges(
       input: FileStoreTable,
-      ranges: JList[Range]): Option[Map[Slot, ScalarAggregateState]] = {
+      ranges: JList[Range]): Option[Map[Slot, InternalRow]] = {
     if (measuredSlots.isEmpty) {
       return Some(Map.empty)
     }
@@ -172,13 +184,13 @@ final private[spark] class SparkMaterializedScalar(
   }
 
   private def advanceStates(
-      previous: Seq[ScalarAggregateState],
-      removed: Map[Slot, ScalarAggregateState],
-      added: Map[Slot, ScalarAggregateState],
+      previous: Seq[InternalRow],
+      removed: Map[Slot, InternalRow],
+      added: Map[Slot, InternalRow],
       before: FileStoreTable,
       after: FileStoreTable,
       changes: JList[Range],
-      unchanged: => JList[Range]): Seq[ScalarAggregateState] = {
+      unchanged: => JList[Range]): Seq[InternalRow] = {
     lazy val remaining = unchanged
     val advanced = slots.zip(previous).map {
       case (slot: AdditiveSlot, state) => Right(slot.advance(state, removed(slot), added(slot)))
@@ -196,7 +208,7 @@ final private[spark] class SparkMaterializedScalar(
 
   private def replaceExtrema(
       requests: Seq[ExtremumReplacement],
-      input: FileStoreTable): Seq[ScalarAggregateState] = {
+      input: FileStoreTable): Seq[InternalRow] = {
     if (requests.isEmpty) {
       return Nil
     }
@@ -229,16 +241,13 @@ final private[spark] class SparkMaterializedScalar(
   private def pruning(filters: Seq[Expression], input: FileStoreTable): Option[Predicate] =
     Option(input).flatMap(SparkMaterializedView.sourcePredicate(filters, relation, _))
 
-  private def read(
-      slots: Seq[Slot],
-      row: InternalRow,
-      start: Int): Option[Seq[ScalarAggregateState]] = {
+  private def read(slots: Seq[Slot], row: InternalRow, start: Int): Option[Seq[InternalRow]] = {
     val offsets = slots.scanLeft(start)((offset, slot) => offset + slot.width)
     val states = slots.zip(offsets).map { case (slot, offset) => slot.read(row, offset) }
     if (states.forall(_.isDefined)) Some(states.flatten) else None
   }
 
-  private def replay(states: Seq[ScalarAggregateState]): Option[LogicalPlan] = {
+  private def replay(states: Seq[InternalRow]): Option[LogicalPlan] = {
     if (slots.isEmpty || states.size != slots.size) {
       return None
     }
@@ -346,9 +355,9 @@ final private[spark] class SparkMaterializedScalar(
 
     def measures(index: Int): Seq[NamedExpression]
 
-    def read(row: InternalRow, offset: Int): Option[ScalarAggregateState]
+    def read(row: InternalRow, offset: Int): Option[InternalRow]
 
-    def value(state: ScalarAggregateState): Option[Literal]
+    def value(state: InternalRow): Option[Literal]
 
     final def measure(function: AggregateFunction, name: String): NamedExpression =
       Alias(
@@ -393,45 +402,58 @@ final private[spark] class SparkMaterializedScalar(
       }
     }
 
-    override def read(row: InternalRow, offset: Int): Option[ScalarAggregateState] = {
+    override def read(row: InternalRow, offset: Int): Option[InternalRow] = {
       val count = row.getLong(offset)
       scale match {
-        case None => Some(new ScalarAggregateState(count, null, null))
-        case Some(_) if count == 0L => Some(new ScalarAggregateState(0L, "0", "0"))
+        case None => Some(InternalRow(count))
+        case Some(s) if count == 0L =>
+          val zero = Decimal(JBigDecimal.ZERO.setScale(s), 38, s)
+          Some(InternalRow(0L, zero, zero))
         case Some(_) if row.isNullAt(offset + 1) || row.isNullAt(offset + 2) => None
         case Some(s) =>
-          def unscaled(index: Int): String =
-            row.getDecimal(index, 38, s).toJavaBigDecimal.unscaledValue().toString
-          Some(new ScalarAggregateState(count, unscaled(offset + 1), unscaled(offset + 2)))
+          Some(
+            InternalRow(
+              count,
+              row.getDecimal(offset + 1, 38, s),
+              row.getDecimal(offset + 2, 38, s)))
       }
     }
 
-    def advance(
-        previous: ScalarAggregateState,
-        removed: ScalarAggregateState,
-        added: ScalarAggregateState): ScalarAggregateState = {
+    private def unscaled(row: InternalRow, index: Int, scale: Int): BigInt =
+      BigInt(row.getDecimal(index, 38, scale).toJavaBigDecimal.unscaledValue())
+
+    def advance(previous: InternalRow, removed: InternalRow, added: InternalRow): InternalRow = {
       val count =
-        Math.addExact(Math.subtractExact(previous.count(), removed.count()), added.count())
-      def update(old: String, remove: String, add: String): String =
-        if (old == null) null else (BigInt(old) - BigInt(remove) + BigInt(add)).toString
-      new ScalarAggregateState(
-        count,
-        update(previous.sum(), removed.sum(), added.sum()),
-        update(previous.absoluteSum(), removed.absoluteSum(), added.absoluteSum()))
+        Math.addExact(Math.subtractExact(previous.getLong(0), removed.getLong(0)), added.getLong(0))
+      scale match {
+        case None => InternalRow(count)
+        case Some(s) =>
+          def update(index: Int): Decimal = {
+            val exact = unscaled(previous, index, s) - unscaled(removed, index, s) +
+              unscaled(added, index, s)
+            if (exact.abs < decimalLimit) Decimal(new JBigDecimal(exact.bigInteger, s), 38, s)
+            else null
+          }
+          InternalRow(count, update(1), update(2))
+      }
     }
 
-    override def value(state: ScalarAggregateState): Option[Literal] = {
-      if (state.count() < 0L) {
+    override def value(state: InternalRow): Option[Literal] = {
+      val count = state.getLong(0)
+      if (count < 0L) {
         return None
       }
       if (scale.isEmpty) {
-        return Some(Literal(state.count()))
+        return Some(Literal(count))
       }
-      if (state.count() == 0L) {
+      if (count == 0L) {
         return Some(Literal.create(null, call.dataType))
       }
-      val sum = BigInt(state.sum())
-      val magnitude = BigInt(state.absoluteSum())
+      if (state.isNullAt(1) || state.isNullAt(2)) {
+        return None
+      }
+      val sum = unscaled(state, 1, scale.get)
+      val magnitude = unscaled(state, 2, scale.get)
       if (magnitude < sum.abs) {
         return None
       }
@@ -439,7 +461,7 @@ final private[spark] class SparkMaterializedScalar(
       call.dataType match {
         case LongType if magnitude <= BigInt(Long.MaxValue) => Some(Literal(sum.longValue))
         case DoubleType if magnitude <= (BigInt(1) << 53) =>
-          Some(Literal(sum.doubleValue / state.count().toDouble))
+          Some(Literal(sum.doubleValue / count.toDouble))
         case decimal: DecimalType if magnitude < BigInt(10).pow(decimal.precision) =>
           val exact = new JBigDecimal(sum.bigInteger, decimal.scale)
           Some(Literal.create(Decimal(exact, decimal.precision, decimal.scale), decimal))
@@ -461,46 +483,19 @@ final private[spark] class SparkMaterializedScalar(
     override def measures(index: Int): Seq[NamedExpression] =
       Seq(measure(extremum(eligible), s"extremum_$index"))
 
-    override def read(row: InternalRow, offset: Int): Option[ScalarAggregateState] = {
-      val value = row.get(offset, dataType)
-      Some(value match {
-        case null => new ScalarAggregateState(0L, null, null)
-        case decimal: Decimal =>
-          new ScalarAggregateState(1L, null, null, decimal.toJavaBigDecimal.unscaledValue.toString)
-        case other => new ScalarAggregateState(1L, null, null, other.toString)
-      })
-    }
+    override def read(row: InternalRow, offset: Int): Option[InternalRow] =
+      Some(InternalRow(row.get(offset, dataType)))
 
-    private def literal(state: ScalarAggregateState): Literal = {
-      val value = Option(state.extremum()).map {
-        encoded =>
-          dataType match {
-            case BooleanType => encoded.toBoolean
-            case ByteType => encoded.toByte
-            case ShortType => encoded.toShort
-            case IntegerType | DateType => encoded.toInt
-            case LongType => encoded.toLong
-            case decimal: DecimalType =>
-              val exact = new JBigDecimal(BigInt(encoded).bigInteger, decimal.scale)
-              Decimal(exact, decimal.precision, decimal.scale)
-            case _ => throw new IllegalStateException(s"Unsupported extremum type $dataType")
-          }
-      }.orNull
-      Literal.create(value, dataType)
-    }
+    private def literal(state: InternalRow): Literal =
+      Literal.create(state.get(0, dataType), dataType)
 
-    override def value(state: ScalarAggregateState): Option[Literal] =
-      if (state.count() == (if (state.extremum() == null) 0L else 1L)) {
-        Some(literal(state))
-      } else {
-        None
-      }
+    override def value(state: InternalRow): Option[Literal] = Some(literal(state))
 
     def advance(
-        previous: ScalarAggregateState,
-        removed: ScalarAggregateState,
-        added: ScalarAggregateState,
-        after: FileStoreTable): Either[ExtremumReplacement, ScalarAggregateState] = {
+        previous: InternalRow,
+        removed: InternalRow,
+        added: InternalRow,
+        after: FileStoreTable): Either[ExtremumReplacement, InternalRow] = {
       val old = literal(previous)
       val candidate = literal(added)
       def atLeastAsGood(value: Any): Boolean =
@@ -535,7 +530,7 @@ final private[spark] class SparkMaterializedScalar(
       slot: ExtremumSlot,
       old: Literal,
       candidate: Literal,
-      added: ScalarAggregateState,
+      added: InternalRow,
       includeOld: Boolean = false) {
 
     def bounds(value: Expression): Seq[Expression] = {
@@ -561,18 +556,18 @@ final private[spark] class SparkMaterializedScalar(
 
     override def measures(index: Int): Seq[NamedExpression] = Seq(Alias(call, s"distinct_$index")())
 
-    override def read(row: InternalRow, offset: Int): Option[ScalarAggregateState] =
-      Some(new ScalarAggregateState(row.getLong(offset), null, null))
+    override def read(row: InternalRow, offset: Int): Option[InternalRow] =
+      Some(InternalRow(row.getLong(offset)))
 
-    override def value(state: ScalarAggregateState): Option[Literal] =
-      if (state.count() < 0L) None else Some(Literal(state.count()))
+    override def value(state: InternalRow): Option[Literal] =
+      if (state.getLong(0) < 0L) None else Some(Literal(state.getLong(0)))
 
     def advance(
-        previous: ScalarAggregateState,
+        previous: InternalRow,
         before: FileStoreTable,
         after: FileStoreTable,
         changes: JList[Range],
-        unchanged: JList[Range]): ScalarAggregateState = {
+        unchanged: JList[Range]): InternalRow = {
       val keys = args.zipWithIndex.map { case (arg, index) => Alias(arg, s"key_$index")() }
       val condition = (args.map(IsNotNull) ++ call.filter).reduceLeft[Expression](And)
       val tuples = Project(keys, Filter(condition, aggregate.child))
@@ -590,7 +585,7 @@ final private[spark] class SparkMaterializedScalar(
       if (result.isNullAt(0)) {
         previous
       } else {
-        new ScalarAggregateState(Math.addExact(previous.count(), result.getLong(0)), null, null)
+        InternalRow(Math.addExact(previous.getLong(0), result.getLong(0)))
       }
     }
   }
