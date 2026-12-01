@@ -208,7 +208,6 @@ public class SnapshotManagerTest {
                 .containsExactly(fromFile);
 
         assertThat(manager.snapshots()).toIterable().containsExactly(fromFile);
-        Mockito.when(loader.load()).thenReturn(Optional.of(fromCatalog));
         assertThat(manager.snapshotsWithinRange(Optional.empty(), Optional.empty()))
                 .toIterable()
                 .containsExactly(fromFile);

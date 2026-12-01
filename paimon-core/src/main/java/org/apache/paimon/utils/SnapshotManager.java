@@ -668,7 +668,7 @@ public class SnapshotManager implements Serializable {
         }
 
         Long lowerBoundSnapshotId = earliestSnapshotId();
-        Long upperBoundSnapshotId = latestSnapshotId();
+        Long upperBoundSnapshotId = latestSnapshotIdFromFileSystem();
         Long lowerId;
         Long upperId;
 
