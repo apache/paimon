@@ -557,18 +557,7 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
     @Test
     public void testReadWithoutAVectorColumnBackfilledFromALaterRow() throws Exception {
         // embedding_v2 is backfilled only for rows [2, 3]; reads that skip it must emit all rows.
-        catalog.createTable(identifier(), vectorSchema("json").build(), false);
-        InternalRow[] rows = new InternalRow[4];
-        for (int i = 0; i < 4; i++) {
-            rows[i] = GenericRow.of(i, vector(1));
-        }
-        write(getTableDefault(), rows);
-        catalog.alterTable(
-                identifier(),
-                Collections.singletonList(
-                        SchemaChange.addColumn(
-                                "embedding_v2", DataTypes.VECTOR(2, DataTypes.FLOAT()))),
-                false);
+        createTableWithEmbeddingV2(vectorSchema("json"));
         updateVectors(2, Collections.singletonList("embedding_v2"), vectorRows(2, 200));
 
         // Splits planned for every column keep the embedding_v2 file.
@@ -580,18 +569,11 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
         }
         assertThat(ids).containsExactly(0, 1, 2, 3);
 
-        // Read with embedding, the same splits keep embedding's vector file and drop
-        // embedding_v2's.
+        // Reading embedding over the same splits drops only embedding_v2's file.
         ReadBuilder idAndEmbedding =
                 getTableDefault().newReadBuilder().withProjection(new int[] {0, 1});
-        List<String> idsAndVectors = new ArrayList<>();
-        try (RecordReader<InternalRow> reader = idAndEmbedding.newRead().createReader(splits)) {
-            reader.forEachRemaining(
-                    row ->
-                            idsAndVectors.add(
-                                    row.getInt(0) + "=" + row.getVector(1).toFloatArray()[0]));
-        }
-        assertThat(idsAndVectors).containsExactly("0=1.0", "1=1.0", "2=1.0", "3=1.0");
+        assertThat(readIdAndVector(idAndEmbedding, splits))
+                .containsExactly("0=1.0", "1=1.0", "2=1.0", "3=1.0");
 
         // A row-id-only read type prunes no file in the scan.
         ReadBuilder rowIdOnly =
@@ -605,35 +587,14 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                 false);
         List<Split> renamedSplits = getTableDefault().newReadBuilder().newScan().plan().splits();
         ReadBuilder idAndE = getTableDefault().newReadBuilder().withProjection(new int[] {0, 1});
-        List<String> renamedRows = new ArrayList<>();
-        try (RecordReader<InternalRow> reader = idAndE.newRead().createReader(renamedSplits)) {
-            reader.forEachRemaining(
-                    row ->
-                            renamedRows.add(
-                                    row.getInt(0)
-                                            + "="
-                                            + (row.isNullAt(1)
-                                                    ? null
-                                                    : row.getVector(1).toFloatArray()[0])));
-        }
-        assertThat(renamedRows).containsExactly("0=1.0", "1=1.0", "2=1.0", "3=1.0");
+        assertThat(readIdAndVector(idAndE, renamedSplits))
+                .containsExactly("0=1.0", "1=1.0", "2=1.0", "3=1.0");
     }
 
     @Test
     public void testIncrementalRowIdReadOfVectorOnlyChanges() throws Exception {
         // Snapshots that only backfill vector columns give groups without a normal file.
-        catalog.createTable(identifier(), vectorSchema("json").build(), false);
-        InternalRow[] rows = new InternalRow[4];
-        for (int i = 0; i < 4; i++) {
-            rows[i] = GenericRow.of(i, vector(1));
-        }
-        write(getTableDefault(), rows);
-        catalog.alterTable(
-                identifier(),
-                Collections.singletonList(
-                        SchemaChange.addColumn(
-                                "embedding_v2", DataTypes.VECTOR(2, DataTypes.FLOAT()))),
-                false);
+        createTableWithEmbeddingV2(vectorSchema("json"));
         long base = getTableDefault().latestSnapshot().get().id();
         updateVectors(2, Collections.singletonList("embedding_v2"), vectorRows(2, 200));
         updateVectors(2, Collections.singletonList("embedding"), vectorRows(2, 300));
@@ -649,24 +610,13 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
     @Test
     public void testIncrementalReadOfVectorOnlyChangesWithAPartialUnreadColumn() throws Exception {
         // embedding covers only rows [2, 3] and is never read; embedding_v2 covers [0, 3].
-        catalog.createTable(identifier(), vectorSchema("json").build(), false);
-        InternalRow[] rows = new InternalRow[4];
-        for (int i = 0; i < 4; i++) {
-            rows[i] = GenericRow.of(i, vector(1));
-        }
-        write(getTableDefault(), rows);
-        catalog.alterTable(
-                identifier(),
-                Collections.singletonList(
-                        SchemaChange.addColumn(
-                                "embedding_v2", DataTypes.VECTOR(2, DataTypes.FLOAT()))),
-                false);
+        createTableWithEmbeddingV2(vectorSchema("json"));
         long base = getTableDefault().latestSnapshot().get().id();
         updateVectors(2, Collections.singletonList("embedding"), vectorRows(2, 300));
         updateVectors(0, Collections.singletonList("embedding_v2"), vectorRows(4, 400));
         List<Split> splits = rowIdsBetween(base, base + 2).newScan().plan().splits();
 
-        // Pushed-down row ranges.
+        // Read through a row range that covers every row.
         ReadBuilder rowIdOnly =
                 getTableDefault().newReadBuilder().withReadType(RowType.of(SpecialFields.ROW_ID));
         List<Long> rowIds = new ArrayList<>();
@@ -680,7 +630,6 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
         }
         assertThat(rowIds).containsExactly(0L, 1L, 2L, 3L);
 
-        // A read of embedding_v2.
         ReadBuilder v2Only = getTableDefault().newReadBuilder().withProjection(new int[] {2});
         assertThat(readVectorValues(v2Only.newRead().createReader(splits)))
                 .containsExactly(400F, 400F, 400F, 400F);
@@ -692,25 +641,11 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
             throws Exception {
         // A snapshot that only backfills vector columns gives the delta scan a group without a
         // normal file.
-        catalog.createTable(
-                identifier(),
+        createTableWithEmbeddingV2(
                 vectorSchema("json")
                         .option(
                                 CoreOptions.DELETION_VECTORS_ENABLED.key(),
-                                String.valueOf(deletionVectors))
-                        .build(),
-                false);
-        InternalRow[] rows = new InternalRow[4];
-        for (int i = 0; i < 4; i++) {
-            rows[i] = GenericRow.of(i, vector(1));
-        }
-        write(getTableDefault(), rows);
-        catalog.alterTable(
-                identifier(),
-                Collections.singletonList(
-                        SchemaChange.addColumn(
-                                "embedding_v2", DataTypes.VECTOR(2, DataTypes.FLOAT()))),
-                false);
+                                String.valueOf(deletionVectors)));
         ReadBuilder builder =
                 getTableDefault()
                         .newReadBuilder()
@@ -730,14 +665,7 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
         StreamTableScan v2Scan = v2Builder.newStreamScan();
         v2Scan.plan();
 
-        // One commit backfills embedding_v2 for rows [2, 3] and rewrites embedding for [0, 3].
-        List<CommitMessage> messages =
-                new ArrayList<>(
-                        writeVectors(
-                                2, Collections.singletonList("embedding_v2"), vectorRows(2, 200)));
-        messages.addAll(
-                writeVectors(0, Collections.singletonList("embedding"), vectorRows(4, 300)));
-        commitVectors(messages);
+        backfillEmbeddingV2AndRewriteEmbedding();
 
         // No changed file holds id, so id reads as NULL.
         assertThat(readIdAndRowId(builder, scan.plan()))
@@ -762,21 +690,13 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
     }
 
     @Test
-    public void testFileCreationTimeScanOfVectorOnlyChangesWithDeletionVectors() throws Exception {
+    public void testFileCreationTimeScanOfVectorOnlyChangesWithDeletionVectorsFailsToPlan()
+            throws Exception {
         // A scan by file creation time can skip the normal file of a group, which deletion vectors
         // are looked up through. Reading a user column over the two vector files left fails at
         // planning.
-        catalog.createTable(
-                identifier(),
-                vectorSchema("json")
-                        .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true")
-                        .build(),
-                false);
-        InternalRow[] rows = new InternalRow[4];
-        for (int i = 0; i < 4; i++) {
-            rows[i] = GenericRow.of(i, vector(1));
-        }
-        write(getTableDefault(), rows);
+        createTableWithEmbeddingV2(
+                vectorSchema("json").option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true"));
         // Start right after the first write, so the scan skips its files, the normal one too.
         long startMillis =
                 getTableDefault().store().newScan().plan().files().stream()
@@ -784,19 +704,7 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                                 .max()
                                 .getAsLong()
                         + 1;
-        catalog.alterTable(
-                identifier(),
-                Collections.singletonList(
-                        SchemaChange.addColumn(
-                                "embedding_v2", DataTypes.VECTOR(2, DataTypes.FLOAT()))),
-                false);
-        List<CommitMessage> messages =
-                new ArrayList<>(
-                        writeVectors(
-                                2, Collections.singletonList("embedding_v2"), vectorRows(2, 200)));
-        messages.addAll(
-                writeVectors(0, Collections.singletonList("embedding"), vectorRows(4, 300)));
-        commitVectors(messages);
+        backfillEmbeddingV2AndRewriteEmbedding();
         assertThat(getTableDefault().store().newScan().plan().files())
                 .filteredOn(entry -> entry.file().creationTimeEpochMillis() >= startMillis)
                 .extracting(entry -> entry.file().fileName())
@@ -1050,9 +958,13 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
     }
 
     private static List<String> readIdAndVector(ReadBuilder builder) throws IOException {
+        return readIdAndVector(builder, builder.newScan().plan().splits());
+    }
+
+    private static List<String> readIdAndVector(ReadBuilder builder, List<Split> splits)
+            throws IOException {
         List<String> actual = new ArrayList<>();
-        try (RecordReader<InternalRow> reader =
-                builder.newRead().createReader(builder.newScan().plan())) {
+        try (RecordReader<InternalRow> reader = builder.newRead().createReader(splits)) {
             reader.forEachRemaining(
                     row ->
                             actual.add(
@@ -1063,6 +975,33 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                                                     : row.getVector(1).toFloatArray()[0])));
         }
         return actual;
+    }
+
+    /** Creates the table with rows (i, [1, 0]) for i in [0, 3], then adds column embedding_v2. */
+    private void createTableWithEmbeddingV2(Schema.Builder schema) throws Exception {
+        catalog.createTable(identifier(), schema.build(), false);
+        InternalRow[] rows = new InternalRow[4];
+        for (int i = 0; i < 4; i++) {
+            rows[i] = GenericRow.of(i, vector(1));
+        }
+        write(getTableDefault(), rows);
+        catalog.alterTable(
+                identifier(),
+                Collections.singletonList(
+                        SchemaChange.addColumn(
+                                "embedding_v2", DataTypes.VECTOR(2, DataTypes.FLOAT()))),
+                false);
+    }
+
+    /** One commit backfills embedding_v2 for rows [2, 3] and rewrites embedding for [0, 3]. */
+    private void backfillEmbeddingV2AndRewriteEmbedding() throws Exception {
+        List<CommitMessage> messages =
+                new ArrayList<>(
+                        writeVectors(
+                                2, Collections.singletonList("embedding_v2"), vectorRows(2, 200)));
+        messages.addAll(
+                writeVectors(0, Collections.singletonList("embedding"), vectorRows(4, 300)));
+        commitVectors(messages);
     }
 
     private ReadBuilder rowIdsBetween(long fromSnapshot, long toSnapshot) throws Exception {

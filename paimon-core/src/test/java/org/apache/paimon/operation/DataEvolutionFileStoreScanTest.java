@@ -37,6 +37,7 @@ import org.apache.paimon.reader.DataEvolutionRow;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.SimpleStats;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
@@ -52,7 +53,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -406,125 +406,62 @@ public class DataEvolutionFileStoreScanTest {
     public void testReadTypePruningKeepsVectorOnlyGroupWithoutReadField(
             boolean deletionVectorsEnabled) {
         // A group of only vector-store files, none holding v. With no normal file to stand for
-        // the rows, pruning keeps the whole group.
-        Schema schema = createSchema("v", "e1", "e2");
-        TableSchema tableSchema = TableSchema.create(0L, schema);
-        schemas.put(0L, tableSchema);
+        // the rows, a delta scan keeps the whole group; its splits carry no deletion files.
+        schemas.put(0L, TableSchema.create(0L, createSchema("v", "e1", "e2")));
+        List<ManifestEntry> group =
+                Arrays.asList(
+                        singleColumnEntry("data-e1-0.vector.avro", "e1", 5L, 0L, 4L),
+                        singleColumnEntry("data-e2-2.vector.avro", "e2", 6L, 2L, 2L));
 
-        ManifestEntry e1 =
-                createManifestEntryWithDifferentColsAndFileName(
-                        "data-e1-0.vector.avro",
-                        0L,
-                        new String[] {"e1"},
-                        new String[] {"e1"},
-                        null,
-                        5L,
-                        0L,
-                        4L);
-        ManifestEntry e2 =
-                createManifestEntryWithDifferentColsAndFileName(
-                        "data-e2-2.vector.avro",
-                        0L,
-                        new String[] {"e2"},
-                        new String[] {"e2"},
-                        null,
-                        6L,
-                        2L,
-                        2L);
-        RowType readType = DataTypes.ROW(DataTypes.FIELD(0, "v", DataTypes.INT()));
-        List<ManifestEntry> group = Arrays.asList(e1, e2);
-        Function<ManifestEntry, Set<Integer>> fieldIds =
-                entry -> fileFieldIds(schemas.get(entry.file().schemaId()), entry.file());
-
-        assertThat(
-                        DataEvolutionFileStoreScan.pruneByReadType(
-                                group,
-                                readType,
-                                Collections.emptySet(),
-                                deletionVectorsEnabled,
-                                true,
-                                fieldIds))
+        assertThat(prune(group, "v", deletionVectorsEnabled, true))
                 .extracting(e -> e.file().fileName())
                 .containsExactlyInAnyOrder("data-e1-0.vector.avro", "data-e2-2.vector.avro");
+    }
 
-        // With deletion vectors, splits of other scans carry deletion files, which are looked up
-        // by the anchor. Without them, other scans prune like a delta scan.
-        if (deletionVectorsEnabled) {
-            assertThatThrownBy(
-                            () ->
-                                    DataEvolutionFileStoreScan.pruneByReadType(
-                                            group,
-                                            readType,
-                                            Collections.emptySet(),
-                                            true,
-                                            false,
-                                            fieldIds))
-                    .hasMessageContaining("must contain a normal");
-        } else {
-            assertThat(
-                            DataEvolutionFileStoreScan.pruneByReadType(
-                                    group,
-                                    readType,
-                                    Collections.emptySet(),
-                                    false,
-                                    false,
-                                    fieldIds))
-                    .extracting(e -> e.file().fileName())
-                    .containsExactlyInAnyOrder("data-e1-0.vector.avro", "data-e2-2.vector.avro");
-        }
+    @Test
+    public void testReadTypePruningOfVectorOnlyGroupOutsideDeltaScan() {
+        // Splits of other scans carry deletion files, which are looked up by the anchor, so with
+        // deletion vectors a group without a normal file is rejected. Without them, other scans
+        // prune like a delta scan.
+        schemas.put(0L, TableSchema.create(0L, createSchema("v", "e1", "e2")));
+        List<ManifestEntry> group =
+                Arrays.asList(
+                        singleColumnEntry("data-e1-0.vector.avro", "e1", 5L, 0L, 4L),
+                        singleColumnEntry("data-e2-2.vector.avro", "e2", 6L, 2L, 2L));
+
+        assertThatThrownBy(() -> prune(group, "v", true, false))
+                .hasMessageContaining("must contain a normal");
+        assertThat(prune(group, "v", false, false))
+                .extracting(e -> e.file().fileName())
+                .containsExactlyInAnyOrder("data-e1-0.vector.avro", "data-e2-2.vector.avro");
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     public void testReadTypePruningKeepsRowIdCoverageOfVectorOnlyGroup(
             boolean deletionVectorsEnabled) {
-        // Deltas of only vector-store files. Pruning may drop files only while the kept ones still
-        // cover the group's row ids. Here e1 rolled into [0, 1] and [2, 3], and e2 covers [1, 2].
-        Schema schema = createSchema("v", "e1", "e2");
-        TableSchema tableSchema = TableSchema.create(0L, schema);
-        schemas.put(0L, tableSchema);
-
-        ManifestEntry e1Head = vectorEntry("data-e1-0.vector.avro", "e1", 5L, 0L, 2L);
-        ManifestEntry e1Tail = vectorEntry("data-e1-2.vector.avro", "e1", 5L, 2L, 2L);
-        ManifestEntry e2 = vectorEntry("data-e2-1.vector.avro", "e2", 6L, 1L, 2L);
+        // Deltas of only vector-store files, pruned the same way with or without deletion
+        // vectors. Pruning may drop files only while the kept ones still cover the group's row
+        // ids. Here e1 rolled into [0, 1] and [2, 3], and e2 covers [1, 2].
+        schemas.put(0L, TableSchema.create(0L, createSchema("v", "e1", "e2")));
+        ManifestEntry e1Head = singleColumnEntry("data-e1-0.vector.avro", "e1", 5L, 0L, 2L);
+        ManifestEntry e1Tail = singleColumnEntry("data-e1-2.vector.avro", "e1", 5L, 2L, 2L);
+        ManifestEntry e2 = singleColumnEntry("data-e2-1.vector.avro", "e2", 6L, 1L, 2L);
         List<ManifestEntry> group = Arrays.asList(e1Head, e1Tail, e2);
-        Function<ManifestEntry, Set<Integer>> fieldIds =
-                entry -> fileFieldIds(schemas.get(entry.file().schemaId()), entry.file());
 
-        assertThat(
-                        DataEvolutionFileStoreScan.pruneByReadType(
-                                group,
-                                DataTypes.ROW(DataTypes.FIELD(2, "e2", DataTypes.INT())),
-                                Collections.emptySet(),
-                                deletionVectorsEnabled,
-                                true,
-                                fieldIds))
+        assertThat(prune(group, "e2", deletionVectorsEnabled, true))
                 .extracting(e -> e.file().fileName())
                 .containsExactlyInAnyOrder(
                         "data-e1-0.vector.avro", "data-e1-2.vector.avro", "data-e2-1.vector.avro");
         // The two adjacent e1 files cover the group on their own.
-        assertThat(
-                        DataEvolutionFileStoreScan.pruneByReadType(
-                                group,
-                                DataTypes.ROW(DataTypes.FIELD(1, "e1", DataTypes.STRING())),
-                                Collections.emptySet(),
-                                deletionVectorsEnabled,
-                                true,
-                                fieldIds))
+        assertThat(prune(group, "e1", deletionVectorsEnabled, true))
                 .extracting(e -> e.file().fileName())
                 .containsExactlyInAnyOrder("data-e1-0.vector.avro", "data-e1-2.vector.avro");
 
         // e1 backfilled for [0, 1] and [3, 3] leaves row 2 uncovered, so the group is kept whole.
-        ManifestEntry e1Last = vectorEntry("data-e1-3.vector.avro", "e1", 5L, 3L, 1L);
-        ManifestEntry e2Full = vectorEntry("data-e2-0.vector.avro", "e2", 6L, 0L, 4L);
-        assertThat(
-                        DataEvolutionFileStoreScan.pruneByReadType(
-                                Arrays.asList(e1Head, e1Last, e2Full),
-                                DataTypes.ROW(DataTypes.FIELD(1, "e1", DataTypes.STRING())),
-                                Collections.emptySet(),
-                                deletionVectorsEnabled,
-                                true,
-                                fieldIds))
+        ManifestEntry e1Last = singleColumnEntry("data-e1-3.vector.avro", "e1", 5L, 3L, 1L);
+        ManifestEntry e2Full = singleColumnEntry("data-e2-0.vector.avro", "e2", 6L, 0L, 4L);
+        assertThat(prune(Arrays.asList(e1Head, e1Last, e2Full), "e1", deletionVectorsEnabled, true))
                 .extracting(e -> e.file().fileName())
                 .containsExactlyInAnyOrder(
                         "data-e1-0.vector.avro", "data-e1-3.vector.avro", "data-e2-0.vector.avro");
@@ -534,47 +471,37 @@ public class DataEvolutionFileStoreScanTest {
     public void testReadTypePruningKeepsRowIdCoverageOfBlobOnlyGroup() {
         // A delta of only blob files: b1 backfilled for [0, 3], b2 for [2, 3]. Keeping only b2
         // would drop rows 0 and 1, so the whole group is kept.
-        Schema schema = createSchema("v", "b1", "b2");
-        TableSchema tableSchema = TableSchema.create(0L, schema);
-        schemas.put(0L, tableSchema);
+        schemas.put(0L, TableSchema.create(0L, createSchema("v", "b1", "b2")));
+        List<ManifestEntry> group =
+                Arrays.asList(
+                        singleColumnEntry("data-b1-0.blob", "b1", 5L, 0L, 4L),
+                        singleColumnEntry("data-b2-2.blob", "b2", 6L, 2L, 2L));
 
-        ManifestEntry b1 =
-                createManifestEntryWithDifferentColsAndFileName(
-                        "data-b1-0.blob",
-                        0L,
-                        new String[] {"b1"},
-                        new String[] {"b1"},
-                        null,
-                        5L,
-                        0L,
-                        4L);
-        ManifestEntry b2 =
-                createManifestEntryWithDifferentColsAndFileName(
-                        "data-b2-2.blob",
-                        0L,
-                        new String[] {"b2"},
-                        new String[] {"b2"},
-                        null,
-                        6L,
-                        2L,
-                        2L);
-
-        assertThat(
-                        DataEvolutionFileStoreScan.pruneByReadType(
-                                Arrays.asList(b1, b2),
-                                DataTypes.ROW(DataTypes.FIELD(2, "b2", DataTypes.INT())),
-                                Collections.emptySet(),
-                                false,
-                                true,
-                                entry ->
-                                        fileFieldIds(
-                                                schemas.get(entry.file().schemaId()),
-                                                entry.file())))
+        assertThat(prune(group, "b2", false, true))
                 .extracting(e -> e.file().fileName())
                 .containsExactlyInAnyOrder("data-b1-0.blob", "data-b2-2.blob");
     }
 
-    private ManifestEntry vectorEntry(
+    /**
+     * Prunes {@code group} for a read of the schema-0 column {@code readColumn}, with no filter.
+     */
+    private List<ManifestEntry> prune(
+            List<ManifestEntry> group,
+            String readColumn,
+            boolean deletionVectorsEnabled,
+            boolean deltaScan) {
+        TableSchema tableSchema = schemas.get(0L);
+        DataField field = tableSchema.logicalRowType().getField(readColumn);
+        return DataEvolutionFileStoreScan.pruneByReadType(
+                group,
+                DataTypes.ROW(field),
+                Collections.emptySet(),
+                deletionVectorsEnabled,
+                deltaScan,
+                entry -> fileFieldIds(schemas.get(entry.file().schemaId()), entry.file()));
+    }
+
+    private ManifestEntry singleColumnEntry(
             String fileName, String column, long maxSequence, long firstRowId, long rowCount) {
         return createManifestEntryWithDifferentColsAndFileName(
                 fileName,

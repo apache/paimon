@@ -349,13 +349,17 @@ case class MergeIntoPaimonDataEvolutionTable(
       firstRowIds.map(ends)
     }
 
-    val firstRowIdToBlobFirstRowIds: Map[Long, List[Long]] = {
+    val firstRowIdToDedicatedFirstRowIds: Map[Long, List[Long]] = {
       val map = new mutable.HashMap[Long, List[Long]]()
       val files = tableSplits
         .flatMap(_.dataFiles().asScala)
         // Blob and vector-store files roll on their own size or are backfilled for part of a
         // range, so they may start at row ids that are not the first row id of any normal file.
-        .filter(file => isBlobFile(file.fileName()) || isVectorStoreFile(file.fileName()))
+        .filter {
+          file =>
+            file.firstRowId() != null &&
+            (isBlobFile(file.fileName()) || isVectorStoreFile(file.fileName()))
+        }
         .sortBy(f => f.firstRowId())
 
       for (file <- files) {
@@ -390,7 +394,7 @@ case class MergeIntoPaimonDataEvolutionTable(
         tableSplits,
         firstRowIds,
         rowIdRangeEnds,
-        firstRowIdToBlobFirstRowIds,
+        firstRowIdToDedicatedFirstRowIds,
         persistSourceDss)
       lazy val touchedFileTargetRelation =
         createNewScanPlan(matchedOrInsertDataSplits, targetRelation)
@@ -613,7 +617,7 @@ case class MergeIntoPaimonDataEvolutionTable(
       tableSplits: Seq[DataSplit],
       firstRowIds: immutable.IndexedSeq[Long],
       rowIdRangeEnds: immutable.IndexedSeq[Long],
-      firstRowIdToBlobFirstRowIds: Map[Long, List[Long]],
+      firstRowIdToDedicatedFirstRowIds: Map[Long, List[Long]],
       persistSourceDss: Option[Dataset[Row]]): Seq[DataSplit] = {
     // Self-Merge shortcut:
     // Snapshot-level merge filters have already removed unrelated splits. MergeRows preserves
@@ -639,7 +643,7 @@ case class MergeIntoPaimonDataEvolutionTable(
           sparkSession,
           firstRowIds,
           rowIdRangeEnds,
-          firstRowIdToBlobFirstRowIds,
+          firstRowIdToDedicatedFirstRowIds,
           sourceRowIdAttr.name).toSet
 
       case None =>
@@ -650,7 +654,7 @@ case class MergeIntoPaimonDataEvolutionTable(
           sparkSession,
           firstRowIds,
           rowIdRangeEnds,
-          firstRowIdToBlobFirstRowIds,
+          firstRowIdToDedicatedFirstRowIds,
           "_left." + ROW_ID_NAME
         ).toSet
     }
@@ -1371,7 +1375,7 @@ case class MergeIntoPaimonDataEvolutionTable(
       sparkSession: SparkSession,
       firstRowIds: immutable.IndexedSeq[Long],
       rowIdRangeEnds: immutable.IndexedSeq[Long],
-      firstRowIdToBlobFirstRowIds: Map[Long, List[Long]],
+      firstRowIdToDedicatedFirstRowIds: Map[Long, List[Long]],
       identifier: String): Array[Long] = {
     import sparkSession.implicits._
     // The column may come straight from the source table, so it can hold row ids that no longer
@@ -1384,10 +1388,10 @@ case class MergeIntoPaimonDataEvolutionTable(
       .filter(col(FIRST_ROW_ID_NAME).isNotNull)
       .distinct()
       .as[Long]
+      .collect()
       // Keep the range start too, so the range's normal files stay in the touched splits when
       // all its blob or vector-store files start at later row ids.
-      .flatMap(f => f :: firstRowIdToBlobFirstRowIds.getOrElse(f, Nil))
-      .collect()
+      .flatMap(f => f +: firstRowIdToDedicatedFirstRowIds.getOrElse(f, Nil))
   }
 
   private def extractFields(expression: Expression): Seq[AttributeReference] = {

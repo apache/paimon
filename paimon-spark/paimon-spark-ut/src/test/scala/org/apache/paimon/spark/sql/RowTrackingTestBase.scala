@@ -1198,7 +1198,6 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
             .toSet == Set((false, 0L, 4L), (true, 2L, 2L)),
           files)
 
-        // BIGINT keeps `t._ROW_ID = s.id` free of a cast, so MERGE takes the row-id shortcut.
         sql("CREATE TABLE s (id BIGINT, x INT, embedding ARRAY<FLOAT>)")
         sql("INSERT INTO s VALUES (0, 7, array(CAST(-1 AS FLOAT), CAST(-1 AS FLOAT)))")
         sql(s"""

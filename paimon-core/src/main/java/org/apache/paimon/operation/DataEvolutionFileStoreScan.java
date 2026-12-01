@@ -66,6 +66,7 @@ import static org.apache.paimon.utils.DataEvolutionUtils.fileFieldIds;
 import static org.apache.paimon.utils.DataEvolutionUtils.retrieveAnchorFile;
 import static org.apache.paimon.utils.InternalRowUtils.compare;
 import static org.apache.paimon.utils.InternalRowUtils.get;
+import static org.apache.paimon.utils.Preconditions.checkState;
 
 /** {@link FileStoreScan} for data-evolution enabled table. */
 public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
@@ -231,10 +232,10 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
      * filter columns cover all of its row ids.
      *
      * <p>If Deletion-Vector is enabled, we always keep the oldest normal file for each group as the
-     * anchor file to lookup corresponding Deletion Files. A delta scan attaches no deletion files,
-     * so there a group without a normal file needs no anchor; for other scans, finding the anchor
-     * throws on such a group. Without deletion vectors, the anchor is still kept when the kept
-     * files are all blob/vector-store files, which may cover only part of the group's row-id range.
+     * anchor file to lookup corresponding Deletion Files. A group without a normal file is then
+     * rejected, except in a delta or changelog scan, whose splits attach no deletion files. Without
+     * deletion vectors, the anchor is still kept when the kept files are all blob/vector-store
+     * files, which may cover only part of the group's row-id range.
      */
     private List<ManifestEntry> pruneByReadType(List<ManifestEntry> group) {
         if (readType == null || group.size() <= 1) {
@@ -270,8 +271,11 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
             boolean deltaScan,
             Function<ManifestEntry, Set<Integer>> fileFieldIds) {
         boolean hasNormalFile = !group.stream().allMatch(e -> isDedicatedFile(e.file()));
+        checkState(
+                hasNormalFile || !deletionVectorsEnabled || deltaScan,
+                "A data-evolution row range group must contain a normal (non-blob, non-vector-store) anchor file.");
         ManifestEntry anchor =
-                deletionVectorsEnabled && (hasNormalFile || !deltaScan)
+                deletionVectorsEnabled && hasNormalFile
                         ? retrieveAnchorFile(group, ManifestEntry::file)
                         : null;
         Set<Integer> readFieldIds = new HashSet<>();
