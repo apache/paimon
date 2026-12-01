@@ -244,6 +244,20 @@ def _prepare_metadata_tables(connection, frames_table, metadata):
     return tables
 
 
+def _metadata_write_tables(tables):
+    # Resolve each companion's own location, including on existing REST tables.
+    # OSS may resolve to Jindo, which cannot create data directories or write
+    # commit manifests through the native backend.
+    return {
+        name: table.copy({
+            "write.native.enabled": "false",
+            "commit.native.enabled": "false",
+        })
+        if str(table.table_path).startswith("oss://") else table
+        for name, table in tables.items()
+    }
+
+
 def _commit_metadata(
         connection,
         tables,
