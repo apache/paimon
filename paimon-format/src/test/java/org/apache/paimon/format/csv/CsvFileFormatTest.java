@@ -74,7 +74,7 @@ public class CsvFileFormatTest extends FormatReadWriteTest {
     }
 
     @Test
-    public void testCsvParsingWithEmptyFields() throws IOException {
+    public void testCsvParsingWithEmptyFields() {
 
         // First row: ,25,"Software Engineer" (empty first field)
         String csvLine = ",25,\"Software Engineer\"";
@@ -102,7 +102,7 @@ public class CsvFileFormatTest extends FormatReadWriteTest {
     }
 
     @Test
-    public void testJsonArrayQuotePreservation() throws Exception {
+    public void testJsonArrayQuotePreservation() {
         // Test that JSON arrays preserve quotes
         String csvLine = "name,\"[1,2,3]\",age";
         String[] fields = parse(csvLine);
@@ -114,7 +114,7 @@ public class CsvFileFormatTest extends FormatReadWriteTest {
     }
 
     @Test
-    public void testJsonObjectQuotePreservation() throws Exception {
+    public void testJsonObjectQuotePreservation() {
         // Test that JSON objects preserve quotes
         String csvLine = "id,{\"key\":\"value\"},status";
         String[] fields = parse(csvLine);
@@ -126,7 +126,7 @@ public class CsvFileFormatTest extends FormatReadWriteTest {
     }
 
     @Test
-    public void testComplexJsonArrayQuotePreservation() throws Exception {
+    public void testComplexJsonArrayQuotePreservation() {
         // Test complex JSON array with nested objects
         String csvLine =
                 "field1,\"[{\"\"name\"\":\"\"John\"\"},{\"\"name\"\":\"\"Jane\"\"}]\",field3";
@@ -139,7 +139,7 @@ public class CsvFileFormatTest extends FormatReadWriteTest {
     }
 
     @Test
-    public void testRegularQuotedFieldsRemoveQuotes() throws Exception {
+    public void testRegularQuotedFieldsRemoveQuotes() {
         // Test that regular quoted fields (not JSON) still remove quotes
         String csvLine = "\"John,Doe\",\"25\",\"Engineer\"";
         String[] fields = parse(csvLine);
@@ -151,7 +151,7 @@ public class CsvFileFormatTest extends FormatReadWriteTest {
     }
 
     @Test
-    public void testJsonWithWhitespace() throws Exception {
+    public void testJsonWithWhitespace() {
         // Test JSON with leading whitespace after quote
         String csvLine = "field1,\" [1,2,3]\",field3";
         String[] fields = parse(csvLine);
