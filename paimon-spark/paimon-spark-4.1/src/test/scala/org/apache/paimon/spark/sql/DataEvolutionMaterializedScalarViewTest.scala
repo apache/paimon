@@ -26,10 +26,13 @@ import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.utils.{ExceptionUtils, Range}
 
 import org.apache.spark.SparkConf
+import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted}
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.paimon.Utils
 
 import java.math.{BigDecimal => JBigDecimal}
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicLong
 
 import scala.collection.JavaConverters._
 
@@ -484,6 +487,42 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
     }
   }
 
+  test("read unchanged rows once when computed extrema cannot prune by equality") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("""INSERT INTO events
+            |SELECT CAST(id AS INT), CAST(id AS INT), true, 1, 0 FROM range(0, 512, 1, 1)
+            |""".stripMargin)
+      sql("""INSERT INTO events
+            |SELECT CAST(id AS INT), CAST(id AS INT), true, 1, 0 FROM range(512, 1024, 1, 1)
+            |""".stripMargin)
+      val query = "SELECT MIN(v % 1100) AS low, MAX(v % 1100) AS high FROM events"
+      val initial = createAndCheck(query)
+      sql("DELETE FROM events WHERE id IN (0, 1023)")
+
+      val records = new AtomicLong()
+      val listener = new SparkListener {
+        override def onStageCompleted(event: SparkListenerStageCompleted): Unit =
+          event.stageInfo.accumulables.valuesIterator
+            .filter(_.name.contains("internal.metrics.input.recordsRead"))
+            .flatMap(_.value)
+            .foreach(value => records.addAndGet(value.asInstanceOf[Long]))
+      }
+      Utils.waitUntilEventEmpty(spark)
+      spark.sparkContext.addSparkListener(listener)
+      try {
+        sql("REFRESH MATERIALIZED VIEW scalar_mv")
+        Utils.waitUntilEventEmpty(spark)
+      } finally {
+        spark.sparkContext.removeSparkListener(listener)
+      }
+      // Allow the two changed ranges to be read in addition to the one replacement scan.
+      assert(records.get() > 0 && records.get() <= 1032L)
+      checkResult(query)
+      assert(checkProgress().id() == initial.id() + 1L)
+    }
+  }
+
   test("replay exact bigint and decimal extrema with date and boolean results") {
     withTable("events", "scalar_mv") {
       sql(
@@ -534,10 +573,113 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
     }
   }
 
-  test("reject scalar DISTINCT and unsupported aggregate functions") {
+  test("incrementally count distinct tuples with FILTER and DV duplicate removal") {
     withTable("events", "scalar_mv") {
       createEvents()
-      Seq("COUNT(DISTINCT v)", "SUM(DISTINCT v)", "FIRST(v)").foreach {
+      sql("""INSERT INTO events
+            |SELECT CAST(id AS INT), CASE WHEN id < 3 THEN 2 ELSE 3 END, true, 1, 0
+            |FROM range(1, 4, 1, 1)""".stripMargin)
+      sql("INSERT INTO events VALUES (4, 2, true, NULL, 0), (5, 9, false, 1, 0)")
+      sql("INSERT INTO events VALUES (6, 100, true, 100, 0)")
+      val query =
+        """SELECT COUNT(DISTINCT v, marker) FILTER (WHERE enabled) AS pairs,
+          |COUNT(DISTINCT v) FILTER (WHERE enabled) AS values_seen
+          |FROM events HAVING COUNT(*) > 0""".stripMargin
+      val initial = createAndCheck(query)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(3L, 3L))
+      val source = table("events")
+      val unrelated = fileAtRowId(source, 5L)
+      val index = source.snapshotManager().latestSnapshot().indexManifest()
+
+      sql("DELETE FROM events WHERE id = 1")
+      assert(table("events").snapshotManager().latestSnapshot().indexManifest() != index)
+      withUnavailableFile(source, unrelated) {
+        sql("REFRESH MATERIALIZED VIEW scalar_mv")
+      }
+      checkResult(query)
+      val duplicate = checkProgress()
+      assert(duplicate.id() == initial.id() + 1L)
+      assert(duplicate.nextRowId() == initial.nextRowId())
+
+      sql("DELETE FROM events WHERE id = 2")
+      withUnavailableFile(source, unrelated) {
+        sql("REFRESH MATERIALIZED VIEW scalar_mv")
+      }
+      checkResult(query)
+      val removed = checkProgress()
+      assert(removed.id() == duplicate.id() + 1L)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(2L, 3L))
+
+      sql("UPDATE events SET marker = 10 WHERE id = 4")
+      val added = refreshAndCheck(query, removed)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(3L, 3L))
+      assert(added.refreshState().scalarAggregates().asScala.forall(_.count() > 0L))
+    }
+  }
+
+  test("refresh distinct scalar counts with a distributed key set") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("""INSERT INTO events
+            |SELECT CAST(id AS INT), CAST(id AS INT), true, 1, 0 FROM range(1, 193, 1, 1)
+            |""".stripMargin)
+      val query = "SELECT COUNT(DISTINCT v) AS n, MIN(v) AS low, SUM(id) AS total FROM events"
+      val initial = createAndCheck(query)
+      sql("""INSERT INTO events
+            |SELECT CAST(id + 1000 AS INT), CAST(id AS INT), true, 1, 0
+            |FROM range(1, 257, 1, 1)""".stripMargin)
+      val appended = refreshAndCheck(query, initial)
+      checkAnswer(sql("SELECT n, low FROM scalar_mv"), Row(256L, 1))
+      assert(appended.refreshState().scalarAggregates().size() == 3)
+
+      sql("DELETE FROM events WHERE id > 1000")
+      refreshAndCheck(query, appended)
+      checkAnswer(sql("SELECT n, low FROM scalar_mv"), Row(192L, 1))
+    }
+  }
+
+  test("count floating point keys using Spark equality in a distributed probe") {
+    withTable("events", "scalar_mv") {
+      createEvents("DOUBLE")
+      sql("INSERT INTO events VALUES (1, -0.0D, true, 1, 0), (2, double('NaN'), true, 1, 0)")
+      val query = "SELECT COUNT(DISTINCT v) AS n FROM events"
+      val initial = createAndCheck(query)
+      sql("INSERT INTO events VALUES (3, 0.0D, true, 1, 0), (4, double('NaN'), true, 1, 0)")
+      val same = refreshAndCheck(query, initial)
+      assert(same.nextRowId() == initial.nextRowId())
+      assert(same.refreshState().scalarAggregates().get(0).count() == 2L)
+
+      sql("DELETE FROM events WHERE id = 1 OR id = 4")
+      val duplicates = refreshAndCheck(query, same)
+      assert(duplicates.nextRowId() == same.nextRowId())
+      sql("DELETE FROM events WHERE id = 2")
+      refreshAndCheck(query, duplicates)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(1L))
+    }
+  }
+
+  test("preserve native Spark errors for computed DISTINCT inputs under FILTER") {
+    withTable("events", "scalar_mv") {
+      createEvents("STRING")
+      sql("INSERT INTO events VALUES (1, '10', true, 1, 0)")
+      val query =
+        "SELECT COUNT(DISTINCT CAST(v AS INT)) FILTER (WHERE enabled) AS n FROM events"
+      val initial = createAndCheck(query)
+      assert(initial.refreshState().scalarAggregates().isEmpty)
+
+      sql("INSERT INTO events VALUES (2, 'invalid', false, 1, 0)")
+      val native = intercept[Exception](sql(query).collect())
+      val refresh = intercept[Exception](sql("REFRESH MATERIALIZED VIEW scalar_mv"))
+      assert(native.getMessage.contains("CAST_INVALID_INPUT"))
+      assert(refresh.getMessage.contains("CAST_INVALID_INPUT"))
+      assert(table("scalar_mv").snapshotManager().latestSnapshot().id() == initial.id())
+    }
+  }
+
+  test("reject unsupported scalar aggregate functions and DISTINCT qualifiers") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      Seq("SUM(DISTINCT v)", "MIN(DISTINCT v)", "FIRST(v)").foreach {
         aggregate =>
           val failure = intercept[IllegalArgumentException] {
             sql(s"CREATE MATERIALIZED VIEW scalar_mv AS SELECT $aggregate FROM events")

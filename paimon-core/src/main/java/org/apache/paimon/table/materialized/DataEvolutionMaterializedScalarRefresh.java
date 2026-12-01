@@ -36,6 +36,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.checkCurrentSchema;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.newCommit;
@@ -113,7 +114,8 @@ public final class DataEvolutionMaterializedScalarRefresh {
                                     aggregates,
                                     version.before(),
                                     version.after(),
-                                    ranges.get())
+                                    ranges.get(),
+                                    () -> version.unchangedRanges(ranges.get()))
                             .orElse(null);
         } catch (Exception e) {
             if (findThrowable(e, FileNotFoundException.class).isPresent()) {
@@ -129,13 +131,14 @@ public final class DataEvolutionMaterializedScalarRefresh {
         /** Evaluates the complete result. A null input denotes an empty source. */
         Result bootstrap(FileStoreTable target, @Nullable FileStoreTable input) throws Exception;
 
-        /** Advances the saved state using affected rows only, or requests a rebuild. */
+        /** Advances the saved state using the pinned snapshots, or requests a rebuild. */
         Optional<Result> advance(
                 FileStoreTable target,
                 List<ScalarAggregateState> aggregates,
                 @Nullable FileStoreTable before,
                 @Nullable FileStoreTable after,
-                List<Range> ranges)
+                List<Range> changes,
+                Supplier<List<Range>> unchanged)
                 throws Exception;
     }
 

@@ -27,19 +27,19 @@ import org.apache.paimon.spark.catalog.SupportView
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.data.SparkInternalRow
 import org.apache.paimon.table.FileStoreTable
-import org.apache.paimon.table.materialized.{DataEvolutionMaterializedGroupRefresh, DataEvolutionMaterializedJoinRefresh, DataEvolutionMaterializedScalarRefresh, DataEvolutionMaterializedTableRefresh}
+import org.apache.paimon.table.materialized.{DataEvolutionMaterializedDistinctRefresh, DataEvolutionMaterializedGroupRefresh, DataEvolutionMaterializedJoinRefresh, DataEvolutionMaterializedScalarRefresh, DataEvolutionMaterializedTableRefresh}
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.{Projection, SOURCE_ROW_ID}
 import org.apache.paimon.types.{DataType, DataTypeChecks, DataTypeRoot, RowType}
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, FunctionRegistry, Resolver, TableAlreadyExistsException, UnresolvedFunction, UnresolvedHaving, UnresolvedRelation}
-import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BinaryComparison, EqualTo, Expression, In, IsNotNull, IsNull, Literal, NamedExpression, Not, Or, Predicate, SubqueryExpression, Unevaluable, UnsafeProjection, UserDefinedExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, AttributeReference, BinaryComparison, EqualTo, Expression, In, IsNotNull, IsNull, Literal, NamedExpression, Not, Or, Predicate, SubqueryExpression, Unevaluable, UnsafeProjection, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, Average, Count, Max, Min, Sum}
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.planning.{OperationHelper, PhysicalOperation}
 import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Project, SubqueryAlias}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Filter, Join, LogicalPlan, Project, SubqueryAlias}
 import org.apache.spark.sql.catalyst.trees.TreePattern
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
 import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, TableCatalog}
@@ -150,6 +150,9 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       (aggregate.copy(child = child), names)
     }
     val (parsed, sourceNames) = PaimonUtils.parseQueryCompat(session.sqlParser, definition) match {
+      case distinct @ Distinct(select: Project) =>
+        val (child, names) = qualifySource(select.child, catalog, namespace)
+        (distinct.copy(child = select.copy(child = child)), names)
       case select: Project =>
         val (child, name) = qualifySource(select.child, catalog, namespace)
         (select.copy(child = child), name)
@@ -177,6 +180,16 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     analyzed.foreach(plan => validateExpressions(plan.expressions))
     val plan = EliminateSubqueryAliases(ReplaceExpressions(analyzed))
     plan match {
+      case distinct @ Distinct(PhysicalOperation(projects, filters, relation: DataSourceV2Relation))
+          if sourceNames.size == 1 && matchesSource(
+            relation,
+            sourceNames.head,
+            session.conf.resolver) =>
+        relation.table match {
+          case SparkTable(table: FileStoreTable) =>
+            bindDistinct(spark, distinct, projects, filters, relation, table)
+          case _ => throw new IllegalArgumentException(SelectRequirement)
+        }
       case MaterializedAggregate(aggregate) if sourceNames.size == 1 =>
         bindAggregate(spark, plan, aggregate, sourceNames.head, session.conf.resolver)
       case PhysicalOperation(projects, filters, relation: DataSourceV2Relation)
@@ -295,12 +308,13 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
         require(
           aggregates.nonEmpty && aggregates.forall {
             expression =>
-              !expression.isDistinct && (expression.aggregateFunction match {
-                case _: Count | _: Sum | _: Average | _: Min | _: Max => true
+              expression.aggregateFunction match {
+                case _: Count => true
+                case _: Sum | _: Average | _: Min | _: Max => !expression.isDistinct
                 case _ => false
-              })
+              }
           },
-          "A scalar materialized view supports COUNT, SUM, AVG, MIN, and MAX without DISTINCT."
+          "A scalar materialized view supports COUNT, SUM, AVG, MIN, and MAX. Only COUNT may use DISTINCT."
         )
         BoundDefinition(
           output,
@@ -319,6 +333,34 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
           }
         )
     }
+  }
+
+  private def bindDistinct(
+      spark: SparkSession,
+      plan: Distinct,
+      projects: Seq[NamedExpression],
+      filters: Seq[Expression],
+      relation: DataSourceV2Relation,
+      source: FileStoreTable): BoundDefinition = {
+    val references = (projects ++ filters).flatMap(_.references.iterator.map(_.exprId)).toSet
+    val inputs = relation.output.filter(attribute => references.contains(attribute.exprId))
+    val columns = inputs.map(_.name).asJava
+    require(
+      inputs.size == references.size && source.rowType().getFieldNames.containsAll(columns),
+      "The materialized table definition can use only physical source columns."
+    )
+    requireBlobData(source, source.rowType().project(columns), "source")
+    val keys = projects.map {
+      case alias: Alias => alias.child
+      case expression => expression
+    }
+    val output = outputSchema(plan.output)
+    val scan = sourcePredicate(filters, relation, source)
+    val query = new SparkMaterializedDistinct(spark, plan, keys, relation, scan, output)
+    BoundDefinition(
+      output,
+      target =>
+        new DataEvolutionMaterializedDistinctRefresh(source, target, columns).refresh(query))
   }
 
   // Spark can aggregate in a different order after pruning. Bound intermediate sums so

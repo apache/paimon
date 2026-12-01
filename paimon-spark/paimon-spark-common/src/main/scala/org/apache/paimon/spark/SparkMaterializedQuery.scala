@@ -33,7 +33,7 @@ import org.apache.paimon.utils.{InternalRowUtils, Range}
 
 import org.apache.spark.sql.{DataFrame, PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression, InSet}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan}
 import org.apache.spark.sql.connector.expressions.filter.{Predicate => SparkPredicate}
 import org.apache.spark.sql.connector.read.ScanBuilder
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
@@ -76,29 +76,44 @@ final private[spark] class SparkMaterializedQuery(spark: SparkSession, output: S
   def delta(
       outputType: RowType,
       before: => DataFrame,
-      after: => DataFrame): Optional[JMap[BinaryRow, java.lang.Long]] = {
+      after: => DataFrame): Optional[JMap[BinaryRow, java.lang.Long]] =
+    collectDelta(
+      outputType,
+      encodeChanges(outputType, before, Some(-1L))
+        .union(encodeChanges(outputType, after, Some(1L))))
+
+  def signedDelta(
+      outputType: RowType,
+      changes: DataFrame): Optional[JMap[BinaryRow, java.lang.Long]] =
+    collectDelta(outputType, encodeChanges(outputType, changes, None))
+
+  private def encodeChanges(
+      outputType: RowType,
+      result: DataFrame,
+      change: Option[Long]): DataFrame = {
     import spark.implicits._
     val schema = output
-    def signedRows(result: DataFrame, change: Long): DataFrame = {
-      val rows = result.queryExecution.toRdd.mapPartitions {
-        partition =>
-          val serializer = new InternalRowSerializer(outputType)
-          val wrapper = new SparkInternalRowWrapper(schema, schema.length)
-          partition.map {
-            row =>
-              val binary = serializer.toBinaryRow(wrapper.replace(row))
-              val bytes = MemorySegmentUtils.copyToBytes(
-                binary.getSegments,
-                binary.getOffset,
-                binary.getSizeInBytes)
-              (bytes, change)
-          }
-      }
-      rows.toDF("projected_row", "change")
+    val rows = result.queryExecution.toRdd.mapPartitions {
+      partition =>
+        val serializer = new InternalRowSerializer(outputType)
+        val wrapper = new SparkInternalRowWrapper(schema, schema.length)
+        partition.map {
+          row =>
+            val binary = serializer.toBinaryRow(wrapper.replace(row))
+            val bytes = MemorySegmentUtils.copyToBytes(
+              binary.getSegments,
+              binary.getOffset,
+              binary.getSizeInBytes)
+            (bytes, change.getOrElse(row.getLong(schema.length)))
+        }
     }
+    rows.toDF("projected_row", "change")
+  }
 
-    val changes = signedRows(before, -1)
-      .union(signedRows(after, 1))
+  private def collectDelta(
+      outputType: RowType,
+      encoded: DataFrame): Optional[JMap[BinaryRow, java.lang.Long]] = {
+    val changes = encoded
       .groupBy("projected_row")
       .agg(sum("change").as("difference"))
       .where(col("difference") =!= 0L)
@@ -129,6 +144,20 @@ final private[spark] class SparkMaterializedQuery(spark: SparkSession, output: S
     } finally {
       changes.unpersist()
     }
+  }
+
+  def pin(
+      query: LogicalPlan,
+      relation: DataSourceV2Relation,
+      input: FileStoreTable,
+      predicates: Seq[Predicate],
+      ranges: Option[JList[Range]] = None): LogicalPlan = {
+    val pinned = if (input == null || ranges.exists(_.isEmpty)) {
+      LocalRelation(relation.output)
+    } else {
+      scan(relation, input, predicates, None, ranges)
+    }
+    query.transformUp { case source: DataSourceV2Relation if source == relation => pinned }
   }
 
   def scan(
