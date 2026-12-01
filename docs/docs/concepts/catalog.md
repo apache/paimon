@@ -134,8 +134,17 @@ longer than the 3072-byte limit of InnoDB, so creating the catalog fails with
   );
   ```
 
-  With this table, `catalog-key` must be at most 64 characters, and options whose key is longer
-  than 194 characters cannot be synced.
+  With this table, `catalog-key` must be at most 64 characters, and every table option key must fit
+  in 194 characters before the sync is enabled. A key that does not fit is not skipped: the
+  `ALTER` writes the option to the warehouse schema first and then fails on the mirror insert,
+  after deleting the existing mirror rows of that table, so `paimon_table_properties` is left
+  without rows for it. Remove the oversized option and the next `ALTER` fills the mirror again;
+  `repairTable` cannot rebuild it while the option is still there.
+
+Enabling the sync on a catalog that already has tables does not backfill their options: startup
+only creates or reuses `paimon_table_properties`, and a table's rows are written on its next
+property change. To fill them for an existing table, call `Catalog.repairTable`, or
+`Catalog.repairDatabase` to do it for every table of a database.
 
 ## Next Steps
 
