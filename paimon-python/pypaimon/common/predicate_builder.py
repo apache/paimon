@@ -78,6 +78,10 @@ class PredicateBuilder:
         """Create an is-not-null predicate."""
         return self._build_predicate('isNotNull', field)
 
+    def is_nan(self, field: str) -> Predicate:
+        """Match floating-point NaN values."""
+        return self._build_predicate('isNaN', field)
+
     def startswith(self, field: str, pattern_literal: Any) -> Predicate:
         """Create a starts-with predicate."""
         return self._build_predicate('startsWith', field, [pattern_literal])
@@ -119,6 +123,10 @@ class PredicateBuilder:
                 predicate.method = {'starts_with': 'startsWith', 'ends_with': 'endsWith'}.get(method, method)
                 predicate.literals = [literal]
         return predicate
+
+    def not_like(self, field: str, pattern_literal: Any) -> Predicate:
+        """Match non-null strings that do not match the SQL LIKE pattern."""
+        return self._build_predicate('notLike', field, [pattern_literal])
 
     @staticmethod
     def and_predicates(predicates: List[Predicate]) -> Optional[Predicate]:
