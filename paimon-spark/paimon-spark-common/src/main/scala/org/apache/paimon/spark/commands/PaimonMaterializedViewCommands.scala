@@ -44,6 +44,8 @@ case class RefreshPaimonMaterializedViewCommand(name: Seq[String]) extends LeafR
 
   override def run(sparkSession: SparkSession): Seq[Row] = {
     val (catalog, ident) = PaimonMaterializedViewCommands.resolve(sparkSession, name)
+    // Another catalog may have replaced the target since it was last loaded.
+    catalog.invalidateTable(ident)
     catalog.loadTable(ident) match {
       case view: SparkMaterializedViewTable =>
         SparkMaterializedView.refresh(sparkSession, catalog, ident, view)
