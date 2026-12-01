@@ -22,18 +22,29 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.format.FormatWriter;
 import org.apache.paimon.format.FormatWriterFactory;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.MultiPartUploadStore;
+import org.apache.paimon.fs.MultiPartUploadTwoPhaseOutputStream;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.TwoPhaseOutputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /** Test for {@link FormatTableSingleFileWriter}. */
 public class FormatTableSingleFileWriterTest {
@@ -128,6 +139,51 @@ public class FormatTableSingleFileWriterTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("cannot close")
                 .hasSuppressedException(new RuntimeException("cannot delete"));
+    }
+
+    @Test
+    public void testFinalMultipartUploadFailureAbortsStaging() throws IOException {
+        @SuppressWarnings("unchecked")
+        MultiPartUploadStore<String, String> store = mock(MultiPartUploadStore.class);
+        when(store.pathToObject(any())).thenReturn("data-0.orc");
+        when(store.startMultiPartUpload(anyString())).thenReturn("upload-1");
+        when(store.uploadPart(anyString(), anyString(), anyInt(), any(File.class), anyInt()))
+                .thenReturn("part-1")
+                .thenThrow(new IOException("last part failed"));
+        MultiPartUploadTwoPhaseOutputStream<String, String> stream =
+                new MultiPartUploadTwoPhaseOutputStream<String, String>(
+                        store, new org.apache.hadoop.fs.Path(path.toUri()), path) {
+                    @Override
+                    public int partSizeThreshold() {
+                        return 5;
+                    }
+
+                    @Override
+                    public Committer committer() {
+                        throw new AssertionError("Failed upload must not produce a committer");
+                    }
+                };
+        FileIO multipartIO =
+                new LocalFileIO() {
+                    @Override
+                    public TwoPhaseOutputStream newTwoPhaseOutputStream(
+                            Path path, boolean overwrite) {
+                        return stream;
+                    }
+                };
+        FormatTableSingleFileWriter writer =
+                new FormatTableSingleFileWriter(
+                        multipartIO,
+                        (out, compression) -> {
+                            out.write(new byte[6]);
+                            return new NoOpFormatWriter();
+                        },
+                        path,
+                        "zstd");
+        assertThatThrownBy(writer::close)
+                .isInstanceOf(IOException.class)
+                .hasRootCauseMessage("last part failed");
+        verify(store).abortMultipartUpload(eq("data-0.orc"), eq("upload-1"));
     }
 
     private FormatTableSingleFileWriter newWriter(FormatWriterFactory factory) {

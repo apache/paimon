@@ -61,13 +61,16 @@ abstract class AbstractPaimonSparkSqlExtensionsParser(val delegate: ParserInterf
     PaimonSqlExtensionsParser.HOURS,
     PaimonSqlExtensionsParser.IF,
     PaimonSqlExtensionsParser.LIKE,
+    PaimonSqlExtensionsParser.MATERIALIZED,
     PaimonSqlExtensionsParser.NOT,
     PaimonSqlExtensionsParser.OF,
     PaimonSqlExtensionsParser.OR,
     PaimonSqlExtensionsParser.TABLE,
+    PaimonSqlExtensionsParser.REFRESH,
     PaimonSqlExtensionsParser.REPLACE,
     PaimonSqlExtensionsParser.RETAIN,
     PaimonSqlExtensionsParser.VERSION,
+    PaimonSqlExtensionsParser.VIEW,
     PaimonSqlExtensionsParser.TAG,
     PaimonSqlExtensionsParser.TRUE,
     PaimonSqlExtensionsParser.FALSE,
@@ -89,6 +92,11 @@ abstract class AbstractPaimonSparkSqlExtensionsParser(val delegate: ParserInterf
 
   /** Parses a string to a LogicalPlan. */
   def parsePlan(sqlText: String): LogicalPlan = {
+    if (isMaterializedViewCommand(sqlText)) {
+      // Keep the definition intact so binding can reject session variable substitution.
+      return parse(sqlText)(parser => astBuilder.visit(parser.singleStatement()))
+        .asInstanceOf[LogicalPlan]
+    }
     val sqlTextAfterSubstitution = substitutor.substitute(sqlText)
     if (isPaimonCommand(sqlTextAfterSubstitution)) {
       parse(sqlTextAfterSubstitution)(parser => astBuilder.visit(parser.singleStatement()))
@@ -205,6 +213,20 @@ abstract class AbstractPaimonSparkSqlExtensionsParser(val delegate: ParserInterf
 
   private def isCopyInto(normalized: String): Boolean = {
     normalized.startsWith("copy into")
+  }
+
+  private def isMaterializedViewCommand(sqlText: String): Boolean = {
+    val start = skipWhitespaceAndComments(sqlText, 0)
+    val verb =
+      if (matchesWord(sqlText, start, "create")) "create"
+      else if (matchesWord(sqlText, start, "refresh")) "refresh"
+      else return false
+    val materialized = skipWhitespaceAndComments(sqlText, start + verb.length)
+    matchesWord(sqlText, materialized, "materialized") &&
+    matchesWord(
+      sqlText,
+      skipWhitespaceAndComments(sqlText, materialized + "materialized".length),
+      "view")
   }
 
   /**

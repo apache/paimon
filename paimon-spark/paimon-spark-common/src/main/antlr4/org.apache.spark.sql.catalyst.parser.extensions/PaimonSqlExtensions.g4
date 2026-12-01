@@ -86,11 +86,19 @@ statement
       overwriteClause?                                                                      #copyIntoLocation
     | CREATE TABLE (IF NOT EXISTS)? target=multipartIdentifier
         LIKE source=multipartIdentifier ( . )*?                                             #createTableLike
+    | CREATE MATERIALIZED VIEW (IF NOT EXISTS)? multipartIdentifier
+      AS query=materializedViewQuery                                                        #createMaterializedView
+    | REFRESH MATERIALIZED VIEW multipartIdentifier                                         #refreshMaterializedView
     | COPY INTO targetPath=STRING
       FROM query=parenBlock
       fileFormatClause
       overwriteClause?                                                                      #copyIntoLocationFromQuery
   ;
+
+// Capture the definition verbatim and let Spark parse the query.
+materializedViewQuery
+    : (~';')+
+    ;
 
 // A parenthesized block with balanced parentheses, used to capture an inline subquery verbatim,
 // e.g. the (SELECT ...) in `COPY INTO <location> FROM (SELECT ...)`. A recursive rule is required
@@ -218,6 +226,7 @@ quotedIdentifier
 nonReserved
     : ALTER | AS | CALL | CREATE | DAYS | DELETE | EXISTS | HOURS | IF | LIKE
     | NOT | OF | OR | TABLE | REPLACE | RETAIN | VERSION | TAG
+    | MATERIALIZED | REFRESH | VIEW
     | TRUE | FALSE
     | ARRAY | MAP
     | COPY | INTO | FROM | FILE_FORMAT | PATTERN | FORCE | ON_ERROR | ABORT_STATEMENT | CONTINUE | SKIP_FILE | OVERWRITE
@@ -236,10 +245,12 @@ EXISTS: 'EXISTS';
 HOURS: 'HOURS';
 IF : 'IF';
 LIKE: 'LIKE';
+MATERIALIZED: 'MATERIALIZED';
 MINUTES: 'MINUTES';
 NOT: 'NOT';
 OF: 'OF';
 OR: 'OR';
+REFRESH: 'REFRESH';
 RENAME: 'RENAME';
 REPLACE: 'REPLACE';
 RETAIN: 'RETAIN';
@@ -249,6 +260,7 @@ TAG: 'TAG';
 TAGS: 'TAGS';
 TO: 'TO';
 VERSION: 'VERSION';
+VIEW: 'VIEW';
 
 TRUE: 'TRUE';
 FALSE: 'FALSE';

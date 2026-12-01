@@ -25,8 +25,9 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from pypaimon.api.rest_api import RESTApi
+from pypaimon.api.api_response import SemanticViewDefinition
 from pypaimon.api.model import CreateModelRequest
+from pypaimon.api.rest_api import RESTApi
 from pypaimon.catalog.model import ModelField, ProviderModelDefinition
 from pypaimon.common.identifier import Identifier
 from pypaimon.function.function import FunctionImpl
@@ -63,6 +64,7 @@ _ARGUMENTS = {
             [ModelField("video", "BLOB", "video")],
         ),
     ),
+    SemanticViewDefinition: SemanticViewDefinition("ossie-yaml", "name: revenue"),
     str: "SELECT",
     bool: False,
     Identifier: Identifier.create("db", "t"),

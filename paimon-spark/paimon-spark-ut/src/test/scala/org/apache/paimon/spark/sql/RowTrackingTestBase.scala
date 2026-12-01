@@ -2339,6 +2339,7 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
           "CALL sys.create_global_index(table => 'test.t', index_column => 'name', " +
             "index_type => 'btree')")
         sql("INSERT INTO t VALUES (2, 'new', 20)")
+        checkAnswer(sql("SELECT id FROM t WHERE name >= 'new' AND _ROW_ID >= 0"), Row(1))
 
         sql("UPDATE t SET b = 21 WHERE name = 'new'")
 
