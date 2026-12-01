@@ -40,10 +40,13 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 /** Test for {@link LocalKvDb}. */
 public class LocalKvDbTest {
@@ -227,6 +230,39 @@ public class LocalKvDbTest {
 
             Assertions.assertEquals(
                     Arrays.asList("a=memtable-a", "e=level-zero-e", "f=memtable-f"), result);
+        }
+    }
+
+    @Test
+    public void testSynchronousRangeIteratorCanBeClosedOnAnotherThread() throws Exception {
+        ExecutorService consumer = Executors.newSingleThreadExecutor();
+        try (LocalKvDb db = createDb()) {
+            putString(db, "a", "value-a");
+            putString(db, "b", "value-b");
+            db.flush();
+
+            try (LocalKvDb.RangeIterator range = db.rangeIterator("a".getBytes(UTF_8), null)) {
+                Assertions.assertTrue(range.advanceNext());
+                Assertions.assertEquals("a", new String(range.getKey().copyBytes(), UTF_8));
+                Assertions.assertThrows(
+                        IllegalStateException.class, () -> putString(db, "c", "value-c"));
+
+                String nextValue =
+                        consumer.submit(
+                                        () -> {
+                                            try (LocalKvDb.RangeIterator handedOff = range) {
+                                                Assertions.assertTrue(handedOff.advanceNext());
+                                                return new String(
+                                                        handedOff.getValue().copyBytes(), UTF_8);
+                                            }
+                                        })
+                                .get(30, SECONDS);
+                Assertions.assertEquals("value-b", nextValue);
+                putString(db, "c", "value-c");
+                Assertions.assertEquals("value-c", getString(db, "c"));
+            }
+        } finally {
+            consumer.shutdownNow();
         }
     }
 
@@ -791,6 +827,19 @@ public class LocalKvDbTest {
         Assertions.assertThrows(IllegalStateException.class, () -> putString(db, "key", "value"));
         Assertions.assertThrows(IllegalStateException.class, () -> getString(db, "key"));
         Assertions.assertThrows(IllegalStateException.class, () -> deleteString(db, "key"));
+    }
+
+    @Test
+    public void testCloseWithoutFlushingDiscardsMemTable() throws IOException {
+        try (LocalKvDb db = createDb()) {
+            putString(db, "key", "value");
+            Assertions.assertTrue(db.getMemTableSize() > 0);
+
+            db.closeWithoutFlushing();
+
+            Assertions.assertEquals(0, db.getMemTableSize());
+            Assertions.assertEquals(0, db.getSstFileCount());
+        }
     }
 
     @Test

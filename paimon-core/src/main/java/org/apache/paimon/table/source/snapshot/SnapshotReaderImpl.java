@@ -394,7 +394,9 @@ public class SnapshotReaderImpl implements SnapshotReader {
                             Math.abs(file.hashCode() % numberOfParallelSubtasks)
                                     == indexOfThisSubtask);
         } else {
-            withBucketFilter(bucket -> bucket % numberOfParallelSubtasks == indexOfThisSubtask);
+            withBucketFilter(
+                    bucket ->
+                            Math.floorMod(bucket, numberOfParallelSubtasks) == indexOfThisSubtask);
         }
         return this;
     }

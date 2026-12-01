@@ -80,7 +80,8 @@ case class PaimonRecordReaderIterator(
   private var lastFilePath: Path = _
   // Initialize before readBatch() so the first batch's elapsed time is not reset to zero.
   private var readBatchTimeNs: Long = 0L
-  private var currentIterator: RecordReader.RecordIterator[PaimonInternalRow] = readBatch()
+  private var currentIterator: RecordReader.RecordIterator[PaimonInternalRow] =
+    PaimonUtils.withFailureCleanup(readBatch())(close())
   private var advanced = false
   private var currentResult: PaimonInternalRow = _
 
@@ -109,8 +110,11 @@ case class PaimonRecordReaderIterator(
         currentResult = null
       }
     } finally {
-      reader.close()
-      PaimonUtils.unsetInputFileName()
+      try {
+        reader.close()
+      } finally {
+        PaimonUtils.unsetInputFileName()
+      }
     }
   }
 
@@ -126,9 +130,13 @@ case class PaimonRecordReaderIterator(
         }
       case i =>
         if (i != null && needPathAndIndexMetadata) {
-          throw new RuntimeException(
-            "There need be FileRecordIterator when metadata columns are required. " +
-              "Only append table or deletion vector table support querying metadata columns.")
+          PaimonUtils.withFailureCleanup {
+            throw new RuntimeException(
+              "There need be FileRecordIterator when metadata columns are required. " +
+                "Only append table or deletion vector table support querying metadata columns.")
+          } {
+            i.releaseBatch()
+          }
         }
     }
     readBatchTimeNs += System.nanoTime() - startTimeNs

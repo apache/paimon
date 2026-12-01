@@ -28,6 +28,7 @@ import org.apache.paimon.table.source.{ReadBuilder, Split}
 import org.apache.paimon.types.RowType
 import org.apache.paimon.utils.{BlobDescriptorResolvingRow, ProjectedRow, UriReaderFactory}
 
+import org.apache.spark.sql.PaimonUtils
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.metric.CustomTaskMetric
 import org.apache.spark.sql.connector.read.PartitionReader
@@ -51,8 +52,6 @@ case class PaimonPartitionReader(
   private val splits: Iterator[Split] = partition.splits.toIterator
   private var advanced = false
   private var currentRow: PaimonInternalRow = _
-  private val ioManager: IOManager = createIOManager()
-  @Nullable private var currentRecordReader = readSplit()
   private val sparkRow: SparkInternalRow = {
     val outputType =
       if (dataProjection == null) readBuilder.readType()
@@ -62,6 +61,9 @@ case class PaimonPartitionReader(
     val rowType = new RowType(dataFields)
     SparkInternalRow.create(rowType, blobAsDescriptor)
   }
+  private val ioManager: IOManager = createIOManager()
+  @Nullable private var currentRecordReader =
+    PaimonUtils.withFailureCleanup(readSplit())(ioManager.close())
   // Remove ordinary columns added for partition metadata. Metadata columns start after all
   // fields in the expanded read type, so retain their positions in the joined row.
   private lazy val outputProjection =

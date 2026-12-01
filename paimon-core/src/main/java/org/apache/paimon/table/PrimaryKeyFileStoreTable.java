@@ -122,13 +122,11 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
 
     @Override
     protected SplitGenerator splitGenerator() {
-        CoreOptions options = store().options();
+        KeyValueFileStore store = store();
         return new MergeTreeSplitGenerator(
-                store().newKeyComparator(),
-                options.splitTargetSize(),
-                options.splitOpenFileCost(),
-                options.deletionVectorsEnabled(),
-                options.mergeEngine());
+                store.newKeyComparator(),
+                store.options(),
+                schema().logicalTrimmedPrimaryKeysType());
     }
 
     @Override
