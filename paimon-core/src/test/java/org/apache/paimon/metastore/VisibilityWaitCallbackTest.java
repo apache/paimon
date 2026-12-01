@@ -20,7 +20,9 @@ package org.apache.paimon.metastore;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.append.dataevolution.DataEvolutionCompactTask;
 import org.apache.paimon.append.dataevolution.DataEvolutionCompactionCommitPreparation;
+import org.apache.paimon.append.dataevolution.DataEvolutionDeletionVectorMaterializeCoordinator;
 import org.apache.paimon.append.dataevolution.DataEvolutionNormalCompactTask;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
@@ -53,6 +55,7 @@ import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitCallback;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.types.DataTypes;
@@ -76,6 +79,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
+import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.splitByContiguousRowRange;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doReturn;
@@ -218,6 +222,93 @@ public class VisibilityWaitCallbackTest extends TableTestBase {
         assertThat(table.newSnapshotReader().withSnapshot(deleted).read().dataSplits())
                 .anyMatch(split -> split.dataFiles().contains(anchor));
         assertThat(checker.visibleIn(deleted)).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testWaitAfterMaterializingDeletionVectors(boolean deleteAll) throws Exception {
+        createTableDefault();
+        catalog.alterTable(
+                identifier(),
+                Arrays.asList(
+                        SchemaChange.setOption(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true"),
+                        SchemaChange.setOption(
+                                CoreOptions.VISIBILITY_CALLBACK_ENABLED.key(), "false")),
+                false);
+        FileStoreTable table = getTableDefault();
+        writeRows(table, 0, 3);
+        buildIndex(table, false);
+        writeRows(table, 3, 2);
+
+        Snapshot append = table.snapshotManager().latestSnapshot();
+        FileStoreScan.Plan delta =
+                table.store().newScan().withSnapshot(append).withKind(ScanMode.DELTA).plan();
+        DataFileMeta anchor = delta.files().get(0).file();
+        GlobalIndexVisibilityChecker checker =
+                GlobalIndexVisibilityChecker.create(table, append, delta.files());
+        assertThat(checker.visibleIn(append)).isFalse();
+
+        commitDeletionVector(table, anchor, deleteAll ? new long[] {0, 1} : new long[] {0});
+        assertThat(checker.visibleIn(table.snapshotManager().latestSnapshot()))
+                .isEqualTo(deleteAll);
+
+        if (deleteAll) {
+            // Materialize an unrelated file in the same partition in the same commit.
+            writeRows(table, 5, 2);
+            FileStoreScan.Plan other = table.store().newScan().withKind(ScanMode.DELTA).plan();
+            commitDeletionVector(table, other.files().get(0).file(), 0);
+        }
+
+        Snapshot deleted = table.snapshotManager().latestSnapshot();
+        String commitUser = "visibility-materialize";
+        DataEvolutionDeletionVectorMaterializeCoordinator coordinator =
+                new DataEvolutionDeletionVectorMaterializeCoordinator(table, null, deleted);
+        List<CommitMessage> messages = new ArrayList<>();
+        while (!coordinator.isScanFinished()) {
+            for (DataEvolutionCompactTask task : coordinator.plan()) {
+                messages.add(task.doCompact(table, commitUser));
+            }
+        }
+        assertThat(messages).isNotEmpty();
+        messages.addAll(
+                new DataEvolutionCompactionCommitPreparation(table, deleted).prepare(messages));
+        messages.replaceAll(
+                message -> ((CommitMessageImpl) message).withCheckFromSnapshot(deleted.id()));
+        try (TableCommitImpl commit = table.newCommit(commitUser)) {
+            commit.materializeDvRowIdCheck().commit(messages);
+        }
+
+        Snapshot materialized = table.snapshotManager().latestSnapshot();
+        assertThat(materialized.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
+        assertThat(materialized.nextRowId()).isGreaterThan(deleted.nextRowId());
+
+        // Skip the materialization snapshot during polling, and add unrelated unindexed data.
+        writeRows(table, 7, 1);
+        Snapshot laterAppend = table.snapshotManager().latestSnapshot();
+        SortedGlobalIndexScanner scanner =
+                new SortedGlobalIndexScanner(table, "btree")
+                        .withIndexFields(Collections.singletonList("f1"));
+        assertThat(scanner.incrementalScan()).isPresent();
+        assertThat(checker.visibleIn(laterAppend)).isEqualTo(deleteAll);
+
+        if (deleteAll) {
+            writeRows(table, 8, 1);
+            SnapshotManager snapshots = table.snapshotManager().withoutCache();
+            Snapshot latest = snapshots.latestSnapshot();
+            for (long id = Snapshot.FIRST_SNAPSHOT_ID; id < latest.id(); id++) {
+                snapshots.deleteSnapshot(id);
+            }
+            snapshots.commitEarliestHint(latest.id());
+            assertThat(checker.visibleIn(latest)).isTrue();
+        } else {
+            buildIndex(table, true);
+            assertThat(
+                            scanner.incrementalScan()
+                                    .map(ScanResult::entries)
+                                    .orElseGet(Collections::emptyList))
+                    .isEmpty();
+            assertThat(checker.visibleIn(table.snapshotManager().latestSnapshot())).isTrue();
+        }
     }
 
     @ParameterizedTest
@@ -402,7 +493,7 @@ public class VisibilityWaitCallbackTest extends TableTestBase {
         assertThat(scan).isPresent();
 
         List<CommitMessage> commitMessages = new ArrayList<>();
-        for (DataSplit dataSplit : scan.get().entries()) {
+        for (DataSplit dataSplit : splitByContiguousRowRange(scan.get().entries())) {
             commitMessages.addAll(
                     SortedGlobalIndexTestUtils.buildIndex(
                             table, "btree", "f1", dataSplit, scan.get().scanSnapshotId()));

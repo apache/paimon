@@ -20,6 +20,7 @@ package org.apache.paimon.metastore;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.append.dataevolution.SerializationAssignment;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
@@ -30,24 +31,30 @@ import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.InnerTableRead;
+import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RowRangeIndex;
+import org.apache.paimon.utils.SnapshotManager;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -55,6 +62,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
+import static org.apache.paimon.types.VectorType.isVectorStoreFile;
 import static org.apache.paimon.utils.ExceptionUtils.findThrowable;
 
 /** Checks whether newly added data files are covered by existing global indexes. */
@@ -63,21 +71,23 @@ class GlobalIndexVisibilityChecker {
     private static final Logger LOG = LoggerFactory.getLogger(GlobalIndexVisibilityChecker.class);
 
     private final FileStoreTable table;
-    private final long appendSnapshotId;
+    private final Snapshot appendSnapshot;
     private final boolean dataEvolutionEnabled;
     private final Map<BinaryRow, List<Range>> rowIdRangesByPartition;
     private final Map<BinaryRow, Set<GlobalIndexIdentifier>> globalIndexesByPartition;
 
+    private Snapshot trackedSnapshot;
+    private Map<BinaryRow, List<Range>> trackedRanges;
     private Snapshot checkedSnapshot;
     private boolean visible;
 
     private GlobalIndexVisibilityChecker(
             FileStoreTable table,
-            long appendSnapshotId,
+            Snapshot appendSnapshot,
             Map<BinaryRow, List<Range>> rowIdRangesByPartition,
             Map<BinaryRow, Set<GlobalIndexIdentifier>> globalIndexesByPartition) {
         this.table = table;
-        this.appendSnapshotId = appendSnapshotId;
+        this.appendSnapshot = appendSnapshot;
         this.dataEvolutionEnabled = table.coreOptions().dataEvolutionEnabled();
         this.rowIdRangesByPartition = rowIdRangesByPartition;
         this.globalIndexesByPartition = globalIndexesByPartition;
@@ -92,8 +102,9 @@ class GlobalIndexVisibilityChecker {
                         ? new HashMap<>()
                         : collectGlobalIndexesByPartition(
                                 table, snapshot, rowIdRangesByPartition.keySet());
+        rowIdRangesByPartition.keySet().retainAll(globalIndexesByPartition.keySet());
         return new GlobalIndexVisibilityChecker(
-                table, snapshot.id(), rowIdRangesByPartition, globalIndexesByPartition);
+                table, snapshot, rowIdRangesByPartition, globalIndexesByPartition);
     }
 
     boolean noNeedToWait() {
@@ -102,16 +113,28 @@ class GlobalIndexVisibilityChecker {
 
     boolean visibleIn(Snapshot snapshot) {
         if (!dataEvolutionEnabled) {
-            return visibleIn(snapshot, false);
+            return visibleIn(snapshot, rowIdRangesByPartition, false);
         }
         if (snapshot.equals(checkedSnapshot)) {
             return visible;
         }
         try {
             // Only a snapshot after the append can prove that its unindexed rows were deleted.
-            visible = visibleIn(snapshot, snapshot.id() > appendSnapshotId);
+            boolean checkLiveRows = snapshot.id() > appendSnapshot.id();
+            visible =
+                    visibleIn(
+                            snapshot,
+                            checkLiveRows ? followRowIds(snapshot) : rowIdRangesByPartition,
+                            checkLiveRows);
             checkedSnapshot = snapshot;
             return visible;
+        } catch (IOException e) {
+            LOG.warn(
+                    "Cannot verify row ID changes in snapshot {} for {}",
+                    snapshot.id(),
+                    table.fullName(),
+                    e);
+            return false;
         } catch (RuntimeException e) {
             // Parallel manifest planning can wrap I/O failures more than once.
             if (!findThrowable(e, IOException.class).isPresent()) {
@@ -126,7 +149,172 @@ class GlobalIndexVisibilityChecker {
         }
     }
 
-    private boolean visibleIn(Snapshot snapshot, boolean checkLiveRows) {
+    private Map<BinaryRow, List<Range>> followRowIds(Snapshot latest) throws IOException {
+        Long firstUnallocated = appendSnapshot.nextRowId();
+        Long nextRowId = latest.nextRowId();
+        if (firstUnallocated == null || nextRowId == null || nextRowId <= firstUnallocated) {
+            return rowIdRangesByPartition;
+        }
+        if (latest.equals(trackedSnapshot)) {
+            return trackedRanges;
+        }
+
+        SnapshotManager snapshots = table.snapshotManager().withoutCache();
+        boolean resume =
+                trackedSnapshot != null
+                        && trackedSnapshot.id() < latest.id()
+                        && checkpointAvailable(snapshots, trackedSnapshot);
+        Snapshot previous = resume ? trackedSnapshot : appendSnapshot;
+        Map<BinaryRow, List<Range>> ranges =
+                new HashMap<>(resume ? trackedRanges : rowIdRangesByPartition);
+        while (previous.id() < latest.id()) {
+            long id = previous.id() + 1;
+            Snapshot current;
+            try {
+                current = id == latest.id() ? latest : snapshots.tryGetSnapshot(id);
+            } catch (FileNotFoundException e) {
+                Long earliest = snapshots.earliestSnapshotId();
+                if (earliest == null || earliest <= id || earliest > latest.id()) {
+                    throw e;
+                }
+                current = earliest == latest.id() ? latest : snapshots.tryGetSnapshot(earliest);
+                // With the intervening snapshots expired, only this allocation interval is
+                // ambiguous. Continue inspecting later commits normally.
+                Long from = previous.nextRowId();
+                Long to = current.nextRowId();
+                if (from != null && to != null && from < to) {
+                    Range possiblyRelocated = new Range(from, to - 1);
+                    ranges.replaceAll(
+                            (partition, original) ->
+                                    addRanges(
+                                            original,
+                                            Collections.singletonList(possiblyRelocated)));
+                }
+                previous = current;
+                continue;
+            }
+            Long from = previous.nextRowId();
+            Long to = current.nextRowId();
+            if (from != null && to != null && from < to) {
+                followAllocation(previous, current, new Range(from, to - 1), ranges);
+            }
+            previous = current;
+        }
+        trackedSnapshot = latest;
+        trackedRanges = ranges;
+        return ranges;
+    }
+
+    private static boolean checkpointAvailable(SnapshotManager snapshots, Snapshot checkpoint)
+            throws FileNotFoundException {
+        try {
+            // Snapshot IDs can be reused after a rollback.
+            return checkpoint.equals(snapshots.tryGetSnapshot(checkpoint.id()));
+        } catch (FileNotFoundException e) {
+            Long earliest = snapshots.earliestSnapshotId();
+            if (earliest != null && earliest > checkpoint.id()) {
+                return true;
+            }
+            throw e;
+        }
+    }
+
+    private void followAllocation(
+            Snapshot previous,
+            Snapshot current,
+            Range allocation,
+            Map<BinaryRow, List<Range>> ranges)
+            throws IOException {
+        String plan = SerializationAssignment.planFile(current);
+        if (plan != null) {
+            SerializationAssignment assignment =
+                    SerializationAssignment.readPlan(
+                            table.fileIO(), table.store().pathFactory(), plan);
+            ranges.replaceAll(
+                    (partition, original) -> {
+                        List<Range> relocated = new ArrayList<>();
+                        for (Range range : original) {
+                            relocated.addAll(assignment.relocatedRanges(partition, range));
+                        }
+                        return addRanges(original, relocated);
+                    });
+        } else if (current.commitKind() == Snapshot.CommitKind.COMPACT) {
+            followMaterialization(previous, current, allocation, ranges);
+        }
+    }
+
+    private void followMaterialization(
+            Snapshot previous,
+            Snapshot current,
+            Range allocation,
+            Map<BinaryRow, List<Range>> ranges) {
+        FileStoreScan scan =
+                table.store()
+                        .newScan()
+                        .withSnapshot(current)
+                        .withKind(ScanMode.DELTA)
+                        .withPartitionFilter(new ArrayList<>(globalIndexesByPartition.keySet()))
+                        .dropStats();
+        Map<BinaryRow, RowRangeIndex> trackedByPartition = new HashMap<>();
+        Map<BinaryRow, List<Range>> removed = new HashMap<>();
+        Map<BinaryRow, List<Range>> replacements = new HashMap<>();
+        Iterator<ManifestEntry> entries = scan.readFileIterator();
+        while (entries.hasNext()) {
+            ManifestEntry entry = entries.next();
+            DataFileMeta file = entry.file();
+            List<Range> tracked = ranges.get(entry.partition());
+            if (tracked == null
+                    || file.firstRowId() == null
+                    || file.rowCount() <= 0
+                    || isBlobFile(file.fileName())
+                    || isVectorStoreFile(file.fileName())) {
+                continue;
+            }
+            Range fileRange = file.nonNullRowIdRange();
+            if (entry.kind() == FileKind.ADD) {
+                Range allocated = Range.intersection(allocation, fileRange);
+                if (allocated != null) {
+                    replacements
+                            .computeIfAbsent(entry.partition().copy(), k -> new ArrayList<>())
+                            .add(allocated);
+                }
+            } else {
+                RowRangeIndex trackedIndex =
+                        trackedByPartition.computeIfAbsent(
+                                entry.partition().copy(), k -> RowRangeIndex.create(tracked));
+                List<Range> overlap = trackedIndex.intersectedRanges(fileRange.from, fileRange.to);
+                if (!overlap.isEmpty()) {
+                    removed.computeIfAbsent(entry.partition().copy(), k -> new ArrayList<>())
+                            .addAll(overlap);
+                }
+            }
+        }
+
+        // A materialization commit has no per-row mapping. If it removed a pending live
+        // row, its replacement may be in any of that commit's new ranges in the partition.
+        replacements.forEach(
+                (partition, added) -> {
+                    List<Range> deleted = removed.get(partition);
+                    if (deleted != null
+                            && hasLiveRows(
+                                    previous, Collections.singletonMap(partition, deleted))) {
+                        ranges.computeIfPresent(
+                                partition, (key, tracked) -> addRanges(tracked, added));
+                    }
+                });
+    }
+
+    private static List<Range> addRanges(List<Range> ranges, List<Range> added) {
+        if (added.isEmpty()) {
+            return ranges;
+        }
+        List<Range> combined = new ArrayList<>(ranges);
+        combined.addAll(added);
+        return Range.sortAndMergeOverlap(combined, true);
+    }
+
+    private boolean visibleIn(
+            Snapshot snapshot, Map<BinaryRow, List<Range>> rangesToCheck, boolean checkLiveRows) {
         Map<BinaryRow, Map<GlobalIndexIdentifier, List<Range>>> indexedRangesByPartition =
                 new HashMap<>();
         for (IndexManifestEntry entry : scanGlobalIndexes(table, snapshot)) {
@@ -161,7 +349,7 @@ class GlobalIndexVisibilityChecker {
         for (Map.Entry<BinaryRow, Set<GlobalIndexIdentifier>> partitionIndexes :
                 globalIndexesByPartition.entrySet()) {
             BinaryRow partition = partitionIndexes.getKey();
-            List<Range> rowIdRanges = rowIdRangesByPartition.get(partition);
+            List<Range> rowIdRanges = rangesToCheck.get(partition);
             Map<GlobalIndexIdentifier, List<Range>> indexedRanges =
                     indexedRangesByPartition.get(partition);
             for (GlobalIndexIdentifier identifier : partitionIndexes.getValue()) {
