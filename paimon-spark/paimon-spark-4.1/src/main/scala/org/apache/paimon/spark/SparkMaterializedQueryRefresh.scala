@@ -18,14 +18,19 @@
 
 package org.apache.paimon.spark
 
-import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.schema.TableSchema
+import org.apache.paimon.table.{DelegatedFileStoreTable, FileStoreTable}
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedQueryRefresh
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedQueryRefresh.{Input, Source, Target}
+import org.apache.paimon.table.source.{InnerTableScan, ReadBuilder, ReadBuilderImpl}
+import org.apache.paimon.utils.Range
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, MetadataAttribute}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, Project, Union}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+
+import java.util.{List => JList, Map => JMap}
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable
@@ -127,6 +132,43 @@ private[spark] object SparkMaterializedQueryRefresh {
     }
   }
 
+  final private case class RowRangeTable(input: FileStoreTable, ranges: JList[Range])
+    extends DelegatedFileStoreTable(input) {
+
+    override def newReadBuilder(): ReadBuilder = new RowRangeReadBuilder(input, ranges)
+
+    override def copy(options: JMap[String, String]): FileStoreTable =
+      RowRangeTable(input.copy(options), ranges)
+
+    override def copy(schema: TableSchema): FileStoreTable =
+      RowRangeTable(input.copy(schema), ranges)
+
+    override def copyWithoutQueryAuth(): FileStoreTable =
+      RowRangeTable(input.copyWithoutQueryAuth(), ranges)
+
+    override def copyWithoutTimeTravel(options: JMap[String, String]): FileStoreTable =
+      RowRangeTable(input.copyWithoutTimeTravel(options), ranges)
+
+    override def copyWithLatestSchema(): FileStoreTable =
+      RowRangeTable(input.copyWithLatestSchema(), ranges)
+
+    override def switchToBranch(branch: String): FileStoreTable =
+      RowRangeTable(input.switchToBranch(branch), ranges)
+
+    override def equals(other: Any): Boolean = other match {
+      case that: RowRangeTable => super.equals(that) && ranges == that.ranges
+      case _ => false
+    }
+  }
+
+  private class RowRangeReadBuilder(input: FileStoreTable, @transient ranges: JList[Range])
+    extends ReadBuilderImpl(input) {
+
+    // Readers use the ranges in their splits. Keep the full range list on the driver.
+    override def newScan(): InnerTableScan =
+      super.newScan().asInstanceOf[InnerTableScan].withRowRanges(ranges)
+  }
+
   private class QueryPlans(spark: SparkSession, indexes: Map[DataSourceV2Relation, Int]) {
 
     def pin(
@@ -145,7 +187,10 @@ private[spark] object SparkMaterializedQueryRefresh {
           if (table == null) {
             LocalRelation(relation.output)
           } else {
-            SparkMaterializedQuery.pinnedRelation(relation, table, ranges)
+            SparkMaterializedQuery.pinnedRelation(
+              relation,
+              ranges.map(RowRangeTable(table, _)).getOrElse(table),
+              allowAggregation = ranges.isEmpty)
           }
       }
 
