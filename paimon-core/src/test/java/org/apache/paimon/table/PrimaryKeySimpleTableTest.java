@@ -54,6 +54,7 @@ import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaUtils;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.query.LocalTableQuery;
@@ -143,6 +144,7 @@ import static org.apache.paimon.CoreOptions.MergeEngine.AGGREGATE;
 import static org.apache.paimon.CoreOptions.MergeEngine.DEDUPLICATE;
 import static org.apache.paimon.CoreOptions.MergeEngine.FIRST_ROW;
 import static org.apache.paimon.CoreOptions.MergeEngine.PARTIAL_UPDATE;
+import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP;
 import static org.apache.paimon.CoreOptions.PRIMARY_KEY_NULLABLE;
 import static org.apache.paimon.CoreOptions.SNAPSHOT_EXPIRE_LIMIT;
 import static org.apache.paimon.CoreOptions.SOURCE_SPLIT_OPEN_FILE_COST;
@@ -2157,6 +2159,81 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
 
         write.close();
         commit.close();
+    }
+
+    @Test
+    public void testRenamePartialUpdateSequenceGroupDeleteField() throws Exception {
+        RowType rowType =
+                RowType.builder()
+                        .field("pt", DataTypes.INT())
+                        .field("a", DataTypes.INT())
+                        .field("ts", DataTypes.INT())
+                        .field("amount", DataTypes.INT())
+                        .field("other_ts", DataTypes.INT())
+                        .field("other_amount", DataTypes.INT())
+                        .field("unused_ts", DataTypes.INT())
+                        .build();
+        FileStoreTable table =
+                createFileStoreTable(
+                        options -> {
+                            options.set(MERGE_ENGINE, PARTIAL_UPDATE);
+                            options.set("fields.ts.sequence-group", "amount");
+                            options.set("fields.other_ts.sequence-group", "other_amount");
+                            options.set(
+                                    PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP, "ts,other_ts");
+                        },
+                        rowType);
+        try (StreamTableWrite write = table.newWrite(commitUser);
+                StreamTableCommit commit = table.newCommit(commitUser)) {
+            write.write(GenericRow.of(1, 1, 100, 7, 100, 8, 15));
+            commit.commit(0, write.prepareCommit(true, 0));
+        }
+
+        FileSystemSchemaManager schemaManager =
+                new FileSystemSchemaManager(table.fileIO(), table.location());
+        schemaManager.commitChanges(SchemaChange.renameColumn("ts", "event_time"));
+        FileStoreTable reopened = FileStoreTableFactory.create(table.fileIO(), table.location());
+        assertThat(reopened.rowType().getFieldNames())
+                .containsExactly(
+                        "pt", "a", "event_time", "amount", "other_ts", "other_amount", "unused_ts");
+        assertThat(reopened.options())
+                .containsEntry("fields.event_time.sequence-group", "amount")
+                .containsEntry(
+                        PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP.key(),
+                        "event_time,other_ts");
+        assertThatThrownBy(
+                        () ->
+                                schemaManager.commitChanges(
+                                        SchemaChange.renameColumn("event_time", "unused_ts,")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Column 'unused_ts,' cannot be represented");
+        assertThat(schemaManager.latest().get().id()).isEqualTo(reopened.schema().id());
+
+        Function<InternalRow, String> rowToString =
+                row -> internalRowToString(row, reopened.rowType());
+        assertThat(getResult(reopened.newRead(), reopened.newScan().plan().splits(), rowToString))
+                .containsExactly("+I[1, 1, 100, 7, 100, 8, 15]");
+
+        try (StreamTableWrite write = reopened.newWrite(commitUser);
+                StreamTableCommit commit = reopened.newCommit(commitUser)) {
+            write.write(GenericRow.ofKind(RowKind.DELETE, 1, 1, 90, null, null, null, null));
+            commit.commit(1, write.prepareCommit(true, 1));
+            assertThat(
+                            getResult(
+                                    reopened.newRead(),
+                                    reopened.newScan().plan().splits(),
+                                    rowToString))
+                    .containsExactly("+I[1, 1, 100, 7, 100, 8, 15]");
+
+            write.write(GenericRow.ofKind(RowKind.DELETE, 1, 1, 101, null, null, null, null));
+            commit.commit(2, write.prepareCommit(true, 2));
+            assertThat(
+                            getResult(
+                                    reopened.newRead(),
+                                    reopened.newScan().plan().splits(),
+                                    rowToString))
+                    .isEmpty();
+        }
     }
 
     @Test
