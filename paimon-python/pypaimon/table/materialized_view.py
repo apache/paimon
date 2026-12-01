@@ -24,134 +24,140 @@ import stat
 import tempfile
 from contextlib import ExitStack, contextmanager
 
-import numpy as np
-import pyarrow as pa
-import pyarrow.compute as pc
 
 from pypaimon.schema.schema import Schema
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+from pypaimon.snapshot.time_travel_util import SCAN_KEYS, TimeTravelUtil
 
 
 _DEFINITION = 'python.materialized-view.definition'
 _SOURCE_SNAPSHOT = 'python.materialized-view.source-snapshot'
 
 
-class MaterializedView:
-    """Persist a projection and atomically replace its result on refresh.
-
-    Uses ``ReadBuilder`` projections and predicates. ``arrays`` packs projected
-    columns of the same type, replacing their individual output columns.
-    The destination must be dedicated to this API; locking is local only.
-    """
+class _MaterializedView:
+    """Persist a single-table SQL projection with atomic full refresh."""
 
     def __init__(self, catalog, identifier):
         self.catalog = catalog
         self.identifier = identifier
 
     @classmethod
-    def create(cls, catalog, identifier, source, projection, *, where=None, arrays=None,
-               source_snapshot_id=None, source_tag=None):
-        """Create and populate a view, optionally pinned by snapshot ID or tag.
-
-        Existing tables are rejected. Retry failed initial population with refresh().
-        """
-        if not isinstance(source, str) or not isinstance(identifier, str):
-            raise TypeError('source and identifier must be table name strings')
-        if source_snapshot_id is not None and (
-                isinstance(source_snapshot_id, bool)
-                or not isinstance(source_snapshot_id, int) or source_snapshot_id <= 0):
-            raise ValueError('source_snapshot_id must be a positive integer')
-        if source_tag is not None and (not isinstance(source_tag, str) or not source_tag):
-            raise ValueError('source_tag must be a nonempty string')
-        if source_snapshot_id is not None and source_tag is not None:
-            raise ValueError('Specify either source_snapshot_id or source_tag')
-        if not isinstance(projection, dict) or not projection:
-            raise ValueError('projection must be a nonempty mapping')
-        if not all(isinstance(k, str) and isinstance(v, str) for k, v in projection.items()):
-            raise TypeError('projection names and expressions must be strings')
-        if where is not None and not isinstance(where, str):
-            raise TypeError('where must be a predicate string')
-        arrays = {} if arrays is None else arrays
-        if not isinstance(arrays, dict):
-            raise TypeError('arrays must be a mapping')
-        for name, components in arrays.items():
-            if (not isinstance(name, str) or name in projection
-                    or not isinstance(components, list) or not components
-                    or any(not isinstance(c, str) or c not in projection for c in components)):
-                raise ValueError('array names must be new and components must name projected columns')
-        definition = dict(version=2, source=source, projection=projection,
-                          where=where, arrays=arrays)
-        source_table = catalog.get_table(source)
-        definition['source_identity'] = cls._source_identity(source_table)
-        if source_snapshot_id is not None or source_tag is not None:
-            selector = ({'scan.tag-name': source_tag} if source_tag is not None
-                        else {'scan.snapshot-id': str(source_snapshot_id)})
-            frozen = TimeTravelUtil.resolve_snapshot(source_table.copy(selector))
-            definition['frozen'] = dict(id=frozen.id, uuid=frozen.uuid, tag=source_tag)
-        # Detach mutable caller-owned inputs.
+    def create(cls, catalog, identifier, query, *, options=None):
+        """Create and populate a view. Retry failed population with refresh()."""
+        if not isinstance(identifier, str):
+            raise TypeError('identifier must be a table name string')
+        source, _ = cls._query(query)
+        definition = dict(version=3, source=source, query=query,
+                          options=cls._options(options))
+        definition['source_identity'] = cls._source_identity(catalog.get_table(source))
         encoded = json.dumps(definition)
-        definition = json.loads(encoded)
         view = cls(catalog, identifier)
         with view._read_source(definition) as (reader, snapshot_id):
-            schema = view._transform(pa.RecordBatch.from_arrays(
-                [pa.array([], type=f.type) for f in reader.schema],
-                schema=reader.schema), definition).schema
             catalog.create_table(identifier, Schema.from_pyarrow_schema(
-                schema, options={'bucket': '-1', _DEFINITION: encoded}), False)
+                reader.schema, options={'bucket': '-1', _DEFINITION: encoded}), False)
             target = catalog.get_table(identifier)
             with view._refresh_lock(target):
-                view._populate(target, reader, snapshot_id, definition)
+                view._populate(target, reader, snapshot_id)
         return view
 
-    def refresh(self):
-        """Rebuild from the selected snapshot; retain old results until commit.
-
-        Retain source snapshots during refresh. Result schema changes are rejected.
-        """
+    def refresh(self, *, options=None):
+        """Refresh with stored options, or replace them for this call only."""
         table = self.catalog.get_table(self.identifier)
         with self._refresh_lock(table):
-            # Reload after locking to observe earlier refreshes.
-            self._refresh(self.catalog.get_table(self.identifier))
+            self._refresh(self.catalog.get_table(self.identifier), options)
 
-    def _refresh(self, table):
+    def _refresh(self, table, options):
         encoded = table.table_schema.options.get(_DEFINITION)
         if encoded is None:
             raise ValueError('Table is not a Python materialized view')
         definition = json.loads(encoded)
-        if definition.get('version') != 2:
+        if definition.get('version') != 3:
             raise ValueError('Unsupported materialized-view definition version')
+        if options is not None:
+            definition['options'] = self._options(options)
         with self._read_source(definition) as (reader, snapshot_id):
-            self._populate(table, reader, snapshot_id, definition)
+            self._populate(table, reader, snapshot_id)
+
+    @staticmethod
+    def _options(options):
+        if options is None:
+            return {}
+        if not isinstance(options, dict) or any(
+                not isinstance(k, str) or not isinstance(v, str) for k, v in options.items()):
+            raise TypeError('options must map strings to strings')
+        if set(options) - set(SCAN_KEYS):
+            raise ValueError('Only snapshot selection options are supported')
+        if len(options) > 1:
+            raise ValueError('Only one snapshot selection option may be set')
+        return dict(options)
+
+    @staticmethod
+    def _query(query):
+        try:
+            import sqlglot
+            from sqlglot import exp
+        except ImportError as error:
+            raise ImportError("Install SQL support with pip install 'pypaimon[sql]'") from error
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError('query must be a nonempty SELECT statement')
+        statements = sqlglot.parse(query, read='spark')
+        if len(statements) != 1 or not isinstance(statements[0], exp.Select):
+            raise ValueError('Only a single-table SELECT projection and filter are supported')
+        select = statements[0]
+        if any(value for key, value in select.args.items()
+               if key not in {'expressions', 'from_', 'where'}):
+            raise ValueError('Only a single-table SELECT projection and filter are supported')
+        if (len(list(select.find_all(exp.Select))) != 1
+                or select.find(exp.AggFunc, exp.Window, exp.Subquery, exp.Star)):
+            raise ValueError('Subqueries, aggregates, windows and wildcards are unsupported')
+        tables = list(select.find_all(exp.Table))
+        if (len(tables) != 1 or not isinstance(tables[0].this, exp.Identifier)
+                or not tables[0].db or tables[0].catalog
+                or any(value for key, value in tables[0].args.items()
+                       if key not in {'this', 'db', 'catalog', 'alias'})):
+            raise ValueError('FROM must name one database.table in this catalog')
+        table = tables[0]
+        if table.args.get('alias') and table.args['alias'].args.get('columns'):
+            raise ValueError('Column aliases in FROM are unsupported')
+        source = table.db + '.' + table.name
+        alias = table.alias or table.name
+        for column in select.find_all(exp.Column):
+            if column.db or column.catalog:
+                if column.db != table.db or column.table != table.name or column.catalog:
+                    raise ValueError('Column qualifier must match the source table')
+                column.set('db', None)
+                column.set('table', exp.to_identifier(alias, quoted=True))
+        table.replace(exp.Table(this=exp.to_identifier('_mv_source'),
+                                alias=exp.TableAlias(this=exp.to_identifier(alias, quoted=True))))
+        return source, select.sql(dialect='postgres')
 
     @contextmanager
     def _read_source(self, definition):
-        source = self.catalog.get_table(definition['source'])
+        from pypaimon.common.json_util import JSON
+        from pypaimon.execution.native.table import _native_table
+        from pypaimon_rust.datafusion import SQLContext, SQLOptions
+
+        source_name, query = self._query(definition['query'])
+        if source_name != definition['source']:
+            raise ValueError('Materialized-view source does not match its query')
+        source = self.catalog.get_table(source_name)
         if source.primary_keys:
             raise ValueError('Only append and Data Evolution sources are supported')
         if self._source_identity(source) != definition['source_identity']:
             raise ValueError('Source table identity changed; create a new view')
-        frozen = definition.get('frozen')
-        if frozen is not None:
-            # A retained tag can still resolve a snapshot removed from snapshot/.
-            # Never follow a retargeted tag to a different snapshot.
-            selector = ({'scan.tag-name': frozen['tag']} if frozen['tag'] is not None
-                        else {'scan.snapshot-id': str(frozen['id'])})
-            source = source.copy(selector)
-            snapshot = TimeTravelUtil.resolve_snapshot(source)
-            if snapshot.id != frozen['id'] or snapshot.uuid != frozen['uuid']:
-                raise ValueError('Frozen source tag or snapshot changed; refusing refresh')
-        else:
-            snapshot = source.snapshot_manager().get_latest_snapshot()
-            if snapshot is not None:
-                source = source.copy({'scan.snapshot-id': str(snapshot.id)})
-        snapshot_id = snapshot.id if snapshot is not None else None
-        builder = source.new_read_builder().with_projection(definition['projection'])
-        if definition['where'] is not None:
-            builder.with_filter(definition['where'])
-        # An empty source stays empty even if another writer commits now.
-        splits = builder.new_scan().plan().splits() if snapshot is not None else []
-        with builder.new_read()._to_managed_arrow_batch_reader(splits) as reader:
-            yield reader, snapshot_id
+        selected = source.copy_without_time_travel(self._options(definition['options']))
+        snapshot = TimeTravelUtil.resolve_snapshot(selected)
+        native = _native_table(source).copy_with_pinned_snapshot(
+            JSON.to_json(snapshot) if snapshot is not None else None, with_schema=True)
+        context = SQLContext()
+        if not hasattr(context, 'register_table'):
+            raise RuntimeError('Upgrade pypaimon-rust to a version with SQLContext.register_table')
+        context.register_table('_mv_source', native)
+        restrictions = SQLOptions().with_allow_ddl(False).with_allow_dml(False).with_allow_statements(False)
+        reader = context.sql_stream_with_options(query, restrictions)
+        try:
+            yield reader, snapshot.id if snapshot is not None else None
+        finally:
+            reader.close()
 
     @staticmethod
     def _source_identity(table):
@@ -196,33 +202,10 @@ class MaterializedView:
         finally:
             os.close(descriptor)
 
-    @staticmethod
-    def _transform(batch, definition):
-        arrays = definition['arrays']
-        components = {c for columns in arrays.values() for c in columns}
-        names = [name for name in batch.schema.names if name not in components]
-        columns = [batch.column(batch.schema.get_field_index(name)) for name in names]
-        for name, parts in arrays.items():
-            values = [batch.column(batch.schema.get_field_index(part)) for part in parts]
-            dtype = values[0].type
-            if any(value.type != dtype for value in values):
-                raise ValueError('Array components must have identical types')
-            # Interleave columns in Arrow, preserving null elements and order.
-            indices = pa.array((np.arange(batch.num_rows, dtype=np.int64)[:, None]
-                                + batch.num_rows * np.arange(len(parts), dtype=np.int64)).ravel())
-            flat = pc.take(pa.concat_arrays(values), indices)
-            offsets = pa.array(range(0, (batch.num_rows + 1) * len(parts), len(parts)),
-                               type=pa.int32())
-            columns.append(pa.ListArray.from_arrays(offsets, flat))
-            names.append(name)
-        return pa.RecordBatch.from_arrays(columns, names=names)
-
-    def _populate(self, table, reader, snapshot_id, definition):
+    def _populate(self, table, reader, snapshot_id):
         from pypaimon.schema.arrow_schema import read_arrow_schema
         expected = read_arrow_schema(table.fields)
-        empty = pa.RecordBatch.from_arrays(
-            [pa.array([], type=f.type) for f in reader.schema], schema=reader.schema)
-        actual = self._transform(empty, definition).schema
+        actual = reader.schema
         if not actual.equals(expected, check_metadata=False):
             raise ValueError('Materialized-view result schema changed; create a new view')
         builder = table.new_batch_write_builder().overwrite()
@@ -232,6 +215,6 @@ class MaterializedView:
             commit = builder.new_commit()
             resources.callback(commit.close)
             for batch in reader:
-                writer.write_arrow(self._transform(batch, definition))
+                writer.write_arrow(batch)
             commit.commit(writer.prepare_commit(), snapshot_properties={
                 _SOURCE_SNAPSHOT: str(snapshot_id) if snapshot_id is not None else 'empty'})

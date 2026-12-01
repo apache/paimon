@@ -22,7 +22,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.materialized_view import MaterializedView, _DEFINITION, _SOURCE_SNAPSHOT
+from pypaimon.table.materialized_view import _MaterializedView as MaterializedView, _DEFINITION, _SOURCE_SNAPSHOT
 
 
 @pytest.fixture(params=[False, True], ids=['append', 'data-evolution'])
@@ -61,8 +61,7 @@ def rows(catalog, name='db.view'):
 
 def create(catalog, **kwargs):
     return MaterializedView.create(
-        catalog, 'db.view', 'db.source', {'id': 'id', 'a': 'x', 'b': 'y'},
-        arrays={'pose': ['a', 'b']}, **kwargs)
+        catalog, 'db.view', 'SELECT id, ARRAY[x, y] AS pose FROM db.source', **kwargs)
 
 
 def test_reopen_refresh_and_null_array_elements(catalog):
@@ -75,12 +74,13 @@ def test_reopen_refresh_and_null_array_elements(catalog):
     assert rows(catalog) == [{'id': 1, 'pose': [2.0, None]}, {'id': 2, 'pose': [4.0, 5.0]}]
     target = catalog.get_table('db.view')
     assert target.snapshot_manager().get_latest_snapshot().properties[_SOURCE_SNAPSHOT] == '2'
-    assert json.loads(target.table_schema.options[_DEFINITION])['arrays'] == {'pose': ['a', 'b']}
+    assert 'ARRAY[x, y]' in json.loads(target.table_schema.options[_DEFINITION])['query']
 
 
 def test_filter_full_refresh_removes_previous_rows(catalog):
     write(catalog, [{'id': 1, 'x': 2, 'y': 3}, {'id': 2, 'x': 4, 'y': 5}])
-    view = create(catalog, where='id = 1')
+    view = MaterializedView.create(catalog, 'db.view',
+                                   'SELECT id, ARRAY[x, y] AS pose FROM db.source WHERE id = 1')
     assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}]
     write(catalog, [{'id': 2, 'x': 4, 'y': 5}], overwrite=True)
     view.refresh()
@@ -102,13 +102,24 @@ def test_reader_failure_preserves_old_result_and_progress(catalog):
     view = create(catalog)
     before = catalog.get_table('db.view').snapshot_manager().get_latest_snapshot()
     write(catalog, [{'id': 2, 'x': 4, 'y': 5}])
-    original = MaterializedView._transform
+    from contextlib import contextmanager
+    original = MaterializedView._read_source
 
-    def fail_on_nonempty(batch, definition):
-        if batch.num_rows:
+    class FailingReader:
+        def __init__(self, reader):
+            self.reader = reader
+            self.schema = reader.schema
+
+        def __iter__(self):
+            yield from self.reader
             raise IOError('injected source failure')
-        return original(batch, definition)
-    with patch.object(MaterializedView, '_transform', side_effect=fail_on_nonempty):
+
+    @contextmanager
+    def failing_source(view, definition):
+        with original(view, definition) as (reader, snapshot_id):
+            yield FailingReader(reader), snapshot_id
+
+    with patch.object(MaterializedView, '_read_source', failing_source):
         with pytest.raises(IOError, match='injected'):
             view.refresh()
     after = catalog.get_table('db.view').snapshot_manager().get_latest_snapshot()
@@ -120,18 +131,18 @@ def test_reader_failure_preserves_old_result_and_progress(catalog):
 
 
 def test_refresh_pins_source_before_planning(catalog):
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
     write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
-    original = FileStoreTable.copy
+    original = TimeTravelUtil.resolve_snapshot
     fired = []
 
-    def concurrent_append(table, options):
-        result = original(table, options)
-        if not fired and 'scan.snapshot-id' in options:
+    def concurrent_append(table):
+        snapshot = original(table)
+        if not fired:
             fired.append(True)
             write(catalog, [{'id': 2, 'x': 4, 'y': 5}])
-        return result
-    with patch.object(FileStoreTable, 'copy', concurrent_append):
+        return snapshot
+    with patch.object(TimeTravelUtil, 'resolve_snapshot', concurrent_append):
         create(catalog)
     assert fired
     assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}]
@@ -151,10 +162,9 @@ def test_plain_table_cannot_be_refreshed(catalog):
         MaterializedView(catalog, 'db.source').refresh()
 
 
-def test_array_type_mismatch_does_not_create_target(catalog):
-    with pytest.raises(ValueError, match='identical types'):
-        MaterializedView.create(catalog, 'db.view', 'db.source',
-                                {'a': 'id', 'b': 'x'}, arrays={'pose': ['a', 'b']})
+def test_invalid_sql_does_not_create_target(catalog):
+    with pytest.raises(Exception, match='missing'):
+        MaterializedView.create(catalog, 'db.view', 'SELECT missing FROM db.source')
     assert 'view' not in catalog.list_tables('db')
 
 
@@ -175,17 +185,18 @@ def test_variant_extraction_and_array_order(catalog):
     finally:
         writer.close()
         commit.close()
-    MaterializedView.create(catalog, 'db.view', 'db.variant', {
-        'id': 'id',
-        'x': "try_variant_get(payload, '$[\"joint.x\"]', 'float')",
-        'y': "try_variant_get(payload, '$[\"joint.y\"]', 'float')",
-    }, arrays={'pose': ['y', 'x']})
+    MaterializedView.create(catalog, 'db.view', """
+        SELECT id, ARRAY[
+            TRY_VARIANT_GET(payload, '$["joint.y"]', 'float'),
+            TRY_VARIANT_GET(payload, '$["joint.x"]', 'float')
+        ] AS pose FROM db.variant
+    """)
     assert rows(catalog) == [{'id': 1, 'pose': [2.5, 1.25]}, {'id': 2, 'pose': [3.0, None]}]
 
 
 def test_projection_only(catalog):
     write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
-    MaterializedView.create(catalog, 'db.view', 'db.source', {'id': 'id', 'value': 'x'})
+    MaterializedView.create(catalog, 'db.view', 'SELECT id, x AS value FROM db.source')
     assert rows(catalog) == [{'id': 1, 'value': 2.0}]
 
 
@@ -208,7 +219,7 @@ def test_result_schema_change_rejected(catalog):
     from pypaimon.schema.schema_change import SchemaChange
     from pypaimon.schema.data_types import AtomicType
     write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
-    view = MaterializedView.create(catalog, 'db.view', 'db.source', {'id': 'id', 'x': 'x'})
+    view = MaterializedView.create(catalog, 'db.view', 'SELECT id, x FROM db.source')
     catalog.alter_table('db.source', [SchemaChange.update_column_type('x', AtomicType('DOUBLE'))], False)
     # Commit with the new schema, so the refresh resolves the changed snapshot schema.
     table = catalog.get_table('db.source')
@@ -227,7 +238,7 @@ def test_result_schema_change_rejected(catalog):
 
 def test_frozen_snapshot_survives_new_commits_and_reopen(catalog):
     write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
-    view = create(catalog, source_snapshot_id=1)
+    view = create(catalog, options={'scan.snapshot-id': '1'})
     write(catalog, [{'id': 2, 'x': 4, 'y': 5}], overwrite=True)
     MaterializedView(catalog, 'db.view').refresh()
     assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}]
@@ -236,16 +247,15 @@ def test_frozen_snapshot_survives_new_commits_and_reopen(catalog):
     assert view.identifier == 'db.view'
 
 
-def test_frozen_tag_retarget_is_rejected(catalog):
+def test_tag_is_resolved_again_on_each_refresh(catalog):
     write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
     source = catalog.get_table('db.source')
     source.create_tag('training', 1)
-    view = create(catalog, source_tag='training')
+    view = create(catalog, options={'scan.tag-name': 'training'})
     write(catalog, [{'id': 2, 'x': 4, 'y': 5}])
     source.replace_tag('training', 2)
-    with pytest.raises(ValueError, match='Frozen source'):
-        view.refresh()
-    assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}]
+    view.refresh()
+    assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}, {'id': 2, 'pose': [4.0, 5.0]}]
 
 
 def test_retained_tag_without_snapshot_file(catalog):
@@ -253,7 +263,7 @@ def test_retained_tag_without_snapshot_file(catalog):
     write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
     source = catalog.get_table('db.source')
     source.create_tag('training', 1)
-    view = create(catalog, source_tag='training')
+    view = create(catalog, options={'scan.tag-name': 'training'})
     write(catalog, [{'id': 2, 'x': 4, 'y': 5}])
     os.unlink(os.path.join(source.snapshot_manager().snapshot_dir, 'snapshot-1'))
     view.refresh()
@@ -263,7 +273,7 @@ def test_retained_tag_without_snapshot_file(catalog):
 def test_missing_frozen_snapshot_does_not_fall_back_to_latest(catalog):
     import os
     write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
-    view = create(catalog, source_snapshot_id=1)
+    view = create(catalog, options={'scan.snapshot-id': '1'})
     write(catalog, [{'id': 2, 'x': 4, 'y': 5}])
     source = catalog.get_table('db.source')
     os.unlink(os.path.join(source.snapshot_manager().snapshot_dir, 'snapshot-1'))
@@ -288,7 +298,7 @@ def test_concurrent_refresh_rejected_across_processes(catalog):
     script = '''
 import sys
 from pypaimon import CatalogFactory
-from pypaimon.table.materialized_view import MaterializedView
+from pypaimon.table.materialized_view import _MaterializedView as MaterializedView
 c = CatalogFactory.create({'warehouse': sys.argv[1]})
 try:
     MaterializedView(c, 'db.view').refresh()
@@ -305,21 +315,22 @@ else:
         assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize('kwargs', [
-    {'source_snapshot_id': True}, {'source_snapshot_id': 0},
-    {'source_snapshot_id': -1}, {'source_tag': ''},
-    {'source_snapshot_id': 1, 'source_tag': 'training'},
+@pytest.mark.parametrize('options', [
+    {'scan.snapshot-id': True}, {'scan.snapshot-id': '0'},
+    {'scan.snapshot-id': '-1'}, {'scan.tag-name': ''},
+    {'scan.snapshot-id': '1', 'scan.tag-name': 'training'},
+    {'token': 'must-not-persist'},
 ])
-def test_invalid_frozen_selection(catalog, kwargs):
-    with pytest.raises(ValueError):
-        create(catalog, **kwargs)
+def test_invalid_selection(catalog, options):
+    with pytest.raises((ValueError, TypeError)):
+        create(catalog, options=options)
     assert 'view' not in catalog.list_tables('db')
 
 
 def test_source_recreated_under_same_name_is_rejected(catalog):
     import time
     write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
-    view = create(catalog, source_snapshot_id=1)
+    view = create(catalog, options={'scan.snapshot-id': '1'})
     schema = catalog.get_table('db.source').table_schema
     catalog.drop_table('db.source', False)
     time.sleep(0.002)  # Filesystem table generation uses the creation timestamp.
@@ -328,3 +339,177 @@ def test_source_recreated_under_same_name_is_rejected(catalog):
     with pytest.raises(ValueError, match='identity changed'):
         view.refresh()
     assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}]
+
+
+def test_refresh_options_are_call_local(catalog):
+    write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
+    source = catalog.get_table('db.source')
+    source.create_tag('training', 1)
+    options = {'scan.tag-name': 'training'}
+    view = create(catalog, options=options)
+    options['scan.tag-name'] = 'absent'
+    write(catalog, [{'id': 2, 'x': 4, 'y': 5}])
+    view.refresh(options={})
+    assert len(rows(catalog)) == 2
+    MaterializedView(catalog, 'db.view').refresh()
+    assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}]
+
+
+def test_tag_retarget_during_refresh_does_not_change_captured_view(catalog):
+    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+    write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
+    write(catalog, [{'id': 2, 'x': 4, 'y': 5}])
+    source = catalog.get_table('db.source')
+    source.create_tag('training', 1)
+    original = TimeTravelUtil.resolve_snapshot
+    calls = []
+
+    def retarget(table):
+        snapshot = original(table)
+        calls.append(snapshot.id)
+        source.replace_tag('training', 2)
+        return snapshot
+    with patch.object(TimeTravelUtil, 'resolve_snapshot', retarget):
+        view = create(catalog, options={'scan.tag-name': 'training'})
+    assert calls == [1]
+    assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}]
+    view.refresh()
+    assert len(rows(catalog)) == 2
+
+
+@pytest.mark.parametrize('query', [
+    'DELETE FROM db.source',
+    'SELECT id FROM db.source; SELECT id FROM db.source',
+    'SELECT id FROM db.source JOIN db.source b ON source.id=b.id',
+    'SELECT COUNT(id) FROM db.source',
+    'SELECT id FROM db.source LIMIT 1',
+    'SELECT id FROM db.source ORDER BY id',
+    'SELECT DISTINCT id FROM db.source',
+    'SELECT id FROM (SELECT id FROM db.source)',
+    'SELECT id FROM db.source WHERE id IN (SELECT id FROM db.source)',
+    'SELECT * FROM db.source',
+    'SELECT id FROM source',
+    "SELECT id FROM read_files('x')",
+    'SELECT id FROM db.source UNION ALL SELECT id FROM db.source',
+])
+def test_unsupported_queries_fail_before_creation(catalog, query):
+    with pytest.raises(ValueError):
+        MaterializedView.create(catalog, 'db.view', query)
+    assert 'view' not in catalog.list_tables('db')
+
+
+def test_qualified_columns_and_aliases(catalog):
+    write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
+    MaterializedView.create(catalog, 'db.view',
+                            'SELECT db.source.id, ARRAY[source.y, source.x] AS pose FROM db.source')
+    assert rows(catalog) == [{'id': 1, 'pose': [3.0, 2.0]}]
+
+
+def sql_context(catalog):
+    from pypaimon import SQLContext
+    ctx = SQLContext()
+    ctx.register_catalog('paimon', catalog.catalog_options.to_map(), default_database='db')
+    ctx.set_current_catalog('paimon')
+    ctx.set_current_database('db')
+    return ctx
+
+
+def test_sql_create_refresh_reopen_and_reset(catalog):
+    write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
+    source = catalog.get_table('db.source')
+    source.create_tag('training', 1)
+    ctx = sql_context(catalog)
+    ctx.sql("SET 'paimon.scan.tag-name' = 'training'")
+    ctx.sql('CREATE MATERIALIZED VIEW view AS SELECT id, ARRAY[x,y] AS pose FROM source')
+    ctx.sql("RESET 'paimon.scan.tag-name'")
+    write(catalog, [{'id': 2, 'x': 4, 'y': 5}])
+    other = sql_context(catalog)
+    other.sql("SET 'paimon.scan.snapshot-id' = '2'")
+    other.sql('REFRESH MATERIALIZED VIEW view')
+    assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}]
+    source.replace_tag('training', 2)
+    other.sql('REFRESH MATERIALIZED VIEW view')
+    assert len(rows(catalog)) == 2
+    definition = json.loads(catalog.get_table('db.view').table_schema.options[_DEFINITION])
+    assert definition['options'] == {'scan.tag-name': 'training'}
+
+
+def test_sql_default_refresh_and_qualified_source(catalog):
+    ctx = sql_context(catalog)
+    ctx.sql('CREATE MATERIALIZED VIEW paimon.db.view AS SELECT id, x FROM paimon.db.source')
+    assert rows(catalog) == []
+    write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
+    reader = ctx.sql_stream('REFRESH MATERIALIZED VIEW paimon.db.view')
+    reader.close()  # The command has already committed, independently of result consumption.
+    assert rows(catalog) == [{'id': 1, 'x': 2.0}]
+
+
+def test_sql_rejects_unsupported_ddl_before_writing(catalog):
+    ctx = sql_context(catalog)
+    for query in [
+        'CREATE OR REPLACE MATERIALIZED VIEW db.view AS SELECT id FROM db.source',
+        'CREATE MATERIALIZED VIEW IF NOT EXISTS db.view AS SELECT id FROM db.source',
+        'CREATE MATERIALIZED VIEW db.view AS SELECT COUNT(*) FROM db.source',
+        'CREATE MATERIALIZED VIEW db.view AS SELECT id FROM db.source; DROP TABLE db.source',
+    ]:
+        with pytest.raises(ValueError):
+            ctx.sql(query)
+        assert 'view' not in catalog.list_tables('db')
+    from pypaimon_rust.datafusion import SQLOptions
+    for method in [ctx.sql_with_options, ctx.sql_stream_with_options]:
+        with pytest.raises(ValueError):
+            method('CREATE MATERIALIZED VIEW db.view AS SELECT id FROM db.source',
+                   SQLOptions().with_allow_ddl(False))
+        assert 'view' not in catalog.list_tables('db')
+
+
+def test_sql_create_does_not_save_unrelated_session_options(catalog):
+    ctx = sql_context(catalog)
+    ctx.sql("SET 'paimon.read.batch-size' = '128'")
+    ctx.sql('CREATE MATERIALIZED VIEW db.view AS SELECT id FROM db.source')
+    definition = json.loads(catalog.get_table('db.view').table_schema.options[_DEFINITION])
+    assert definition['options'] == {}
+
+
+def test_sql_use_namespace_and_plain_select(catalog):
+    ctx = sql_context(catalog)
+    ctx.sql('USE db')
+    ctx.sql('/* example */ CREATE MATERIALIZED VIEW view AS SELECT id FROM source')
+    assert rows(catalog) == []
+    assert pa.Table.from_batches(ctx.sql('SELECT 42 AS n')).to_pylist() == [{'n': 42}]
+
+
+def test_sql_native_statements_and_restrictions(catalog):
+    from pypaimon_rust.datafusion import SQLOptions
+    ctx = sql_context(catalog)
+    ctx.sql('CREATE TABLE db.other (id INT)')
+    ctx.sql('INSERT INTO db.other VALUES (1), (2)')
+    assert pa.Table.from_batches(ctx.sql('SELECT id FROM db.other ORDER BY id')).to_pylist() == [
+        {'id': 1}, {'id': 2}]
+    result = ctx.sql_with_options('SELECT COUNT(*) AS n FROM db.other',
+                                  SQLOptions().with_allow_ddl(False))
+    assert pa.Table.from_batches(result).to_pylist() == [{'n': 2}]
+
+
+def test_sql_materialized_view_with_rest_catalog(native_rest_catalog):
+    from pypaimon import SQLContext
+    catalog = native_rest_catalog
+    catalog.create_database('db', True)
+    catalog.create_table('db.source', Schema.from_pyarrow_schema(pa.schema([
+        ('id', pa.int64()), ('x', pa.float32()), ('y', pa.float32())])), False)
+    write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
+    source = catalog.get_table('db.source')
+    source.create_tag('training', 1)
+    ctx = SQLContext()
+    ctx.register_catalog('paimon', catalog.context.options.to_map(),
+                         default_database='db')
+    ctx.set_current_catalog('paimon')
+    ctx.set_current_database('db')
+    ctx.sql("SET 'paimon.scan.tag-name' = 'training'")
+    ctx.sql('CREATE MATERIALIZED VIEW view AS SELECT id, ARRAY[x,y] AS pose FROM source')
+    write(catalog, [{'id': 2, 'x': 4, 'y': 5}])
+    ctx.sql('REFRESH MATERIALIZED VIEW view')
+    assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}]
+    source.replace_tag('training', 2)
+    ctx.sql('REFRESH MATERIALIZED VIEW view')
+    assert len(rows(catalog)) == 2

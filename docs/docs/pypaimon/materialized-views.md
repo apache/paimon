@@ -24,69 +24,70 @@ under the License.
 
 # Single-node Materialized Views
 
-`MaterializedView` persists a single-table projection and refreshes it on one
-machine without Spark or Ray. Sources can be append or Data Evolution tables
-without primary keys; the result is an unpartitioned append table.
+Create and fully refresh a single-table SQL projection on one machine, without
+Spark or Ray. Install `pypaimon[sql]` and a native runtime supporting
+`SQLContext.register_table`, `table_options` and `current_namespace`.
 
-This experimental API uses Python-specific metadata. It is not compatible with
-Spark `REFRESH MATERIALIZED VIEW`. Incremental refresh is not supported.
+This experimental implementation uses Python-specific metadata. It does not yet
+share Spark's materialized-view format or support incremental refresh.
 
 ## Usage
 
-Given a source with identity columns, `content_key` and a VARIANT `payload`:
-
 ```python
-from pypaimon.table.materialized_view import MaterializedView
+from pypaimon import SQLContext
 
-view = MaterializedView.create(
-    catalog,
-    "training.pose_numeric",
-    "training.topics",
-    projection={
-        "clip_id": "clip_id",
-        "data_revision": "data_revision",
-        "content_key": "content_key",
-        "record_index": "record_index",
-        "joint_x": "try_variant_get(payload, '$[\"joint.x\"]', 'float')",
-        "joint_y": "try_variant_get(payload, '$[\"joint.y\"]', 'float')",
-    },
-    where="content_key = 'topic.robot_pose_raw'",
-    arrays={"pose_values": ["joint_x", "joint_y"]},
-    source_tag="published_training",
-)
-
-MaterializedView(catalog, "training.pose_numeric").refresh()
-table = catalog.get_table("training.pose_numeric")
+ctx = SQLContext()
+ctx.register_catalog("paimon", {"warehouse": "/path/to/warehouse"})
+ctx.set_current_catalog("paimon")
+ctx.set_current_database("training")
+ctx.sql("SET 'paimon.scan.tag-name' = 'published_training'")
+ctx.sql("""
+    CREATE MATERIALIZED VIEW pose_numeric AS
+    SELECT clip_id, data_revision, content_key, record_index,
+           ARRAY[
+               TRY_VARIANT_GET(payload, '$["joint.x"]', 'float'),
+               TRY_VARIANT_GET(payload, '$["joint.y"]', 'float')
+           ] AS pose_values
+    FROM topics
+    WHERE content_key = 'topic.robot_pose_raw'
+""")
+ctx.sql("RESET 'paimon.scan.tag-name'")
+ctx.sql("REFRESH MATERIALIZED VIEW pose_numeric")
 ```
 
-Projections follow `ReadBuilder.with_projection`. VARIANT extraction requires a
-compatible native runtime. Arbitrary SQL, UDFs, joins and aggregates are unsupported.
+The source and destination must belong to the same registered catalog. Sources
+can be append or Data Evolution tables without primary keys; the result is an
+unpartitioned append table. SELECT supports explicit projections, scalar
+expressions and filtering. Joins, subqueries, aggregates, windows, wildcards,
+ordering and limits are unsupported. Use `sql()` or `sql_stream()` for these DDL
+commands; the restricted `sql_with_options` entry points reject them.
 
-`arrays` replaces its component columns with an `ARRAY<T>` in the specified order,
-preserving null elements. Components must have the same type.
+## Read version
 
-## Source version
+Creation stores the session's Paimon snapshot selection parameter in the view:
 
-- No selector: resolve the current snapshot once per refresh.
-- `source_snapshot_id`: always read that snapshot.
-- `source_tag`: freeze the tag's resolved snapshot ID and UUID at creation.
+- No selector: read the current snapshot at each refresh.
+- `SET 'paimon.scan.tag-name' = 'name'`: resolve that tag at each refresh.
+- `SET 'paimon.scan.snapshot-id' = '123'`: read that snapshot on every refresh.
 
-The selectors are mutually exclusive. Missing snapshots, changed table identity,
-or deleted/retargeted tags cause an error. A retained tag remains usable after its
-ordinary snapshot JSON expires. Keep source snapshots available throughout refresh.
+Only one selector may be set. Refresh uses the saved selector, regardless of the
+calling session's SET values. Each refresh captures one snapshot and streams that
+same view, including when the source changes during execution. Missing tags or
+snapshots fail; they never fall back to the latest data. Keep source snapshots
+available throughout refresh.
 
 ## Refresh behavior
 
 Refresh streams Arrow batches and commits the replacement and source progress
 together. Failure before publication preserves the old result; an empty result
-clears it. Failed initial population leaves an empty view; retry with `refresh()`.
+clears it. Failed initial population leaves an empty view; retry with REFRESH.
 If a commit response is lost, inspect the latest snapshot before retrying.
-Changing the output schema or definition requires a new view.
+Changing the output schema, definition or source identity requires a new view.
 
-A POSIX lock rejects overlapping refreshes on the same host, user and temporary
-directory. Other writers do not share this lock: dedicate the destination to this
-API and coordinate cross-host writes externally. Windows is unsupported. Do not
-drop or recreate either table during refresh.
+A POSIX lock rejects overlapping refreshes on the same host and user. Other
+writers do not share this lock: dedicate the destination to this API and
+coordinate cross-host writes externally. Windows is unsupported. Do not drop or
+recreate either table during refresh.
 
-The definition is stored in `python.materialized-view.definition`; output snapshots
-record `python.materialized-view.source-snapshot`. Reopen with the same catalog.
+The definition is stored in `python.materialized-view.definition`; output
+snapshots record `python.materialized-view.source-snapshot`.
