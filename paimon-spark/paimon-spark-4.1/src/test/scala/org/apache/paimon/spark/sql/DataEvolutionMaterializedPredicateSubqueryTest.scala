@@ -138,9 +138,11 @@ class DataEvolutionMaterializedPredicateSubqueryTest
   test("refresh NOT IN across an empty right side and first and last NULL changes") {
     withTable("events", "annotations", "pose_mv") {
       createSources("id INT, k INT", "id INT, k INT")
-      insertEvents("(1, NULL), (2, 7), (3, 9)")
+      insertEvents("(1, NULL), (2, 7)")
       val events = table("events")
       val leftFile = deltaFiles(events, events.latestSnapshot().get()).head.fileName()
+      insertEvents("(3, 9)")
+      val unrelated = deltaFiles(events, events.latestSnapshot().get()).head.fileName()
       val definition = "SELECT id, k FROM events WHERE k NOT IN (SELECT k FROM annotations)"
       createView(definition)
       val initial = targetSnapshot
@@ -148,8 +150,17 @@ class DataEvolutionMaterializedPredicateSubqueryTest
       checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, null), Row(2, 7), Row(3, 9)))
       val stable = targetSql("SELECT _ROW_ID FROM pose_mv WHERE id = 3").head()
 
+      def refreshWithoutUnrelatedFile(): Snapshot = {
+        val result = withUnavailableDataFile(events, unrelated) {
+          sql("REFRESH MATERIALIZED VIEW pose_mv")
+          targetSnapshot
+        }
+        assert(refresh(definition).id() == result.id())
+        result
+      }
+
       sql("INSERT INTO annotations VALUES (11, 7), (12, 8)")
-      val nonNull = refresh(definition)
+      val nonNull = refreshWithoutUnrelatedFile()
       assert(nonNull.nextRowId() == initial.nextRowId())
       checkAnswer(sql("SELECT * FROM pose_mv"), Row(3, 9))
       checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE id = 3"), stable)
@@ -177,7 +188,7 @@ class DataEvolutionMaterializedPredicateSubqueryTest
       val unblockedRow = targetSql("SELECT _ROW_ID FROM pose_mv WHERE id = 3").head()
 
       sql("TRUNCATE TABLE annotations")
-      val empty = refresh(definition)
+      val empty = refreshWithoutUnrelatedFile()
       assert(empty.nextRowId() == unblocked.nextRowId().longValue() + 2L)
       checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, null), Row(2, 7), Row(3, 9)))
       checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE id = 3"), unblockedRow)
@@ -304,6 +315,40 @@ class DataEvolutionMaterializedPredicateSubqueryTest
       val refreshed = refresh(definition)
       assert(refreshed.id() == first.id() + 1L)
       checkAnswer(sql("SELECT id FROM pose_mv"), Seq(Row(1), Row(2)))
+    }
+  }
+
+  test("skip a NULL-blocked branch in the unchanged inputs of DISTINCT") {
+    withTable("events", "annotations", "fallback", "pose_mv") {
+      createSources("id INT, k INT", "id INT, k INT")
+      sql(s"CREATE TABLE fallback (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, 7), (3, 9)")
+      sql("INSERT INTO annotations VALUES (11, NULL)")
+      sql("INSERT INTO fallback SELECT /*+ COALESCE(1) */ * FROM VALUES (1), (2)")
+      val definition =
+        """SELECT DISTINCT id FROM (
+          |  SELECT id FROM events WHERE k NOT IN (SELECT k FROM annotations)
+          |  UNION ALL SELECT id FROM fallback
+          |) combined""".stripMargin
+      createView(definition)
+      val first = targetSnapshot
+      val stable = targetSql("SELECT _ROW_ID FROM pose_mv WHERE id = 2").head()
+
+      sql("INSERT INTO annotations VALUES (12, 7), (13, 9)")
+      val right = table("annotations")
+      val unrelated = deltaFiles(right, right.latestSnapshot().get()).head.fileName()
+      deleteWithDv(1, "fallback")
+      val refreshed = withUnavailableDataFile(right, unrelated) {
+        sql("REFRESH MATERIALIZED VIEW pose_mv")
+        targetSnapshot
+      }
+      assert(refreshed.id() == first.id() + 1L)
+      assert(refreshed.nextRowId() == first.nextRowId())
+      assert(
+        checkQueryRefresh("*", definition, Seq("events", "annotations", "fallback")).id() ==
+          refreshed.id())
+      checkAnswer(sql("SELECT id FROM pose_mv"), Row(2))
+      checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE id = 2"), stable)
     }
   }
 

@@ -28,7 +28,7 @@ import org.apache.paimon.utils.Range
 import org.apache.spark.sql.{AnalysisException, PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.{InternalRow => CatalystRow}
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, BinaryComparison, Coalesce, EqualNullSafe, EqualTo, ExplodeBase, Expression, In, Inline, InSet, IsNotNull, IsNull, JsonTuple, Literal, MetadataAttribute, Not, Or, Stack}
-import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Count, Max, Min, Sum}
 import org.apache.spark.sql.catalyst.optimizer.{PullupCorrelatedPredicates, PushDownPredicates, RewritePredicateSubquery}
 import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Expand, Filter, Generate, HintInfo, Join, JoinHint, Limit, LocalRelation, LogicalPlan, Project, SetOperation, SHUFFLE_MERGE, Union}
@@ -58,6 +58,27 @@ private[spark] object SparkMaterializedQueryRefresh {
         require(
           joinKeys(join).nonEmpty,
           "A materialized JOIN requires a conjunction of same-type scalar equalities between its inputs."
+        )
+      case aggregate: Aggregate =>
+        val groups = aggregate.groupingExpressions
+        require(
+          groups.nonEmpty && groups.forall {
+            case key: AttributeReference => supportedKey(key)
+            case _ => false
+          },
+          "A compound materialized GROUP BY requires supported scalar columns."
+        )
+        val functions = aggregateFunctions(aggregate)
+        require(
+          functions.nonEmpty && functions.forall {
+            expression =>
+              expression.aggregateFunction match {
+                case _: Count => true
+                case _: Min | _: Max | _: Sum | _: Average => !expression.isDistinct
+                case _ => false
+              }
+          },
+          "A compound materialized aggregate requires GROUP BY with COUNT, MIN, MAX, SUM, or AVG."
         )
       case generate: Generate =>
         val supported = generate.generator match {
@@ -145,6 +166,11 @@ private[spark] object SparkMaterializedQueryRefresh {
         }
       )
   }
+
+  private def aggregateFunctions(aggregate: Aggregate): Seq[AggregateExpression] =
+    aggregate.aggregateExpressions.flatMap(_.collect {
+      case expression: AggregateExpression => expression
+    })
 
   private def lowerPredicateSubqueries(query: LogicalPlan): LogicalPlan = {
     if (query.subqueriesAll.isEmpty) return query
@@ -488,6 +514,21 @@ private[spark] object SparkMaterializedQueryRefresh {
         plan.children.forall(canFindChanges)
       case distinct: Distinct =>
         stableDistinctKeys(distinct) && canSplitPartitions(distinct.output, distinct.child)
+      case aggregate: Aggregate =>
+        val groups = aggregate.groupingExpressions
+        groups.forall {
+          case key: AttributeReference => UnsafeRowUtils.isBinaryStable(key.dataType)
+          case _ => false
+        } && canSplitPartitions(groups, aggregate.child) && canProbeKeys(aggregate.child) &&
+        aggregateFunctions(aggregate).forall {
+          expression =>
+            expression.aggregateFunction match {
+              case _: Count => true
+              case min: Min => supportedKey(min.child)
+              case max: Max => supportedKey(max.child)
+              case _ => false
+            }
+        }
       case set: SetOperation =>
         set.output.forall(supportedKey) && set.children.forall(canFindChanges)
       case join: Join =>
@@ -543,6 +584,8 @@ private[spark] object SparkMaterializedQueryRefresh {
           }
         case distinct: Distinct =>
           splitPartitions(distinct, distinct.output, inputs)
+        case aggregate: Aggregate =>
+          splitPartitions(aggregate, aggregate.groupingExpressions, inputs)
         case set: SetOperation =>
           changedSetKeys(set, inputs).flatMap(lookupKeys).map {
             keys =>
@@ -580,21 +623,16 @@ private[spark] object SparkMaterializedQueryRefresh {
       }
       val after = state(before = false)
       val before = if (rightChanged) state(before = true) else after
+      val versioned = versionNotIn(join, leftKey, rightKey, before, after)
 
-      def nullFreeJoin: Join = join.copy(
-        left = Filter(IsNotNull(leftKey), join.left),
-        condition = Some(EqualTo(leftKey, rightKey)))
+      def nullFreeJoin: Join = nullFreeNotIn(join, leftKey, rightKey)
 
       if (before != after) {
-        // A first or last NULL, or an empty right side, can change rows outside the dirty keys.
-        val empty = LocalRelation(join.output)
-        def replacement(state: NotInRight): LogicalPlan = state match {
-          case EmptyRight => Project(join.output, join.left)
-          case NullRight => empty
-          case NonNullRight => nullFreeJoin
+        if (before != NullRight && after != NullRight) {
+          return splitNotInEmptyTransition(join, leftKey, rightKey, inputs, before, after)
         }
-        notInReplacements(join) = (replacement(before), replacement(after))
-        Some(new AffectedRows(join, empty))
+        // A first or last right NULL can change the entire predicate result.
+        Some(new AffectedRows(versioned, LocalRelation(join.output)))
       } else {
         after match {
           case NullRight => None
@@ -607,6 +645,60 @@ private[spark] object SparkMaterializedQueryRefresh {
             }
         }
       }
+    }
+
+    private def nullFreeNotIn(
+        join: Join,
+        leftKey: AttributeReference,
+        rightKey: AttributeReference): Join =
+      join.copy(
+        left = Filter(IsNotNull(leftKey), join.left),
+        condition = Some(EqualTo(leftKey, rightKey)))
+
+    private def versionNotIn(
+        join: Join,
+        leftKey: AttributeReference,
+        rightKey: AttributeReference,
+        before: NotInRight,
+        after: NotInRight): Join = {
+      def replacement(state: NotInRight): LogicalPlan = state match {
+        case EmptyRight => Project(join.output, join.left)
+        case NullRight => LocalRelation(join.output)
+        case NonNullRight => nullFreeNotIn(join, leftKey, rightKey)
+      }
+      notInReplacements(join) = (replacement(before), replacement(after))
+      join
+    }
+
+    private def splitNotInEmptyTransition(
+        join: Join,
+        leftKey: AttributeReference,
+        rightKey: AttributeReference,
+        inputs: Seq[Input],
+        before: NotInRight,
+        after: NotInRight): Option[AffectedRows] = {
+      val left = Seq(leftKey)
+      val right = Seq(rightKey)
+      val changed = changedJoinKeys(join, left, right, inputs)
+      def wholeResult: Option[AffectedRows] =
+        Some(new AffectedRows(join, LocalRelation(join.output)))
+      if (changed.isEmpty) return wholeResult
+      // NULL left keys qualify exactly when the right result is empty.
+      val nullKey = if (leftKey.nullable) {
+        Seq(LocalRelation(Seq(leftKey.newInstance()), Seq(CatalystRow.fromSeq(Seq(null)))))
+      } else Nil
+      lookupKeys(Distinct(union(changed ++ nullKey)))
+        .map {
+          keys =>
+            def restrict(affected: Boolean): Join = {
+              val scoped = join.copy(
+                left = restrictToKeys(join.left, left, keys, affected),
+                right = restrictToKeys(join.right, right, keys, affected))
+              versionNotIn(scoped, leftKey, rightKey, before, after)
+            }
+            new AffectedRows(restrict(affected = true), restrict(affected = false))
+        }
+        .orElse(wholeResult)
     }
 
     private def rightMembershipChanges(
@@ -630,17 +722,23 @@ private[spark] object SparkMaterializedQueryRefresh {
 
     private def splitJoin(join: Join, inputs: Seq[Input]): Option[AffectedRows] = {
       val (leftKeys, rightKeys) = joinKeys(join).unzip
+      val changed = changedJoinKeys(join, leftKeys, rightKeys, inputs)
+      if (changed.isEmpty) return None
+      lookupKeys(Distinct(union(changed))).map(keys => scopeJoin(join, leftKeys, rightKeys, keys))
+    }
+
+    private def changedJoinKeys(
+        join: Join,
+        leftKeys: Seq[AttributeReference],
+        rightKeys: Seq[AttributeReference],
+        inputs: Seq[Input]): Seq[LogicalPlan] = {
       val changed = Seq(join.left -> leftKeys, join.right -> rightKeys).flatMap {
         case (side, keys) =>
           affectedPlan(side, inputs).map {
             rows => Project(keys.map(key => Alias(key, key.name)()), rows)
           }
       }
-      if (changed.isEmpty) return None
-
-      lookupKeys(Distinct(atBothSnapshots(union(changed), inputs))).map {
-        keys => scopeJoin(join, leftKeys, rightKeys, keys)
-      }
+      if (changed.isEmpty) Nil else Seq(atBothSnapshots(union(changed), inputs))
     }
 
     private def scopeJoin(

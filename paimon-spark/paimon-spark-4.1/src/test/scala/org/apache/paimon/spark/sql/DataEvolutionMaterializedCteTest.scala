@@ -161,6 +161,54 @@ class DataEvolutionMaterializedCteTest extends DataEvolutionMaterializedQueryTes
     }
   }
 
+  test("resolve explicit CTE column aliases at creation and refresh") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT, visible BOOLEAN) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, true), (2, false)")
+      val definition =
+        """WITH selected(event_id, included) AS (SELECT id, visible FROM events)
+          |SELECT event_id FROM selected WHERE included""".stripMargin
+      createView(definition)
+      val first = targetSnapshot
+      checkSourcePositions(first, Seq("events"))
+      val stable = targetSql("SELECT _ROW_ID FROM pose_mv WHERE event_id = 1").head()
+      sql("UPDATE events SET visible = true WHERE id = 2")
+      val refreshed = checkQueryRefresh("*", definition, Seq("events"))
+      assert(refreshed.nextRowId() == first.nextRowId().longValue() + 1L)
+      checkAnswer(sql("SELECT event_id FROM pose_mv"), Seq(Row(1), Row(2)))
+      checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE event_id = 1"), stable)
+    }
+  }
+
+  test("resolve CTE sources in the view namespace on every refresh") {
+    val other = "other_cte_namespace"
+    val otherEvents = s"paimon.$other.events"
+    sql(s"CREATE DATABASE paimon.$other")
+    try {
+      withTable("events", "pose_mv", otherEvents) {
+        sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+        sql(s"CREATE TABLE $otherEvents (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+        insertEvents("(1)")
+        sql(s"INSERT INTO $otherEvents VALUES (99)")
+        val definition = "WITH selected AS (SELECT id FROM events) SELECT id FROM selected"
+        createView(definition)
+        val first = targetSnapshot
+        insertEvents("(2)")
+
+        sql(s"USE paimon.$other")
+        try sql(s"REFRESH MATERIALIZED VIEW paimon.$dbName0.pose_mv")
+        finally sql(s"USE paimon.$dbName0")
+
+        val refreshed = targetSnapshot
+        assert(refreshed.id() == first.id() + 1L)
+        checkSourcePositions(refreshed, Seq("events"))
+        checkAnswer(sql("SELECT id FROM pose_mv"), Seq(Row(1), Row(2)))
+      }
+    } finally {
+      sql(s"DROP DATABASE paimon.$other")
+    }
+  }
+
   test("validate deterministic expressions in unused CTE definitions") {
     withTable("events", "pose_mv") {
       sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")

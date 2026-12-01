@@ -21,11 +21,11 @@ package org.apache.paimon.spark
 import org.apache.paimon.table.FileStoreTable
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
-import org.apache.spark.sql.catalyst.analysis.{FunctionRegistry, Resolver, UnresolvedFunction, UnresolvedGenerator, UnresolvedRelation, UnresolvedTableValuedFunction, UnresolvedTVFAliases}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, AttributeReference, Exists, Expression, Generator, InSubquery, LateralSubquery, ListQuery, Not, OuterReference, SubqueryExpression}
+import org.apache.spark.sql.catalyst.analysis.{FunctionRegistry, Resolver, UnresolvedFunction, UnresolvedGenerator, UnresolvedHaving, UnresolvedRelation, UnresolvedSubqueryColumnAliases, UnresolvedTableValuedFunction, UnresolvedTVFAliases}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, AttributeReference, BaseGroupingSets, Exists, Expression, Generator, InSubquery, LateralSubquery, ListQuery, Not, OuterReference, SubqueryExpression}
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, ReplaceExpressions}
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner}
-import org.apache.spark.sql.catalyst.plans.logical.{Distinct, Filter, Generate, Join, LateralJoin, LogicalPlan, OneRowRelation, Project, SetOperation, SubqueryAlias, Union, Unpivot, UnresolvedWith, WithCTE}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Filter, Generate, Join, LateralJoin, LogicalPlan, OneRowRelation, Project, SetOperation, SubqueryAlias, Union, Unpivot, UnresolvedWith, WithCTE}
 import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 
@@ -62,6 +62,9 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
           _: UnresolvedTVFAliases | _: UnresolvedTableValuedFunction | _: UnresolvedWith =>
         true
       case filter: Filter => filter.condition.exists(_.isInstanceOf[SubqueryExpression])
+      case aggregate: Aggregate =>
+        aggregate.groupingExpressions.size > 1 ||
+        aggregate.groupingExpressions.exists(_.isInstanceOf[BaseGroupingSets])
       case project: Project =>
         project.projectList.exists(_.exists {
           case function: UnresolvedFunction =>
@@ -229,7 +232,7 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
         }
         filter.copy(condition = condition, child = qualify(filter.child))
       case _: Project | _: SubqueryAlias | _: Distinct | _: SetOperation | _: Union | _: Generate |
-          _: Join =>
+          _: Join | _: Aggregate | _: UnresolvedHaving | _: UnresolvedSubqueryColumnAliases =>
         qualifyChildren(plan)
       case lateral: LateralJoin =>
         lateral.copy(
