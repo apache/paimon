@@ -96,6 +96,34 @@ class DataEvolutionMaterializedGroupingSetTest extends DataEvolutionMaterialized
     }
   }
 
+  test("read a projected grand total without scanning unrelated target groups") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT, g INT, v INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, 7, 10), (2, 7, 20), (3, 99, 50)")
+      val definition =
+        """SELECT g, grouping_id() AS level, count(*) n, sum(v) total
+          |FROM events GROUP BY ROLLUP(g)""".stripMargin
+      createView(definition)
+
+      sql("UPDATE events SET g = 100 WHERE id = 3")
+      val moved = checkQueryRefresh("*", definition, Seq("events"))
+      val target = table("pose_mv")
+      val detailFiles = deltaFiles(target, moved)
+      assert(detailFiles.size == 1)
+      val stable = targetSql("SELECT _ROW_ID FROM pose_mv WHERE g = 100").head()
+
+      sql("UPDATE events SET v = 15 WHERE id = 1")
+      val updated = withUnavailableDataFile(target, detailFiles.head.fileName()) {
+        sql("REFRESH MATERIALIZED VIEW pose_mv")
+        targetSnapshot
+      }
+      assert(checkQueryRefresh("*", definition, Seq("events")).id() == updated.id())
+      assert(updated.nextRowId() == moved.nextRowId().longValue() + 2L)
+      checkAnswer(sql("SELECT n, total FROM pose_mv WHERE level = 1"), Row(3L, 85L))
+      checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE g = 100"), stable)
+    }
+  }
+
   test("add and remove the total at the first and last input row") {
     withTable("events", "pose_mv") {
       sql(s"CREATE TABLE events (id INT, g INT, v INT) TBLPROPERTIES ($dataEvolutionOptions)")

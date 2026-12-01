@@ -18,7 +18,7 @@
 
 package org.apache.paimon.spark
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, Cast, Coalesce, Divide, EvalMode, Expression, GreaterThan, IntegralDivide, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, Cast, Coalesce, Divide, EqualNullSafe, EvalMode, Expression, GreaterThan, IntegralDivide, Literal}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Count, Sum}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, LogicalPlan, Project}
 import org.apache.spark.sql.types.DoubleType
@@ -37,7 +37,7 @@ private[spark] object SparkGroupingSetTotals {
 
     val grandTotal = totals.head
     // The grand total must be isolated even when every physical grouping key is NULL.
-    val isolated = groupPositions.exists {
+    val separators = groupPositions.filter {
       position =>
         details.forall {
           branch =>
@@ -45,7 +45,7 @@ private[spark] object SparkGroupingSetTotals {
             !branch(position).semanticEquals(grandTotal(position))
         }
     }
-    if (!isolated) return None
+    if (separators.isEmpty) return None
 
     val projected = aggregate.aggregateExpressions.map {
       case alias: Alias => alias.child
@@ -57,6 +57,11 @@ private[spark] object SparkGroupingSetTotals {
     val calls = measurePositions.map(projected(_).asInstanceOf[AggregateExpression])
     val groups =
       groupPositions.map(position => expand.output(position).exprId -> grandTotal(position)).toMap
+    val separatingKeys = separators.map(index => expand.output(index).exprId).toSet
+    val discriminator = projected.zipWithIndex.collectFirst {
+      case (attr: Attribute, position) if separatingKeys.contains(attr.exprId) =>
+        position -> groups(attr.exprId)
+    }
     val groupingValues = projected.zipWithIndex.flatMap {
       case (attr: Attribute, position) => groups.get(attr.exprId).map(position -> _)
       case (literal: Literal, position) => Some(position -> literal)
@@ -118,6 +123,7 @@ private[spark] object SparkGroupingSetTotals {
       groupingValues,
       rowCount,
       averages,
+      discriminator,
       expand.projections.size
     )
   }
@@ -132,9 +138,11 @@ private[spark] object SparkGroupingSetTotals {
       groupingValues: Map[Int, Expression],
       rowCount: Int,
       averages: Map[Int, (Int, Int)],
+      discriminator: Option[(Int, Expression)],
       levels: Int) {
 
-    val maxRows: Long = math.min(refresh.maxRows / levels, measured.maxSourceRows)
+    private val copies = if (discriminator.isDefined) 1L else levels.toLong
+    val maxRows: Long = math.min(refresh.maxRows / copies, measured.maxSourceRows)
 
     def previous(target: LogicalPlan): LogicalPlan = {
       def value(index: Int): Attribute = target.output(measurePositions(index))
@@ -148,10 +156,13 @@ private[spark] object SparkGroupingSetTotals {
           }
           Alias(Sum(contribution).toAggregateExpression(), "rollup")()
       }
-      val combined = Aggregate(Nil, measures, target)
-      // Each source row contributes once to every grouping set.
+      val input = discriminator
+        .map { case (position, key) => Filter(EqualNullSafe(target.output(position), key), target) }
+        .getOrElse(target)
+      val combined = Aggregate(Nil, measures, input)
+      // When the grouping level is hidden, each source row appears once per grouping set.
       val states =
-        combined.output.map(value => IntegralDivide(value, Literal(levels.toLong), EvalMode.LEGACY))
+        combined.output.map(value => IntegralDivide(value, Literal(copies), EvalMode.LEGACY))
       val values = calls.zipWithIndex.map {
         case (call, index) =>
           val state = states(index)
