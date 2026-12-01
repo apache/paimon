@@ -296,11 +296,11 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
           aggregates.nonEmpty && aggregates.forall {
             expression =>
               !expression.isDistinct && (expression.aggregateFunction match {
-                case _: Count | _: Sum | _: Average => true
+                case _: Count | _: Sum | _: Average | _: Min | _: Max => true
                 case _ => false
               })
           },
-          "A scalar materialized view supports COUNT, SUM, and AVG without DISTINCT."
+          "A scalar materialized view supports COUNT, SUM, AVG, MIN, and MAX without DISTINCT."
         )
         BoundDefinition(
           output,
@@ -475,7 +475,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       target => new DataEvolutionMaterializedJoinRefresh(target, lhs, rhs).refresh(query))
   }
 
-  private def sourcePredicate(
+  def sourcePredicate(
       filters: Seq[Expression],
       relation: DataSourceV2Relation,
       table: FileStoreTable): Option[PaimonPredicate] = {
