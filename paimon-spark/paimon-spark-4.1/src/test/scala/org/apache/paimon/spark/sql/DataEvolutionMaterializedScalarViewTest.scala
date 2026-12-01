@@ -42,6 +42,9 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
     "TBLPROPERTIES ('data-evolution.enabled'='true', 'row-tracking.enabled'='true', " +
       "'deletion-vectors.enabled'='true', 'write-only'='true')"
 
+  private val wideKey =
+    "CONCAT_WS('', TRANSFORM(SEQUENCE(1, 20000), n -> SHA2(CAST(n AS STRING), 256)))"
+
   override protected def sparkConf: SparkConf =
     super.sparkConf.set("spark.driver.maxResultSize", "512k")
 
@@ -500,24 +503,11 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       val initial = createAndCheck(query)
       sql("DELETE FROM events WHERE id IN (0, 1023)")
 
-      val records = new AtomicLong()
-      val listener = new SparkListener {
-        override def onStageCompleted(event: SparkListenerStageCompleted): Unit =
-          event.stageInfo.accumulables.valuesIterator
-            .filter(_.name.contains("internal.metrics.input.recordsRead"))
-            .flatMap(_.value)
-            .foreach(value => records.addAndGet(value.asInstanceOf[Long]))
-      }
-      Utils.waitUntilEventEmpty(spark)
-      spark.sparkContext.addSparkListener(listener)
-      try {
+      val records = stageMetric("internal.metrics.input.recordsRead") {
         sql("REFRESH MATERIALIZED VIEW scalar_mv")
-        Utils.waitUntilEventEmpty(spark)
-      } finally {
-        spark.sparkContext.removeSparkListener(listener)
       }
       // Allow the two changed ranges to be read in addition to the one replacement scan.
-      assert(records.get() > 0 && records.get() <= 1032L)
+      assert(records > 0 && records <= 1032L)
       checkResult(query)
       assert(checkProgress().id() == initial.id() + 1L)
     }
@@ -555,10 +545,7 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
   test("rebuild scalar string extrema without collecting their values on the driver") {
     withTable("events", "scalar_mv") {
       createEvents("STRING")
-      sql("""INSERT INTO events
-            |SELECT 1, CONCAT('a', CONCAT_WS('', TRANSFORM(SEQUENCE(1, 20000),
-            |  n -> SHA2(CAST(n AS STRING), 256)))), true, 1, 0
-            |""".stripMargin)
+      sql(s"INSERT INTO events SELECT 1, CONCAT('a', $wideKey), true, 1, 0")
       sql("CREATE MATERIALIZED VIEW scalar_mv AS SELECT MAX(v) AS high FROM events")
       val initial = checkProgress()
       assert(initial.refreshState().scalarAggregates().isEmpty)
@@ -658,6 +645,55 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
     }
   }
 
+  test("probe wide distinct keys within the Spark driver result limit") {
+    withTable("events", "scalar_mv") {
+      createEvents("STRING")
+      sql(s"INSERT INTO events SELECT 1, CONCAT('a', $wideKey), true, 1, 0")
+      val query = "SELECT COUNT(DISTINCT v) AS n FROM events"
+      val initial = createAndCheck(query)
+
+      sql(s"INSERT INTO events SELECT 2, CONCAT('a', $wideKey), true, 1, 0")
+      val duplicate = refreshAndCheck(query, initial)
+      assert(duplicate.nextRowId() == initial.nextRowId())
+      sql(s"INSERT INTO events SELECT 3, CONCAT('b', $wideKey), true, 1, 0")
+      val added = refreshAndCheck(query, duplicate)
+      assert(added.refreshState().scalarAggregates().get(0).count() == 2L)
+    }
+  }
+
+  test("match non-null distinct tuples containing a nested floating point key") {
+    withTable("events", "scalar_mv") {
+      sql(s"CREATE TABLE events (id INT, obj STRUCT<a: DOUBLE, b: INT>) $dataEvolutionProperties")
+      sql("INSERT INTO events VALUES (1, STRUCT(-0.0D, 1))")
+      val query = "SELECT COUNT(DISTINCT obj, 1) AS n FROM events"
+      val initial = createAndCheck(query)
+      sql("INSERT INTO events VALUES (2, STRUCT(0.0D, 1))")
+      val duplicate = refreshAndCheck(query, initial)
+      assert(duplicate.nextRowId() == initial.nextRowId())
+      sql("INSERT INTO events VALUES (3, STRUCT(CAST(NULL AS DOUBLE), 2)), (4, NULL)")
+      refreshAndCheck(query, duplicate)
+      checkAnswer(sql("SELECT * FROM scalar_mv"), Row(2L))
+    }
+  }
+
+  test("filter unchanged rows by sampled keys before shuffling") {
+    withTable("events", "scalar_mv") {
+      createEvents()
+      sql("""INSERT INTO events
+            |SELECT CAST(id AS INT), CAST((id % 1024) * 4 + (id DIV 1024) AS INT), true, 1, 0
+            |FROM range(0, 4096, 1, 4)""".stripMargin)
+      val query = "SELECT COUNT(DISTINCT v) AS n FROM events"
+      val initial = createAndCheck(query)
+      sql("INSERT INTO events VALUES (4096, 2000, true, 1, 0)")
+      val records = stageMetric("internal.metrics.shuffle.write.recordsWritten") {
+        sql("REFRESH MATERIALIZED VIEW scalar_mv")
+      }
+      assert(records > 0 && records < 128L)
+      checkResult(query)
+      assert(checkProgress().id() == initial.id() + 1L)
+    }
+  }
+
   test("preserve native Spark errors for computed DISTINCT inputs under FILTER") {
     withTable("events", "scalar_mv") {
       createEvents("STRING")
@@ -694,6 +730,24 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
     sql(s"""CREATE TABLE events (
            |  id INT, v $valueType, enabled BOOLEAN, marker INT, unrelated INT
            |) $dataEvolutionProperties""".stripMargin)
+
+  private def stageMetric(name: String)(run: => Unit): Long = {
+    val records = new AtomicLong()
+    val listener = new SparkListener {
+      override def onStageCompleted(event: SparkListenerStageCompleted): Unit =
+        event.stageInfo.accumulables.valuesIterator
+          .filter(_.name.contains(name))
+          .flatMap(_.value)
+          .foreach(value => records.addAndGet(value.asInstanceOf[Long]))
+    }
+    Utils.waitUntilEventEmpty(spark)
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      run
+      Utils.waitUntilEventEmpty(spark)
+    } finally spark.sparkContext.removeSparkListener(listener)
+    records.get()
+  }
 
   private def createAndCheck(query: String): Snapshot = {
     sql(s"CREATE MATERIALIZED VIEW scalar_mv AS $query")

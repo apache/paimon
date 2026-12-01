@@ -625,8 +625,15 @@ final private[spark] class SparkMaterializedScalar(
       val keys = args.zipWithIndex.map { case (arg, index) => Alias(arg, s"key_$index")() }
       val condition = (args.map(IsNotNull) ++ call.filter).reduceLeft[Expression](And)
       val tuples = Project(keys, Filter(condition, aggregate.child))
-      val delta =
-        membership.delta(tuples, args, before, after, changes, unchanged, call.filter.toSeq)
+      val delta = membership.delta(
+        tuples,
+        args,
+        before,
+        after,
+        changes,
+        unchanged,
+        call.filter.toSeq,
+        nullableKeys = false)
       val sum = Alias(Sum(delta.output.last).toAggregateExpression(), "difference")()
       val result = collect(Aggregate(Nil, Seq(sum), delta)).head
       if (result.isNullAt(0)) {

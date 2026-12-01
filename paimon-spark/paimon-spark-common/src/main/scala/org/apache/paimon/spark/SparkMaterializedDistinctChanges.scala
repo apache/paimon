@@ -24,10 +24,10 @@ import org.apache.paimon.utils.Range
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, AttributeReference, EqualNullSafe, EqualTo, Expression, In, IsNull, Literal, Or}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, EqualNullSafe, EqualTo, Expression, In, IsNull, Literal, Or}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
 import org.apache.spark.sql.catalyst.plans.LeftAnti
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LocalRelation, LogicalPlan, Project, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, HintInfo, Join, JoinHint, LocalRelation, LogicalPlan, Project, SHUFFLE_MERGE, Union}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 
 import java.util.{List => JList}
@@ -46,7 +46,8 @@ final private[spark] class SparkMaterializedDistinctChanges(
       after: FileStoreTable,
       changes: JList[Range],
       unchanged: JList[Range],
-      filters: Seq[Expression] = Nil): LogicalPlan = {
+      filters: Seq[Expression] = Nil,
+      nullableKeys: Boolean = true): LogicalPlan = {
     def read(input: FileStoreTable, ranges: JList[Range], extra: Seq[Expression]): LogicalPlan = {
       val pushed =
         Option(input).flatMap(SparkMaterializedView.sourcePredicate(filters ++ extra, relation, _))
@@ -65,37 +66,51 @@ final private[spark] class SparkMaterializedDistinctChanges(
         (attribute, index)
     }
     val sampleLimit = maxSampleKeys(candidates, columns.nonEmpty)
-    val (dirty, extra) = if (sampleLimit > 0) {
+    val sample = if (sampleLimit > 0) {
       // A single output partition bounds how many serialized keys can reach the driver.
-      val sample = PaimonUtils
+      val rows = PaimonUtils
         .createDataset(spark, candidates)
         .coalesce(1)
         .queryExecution
         .executedPlan
         .executeTake(sampleLimit + 1)
         .toSeq
-      if (sample.isEmpty) {
+      if (rows.isEmpty) {
         return LocalRelation(candidates.output)
       }
-      if (sample.size <= sampleLimit) {
-        val extra = columns.map { case (column, index) => matchSample(column, index, sample) }
-        (LocalRelation(candidates.output, sample), extra)
-      } else {
-        (candidates, Nil)
-      }
+      Option(rows).filter(_.size <= sampleLimit)
     } else {
-      (candidates, Nil)
+      None
     }
 
+    val dirty = sample.map(LocalRelation(candidates.output, _)).getOrElse(candidates)
+    val extra = sample.toSeq.flatMap {
+      rows => columns.map { case (column, index) => matchSample(column, index, rows) }
+    }
     val remaining = read(after, unchanged, extra)
+    // File bounds may overlap many irrelevant rows. Filter projected keys before shuffling.
+    val eligible = sample
+      .map {
+        rows =>
+          val predicates = remaining.output.zipWithIndex.map {
+            case (column, index) => matchSample(column, index, rows)
+          }
+          Filter(predicates.reduceLeft[Expression](And), remaining)
+      }
+      .getOrElse(remaining)
     // Both pinned inputs originate from the same analyzed relation.
-    val probe = Project(remaining.output.map(attr => Alias(attr, attr.name)()), remaining)
+    val probe = Project(eligible.output.map(attr => Alias(attr, attr.name)()), eligible)
     val equalKeys = dirty.output
       .dropRight(1)
       .zip(probe.output)
-      .map { case (left, right) => EqualNullSafe(left, right) }
+      .map {
+        case (left, right) =>
+          if (nullableKeys) EqualNullSafe(left, right) else EqualTo(left, right)
+      }
       .reduceLeft[Expression](And)
-    Join(dirty, probe, LeftAnti, Some(equalKeys), JoinHint.NONE)
+    // A small candidate set does not bound the surviving rows or their serialized keys.
+    val shuffle = JoinHint(None, Some(HintInfo(Some(SHUFFLE_MERGE))))
+    Join(dirty, probe, LeftAnti, Some(equalKeys), shuffle)
   }
 
   private def summarize(before: LogicalPlan, after: LogicalPlan): LogicalPlan = {
@@ -130,10 +145,7 @@ final private[spark] class SparkMaterializedDistinctChanges(
     }
   }
 
-  private def matchSample(
-      column: AttributeReference,
-      index: Int,
-      sample: Seq[InternalRow]): Expression = {
+  private def matchSample(column: Attribute, index: Int, sample: Seq[InternalRow]): Expression = {
     val (nulls, values) = sample.partition(_.isNullAt(index))
     val membership = In(
       column,
