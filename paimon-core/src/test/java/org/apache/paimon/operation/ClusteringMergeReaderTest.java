@@ -23,6 +23,8 @@ import org.apache.paimon.KeyValue;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.mergetree.compact.DeduplicateMergeFunction;
+import org.apache.paimon.options.MemorySize;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.EmptyRecordReader;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.types.DataTypes;
@@ -91,7 +93,11 @@ class ClusteringMergeReaderTest {
     void testPendingBatchCanBeHandedOffAfterSkippingRows() throws Exception {
         RowType keyType = RowType.builder().field("id", DataTypes.INT()).build();
         RowType valueType = RowType.of(DataTypes.INT());
-        CoreOptions options = new CoreOptions(singletonMap(CoreOptions.READ_BATCH_SIZE.key(), "2"));
+        CoreOptions options =
+                new CoreOptions(
+                        new Options()
+                                .set(CoreOptions.READ_BATCH_SIZE, 2)
+                                .set(CoreOptions.SORT_SPILL_BUFFER_SIZE, MemorySize.ofBytes(256)));
         List<KeyValue> updates =
                 Arrays.asList(
                         new KeyValue().replace(GenericRow.of(1), RowKind.INSERT, GenericRow.of(1)),
@@ -114,25 +120,22 @@ class ClusteringMergeReaderTest {
             List<Integer> remaining =
                     consumer.submit(
                                     () -> {
+                                        List<Integer> values = new ArrayList<>();
                                         try {
-                                            List<Integer> values = new ArrayList<>();
                                             KeyValue record;
                                             while ((record = firstBatch.next()) != null) {
                                                 values.add(record.value().getInt(0));
                                             }
-                                            return values;
                                         } finally {
                                             firstBatch.releaseBatch();
                                         }
+                                        assertThat(values).containsExactly(2);
+                                        reader.forEachRemaining(
+                                                record -> values.add(record.value().getInt(0)));
+                                        return values;
                                     })
                             .get(30, SECONDS);
-            assertThat(remaining).containsExactly(2);
-
-            RecordReader.RecordIterator<KeyValue> nextBatch = reader.readBatch();
-            assertThat(nextBatch.next().value().getInt(0)).isEqualTo(3);
-            assertThat(nextBatch.next()).isNull();
-            nextBatch.releaseBatch();
-            assertThat(reader.readBatch()).isNull();
+            assertThat(remaining).containsExactly(2, 3);
         } finally {
             consumer.shutdownNow();
         }

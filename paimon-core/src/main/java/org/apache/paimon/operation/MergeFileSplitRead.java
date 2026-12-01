@@ -55,7 +55,6 @@ import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.ProjectedRow;
-import org.apache.paimon.utils.TypeUtils;
 import org.apache.paimon.utils.UserDefinedSeqComparator;
 
 import javax.annotation.Nullable;
@@ -84,7 +83,6 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
     private final CoreOptions options;
     private final TableSchema tableSchema;
     private final RowType keyType;
-    private final RowType valueType;
     private final FileIO fileIO;
     private final KeyValueFileReaderFactory.Builder readerFactoryBuilder;
     private final Comparator<InternalRow> keyComparator;
@@ -113,7 +111,6 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
         this.options = options;
         this.tableSchema = schema;
         this.keyType = keyType;
-        this.valueType = valueType;
         this.readerFactoryBuilder = readerFactoryBuilder;
         this.fileIO = readerFactoryBuilder.fileIO();
         this.keyComparator = keyComparator;
@@ -148,9 +145,16 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
         RowType adjustedReadType = adjustReadType(readType);
 
         readerFactoryBuilder.withReadValueType(adjustedReadType);
-        // Key-only deletes can contain nulls in logically non-nullable value columns.
-        mergeSorter.setProjectedValueType(
-                TypeUtils.withNullableFieldsFrom(adjustedReadType, valueType));
+        RowType bufferType = adjustedReadType;
+        if (options.pkClusteringMergeOnRead()) {
+            // The clustering merge buffers key-only deletes that can omit projected values.
+            bufferType =
+                    adjustedReadType.copy(
+                            adjustedReadType.getFields().stream()
+                                    .map(field -> field.copy(true))
+                                    .collect(Collectors.toList()));
+        }
+        mergeSorter.setProjectedValueType(bufferType);
 
         // reset rather than latch: this method may be called again
         outerReadType = adjustedReadType != readType ? readType : null;

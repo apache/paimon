@@ -83,22 +83,6 @@ public class TypeUtils {
                 Arrays.stream(mapping).mapToObj(fields::get).collect(Collectors.toList()));
     }
 
-    /** Allows the projection to serialize nullable values from the physical row type. */
-    public static RowType withNullableFieldsFrom(RowType projection, RowType physicalType) {
-        return projection.copy(
-                projection.getFields().stream()
-                        .map(
-                                field ->
-                                        physicalType.containsField(field.id())
-                                                        && physicalType
-                                                                .getField(field.id())
-                                                                .type()
-                                                                .isNullable()
-                                                ? field.copy(true)
-                                                : field)
-                        .collect(Collectors.toList()));
-    }
-
     public static RowType project(RowType inputType, List<String> names) {
         List<DataField> fields = inputType.getFields();
         List<String> fieldNames = fields.stream().map(DataField::name).collect(Collectors.toList());

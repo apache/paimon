@@ -131,7 +131,7 @@ case class PaimonScan(
   // Since Spark 3.4
   override def outputOrdering(): Array[SortOrder] = {
     if (
-      coreOptions.pkClusteringOverride() || !shouldDoBucketedScan ||
+      coreOptions.pkClusteringMergeOnRead() || !shouldDoBucketedScan ||
       inputPartitions.exists(!_.isInstanceOf[PaimonBucketedInputPartition])
     ) {
       return Array.empty

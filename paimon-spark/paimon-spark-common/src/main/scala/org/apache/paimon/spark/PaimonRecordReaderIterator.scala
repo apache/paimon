@@ -81,7 +81,7 @@ case class PaimonRecordReaderIterator(
   // Initialize before readBatch() so the first batch's elapsed time is not reset to zero.
   private var readBatchTimeNs: Long = 0L
   private var currentIterator: RecordReader.RecordIterator[PaimonInternalRow] =
-    PaimonUtils.withFailureCleanup(readBatch())(close())
+    PaimonUtils.withFailureCleanup(readBatch())(reader.close())
   private var advanced = false
   private var currentResult: PaimonInternalRow = _
 
@@ -110,11 +110,8 @@ case class PaimonRecordReaderIterator(
         currentResult = null
       }
     } finally {
-      try {
-        reader.close()
-      } finally {
-        PaimonUtils.unsetInputFileName()
-      }
+      reader.close()
+      PaimonUtils.unsetInputFileName()
     }
   }
 
