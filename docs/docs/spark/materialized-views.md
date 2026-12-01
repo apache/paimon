@@ -38,23 +38,19 @@ database. Qualify a source name when it is in another database or catalog.
 ## Create a materialized view
 
 ```sql
-CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name
-  [PARTITIONED BY (column_name [, ...])]
-  AS query;
+CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name AS query;
 ```
 
-The statement creates a Data Evolution backing table with `type=materialized-table` and deletion
-vectors, then populates it synchronously. The backing table is unpartitioned by default.
-Columns in `PARTITIONED BY` must appear in the query output. Source and target partitioning are
-independent.
+The statement creates an unpartitioned Data Evolution backing table with
+`type=materialized-table` and deletion vectors, then populates it synchronously.
 The backing table inherits the catalog's file format. It supports Parquet, ROW, ORC,
 and Avro. Paimon uses Parquet by default.
 In Spark, the view exposes the columns of the `SELECT`.
 Paimon stores the query in the backing table's `materialized-table.definition-query`
-property. For an unpartitioned projection of one source with no `WHERE` or `DISTINCT`, the
-backing files preserve source row IDs through their `firstRowId` and row count. Deletion vectors
-hide positions of deleted source rows. Other query shapes and partitioned backing tables
-allocate target row IDs.
+property. For a plain `SELECT` over one source table with no `WHERE` or `DISTINCT`, the backing
+files preserve source row IDs through their `firstRowId` and row count. Deletion vectors hide
+positions of deleted source rows. Filtered projections, distinct projections, joins, and
+aggregates allocate target row IDs.
 
 ```sql
 CREATE TABLE paimon.default.events (
@@ -92,10 +88,9 @@ SELECT * FROM paimon.default.pose_mv ORDER BY id;
 ```
 
 For a single-source projection without `DISTINCT`, the refresh pins the latest source snapshot
-and evaluates changes on the Spark driver. An unpartitioned view whose query omits `WHERE`
-rebuilds affected target row-ID ranges. A filtered query or a partitioned view evaluates the
-affected rows in the previous and current source snapshots, then applies the change in the
-count of each projected result. Both paths handle
+and evaluates changes on the Spark driver. A query without `WHERE` rebuilds affected target
+row-ID ranges. A filtered query evaluates the affected rows in the previous and current source
+snapshots, then applies the change in the count of each projected result. Both paths handle
 partial-column updates and deletion-vector changes. Paimon commits the refreshed data and source
 progress in the same target snapshot. An unchanged source keeps the current target snapshot.
 Paimon can rebuild the view when the source read schema changes, the required source history
