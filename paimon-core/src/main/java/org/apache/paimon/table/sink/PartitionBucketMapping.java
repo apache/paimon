@@ -23,10 +23,12 @@ import org.apache.paimon.manifest.FileEntry;
 import org.apache.paimon.manifest.SimpleFileEntry;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.utils.ExceptionUtils;
 
 import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Cache;
 import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caffeine;
 
+import java.io.FileNotFoundException;
 import java.io.Serializable;
 import java.util.Collections;
 import java.util.HashMap;
@@ -90,22 +92,30 @@ public class PartitionBucketMapping implements Serializable {
      * bucket count and an empty partition map.
      *
      * <p>For partitioned tables, the method scans all manifest entries and records the {@code
-     * totalBuckets} value for each partition. If the scan fails for any reason, a fallback mapping
-     * with only the default bucket count is returned.
+     * totalBuckets} value for each partition. If a manifest disappears while scanning, a fallback
+     * mapping with only the default bucket count is returned so that writers which do not need to
+     * restore existing files can continue.
      *
      * @param table the {@link FileStoreTable} to load the mapping from
      * @return a {@link PartitionBucketMapping} reflecting the current bucket layout of the table
      */
     public static PartitionBucketMapping loadFromTable(FileStoreTable table) {
-        if (!table.coreOptions().partitionBucketMappingCacheEnabled()) {
-            return loadFromTableWithoutCache(table);
-        }
+        try {
+            if (!table.coreOptions().partitionBucketMappingCacheEnabled()) {
+                return loadFromTableWithoutCache(table);
+            }
 
-        CacheKey key = CacheKey.from(table);
-        return getOrLoad(
-                key,
-                table.coreOptions().partitionBucketMappingCacheMaxEntries(),
-                () -> loadFromTableWithoutCache(table));
+            CacheKey key = CacheKey.from(table);
+            return getOrLoad(
+                    key,
+                    table.coreOptions().partitionBucketMappingCacheMaxEntries(),
+                    () -> loadFromTableWithoutCache(table));
+        } catch (RuntimeException e) {
+            if (ExceptionUtils.findThrowable(e, FileNotFoundException.class).isPresent()) {
+                return new PartitionBucketMapping(table.schema().numBuckets());
+            }
+            throw e;
+        }
     }
 
     static PartitionBucketMapping getOrLoad(
