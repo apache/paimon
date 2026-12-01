@@ -786,7 +786,7 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
     }
   }
 
-  test("rebuild before collecting a delta that exceeds the Spark driver result limit") {
+  test("append a join delta larger than the Spark driver result limit") {
     withTable("events", "annotations", "pose_mv") {
       createSources("INT")
       sql("ALTER TABLE events ADD COLUMNS (payload STRING)")
@@ -809,10 +809,10 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
       checkAnswer(
         sql("SELECT version, count(*) FROM pose_mv GROUP BY version"),
         Seq(Row(11, 2048L), Row(12, 2048L)))
-      val rebuilt = checkProgress()
-      assert(rebuilt.id() == first.id() + 1L)
-      assert(rebuilt.commitKind() == Snapshot.CommitKind.OVERWRITE)
-      assert(rebuilt.nextRowId() == first.nextRowId().longValue() + 4096L)
+      val appended = checkProgress()
+      assert(appended.id() == first.id() + 1L)
+      assert(appended.commitKind() == Snapshot.CommitKind.APPEND)
+      assert(appended.nextRowId() == first.nextRowId().longValue() + 2048L)
     }
   }
 

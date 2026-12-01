@@ -154,6 +154,9 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
     (normalized, sources.filter(used.contains))
   }
 
+  override def preferIncrementalQuery(plan: LogicalPlan): Boolean =
+    SparkMaterializedQueryRefresh.preferIncrementalQuery(plan)
+
   override def bind(spark: SparkSession, plan: LogicalPlan): FileStoreTable => Unit =
     SparkMaterializedQueryRefresh.bind(spark, plan)
 

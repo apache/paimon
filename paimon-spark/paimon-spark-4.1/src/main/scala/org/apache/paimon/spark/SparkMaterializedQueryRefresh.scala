@@ -27,11 +27,11 @@ import org.apache.paimon.utils.Range
 
 import org.apache.spark.sql.{AnalysisException, PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.{InternalRow => CatalystRow}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, BinaryComparison, Coalesce, EqualNullSafe, EqualTo, ExplodeBase, Expression, GreaterThan, In, Inline, InSet, IsNotNull, IsNull, JsonTuple, Literal, MetadataAttribute, Not, Or, Stack}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, AttributeReference, AttributeSet, BinaryComparison, Cast, Coalesce, EqualNullSafe, EqualTo, ExplodeBase, Expression, GreaterThan, In, Inline, InSet, IsNotNull, IsNull, JsonTuple, Literal, MetadataAttribute, Multiply, Not, Or, Stack}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Count, Max, Min, Sum}
 import org.apache.spark.sql.catalyst.optimizer.{ColumnPruning, PullupCorrelatedPredicates, PushDownPredicates, RewritePredicateSubquery}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
-import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
+import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Expand, Filter, Generate, GlobalLimit, HintInfo, Join, JoinHint, Limit, LocalLimit, LocalRelation, LogicalPlan, Project, SetOperation, SHUFFLE_MERGE, Sort, Union, Window}
 import org.apache.spark.sql.catalyst.trees.TreePattern.WINDOW
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
@@ -55,6 +55,39 @@ private[spark] object SparkMaterializedQueryRefresh {
   private val DistributedLookupHint = JoinHint(None, Some(HintInfo(Some(SHUFFLE_MERGE))))
   private val SelectRequirement = "Query refresh requires a SELECT over Data Evolution tables."
 
+  // A key probe runs independently of the surrounding query and must preserve its evaluation.
+  private def canProbeKeys(plan: LogicalPlan): Boolean =
+    !plan.exists(node => !canProbeExpressions(node.expressions))
+
+  private def canProbeExpressions(expressions: Seq[Expression]): Boolean =
+    !expressions.exists(_.exists {
+      case _: Attribute | _: Literal | _: Alias | _: BinaryComparison | _: In | _: InSet | _: And |
+          _: Or | _: Not | _: IsNull | _: IsNotNull =>
+        false
+      case cast: Cast
+          if cast.child.isInstanceOf[Literal] &&
+            Cast.canUpCast(cast.child.dataType, cast.dataType) =>
+        false
+      case _ => true
+    })
+
+  private def canMeasureGroups(aggregate: Aggregate): Boolean =
+    // A derived delta can evaluate FILTER and its arguments in a different order.
+    canProbeExpressions(aggregateFunctions(aggregate).flatMap {
+      call => call.aggregateFunction.children ++ call.filter.toSeq
+    })
+
+  def preferIncrementalQuery(plan: LogicalPlan): Boolean = plan match {
+    case aggregate: Aggregate if canProbeKeys(aggregate.child) && canMeasureGroups(aggregate) =>
+      SparkScalarAggregateRefresh.bind(aggregate).isDefined ||
+      SparkGroupedAggregateRefresh.bind(aggregate).isDefined ||
+      (aggregate.groupingExpressions.nonEmpty &&
+        SparkGroupedAggregateRefresh.bindAppend(aggregate).isDefined)
+    case PhysicalOperation(projects, filters, join: Join) =>
+      joinKeys(join).nonEmpty && canProbeExpressions(projects ++ filters)
+    case _ => false
+  }
+
   def bind(spark: SparkSession, query: LogicalPlan): FileStoreTable => Unit = {
     val orderedLimit = SparkMaterializedTopKRefresh.orderedLimitOperators(query)
     query.foreachWithSubqueries {
@@ -69,7 +102,7 @@ private[spark] object SparkMaterializedQueryRefresh {
       case aggregate: Aggregate =>
         val groups = aggregate.groupingExpressions
         require(
-          groups.nonEmpty && groups.forall {
+          groups.forall {
             case key: AttributeReference => supportedKey(key)
             case _ => false
           },
@@ -491,6 +524,8 @@ private[spark] object SparkMaterializedQueryRefresh {
       if (needsSetInputFilter(plan)) FullQuery
       else {
         val selected = distinctStrategy(plan)
+          .orElse(joinCountStrategy(plan))
+          .orElse(scalarAggregateStrategy(plan))
           .orElse(groupedAggregateStrategy(plan))
           .orElse(fullOuterStrategy(plan))
           .getOrElse {
@@ -559,18 +594,6 @@ private[spark] object SparkMaterializedQueryRefresh {
       case _ => false
     }
 
-    // A key probe runs independently of the surrounding query and must preserve its evaluation.
-    private def canProbeKeys(plan: LogicalPlan): Boolean =
-      !plan.exists(node => !canProbeExpressions(node.expressions))
-
-    private def canProbeExpressions(expressions: Seq[Expression]): Boolean =
-      !expressions.exists(_.exists {
-        case _: Attribute | _: Literal | _: Alias | _: BinaryComparison | _: In | _: InSet |
-            _: And | _: Or | _: Not | _: IsNull | _: IsNotNull =>
-          false
-        case _ => true
-      })
-
     private def rowStrategy(original: LogicalPlan): Strategy = {
       if (!canFindChanges(original)) {
         FullQuery
@@ -608,11 +631,164 @@ private[spark] object SparkMaterializedQueryRefresh {
       case _ => None
     }
 
-    private def canMeasureGroups(aggregate: Aggregate): Boolean =
-      // A derived delta can evaluate FILTER and its arguments in a different order.
-      canProbeExpressions(aggregateFunctions(aggregate).flatMap {
-        call => call.aggregateFunction.children ++ call.filter.toSeq
-      })
+    private def joinCountStrategy(plan: LogicalPlan): Option[Strategy] = plan match {
+      case aggregate: Aggregate if aggregate.groupingExpressions.isEmpty =>
+        (aggregate.aggregateExpressions, aggregate.child) match {
+          case (Seq(Alias(call: AggregateExpression, _)), join: Join)
+              if join.joinType == Inner && canFindChanges(join) && !call.isDistinct &&
+                call.filter.isEmpty && call.aggregateFunction.isInstanceOf[Count] &&
+                call.aggregateFunction.children == Seq(Literal(1)) =>
+            val (leftKeys, rightKeys) = joinKeys(join).unzip
+            Some(new Strategy {
+              override def write(inputs: Seq[Input], sink: Target): Unit = {
+                if (inputRows(join, inputs) * 2 > Long.MaxValue) {
+                  sink.rebuild("The join count can exceed the signed delta range.")
+                }
+                val leftChanges =
+                  joinCountContribution(join, fromLeft = true, leftKeys, rightKeys, inputs)
+                val rightChanges =
+                  joinCountContribution(join, fromLeft = false, rightKeys, leftKeys, inputs)
+                val contributions = Seq(leftChanges, rightChanges).flatten
+                if (contributions.nonEmpty) {
+                  val delta = union(contributions)
+                  val count =
+                    Alias(Sum(delta.output.head).toAggregateExpression(), "count_change")()
+                  val total = Aggregate(Nil, Seq(count), delta)
+                  val target = DataSourceV2Relation.create(SparkTable(sink.readTable()), None, None)
+                  val result = Project(
+                    Seq(
+                      Alias(
+                        Add(target.output.head, Coalesce(Seq(count.toAttribute, Literal(0L)))),
+                        aggregate.output.head.name)()),
+                    Join(target, total, Cross, None, JoinHint.NONE)
+                  )
+                  SparkMaterializedRowChanges.stage(spark, target, result, sink)
+                }
+              }
+            })
+          case _ => None
+        }
+      case _ => None
+    }
+
+    private def joinCountContribution(
+        join: Join,
+        fromLeft: Boolean,
+        keys: Seq[AttributeReference],
+        peerKeys: Seq[AttributeReference],
+        inputs: Seq[Input]): Option[LogicalPlan] = {
+      val (side, peer) = if (fromLeft) (join.left, join.right) else (join.right, join.left)
+      def eligible(plan: LogicalPlan, source: LogicalPlan): LogicalPlan =
+        conjunction(nonNullJoinKeys(join, source).map(IsNotNull(_)))
+          .map(Filter(_, plan))
+          .getOrElse(plan)
+
+      splitAffected(side, inputs).flatMap {
+        rows =>
+          def signed(before: Boolean, sign: Long): LogicalPlan =
+            Project(
+              keys :+ Alias(Literal(sign), "direction")(),
+              eligible(pin(rows.changed, inputs, before), side))
+          val changes = union(Seq(signed(before = true, -1L), signed(before = false, 1L)))
+          val direction = Alias(Sum(changes.output.last).toAggregateExpression(), "key_change")()
+          val changedKeys = changes.output.dropRight(1)
+          val delta = cache(
+            Filter(
+              Not(EqualTo(direction.toAttribute, Literal(0L))),
+              Aggregate(changedKeys, changedKeys :+ direction, changes)))
+          lookupKeys(Project(changedKeys, delta)).map {
+            lookup =>
+              // delta(L join R) = delta(L) join R_after + L_before join delta(R).
+              val scoped = restrictJoinPeer(eligible(peer, peer), peerKeys, lookup)
+              val count = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "peer_count")()
+              val peers =
+                Aggregate(peerKeys, peerKeys :+ count, pin(scoped, inputs, before = !fromLeft))
+              val condition = conjunction(delta.output.dropRight(1).zip(peers.output).map {
+                case (left, right) => EqualNullSafe(left, right)
+              })
+              val pairs = Join(delta, peers, Inner, condition, JoinHint.NONE)
+              Project(
+                Seq(Alias(Multiply(delta.output.last, peers.output.last), "pair_change")()),
+                pairs)
+          }
+      }
+    }
+
+    private def scalarAggregateStrategy(plan: LogicalPlan): Option[Strategy] = plan match {
+      case aggregate: Aggregate
+          if aggregate.groupingExpressions.isEmpty && canFindChanges(aggregate.child) &&
+            canProbeKeys(aggregate.child) && canMeasureGroups(aggregate) =>
+        SparkScalarAggregateRefresh.bind(aggregate).map {
+          scalar =>
+            new Strategy {
+              override def write(inputs: Seq[Input], sink: Target): Unit = {
+                if (inputRows(aggregate.child, inputs) > scalar.maxRows) {
+                  sink.rebuild("A scalar aggregate cannot reproduce the previous result exactly.")
+                }
+                splitAffected(aggregate.child, inputs).foreach {
+                  rows =>
+                    val target =
+                      DataSourceV2Relation.create(SparkTable(sink.readTable()), None, None)
+                    val result = scalar.result(
+                      target,
+                      replay(rows.changed, inputs, before = true),
+                      replay(rows.changed, inputs, before = false),
+                      replay(rows.remaining, inputs, before = false),
+                      distinctScalarChanges(_, rows, inputs),
+                      cache,
+                      plan => compactSample(spark, plan, 1).flatMap(_.headOption),
+                      hasRows
+                    )
+                    result match {
+                      case Some(updated) =>
+                        SparkMaterializedRowChanges.stage(spark, target, updated, sink)
+                      case None => sink.rebuild("The scalar aggregate needs a new baseline.")
+                    }
+                }
+              }
+            }
+        }
+      case PhysicalOperation(projects, filters, aggregate: Aggregate)
+          if aggregate.groupingExpressions.isEmpty && canFindChanges(aggregate.child) &&
+            canProbeKeys(aggregate.child) && canMeasureGroups(aggregate) &&
+            canProbeExpressions(projects ++ filters) =>
+        SparkGroupedAggregateRefresh.bindChangedKeys(aggregate).map {
+          measured =>
+            new Strategy {
+              override def write(inputs: Seq[Input], sink: Target): Unit = {
+                if (inputRows(aggregate.child, inputs) > measured.maxSourceRows) {
+                  sink.rebuild("A scalar aggregate cannot reproduce the previous result exactly.")
+                }
+                affectedPlan(aggregate.child, inputs).foreach {
+                  changed =>
+                    val delta = measured.changes(
+                      replay(changed, inputs, before = true),
+                      replay(changed, inputs, before = false))
+                    if (hasRows(delta)) sink.rebuild("A scalar aggregate has unprojected state.")
+                }
+              }
+            }
+        }
+      case _ => None
+    }
+
+    private def distinctScalarChanges(
+        call: AggregateExpression,
+        rows: AffectedRows,
+        inputs: Seq[Input]): Option[LogicalPlan] = {
+      val arguments = call.aggregateFunction.children
+      def qualifying(plan: LogicalPlan): LogicalPlan = {
+        val condition = conjunction(call.filter.toSeq ++ arguments.map(IsNotNull(_)))
+        val filtered = condition.map(Filter(_, plan)).getOrElse(plan)
+        Project(arguments.map(Alias(_, "distinct_arg")()), filtered)
+      }
+      SparkQueryDistinctChanges.plan(
+        spark,
+        replay(qualifying(rows.changed), inputs, before = true),
+        replay(qualifying(rows.changed), inputs, before = false),
+        (candidates, sample) => pinSurvivors(qualifying(rows.remaining), inputs, candidates, sample)
+      )
+    }
 
     private def groupedAggregateStrategy(plan: LogicalPlan): Option[Strategy] = plan match {
       case aggregate: Aggregate if canFindChanges(aggregate) && canMeasureGroups(aggregate) =>

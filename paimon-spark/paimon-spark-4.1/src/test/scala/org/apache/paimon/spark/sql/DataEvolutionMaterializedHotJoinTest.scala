@@ -119,6 +119,44 @@ class DataEvolutionMaterializedHotJoinTest extends DataEvolutionMaterializedQuer
     }
   }
 
+  test("update a scalar inner join count from changed key frequencies") {
+    withTable("events", "annotations", "pose_mv") {
+      val schema = s"(id INT, k INT, tag INT, v INT) TBLPROPERTIES ($dataEvolutionOptions)"
+      sql(s"CREATE TABLE events $schema")
+      sql(s"CREATE TABLE annotations $schema")
+      insertEvents("(1, 7, NULL, 10), (2, 7, NULL, 20), (3, NULL, NULL, 30)")
+      sql(
+        "INSERT INTO annotations VALUES (11, 7, NULL, 10), (12, 8, NULL, 20), (13, NULL, NULL, 30)")
+      val source = table("annotations")
+      val peerFile = deltaFiles(source, source.snapshotManager().latestSnapshot()).head.fileName()
+      val definition = """SELECT count(*) AS n FROM events e JOIN annotations a
+                         |ON e.k = a.k AND e.tag <=> a.tag""".stripMargin
+      createView(definition)
+      val initial = targetSnapshot
+      checkAnswer(sql("SELECT n FROM pose_mv"), Row(2L))
+
+      deleteWithDv(1)
+      insertEvents("(4, 7, NULL, 11)")
+      val unchanged = withUnavailableDataFile(source, peerFile) {
+        sql("REFRESH MATERIALIZED VIEW pose_mv")
+        targetSnapshot
+      }
+      assert(unchanged.id() == initial.id() + 1L)
+      assert(unchanged.nextRowId() == initial.nextRowId())
+      checkSourcePositions(unchanged, Seq("events", "annotations"))
+
+      sql("UPDATE events SET k = 8 WHERE id = 2")
+      sql("INSERT INTO annotations VALUES (14, 7, NULL, 15), (15, 8, NULL, 16)")
+      val changed = checkQueryRefresh("*", definition, Seq("events", "annotations"))
+      assert(changed.nextRowId() == unchanged.nextRowId().longValue() + 1L)
+      checkAnswer(sql("SELECT n FROM pose_mv"), Row(4L))
+
+      deleteWithDv(12, "annotations")
+      checkQueryRefresh("*", definition, Seq("events", "annotations"))
+      checkAnswer(sql("SELECT n FROM pose_mv"), Row(3L))
+    }
+  }
+
   test("clear a NOT IN result without scanning the previous left or target rows") {
     withTable("events", "annotations", "pose_mv") {
       val schema = s"(id INT, k INT) TBLPROPERTIES ($dataEvolutionOptions)"

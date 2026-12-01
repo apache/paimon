@@ -32,5 +32,7 @@ trait SparkMaterializedViewPlanner {
       namespace: Seq[String],
       parsed: LogicalPlan): (LogicalPlan, Seq[Seq[String]])
 
+  def preferIncrementalQuery(plan: LogicalPlan): Boolean = false
+
   def bind(spark: SparkSession, plan: LogicalPlan): FileStoreTable => Unit
 }
