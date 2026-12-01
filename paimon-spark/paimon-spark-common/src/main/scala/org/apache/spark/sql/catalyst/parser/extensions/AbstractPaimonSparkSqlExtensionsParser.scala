@@ -53,7 +53,6 @@ abstract class AbstractPaimonSparkSqlExtensionsParser(val delegate: ParserInterf
   private val nonReservedIdentifierTokenTypes = Set(
     PaimonSqlExtensionsParser.ALTER,
     PaimonSqlExtensionsParser.AS,
-    PaimonSqlExtensionsParser.BY,
     PaimonSqlExtensionsParser.CALL,
     PaimonSqlExtensionsParser.CREATE,
     PaimonSqlExtensionsParser.DAYS,
@@ -66,7 +65,6 @@ abstract class AbstractPaimonSparkSqlExtensionsParser(val delegate: ParserInterf
     PaimonSqlExtensionsParser.NOT,
     PaimonSqlExtensionsParser.OF,
     PaimonSqlExtensionsParser.OR,
-    PaimonSqlExtensionsParser.PARTITIONED,
     PaimonSqlExtensionsParser.TABLE,
     PaimonSqlExtensionsParser.REFRESH,
     PaimonSqlExtensionsParser.REPLACE,

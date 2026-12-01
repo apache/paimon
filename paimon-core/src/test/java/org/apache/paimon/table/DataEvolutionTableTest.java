@@ -27,7 +27,6 @@ import org.apache.paimon.data.BlobData;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
-import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.index.IndexFileMeta;
@@ -83,45 +82,6 @@ import static org.assertj.core.api.AssertionsForClassTypes.assertThatThrownBy;
 
 /** Test for table with data evolution. */
 public class DataEvolutionTableTest extends DataEvolutionTestBase {
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    public void testRowFilesSpillAcrossPartitions(boolean sidecar) throws Exception {
-        Schema schema =
-                Schema.newBuilder()
-                        .column("id", DataTypes.INT())
-                        .column("p", DataTypes.INT())
-                        .partitionKeys("p")
-                        .option(CoreOptions.FILE_FORMAT.key(), "row")
-                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
-                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
-                        .option(
-                                CoreOptions.DATA_EVOLUTION_ROW_SIDECAR_ENABLED.key(),
-                                Boolean.toString(sidecar))
-                        .option(CoreOptions.WRITE_MAX_WRITERS_TO_SPILL.key(), "1")
-                        .build();
-        catalog.createTable(identifier(), schema, false);
-        FileStoreTable table = getTableDefault();
-        BatchWriteBuilder builder = table.newBatchWriteBuilder();
-        try (IOManager ioManager = IOManager.create(tempPath.toString());
-                BatchTableWrite write = builder.newWrite().withIOManager(ioManager);
-                BatchTableCommit commit = builder.newCommit()) {
-            write.write(GenericRow.of(10, 1));
-            write.write(GenericRow.of(20, 2));
-            write.write(GenericRow.of(30, 1));
-            commit.commit(write.prepareCommit());
-        }
-        ReadBuilder read = table.newReadBuilder();
-        List<GenericRow> rows = new ArrayList<>();
-        try (RecordReader<InternalRow> reader =
-                read.newRead().createReader(read.newScan().plan())) {
-            reader.forEachRemaining(row -> rows.add(GenericRow.of(row.getInt(0), row.getInt(1))));
-        }
-        assertThat(rows)
-                .asList()
-                .containsExactlyInAnyOrder(
-                        GenericRow.of(10, 1), GenericRow.of(20, 2), GenericRow.of(30, 1));
-    }
 
     @Test
     public void testRowSidecarDisabledByDefault() throws Exception {

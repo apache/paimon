@@ -19,12 +19,10 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.Snapshot
-import org.apache.paimon.table.source.DataSplit
 import org.apache.paimon.types.DataTypes
 
 import org.apache.spark.sql.Row
-
-import scala.collection.JavaConverters._
+import org.apache.spark.sql.catalyst.parser.extensions.PaimonParseException
 
 class DataEvolutionMaterializedSetAndExpansionTest extends DataEvolutionMaterializedQueryTestBase {
 
@@ -142,89 +140,54 @@ class DataEvolutionMaterializedSetAndExpansionTest extends DataEvolutionMaterial
       assert(failure.getMessage.contains("can use only physical source columns"))
     }
   }
-  Seq(false, true).foreach {
-    bitmap64 =>
-      test(s"refresh large projected deletions with bitmap64=$bitmap64") {
-        withTable("events", "annotations", "pose_mv") {
-          val layout = "id INT, p INT, q INT, k INT, value INT, enabled BOOLEAN"
-          Seq("events", "annotations").foreach {
-            name => sql(s"CREATE TABLE $name ($layout) TBLPROPERTIES ($dataEvolutionOptions)")
-          }
-          val projection = "k, array(value, CAST(NULL AS INT)) AS readings, p, q"
-          val definition = s"SELECT $projection FROM events WHERE enabled " +
-            s"UNION ALL SELECT $projection FROM annotations WHERE enabled"
-          sql(s"CREATE MATERIALIZED VIEW pose_mv PARTITIONED BY (q, p) AS $definition")
-          sql(s"ALTER TABLE pose_mv SET TBLPROPERTIES ('deletion-vectors.bitmap64' = '$bitmap64')")
-          val input = "CAST(id AS INT), IF(id % 2 = 0, CAST(NULL AS INT), 1), " +
-            "IF(id % 2 = 0, 7, 8), CAST(id % 270 AS INT), " +
-            "IF(id % 5 = 0, CAST(NULL AS INT), CAST(id % 270 AS INT)), true"
-          sql(s"INSERT INTO events SELECT $input FROM range(540)")
-          sql(s"INSERT INTO annotations SELECT $input FROM range(270)")
-          insertEvents(
-            "(996, NULL, 8, 996, 99, true), (997, 1, 7, 997, NULL, true), " +
-              "(998, NULL, 7, 998, 99, true), (999, 1, 8, 999, NULL, true)")
 
-          def refresh(): Snapshot = checkQueryRefresh("*", definition, Seq("events", "annotations"))
-
-          val initial = refresh()
-          val stable = targetSql("SELECT k, _ROW_ID FROM pose_mv WHERE k >= 996").collect().toSeq
-          deleteWithDv(269)
-          val small = refresh()
-          assert(small.nextRowId() == initial.nextRowId())
-          assert(small.indexManifest() != initial.indexManifest())
-          val target = table("pose_mv")
-          val unrelated = target
-            .newReadBuilder()
-            .withPartitionFilter(Map("q" -> "7", "p" -> "1").asJava)
-            .newScan()
-            .plan()
-            .splits()
-            .get(0)
-            .asInstanceOf[DataSplit]
-            .dataFiles()
-            .get(0)
-            .fileName()
-
-          sql("UPDATE events SET enabled = false WHERE id < 540")
-          val deleted = withUnavailableDataFile(target, unrelated) {
-            sql("REFRESH MATERIALIZED VIEW pose_mv")
-            targetSnapshot
-          }
-          assert(refresh().id() == deleted.id())
-          assert(deleted.nextRowId() == small.nextRowId())
-          assert(deleted.indexManifest() != small.indexManifest())
-          checkAnswer(
-            sql("SELECT count(*), count(DISTINCT k) FROM pose_mv WHERE k < 270"),
-            Row(270L, 270L))
-          checkAnswer(targetSql("SELECT k, _ROW_ID FROM pose_mv WHERE k >= 996"), stable)
-
-          sql("UPDATE annotations SET value = coalesce(value, 0) + 1000 WHERE id < 270")
-          val replaced = refresh()
-          assert(replaced.nextRowId() == deleted.nextRowId().longValue() + 270L)
-          assert(replaced.indexManifest() != deleted.indexManifest())
-          checkAnswer(targetSql("SELECT k, _ROW_ID FROM pose_mv WHERE k >= 996"), stable)
-          assert(refresh().id() == replaced.id())
-        }
+  test("apply large projected array deletions with 64-bit deletion vectors") {
+    withTable("events", "annotations", "pose_mv") {
+      val layout = "id INT, k INT, value INT, enabled BOOLEAN"
+      Seq("events", "annotations").foreach {
+        name => sql(s"CREATE TABLE $name ($layout) TBLPROPERTIES ($dataEvolutionOptions)")
       }
+      val projection = "k, array(value, CAST(NULL AS INT)) AS readings"
+      val definition = s"SELECT $projection FROM events WHERE enabled " +
+        s"UNION ALL SELECT $projection FROM annotations WHERE enabled"
+      createView(definition)
+      sql("ALTER TABLE pose_mv SET TBLPROPERTIES ('deletion-vectors.bitmap64' = 'true')")
+      val input = "CAST(id AS INT), CAST(id % 270 AS INT), " +
+        "IF(id % 5 = 0, CAST(NULL AS INT), CAST(id % 270 AS INT)), true"
+      sql(s"INSERT INTO events SELECT $input FROM range(540)")
+      sql(s"INSERT INTO annotations SELECT $input FROM range(270)")
+      insertEvents("(996, 996, 99, true), (997, 997, NULL, true)")
+
+      def refresh(): Snapshot = checkQueryRefresh("*", definition, Seq("events", "annotations"))
+
+      val initial = refresh()
+      val stable = targetSql("SELECT k, _ROW_ID FROM pose_mv WHERE k >= 996").collect().toSeq
+      deleteWithDv(269)
+      val small = refresh()
+      assert(small.nextRowId() == initial.nextRowId())
+      assert(small.indexManifest() != initial.indexManifest())
+
+      sql("UPDATE events SET enabled = false WHERE id < 540")
+      val deleted = refresh()
+      assert(deleted.nextRowId() == small.nextRowId())
+      assert(deleted.indexManifest() != small.indexManifest())
+      checkAnswer(
+        sql("SELECT count(*), count(DISTINCT k) FROM pose_mv WHERE k < 270"),
+        Row(270L, 270L))
+
+      sql("UPDATE annotations SET value = coalesce(value, 0) + 1000 WHERE id < 270")
+      val replaced = refresh()
+      assert(replaced.nextRowId() == deleted.nextRowId().longValue() + 270L)
+      assert(replaced.indexManifest() != deleted.indexManifest())
+      checkAnswer(targetSql("SELECT k, _ROW_ID FROM pose_mv WHERE k >= 996"), stable)
+      assert(refresh().id() == replaced.id())
+    }
   }
 
-  test("resolve a quoted partition alias using Spark case sensitivity") {
-    withSQLConf("spark.sql.caseSensitive" -> "false") {
-      withTable("events", "pose_mv") {
-        sql(s"CREATE TABLE events (id INT, p INT, value INT) TBLPROPERTIES ($dataEvolutionOptions)")
-        insertEvents("(1, 1, 10), (2, 2, 20), (3, 3, 30)")
-        val definition = "SELECT p AS `pa``rt`, value FROM events"
-        sql(s"CREATE MATERIALIZED VIEW pose_mv PARTITIONED BY (`PA``RT`) AS $definition")
-        val initial = checkQueryRefresh("*", definition, Seq("events"))
-        assert(table("pose_mv").partitionKeys().asScala.toSeq == Seq("pa`rt"))
-        val stable = targetSql("SELECT _ROW_ID FROM pose_mv WHERE `pa``rt` = 3").head()
-        sql("UPDATE events SET p = NULL, value = 15 WHERE id = 1")
-        deleteWithDv(2)
-        val changed = checkQueryRefresh("*", definition, Seq("events"))
-        assert(changed.id() == initial.id() + 1L)
-        assert(changed.nextRowId() == initial.nextRowId().longValue() + 1L)
-        checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE `pa``rt` = 3"), stable)
-      }
+  test("reject partition declarations on materialized views") {
+    intercept[PaimonParseException] {
+      spark.sessionState.sqlParser.parsePlan(
+        "CREATE MATERIALIZED VIEW pose_mv PARTITIONED BY (p) AS SELECT p, id FROM events")
     }
   }
 
@@ -380,11 +343,15 @@ class DataEvolutionMaterializedSetAndExpansionTest extends DataEvolutionMaterial
 
   test("refresh UNION DISTINCT when copies move between inputs") {
     withTable("events", "annotations", "pose_mv") {
-      sql(s"CREATE TABLE events (id INT, value INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      sql(
+        s"CREATE TABLE events (id INT, value INT) TBLPROPERTIES ($dataEvolutionOptions, 'file.format' = 'row')")
       sql(s"CREATE TABLE annotations (id INT, weight INT) TBLPROPERTIES ($dataEvolutionOptions)")
       val definition = "SELECT value FROM events UNION DISTINCT SELECT weight FROM annotations"
       createView(definition)
-      insertEvents("(1, 7), (2, 999)")
+      insertEvents("(1, 7)")
+      insertEvents("(2, 999)")
+      val source = table("events")
+      val unrelated = deltaFiles(source, source.snapshotManager().latestSnapshot()).head.fileName()
       sql("INSERT INTO annotations VALUES (11, 7), (12, 9), (13, NULL)")
 
       def refresh(): Snapshot = checkQueryRefresh("*", definition, Seq("events", "annotations"))
@@ -393,7 +360,11 @@ class DataEvolutionMaterializedSetAndExpansionTest extends DataEvolutionMaterial
       val seven = targetSql("SELECT _ROW_ID FROM pose_mv WHERE value = 7").head()
       val missing = targetSql("SELECT _ROW_ID FROM pose_mv WHERE value IS NULL").head()
       sql("UPDATE annotations SET weight = 8 WHERE id = 11")
-      val oneCopy = refresh()
+      val oneCopy = withUnavailableDataFile(source, unrelated) {
+        sql("REFRESH MATERIALIZED VIEW pose_mv")
+        targetSnapshot
+      }
+      assert(refresh().id() == oneCopy.id())
       assert(oneCopy.nextRowId() == initial.nextRowId().longValue() + 1L)
       checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE value = 7"), seven)
 

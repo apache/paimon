@@ -30,19 +30,14 @@ import org.apache.paimon.deletionvectors.BucketedDvMaintainer;
 import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.fileindex.FileIndexOptions;
 import org.apache.paimon.format.FileFormat;
-import org.apache.paimon.format.FormatReaderContext;
-import org.apache.paimon.format.FormatReaderFactory;
-import org.apache.paimon.format.row.RowFileFormatFactory;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.io.BundleRecords;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.io.RowDataRollingFileWriter;
 import org.apache.paimon.manifest.FileSource;
-import org.apache.paimon.mergetree.compact.ConcatRecordReader;
 import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.operation.metrics.BlobFetchMetrics;
-import org.apache.paimon.reader.ReaderSupplier;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.statistics.SimpleColStatsCollector;
 import org.apache.paimon.types.DataField;
@@ -64,7 +59,6 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -181,13 +175,6 @@ public abstract class BaseAppendFileStoreWrite extends MemoryFileStoreWrite<Inte
             // Buffer serialization drops source readers needed to copy descriptor-backed BLOBs.
             useWriteBuffer = false;
         }
-        RowType writerSchema = writeType;
-        boolean readWithWriteSchema =
-                options.dataEvolutionEnabled()
-                        && RowFileFormatFactory.IDENTIFIER.equals(fileFormat.getFormatIdentifier())
-                        && blobContext == null
-                        && fieldNamesInVectorFile(writerSchema, options.withVectorFormat())
-                                .isEmpty();
         return new AppendOnlyWriter(
                 fileIO,
                 ioManager,
@@ -202,10 +189,8 @@ public abstract class BaseAppendFileStoreWrite extends MemoryFileStoreWrite<Inte
                 writeCols,
                 restoredMaxSeqNumber,
                 getCompactManager(partition, bucket, restoredFiles, compactExecutor, dvMaintainer),
-                files ->
-                        readWithWriteSchema
-                                ? readWrittenRows(dataPathFactory, writerSchema, files)
-                                : createFilesIterator(partition, bucket, files, null),
+                // it is only for new files, no dv
+                files -> createFilesIterator(partition, bucket, files, null),
                 options.commitForceCompact(),
                 dataPathFactory,
                 restoreIncrement,
@@ -413,28 +398,6 @@ public abstract class BaseAppendFileStoreWrite extends MemoryFileStoreWrite<Inte
             throws IOException {
         return new RecordReaderIterator<>(
                 readForCompact.createReader(partition, bucket, files, dvFactories));
-    }
-
-    private RecordReaderIterator<InternalRow> readWrittenRows(
-            DataFilePathFactory pathFactory, RowType writerSchema, List<DataFileMeta> files)
-            throws IOException {
-        // Uncommitted ROW files have exactly the write schema. Compaction reads can
-        // expect tracking columns that have not been assigned or written yet.
-        FormatReaderFactory factory =
-                fileFormat.createReaderFactory(writerSchema, writerSchema, null);
-        List<ReaderSupplier<InternalRow>> readers = new ArrayList<>(files.size());
-        for (DataFileMeta file : files) {
-            readers.add(
-                    () ->
-                            factory.createReader(
-                                    new FormatReaderContext(
-                                            fileIO,
-                                            pathFactory.toPath(file),
-                                            file.fileSize(),
-                                            null,
-                                            null)));
-        }
-        return new RecordReaderIterator<>(ConcatRecordReader.create(readers));
     }
 
     @Override

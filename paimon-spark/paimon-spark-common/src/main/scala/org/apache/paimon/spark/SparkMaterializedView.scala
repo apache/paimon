@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Expand,
 import org.apache.spark.sql.catalyst.trees.TreePattern
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
 import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, TableCatalog}
-import org.apache.spark.sql.connector.expressions.Expressions
+import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
 import org.apache.spark.sql.types.{BooleanType, ByteType, DataType => SparkDataType, DateType, DecimalType, IntegerType, LongType, ShortType, StringType, StructField, StructType}
@@ -74,8 +74,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       catalog: StagingTableCatalog,
       identifier: Identifier,
       definition: String,
-      ifNotExists: Boolean,
-      partitionColumns: Seq[String]): Unit = {
+      ifNotExists: Boolean): Unit = {
     if (catalog.tableExists(identifier) || viewExists(catalog, identifier)) {
       if (ifNotExists) return
       throw new TableAlreadyExistsException(identifier)
@@ -95,17 +94,9 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       DELETION_VECTORS_ENABLED.key() -> "true",
       MATERIALIZED_TABLE_DEFINITION_QUERY.key() -> definition
     )
-    val resolver = spark.sessionState.conf.resolver
-    val partitions = partitionColumns.map {
-      name =>
-        val matches = query.output.fieldNames.filter(resolver(_, name))
-        require(matches.length == 1, s"Expected one materialized view column for partition $name.")
-        val escapedName = matches.head.replace("`", "``")
-        Expressions.identity(s"`$escapedName`")
-    }
     val staged =
       try {
-        catalog.stageCreate(identifier, query.output, partitions.toArray, properties.asJava)
+        catalog.stageCreate(identifier, query.output, Array.empty[Transform], properties.asJava)
       } catch {
         case _: TableAlreadyExistsException if ifNotExists => return
       }
@@ -474,8 +465,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       target => {
         val refresher =
           new DataEvolutionMaterializedTableRefresh(source, target, columns, boundProjection)
-        if (filter.isDefined || !target.partitionKeys().isEmpty) refresher.refreshFiltered()
-        else refresher.refresh()
+        if (filter.isDefined) refresher.refreshFiltered() else refresher.refresh()
       }
     )
   }

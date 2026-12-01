@@ -86,7 +86,7 @@ statement
       overwriteClause?                                                                      #copyIntoLocation
     | CREATE TABLE (IF NOT EXISTS)? target=multipartIdentifier
         LIKE source=multipartIdentifier ( . )*?                                             #createTableLike
-    | CREATE MATERIALIZED VIEW (IF NOT EXISTS)? multipartIdentifier (PARTITIONED BY '(' columnList ')')?
+    | CREATE MATERIALIZED VIEW (IF NOT EXISTS)? multipartIdentifier
       AS query=materializedViewQuery                                                        #createMaterializedView
     | REFRESH MATERIALIZED VIEW multipartIdentifier                                         #refreshMaterializedView
     | COPY INTO targetPath=STRING
@@ -226,7 +226,7 @@ quotedIdentifier
 nonReserved
     : ALTER | AS | CALL | CREATE | DAYS | DELETE | EXISTS | HOURS | IF | LIKE
     | NOT | OF | OR | TABLE | REPLACE | RETAIN | VERSION | TAG
-    | MATERIALIZED | REFRESH | VIEW | PARTITIONED | BY
+    | MATERIALIZED | REFRESH | VIEW
     | TRUE | FALSE
     | ARRAY | MAP
     | COPY | INTO | FROM | FILE_FORMAT | PATTERN | FORCE | ON_ERROR | ABORT_STATEMENT | CONTINUE | SKIP_FILE | OVERWRITE
@@ -248,8 +248,6 @@ LIKE: 'LIKE';
 MATERIALIZED: 'MATERIALIZED';
 MINUTES: 'MINUTES';
 NOT: 'NOT';
-PARTITIONED: 'PARTITIONED';
-BY: 'BY';
 OF: 'OF';
 OR: 'OR';
 REFRESH: 'REFRESH';

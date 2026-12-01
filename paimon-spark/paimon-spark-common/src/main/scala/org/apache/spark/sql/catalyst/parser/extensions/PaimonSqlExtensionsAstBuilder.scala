@@ -120,9 +120,7 @@ class PaimonSqlExtensionsAstBuilder(delegate: ParserInterface)
       CreatePaimonMaterializedViewCommand(
         typedVisit[Seq[String]](ctx.multipartIdentifier),
         definition,
-        ctx.EXISTS() != null,
-        Option(ctx.columnList()).toSeq.flatMap(_.identifier().asScala.map(_.getText))
-      )
+        ctx.EXISTS() != null)
     }
 
   override def visitRefreshMaterializedView(ctx: RefreshMaterializedViewContext): LogicalPlan =

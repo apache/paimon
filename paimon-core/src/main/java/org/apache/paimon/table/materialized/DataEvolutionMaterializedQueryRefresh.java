@@ -28,7 +28,6 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.memory.MemorySegment;
 import org.apache.paimon.memory.MemorySegmentUtils;
 import org.apache.paimon.mergetree.compact.ConcatRecordReader;
-import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.reader.ReaderSupplier;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.TargetDeletes;
@@ -276,14 +275,10 @@ public final class DataEvolutionMaterializedQueryRefresh {
 
         /** Plans the pinned target rows and their physical locations for distributed deletion. */
         public TargetDeletionScan deletionScan() {
-            return deletionScan(Collections.emptyList());
-        }
-
-        public TargetDeletionScan deletionScan(List<BinaryRow> partitions) {
             if (base == null) {
                 rebuild("Missing target snapshot for projected row deletion.");
             }
-            return new TargetDeletionScan(atSnapshot(table, base), partitions);
+            return new TargetDeletionScan(atSnapshot(table, base));
         }
 
         /** Stages a vector of positions selected from the pinned target. */
@@ -348,14 +343,9 @@ public final class DataEvolutionMaterializedQueryRefresh {
         private final ReadBuilder builder;
         private final RowType rowType;
 
-        private TargetDeletionScan(FileStoreTable table, List<BinaryRow> partitions) {
+        private TargetDeletionScan(FileStoreTable table) {
             this.rowType = table.rowType();
-            this.builder =
-                    table.newReadBuilder()
-                            .withReadType(rowTypeWithRowId(rowType))
-                            .withPartitionFilter(
-                                    PartitionPredicate.fromMultiple(
-                                            table.schema().logicalPartitionType(), partitions));
+            this.builder = table.newReadBuilder().withReadType(rowTypeWithRowId(rowType));
         }
 
         public List<Split> splits() {
