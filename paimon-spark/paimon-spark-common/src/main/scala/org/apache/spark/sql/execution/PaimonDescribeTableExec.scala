@@ -18,8 +18,8 @@
 
 package org.apache.spark.sql.execution
 
+import org.apache.paimon.CoreOptions.StartupMode
 import org.apache.paimon.catalog.DelegateCatalog
-import org.apache.paimon.options.Options
 import org.apache.paimon.partition.PartitionStatistics
 import org.apache.paimon.rest.RESTCatalog
 import org.apache.paimon.spark.SparkTable
@@ -29,7 +29,6 @@ import org.apache.paimon.spark.leafnode.PaimonLeafV2CommandExec
 import org.apache.paimon.spark.util.PartitionStatisticsDisplay
 import org.apache.paimon.spark.utils.CatalogUtils.{checkNamespace, toIdentifier}
 import org.apache.paimon.table.FileStoreTable
-import org.apache.paimon.table.source.snapshot.TimeTravelUtil
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{NoSuchPartitionException, ResolvedPartitionSpec}
@@ -40,8 +39,6 @@ import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.execution.datasources.v2.DescribeTableExec
 import org.apache.spark.sql.types.{StringType, StructType}
-
-import java.util.Collections
 
 import scala.collection.JavaConverters._
 import scala.collection.immutable.ListMap
@@ -101,23 +98,29 @@ case class PaimonDescribeTableExec(
   /**
    * Whether a REST catalog lists the partition, as it lists one registered before its first write.
    * Other catalogs list partitions by scanning the table, as loadPartitionMetadata already did.
-   * Asked only for a table partitioned in the metastore, and not under time travel: the catalog
-   * lists the partitions of the current snapshot.
+   * Asked only for a table partitioned in the metastore whose scan reads the latest snapshot: the
+   * catalog lists the partitions of that snapshot. The full listing is served by REST servers
+   * without the list-by-names endpoint too.
    */
   private def isRegistered(fileStoreTable: FileStoreTable, spec: ResolvedPartitionSpec): Boolean =
     DelegateCatalog.rootCatalog(catalog.paimonCatalog()).isInstanceOf[RESTCatalog] &&
       fileStoreTable.coreOptions().partitionedTableInMetastore() &&
-      !TimeTravelUtil.hasTimeTravelOptions(Options.fromMap(fileStoreTable.options())) &&
+      readsLatestSnapshot(fileStoreTable) &&
       table.catalogPartitionSpec(spec.ident).exists {
         partitionSpec =>
           catalog
             .paimonCatalog()
-            .listPartitionsByNames(
-              toIdentifier(identifier, catalog.name()),
-              Collections.singletonList(partitionSpec))
+            .listPartitions(toIdentifier(identifier, catalog.name()))
             .asScala
             .exists(_.spec() == partitionSpec)
       }
+
+  /** Whether a batch scan of the table reads its latest snapshot, as resolved from its options. */
+  private def readsLatestSnapshot(fileStoreTable: FileStoreTable): Boolean =
+    fileStoreTable.coreOptions().startupMode() match {
+      case StartupMode.LATEST_FULL | StartupMode.LATEST => true
+      case _ => false
+    }
 
   private def describeFormattedDetailedPartitionInfo(
       spec: ResolvedPartitionSpec,
