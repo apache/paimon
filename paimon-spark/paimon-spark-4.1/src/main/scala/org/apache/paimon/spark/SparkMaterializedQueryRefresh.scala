@@ -51,6 +51,7 @@ private[spark] object SparkMaterializedQueryRefresh {
 
   private val MaxLocalKeys = 128
   private val MaxKeyPredicateTerms = 256
+  private val MaxMeasuredChangeRows = 4096L
   private val DistributedLookupHint = JoinHint(None, Some(HintInfo(Some(SHUFFLE_MERGE))))
   private val SelectRequirement = "Query refresh requires a SELECT over Data Evolution tables."
 
@@ -489,13 +490,62 @@ private[spark] object SparkMaterializedQueryRefresh {
       // Key collection must see the same guards as the original query, including under ANSI mode.
       if (needsSetInputFilter(plan)) FullQuery
       else {
-        distinctStrategy(plan).getOrElse {
+        val selected = distinctStrategy(plan).orElse(groupedAggregateStrategy(plan)).getOrElse {
           val rows = rowStrategy(plan)
           if (rows.incremental) rows
           else topKStrategy(plan).orElse(finiteWindowStrategy(plan)).getOrElse(FullQuery)
         }
+        if (selected.incremental) withAggregateReplayBounds(plan, selected) else selected
       }
     }
+
+    private def withAggregateReplayBounds(plan: LogicalPlan, strategy: Strategy): Strategy = {
+      val bounds = plan.collect {
+        case aggregate: Aggregate =>
+          aggregateFunctions(aggregate)
+            .collect {
+              case call if numericAggregate(call) =>
+                SparkMaterializedView.groupReplayRows(call.aggregateFunction)
+            }
+            .reduceOption((left, right) => math.min(left, right))
+            .map(aggregate.child -> _)
+      }.flatten
+      if (bounds.isEmpty) strategy
+      else
+        new Strategy {
+          override def write(inputs: Seq[Input], sink: Target): Unit = {
+            if (bounds.exists { case (child, limit) => inputRows(child, inputs) > limit }) {
+              sink.rebuild("A grouped aggregate cannot reproduce the previous result exactly.")
+            }
+            strategy.write(inputs, sink)
+          }
+        }
+    }
+
+    private def inputRows(plan: LogicalPlan, inputs: Seq[Input]): BigInt = plan match {
+      case relation: DataSourceV2Relation => BigInt(inputs(indexes(relation)).allocatedRows())
+      case local: LocalRelation => BigInt(local.data.size)
+      case join: Join =>
+        val left = inputRows(join.left, inputs)
+        val right = inputRows(join.right, inputs)
+        join.joinType match {
+          case LeftSemi | LeftAnti => left
+          case Inner => left * right
+          case LeftOuter => left * right.max(BigInt(1))
+          case RightOuter => right * left.max(BigInt(1))
+          case _ => left * right + left + right
+        }
+      case expand: Expand => inputRows(expand.child, inputs) * expand.projections.size
+      case _: Union | _: SetOperation => plan.children.map(inputRows(_, inputs)).sum
+      case _: Project | _: Filter | _: Distinct => inputRows(plan.children.head, inputs)
+      case _ => BigInt(Long.MaxValue)
+    }
+
+    private def numericAggregate(call: AggregateExpression): Boolean =
+      call.aggregateFunction match {
+        case _: Sum | _: Average => true
+        case _ => false
+      }
 
     private def needsSetInputFilter(plan: LogicalPlan): Boolean = plan.exists {
       case filter: Filter =>
@@ -527,6 +577,75 @@ private[spark] object SparkMaterializedQueryRefresh {
             affectedPlan(original, inputs).foreach(stageDifference(_, inputs, sink))
           }
         }
+      }
+    }
+
+    private def rowPreservingSource(plan: LogicalPlan): Option[DataSourceV2Relation] = plan match {
+      case PhysicalOperation(_, _, relation: DataSourceV2Relation) => Some(relation)
+      case _ => None
+    }
+
+    private def canMeasureGroups(aggregate: Aggregate): Boolean =
+      // A derived delta can evaluate FILTER and its arguments in a different order.
+      canProbeExpressions(aggregateFunctions(aggregate).flatMap {
+        call => call.aggregateFunction.children ++ call.filter.toSeq
+      })
+
+    private def groupedAggregateStrategy(plan: LogicalPlan): Option[Strategy] = plan match {
+      case aggregate: Aggregate if canFindChanges(aggregate) && canMeasureGroups(aggregate) =>
+        SparkGroupedAggregateRefresh
+          .bind(aggregate)
+          .map {
+            grouped =>
+              new Strategy {
+                override def write(inputs: Seq[Input], sink: Target): Unit = {
+                  if (inputRows(aggregate.child, inputs) > grouped.maxSourceRows) {
+                    rowStrategy(plan).write(inputs, sink)
+                  } else {
+                    affectedPlan(aggregate.child, inputs).foreach {
+                      changed =>
+                        val delta = grouped.changes(
+                          pin(changed, inputs, before = true),
+                          pin(changed, inputs, before = false))
+                        stageGroupChanges(delta, grouped.keyPositions, sink)(grouped.applyChanges)
+                    }
+                  }
+                }
+              }
+          }
+          .orElse {
+            for {
+              relation <- rowPreservingSource(aggregate.child)
+              grouped <- SparkGroupedAggregateRefresh.bindAppend(aggregate)
+            } yield new Strategy {
+              override def write(inputs: Seq[Input], sink: Target): Unit = {
+                val version = inputs(indexes(relation))
+                if (
+                  !version.onlyNewRows() || grouped.maxSourceRows.exists(
+                    _ < version.allocatedRows())
+                ) {
+                  rowStrategy(plan).write(inputs, sink)
+                } else {
+                  affectedPlan(aggregate.child, inputs).foreach {
+                    changed =>
+                      val added = aggregate.copy(child = pin(changed, inputs, before = false))
+                      stageGroupChanges(added, grouped.keyPositions, sink)(grouped.merge)
+                  }
+                }
+              }
+            }
+          }
+      case _ => None
+    }
+
+    private def stageGroupChanges(changes: LogicalPlan, keys: Seq[Int], sink: Target)(
+        applyChanges: (LogicalPlan, LogicalPlan) => LogicalPlan): Unit = {
+      val delta = cache(changes)
+      lookupKeys(Project(keys.map(delta.output), delta)).foreach {
+        lookup =>
+          val target = DataSourceV2Relation.create(SparkTable(sink.readTable()), None, None)
+          val previous = restrictToKeys(target, keys.map(target.output), lookup, affected = true)
+          SparkMaterializedRowChanges.stage(spark, previous, applyChanges(delta, previous), sink)
       }
     }
 
@@ -678,6 +797,8 @@ private[spark] object SparkMaterializedQueryRefresh {
               case _: Count => true
               case min: Min => supportedKey(min.child)
               case max: Max => supportedKey(max.child)
+              case function @ (_: Sum | _: Average) =>
+                SparkMaterializedView.groupReplayRows(function) > 0L
               case _ => false
             }
         }
@@ -1128,10 +1249,29 @@ private[spark] object SparkMaterializedQueryRefresh {
 
     private def changedPartitionKeys(
         groups: Seq[Expression],
-        child: LogicalPlan,
+        operator: LogicalPlan,
         inputs: Seq[Input]): Option[KeyLookup] =
-      affectedPlan(child, inputs).flatMap {
-        changed => partitionKeysForChanges(groups, changed, inputs)
+      affectedPlan(operator.children.head, inputs).flatMap {
+        changed =>
+          val measured = operator match {
+            case aggregate: Aggregate if canMeasureGroups(aggregate) =>
+              for {
+                relation <- rowPreservingSource(aggregate.child)
+                version = inputs(indexes(relation))
+                if !version.onlyNewRows() && version.hasAtMostAffectedRows(MaxMeasuredChangeRows)
+                plan <- SparkGroupedAggregateRefresh.bindChangedKeys(aggregate)
+                if version.allocatedRows() <= plan.maxSourceRows
+              } yield plan
+            case _ => None
+          }
+          measured match {
+            case Some(grouped) =>
+              val delta = grouped.changes(
+                pin(changed, inputs, before = true),
+                pin(changed, inputs, before = false))
+              lookupKeys(Project(grouped.keys(delta), delta))
+            case None => partitionKeysForChanges(groups, changed, inputs)
+          }
       }
 
     private def partitionKeysForChanges(
@@ -1189,7 +1329,7 @@ private[spark] object SparkMaterializedQueryRefresh {
         operator: LogicalPlan,
         groups: Seq[Expression],
         inputs: Seq[Input]): Option[AffectedRows] =
-      changedPartitionKeys(groups, operator.children.head, inputs).map {
+      changedPartitionKeys(groups, operator, inputs).map {
         keys =>
           // Each group or partition can be evaluated independently at either snapshot.
           new AffectedRows(

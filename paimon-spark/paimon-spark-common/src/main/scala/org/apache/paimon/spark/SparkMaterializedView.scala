@@ -412,7 +412,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
 
   // Spark can aggregate in a different order after pruning. Bound intermediate sums so
   // replayed before-images cannot change through rounding or accumulator overflow.
-  private def groupReplayRows(function: AggregateFunction): Long = function match {
+  private[spark] def groupReplayRows(function: AggregateFunction): Long = function match {
     case _: Count => Long.MaxValue
     case min: Min => if (supportsNativeComparison(min.child.dataType)) Long.MaxValue else 0L
     case max: Max => if (supportsNativeComparison(max.child.dataType)) Long.MaxValue else 0L

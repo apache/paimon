@@ -236,6 +236,35 @@ public final class DataEvolutionMaterializedQueryRefresh {
             return ranges;
         }
 
+        /** Bounds the number of live rows in either snapshot by its row ID allocator. */
+        public long allocatedRows() {
+            return Math.max(allocatedRows(version.start), allocatedRows(version.head));
+        }
+
+        /** Tests whether the planned ranges exclude every previously allocated row ID. */
+        public boolean onlyNewRows() {
+            long previousRows = allocatedRows(version.start);
+            return ranges.stream().allMatch(range -> range.from >= previousRows);
+        }
+
+        public boolean hasAtMostAffectedRows(long limit) {
+            for (Range range : ranges) {
+                if (range.to - range.from >= limit) {
+                    return false;
+                }
+                limit -= range.count();
+            }
+            return true;
+        }
+
+        private static long allocatedRows(@Nullable Snapshot snapshot) {
+            if (snapshot == null) {
+                return 0L;
+            }
+            Long nextRowId = snapshot.nextRowId();
+            return nextRowId == null ? Long.MAX_VALUE : nextRowId;
+        }
+
         /** Row IDs outside the change ranges that could be present in either snapshot. */
         public List<Range> unchangedRanges() {
             return version.unchangedRanges(ranges);
