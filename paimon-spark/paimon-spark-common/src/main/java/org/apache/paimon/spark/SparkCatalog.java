@@ -38,6 +38,7 @@ import org.apache.paimon.spark.catalog.functions.FunctionIdentifierConverter;
 import org.apache.paimon.spark.catalog.functions.PaimonFunctions;
 import org.apache.paimon.spark.catalyst.analysis.PaimonGeneratedColumn;
 import org.apache.paimon.spark.utils.CatalogUtils;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FormatTable;
 import org.apache.paimon.table.iceberg.IcebergTable;
 import org.apache.paimon.table.lance.LanceTable;
@@ -104,8 +105,10 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.FILE_FORMAT;
+import static org.apache.paimon.CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY;
 import static org.apache.paimon.CoreOptions.TYPE;
 import static org.apache.paimon.TableType.FORMAT_TABLE;
+import static org.apache.paimon.TableType.MATERIALIZED_TABLE;
 import static org.apache.paimon.spark.SparkCatalogOptions.DEFAULT_DATABASE;
 import static org.apache.paimon.spark.SparkCatalogOptions.DISABLE_CREATE_TABLE_IN_DEFAULT_DB;
 import static org.apache.paimon.spark.SparkCatalogOptions.V1FUNCTION_ENABLED;
@@ -898,6 +901,10 @@ public class SparkCatalog extends SparkBaseCatalog
         if (PRIMARY_KEY_IDENTIFIER.equals(alterKey)) {
             throw new UnsupportedOperationException("Alter primary key is not supported");
         }
+        if (MATERIALIZED_TABLE_DEFINITION_QUERY.key().equals(alterKey)) {
+            throw new UnsupportedOperationException(
+                    "Recreate the materialized view to change its query definition.");
+        }
     }
 
     @Override
@@ -1033,9 +1040,20 @@ public class SparkCatalog extends SparkBaseCatalog
             org.apache.paimon.catalog.Identifier tblIdent =
                     withBranchFromOptions(
                             catalogName, toIdentifier(ident, catalogName), extraOptions);
-            org.apache.paimon.table.Table table =
-                    copyWithSQLConf(
-                            catalog.getTable(tblIdent), catalogName, tblIdent, extraOptions);
+            org.apache.paimon.table.Table table = catalog.getTable(tblIdent);
+            String definitionKey = MATERIALIZED_TABLE_DEFINITION_QUERY.key();
+            String definition = table.options().get(definitionKey);
+            if (table instanceof FileStoreTable
+                    && ((FileStoreTable) table).coreOptions().type() == MATERIALIZED_TABLE
+                    && !StringUtils.isNullOrWhitespaceOnly(definition)) {
+                // The stored query takes precedence over session and scan options.
+                Map<String, String> viewOptions = new HashMap<>(extraOptions);
+                viewOptions.put(definitionKey, definition);
+                return new SparkMaterializedViewTable(
+                        copyWithSQLConf(
+                                (FileStoreTable) table, catalogName, tblIdent, viewOptions));
+            }
+            table = copyWithSQLConf(table, catalogName, tblIdent, extraOptions);
             if (table instanceof FormatTable) {
                 return toSparkFormatTable(ident, (FormatTable) table);
             } else if (table instanceof IcebergTable) {
