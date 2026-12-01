@@ -975,11 +975,11 @@ public class CoreOptions implements Serializable {
                                             "Whether to consider blob file size as a factor when performing scan splitting.")
                                     .build());
 
-    // Keep this default in sync with BlobFormatWriter.DEFAULT_COPY_BUFFER_SIZE (= 4 * 1024).
+    // Keep this default in sync with BlobFormatWriter.DEFAULT_COPY_BUFFER_SIZE.
     public static final ConfigOption<MemorySize> BLOB_COPY_BUFFER_SIZE =
             key("blob.copy-buffer-size")
                     .memoryType()
-                    .defaultValue(MemorySize.parse("4 kb"))
+                    .defaultValue(MemorySize.parse("256 kb"))
                     .withDescription(
                             "Buffer size used when copying BLOB payloads into BLOB files.");
 
@@ -2488,60 +2488,6 @@ public class CoreOptions implements Serializable {
                     .noDefaultValue()
                     .withDescription(
                             "The definition query text of materialized table, text is expanded in contrast to the original SQL.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<String> MATERIALIZED_TABLE_INTERVAL_FRESHNESS =
-            key("materialized-table.interval-freshness")
-                    .stringType()
-                    .noDefaultValue()
-                    .withDescription(
-                            "the freshness interval of materialized table which is used to determine the physical refresh mode.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<MaterializedTableIntervalFreshnessTimeUnit>
-            MATERIALIZED_TABLE_INTERVAL_FRESHNESS_TIME_UNIT =
-                    key("materialized-table.interval-freshness.time-unit")
-                            .enumType(MaterializedTableIntervalFreshnessTimeUnit.class)
-                            .noDefaultValue()
-                            .withDescription("The time unit of freshness interval.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<MaterializedTableRefreshMode>
-            MATERIALIZED_TABLE_LOGICAL_REFRESH_MODE =
-                    key("materialized-table.logical-refresh-mode")
-                            .enumType(MaterializedTableRefreshMode.class)
-                            .noDefaultValue()
-                            .withDescription("the logical refresh mode of materialized table.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<MaterializedTableRefreshMode> MATERIALIZED_TABLE_REFRESH_MODE =
-            key("materialized-table.refresh-mode")
-                    .enumType(MaterializedTableRefreshMode.class)
-                    .noDefaultValue()
-                    .withDescription("the physical refresh mode of materialized table.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<MaterializedTableRefreshStatus>
-            MATERIALIZED_TABLE_REFRESH_STATUS =
-                    key("materialized-table.refresh-status")
-                            .enumType(MaterializedTableRefreshStatus.class)
-                            .noDefaultValue()
-                            .withDescription("the refresh status of materialized table.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<String> MATERIALIZED_TABLE_REFRESH_HANDLER_DESCRIPTION =
-            key("materialized-table.refresh-handler-description")
-                    .stringType()
-                    .noDefaultValue()
-                    .withDescription(
-                            "The summary description of materialized table's refresh handler");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<String> MATERIALIZED_TABLE_REFRESH_HANDLER_BYTES =
-            key("materialized-table.refresh-handler-bytes")
-                    .stringType()
-                    .noDefaultValue()
-                    .withDescription("The serialized refresh handler of materialized table.");
 
     public static final ConfigOption<Boolean> DISABLE_ALTER_COLUMN_NULL_TO_NOT_NULL =
             ConfigOptions.key("alter-column-null-to-not-null.disabled")
@@ -4795,6 +4741,10 @@ public class CoreOptions implements Serializable {
         return options.get(DELETION_VECTORS_MERGE_ON_READ);
     }
 
+    public boolean pkClusteringMergeOnRead() {
+        return pkClusteringOverride() && deletionVectorsEnabled() && deletionVectorsMergeOnRead();
+    }
+
     public boolean batchScanSkipLevel0() {
         if (deletionVectorsEnabled()) {
             return !deletionVectorsMergeOnRead();
@@ -6155,36 +6105,6 @@ public class CoreOptions implements Serializable {
         public InlineElement getDescription() {
             return text(description);
         }
-    }
-
-    /** The time unit of materialized table freshness. */
-    public enum MaterializedTableIntervalFreshnessTimeUnit {
-        SECOND,
-        MINUTE,
-        HOUR,
-        DAY
-    }
-
-    /** The refresh mode of materialized table. */
-    public enum MaterializedTableRefreshMode {
-        /** The refresh pipeline will be executed in continuous mode. */
-        CONTINUOUS,
-
-        /** The refresh pipeline will be executed in full mode. */
-        FULL,
-
-        /**
-         * The refresh pipeline mode is determined by freshness of materialized table, either {@link
-         * #FULL} or {@link #CONTINUOUS}.
-         */
-        AUTOMATIC
-    }
-
-    /** The refresh status of materialized table. */
-    public enum MaterializedTableRefreshStatus {
-        INITIALIZING,
-        ACTIVATED,
-        SUSPENDED
     }
 
     /** Partition mark done actions. */

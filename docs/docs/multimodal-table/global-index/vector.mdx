@@ -149,6 +149,11 @@ Match the query vector dimension to the indexed embeddings. The following
 examples request up to five rows from the three-dimensional `embedding` index.
 `ivf.nprobe=1` probes the sample index's only cluster.
 
+The Paimon Vector Index readers that use the Java or Python SDK compute the L2
+score for finite distances as `1 / (1 + max(squared_distance, 0))`. A finite
+negative distance estimate has the same score as zero distance, with a maximum
+score of `1`.
+
 <Tabs groupId="vector-search">
 
 <TabItem value="spark-sql" label="Spark SQL">

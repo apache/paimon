@@ -151,13 +151,6 @@ import static org.apache.flink.table.types.utils.TypeConversions.fromLogicalToDa
 import static org.apache.flink.table.utils.EncodingUtils.decodeBase64ToBytes;
 import static org.apache.flink.table.utils.EncodingUtils.encodeBytesToBase64;
 import static org.apache.paimon.CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY;
-import static org.apache.paimon.CoreOptions.MATERIALIZED_TABLE_INTERVAL_FRESHNESS;
-import static org.apache.paimon.CoreOptions.MATERIALIZED_TABLE_INTERVAL_FRESHNESS_TIME_UNIT;
-import static org.apache.paimon.CoreOptions.MATERIALIZED_TABLE_LOGICAL_REFRESH_MODE;
-import static org.apache.paimon.CoreOptions.MATERIALIZED_TABLE_REFRESH_HANDLER_BYTES;
-import static org.apache.paimon.CoreOptions.MATERIALIZED_TABLE_REFRESH_HANDLER_DESCRIPTION;
-import static org.apache.paimon.CoreOptions.MATERIALIZED_TABLE_REFRESH_MODE;
-import static org.apache.paimon.CoreOptions.MATERIALIZED_TABLE_REFRESH_STATUS;
 import static org.apache.paimon.CoreOptions.PATH;
 import static org.apache.paimon.catalog.Catalog.COMMENT_PROP;
 import static org.apache.paimon.catalog.Catalog.LAST_UPDATE_TIME_PROP;
@@ -166,6 +159,13 @@ import static org.apache.paimon.catalog.Catalog.NUM_ROWS_PROP;
 import static org.apache.paimon.catalog.Catalog.SYSTEM_DATABASE_NAME;
 import static org.apache.paimon.catalog.Catalog.TOTAL_SIZE_PROP;
 import static org.apache.paimon.flink.FlinkCatalogOptions.DISABLE_CREATE_TABLE_IN_DEFAULT_DB;
+import static org.apache.paimon.flink.FlinkMaterializedTableOptions.MATERIALIZED_TABLE_INTERVAL_FRESHNESS;
+import static org.apache.paimon.flink.FlinkMaterializedTableOptions.MATERIALIZED_TABLE_INTERVAL_FRESHNESS_TIME_UNIT;
+import static org.apache.paimon.flink.FlinkMaterializedTableOptions.MATERIALIZED_TABLE_LOGICAL_REFRESH_MODE;
+import static org.apache.paimon.flink.FlinkMaterializedTableOptions.MATERIALIZED_TABLE_REFRESH_HANDLER_BYTES;
+import static org.apache.paimon.flink.FlinkMaterializedTableOptions.MATERIALIZED_TABLE_REFRESH_HANDLER_DESCRIPTION;
+import static org.apache.paimon.flink.FlinkMaterializedTableOptions.MATERIALIZED_TABLE_REFRESH_MODE;
+import static org.apache.paimon.flink.FlinkMaterializedTableOptions.MATERIALIZED_TABLE_REFRESH_STATUS;
 import static org.apache.paimon.flink.LogicalTypeConversion.toBlobType;
 import static org.apache.paimon.flink.LogicalTypeConversion.toDataType;
 import static org.apache.paimon.flink.LogicalTypeConversion.toLogicalType;
@@ -563,18 +563,10 @@ public class FlinkCatalog extends AbstractCatalog {
                 MATERIALIZED_TABLE_INTERVAL_FRESHNESS, mt.getDefinitionFreshness().getInterval());
         mtOptions.set(
                 MATERIALIZED_TABLE_INTERVAL_FRESHNESS_TIME_UNIT,
-                CoreOptions.MaterializedTableIntervalFreshnessTimeUnit.valueOf(
-                        mt.getDefinitionFreshness().getTimeUnit().name()));
-        mtOptions.set(
-                MATERIALIZED_TABLE_LOGICAL_REFRESH_MODE,
-                CoreOptions.MaterializedTableRefreshMode.valueOf(
-                        mt.getLogicalRefreshMode().name()));
-        mtOptions.set(
-                MATERIALIZED_TABLE_REFRESH_MODE,
-                CoreOptions.MaterializedTableRefreshMode.valueOf(mt.getRefreshMode().name()));
-        mtOptions.set(
-                MATERIALIZED_TABLE_REFRESH_STATUS,
-                CoreOptions.MaterializedTableRefreshStatus.valueOf(mt.getRefreshStatus().name()));
+                mt.getDefinitionFreshness().getTimeUnit());
+        mtOptions.set(MATERIALIZED_TABLE_LOGICAL_REFRESH_MODE, mt.getLogicalRefreshMode());
+        mtOptions.set(MATERIALIZED_TABLE_REFRESH_MODE, mt.getRefreshMode());
+        mtOptions.set(MATERIALIZED_TABLE_REFRESH_STATUS, mt.getRefreshStatus());
         mt.getRefreshHandlerDescription()
                 .ifPresent(
                         desc ->
@@ -1237,18 +1229,13 @@ public class FlinkCatalog extends AbstractCatalog {
         IntervalFreshness freshness =
                 IntervalFreshness.of(
                         options.get(MATERIALIZED_TABLE_INTERVAL_FRESHNESS),
-                        IntervalFreshness.TimeUnit.valueOf(
-                                options.get(MATERIALIZED_TABLE_INTERVAL_FRESHNESS_TIME_UNIT)
-                                        .name()));
+                        options.get(MATERIALIZED_TABLE_INTERVAL_FRESHNESS_TIME_UNIT));
         CatalogMaterializedTable.LogicalRefreshMode logicalRefreshMode =
-                CatalogMaterializedTable.LogicalRefreshMode.valueOf(
-                        options.get(MATERIALIZED_TABLE_LOGICAL_REFRESH_MODE).name());
+                options.get(MATERIALIZED_TABLE_LOGICAL_REFRESH_MODE);
         CatalogMaterializedTable.RefreshMode refreshMode =
-                CatalogMaterializedTable.RefreshMode.valueOf(
-                        options.get(MATERIALIZED_TABLE_REFRESH_MODE).name());
+                options.get(MATERIALIZED_TABLE_REFRESH_MODE);
         CatalogMaterializedTable.RefreshStatus refreshStatus =
-                CatalogMaterializedTable.RefreshStatus.valueOf(
-                        options.get(MATERIALIZED_TABLE_REFRESH_STATUS).name());
+                options.get(MATERIALIZED_TABLE_REFRESH_STATUS);
         String refreshHandlerDescription =
                 options.get(MATERIALIZED_TABLE_REFRESH_HANDLER_DESCRIPTION);
         byte[] serializedRefreshHandler =

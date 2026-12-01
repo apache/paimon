@@ -439,6 +439,8 @@ paimon -c paimon.yaml table explain default.events --format json
 | f.startswith(literal) | PredicateBuilder.startswith(f, literal)       |
 | f.endswith(literal)   | PredicateBuilder.endswith(f, literal)         |
 | f.contains(literal)   | PredicateBuilder.contains(f, literal)         |
+| f like literal        | PredicateBuilder.like(f, literal)             |
 | f is in [l1, l2]      | PredicateBuilder.is_in(f, [l1, l2])           |
 | f is not in [l1, l2]  | PredicateBuilder.is_not_in(f, [l1, l2])       |
 | lower \<= f \<= upper   | PredicateBuilder.between(f, lower, upper)     |
+| f \< lower or f > upper | PredicateBuilder.not_between(f, lower, upper) |

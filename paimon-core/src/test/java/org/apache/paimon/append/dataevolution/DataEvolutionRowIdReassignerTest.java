@@ -3176,7 +3176,8 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
                         latest.statistics(),
                         latest.properties(),
                         latest.nextRowId(),
-                        latest.operation());
+                        latest.operation(),
+                        latest.refreshState());
         SnapshotManager snapshotManager = table.snapshotManager();
         snapshotManager
                 .fileIO()
