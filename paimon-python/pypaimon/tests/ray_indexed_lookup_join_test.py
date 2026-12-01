@@ -417,10 +417,80 @@ def test_ray_sparse_pandas_payload_across_blocks(lookup, ray_cluster, reverse):
         pd.DataFrame({"col00": [2], "label": [None]}),
     ]
     source = ray_cluster.data.from_pandas(blocks[::-1] if reverse else blocks)
+    if reverse:
+        with pytest.raises(ValueError, match="concrete.*payload.*Arrow"):
+            indexed_lookup_join(source, "default.A", options,
+                                source_on="col00", lookup_on="col0", batch_size=1)
+        return
     result = indexed_lookup_join(source, "default.A", options,
                                  source_on="col00", lookup_on="col0", batch_size=1)
     assert Counter(tuple(row.values()) for row in result.take_all()) == Counter({
         (1, "x", "a"): 1, (1, "x", "b"): 1, (2, None, "c"): 1})
+
+
+@pytest.mark.parametrize("typed", [False, True], ids=["ambiguous-pandas", "typed-arrow"])
+def test_multiactor_payload_parquet_roundtrip(lookup, ray_cluster, tmp_path, typed):
+    import pandas as pd
+    import pyarrow.dataset as ds
+    table, options = lookup
+    table.create_global_index("col0", "btree")
+    blocks = [
+        pd.DataFrame({"col00": [1], "label": [None if index < 6 else "x"]})
+        for index in range(12)]
+    source_schema = pa.schema([("col00", pa.int64()), ("label", pa.large_string())])
+    if typed:
+        source = ray_cluster.data.from_arrow([
+            pa.Table.from_pandas(block, schema=source_schema, preserve_index=False) for block in blocks])
+    else:
+        source = ray_cluster.data.from_pandas(blocks)
+        with pytest.raises(ValueError, match="concrete.*payload.*Arrow"):
+            indexed_lookup_join(source, "default.A", options, source_on="col00",
+                                lookup_on="col0", batch_size=1, concurrency=2)
+        assert not (tmp_path / "joined").exists()
+        return
+    result = indexed_lookup_join(source, "default.A", options, source_on="col00",
+                                 lookup_on="col0", batch_size=1, concurrency=2)
+    output = str(tmp_path / "joined")
+    result.write_parquet(output)
+    dataset = ds.dataset(output, format="parquet")
+    expected_schema = source_schema.append(pa.field("value", pa.string()))
+    assert all(fragment.physical_schema.equals(expected_schema) for fragment in dataset.get_fragments())
+    rows = dataset.to_table()
+    assert rows.num_rows == 24
+    assert Counter(tuple(row.values()) for row in rows.to_pylist()) == Counter({
+        (1, None, "a"): 6, (1, None, "b"): 6, (1, "x", "a"): 6, (1, "x", "b"): 6})
+
+
+@pytest.mark.parametrize("payload_type", [
+    pa.null(), pa.list_(pa.null()), pa.large_list(pa.null()), pa.list_(pa.null(), 2),
+    pa.struct([("item", pa.null())]),
+    pa.map_(pa.string(), pa.null()), pa.dictionary(pa.int32(), pa.null()),
+])
+def test_ambiguous_payload_schema_rejected_before_execution(lookup, payload_type):
+    table, _ = lookup
+    source_schema = pa.schema([("col00", pa.int64()), ("label", payload_type)])
+    with pytest.raises(ValueError, match="concrete.*payload.*Arrow"):
+        _output_schema(source_schema, table, "col00", "col0", SCHEMA.names)
+
+
+def test_actor_keeps_nested_payload_schema_fixed(lookup):
+    table, _ = lookup
+    table.create_global_index("col0", "btree")
+    source_schema = pa.schema([("col00", pa.int64()), ("label", pa.struct([("item", pa.string())]))])
+    actor = _LookupBatch(_prepare_lookup(table, "col0"), source_schema,
+                         "col00", "col0", SCHEMA.names, None, 2)
+    try:
+        # Null leaves in a later batch are compatible with the declared schema.
+        sparse = pa.table({"col00": [1], "label": [{"item": None}]})
+        output = list(actor(sparse))
+        assert sum(batch.num_rows for batch in output) == 2
+        assert all(batch.schema == source_schema.append(pa.field("value", pa.string())) for batch in output)
+        changed = pa.table({"col00": [1], "label": [{"item": "x", "extra": 42}]})
+        with patch.object(actor.scanner, "scan", side_effect=AssertionError("changed schema reached index")):
+            with pytest.raises(ValueError, match="schema or key type"):
+                list(actor(changed))
+    finally:
+        actor.close()
 
 
 @pytest.mark.parametrize("kind", ["btree", "bitmap"])

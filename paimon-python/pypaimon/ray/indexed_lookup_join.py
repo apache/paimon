@@ -69,6 +69,14 @@ def _prepare_lookup(table, key):
     return table
 
 
+def _contains_null_type(dtype):
+    if pa.types.is_null(dtype):
+        return True
+    if pa.types.is_dictionary(dtype):
+        return _contains_null_type(dtype.value_type)
+    return any(_contains_null_type(dtype.field(index).type) for index in range(dtype.num_fields))
+
+
 def _output_schema(source_schema, table, source_on, lookup_on, projection):
     if len(set(source_schema.names)) != len(source_schema.names):
         raise ValueError("Source column names must be unique")
@@ -77,6 +85,8 @@ def _output_schema(source_schema, table, source_on, lookup_on, projection):
         raise ValueError("Source key {!r} is not a column".format(source_on))
     if source_schema.field(source_on).type != lookup_schema.field(lookup_on).type:
         raise ValueError("Source and lookup key types must match exactly")
+    if any(_contains_null_type(field.type) for field in source_schema if field.name != source_on):
+        raise ValueError("Source must declare concrete payload types; supply Arrow blocks with an explicit schema")
     if (not projection or len(set(projection)) != len(projection)
             or lookup_on not in projection or not set(projection).issubset(lookup_schema.names)):
         raise ValueError("lookup_projection must contain unique table columns including the lookup key")
@@ -150,14 +160,13 @@ class _LookupBatch:
                     or batch.schema.field(self.source_on).type != self.source_schema.field(self.source_on).type):
                 raise ValueError("Source schema or key type changed during indexed_lookup_join")
             try:
-                # Arrow's default unification promotes only null payload types,
-                # including when schema inference saw the all-null block first.
-                self.source_schema = pa.unify_schemas([self.source_schema, batch.schema])
+                compatible = pa.unify_schemas([self.source_schema, batch.schema])
             except (pa.ArrowInvalid, pa.ArrowTypeError) as error:
                 raise ValueError("Source schema or key type changed during indexed_lookup_join") from error
+            # Every actor must retain the driver's schema, including already emitted blocks.
+            if compatible != self.source_schema:
+                raise ValueError("Source schema or key type changed during indexed_lookup_join")
             batch = batch.cast(self.source_schema)
-            self.output_schema = _output_schema(
-                self.source_schema, self.table, self.source_on, self.lookup_on, self.projection)
         keys = pc.unique(pc.drop_null(batch[self.source_on])).to_pylist()
         if not keys:
             yield self.output_schema.empty_table()
@@ -202,6 +211,9 @@ def indexed_lookup_join(source, lookup_table, catalog_options, *, source_on, loo
     """Inner-join a Ray Dataset to a completely indexed data-evolution table.
 
     Requires Ray 2.50 or later for lazy result composition.
+
+    Source payload types must be concrete, including nested fields. Unknown
+    null types raise up front; use Arrow blocks with an explicit shared schema.
 
     Both keys must be single integer or string columns of the same type. The
     result retains source columns and lookup non-key columns, with SQL equality

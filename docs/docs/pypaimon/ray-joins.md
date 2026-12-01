@@ -40,9 +40,12 @@ converted to Arrow before checking key types. Schema inference may read source
 batches, but lookup execution starts only when the returned Dataset is consumed.
 Empty pandas sources need explicit key dtypes, such as `pd.Series(dtype="Int64")`;
 an empty `object` column does not establish an integer or string key type.
-All-null payload fields are normalized to a compatible Arrow payload type,
-including when the all-null block comes first. Join-key types must still match
-exactly, and incompatible non-null payload types are rejected.
+The inferred source schema must declare concrete payload types, including nested
+fields. If an all-null block leaves a payload type unknown, the API raises before
+scheduling lookup actors. Supply Arrow blocks with an explicit shared schema,
+for example `pa.schema([("col00", pa.int64()), ("label", pa.large_string())])`.
+Later all-null payloads are cast to that fixed schema; actors never promote output
+types. Join-key types must match exactly, and incompatible payload types are rejected.
 
 ```python
 from pypaimon.ray import indexed_lookup_join
