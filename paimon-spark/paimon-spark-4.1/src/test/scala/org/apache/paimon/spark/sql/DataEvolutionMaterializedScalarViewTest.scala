@@ -676,14 +676,15 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
     }
   }
 
-  test("filter unchanged rows by sampled keys before shuffling") {
-    withTable("events", "scalar_mv") {
+  test("bound distinct membership probes for sampled and constant keys") {
+    withTable("events", "scalar_mv", "constant_mv") {
       createEvents()
       sql("""INSERT INTO events
             |SELECT CAST(id AS INT), CAST((id % 1024) * 4 + (id DIV 1024) AS INT), true, 1, 0
             |FROM range(0, 4096, 1, 4)""".stripMargin)
       val query = "SELECT COUNT(DISTINCT v) AS n FROM events"
       val initial = createAndCheck(query)
+      sql("CREATE MATERIALIZED VIEW constant_mv AS SELECT COUNT(DISTINCT 1) AS n FROM events")
       sql("INSERT INTO events VALUES (4096, 2000, true, 1, 0)")
       val records = stageMetric("internal.metrics.shuffle.write.recordsWritten") {
         sql("REFRESH MATERIALIZED VIEW scalar_mv")
@@ -691,6 +692,12 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
       assert(records > 0 && records < 128L)
       checkResult(query)
       assert(checkProgress().id() == initial.id() + 1L)
+      val read = stageMetric("internal.metrics.input.recordsRead") {
+        sql("REFRESH MATERIALIZED VIEW constant_mv")
+      }
+      assert(read > 0 && read < 128L)
+      checkAnswer(sql("SELECT * FROM constant_mv"), Row(1L))
+      checkProgress("constant_mv")
     }
   }
 

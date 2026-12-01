@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, EqualNullSafe, EqualTo, Expression, In, IsNull, Literal, Or}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
 import org.apache.spark.sql.catalyst.plans.LeftAnti
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, HintInfo, Join, JoinHint, LocalRelation, LogicalPlan, Project, SHUFFLE_MERGE, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, HintInfo, Join, JoinHint, Limit, LocalRelation, LogicalPlan, Project, SHUFFLE_MERGE, Union}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 
 import java.util.{List => JList}
@@ -98,8 +98,11 @@ final private[spark] class SparkMaterializedDistinctChanges(
           Filter(predicates.reduceLeft[Expression](And), remaining)
       }
       .getOrElse(remaining)
+    // After folding a constant key, Spark can choose a nested-loop join. One match suffices.
+    val probeInput =
+      if (keyExpressions.forall(_.foldable)) Limit(Literal(1), eligible) else eligible
     // Both pinned inputs originate from the same analyzed relation.
-    val probe = Project(eligible.output.map(attr => Alias(attr, attr.name)()), eligible)
+    val probe = Project(probeInput.output.map(attr => Alias(attr, attr.name)()), probeInput)
     val equalKeys = dirty.output
       .dropRight(1)
       .zip(probe.output)
