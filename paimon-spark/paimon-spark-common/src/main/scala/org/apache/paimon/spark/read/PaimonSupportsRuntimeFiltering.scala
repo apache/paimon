@@ -20,11 +20,13 @@ package org.apache.paimon.spark.read
 
 import org.apache.paimon.{CoreOptions, Snapshot}
 import org.apache.paimon.CoreOptions.{GlobalIndexSearchMode, StartupMode}
+import org.apache.paimon.fs.Path
 import org.apache.paimon.globalindex.{DataEvolutionGlobalIndexCoverage, DataEvolutionGlobalIndexRefreshPlanner, DataEvolutionIndexSchema}
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta
 import org.apache.paimon.manifest.IndexManifestEntry
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.predicate.PredicateBuilder
+import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caffeine
 import org.apache.paimon.spark.{PaimonInputPartition, PaimonScan, SparkTypeUtils, SparkV2FilterConverter}
 import org.apache.paimon.table.{FallbackReadFileStoreTable, FileStoreTable, Table}
 import org.apache.paimon.table.source.Split
@@ -75,6 +77,10 @@ trait PaimonSupportsRuntimeFiltering extends BaseScan with SupportsRuntimeV2Filt
                 Map(
                   CoreOptions.SCAN_MODE.key() -> "from-snapshot",
                   CoreOptions.SCAN_SNAPSHOT_ID.key() -> snapshot.id().toString).asJava)
+              // Rollback can reuse an ID. Keep its resolved manifests private to this scan.
+              val cache = Caffeine.newBuilder().build[Path, Snapshot]()
+              cache.put(pinned.snapshotManager().snapshotPath(snapshot.id()), snapshot)
+              pinned.setSnapshotCache(cache)
               pinned -> snapshot
           }
         case _ => None

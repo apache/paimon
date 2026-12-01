@@ -470,6 +470,50 @@ class RuntimeScalarIndexFilterTest extends PaimonSparkTestBase {
     }
   }
 
+  Seq(false, true).foreach {
+    queryInReader =>
+      test(
+        s"runtime replanning preserves manifests after rollback reuses the snapshot ID, reader: $queryInReader") {
+        withSparkSQLConf("spark.sql.adaptive.enabled" -> "false") {
+          withTable("runtime_fact") {
+            createFact()
+            sql(
+              s"ALTER TABLE runtime_fact SET TBLPROPERTIES ('global-index.query-in-reader.enabled'='$queryInReader')")
+            val retainedId = loadTable("runtime_fact").snapshotManager().latestSnapshotId()
+            sql("INSERT INTO runtime_fact VALUES (100, 2)")
+            sql(
+              "CALL sys.create_global_index(table => 'test.runtime_fact', " +
+                "index_column => 'k', index_type => 'btree')")
+            val table = loadTable("runtime_fact")
+            table.setSnapshotCache(null)
+            val original = table.snapshotManager().latestSnapshot()
+            val scan = factScan("SELECT id, k FROM runtime_fact").copy(table = table)
+            assert(scan.filterAttributes().exists(_.fieldNames().toSeq == Seq("k")))
+            val factory = scan.toBatch.createReaderFactory()
+            assert(readIds(scan.toBatch, factory) == (0 until 30) :+ 100)
+
+            loadTable("runtime_fact").rollbackTo(retainedId)
+            spark.catalog.refreshTable("runtime_fact")
+            sql("INSERT INTO runtime_fact VALUES (200, 2)")
+            sql(
+              "CALL sys.create_global_index(table => 'test.runtime_fact', " +
+                "index_column => 'k', index_type => 'btree')")
+            val replacement = loadTable("runtime_fact").snapshotManager().latestSnapshot()
+            assert(replacement.id() == original.id())
+            assert(replacement.schemaId() == original.schemaId())
+            assert(replacement.indexManifest() != original.indexManifest())
+            assert(table.snapshotManager().snapshot(original.id()) == replacement)
+            checkAnswer(
+              sql("SELECT id FROM runtime_fact WHERE k = 2"),
+              Seq(Row(2), Row(12), Row(22), Row(200)))
+
+            scan.filter(Array(in(2)))
+            assert(readIds(scan.toBatch, factory) == Seq(2, 12, 22, 100))
+          }
+        }
+      }
+  }
+
   test("incomplete coverage and unsafe scan shapes keep ordinary scans") {
     withSparkSQLConf("spark.sql.adaptive.enabled" -> "false") {
       withTable("runtime_fact") {

@@ -219,7 +219,9 @@ optimization. The final join preserves duplicate keys and evaluates all join
 conditions.
 
 Runtime index filtering uses the scan's original snapshot and combines join keys
-with its existing filters. It only activates when the index covers the complete
+with its existing filters. Replanning retains the resolved snapshot and its manifest
+references even if an administrative rollback reuses the snapshot ID.
+It only activates when the index covers the complete
 snapshot and its source metadata confirms that indexed values have not changed.
 Runtime keys also require recorded build-schema metadata and matching field types.
 Legacy indexes without a build schema, changed key types, or missing historical
