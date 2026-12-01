@@ -223,3 +223,108 @@ def test_result_schema_change_rejected(catalog):
     with pytest.raises(ValueError, match='schema changed'):
         view.refresh()
     assert rows(catalog) == [{'id': 1, 'x': 2.0}]
+
+
+def test_frozen_snapshot_survives_new_commits_and_reopen(catalog):
+    write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
+    view = create(catalog, source_snapshot_id=1)
+    write(catalog, [{'id': 2, 'x': 4, 'y': 5}], overwrite=True)
+    MaterializedView(catalog, 'db.view').refresh()
+    assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}]
+    assert catalog.get_table('db.view').snapshot_manager().get_latest_snapshot().properties[
+        _SOURCE_SNAPSHOT] == '1'
+    assert view.identifier == 'db.view'
+
+
+def test_frozen_tag_retarget_is_rejected(catalog):
+    write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
+    source = catalog.get_table('db.source')
+    source.create_tag('training', 1)
+    view = create(catalog, source_tag='training')
+    write(catalog, [{'id': 2, 'x': 4, 'y': 5}])
+    source.replace_tag('training', 2)
+    with pytest.raises(ValueError, match='Frozen source'):
+        view.refresh()
+    assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}]
+
+
+def test_retained_tag_without_snapshot_file(catalog):
+    import os
+    write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
+    source = catalog.get_table('db.source')
+    source.create_tag('training', 1)
+    view = create(catalog, source_tag='training')
+    write(catalog, [{'id': 2, 'x': 4, 'y': 5}])
+    os.unlink(os.path.join(source.snapshot_manager().snapshot_dir, 'snapshot-1'))
+    view.refresh()
+    assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}]
+
+
+def test_missing_frozen_snapshot_does_not_fall_back_to_latest(catalog):
+    import os
+    write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
+    view = create(catalog, source_snapshot_id=1)
+    write(catalog, [{'id': 2, 'x': 4, 'y': 5}])
+    source = catalog.get_table('db.source')
+    os.unlink(os.path.join(source.snapshot_manager().snapshot_dir, 'snapshot-1'))
+    with pytest.raises(ValueError, match="doesn't exist"):
+        view.refresh()
+    assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}]
+
+
+def test_concurrent_refresh_rejected_across_handles(catalog):
+    create(catalog)
+    with MaterializedView._refresh_lock(catalog.get_table('db.view')):
+        with pytest.raises(RuntimeError, match='already running'):
+            MaterializedView(catalog, 'db.view').refresh()
+    MaterializedView(catalog, 'db.view').refresh()
+
+
+def test_concurrent_refresh_rejected_across_processes(catalog):
+    import subprocess
+    import sys
+    create(catalog)
+    table = catalog.get_table('db.view')
+    script = '''
+import sys
+from pypaimon import CatalogFactory
+from pypaimon.table.materialized_view import MaterializedView
+c = CatalogFactory.create({'warehouse': sys.argv[1]})
+try:
+    MaterializedView(c, 'db.view').refresh()
+except RuntimeError as error:
+    assert 'already running' in str(error)
+else:
+    raise AssertionError('concurrent refresh was admitted')
+'''
+    import os
+    warehouse = os.path.dirname(os.path.dirname(table.table_path))
+    with MaterializedView._refresh_lock(table):
+        result = subprocess.run([sys.executable, '-c', script, warehouse],
+                                capture_output=True, text=True, timeout=20)
+        assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize('kwargs', [
+    {'source_snapshot_id': True}, {'source_snapshot_id': 0},
+    {'source_snapshot_id': -1}, {'source_tag': ''},
+    {'source_snapshot_id': 1, 'source_tag': 'training'},
+])
+def test_invalid_frozen_selection(catalog, kwargs):
+    with pytest.raises(ValueError):
+        create(catalog, **kwargs)
+    assert 'view' not in catalog.list_tables('db')
+
+
+def test_source_recreated_under_same_name_is_rejected(catalog):
+    import time
+    write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
+    view = create(catalog, source_snapshot_id=1)
+    schema = catalog.get_table('db.source').table_schema
+    catalog.drop_table('db.source', False)
+    time.sleep(0.002)  # Filesystem table generation uses the creation timestamp.
+    catalog.create_table('db.source', Schema(fields=schema.fields, options=schema.options), False)
+    write(catalog, [{'id': 2, 'x': 4, 'y': 5}])
+    with pytest.raises(ValueError, match='identity changed'):
+        view.refresh()
+    assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}]

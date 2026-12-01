@@ -52,6 +52,7 @@ view = MaterializedView.create(
     },
     where="content_key = 'topic.robot_pose_raw'",
     arrays={"pose_values": ["joint_x", "joint_y"]},
+    source_tag="published_training",  # Or source_snapshot_id=123; mutually exclusive.
 )
 
 # A later process can reload the saved definition and rebuild the result.
@@ -91,15 +92,55 @@ and camera/content identity where applicable.
 * Result schema changes fail before writing. Create a new view when changing
   the output schema or definition.
 
-Applications must serialize refreshes and reserve the destination for this API.
-There is no distributed lock, scheduler, concurrent refresh conflict protocol,
-source dependency tracking, or automatic source-snapshot retention. Retain the
+A POSIX advisory lock rejects overlapping refreshes by this API on the same
+host, user and temporary directory. Different handles and processes share the
+lock. Lock files are deliberately not unlinked; kernel locks are released when
+the process exits. This is not a distributed lease: coordinate refreshes across
+hosts/users/containers externally, and reserve the destination for this API.
+Other Paimon writers do not participate in this advisory lock. Windows is not
+supported by this experimental implementation. There is no scheduler, source
+dependency tracking, or automatic source-snapshot retention. Retain the
 source snapshots for the entire refresh and do not drop/recreate either table
-while it runs. A refresh always uses the current source snapshot; frozen input
-selection and incremental refresh are outside this first API.
+while it runs. Without a selector, each refresh resolves the current source snapshot. With
+`source_snapshot_id`, it always reads that snapshot. With `source_tag`, creation
+records the resolved snapshot ID and UUID; subsequent refreshes require that
+same tag to still reference the same snapshot. Retargeted/deleted tags and
+missing snapshots fail closed rather than falling back to current data. A
+retained tag is usable even if the ordinary snapshot JSON has expired. The
+source table identity is also checked when reopening. Incremental refresh is
+outside this first API.
 
 The definition is stored in the destination option
 `python.materialized-view.definition`. Each successful output snapshot records
 `python.materialized-view.source-snapshot` (`empty` for a source without a
 snapshot). The definition contains expressions and table names, not catalog
 credentials. It must be reopened with the same catalog binding.
+
+## Draft interoperability decision
+
+The Java/Spark contract is not just an option name:
+
+* Spark stores SQL in `materialized-table.definition-query` and sets
+  `type=materialized-table`, `data-evolution.enabled=true`,
+  `row-tracking.enabled=true`, and deletion vectors.
+* `Snapshot.refreshState.sourceSnapshots` stores source progress atomically
+  with data. Java identifies the source by table UUID and branch, qualifying
+  identities by location for some query shapes.
+* Unfiltered projections may preserve source row IDs; filtered projections and
+  compound queries have other row-identity and incremental refresh contracts.
+* The current Spark refresh path expects current-head sources. A Python frozen
+  selector must not be silently reinterpreted as a current-head refresh.
+
+This draft's ordinary append output, JSON projection definition and snapshot
+property do **not** satisfy those contracts. Do not relabel them as Spark
+materialized tables. Before stabilizing this API, the shared implementation
+needs a language-neutral definition/plan boundary, source-version selection,
+and public atomic refresh-state commit support. A follow-up should introduce
+those primitives separately with Java/Python compatibility tests, then replace
+the experimental metadata here. Do not alter shared commit behavior inside
+this feature merely to disguise a second metadata format.
+
+Required interoperability tests include opening and refreshing each other's
+supported definitions, retaining frozen inputs or explicitly rejecting them,
+rebuild versus incremental row-ID handling, empty output, lost commit responses,
+and schema/source-generation changes. This PR remains draft pending that work.
