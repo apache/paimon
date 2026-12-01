@@ -215,8 +215,9 @@ left unchanged. Multiple normal files can still merge when their count reaches
 With splitting enabled, a merge of distinct normal ranges without overlapping
 column versions must reduce the file count. The planner estimates each output size
 from the input file sizes and skips the merge if an output is estimated to exceed
-the large-file split threshold. A single large normal file is rewritten only when
-the planner finds a split point.
+the large-file split threshold. These merge checks only apply to batches selected
+by the size trigger below `compaction.min.file-num`; batches selected by file count
+or by large-file splitting keep their existing behavior.
 
 ### Materialize Deletion Vectors
 

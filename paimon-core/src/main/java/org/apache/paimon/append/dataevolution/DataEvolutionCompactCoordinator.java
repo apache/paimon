@@ -45,7 +45,6 @@ import javax.annotation.Nullable;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -654,11 +653,15 @@ public class DataEvolutionCompactCoordinator {
                             selected,
                             protectedRanges,
                             selected.size() < dataFiles.size());
-            return normalFilesNeedRewrite(task, split) ? task : null;
+            // Only the size trigger added below compaction.min.file-num needs the layout check.
+            // Count and split triggers keep their existing rewrite behavior.
+            boolean sizeOnlyTrigger = dataFiles.size() < compactMinFileNum && !split;
+            return normalFilesNeedRewrite(task, sizeOnlyTrigger) ? task : null;
         }
 
-        private boolean normalFilesNeedRewrite(DataEvolutionNormalCompactTask task, boolean split) {
-            if (!splitLargeFiles || task.partialRewrite()) {
+        private boolean normalFilesNeedRewrite(
+                DataEvolutionNormalCompactTask task, boolean sizeOnlyTrigger) {
+            if (!splitLargeFiles || task.partialRewrite() || !sizeOnlyTrigger) {
                 return true;
             }
             List<DataFileMeta> inputs = task.compactBefore();
@@ -667,13 +670,6 @@ public class DataEvolutionCompactCoordinator {
             if (inputs.stream().mapToLong(DataFileMeta::nonNullFirstRowId).distinct().count()
                     < inputs.size()) {
                 return true;
-            }
-            if (split) {
-                // Rewrite only when splitting changes the layout. Otherwise the next invocation
-                // selects the same ranges again and rewrites them into the same files.
-                List<Range> inputRanges = inputRanges(inputs);
-                return !task.planOutputRanges(targetFileSize, inputRanges.size() + 1)
-                        .equals(inputRanges);
             }
 
             // Merging adjacent ranges must save at least one file and avoid recreating an oversized
@@ -696,16 +692,6 @@ public class DataEvolutionCompactCoordinator {
                 }
             }
             return true;
-        }
-
-        private static List<Range> inputRanges(List<DataFileMeta> inputs) {
-            return inputs.stream()
-                    .map(DataFileMeta::nonNullRowIdRange)
-                    .sorted(
-                            Comparator.comparingLong((Range range) -> range.from)
-                                    .thenComparingLong(range -> range.to))
-                    .distinct()
-                    .collect(Collectors.toList());
         }
 
         private List<DataFileMeta> vectorStoreFilesToCompact(List<DataFileMeta> vectorStoreFiles) {

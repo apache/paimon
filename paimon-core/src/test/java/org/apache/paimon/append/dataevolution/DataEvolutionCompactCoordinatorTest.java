@@ -416,7 +416,7 @@ public class DataEvolutionCompactCoordinatorTest {
     }
 
     @Test
-    public void testSizeTriggerReplansVectorCompactionWithinNormalRanges() {
+    public void testCountTriggerMergesVectorCompactionAcrossNormalRanges() {
         List<ManifestEntry> entries =
                 Arrays.asList(
                         makeEntryWithSize("first.parquet", 0L, 1L, 0, 228L),
@@ -474,22 +474,25 @@ public class DataEvolutionCompactCoordinatorTest {
 
         List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
 
+        // A file-count trigger keeps the existing cross-range dedicated compaction.
         assertThat(tasks)
                 .extracting(DataEvolutionCompactTask::type)
                 .containsExactly(
-                        DataEvolutionCompactTask.TaskType.VECTOR,
+                        DataEvolutionCompactTask.TaskType.NORMAL,
                         DataEvolutionCompactTask.TaskType.VECTOR);
-        assertThat(tasks.get(0).compactBefore())
-                .containsExactly(entries.get(2).file(), entries.get(3).file());
         assertThat(tasks.get(1).compactBefore())
-                .containsExactly(entries.get(4).file(), entries.get(5).file());
+                .containsExactlyInAnyOrder(
+                        entries.get(2).file(),
+                        entries.get(3).file(),
+                        entries.get(4).file(),
+                        entries.get(5).file());
     }
 
     @ParameterizedTest
     @ValueSource(longs = {1L, 10L})
-    public void testFileCountTriggerRequiresFewerOutputFiles(long rowsPerFile) {
-        // A one-row input file keeps its range. With ten rows per file, the boundary
-        // moves, but the resulting layout still has two files.
+    public void testFileCountTriggerKeepsRewrite(long rowsPerFile) {
+        // File-count triggers keep their existing behavior: the rewrite is planned even if the
+        // output layout does not reduce the number of files.
         List<ManifestEntry> entries =
                 Arrays.asList(
                         makeEntryWithSize("first.avro", 0L, rowsPerFile, 0, 228L),
@@ -510,7 +513,7 @@ public class DataEvolutionCompactCoordinatorTest {
                         null,
                         null);
 
-        assertThat(planner.compactPlan(entries)).isEmpty();
+        assertThat(planner.compactPlan(entries)).hasSize(1);
     }
 
     @ParameterizedTest
@@ -644,10 +647,11 @@ public class DataEvolutionCompactCoordinatorTest {
     }
 
     @Test
-    public void testSplitLargeFileTriggerSkipsProtectedTailRange() {
+    public void testSplitTriggerKeepsProtectedTailRewrite() {
         // The 101 MiB file exceeds the 100 MiB threshold, but its only estimated cut
         // (row 98) falls inside the protected BLOB range [80, 99], so the plan snaps
-        // back to the whole input range and the rewrite cannot improve the layout.
+        // back to the whole input range. The layout check only covers the size trigger,
+        // so the split trigger still plans its existing rewrite.
         List<ManifestEntry> entries =
                 Arrays.asList(
                         makeEntryWithSize("large.parquet", 0L, 100L, 0, 101L),
@@ -668,7 +672,7 @@ public class DataEvolutionCompactCoordinatorTest {
                         null,
                         null);
 
-        assertThat(planner.compactPlan(entries)).isEmpty();
+        assertThat(planner.compactPlan(entries)).hasSize(1);
     }
 
     @Test
