@@ -41,6 +41,7 @@ you need.
 | Task | Read next |
 | --- | --- |
 | Create a table, view, or tag | [SQL DDL](./sql-ddl) |
+| Store and incrementally refresh a query result | [Materialized Views](./materialized-views) |
 | Change a schema or table property | [Alter Tables](./sql-alter) |
 | Work with catalog-managed Format Table partitions | [Format Table Partitions](./format-table) |
 | Query current state, time travel, or bounded changes | [SQL Queries](./sql-query) |

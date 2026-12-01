@@ -110,7 +110,7 @@ names, including dots such as `observation.state`, remain column names.
 | `index` | `BIGINT` | Frame position within the original source, across all its Episodes. |
 | `episode_index` | `BIGINT` | Episode containing this frame, within the same source. |
 | `frame_index` | `BIGINT` | Frame position within the Episode; restarts at 0 for each Episode. |
-| `timestamp` | `FLOAT` | Seconds from the Episode's start, consistent with `frame_index / fps` for that source. |
+| `timestamp` | `FLOAT` or `DOUBLE`, matching the source dtype | Seconds from the Episode's start, consistent with `frame_index / fps` for that source. |
 | `task_index` | `BIGINT` | ID resolved through that source's `_datasets.tasks`. |
 | `subtask_index` | `BIGINT`, nullable, when declared | ID resolved through that source's `_datasets.subtasks`; null means no subtask label. |
 | Feature columns | Scalars, `ARRAY`, or `BLOB` | Observations, actions, and other features, mapped as described below. |
@@ -152,6 +152,8 @@ for optional Episode remuxing.
 
 `load_from_lerobot` imports a local directory, FileIO URI, or Hugging Face
 repository into the [three-table model](#data-model) above.
+`timestamp` accepts `float32` or `float64` with shape `[1]` and retains its
+source dtype; sources in the same table group must use the same dtype.
 
 Frames with a null `subtask_index` are imported. `PaimonLeRobotDataset[index]`
 returns `None` for `subtask_index` and `subtask`. DataLoader batches use a
@@ -204,8 +206,9 @@ their original names and Paimon-supported Arrow types as columns in `_episodes`;
 unsupported types are rejected before table creation.
 Training metadata reads only Episode controls; query `_episodes` for extensions.
 Episode statistics retain the original source values, including quantiles.
-Training reads skip Episode `stats`. Repeated task/subtask text within one
-source is rejected before creating tables to avoid losing original frame IDs.
+Training reads skip Episode `stats`. Episode `tasks` retains its order and
+duplicates; frames may use a subset of those tasks. Repeated task/subtask text in
+a source vocabulary is rejected to avoid ambiguous frame IDs.
 
 Sources must share robot type and compatible definitions for common features. Each source retains its own
 FPS from `info`; different source frame rates are handled automatically. Use
@@ -532,6 +535,8 @@ Reads stay on the selected snapshot; unavailable or unsupported native paths use
 Set `table = table.copy({"read.video.max-open-decoders": "8"})` before
 constructing the dataset to limit cached decoders per camera per worker (default: 16).
 Each open decoder uses memory and a file handle, so usage grows with cameras and workers.
+`read.video.max-cached-files` limits pooled Arrow S3/OSS file handles per camera and
+worker (default: 0).
 `read.video.decode-parallelism` limits concurrent video decodes across all cameras in each
 Dataset worker (default: 16). Set it to 1 for serial decoding. Parallel decoding
 applies to video windows without `image_transforms` and uses more CPU and memory.

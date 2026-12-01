@@ -130,6 +130,7 @@ class VectorSearchOptionsTest extends PaimonSparkTestBase {
         .sql("""
                |SELECT id FROM vector_search(
                |  'T', 'v', array(1.0f, 0.0f), 1, map('ivf.nprobe', '16'))
+               |WHERE _ROW_ID >= 0
                |""".stripMargin)
         .collect()
 

@@ -69,6 +69,7 @@ from pypaimon.multimodal.lerobot.metadata import (
     _append_arrow_tables,
     _companion_identifier,
     _dataset_fps,
+    _episode_task_indices,
     _integer,
     _load_dataset_metadata,
     _managed_table_options,
@@ -193,6 +194,11 @@ def _configure_uint8_transform_worker(unused_worker_id):
 
 
 class LeRobotValidationTest(unittest.TestCase):
+
+    def test_episode_task_indices_deduplicate_only_for_validation(self):
+        names = ["A", "B", "B"]
+        self.assertEqual([13, 14], _episode_task_indices(names, {"A": 13, "B": 14}, 0))
+        self.assertEqual(["A", "B", "B"], names)
 
     def test_dataset_fps_accepts_integral_numbers(self):
         for value in (30, 30.0, np.int64(30), np.float32(30), np.float64(30), np.longdouble(30)):
@@ -1060,7 +1066,8 @@ class LeRobotValidationTest(unittest.TestCase):
             with self.subTest(configured=configured):
                 options = {} if configured is None else {
                     option: configured, "read.video.codec-threads": configured,
-                    "read.video.prefetch-max-bytes": configured}
+                    "read.video.prefetch-max-bytes": configured,
+                    "read.video.max-cached-files": configured}
                 frames = SimpleNamespace(
                     options=CoreOptions(Options(options)))
                 rows = SimpleNamespace(
@@ -1077,6 +1084,8 @@ class LeRobotValidationTest(unittest.TestCase):
                         c.max_open_videos for c in dataset.reader._video_collators])
                     self.assertEqual([0 if configured is None else 2] * 2, [
                         c.prefetch_max_bytes for c in dataset.reader._video_collators])
+                    self.assertEqual([0 if configured is None else 2] * 2, [
+                        c._max_cached_video_files for c in dataset.reader._video_collators])
                     self.assertEqual([1 if configured is None else 2] * 2, [
                         c.decoder_factory.keywords["codec_threads"]
                         for c in dataset.reader._video_collators])
@@ -2727,9 +2736,14 @@ class LeRobotValidationTest(unittest.TestCase):
             "task_index": {"dtype": "int64", "shape": [1]},
         }
         _validate_v3_required_features({"features": features})
+        _validate_v3_required_features({"features": {
+            **features, "timestamp": {"dtype": "float64", "shape": [1]},
+        }})
 
         for name, replacement in (
-                ("timestamp", {"dtype": "float64", "shape": [1]}),
+                ("timestamp", {"dtype": "float16", "shape": [1]}),
+                ("timestamp", {"dtype": "int64", "shape": [1]}),
+                ("timestamp", {"dtype": "float64", "shape": [2]}),
                 ("frame_index", {"dtype": "int32", "shape": [1]}),
                 ("episode_index", {"dtype": "int64", "shape": [2]})):
             with self.subTest(name=name):
@@ -4719,7 +4733,7 @@ class LeRobotImportTest(unittest.TestCase):
         self.assertTrue(all(
             row["task_index"] in published for row in frames))
 
-    def test_episode_tasks_must_exactly_match_frame_tasks(self):
+    def test_episode_tasks_may_include_unused_tasks(self):
         source = self.temp_dir / "extra_episode_task"
         shutil.copytree(self.image_source, source)
         path = next((source / "meta" / "episodes").rglob("*.parquet"))
@@ -4734,13 +4748,11 @@ class LeRobotImportTest(unittest.TestCase):
         )
         pq.write_table(episodes, path)
 
-        with self.assertRaisesRegex(
-                ValueError, "declares task indices"):
-            self.connection.load_from_lerobot(
-                "extra_episode_task", source)
-        self.connection.get_table("extra_episode_task_frames")
-        self.assertEqual([], _catalog_rows(
-            self.connection, "extra_episode_task_info"))
+        self.connection.load_from_lerobot("extra_episode_task", source)
+        self.assertEqual(tasks, [row["tasks"] for row in _catalog_rows(
+            self.connection, "extra_episode_task_episodes")])
+        frames = self.connection.get_table("extra_episode_task_frames").scan().to_arrow()
+        self.assertEqual([0, 0, 1, 1, 1], frames.sort_by("index")["task_index"].to_pylist())
 
     def test_nonempty_dataset_cannot_publish_without_tasks(self):
         source = self.temp_dir / "missing_tasks"

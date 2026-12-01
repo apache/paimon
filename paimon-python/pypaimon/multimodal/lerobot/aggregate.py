@@ -38,7 +38,8 @@ from pypaimon.multimodal.lerobot.metadata import (
     _EPISODE_CONTROL_COLUMNS, _append_arrow,
     _commit_metadata, _companion_identifier, _companion_table_identifiers,
     _dataset_fps, _json_value, _load_dataset_metadata, _tag_snapshot_id,
-    _episode_task_indices, _metadata_table, _prepare_metadata_tables,
+    _episode_task_indices, _metadata_table, _metadata_write_tables,
+    _prepare_metadata_tables,
     _source_episode_tables, _validated_episode_tables,
 )
 from pypaimon.multimodal.lerobot.schema import (
@@ -775,6 +776,7 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                 schema=_target_schema(tables["datasets"]))
         if existing is not None:
             stack.enter_context(_recover_failed_append(connection, table_name))
+        tables = _metadata_write_tables(tables)
         episode_schema = _target_schema(tables["episodes"])
         commit = table.raw_table.new_batch_write_builder().new_commit()
         stack.callback(commit.close)

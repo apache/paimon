@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.sink;
 
+import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.consumer.ConsumerManager;
@@ -219,24 +220,54 @@ public class TableCommitImpl implements InnerTableCommit {
         commit(COMMIT_IDENTIFIER, commitMessages);
     }
 
+    /** Publishes refreshed target data and its progress in the same snapshot. */
+    public void commitRefresh(List<CommitMessage> commitMessages, RefreshState refreshState) {
+        checkCommitted();
+        commit.setMaterializedTableRefresh(true);
+        try {
+            commitMultiple(
+                    singletonList(createManifestCommittable(COMMIT_IDENTIFIER, commitMessages)),
+                    false,
+                    refreshState);
+        } finally {
+            commit.setMaterializedTableRefresh(false);
+        }
+    }
+
     @Override
     public void truncateTable() {
         checkCommitted();
-        commit.withOperation(Snapshot.Operation.TRUNCATE);
-        commit.truncateTable(COMMIT_IDENTIFIER);
+        withTemporaryOperation(
+                Snapshot.Operation.TRUNCATE, () -> commit.truncateTable(COMMIT_IDENTIFIER));
     }
 
     @Override
     public void truncatePartitions(List<Map<String, String>> partitionSpecs) {
-        commit.withOperation(Snapshot.Operation.TRUNCATE);
-        commit.dropPartitions(partitionSpecs, COMMIT_IDENTIFIER);
+        withTemporaryOperation(
+                Snapshot.Operation.TRUNCATE,
+                () -> commit.dropPartitions(partitionSpecs, COMMIT_IDENTIFIER));
     }
 
     @Override
     public void truncatePartitions(PartitionPredicate partitionFilter) {
         checkNotNull(partitionFilter, "Partition filter cannot be null.");
-        commit.withOperation(Snapshot.Operation.TRUNCATE);
-        commit.dropPartitions(partitionFilter, COMMIT_IDENTIFIER);
+        withTemporaryOperation(
+                Snapshot.Operation.TRUNCATE,
+                () -> commit.dropPartitions(partitionFilter, COMMIT_IDENTIFIER));
+    }
+
+    /**
+     * Records {@code operation} only on snapshots produced by {@code action}. A reused committer
+     * otherwise keeps the marker and later commits, including overwrite, inherit it.
+     */
+    private void withTemporaryOperation(Snapshot.Operation operation, Runnable action) {
+        Snapshot.Operation previous = commit.operation();
+        commit.withOperation(operation);
+        try {
+            action.run();
+        } finally {
+            commit.withOperation(previous);
+        }
     }
 
     @Override
@@ -296,10 +327,17 @@ public class TableCommitImpl implements InnerTableCommit {
     }
 
     public void commitMultiple(List<ManifestCommittable> committables, boolean checkAppendFiles) {
+        commitMultiple(committables, checkAppendFiles, null);
+    }
+
+    private void commitMultiple(
+            List<ManifestCommittable> committables,
+            boolean checkAppendFiles,
+            @Nullable RefreshState refreshState) {
         if (overwritePartitionSpec == null && overwriteStaticPartitions == null) {
             int newSnapshots = 0;
             for (ManifestCommittable committable : committables) {
-                newSnapshots += commit.commit(committable, checkAppendFiles);
+                newSnapshots += commit.commit(committable, checkAppendFiles, refreshState);
             }
             if (!committables.isEmpty()) {
                 maintain(
@@ -323,9 +361,10 @@ public class TableCommitImpl implements InnerTableCommit {
             }
             int newSnapshots =
                     overwriteStaticPartitions == null
-                            ? commit.overwritePartition(overwritePartitionSpec, committable)
+                            ? commit.overwritePartition(
+                                    overwritePartitionSpec, committable, refreshState)
                             : commit.overwriteStaticPartitions(
-                                    overwriteStaticPartitions, committable);
+                                    overwriteStaticPartitions, committable, refreshState);
             maintain(
                     committable.identifier(),
                     maintainExecutor,

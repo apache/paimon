@@ -153,10 +153,7 @@ class VideoFormatWriter(BlobFormatWriter):
         locator = MoovLocator()
         stream = blob.new_input_stream()
         try:
-            while True:
-                chunk = stream.read(self.copy_buffer_size)
-                if not chunk:
-                    break
+            for chunk in self._read_blob_chunks(stream):
                 locator.feed(chunk)
                 self.output_stream.write(chunk)
                 self.position += len(chunk)

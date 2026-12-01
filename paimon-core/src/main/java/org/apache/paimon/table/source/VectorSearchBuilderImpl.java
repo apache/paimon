@@ -174,6 +174,9 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
 
     protected void validateSearch() {
         rejectUnderQueryAuth();
+        if (vectorColumn != null) {
+            VectorIndexUtils.validateVectorColumn(vectorColumn);
+        }
         if (multiVector != null
                 && (!table.coreOptions().dataEvolutionEnabled()
                         || vectorColumn == null
