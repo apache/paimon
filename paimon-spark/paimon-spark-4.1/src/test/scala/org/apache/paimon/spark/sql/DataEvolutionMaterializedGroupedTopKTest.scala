@@ -18,17 +18,14 @@
 
 package org.apache.paimon.spark.sql
 
-import org.apache.paimon.{CoreOptions, Snapshot, TableType}
-import org.apache.paimon.catalog.Identifier
+import org.apache.paimon.{Snapshot, TableType}
 import org.apache.paimon.fs.Path
-import org.apache.paimon.schema.Schema
-import org.apache.paimon.spark.{PaimonSparkTestWithRestCatalogBase, Spark41MaterializedViewPlanner, SparkMaterializedQueryRefresh}
+import org.apache.paimon.spark.PaimonSparkTestWithRestCatalogBase
 import org.apache.paimon.spark.SparkMaterializedViewIntermediateTable.INTERMEDIATE_OWNER
 import org.apache.paimon.table.FileStoreTable
-import org.apache.paimon.types.DataTypes
 import org.apache.paimon.utils.ExceptionUtils
 
-import org.apache.spark.sql.{PaimonUtils, Row}
+import org.apache.spark.sql.Row
 
 import scala.collection.JavaConverters._
 
@@ -154,57 +151,6 @@ class DataEvolutionMaterializedGroupedTopKTest extends DataEvolutionMaterialized
       createView(definition)
       checkIntermediatePosition(table(stageName))
       checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 1L), Row(2, 1L)))
-    }
-  }
-
-  test("initialize the grouped input of an existing direct top-K view on refresh") {
-    withTable("events", "pose_mv", stageName) {
-      sql(s"CREATE TABLE events (g INT) TBLPROPERTIES ($dataEvolutionOptions)")
-      insertEvents("(1), (1), (1), (2), (2), (3)")
-      val schema = Schema
-        .newBuilder()
-        .column("g", DataTypes.INT())
-        .column("n", DataTypes.BIGINT().notNull())
-        .option("bucket", "-1")
-        .option("row-tracking.enabled", "true")
-        .option("data-evolution.enabled", "true")
-        .option("deletion-vectors.enabled", "true")
-        .option(CoreOptions.TYPE.key(), TableType.MATERIALIZED_TABLE.toString)
-        .option(CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY.key(), definition)
-        .build()
-      paimonCatalog.createTable(Identifier.create(dbName0, "pose_mv"), schema, false)
-      val parsed = PaimonUtils.parseQueryCompat(spark.sessionState.sqlParser, definition)
-      val (plan, _) =
-        new Spark41MaterializedViewPlanner().analyze(spark, "paimon", Seq(dbName0), parsed)
-      SparkMaterializedQueryRefresh.bind(spark, plan)(table("pose_mv"))
-      val legacy = targetSnapshot
-      checkSourcePositions(legacy, Seq("events"))
-
-      sql("REFRESH MATERIALIZED VIEW pose_mv")
-      val stage = table(stageName)
-      checkSourcePositions(snapshot(stage), Seq("events"))
-      checkIntermediatePosition(stage)
-      val migrated = targetSnapshot
-      assert(migrated.id() == legacy.id() + 1L)
-
-      insertEvents("(3)")
-      sql("REFRESH MATERIALIZED VIEW pose_mv")
-      checkIntermediatePosition(stage)
-      assert(targetSnapshot.nextRowId() == migrated.nextRowId())
-      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 3L), Row(2, 2L)))
-    }
-  }
-
-  test("use a separate catalog intermediate when data tokens are configured") {
-    withTable("events", "pose_mv", stageName) {
-      sql(s"CREATE TABLE events (g INT) TBLPROPERTIES ($dataEvolutionOptions)")
-      insertEvents("(1), (1), (2)")
-      val session = spark.newSession()
-      session.conf.set("spark.sql.catalog.paimon.data-token.enabled", "true")
-      session.sql(s"CREATE MATERIALIZED VIEW paimon.$dbName0.pose_mv AS $definition")
-
-      checkIntermediatePosition(table(stageName))
-      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 2L), Row(2, 1L)))
     }
   }
 

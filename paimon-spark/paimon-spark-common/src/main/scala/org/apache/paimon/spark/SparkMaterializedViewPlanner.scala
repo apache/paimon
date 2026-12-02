@@ -39,5 +39,6 @@ trait SparkMaterializedViewPlanner {
       spark: SparkSession,
       plan: LogicalPlan,
       catalog: TableCatalog,
-      identifier: Identifier): FileStoreTable => Unit
+      identifier: Identifier,
+      creating: Boolean): FileStoreTable => Unit
 }

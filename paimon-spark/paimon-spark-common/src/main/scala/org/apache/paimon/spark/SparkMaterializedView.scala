@@ -80,7 +80,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       throw new TableAlreadyExistsException(identifier)
     }
 
-    val query = bind(spark, catalog, identifier, definition)
+    val query = bind(spark, catalog, identifier, definition, creating = true)
     require(
       !query.output.fieldNames.exists(_.equalsIgnoreCase(SOURCE_ROW_ID)),
       s"$SOURCE_ROW_ID is reserved for materialized view refreshes."
@@ -122,7 +122,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
 
     // A post-commit callback can fail after publishing the refreshed snapshot.
     PaimonUtils.withFailureCleanup {
-      bind(spark, catalog, identifier, definition).refresh(targetTable)
+      bind(spark, catalog, identifier, definition, creating = false).refresh(targetTable)
     }(refreshCache())
     refreshCache()
   }
@@ -143,7 +143,8 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       spark: SparkSession,
       catalog: TableCatalog,
       identifier: Identifier,
-      definition: String): BoundDefinition = {
+      definition: String,
+      creating: Boolean): BoundDefinition = {
     require(
       !PaimonUtils.usesSqlVariableSubstitution(definition),
       "The materialized table definition cannot use SQL variable substitution.")
@@ -162,7 +163,9 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
               true
             case _ => false
           } =>
-        BoundDefinition(outputSchema(plan.output), planner.bind(spark, plan, catalog, identifier))
+        BoundDefinition(
+          outputSchema(plan.output),
+          planner.bind(spark, plan, catalog, identifier, creating))
       case _ => throw new IllegalArgumentException(SelectRequirement)
     }
     if (plan.subqueriesAll.nonEmpty) return compound()

@@ -334,9 +334,8 @@ keys.
 
 For eligible `GROUP BY` queries over one source with a top-level `ORDER BY` and `LIMIT`,
 Paimon can maintain the grouped results in a separate Data Evolution table in the same catalog
-and database. Use supported
-scalar grouping and order columns and project the grouping keys. The following view keeps
-the ten event IDs with the highest counts.
+and database. Project the grouping keys and use supported scalar grouping and order columns.
+The following view keeps the ten event IDs with the highest counts.
 
 ```sql
 CREATE MATERIALIZED VIEW paimon.default.top_event_counts AS
@@ -355,9 +354,8 @@ intermediate table's committed snapshots. Changes that stay outside the cutoff c
 the final view's position without rewriting its rows. If the final refresh fails after the
 grouped results commit, the next refresh resumes from the positions committed by each table.
 
-Paimon creates the intermediate table for eligible managed views on the main branch. Its name
-uses the view name at creation time followed by `__mv_groups`. The first refresh of an
-existing eligible view initializes this table and the final result's new source position.
+Paimon creates the intermediate table when it creates an eligible view on the main branch.
+Its name uses the view name at creation time followed by `__mv_groups`.
 If the generated name is occupied by an unrelated table or view, the operation reports a name
 conflict. Both tables use the catalog's normal storage locations and permissions.
 
