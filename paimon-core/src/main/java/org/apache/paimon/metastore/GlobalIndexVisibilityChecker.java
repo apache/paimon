@@ -94,15 +94,16 @@ class GlobalIndexVisibilityChecker {
             Map<GlobalIndexIdentifier, List<Range>> indexed =
                     indexedRangesByPartition.computeIfAbsent(
                             entry.partition().copy(), k -> new HashMap<>());
-            Range range = globalIndex.rowRange();
             if (identifier.centroidBitmap) {
                 for (GlobalIndexIdentifier required : identifiers) {
                     if (identifier.coversCentroidBitmap(required)) {
-                        indexed.computeIfAbsent(required, k -> new ArrayList<>()).add(range);
+                        indexed.computeIfAbsent(required, k -> new ArrayList<>())
+                                .addAll(globalIndex.coveredRowRanges());
                     }
                 }
             } else if (identifiers.contains(identifier)) {
-                indexed.computeIfAbsent(identifier, k -> new ArrayList<>()).add(range);
+                indexed.computeIfAbsent(identifier, k -> new ArrayList<>())
+                        .addAll(globalIndex.coveredRowRanges());
             }
         }
 

@@ -29,8 +29,10 @@ import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.stream.Collectors;
 
 /** Schema for global index. */
 public class GlobalIndexMeta {
@@ -94,6 +96,16 @@ public class GlobalIndexMeta {
 
     public Range rowRange() {
         return new Range(rowRangeStart, rowRangeEnd);
+    }
+
+    /** Actual coverage contributed by this file's metadata, in table row IDs. */
+    public List<Range> coveredRowRanges() {
+        List<Range> relative = DataEvolutionIndexSourceMeta.relativeCoverage(sourceMeta);
+        return relative == null
+                ? Collections.singletonList(rowRange())
+                : relative.stream()
+                        .map(range -> range.addOffset(rowRangeStart))
+                        .collect(Collectors.toList());
     }
 
     public int indexFieldId() {

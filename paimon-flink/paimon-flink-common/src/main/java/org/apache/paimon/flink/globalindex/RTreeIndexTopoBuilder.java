@@ -112,17 +112,19 @@ public final class RTreeIndexTopoBuilder {
         checkArgument(
                 table.coreOptions().dataEvolutionEnabled(),
                 "Numeric R-tree requires Data Evolution.");
-        // The range is a coverage guarantee for the full snapshot, shared by all spatial files.
-        checkArgument(
-                partitionPredicate == null, "Numeric R-tree builds must cover all partitions.");
         Snapshot snapshot = table.snapshotManager().latestSnapshot();
         if (snapshot == null || snapshot.nextRowId() == null || snapshot.nextRowId() <= 0) {
             return;
         }
         List<IndexManifestEntry> previous =
-                GlobalIndexBuilderUtils.currentIndexEntries(table, snapshot, TYPE, fields, null);
+                GlobalIndexBuilderUtils.currentIndexEntries(
+                        table, snapshot, TYPE, fields, partitionPredicate);
         List<DataSplit> splits =
-                table.newSnapshotReader().withSnapshot(snapshot).read().dataSplits();
+                table.newSnapshotReader()
+                        .withSnapshot(snapshot)
+                        .withPartitionFilter(partitionPredicate)
+                        .read()
+                        .dataSplits();
         FileStoreTable commitTable =
                 table.copy(
                         Collections.singletonMap(
@@ -147,6 +149,7 @@ public final class RTreeIndexTopoBuilder {
         BinaryRowSerializer serializer = new BinaryRowSerializer(table.partitionKeys().size());
         Map<BinaryRow, Integer> partitionIds = new HashMap<>();
         List<byte[]> partitions = new ArrayList<>();
+        List<List<DataSplit>> partitionSplits = new ArrayList<>();
         List<BuildSplit> inputs = new ArrayList<>();
         for (DataSplit split : splits) {
             BinaryRow partitionKey = split.partition();
@@ -154,26 +157,44 @@ public final class RTreeIndexTopoBuilder {
             if (partition == null) {
                 partition = partitions.size();
                 partitions.add(serializer.serializeToBytes(partitionKey));
+                partitionSplits.add(new ArrayList<>());
                 partitionIds.put(partitionKey.copy(), partition);
             }
+            partitionSplits.get(partition).add(split);
             inputs.add(new BuildSplit(partition, split));
         }
         int maxParallelism = options.get(CoreOptions.GLOBAL_INDEX_BUILD_MAX_PARALLELISM);
         checkArgument(maxParallelism > 0, "R-tree max parallelism must be positive.");
         int parallelism = Math.min(maxParallelism, splits.size());
         BoundingBox bounds = BoundingBox.empty();
-        DataStream<BoundingBox> summaries =
+        Map<Integer, Long> firstRows = new HashMap<>();
+        DataStream<BuildStats> summaries =
                 source(env, inputs)
                         .transform(
                                 "R-tree bounds",
-                                new JavaTypeInfo<>(BoundingBox.class),
+                                new JavaTypeInfo<>(BuildStats.class),
                                 new BoundsOperator(read))
                         .setParallelism(parallelism);
-        try (org.apache.flink.util.CloseableIterator<BoundingBox> boxes =
+        try (org.apache.flink.util.CloseableIterator<BuildStats> stats =
                 summaries.executeAndCollect("Collect R-tree bounds for " + table.name())) {
-            while (boxes.hasNext()) {
-                bounds = bounds.union(boxes.next());
+            while (stats.hasNext()) {
+                BuildStats summary = stats.next();
+                bounds = bounds.union(summary.bounds);
+                summary.firstRows.forEach(
+                        (partition, rowId) -> firstRows.merge(partition, rowId, Math::min));
             }
+        }
+        List<BuildPartition> buildPartitions = new ArrayList<>();
+        for (int partition = 0; partition < partitions.size(); partition++) {
+            List<Range> ranges =
+                    GlobalIndexBuilderUtils.calcRowRanges(partitionSplits.get(partition));
+            buildPartitions.add(
+                    new BuildPartition(
+                            partitions.get(partition),
+                            ranges,
+                            firstRows.getOrDefault(partition, -1L),
+                            snapshot.id(),
+                            table.schema().id()));
         }
 
         DataStream<InternalRow> keys =
@@ -199,7 +220,6 @@ public final class RTreeIndexTopoBuilder {
                         .setGlobalSampleSize(parallelism * 1000)
                         .setRangeNumber(parallelism * 10)
                         .build();
-        Range coverage = new Range(0, snapshot.nextRowId() - 1);
         DataStream<Committable> written =
                 new OrderSorter(env, sortable, core, SORT_ROW, order)
                         .sort()
@@ -208,13 +228,7 @@ public final class RTreeIndexTopoBuilder {
                         .transform(
                                 "Write spatially ordered R-tree",
                                 new CommittableTypeInfo(),
-                                new WriteOperator(
-                                        table,
-                                        options,
-                                        fields,
-                                        partitions,
-                                        coverage,
-                                        snapshot.id()))
+                                new WriteOperator(table, options, fields, buildPartitions))
                         .setParallelism(parallelism);
         if (!deletes.isEmpty()) {
             written = written.union(deleteStream(env, deletes));
@@ -294,8 +308,54 @@ public final class RTreeIndexTopoBuilder {
         abstract void accept(int partition, long rowId, @Nullable Double x, @Nullable Double y);
     }
 
-    private static final class BoundsOperator extends ReadOperator<BoundingBox> {
+    private static final class BuildStats implements Serializable {
+        private final BoundingBox bounds;
+        private final Map<Integer, Long> firstRows;
+
+        private BuildStats(BoundingBox bounds, Map<Integer, Long> firstRows) {
+            this.bounds = bounds;
+            this.firstRows = firstRows;
+        }
+    }
+
+    private static final class BuildPartition implements Serializable {
+        private final byte[] partition;
+        private final Range rowRange;
+        private final long coverageRowId;
+        private final byte[] source;
+        private final byte[] coverageSource;
+
+        private BuildPartition(
+                byte[] partition,
+                List<Range> ranges,
+                long firstRowId,
+                long snapshotId,
+                long schemaId) {
+            this.partition = partition;
+            this.rowRange = new Range(ranges.get(0).from, ranges.get(ranges.size() - 1).to);
+            this.coverageRowId = firstRowId;
+            if (ranges.size() == 1) {
+                this.source = new DataEvolutionIndexSourceMeta(snapshotId, schemaId).serialize();
+                this.coverageSource = source;
+            } else {
+                List<Range> relativeRanges =
+                        ranges.stream()
+                                .map(range -> range.addOffset(-rowRange.from))
+                                .collect(Collectors.toList());
+                this.source =
+                        new DataEvolutionIndexSourceMeta(
+                                        snapshotId, schemaId, Collections.emptyList())
+                                .serialize();
+                this.coverageSource =
+                        new DataEvolutionIndexSourceMeta(snapshotId, schemaId, relativeRanges)
+                                .serialize();
+            }
+        }
+    }
+
+    private static final class BoundsOperator extends ReadOperator<BuildStats> {
         private transient BoundingBox bounds;
+        private transient Map<Integer, Long> firstRows;
 
         private BoundsOperator(ReadBuilder builder) {
             super(builder);
@@ -305,10 +365,12 @@ public final class RTreeIndexTopoBuilder {
         public void open() throws Exception {
             super.open();
             bounds = BoundingBox.empty();
+            firstRows = new HashMap<>();
         }
 
         @Override
         void accept(int partition, long rowId, @Nullable Double x, @Nullable Double y) {
+            firstRows.merge(partition, rowId, Math::min);
             if (x != null && y != null) {
                 bounds = bounds.union(BoundingBox.of(x, y, x, y));
             }
@@ -316,7 +378,7 @@ public final class RTreeIndexTopoBuilder {
 
         @Override
         public void endInput() {
-            output.collect(new StreamRecord<>(bounds));
+            output.collect(new StreamRecord<>(new BuildStats(bounds, firstRows)));
         }
     }
 
@@ -346,14 +408,13 @@ public final class RTreeIndexTopoBuilder {
         private final FileStoreTable table;
         private final Options options;
         private final List<DataField> fields;
-        private final List<byte[]> partitions;
-        private final Range coverage;
-        private final long snapshotId;
+        private final List<BuildPartition> partitions;
 
         private transient RTreeGlobalIndexer indexer;
         private transient BinaryRowSerializer serializer;
         private transient RTreeGlobalIndexWriter writer;
-        private transient int partition;
+        private transient int partitionId;
+        private transient boolean ownsCoverage;
         private transient @Nullable Path spillDirectory;
         private transient long spillLimit;
 
@@ -361,15 +422,11 @@ public final class RTreeIndexTopoBuilder {
                 FileStoreTable table,
                 Options options,
                 List<DataField> fields,
-                List<byte[]> partitions,
-                Range coverage,
-                long snapshotId) {
+                List<BuildPartition> partitions) {
             this.table = table;
             this.options = options;
             this.fields = fields;
             this.partitions = partitions;
-            this.coverage = coverage;
-            this.snapshotId = snapshotId;
         }
 
         @Override
@@ -393,9 +450,10 @@ public final class RTreeIndexTopoBuilder {
         public void processElement(StreamRecord<InternalRow> record) throws IOException {
             InternalRow row = record.getValue();
             int id = row.getInt(0);
-            if (writer == null || id != partition) {
+            if (writer == null || id != partitionId) {
                 flush();
-                partition = id;
+                partitionId = id;
+                ownsCoverage = false;
                 writer =
                         indexer.createPresortedWriter(
                                 GlobalIndexBuilderUtils.createGlobalIndexFileReadWrite(table),
@@ -410,7 +468,10 @@ public final class RTreeIndexTopoBuilder {
                                     row.getDouble(4),
                                     row.getDouble(3),
                                     row.getDouble(4));
-            writer.writeSortedBounds(point, row.getLong(2));
+            BuildPartition partition = partitions.get(id);
+            long rowId = row.getLong(2);
+            ownsCoverage |= rowId == partition.coverageRowId;
+            writer.writeSortedBounds(point, rowId - partition.rowRange.from);
         }
 
         @Override
@@ -424,25 +485,28 @@ public final class RTreeIndexTopoBuilder {
             }
             try (RTreeGlobalIndexWriter current = writer) {
                 List<ResultEntry> entries = current.finish();
-                byte[] source =
-                        new DataEvolutionIndexSourceMeta(snapshotId, table.schema().id())
-                                .serialize();
-                List<IndexFileMeta> files =
-                        GlobalIndexBuilderUtils.toIndexFileMetas(
-                                table.fileIO(),
-                                table.coreOptions(),
-                                coverage,
-                                fields,
-                                TYPE,
-                                entries,
-                                source);
+                BuildPartition partition = partitions.get(partitionId);
+                List<IndexFileMeta> files = new ArrayList<>(entries.size());
+                for (int i = 0; i < entries.size(); i++) {
+                    files.addAll(
+                            GlobalIndexBuilderUtils.toIndexFileMetas(
+                                    table.fileIO(),
+                                    table.coreOptions(),
+                                    partition.rowRange,
+                                    fields,
+                                    TYPE,
+                                    Collections.singletonList(entries.get(i)),
+                                    ownsCoverage && i == 0
+                                            ? partition.coverageSource
+                                            : partition.source));
+                }
                 output.collect(
                         new StreamRecord<>(
                                 new Committable(
                                         BatchWriteBuilder.COMMIT_IDENTIFIER,
                                         new CommitMessageImpl(
                                                 serializer.deserializeFromBytes(
-                                                        partitions.get(partition)),
+                                                        partition.partition),
                                                 0,
                                                 null,
                                                 indexIncrement(files),

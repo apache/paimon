@@ -597,15 +597,26 @@ public class DataEvolutionBatchScan implements DataTableScan {
         if (!matched.isPresent()) {
             return dataPlan;
         }
-        List<Range> candidates = matched.get().results().toRangeList();
+        RoaringNavigableMap64 candidates = matched.get().results();
+        int maxRanges = scalarSelectionRangeLimit();
+        Optional<RowRangeIndex> candidateRanges =
+                maxRanges == 0
+                        ? Optional.of(RowRangeIndex.fromBitmap(candidates))
+                        : RowRangeIndex.tryFromBitmap(candidates, maxRanges);
+        if (!candidateRanges.isPresent()) {
+            return mode == GlobalIndexSearchMode.FAST
+                    ? dataPlan
+                    : pruneFileGroups(dataPlan, candidates);
+        }
+        RowRangeIndex candidateIndex = candidateRanges.get();
         List<Split> selected = new ArrayList<>();
         for (int i = 0; i < dataSplits.size(); i++) {
             DataSplit split = dataSplits.get(i);
-            List<Range> splitRows =
-                    Range.and(
-                            candidates,
-                            GlobalIndexBuilderUtils.calcRowRanges(
-                                    Collections.singletonList(split)));
+            List<Range> splitRows = new ArrayList<>();
+            for (Range range :
+                    GlobalIndexBuilderUtils.calcRowRanges(Collections.singletonList(split))) {
+                splitRows.addAll(candidateIndex.intersectedRanges(range.from, range.to));
+            }
             if (!splitRows.isEmpty()) {
                 selected.add(
                         withAuth(

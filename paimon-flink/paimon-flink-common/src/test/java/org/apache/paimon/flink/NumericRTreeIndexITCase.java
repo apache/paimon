@@ -19,6 +19,7 @@
 package org.apache.paimon.flink;
 
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -35,8 +36,10 @@ import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.utils.Range;
 
 import org.apache.flink.types.Row;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -53,6 +56,98 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Exercises spatial ordering and manifest-level pruning for a scalar column pair. */
 public class NumericRTreeIndexITCase extends CatalogITCaseBase {
+
+    @Test
+    public void testHonorsSelectionRangeLimit() throws Exception {
+        sql(
+                "CREATE TABLE scattered_points (id INT, a INT, b INT) WITH ("
+                        + "'bucket'='-1','row-tracking.enabled'='true','data-evolution.enabled'='true',"
+                        + "'global-index.enabled'='true','scalar-index.search-mode'='full',"
+                        + "'global-index.query-in-reader.enabled'='true',"
+                        + "'data-evolution.scalar-index.max-selection-ranges'='1')");
+        FileStoreTable table = paimonTable("scattered_points");
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            for (int i = 0; i < 24; i++) {
+                write.write(GenericRow.of(i, i % 2 == 0 ? 50 : 5, 1));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        sql(
+                "CALL sys.create_global_index(`table` => 'default.scattered_points', "
+                        + "index_column => 'a,b', index_type => 'rtree')");
+        PredicateBuilder predicate = new PredicateBuilder(table.rowType());
+        Predicate filter =
+                PredicateBuilder.and(predicate.greaterThan(1, 10), predicate.lessThan(2, 20));
+        assertThat(table.newReadBuilder().withFilter(filter).newScan().plan().splits())
+                .isNotEmpty()
+                .noneMatch(IndexedSplit.class::isInstance);
+        assertThat(sql("SELECT id FROM scattered_points WHERE a > 10 AND b < 20"))
+                .containsExactlyInAnyOrderElementsOf(
+                        IntStream.range(0, 12)
+                                .mapToObj(i -> Row.of(i * 2))
+                                .collect(Collectors.toList()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testPartitionedBuildWithInterleavedRowIds(boolean queryInReader) throws Exception {
+        sql(
+                "CREATE TABLE partitioned_points (id INT, a INT, b INT, pt STRING) PARTITIONED BY (pt) WITH ("
+                        + "'bucket'='-1','row-tracking.enabled'='true','data-evolution.enabled'='true',"
+                        + "'global-index.enabled'='true','scalar-index.search-mode'='full',"
+                        + "'global-index.query-in-reader.enabled'='"
+                        + queryInReader
+                        + "')");
+        FileStoreTable table = paimonTable("partitioned_points");
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        for (int id = 0; id < 3; id++) {
+            try (BatchTableWrite write = builder.newWrite();
+                    BatchTableCommit commit = builder.newCommit()) {
+                write.write(
+                        GenericRow.of(id, 50, 1, BinaryString.fromString(id == 1 ? "p2" : "p1")));
+                commit.commit(write.prepareCommit());
+            }
+        }
+
+        sql(
+                "CALL sys.create_global_index(`table` => 'default.partitioned_points', "
+                        + "index_column => 'a,b', index_type => 'rtree', "
+                        + "options => 'rtree-index.partition-row-count=1;global-index.build.max-parallelism=2')");
+        String query = "SELECT id FROM partitioned_points WHERE a > 10 AND b < 20";
+        assertThat(sql(query)).containsExactlyInAnyOrder(Row.of(0), Row.of(1), Row.of(2));
+
+        // The remaining index spans over Row ID 1 but must not claim to cover it.
+        sql(
+                "CALL sys.drop_global_index(`table` => 'default.partitioned_points', "
+                        + "index_column => 'a,b', index_type => 'rtree', partitions => 'pt=p2')");
+        List<IndexManifestEntry> remaining =
+                table.store()
+                        .newIndexFileHandler()
+                        .scan(table.snapshotManager().latestSnapshot(), "rtree");
+        assertThat(remaining)
+                .hasSize(2)
+                .allSatisfy(
+                        entry ->
+                                assertThat(entry.indexFile().globalIndexMeta().rowRange())
+                                        .isEqualTo(new Range(0, 2)));
+        assertThat(remaining)
+                .flatExtracting(entry -> entry.indexFile().globalIndexMeta().coveredRowRanges())
+                .containsExactly(new Range(0, 0), new Range(2, 2));
+        assertThat(sql(query)).containsExactlyInAnyOrder(Row.of(0), Row.of(1), Row.of(2));
+
+        sql(
+                "CALL sys.create_global_index(`table` => 'default.partitioned_points', "
+                        + "index_column => 'a,b', index_type => 'rtree', partitions => 'pt=p2')");
+        assertThat(
+                        table.store()
+                                .newIndexFileHandler()
+                                .scan(table.snapshotManager().latestSnapshot(), "rtree"))
+                .hasSize(3)
+                .containsAll(remaining);
+        assertThat(sql(query)).containsExactlyInAnyOrder(Row.of(0), Row.of(1), Row.of(2));
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
