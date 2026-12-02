@@ -40,7 +40,8 @@ import pyarrow.compute as pc
 
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.multimodal.lerobot.aggregate import (
-    _CONTROLS, _REBUILT_INFO, _merge_stats,
+    _CONTROLS, _READ_CONTROL_STATS_COLUMN, _READ_CONTROL_STATS_DESCRIPTION,
+    _REBUILT_INFO, _merge_stats,
 )
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.multimodal.lerobot.metadata import (
@@ -118,6 +119,7 @@ class PaimonDatasetReader(ABC):
             tolerance_s=1e-4,
             blob_parallelism=16,
             video_backend=None,
+            video_metadata_cache=None,
             return_uint8=False,
             _resolved_meta=False):
         _require_dataset_python()
@@ -143,7 +145,7 @@ class PaimonDatasetReader(ABC):
                 schema, info, self._validate_physical_metadata())
         rows = self._open_frame_rows(projection)
         self._set_frame_rows(
-            rows, projection, validation_context, subtasks)
+            rows, projection, validation_context, subtasks, video_metadata_cache)
 
     @abstractmethod
     def read_indices(self, indices, columns):
@@ -278,7 +280,7 @@ class PaimonDatasetReader(ABC):
             raise ValueError("delta_timestamps requires episode metadata.")
 
     def _set_frame_rows(
-            self, rows, projection, validation_context, subtasks):
+            self, rows, projection, validation_context, subtasks, video_metadata_cache=None):
         self._frame_rows = rows
         access = rows if rows is not None else self
         self._snapshot_id = getattr(access, "snapshot_id", None)
@@ -316,10 +318,11 @@ class PaimonDatasetReader(ABC):
             if isinstance(table_options, CoreOptions)
             else CoreOptions.READ_VIDEO_PREFETCH_MAX_BYTES.default_value()
         )
+        video_source = SimpleNamespace(file_io=self._file_io, options=table_options)
         self._video_decode_pool = _VideoDecodePool()
         self._video_collators = [
             VideoFrameCollator(
-                access,
+                video_source,
                 video_column=key,
                 decoder_factory=partial(
                     _open_video_decoder, backend=self.video_backend,
@@ -328,6 +331,7 @@ class PaimonDatasetReader(ABC):
                 output_column=key,
                 collate_fn=_identity,
                 range_parallelism=self.blob_parallelism,
+                metadata_cache=video_metadata_cache,
                 max_open_videos=cache_size,
                 prefetch_max_bytes=prefetch_max_bytes,
             )
@@ -678,6 +682,7 @@ class _PaimonTableDatasetReader(PaimonDatasetReader):
             tolerance_s=1e-4,
             blob_parallelism=16,
             video_backend=None,
+            video_metadata_cache=None,
             return_uint8=False):
         self._frames_table, meta = _load_dataset(table, tag_name)
         if dataset_index is not None:
@@ -702,6 +707,7 @@ class _PaimonTableDatasetReader(PaimonDatasetReader):
             tolerance_s=tolerance_s,
             blob_parallelism=blob_parallelism,
             video_backend=video_backend,
+            video_metadata_cache=video_metadata_cache,
             return_uint8=return_uint8,
             _resolved_meta=True,
         )
@@ -840,6 +846,7 @@ class PaimonLeRobotDataset:
             tolerance_s=1e-4,
             blob_parallelism=16,
             video_backend=None,
+            video_metadata_cache=None,
             return_uint8=False):
         _require_dataset_python()
         if isinstance(table, PaimonDatasetReader):
@@ -852,6 +859,7 @@ class PaimonLeRobotDataset:
                 or tolerance_s != 1e-4
                 or blob_parallelism != 16
                 or video_backend is not None
+                or video_metadata_cache is not None
                 or return_uint8
             ):
                 raise ValueError(
@@ -868,6 +876,7 @@ class PaimonLeRobotDataset:
                 tolerance_s=tolerance_s,
                 blob_parallelism=blob_parallelism,
                 video_backend=video_backend,
+                video_metadata_cache=video_metadata_cache,
                 return_uint8=return_uint8,
             )
 
@@ -1096,11 +1105,16 @@ def _load_dataset(table, tag_name):
     source_local_layout = "dataset_id" in _target_schema(episodes_table).names
     datasets_table = _component_table(
         catalog, catalog.get_table(identifiers["datasets"]), tag_name)
-    source_rows = _read_arrow(datasets_table, [
-        "id", "name", "info", "tasks", "subtasks", "stats",
-    ]).sort_by("id").to_pylist()
+    source_columns = ["id", "name", "info", "tasks", "subtasks", "stats"]
+    datasets_schema = _target_schema(datasets_table)
+    if _READ_CONTROL_STATS_COLUMN in datasets_schema.names:
+        field = datasets_schema.field(_READ_CONTROL_STATS_COLUMN)
+        if (field.metadata or {}).get(b"description") == \
+                _READ_CONTROL_STATS_DESCRIPTION.encode("utf-8"):
+            source_columns.append(_READ_CONTROL_STATS_COLUMN)
+    source_rows = _read_arrow(datasets_table, source_columns).sort_by("id").to_pylist()
     datasets = ([{key: value for key, value in row.items()
-                  if key not in ("tasks", "subtasks", "stats")}
+                  if key not in ("tasks", "subtasks", "stats", _READ_CONTROL_STATS_COLUMN)}
                  for row in source_rows] if source_local_layout else None)
     episodes = _episode_dataset(episodes_table, datasets)
     tasks, task_maps = _source_vocabulary(source_rows, "task")
@@ -1235,10 +1249,33 @@ def _merged_source_stats(sources, episodes_table):
         for name in names if name not in _CONTROLS}
     columns = _target_schema(episodes_table).names
     if "stats" in columns:
-        stats_rows = _read_arrow(episodes_table, ["stats"])["stats"].to_pylist()
-        decoded_rows = [GenericVariant.from_arrow_struct(raw).to_python()
-                        if isinstance(raw, dict) else json.loads(raw)
-                        for raw in stats_rows if raw]
+        decoded_rows = []
+        legacy_ids = {source["id"] for source in sources
+                      if not source.get(_READ_CONTROL_STATS_COLUMN)}
+        legacy_stats = {}
+        if legacy_ids:
+            legacy_rows = _read_arrow(episodes_table, ["dataset_id", "stats"]).to_pylist()
+            for row in legacy_rows:
+                if row["dataset_id"] not in legacy_ids or not row["stats"]:
+                    continue
+                raw = row["stats"]
+                stats = (GenericVariant.from_arrow_struct(raw).to_python()
+                         if isinstance(raw, dict) else json.loads(raw))
+                legacy_stats.setdefault(row["dataset_id"], []).append(stats)
+        for source, (_, episode_offset, _, _, _) in zip(
+                sources, _source_dataset_ranges(sources)):
+            raw = source.get(_READ_CONTROL_STATS_COLUMN)
+            if raw:
+                decoded_rows.append(json.loads(raw))
+            else:
+                for stats in legacy_stats.get(source["id"], []):
+                    episode = stats.get("episode_index")
+                    if episode:
+                        for name in ("min", "max", "mean"):
+                            if episode.get(name) is not None:
+                                episode[name] = [value + episode_offset
+                                                 for value in episode[name]]
+                    decoded_rows.append(stats)
         for name in _CONTROLS:
             parts = [row[name] for row in decoded_rows if name in row
                      and row[name].get("count") is not None]
@@ -2240,8 +2277,8 @@ def _open_video_decoder(stream, backend=None, codec_threads=0):
     if keyframe_index is None and isinstance(getattr(stream, "video_length", None), int):
         cache = getattr(stream, "video_metadata_cache", None)
         key = ("container", getattr(stream, "video_metadata_key", None))
-        keyframe_index = cache.get(key) if cache is not None else None
-        if keyframe_index is None:
+
+        def load_index():
             try:
                 source = stream
                 hint = getattr(stream, "video_moov_range", (0, 0))
@@ -2256,16 +2293,23 @@ def _open_video_decoder(stream, backend=None, codec_threads=0):
                         head = min(256 * 1024, hint[0] + hint[1] + 128 * 1024)
                     source.prefetch([(0, min(head, stream.video_length)), hint])
                     stream.video_bootstrap = source
-                keyframe_index = ContainerFrameIndex(source, stream.video_length)
-            except (ValueError, OSError, RuntimeError, EOFError, OverflowError, IndexError, struct.error):
-                bootstrap = getattr(stream, "video_bootstrap", None)
-                if bootstrap is not None:
-                    bootstrap.close()
-                    stream.video_bootstrap = None
+                return ContainerFrameIndex(source, stream.video_length)
             finally:
                 stream.seek(0)
-            if keyframe_index is not None and cache is not None:
-                cache[key] = keyframe_index
+        try:
+            if callable(getattr(cache, "get_or_load", None)):
+                keyframe_index = cache.get_or_load(key, load_index)
+            else:
+                keyframe_index = cache.get(key) if cache is not None else None
+                if keyframe_index is None:
+                    keyframe_index = load_index()
+                    if cache is not None:
+                        cache[key] = keyframe_index
+        except (ValueError, OSError, RuntimeError, EOFError, OverflowError, IndexError, struct.error):
+            bootstrap = getattr(stream, "video_bootstrap", None)
+            if bootstrap is not None:
+                bootstrap.close()
+                stream.video_bootstrap = None
         stream.video_keyframe_index = keyframe_index
     if backend is None and keyframe_index is not None:
         try:

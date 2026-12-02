@@ -33,6 +33,7 @@ import org.apache.paimon.shade.guava30.com.google.common.collect.ImmutableList;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -1439,6 +1440,55 @@ public class PartialUpdateMergeFunctionTest {
         add(func, RowKind.DELETE, 1, 2, 2, null);
         // after delete with removeRecordOnDelete, row is re-initialized via initRow
         validate(func, 1, 2, 2, null);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"'id,b,w,a,v', a, 20, 20", "'id,a,v,b,w', a, 20, 20", "'id,b,w,a,v', 'b,a', 9, 10"})
+    public void testWholeRowDeletePrecedesAggregateRetraction(
+            String projection,
+            String deleteGroups,
+            int aggregateGroupVersion,
+            int deleteGroupVersion) {
+        RowType rowType = groupDeleteRowType();
+        MergeFunctionFactory<KeyValue> factory = groupDeleteWithMax(rowType, deleteGroups);
+        RowType readType = rowType.project(projection.split(","));
+        assertProjectedDelete(
+                factory.create(readType),
+                ProjectedRow.from(readType, rowType),
+                GenericRow.of(1, 10, 3, 10, 2),
+                GenericRow.of(1, aggregateGroupVersion, 3, deleteGroupVersion, 2),
+                RowKind.DELETE);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"DELETE, 9", "DELETE,", "UPDATE_BEFORE, 20"})
+    public void testAggregateRetractionWithoutWholeRowDelete(RowKind kind, Integer deleteVersion) {
+        MergeFunction<KeyValue> function = groupDeleteWithMax(groupDeleteRowType(), "a").create();
+        function.reset();
+        add(function, 1, 10, 3, 10, 2);
+        assertThatThrownBy(() -> add(function, kind, 1, 20, 3, deleteVersion, 2))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("Aggregate function 'max' does not support retraction");
+    }
+
+    private static RowType groupDeleteRowType() {
+        return RowType.builder()
+                .field("id", DataTypes.INT())
+                .field("b", DataTypes.INT())
+                .field("w", DataTypes.INT())
+                .field("a", DataTypes.INT())
+                .field("v", DataTypes.INT())
+                .build();
+    }
+
+    private static MergeFunctionFactory<KeyValue> groupDeleteWithMax(
+            RowType rowType, String deleteGroups) {
+        Options options = new Options();
+        options.set("fields.a.sequence-group", "v");
+        options.set("fields.b.sequence-group", "w");
+        options.set("fields.w.aggregate-function", "max");
+        options.set("partial-update.remove-record-on-sequence-group", deleteGroups);
+        return PartialUpdateMergeFunction.factory(options, rowType, ImmutableList.of("id"));
     }
 
     @ParameterizedTest

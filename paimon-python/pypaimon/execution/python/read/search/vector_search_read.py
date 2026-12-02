@@ -16,14 +16,18 @@
 # under the License.
 
 
-from pypaimon.table.source.search_types import (VectorSearchRead, BatchVectorSearchRead)
 """Vector search read to read index files."""
 
 import logging
+import math
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack, closing
+from heapq import nsmallest
 from threading import Lock
+from typing import (
+    TYPE_CHECKING, Callable, Container, Dict, Generator, Iterable, Iterator, List, Optional, Sequence, Tuple,
+)
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
@@ -33,15 +37,30 @@ from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.execution.python.globalindex.offset_global_index_reader import OffsetGlobalIndexReader
 from pypaimon.globalindex.vector_search import VectorSearch
-from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
+from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, vector_score_order
+from pypaimon.table.source.search_types import BatchVectorSearchRead, VectorSearchRead
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.table.source.vector_search_split import (
     IndexVectorSearchSplit,
     RawVectorSearchSplit,
 )
 from pypaimon.execution.python.read.search import global_index_live_row_filter
+from pypaimon.execution.python.read.search.vector_scoring import _compute_score, _compute_scores, _PreparedQuery
 from pypaimon.utils.range import Range
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
+
+
+if TYPE_CHECKING:
+    from concurrent.futures import Future
+
+    import pyarrow as pa
+
+    from pypaimon.execution.python.read.search.vector_scoring import Vector
+    from pypaimon.read.read_support import _ClosableArrowBatchReader
+    from pypaimon.read.split import Split
+    from pypaimon.read.table_read import TableRead
+
+    _BatchStream = Generator[pa.RecordBatch, None, None]
 
 
 class AbstractVectorSearchReadImpl:
@@ -62,8 +81,17 @@ class AbstractVectorSearchReadImpl:
         self._filter = filter_
         self._partition_filter = partition_filter
         self._options = dict(options or {})
+        self._scoring_queries: Dict[Tuple[int, str], _PreparedQuery] = {}
         self._index_metric = None
         self._scalar_pre_filter = None
+
+    def _scoring_query(self, query: "Vector", metric: str) -> "_PreparedQuery":
+        # Refinement and the raw scan can share operands after the index metric
+        # is known. Prepare on the coordinator before splitting work among threads.
+        key = (id(query), metric)
+        if key not in self._scoring_queries:
+            self._scoring_queries[key] = _PreparedQuery(query, metric)
+        return self._scoring_queries[key]
 
     def _with_executor(self, executor):
         from pypaimon.execution.python.read.search.distributed_search import create_distributed_reader
@@ -279,7 +307,7 @@ class AbstractVectorSearchReadImpl:
             include_ranges.extend(
                 scanner.unindexed_ranges(
                     self._filter,
-                    search_mode=effective_core.scalar_index_search_mode(),
+                    search_mode=effective_core.scalar_prefilter_search_mode(),
                     contributing_field_ids=(
                         evaluation.contributing_field_ids),
                 ))
@@ -356,66 +384,52 @@ class AbstractVectorSearchReadImpl:
         if not raw_row_ranges:
             return DictBasedScoredIndexResult({})
 
-        table = self._read_raw_arrow(raw_row_ranges, include_filter, snapshot)
-        if table is None or table.num_rows == 0:
-            return DictBasedScoredIndexResult({})
+        table_read: "TableRead"
+        splits: "List[Split]"
+        table_read, splits = self._plan_raw_read(raw_row_ranges, include_filter, snapshot)
+        metric = self._search_metric(index_type)
+        workers = min(len(splits), table_read._resolve_parallelism(None, len(splits)))
+        if workers <= 1:
+            source = _open_raw_batch_reader(table_read, splits)
+        else:
+            source = closing(_parallel_raw_batches(table_read, splits, workers))
 
-        return self._score_raw_batches(
-            table.to_batches(max_chunksize=_score_block_size(query_vector)),
-            query_vector, self._search_metric(index_type), score_candidates)
+        with source as batches:
+            return self._score_raw_batches(batches, query_vector, metric, score_candidates)
 
     def _score_raw_batches(self, batches, query_vector, metric, score_candidates=None, reject_nan=False):
         """Score bounded Arrow batches, shared by local and distributed reads."""
-        import math
+        scores = self._iter_raw_scores(batches, query_vector, metric, score_candidates, reject_nan)
+        return _top_vector_scores(scores, self._limit)
 
-        top_k_heap = []
-        for block in batches:
+    def _iter_raw_scores(
+        self, batches: "Iterable[pa.RecordBatch]", query_vector: Sequence[float], metric: str,
+        score_candidates: Optional[Container[int]], reject_nan: bool,
+    ) -> Iterator[Tuple[int, float]]:
+        # Bound the Arrow take as well as the scoring matrix for wide vectors.
+        blocks = batches if score_candidates is None else _slice_batches(batches, _score_block_size(query_vector))
+        query = self._scoring_query(query_vector, metric)
+        for block in blocks:
             row_ids = block.column(SpecialFields.ROW_ID.name).to_pylist()
-            vectors = block.column(self._vector_column.name)
             if score_candidates is not None:
                 positions = [i for i, row_id in enumerate(row_ids)
                              if row_id in score_candidates]
                 if not positions:
+                    del block, row_ids
                     continue
-                vectors = vectors.take(positions)
+                vectors = block.column(self._vector_column.name).take(positions)
                 row_ids = [row_ids[i] for i in positions]
+            else:
+                vectors = block.column(self._vector_column.name)
             for row_id, score in zip(
-                row_ids, _iter_arrow_scores(vectors, query_vector, metric)
+                row_ids, _iter_arrow_scores(vectors, query)
             ):
-                if score is not None:
-                    if reject_nan and math.isnan(score):
-                        raise ValueError("Ray vector search cannot rank NaN scores.")
-                    _offer_score(top_k_heap, self._limit, row_id, score)
-        return _scored_result(top_k_heap)
-
-    def _read_raw_vectors(self, candidates, include_filter=True, snapshot=None):
-        return self._read_raw_candidate_vectors(
-            candidates.to_range_list(), candidates, include_filter, snapshot)
-
-    def _read_raw_candidate_vectors(self, raw_row_ranges, candidates,
-                                    include_filter=True, snapshot=None):
-        raw_row_ranges = _filtered_raw_row_ranges(raw_row_ranges, None)
-        if not raw_row_ranges:
-            return {}
-
-        table = self._read_raw_arrow(raw_row_ranges, include_filter, snapshot)
-        if table is None or table.num_rows == 0:
-            return {}
-
-        row_ids = table.column(SpecialFields.ROW_ID.name).to_pylist()
-        vectors = table.column(self._vector_column.name).to_pylist()
-        raw_vectors = {}
-        for row_id, stored in zip(row_ids, vectors):
-            if candidates is not None and row_id not in candidates:
-                continue
-            if stored is None:
-                continue
-            raw_vectors[row_id] = _to_vector_list(stored)
-        return raw_vectors
-
-    def _read_raw_arrow(self, raw_row_ranges, include_filter, snapshot=None):
-        reader, splits = self._plan_raw_read(raw_row_ranges, include_filter, snapshot)
-        return reader.to_arrow(splits)
+                if score is None:
+                    continue
+                if reject_nan and math.isnan(score):
+                    raise ValueError("Ray vector search cannot rank NaN scores.")
+                yield row_id, score
+            del block, row_ids, vectors
 
     def _plan_raw_read(self, raw_row_ranges, include_filter, snapshot=None):
         read_table = global_index_live_row_filter.table_at_snapshot(
@@ -432,28 +446,6 @@ class AbstractVectorSearchReadImpl:
             self._raw_search_projection(include_filter))
         plan = read_builder.new_scan().with_row_ranges(raw_row_ranges).plan()
         return read_builder.new_read(), plan.splits()
-
-    def _score_raw_vectors(self, candidates, raw_vectors, query_vector, metric, top_k):
-        top_k_heap = []
-        row_ids, vectors = [], []
-
-        def offer_block():
-            for row_id, score in zip(row_ids, _score_rows(vectors, query_vector, metric)):
-                _offer_score(top_k_heap, top_k, row_id, score)
-
-        block_size = _score_block_size(query_vector)
-        for row_id in candidates:
-            stored_vector = raw_vectors.get(row_id)
-            if stored_vector is None:
-                continue
-            row_ids.append(row_id)
-            vectors.append(stored_vector)
-            if len(vectors) == block_size:
-                offer_block()
-                row_ids, vectors = [], []
-        if vectors:
-            offer_block()
-        return _scored_result(top_k_heap)
 
     def _read_raw_refine_search(self, candidates, query_vector, index_type=None,
                                 snapshot=None):
@@ -610,10 +602,11 @@ class AbstractVectorSearchReadImpl:
         table_read, splits = self._plan_raw_read(
             union_candidates.to_range_list(), include_filter=False, snapshot=snapshot)
         metric = self._search_metric(index_type)
+        query_vectors = [self._scoring_query(q, metric) for q in query_vectors]
         workers = min(len(splits), table_read._resolve_parallelism(None, len(splits)))
         if workers <= 1:
             return self._score_refine_splits(
-                table_read, splits, queries_by_row, query_vectors, metric)
+                table_read, splits, queries_by_row, query_vectors)
 
         # Preserve split read parallelism with one streaming reader per worker.
         # Candidate membership is shared; vectors are released after each batch.
@@ -621,7 +614,7 @@ class AbstractVectorSearchReadImpl:
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = [executor.submit(
                 self._score_refine_splits, table_read, splits[i::workers],
-                queries_by_row, query_vectors, metric) for i in range(workers)]
+                queries_by_row, query_vectors) for i in range(workers)]
             for future in futures:
                 for heap, result in zip(heaps, future.result()):
                     score_getter = result.score_getter()
@@ -629,7 +622,7 @@ class AbstractVectorSearchReadImpl:
                         _offer_score(heap, self._limit, row_id, score_getter(row_id))
         return [_scored_result(heap) for heap in heaps]
 
-    def _score_refine_splits(self, table_read, splits, queries_by_row, query_vectors, metric):
+    def _score_refine_splits(self, table_read, splits, queries_by_row, query_vectors):
         from pypaimon.read.read_support import _ClosableArrowBatchReader
 
         heaps = [[] for _ in query_vectors]
@@ -648,7 +641,7 @@ class AbstractVectorSearchReadImpl:
                     block_size = _score_block_size(query)
                     for start in range(0, len(selected), block_size):
                         block = selected[start:start + block_size]
-                        scores = _iter_arrow_scores(vectors.take(block), query, metric)
+                        scores = _iter_arrow_scores(vectors.take(block), query)
                         for position, score in zip(block, scores):
                             if score is not None:
                                 _offer_score(heaps[query_index], self._limit,
@@ -702,16 +695,17 @@ class DataEvolutionVectorRead(AbstractVectorSearchReadImpl, VectorSearchRead):
         return DistributedVectorSearchRead(self, executor)
 
     def _read(self, splits, snapshot):
+        self._scoring_queries = {}
         self._index_metric = None
         index_splits, raw_splits = self._prepare_search_splits(splits, snapshot)
         if not index_splits and not raw_splits:
             return GlobalIndexResult.create_empty()
 
-        indexed = (
-            DictBasedScoredIndexResult({})
-            if not index_splits
-            else self._read_indexed(index_splits, self._query_vector, snapshot)
-        )
+        indexed = None
+        if index_splits:
+            indexed = self._read_indexed(index_splits, self._query_vector, snapshot)
+            if not raw_splits:
+                return indexed
         raw_result = self._read_raw_search(
             _raw_row_ranges(raw_splits),
             self._raw_pre_filter(raw_splits, snapshot),
@@ -719,7 +713,12 @@ class DataEvolutionVectorRead(AbstractVectorSearchReadImpl, VectorSearchRead):
             _raw_search_index_type(raw_splits),
             snapshot=snapshot,
         )
-        return indexed.or_(raw_result).top_k(self._limit)
+        if indexed is None:
+            return raw_result
+        merged_scores = {}
+        _merge_index_scores(merged_scores, indexed)
+        _merge_index_scores(merged_scores, raw_result)
+        return _top_vector_scores(merged_scores.items(), self._limit)
 
     def _read_indexed(self, splits, query_vector, snapshot):
         index_type = _vector_index_type(splits)
@@ -731,7 +730,7 @@ class DataEvolutionVectorRead(AbstractVectorSearchReadImpl, VectorSearchRead):
                 _merge_index_scores(merged_scores, split_result)
                 del split_result
 
-        indexed = DictBasedScoredIndexResult(merged_scores).top_k(search_limit)
+        indexed = _top_vector_scores(merged_scores.items(), search_limit)
         return self._maybe_rerank_indexed_result(
             indexed, index_type, query_vector, snapshot)
 
@@ -759,6 +758,7 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
         return DistributedBatchVectorSearchRead(self, executor)
 
     def _read_batch(self, splits, snapshot):
+        self._scoring_queries = {}
         self._index_metric = None
         n = len(self._query_vectors)
         index_splits, raw_splits = self._prepare_search_splits(splits, snapshot)
@@ -806,15 +806,16 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
 
         table_read, splits = self._plan_raw_read(raw_row_ranges, True, snapshot)
         metric = self._search_metric(index_type)
+        queries = [self._scoring_query(q, metric) for q in self._query_vectors]
         workers = min(len(splits), table_read._resolve_parallelism(None, len(splits)))
         if workers <= 1:
-            return self._score_raw_splits(table_read, splits, metric)
+            return self._score_raw_splits(table_read, splits, queries)
 
         # Keep only one streaming reader and Q top-k heaps per worker, even
         # when the plan contains many splits. Each split is scanned once.
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = [executor.submit(
-                self._score_raw_splits, table_read, splits[i::workers], metric)
+                self._score_raw_splits, table_read, splits[i::workers], queries)
                 for i in range(workers)]
             for future in futures:
                 for heap, result in zip(heaps, future.result()):
@@ -823,21 +824,21 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
                         _offer_score(heap, self._limit, row_id, score_getter(row_id))
         return [_scored_result(heap) for heap in heaps]
 
-    def _score_raw_splits(self, table_read, splits, metric):
+    def _score_raw_splits(self, table_read, splits, queries):
         from pypaimon.read.read_support import _ClosableArrowBatchReader
 
         reader, batches = table_read._new_arrow_batch_reader(splits)
         # Close the underlying iterator as well if scoring fails mid-batch.
         with _ClosableArrowBatchReader(reader, batches) as batch_reader:
-            return self._score_raw_batch_queries(batch_reader, metric)
+            return self._score_raw_batch_queries(batch_reader, queries)
 
-    def _score_raw_batch_queries(self, batches, metric):
+    def _score_raw_batch_queries(self, batches, queries):
         heaps = [[] for _ in self._query_vectors]
         for batch in batches:
             row_ids = batch.column(SpecialFields.ROW_ID.name).to_pylist()
             vectors = batch.column(self._vector_column.name)
             for start, query_index, scores in _iter_arrow_batch_scores(
-                vectors, self._query_vectors, metric
+                vectors, queries
             ):
                 heap = heaps[query_index]
                 block_row_ids = row_ids[start:start + len(scores)]
@@ -846,6 +847,72 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
                         _offer_score(heap, self._limit, row_id, score)
             del batch, row_ids, vectors
         return [_scored_result(heap) for heap in heaps]
+
+
+def _open_raw_batch_reader(table_read: "TableRead", splits: "List[Split]") -> "_ClosableArrowBatchReader":
+    from pypaimon.read.read_support import _ClosableArrowBatchReader
+
+    reader, source = table_read._new_arrow_batch_reader(splits)
+    return _ClosableArrowBatchReader(reader, source)
+
+
+def _parallel_raw_batches(
+    table_read: "TableRead", splits: "List[Split]", workers: int,
+) -> "_BatchStream":
+    """Yield ready batches, with at most one outstanding read per split group."""
+    # Readers may be suspended after yielding. Join all in-flight reads
+    # before closing their iterators, including when scoring fails.
+    with ExitStack() as streams, ThreadPoolExecutor(max_workers=workers) as executor:
+        pending: "Dict[Future[Optional[pa.RecordBatch]], Iterator[pa.RecordBatch]]" = {}
+        try:
+            for i in range(workers):
+                group = splits[i::workers]
+                batches = _open_prefetched_batches(table_read, group, streams)
+                pending[executor.submit(next, batches, None)] = batches
+            while pending:
+                completed = wait(pending, return_when=FIRST_COMPLETED).done
+                while completed:
+                    future = completed.pop()
+                    batches = pending.pop(future)
+                    batch = future.result()
+                    if batch is None:
+                        continue
+                    yield batch
+                    # Keep completed batches bounded, and let ready
+                    # readers progress while another reader is slow.
+                    del batch, future
+                    pending[executor.submit(next, batches, None)] = batches
+        finally:
+            for future in pending:
+                future.cancel()
+
+
+def _open_prefetched_batches(
+    table_read: "TableRead", splits: "List[Split]", streams: ExitStack,
+) -> "_BatchStream":
+    """Open on the caller thread and register cleanup before submitting the first read."""
+    reader_scope = streams.enter_context(ExitStack())
+    reader = reader_scope.enter_context(_open_raw_batch_reader(table_read, splits))
+    batches = _read_one_batch_ahead(reader, reader_scope.close)
+    return streams.enter_context(closing(batches))
+
+
+def _read_one_batch_ahead(reader: "Iterator[pa.RecordBatch]", close_reader: Callable[[], None]) -> "_BatchStream":
+    """Read one batch ahead so the last batch can be scored with its reader already closed."""
+    current = next(reader, None)
+    if current is None:
+        close_reader()
+        return
+    for following in reader:
+        yield current
+        current = following
+    close_reader()
+    yield current
+
+
+def _top_vector_scores(scores: Iterable[Tuple[int, float]], limit: int) -> DictBasedScoredIndexResult:
+    best = nsmallest(limit, scores, key=vector_score_order)
+    return DictBasedScoredIndexResult(dict(best))
 
 
 def _merge_index_scores(merged_scores, result):
@@ -1052,17 +1119,24 @@ def _normalize_metric(metric):
     return str(metric).lower().replace("-", "_")
 
 
+def _slice_batches(batches: "Iterable[pa.RecordBatch]", size: int) -> "Iterator[pa.RecordBatch]":
+    for batch in batches:
+        for start in range(0, batch.num_rows, size):
+            yield batch.slice(start, size)
+        del batch
+
+
 def _score_block_size(query):
     # Target 8 MiB per float64 matrix, allowing at least one vector.
     return max(1, min(1024, (1 << 20) // max(1, len(query))))
 
 
-def _iter_arrow_scores(vectors, query, metric):
+def _iter_arrow_scores(vectors, query):
     block_size = _score_block_size(query)
     for start in range(0, len(vectors), block_size):
         block = vectors.slice(start, block_size)
         matrix = _arrow_score_matrix(block, len(query))
-        scores = None if matrix is None else _compute_scores(query, matrix, metric)
+        scores = None if matrix is None else _compute_scores(query, matrix)
         if scores is None:
             for vector in block.to_pylist():
                 if vector is None:
@@ -1070,12 +1144,12 @@ def _iter_arrow_scores(vectors, query, metric):
                 else:
                     vector = _to_vector_list(vector)
                     _check_vector_dimension(query, vector)
-                    yield _compute_score(query, vector, metric)
+                    yield _compute_score(query, vector)
         else:
             yield from scores
 
 
-def _iter_arrow_batch_scores(vectors, queries, metric):
+def _iter_arrow_batch_scores(vectors, queries):
     """Yield vectorized scores for one Arrow batch without expanding its rows.
 
     The float64 row matrix is materialized once per bounded block and reused for
@@ -1088,18 +1162,10 @@ def _iter_arrow_batch_scores(vectors, queries, metric):
         return
     block_size = min(_score_block_size(query) for query in queries)
     dimension = len(queries[0])
-    fast_queries = metric in ("l2", "cosine", "inner_product")
-    if fast_queries:
-        for query in queries:
-            try:
-                query_array = np.asarray(query, dtype=np.float64)
-            except (ValueError, TypeError, OverflowError):
-                fast_queries = False
-                break
-            if (query_array.ndim != 1 or len(query_array) != dimension or
-                    not dimension or not np.isfinite(query_array).all()):
-                fast_queries = False
-                break
+    fast_queries = all(
+        q.array is not None and len(q) == dimension and q.metric in ("l2", "cosine", "inner_product")
+        for q in queries
+    )
 
     for start in range(0, len(vectors), block_size):
         block = vectors.slice(start, block_size)
@@ -1116,7 +1182,7 @@ def _iter_arrow_batch_scores(vectors, queries, metric):
         if matrix is None:
             rows = block.to_pylist()
             for query_index, query in enumerate(queries):
-                yield start, query_index, _score_rows(rows, query, metric)
+                yield start, query_index, _score_rows(rows, query)
             continue
 
         last_query = len(queries) - 1
@@ -1124,7 +1190,7 @@ def _iter_arrow_batch_scores(vectors, queries, metric):
             # Scoring mutates its owned matrix. Reuse the original for the last
             # query and keep only one scratch copy for every preceding query.
             working = matrix if query_index == last_query else matrix.copy()
-            scores = _compute_scores(query, working, metric)
+            scores = _compute_scores(query, working)
             assert scores is not None
             if positions is not None:
                 restored = [None] * len(block)
@@ -1159,7 +1225,7 @@ def _arrow_score_matrix(vectors, dimension):
         len(vectors), dimension)
 
 
-def _score_rows(vectors, query, metric):
+def _score_rows(vectors, query):
     import numpy as np
 
     scores = None
@@ -1169,7 +1235,7 @@ def _score_rows(vectors, query, metric):
         except (ValueError, TypeError, OverflowError):
             matrix = None
         if matrix is not None:
-            scores = _compute_scores(query, matrix, metric)
+            scores = _compute_scores(query, matrix)
     if scores is not None:
         return scores
     result = []
@@ -1179,74 +1245,5 @@ def _score_rows(vectors, query, metric):
         else:
             vector = _to_vector_list(vector)
             _check_vector_dimension(query, vector)
-            result.append(_compute_score(query, vector, metric))
+            result.append(_compute_score(query, vector))
     return result
-
-
-def _compute_scores(query, matrix, metric):
-    """Score an owned float64 matrix while preserving scalar reduction semantics.
-
-    L2/cosine use left-to-right accumulation, as in the scalar loops. Inner
-    product uses Python's sum on precomputed products, retaining its behavior
-    across Python versions (including compensated summation on Python 3.12+).
-    Returning None selects the scalar fallback.
-    """
-    import numpy as np
-
-    try:
-        query = np.asarray(query, dtype=np.float64)
-    except (ValueError, TypeError, OverflowError):
-        return None
-    if (matrix.ndim != 2 or query.ndim != 1 or not len(query) or
-            matrix.shape[1] != len(query) or not np.isfinite(matrix).all() or
-            not np.isfinite(query).all()):
-        return None
-    if metric not in ("l2", "cosine", "inner_product"):
-        return None
-    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        if metric == "l2":
-            np.subtract(query, matrix, out=matrix)
-            np.square(matrix, out=matrix)
-            np.add.accumulate(matrix, axis=1, out=matrix)
-            return (1.0 / (1.0 + matrix[:, -1])).tolist()
-        if metric == "cosine":
-            norms = np.square(matrix)
-            np.add.accumulate(norms, axis=1, out=norms)
-            stored_norms = norms[:, -1].copy()
-            del norms
-            query_norm = 0.0
-            for value in query:
-                value = float(value)
-                query_norm += value * value
-        np.multiply(matrix, query, out=matrix)
-        if metric == "inner_product":
-            return [sum(row) for row in matrix.tolist()]
-        matrix[:, 0] += 0.0  # Match a scalar accumulator initialized to +0.0.
-        np.add.accumulate(matrix, axis=1, out=matrix)
-        denominators = [query_norm ** 0.5 * float(norm) ** 0.5 for norm in stored_norms]
-        return [0.0 if denominator == 0 else float(dot) / denominator
-                for dot, denominator in zip(matrix[:, -1], denominators)]
-
-
-def _compute_score(query, stored, metric):
-    if metric == "l2":
-        sum_sq = 0.0
-        for q, s in zip(query, stored):
-            diff = float(q) - float(s)
-            sum_sq += diff * diff
-        return 1.0 / (1.0 + sum_sq)
-    if metric == "cosine":
-        dot = 0.0
-        norm_a = 0.0
-        norm_b = 0.0
-        for q, s in zip(query, stored):
-            q = float(q)
-            s = float(s)
-            dot += q * s
-            norm_a += q * q
-            norm_b += s * s
-        denominator = (norm_a ** 0.5) * (norm_b ** 0.5)
-        return 0.0 if denominator == 0 else dot / denominator
-    if metric == "inner_product":
-        return sum(float(q) * float(s) for q, s in zip(query, stored))
-    raise ValueError("Unknown vector search metric: %s" % metric)

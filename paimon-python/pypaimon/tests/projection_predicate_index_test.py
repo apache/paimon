@@ -203,6 +203,23 @@ class ProjectionPredicateIndexTest(unittest.TestCase):
         self.assertEqual(actual.column_names, ['id'])
         self.assertEqual(actual.column('id').to_pylist(), [1])
 
+    def test_top_level_projection_preserves_order_duplicates_and_empty_rows(self):
+        table = self._populate_append('test_top_level_projection')
+        for columns in (['name', 'id'], ['id', 'id'], []):
+            with self.subTest(columns=columns):
+                builder = table.new_read_builder().with_projection(columns)
+                builder.with_filter('value >= 20')
+                read = builder.new_read()
+                splits = builder.new_scan().plan().splits()
+                expected = self.data.slice(1).select(columns)
+                with read.to_arrow_batch_reader(splits) as reader:
+                    actual = reader.read_all()
+                self.assertEqual(actual.num_rows, expected.num_rows)
+                self.assertEqual(actual.schema, pa.schema([
+                    (name, self.pa_schema.field(name).type) for name in columns]))
+                for index in range(expected.num_columns):
+                    self.assertTrue(actual.column(index).equals(expected.column(index)))
+
     def test_append_only_filter_with_projection_unchanged(self):
         table = self._populate_append('test_append_proj_filter')
 
@@ -216,6 +233,37 @@ class ProjectionPredicateIndexTest(unittest.TestCase):
         self.assertEqual(actual.num_rows, 1)
         self.assertEqual(actual.column_names, ['id', 'value'])
         self.assertEqual(rows, [{'id': 3, 'value': 30}])
+
+    def test_file_pruning_with_predicate_built_after_projection(self):
+        for tag_type, tag in ((pa.string(), 'zzz'), (pa.int32(), 42)):
+            schema = pa.schema([('tag', tag_type), ('name', pa.string())])
+            identifier = 'default.projected_stats_{}'.format(tag_type)
+            options = {'file.format': 'parquet', 'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'}
+            self.catalog.create_table(identifier, Schema.from_pyarrow_schema(schema, options=options), False)
+            table = self.catalog.get_table(identifier)
+            for name in ('pro-1', 'other'):
+                wb = table.new_batch_write_builder()
+                writer = wb.new_write()
+                writer.write_arrow(pa.Table.from_pydict({'tag': [tag], 'name': [name]}, schema=schema))
+                wb.new_commit().commit(writer.prepare_commit())
+                writer.close()
+
+            all_splits = table.new_read_builder().new_scan().plan().splits()
+            self.assertEqual(sum(len(split.files) for split in all_splits), 2)
+            for projection, output in (({'name': 'name'}, 'name'), ({'chosen': 'name'}, 'chosen'), (None, 'name')):
+                builder = table.new_read_builder()
+                if projection is None:
+                    builder.with_read_type([table.fields[1]])
+                else:
+                    builder.with_projection(projection)
+                pb = builder.new_predicate_builder()
+                for method, literal in ((pb.startswith, 'pro-'), (pb.equal, 'pro-1'),
+                                        (pb.like, 'pro-%'), (pb.like, 'pro-1')):
+                    with self.subTest(tag=tag, projection=projection, method=method.__name__, literal=literal):
+                        builder.with_filter(method('name', literal))
+                        splits = builder.new_scan().plan().splits()
+                        self.assertEqual(sum(len(split.files) for split in splits), 1)
+                        self.assertEqual(builder.new_read().to_arrow(splits).to_pydict(), {output: ['pro-1']})
 
     def test_append_only_filter_column_outside_projection_still_filters(self):
         table = self._populate_append('test_append_filter_outside_proj')

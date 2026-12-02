@@ -169,9 +169,24 @@ public abstract class ConflictDetection {
         // Only Data Evolution tables support Row ID conflict detection.
     }
 
+    public void setMaterializedTableRefresh(boolean enabled) {
+        // Only Data Evolution checks imported row IDs.
+    }
+
+    public boolean shouldCheckAppendFiles(List<SimpleFileEntry> appendFiles) {
+        return false;
+    }
+
     public boolean shouldCheckRowIdFromSnapshot(CommitKind commitKind) {
         return false;
     }
+
+    /** Checks whether the existing global indexes can be retained by this commit. */
+    public void checkRetainedGlobalIndexes(
+            Snapshot snapshot,
+            List<ManifestEntry> deltaFiles,
+            List<IndexManifestEntry> indexFiles,
+            CommitKind commitKind) {}
 
     @Nullable
     public RowIdConflictChecker createRowIdConflictChecker(

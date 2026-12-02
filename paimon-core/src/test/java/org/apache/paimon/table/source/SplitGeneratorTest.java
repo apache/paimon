@@ -18,10 +18,15 @@
 
 package org.apache.paimon.table.source;
 
-import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.CoreOptions;
+import org.apache.paimon.CoreOptions.MergeEngine;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileSource;
+import org.apache.paimon.options.MemorySize;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.table.BucketMode;
+import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Pair;
 
 import org.junit.jupiter.api.Test;
@@ -32,8 +37,12 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.stream.Collectors;
 
+import static org.apache.paimon.CoreOptions.DELETION_VECTORS_ENABLED;
+import static org.apache.paimon.CoreOptions.MERGE_ENGINE;
 import static org.apache.paimon.CoreOptions.MergeEngine.DEDUPLICATE;
 import static org.apache.paimon.CoreOptions.MergeEngine.FIRST_ROW;
+import static org.apache.paimon.CoreOptions.SOURCE_SPLIT_OPEN_FILE_COST;
+import static org.apache.paimon.CoreOptions.SOURCE_SPLIT_TARGET_SIZE;
 import static org.apache.paimon.data.BinaryRow.EMPTY_ROW;
 import static org.apache.paimon.io.DataFileTestUtils.fromMinMax;
 import static org.apache.paimon.io.DataFileTestUtils.newFile;
@@ -115,18 +124,11 @@ public class SplitGeneratorTest {
                         fromMinMax("4", 18, 40),
                         fromMinMax("5", 82, 85),
                         fromMinMax("6", 100, 200));
-        Comparator<InternalRow> comparator = Comparator.comparingInt(o -> o.getInt(0));
-        assertThat(
-                        toNames(
-                                new MergeTreeSplitGenerator(comparator, 100, 2, false, DEDUPLICATE)
-                                        .splitForBatch(files)))
+        assertThat(toNames(newMergeTreeSplitGenerator(2, false, DEDUPLICATE).splitForBatch(files)))
                 .containsExactlyInAnyOrder(
                         Arrays.asList("1", "2", "4", "3", "5"), Collections.singletonList("6"));
 
-        assertThat(
-                        toNames(
-                                new MergeTreeSplitGenerator(comparator, 100, 30, false, DEDUPLICATE)
-                                        .splitForBatch(files)))
+        assertThat(toNames(newMergeTreeSplitGenerator(30, false, DEDUPLICATE).splitForBatch(files)))
                 .containsExactlyInAnyOrder(
                         Arrays.asList("1", "2", "4", "3"),
                         Collections.singletonList("5"),
@@ -135,9 +137,8 @@ public class SplitGeneratorTest {
 
     @Test
     public void testSplitRawConvertible() {
-        Comparator<InternalRow> comparator = Comparator.comparingInt(o -> o.getInt(0));
         MergeTreeSplitGenerator mergeTreeSplitGenerator =
-                new MergeTreeSplitGenerator(comparator, 100, 2, false, DEDUPLICATE);
+                newMergeTreeSplitGenerator(2, false, DEDUPLICATE);
 
         // When level0 exists, should not be rawConvertible
         List<DataFileMeta> files1 =
@@ -166,13 +167,13 @@ public class SplitGeneratorTest {
 
         // Not all in one level but with deletion vectors enabled, should be rawConvertible
         MergeTreeSplitGenerator splitGeneratorWithDVEnabled =
-                new MergeTreeSplitGenerator(comparator, 100, 2, true, DEDUPLICATE);
+                newMergeTreeSplitGenerator(2, true, DEDUPLICATE);
         assertThat(toNamesAndRawConvertible(splitGeneratorWithDVEnabled.splitForBatch(files4)))
                 .containsExactlyInAnyOrder(Pair.of(Arrays.asList("1", "2"), true));
 
         // Not all in one level but with first row merge engine, should be rawConvertible
         MergeTreeSplitGenerator splitGeneratorWithFirstRow =
-                new MergeTreeSplitGenerator(comparator, 100, 2, false, FIRST_ROW);
+                newMergeTreeSplitGenerator(2, false, FIRST_ROW);
         assertThat(toNamesAndRawConvertible(splitGeneratorWithFirstRow.splitForBatch(files4)))
                 .containsExactlyInAnyOrder(Pair.of(Arrays.asList("1", "2"), true));
 
@@ -200,9 +201,8 @@ public class SplitGeneratorTest {
 
     @Test
     public void testMergeTreeSplitRawConvertible() {
-        Comparator<InternalRow> comparator = Comparator.comparingInt(o -> o.getInt(0));
         MergeTreeSplitGenerator mergeTreeSplitGenerator =
-                new MergeTreeSplitGenerator(comparator, 100, 2, false, DEDUPLICATE);
+                newMergeTreeSplitGenerator(2, false, DEDUPLICATE);
 
         List<DataFileMeta> files =
                 Arrays.asList(
@@ -217,6 +217,20 @@ public class SplitGeneratorTest {
                         Pair.of(Arrays.asList("1", "2", "3"), false),
                         Pair.of(Collections.singletonList("4"), true),
                         Pair.of(Arrays.asList("5", "6"), false));
+    }
+
+    private static MergeTreeSplitGenerator newMergeTreeSplitGenerator(
+            long openFileCost, boolean deletionVectorsEnabled, MergeEngine mergeEngine) {
+        Options options =
+                new Options()
+                        .set(SOURCE_SPLIT_TARGET_SIZE, MemorySize.ofBytes(100))
+                        .set(SOURCE_SPLIT_OPEN_FILE_COST, MemorySize.ofBytes(openFileCost))
+                        .set(DELETION_VECTORS_ENABLED, deletionVectorsEnabled)
+                        .set(MERGE_ENGINE, mergeEngine);
+        return new MergeTreeSplitGenerator(
+                Comparator.comparingInt(row -> row.getInt(0)),
+                new CoreOptions(options),
+                RowType.of(DataTypes.INT()));
     }
 
     private List<List<String>> toNames(List<SplitGenerator.SplitGroup> splitGroups) {

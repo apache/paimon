@@ -138,6 +138,37 @@ abstract class DDLWithHiveCatalogTestBase extends PaimonHiveTestBase {
     }
   }
 
+  test("Paimon DDL with hive catalog: drop a blank partition") {
+    spark.sql(s"USE $paimonHiveCatalogName")
+    withDatabase("paimon_db") {
+      spark.sql("CREATE DATABASE paimon_db")
+      Seq("false", "true").foreach {
+        inMetastore =>
+          withTable("paimon_db.blank_tbl") {
+            spark.sql(
+              "CREATE TABLE paimon_db.blank_tbl (a INT, p STRING) USING PAIMON " +
+                "PARTITIONED BY (p) " +
+                s"TBLPROPERTIES ('metastore.partitioned-table' = '$inMetastore')")
+            // In a metastore, blank and NULL have the same partition name, so one commit cannot
+            // add both.
+            Seq("(1, ' ')", "(2, NULL)", "(3, 'a')").foreach {
+              row => spark.sql(s"INSERT INTO paimon_db.blank_tbl VALUES $row")
+            }
+            // The Hive catalog drops partitions by name, and a blank partition is named as the
+            // null one is, with or without metastore partitions.
+            val e = intercept[IllegalArgumentException] {
+              spark.sql("ALTER TABLE paimon_db.blank_tbl DROP PARTITION (p = ' ')")
+            }
+            assert(e.getMessage.contains("does not parse back"))
+            assert(!e.getMessage.contains("= NULL"))
+            checkAnswer(
+              spark.sql("SELECT a FROM paimon_db.blank_tbl"),
+              Row(1) :: Row(2) :: Row(3) :: Nil)
+          }
+      }
+    }
+  }
+
   test(
     "Paimon partition expire test with hive catalog: expire partition for paimon table sparkCatalogName") {
     spark.sql(s"USE $paimonHiveCatalogName")
@@ -722,6 +753,23 @@ abstract class DDLWithHiveCatalogTestBase extends PaimonHiveTestBase {
         Assertions.assertEquals(List("pt"), csvLikePaimon.partitionKeys().asScala.toList)
         Assertions.assertTrue(csvLikePaimon.primaryKeys().isEmpty)
         Assertions.assertFalse(csvLikePaimon.options().containsKey("target-file-size"))
+      }
+    }
+  }
+
+  test("Paimon DDL with hive catalog: create table like rejects a temporary view source") {
+    assume(gteqSpark3_4)
+    spark.sql(s"USE $sparkCatalogName")
+    withTable("view_like") {
+      withTempView("v") {
+        spark.sql("CREATE TEMPORARY VIEW v AS SELECT 1 AS from_view")
+
+        val e = intercept[UnsupportedOperationException] {
+          spark.sql("CREATE TABLE view_like LIKE v USING paimon")
+        }
+
+        Assertions.assertTrue(e.getMessage.contains("temporary view"), e.getMessage)
+        Assertions.assertFalse(spark.catalog.tableExists("view_like"))
       }
     }
   }

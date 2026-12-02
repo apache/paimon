@@ -30,6 +30,7 @@ from typing import Any, Iterator, List, Optional, TYPE_CHECKING
 
 import pandas
 import pyarrow
+from pyarrow import dataset as pyarrow_dataset
 
 from pypaimon.common.predicate import Like, Predicate
 from pypaimon.read.split import Split
@@ -121,13 +122,10 @@ class SystemTableRead:
             return self._empty_table()
 
         row_predicate = None
-        arrow_predicate = None
         if has_string_filter:
             predicate_fields = predicate_field_names(predicate)
             filter_fields = [f for f in self.system_table.row_type().fields if f.name in predicate_fields]
             row_predicate = rewrite_predicate_indices(predicate, filter_fields)
-        elif predicate is not None:
-            arrow_predicate = predicate.to_arrow()
 
         projected_names = [f.name for f in self.read_type]
         slices: List[pyarrow.Table] = []
@@ -142,8 +140,10 @@ class SystemTableRead:
             # reference columns that are not part of the projection.
             if row_predicate is not None:
                 arrow_table = self._filter_rows(arrow_table, row_predicate, filter_fields)
-            elif arrow_predicate is not None:
-                arrow_table = arrow_table.filter(arrow_predicate)
+            elif predicate is not None:
+                arrow_predicate = predicate.to_arrow(arrow_table.schema)
+                # PyArrow 6 accepts expressions in Dataset scans, not Table.filter.
+                arrow_table = pyarrow_dataset.dataset(arrow_table).to_table(filter=arrow_predicate)
             if projected_names:
                 arrow_table = arrow_table.select(projected_names)
             slices.append(arrow_table)

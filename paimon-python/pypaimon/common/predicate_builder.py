@@ -17,8 +17,9 @@
 
 from typing import Any, List, Optional
 
+from pypaimon.common.like_optimization import try_optimize_like
 from pypaimon.common.predicate import Predicate
-from pypaimon.schema.data_types import DataField
+from pypaimon.schema.data_types import AtomicType, DataField
 
 
 class PredicateBuilder:
@@ -26,6 +27,7 @@ class PredicateBuilder:
 
     def __init__(self, row_field: List[DataField]):
         self.field_names = [field.name for field in row_field]
+        self._field_types = [field.type for field in row_field]
 
     def _get_field_index(self, field: str) -> int:
         """Get the index of a field in the schema."""
@@ -106,7 +108,17 @@ class PredicateBuilder:
 
     def like(self, field: str, pattern_literal: Any) -> Predicate:
         """Create a SQL LIKE predicate. Supports '%' (any sequence) and '_' (any single char)."""
-        return self._build_predicate('like', field, [pattern_literal])
+        predicate = self._build_predicate('like', field, [pattern_literal])
+        field_type = self._field_types[predicate.index]
+        if not isinstance(pattern_literal, str) or not isinstance(field_type, AtomicType):
+            return predicate
+        if field_type.type.upper().partition('(')[0].strip() in ('STRING', 'CHAR', 'VARCHAR'):
+            optimized = try_optimize_like(pattern_literal)
+            if optimized is not None:
+                method, literal = optimized
+                predicate.method = {'starts_with': 'startsWith', 'ends_with': 'endsWith'}.get(method, method)
+                predicate.literals = [literal]
+        return predicate
 
     @staticmethod
     def and_predicates(predicates: List[Predicate]) -> Optional[Predicate]:

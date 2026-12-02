@@ -194,7 +194,8 @@ class RESTClient(ABC):
     @abstractmethod
     def get_with_params(self, path: str, query_params: Dict[str, str],
                         response_type: Type[T],
-                        rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]]) -> T:
+                        rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]],
+                        *, preserve_encoded_dots: bool = False) -> T:
         pass
 
     @abstractmethod
@@ -203,13 +204,17 @@ class RESTClient(ABC):
         pass
 
     @abstractmethod
-    def post_with_response_type(self, path: str, body: RESTRequest, response_type: Type[T],
-                                rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]]) -> T:
+    def post_with_response_type(self, path: str, body: RESTRequest, response_type: Optional[Type[T]],
+                                rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]],
+                                *, preserve_encoded_dots: bool = False,
+                                expected_status: Optional[int] = None) -> T:
         pass
 
     @abstractmethod
     def delete(self, path: str,
-               rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]]) -> T:
+               rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]],
+               *, preserve_encoded_dots: bool = False,
+               expected_status: Optional[int] = None) -> T:
         pass
 
     @abstractmethod
@@ -324,37 +329,47 @@ class HttpClient(RESTClient):
 
     def get_with_params(self, path: str, query_params: Dict[str, str],
                         response_type: Type[T],
-                        rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]]) -> T:
+                        rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]],
+                        *, preserve_encoded_dots: bool = False) -> T:
         auth_headers = _get_headers(path, "GET", query_params, None, rest_auth_function)
         url = self._get_request_url(path, query_params)
-
         return self._execute_request("GET", url, headers=auth_headers,
-                                     response_type=response_type)
+                                     response_type=response_type,
+                                     encoded_dot_path=path if preserve_encoded_dots else None)
 
     def post(self, path: str, body: RESTRequest,
              rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]]) -> T:
         return self.post_with_response_type(path, body, None, rest_auth_function)
 
     def post_with_response_type(self, path: str, body: RESTRequest, response_type: Optional[Type[T]],
-                                rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]]) -> T:
+                                rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]],
+                                *, preserve_encoded_dots: bool = False,
+                                expected_status: Optional[int] = None) -> T:
         try:
             body_str = JSON.to_json(body)
             auth_headers = _get_headers(path, "POST", None, body_str, rest_auth_function)
             if not any(key.lower() == "content-type" for key in auth_headers):
                 auth_headers["Content-Type"] = "application/json"
             url = self._get_request_url(path, None)
-            return self._execute_request("POST", url, data=body_str, headers=auth_headers, response_type=response_type)
+            return self._execute_request("POST", url, data=body_str, headers=auth_headers,
+                                         response_type=response_type,
+                                         encoded_dot_path=path if preserve_encoded_dots else None,
+                                         expected_status=expected_status)
         except RESTException as e:
             raise e
         except Exception as e:
             raise RESTException("build request failed.", cause=e)
 
     def delete(self, path: str,
-               rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]]) -> T:
+               rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]],
+               *, preserve_encoded_dots: bool = False,
+               expected_status: Optional[int] = None) -> T:
         auth_headers = _get_headers(path, "DELETE", None, "", rest_auth_function)
         url = self._get_request_url(path, None)
 
-        return self._execute_request("DELETE", url, headers=auth_headers, response_type=None)
+        return self._execute_request("DELETE", url, headers=auth_headers,
+                                     encoded_dot_path=path if preserve_encoded_dots else None,
+                                     expected_status=expected_status)
 
     def delete_with_body(self, path: str, body: RESTRequest,
                          rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]]) -> T:
@@ -386,16 +401,36 @@ class HttpClient(RESTClient):
     def _execute_request(self, method: str, url: str,
                          data: Optional[str] = None,
                          headers: Optional[Dict[str, str]] = None,
-                         response_type: Optional[Type[T]] = None) -> T:
+                         response_type: Optional[Type[T]] = None,
+                         encoded_dot_path: Optional[str] = None,
+                         expected_status: Optional[int] = None) -> T:
         try:
             start_time = int(time.time() * 1_000_000_000)
-            response = self.session.request(
-                method=method,
-                url=url,
-                data=data.encode('utf-8') if data else None,
-                headers=headers,
-                timeout=self._timeout,
-            )
+            payload = data.encode('utf-8') if data else None
+            # Check the original response when the operation requires a specific status.
+            allow_redirects = expected_status is None
+            encoded_dot_segments = None
+            if encoded_dot_path is not None:
+                encoded_dot_segments = {
+                    offset: segment
+                    for offset, segment in enumerate(reversed(encoded_dot_path.split('/')), start=1)
+                    if segment in ('%2E', '%2E%2E')
+                }
+            if encoded_dot_segments:
+                prepared = self.session.prepare_request(requests.Request(method, url, headers=headers, data=payload))
+                prepared_url = urllib.parse.urlsplit(prepared.url)
+                segments = prepared_url.path.split('/')
+                # Requests unescapes encoded dots. Restore only the signed resource segments,
+                # counting from the end so normalization of the base URI remains intact.
+                for offset, segment in encoded_dot_segments.items():
+                    segments[-offset] = segment
+                prepared.url = prepared_url._replace(path='/'.join(segments)).geturl()
+                settings = self.session.merge_environment_settings(prepared.url, {}, None, None, None)
+                response = self.session.send(prepared, timeout=self._timeout,
+                                             allow_redirects=allow_redirects, **settings)
+            else:
+                response = self.session.request(method=method, url=url, data=payload, headers=headers,
+                                                timeout=self._timeout, allow_redirects=allow_redirects)
             duration_ms = (int(time.time() * 1_000_000_000) - start_time) // 1_000_000
             response_request_id = response.headers.get(self.REQUEST_ID_KEY, self.DEFAULT_REQUEST_ID)
 
@@ -413,6 +448,10 @@ class HttpClient(RESTClient):
                 error = _parse_error_response(response_body_str, response.status_code)
                 request_id = response.headers.get(self.REQUEST_ID_KEY, self.DEFAULT_REQUEST_ID)
                 self.error_handler.accept(error, request_id)
+
+            if expected_status is not None and response.status_code != expected_status:
+                raise RESTException("Expected HTTP %s for %s, got HTTP %s",
+                                    expected_status, method, response.status_code)
 
             if response_type is not None and response_body_str is not None:
                 return JSON.from_json(response_body_str, response_type)

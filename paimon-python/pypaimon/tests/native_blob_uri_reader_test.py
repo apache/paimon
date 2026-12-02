@@ -83,10 +83,12 @@ def test_custom_uri_reader_keeps_native_writer(tmp_path):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     factory = Factory()
+    payload = b'x' * (256 * 1024 + 1)
+    factory.sources['custom://source'] = b'prefix' + payload + b'suffix'
     try:
         assert writer.with_blob_uri_reader_factory(factory) is writer
         assert isinstance(writer, NativeTableWrite)
-        descriptor = BlobDescriptor('custom://source', 6, 7).serialize()
+        descriptor = BlobDescriptor('custom://source', 6, len(payload)).serialize()
         writer.write_arrow(pa.Table.from_pylist([
             {'id': 1, 'large': descriptor, 'small': b'inline'},
             {'id': 2, 'large': descriptor, 'small': None},
@@ -94,9 +96,10 @@ def test_custom_uri_reader_keeps_native_writer(tmp_path):
         commit.commit(writer.prepare_commit())
         assert writer._python_writer is None
         assert _read(table, True, True) == [
-            {'id': 1, 'large': b'PAYLOAD', 'small': b'inline'},
-            {'id': 2, 'large': b'PAYLOAD', 'small': None},
+            {'id': 1, 'large': payload, 'small': b'inline'},
+            {'id': 2, 'large': payload, 'small': None},
         ]
+        assert max(factory.requests) == 256 * 1024
         assert factory.opened == factory.closed
     finally:
         writer.close()
@@ -148,6 +151,7 @@ def test_scoped_application_factory_preserves_native_and_live_row_sources(tmp_pa
         assert writer._python_writer is None
         assert sorted(factory.selected) == sorted([source.as_uri(), 'custom://source'])
         assert factory.created == ['custom://source']
+        assert max(factory.requests) == 3
         assert _read(table, True, True) == [
             dict(id=0, large=b'OBJECT' if row_input else b'BYTES', small=b'FILEIO!'),
             dict(id=1, large=b'PAYLOAD', small=None),

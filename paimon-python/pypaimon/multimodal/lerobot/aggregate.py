@@ -35,10 +35,11 @@ from pypaimon.multimodal.lerobot.loader import (
     _commit_messages, _prepare_dataset, _video_fps,
 )
 from pypaimon.multimodal.lerobot.metadata import (
-    _EPISODE_CONTROL_COLUMNS, _append_arrow,
+    _EPISODE_CONTROL_COLUMNS, _TABLE_SUFFIXES, _append_arrow,
     _commit_metadata, _companion_identifier, _companion_table_identifiers,
     _dataset_fps, _json_value, _load_dataset_metadata, _tag_snapshot_id,
-    _episode_task_indices, _metadata_table, _prepare_metadata_tables,
+    _episode_task_indices, _metadata_table, _metadata_write_tables,
+    _prepare_metadata_tables,
     _source_episode_tables, _validated_episode_tables,
 )
 from pypaimon.multimodal.lerobot.schema import (
@@ -70,6 +71,8 @@ _REBUILT_INFO = {
     "data_files_size_in_mb", "video_files_size_in_mb", "features",
 }
 _DATASET_ID_COLUMN = "dataset_id"
+_READ_CONTROL_STATS_COLUMN = "__paimon_lerobot_read_control_stats"
+_READ_CONTROL_STATS_DESCRIPTION = "pypaimon.lerobot.read-control-stats"
 _EPISODE_VARIANT_GROUPS = ("meta", "data", "videos", "stats")
 _EPISODE_EXTRA_VARIANT_GROUP_DESCRIPTION = "pypaimon.lerobot.episode-variant-group"
 _VARIANT_TYPE = pa.struct([
@@ -91,6 +94,8 @@ _DATASETS_SCHEMA = pa.schema([
     pa.field("tasks", _SOURCE_TASKS_TYPE, nullable=False),
     pa.field("subtasks", _SOURCE_SUBTASKS_TYPE),
     pa.field("stats", pa.string()),
+    pa.field(_READ_CONTROL_STATS_COLUMN, pa.string(),
+             metadata={b"description": _READ_CONTROL_STATS_DESCRIPTION.encode("utf-8")}),
 ])
 
 
@@ -449,6 +454,7 @@ def _plan_merge(plans, extra_dataset_fields=None, schema_evolution=True,
             "tasks": _vocabulary_rows(plan["metadata"]["source_tasks_table"], "task"),
             "subtasks": _vocabulary_rows(plan["metadata"]["source_subtasks_table"], "subtask"),
             "stats": _stats_json(plan["metadata"]["stats_table"]),
+            _READ_CONTROL_STATS_COLUMN: None,
             **plan.get("extra_dataset_fields", {}),
         }
         for ordinal, plan in enumerate(plans)
@@ -512,6 +518,8 @@ def _transform_frames(plan, batch, episode):
                 column, pa.scalar(offset, type=column.type))
         elif name == "episode_index":
             values = column
+            stat_column = pc.add_checked(
+                column, pa.scalar(plan["episode_offset"], type=column.type))
         else:
             mapping = plan[name]
             mapped = pa.array([
@@ -521,8 +529,8 @@ def _transform_frames(plan, batch, episode):
             ], type=column.type)
             values = column
         batch = batch.set_column(batch.schema.get_field_index(name), batch.schema.field(name), values)
-        if name != "index":
-            stat_column = mapped if name in ("task_index", "subtask_index") else values
+        if name in ("task_index", "subtask_index"):
+            stat_column = mapped
         stat_values = ([value for value in stat_column.to_pylist()
                         if value is not None]
                        if stat_column.null_count else stat_column.to_numpy())
@@ -573,18 +581,8 @@ def _merged_episodes(plans, schema):
                 for key, value in original.items():
                     if key.startswith("stats/"):
                         feature, statistic = key[6:].rsplit("/", 1)
-                        # Rebased control values have new statistics. Their
-                        # original quantiles cannot describe the merged IDs.
-                        if feature not in _CONTROLS or not statistic.startswith("q"):
-                            stats.setdefault(feature, {})[statistic] = value
+                        stats.setdefault(feature, {})[statistic] = value
                 row[_DATASET_ID_COLUMN] = plan[_DATASET_ID_COLUMN]
-                episode = row["episode_index"]
-                if "subtask_index" not in plan["control_stats"][episode]:
-                    if "subtask_index" in stats:
-                        stats["subtask_index"] = {
-                            metric: None for metric in stats["subtask_index"]}
-                for name, values in plan["control_stats"][episode].items():
-                    stats[name] = values
                 row["stats"] = _variant_value(stats)
                 records.append(row)
                 episode_offset += 1
@@ -593,18 +591,53 @@ def _merged_episodes(plans, schema):
             raise ValueError("LeRobot Episode metadata changed after validation.")
 
 
+def _store_read_control_stats(metadata, plans):
+    rows = metadata["datasets_table"].to_pylist()
+    for plan, row in zip(plans, rows):
+        stats = {}
+        for name in _CONTROLS:
+            parts = [values[name] for values in plan["control_stats"].values()
+                     if name in values]
+            if parts:
+                stats[name] = _merge_stats(parts)
+        row[_READ_CONTROL_STATS_COLUMN] = json.dumps(
+            _json_value(stats), ensure_ascii=False, separators=(",", ":"))
+    metadata["datasets_table"] = pa.Table.from_pylist(
+        rows, schema=metadata["datasets_table"].schema)
+
+
+def _resolve_import_target(connection, table_name, append):
+    from pypaimon.multimodal.connection import _table_exists
+
+    prefix = connection._identifier(table_name)
+    frames_name = _companion_identifier(prefix, "_frames")
+    if append:
+        return connection.get_table(frames_name)
+    if _table_exists(connection.catalog, frames_name):
+        raise ValueError("LeRobot target %s already exists; use a new target table." % frames_name)
+
+    for suffix in _TABLE_SUFFIXES.values():
+        companion = _companion_identifier(prefix, suffix)
+        if _table_exists(connection.catalog, companion):
+            raise ValueError(
+                "LeRobot target %s is incomplete. %s already exists without %s." % (prefix, companion, frames_name))
+    return None
+
+
 def _import_sources(connection, table_name, sources, batch_size, options,
                     source_options, tag_name, parallelism=1,
                     dataset_name=None, extra_dataset_fields=None,
-                    schema_evolution=True, append=False):
+                    schema_evolution=True, append=False, max_parallelism=None):
     from functools import partial
     from pypaimon.multimodal.lerobot.api import _create_target_table, _validated_counts
 
-    if parallelism > 1:
+    use_ray = parallelism != 1
+    if use_ray:
         from pypaimon.multimodal.lerobot.ray_loader import _require_ray, _ray_source_uri
         _require_ray()
         sources = [_ray_source_uri(source) for source in sources]
     _validate_source_kerberos(sources, source_options, "LeRobot")
+    table = _resolve_import_target(connection, table_name, append)
     with ExitStack() as stack:
         plans = []
         for ordinal, source in enumerate(sources):
@@ -633,18 +666,24 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                           "extra_dataset_fields": _read_text_fields(resolved, extra_dataset_fields),
                           "metadata": _load_dataset_metadata(dataset, info, resolved)})
         existing = None
-        if append:
+        if table is not None:
             if options:
                 raise ValueError("LeRobot append cannot change table options.")
             from pypaimon.multimodal.lerobot.dataset import (
                 _read_arrow, _source_dataset_ranges,
             )
-            frames_name = _companion_identifier(
-                connection._identifier(table_name), "_frames")
-            table = connection.get_table(frames_name)
             identifiers = _companion_table_identifiers(table.raw_table)
             tables = {name: connection.catalog.get_table(identifier)
                       for name, identifier in identifiers.items()}
+            datasets_schema = _target_schema(tables["datasets"])
+            if _READ_CONTROL_STATS_COLUMN in datasets_schema.names:
+                field = datasets_schema.field(_READ_CONTROL_STATS_COLUMN)
+                if (field.metadata or {}).get(b"description") != \
+                        _READ_CONTROL_STATS_DESCRIPTION.encode("utf-8"):
+                    raise ValueError(
+                        "LeRobot append cannot use internal Dataset column %s: "
+                        "the existing column is user-defined."
+                        % _READ_CONTROL_STATS_COLUMN)
             if tag_name is not None:
                 for component in (table.raw_table, *tables.values()):
                     if _tag_snapshot_id(connection.catalog, component.identifier,
@@ -745,13 +784,16 @@ def _import_sources(connection, table_name, sources, batch_size, options,
             tables = {name: connection.catalog.get_table(component.identifier)
                       for name, component in tables.items()}
             frame_offset = ranges[-1][4]
+            episode_offset = ranges[-1][2]
             for plan in plans:
                 plan["frame_offset"] += frame_offset
+                plan["episode_offset"] += episode_offset
             metadata["datasets_table"] = pa.Table.from_pylist(
                 metadata["datasets_table"].to_pylist(),
                 schema=_target_schema(tables["datasets"]))
         if existing is not None:
             stack.enter_context(_recover_failed_append(connection, table_name))
+        tables = _metadata_write_tables(tables)
         episode_schema = _target_schema(tables["episodes"])
         commit = table.raw_table.new_batch_write_builder().new_commit()
         stack.callback(commit.close)
@@ -765,18 +807,19 @@ def _import_sources(connection, table_name, sources, batch_size, options,
         try:
             messages = []
             try:
-                if parallelism > 1:
+                if use_ray:
                     from pypaimon.multimodal.lerobot.ray_loader import _prepare_sources_ray
                     messages = _prepare_sources_ray(
-                        table.raw_table, plans, source_options, batch_size, parallelism)
+                        table.raw_table, plans, source_options, batch_size, parallelism, max_parallelism)
                 for plan in plans:
-                    if parallelism == 1:
+                    if not use_ray:
                         messages.extend(_prepare_dataset(
                             table.raw_table, plan["dataset"], plan["info"], plan["source"],
                             plan["schema"], batch_size, plan["metadata"], plan["videos"],
                             transform=partial(_transform_frames, plan)))
                     plan["dataset_resources"].close()
                     plan["dataset"] = None
+                _store_read_control_stats(metadata, plans)
                 for episodes in _merged_episodes(plans, episode_schema):
                     strict_arrow_table(episodes, episode_schema,
                                        "merged Episodes", 0, "LeRobot")

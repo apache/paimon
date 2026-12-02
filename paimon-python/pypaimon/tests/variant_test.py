@@ -80,6 +80,7 @@ from pypaimon.execution.python.read.variant_shredding import (
     decompose_variant,
     rebuild,
     rebuild_value,
+    shred_variant_column,
 )
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.data_types import (
@@ -776,6 +777,29 @@ class TestBuildBinary(unittest.TestCase):
             [key_dict['a'], key_dict['z']],
         )
 
+    def test_extract_object_id_and_offset_widths(self):
+        for key_id, data_size in ((1, 1), (300, 300),
+                                  (70000, 70000), (17000000, 1)):
+            with self.subTest(key_id=key_id, data_size=data_size):
+                fields = [(0, b'x' * data_size), (key_id, b'y')]
+                value = _build_object_value(fields)
+                self.assertEqual(_extract_overflow_fields(value), fields)
+
+    def test_unsorted_object_residual_is_reordered(self):
+        gv = GenericVariant.from_python({'a': 1, 'z': 2})
+        keys = parse_metadata_dict(gv.metadata())
+        value = _build_object_value([
+            (keys['z'], _encode_scalar_to_value_bytes(2, pa.int64())),
+            (keys['a'], _encode_scalar_to_value_bytes(1, pa.int64())),
+        ])
+        # Reverse the ID and offset table entries while preserving their values.
+        reversed_value = bytearray(value)
+        reversed_value[2:4] = value[2:4][::-1]
+        reversed_value[4:6] = value[4:6][::-1]
+        result = decompose_variant(GenericVariant(bytes(reversed_value), gv.metadata()), [])
+        self.assertEqual([kid for kid, _ in _extract_overflow_fields(result['value'])],
+                         [keys['a'], keys['z']])
+
     def test_build_array_empty(self):
         arr_bytes = _build_array_value([])
         gv = GenericVariant(arr_bytes, b'\x01\x00')
@@ -1010,6 +1034,128 @@ class TestShreddingWrite(unittest.TestCase):
     def _obj_fields_for(self, col_name, sub_fields):
         """Helper: build obj_fields for a single column from (name, type) pairs."""
         return parse_shredding_schema_option(_schema_json(col_name, sub_fields))[col_name]
+
+    def test_wide_object_preserves_existing_shredded_bytes(self):
+        obj_fields = self._obj_fields_for('payload', [
+            ('field_000', 'DOUBLE'),
+            ('field_001', 'DOUBLE'),
+            ('field_002', {'type': 'ROW', 'fields': [
+                {'id': 0, 'name': 'selected', 'type': 'BIGINT'},
+            ]}),
+            ('missing', 'DOUBLE'),
+        ])
+        target = shredding_schema_to_arrow_type(obj_fields)
+        for field_count, field_width in ((1024, 8), (1100, 300)):
+            with self.subTest(field_count=field_count, field_width=field_width):
+                # Reversed insertion order exercises object offsets that are
+                # not monotonic in key order. The larger row needs 24-bit offsets.
+                value = {'field_{:03d}'.format(i): 'x' * field_width
+                         for i in reversed(range(field_count))}
+                value.update({'field_000': 1.25, 'field_001': None,
+                              'field_002': {'selected': 7, 'extra': 'keep'}})
+                variant = GenericVariant.from_python(value)
+                encoded = variant.value()
+                size_width = 4 if encoded[0] & 0x40 else 1
+                id_width = ((encoded[0] >> 4) & 3) + 1
+                offset_width = ((encoded[0] >> 2) & 3) + 1
+                start = 1 + size_width + field_count * id_width
+                first_offsets = [int.from_bytes(encoded[i:i + offset_width], 'little')
+                                 for i in range(start, start + 2 * offset_width, offset_width)]
+                self.assertGreater(first_offsets[0], first_offsets[1])
+                self.assertEqual(offset_width, 2 if field_width == 8 else 3)
+                expected = decompose_variant(variant, obj_fields)
+                with patch('pypaimon.execution.python.read.variant_shredding.decompose_variant',
+                           side_effect=AssertionError('wide object unexpectedly used fallback')):
+                    shredded = shred_variant_column(GenericVariant.to_arrow_array([variant]), obj_fields, target)
+                self.assertEqual(shredded.to_pylist(), [expected])
+                rebuilt = assemble_shredded_column(shredded, build_variant_schema(target))
+                self.assertEqual(GenericVariant.from_arrow_struct(rebuilt[0].as_py()).to_python(), value)
+
+    def test_wide_objects_with_unsorted_or_invalid_ids_use_existing_decoder(self):
+        obj_fields = self._obj_fields_for('payload', [('field_0000', 'BIGINT')])
+        variant = GenericVariant.from_python({'field_{:04d}'.format(i): i for i in range(1024)})
+        fields = _extract_overflow_fields(variant.value())
+        target = shredding_schema_to_arrow_type(obj_fields)
+
+        unordered = GenericVariant(_build_object_value(list(reversed(fields)), already_sorted=True),
+                                   variant.metadata())
+        with patch('pypaimon.execution.python.read.variant_shredding.decompose_variant',
+                   wraps=decompose_variant) as fallback:
+            result = shred_variant_column(GenericVariant.to_arrow_array([unordered]), obj_fields, target)
+        fallback.assert_called_once()
+        self.assertEqual(result.to_pylist(), [decompose_variant(unordered, obj_fields)])
+
+        fields[-1] = (2048, fields[-1][1])
+        malformed = GenericVariant(_build_object_value(fields, already_sorted=True), variant.metadata())
+        with self.assertRaisesRegex(ValueError, 'key id out of range'):
+            shred_variant_column(GenericVariant.to_arrow_array([malformed]), obj_fields, target)
+
+    def test_oversized_metadata_skips_building_the_wide_lookup(self):
+        obj_fields = self._obj_fields_for('payload', [('field_0000', 'DOUBLE')])
+        target = shredding_schema_to_arrow_type(obj_fields)
+        variants = []
+        for index, nested_count in enumerate((257, 256, 257)):
+            value = {'field_{:04d}'.format(i): float(i) for i in range(1023)}
+            value['nested'] = {
+                'nested_{}_{}'.format(index, i): i for i in range(nested_count)
+            }
+            variants.append(GenericVariant.from_python(value))
+        column = GenericVariant.to_arrow_array(variants)
+        expected = [decompose_variant(variant, obj_fields) for variant in variants]
+        from pypaimon.execution.python.read import variant_shredding
+        with patch.object(variant_shredding, '_build_wide_object_lookup',
+                          wraps=variant_shredding._build_wide_object_lookup) as lookup:
+            self.assertEqual(shred_variant_column(column, obj_fields, target).to_pylist(), expected)
+        # Only the middle row's dictionary fits. The neighbouring rows have
+        # distinct metadata and must not build the sorted lookup at all.
+        lookup.assert_called_once()
+        self.assertEqual(len(lookup.call_args[0][0]), 1280)
+
+    def test_reuses_metadata_for_nested_shredding(self):
+        obj_fields = self._obj_fields_for('payload', [
+            ('nested', {'type': 'ROW', 'fields': [
+                {'id': 0, 'name': 'selected', 'type': 'BIGINT'},
+            ]}),
+        ])
+        values = [
+            {'nested': {'selected': 0, 'rest': True}, 'other': 0},
+            {'nested': {'selected': 1, 'rest': True}, 'other': 1, 'extra': 1},
+            {'nested': {'selected': 2, 'rest': True}, 'other': 2},
+        ]
+        variants = [GenericVariant.from_python(value) for value in values]
+        column = GenericVariant.to_arrow_array(variants)
+        target_type = shredding_schema_to_arrow_type(obj_fields)
+
+        with patch('pypaimon.execution.python.read.variant_shredding.parse_metadata_dict',
+                   wraps=parse_metadata_dict) as parse:
+            shredded = shred_variant_column(column, obj_fields, target_type)
+            self.assertEqual(parse.call_count, 2)
+
+        rebuilt = assemble_shredded_column(shredded, build_variant_schema(shredded.type))
+        self.assertEqual(
+            [GenericVariant.from_arrow_struct(row).to_python()
+             for row in rebuilt.to_pylist()],
+            values,
+        )
+
+    def test_non_object_variants_skip_metadata_parsing(self):
+        obj_fields = self._obj_fields_for('payload', [('selected', 'BIGINT')])
+        values = [[{'first': 1}], [{'second': 2}], 3, 'text']
+        column = GenericVariant.to_arrow_array([
+            GenericVariant.from_python(value) for value in values])
+        target_type = shredding_schema_to_arrow_type(obj_fields)
+
+        with patch('pypaimon.execution.python.read.variant_shredding.parse_metadata_dict',
+                   wraps=parse_metadata_dict) as parse:
+            shredded = shred_variant_column(column, obj_fields, target_type)
+            self.assertEqual(parse.call_count, 0)
+
+        rebuilt = assemble_shredded_column(shredded, build_variant_schema(shredded.type))
+        self.assertEqual(
+            [GenericVariant.from_arrow_struct(row).to_python()
+             for row in rebuilt.to_pylist()],
+            values,
+        )
 
     # -----------------------------------------------------------------------
     # parse_shredding_schema_option
@@ -1810,6 +1956,68 @@ class TestVariantPaimonTable(unittest.TestCase):
         self.assertEqual(py['age'], 30)
         self.assertEqual(py['city'], 'Beijing')
         self.assertEqual(py['active'], True)
+
+    def test_shredded_write_rejects_unknown_object_ids(self):
+        for nested in (False, True):
+            with self.subTest(nested=nested):
+                if nested:
+                    value = {'nested': {'selected': 1, 'other': 2}}
+                    fields = [('nested', {'type': 'ROW', 'fields': [
+                        {'id': 0, 'name': 'selected', 'type': 'BIGINT'}]})]
+                else:
+                    value = {'selected': 1, 'other': 2}
+                    fields = [('selected', 'BIGINT')]
+                identifier = 'default.shredded_unknown_{}'.format(
+                    'nested' if nested else 'top')
+                schema = Schema.from_pyarrow_schema(self._pa_schema(), options={
+                    'variant.shreddingSchema': _schema_json('payload', fields),
+                    'write.native.enabled': 'false',
+                    'read.native.enabled': 'false',
+                })
+                self.catalog.create_table(identifier, schema, False)
+                table = self.catalog.get_table(identifier)
+                good = GenericVariant.from_python(value)
+                good_data = pa.table({
+                    'id': [1],
+                    'payload': GenericVariant.to_arrow_array([good]),
+                }, schema=self._pa_schema())
+                self._write_and_read(table, good_data)
+                snapshot_id = table.snapshot_manager().get_latest_snapshot().id
+
+                unknown = _build_object_value([
+                    (5, _encode_scalar_to_value_bytes(3, pa.int64()))])
+                if nested:
+                    key_id = parse_metadata_dict(good.metadata())['nested']
+                    unknown = _build_object_value([(key_id, unknown)])
+                bad = GenericVariant(unknown, good.metadata())
+                bad_data = pa.table({
+                    'id': [2],
+                    'payload': GenericVariant.to_arrow_array([bad]),
+                }, schema=self._pa_schema())
+                builder = table.new_batch_write_builder()
+                writer = builder.new_write()
+                commit = builder.new_commit()
+                try:
+                    with self.assertRaisesRegex(ValueError, 'MALFORMED_VARIANT'):
+                        writer.write_arrow(bad_data)
+                        commit.commit(writer.prepare_commit())
+                finally:
+                    try:
+                        writer.close()
+                    except ValueError as error:
+                        self.assertIn('MALFORMED_VARIANT', str(error))
+                    finally:
+                        commit.close()
+
+                reopened = self.catalog.get_table(identifier)
+                self.assertEqual(reopened.snapshot_manager().get_latest_snapshot().id,
+                                 snapshot_id)
+                read_builder = reopened.new_read_builder()
+                splits = read_builder.new_scan().plan().splits()
+                rows = read_builder.new_read().to_arrow(splits)
+                self.assertEqual(rows['id'].to_pylist(), [1])
+                self.assertEqual(GenericVariant.from_arrow_struct(
+                    rows['payload'][0].as_py()).to_python(), value)
 
     def test_shredded_variant_null_row(self):
         """SQL-NULL VARIANT rows survive the shred → assemble cycle as None."""

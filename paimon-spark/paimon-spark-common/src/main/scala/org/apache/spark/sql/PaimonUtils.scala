@@ -30,6 +30,7 @@ import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.DataSourceStrategy
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Strategy.translateFilterV2WithMapping
+import org.apache.spark.sql.internal.VariableSubstitution
 import org.apache.spark.sql.internal.connector.PredicateUtils
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
 import org.apache.spark.sql.sources.Filter
@@ -65,6 +66,22 @@ object PaimonUtils {
 
   def createDataset(sparkSession: SparkSession, logicalPlan: LogicalPlan): Dataset[Row] = {
     SparkShimLoader.shim.classicApi.createDataset(sparkSession, logicalPlan)
+  }
+
+  def usesSqlVariableSubstitution(sqlText: String): Boolean = {
+    new VariableSubstitution().substitute(sqlText) != sqlText
+  }
+
+  /** Runs failure cleanup on interruption too, preserving the original exception. */
+  def withFailureCleanup[T](block: => T)(cleanup: => Unit): T = {
+    SparkUtils.tryWithSafeFinallyAndFailureCallbacks(block)(catchBlock = cleanup)
+  }
+
+  /** Creates a command-local disk cache, retaining AQE; the caller must invoke its cleanup. */
+  def createDiskCachedDataset(
+      sparkSession: SparkSession,
+      logicalPlan: LogicalPlan): (Dataset[Row], () => Unit) = {
+    SparkShimLoader.shim.classicApi.createDiskCachedDataset(sparkSession, logicalPlan)
   }
 
   /**

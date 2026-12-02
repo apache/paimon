@@ -303,11 +303,18 @@ class WhereParserParseTest(unittest.TestCase):
             parse_where_clause("age NOT BETWEEN 20 30", self.fields)
 
     def test_like(self):
-        predicate = parse_where_clause("name LIKE 'A%'", self.fields)
-        self.assertIsNotNone(predicate)
-        self.assertEqual(predicate.method, 'like')
-        self.assertEqual(predicate.field, 'name')
-        self.assertEqual(predicate.literals, ['A%'])
+        for pattern, method, literal in [
+            ('A', 'equal', 'A'), ('A%', 'startsWith', 'A'),
+            ('%A', 'endsWith', 'A'), ('%文件%', 'contains', '文件'),
+        ]:
+            with self.subTest(pattern=pattern):
+                predicate = parse_where_clause(f"name LIKE '{pattern}'", self.fields)
+                self.assertEqual(predicate, Predicate(method, 1, 'name', [literal]))
+
+        for pattern in ('', '%', '%%', 'A%%', '%A%%', 'A%B', 'A_B', r'A\%', r'A\q'):
+            with self.subTest(pattern=pattern):
+                predicate = parse_where_clause(f"name LIKE '{pattern}'", self.fields)
+                self.assertEqual(predicate, Predicate('like', 1, 'name', [pattern]))
 
     def test_and_connector(self):
         predicate = parse_where_clause("age > 18 AND name = 'Alice'", self.fields)

@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.sink;
 
+import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.consumer.ConsumerManager;
@@ -32,6 +33,7 @@ import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.operation.FileStoreCommit;
 import org.apache.paimon.operation.PartitionExpire;
 import org.apache.paimon.operation.metrics.CommitMetrics;
+import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.tag.Tag;
 import org.apache.paimon.tag.TagAutoCreation;
@@ -54,7 +56,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Duration;
-import java.time.LocalDateTime;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -70,6 +72,7 @@ import static java.util.Collections.emptyList;
 import static java.util.Collections.singletonList;
 import static org.apache.paimon.CoreOptions.ExpireExecutionMode;
 import static org.apache.paimon.table.sink.BatchWriteBuilder.COMMIT_IDENTIFIER;
+import static org.apache.paimon.utils.Preconditions.checkNotNull;
 import static org.apache.paimon.utils.Preconditions.checkState;
 import static org.apache.paimon.utils.ThreadPoolUtils.randomlyExecuteSequentialReturn;
 
@@ -88,6 +91,7 @@ public class TableCommitImpl implements InnerTableCommit {
     private final AtomicReference<Throwable> maintainError;
     private final String tableName;
     private final boolean forceCreatingSnapshot;
+    private final int threadNum;
     private final ExecutorService fileCheckExecutor;
 
     @Nullable private Map<String, String> overwritePartitionSpec = null;
@@ -128,6 +132,7 @@ public class TableCommitImpl implements InnerTableCommit {
 
         this.tableName = tableName;
         this.forceCreatingSnapshot = forceCreatingSnapshot;
+        this.threadNum = threadNum;
         this.fileCheckExecutor = FileOperationThreadPool.getExecutorService(threadNum);
     }
 
@@ -182,6 +187,16 @@ public class TableCommitImpl implements InnerTableCommit {
     }
 
     @Override
+    public TableCommitImpl dataEvolutionRangeSortCheck() {
+        commit.dataEvolutionRangeSortCheck();
+        return this;
+    }
+
+    public boolean isRangeSortConflict(RuntimeException failure) {
+        return commit.isRangeSortConflict(failure);
+    }
+
+    @Override
     public TableCommitImpl withOperation(Snapshot.Operation operation) {
         commit.withOperation(operation);
         return this;
@@ -205,17 +220,54 @@ public class TableCommitImpl implements InnerTableCommit {
         commit(COMMIT_IDENTIFIER, commitMessages);
     }
 
+    /** Publishes refreshed target data and its progress in the same snapshot. */
+    public void commitRefresh(List<CommitMessage> commitMessages, RefreshState refreshState) {
+        checkCommitted();
+        commit.setMaterializedTableRefresh(true);
+        try {
+            commitMultiple(
+                    singletonList(createManifestCommittable(COMMIT_IDENTIFIER, commitMessages)),
+                    false,
+                    refreshState);
+        } finally {
+            commit.setMaterializedTableRefresh(false);
+        }
+    }
+
     @Override
     public void truncateTable() {
         checkCommitted();
-        commit.withOperation(Snapshot.Operation.TRUNCATE);
-        commit.truncateTable(COMMIT_IDENTIFIER);
+        withTemporaryOperation(
+                Snapshot.Operation.TRUNCATE, () -> commit.truncateTable(COMMIT_IDENTIFIER));
     }
 
     @Override
     public void truncatePartitions(List<Map<String, String>> partitionSpecs) {
-        commit.withOperation(Snapshot.Operation.TRUNCATE);
-        commit.dropPartitions(partitionSpecs, COMMIT_IDENTIFIER);
+        withTemporaryOperation(
+                Snapshot.Operation.TRUNCATE,
+                () -> commit.dropPartitions(partitionSpecs, COMMIT_IDENTIFIER));
+    }
+
+    @Override
+    public void truncatePartitions(PartitionPredicate partitionFilter) {
+        checkNotNull(partitionFilter, "Partition filter cannot be null.");
+        withTemporaryOperation(
+                Snapshot.Operation.TRUNCATE,
+                () -> commit.dropPartitions(partitionFilter, COMMIT_IDENTIFIER));
+    }
+
+    /**
+     * Records {@code operation} only on snapshots produced by {@code action}. A reused committer
+     * otherwise keeps the marker and later commits, including overwrite, inherit it.
+     */
+    private void withTemporaryOperation(Snapshot.Operation operation, Runnable action) {
+        Snapshot.Operation previous = commit.operation();
+        commit.withOperation(operation);
+        try {
+            action.run();
+        } finally {
+            commit.withOperation(previous);
+        }
     }
 
     @Override
@@ -275,10 +327,17 @@ public class TableCommitImpl implements InnerTableCommit {
     }
 
     public void commitMultiple(List<ManifestCommittable> committables, boolean checkAppendFiles) {
+        commitMultiple(committables, checkAppendFiles, null);
+    }
+
+    private void commitMultiple(
+            List<ManifestCommittable> committables,
+            boolean checkAppendFiles,
+            @Nullable RefreshState refreshState) {
         if (overwritePartitionSpec == null && overwriteStaticPartitions == null) {
             int newSnapshots = 0;
             for (ManifestCommittable committable : committables) {
-                newSnapshots += commit.commit(committable, checkAppendFiles);
+                newSnapshots += commit.commit(committable, checkAppendFiles, refreshState);
             }
             if (!committables.isEmpty()) {
                 maintain(
@@ -302,9 +361,10 @@ public class TableCommitImpl implements InnerTableCommit {
             }
             int newSnapshots =
                     overwriteStaticPartitions == null
-                            ? commit.overwritePartition(overwritePartitionSpec, committable)
+                            ? commit.overwritePartition(
+                                    overwritePartitionSpec, committable, refreshState)
                             : commit.overwriteStaticPartitions(
-                                    overwriteStaticPartitions, committable);
+                                    overwriteStaticPartitions, committable, refreshState);
             maintain(
                     committable.identifier(),
                     maintainExecutor,
@@ -350,6 +410,7 @@ public class TableCommitImpl implements InnerTableCommit {
                         .map(indexFileFactory::toPath)
                         .forEach(files::add);
                 msg.compactIncrement().compactAfter().forEach(collector);
+                msg.compactIncrement().changelogFiles().forEach(collector);
                 msg.compactIncrement().newIndexFiles().stream()
                         .map(indexFileFactory::toPath)
                         .forEach(files::add);
@@ -438,7 +499,7 @@ public class TableCommitImpl implements InnerTableCommit {
 
         // expire consumer first to avoid preventing snapshot expiration
         if (doExpire && consumerExpireTime != null) {
-            consumerManager.expire(LocalDateTime.now().minus(consumerExpireTime));
+            consumerManager.expire(Instant.now().minus(consumerExpireTime).toEpochMilli());
         }
 
         // snapshot expiration usually take the most time, so put it at the end
@@ -461,7 +522,7 @@ public class TableCommitImpl implements InnerTableCommit {
 
     @Override
     public void abort(List<CommitMessage> commitMessages) {
-        commit.abort(commitMessages);
+        commit.abort(commitMessages, threadNum);
     }
 
     @VisibleForTesting

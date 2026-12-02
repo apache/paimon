@@ -860,7 +860,7 @@ class PickleTest(unittest.TestCase):
 
 
 class HdfsNativeWriteFormatTest(unittest.TestCase):
-    """The Python Vortex codec uses the shared HDFS location conversion."""
+    """The Python Vortex codec writes through the native HDFS client."""
 
     def setUp(self):
         self._fake, self._client_cls, _ = _install_fake_hdfs_native()
@@ -871,27 +871,32 @@ class HdfsNativeWriteFormatTest(unittest.TestCase):
     def tearDown(self):
         _uninstall_fake_hdfs_native()
 
-    def test_write_vortex_delegates_to_vortex_specified(self):
+    def test_write_vortex_uses_hdfs_output_stream(self):
         import pyarrow
         table = pyarrow.table({"a": [1, 2]})
         fake_vortex = types.ModuleType("vortex")
         fake_vortex.array = MagicMock(return_value="varr")
-        fake_vortex.store = types.SimpleNamespace(from_url=MagicMock())
-        fake_io = types.ModuleType("vortex._lib.io")
-        fake_io.write = MagicMock()
-        fake_lib = types.ModuleType("vortex._lib")
-        fake_lib.io = fake_io
+        fake_io = types.ModuleType("vortex.io")
+        default_options = MagicMock()
+        default_options.write_to.side_effect = lambda array, stream: stream.write(b"data")
+        fake_io.VortexWriteOptions = types.SimpleNamespace(
+            default=MagicMock(return_value=default_options), compact=MagicMock())
+        fake_vortex.io = fake_io
         fake_modules = {
             "vortex": fake_vortex,
-            "vortex._lib": fake_lib,
-            "vortex._lib.io": fake_io,
+            "vortex.io": fake_io,
         }
         from pypaimon.execution.python.write.format_file_writer import write_vortex_file
-        with patch.dict(sys.modules, fake_modules), \
-                patch("pypaimon.execution.python.write.format_file_writer.to_vortex_specified",
-                      return_value=("hdfs://ns/x.vortex", None)):
+        create = self._client_cls.return_value.create
+        hdfs_writer = create.return_value
+        hdfs_writer.write.return_value = 4
+        with patch.dict(sys.modules, fake_modules):
             write_vortex_file(self.fio, "hdfs://ns/x.vortex", table)
-        fake_io.write.assert_called_once_with("varr", "hdfs://ns/x.vortex")
+
+        self.assertEqual(create.call_args[0][0], "/x.vortex")
+        default_options.write_to.assert_called_once()
+        hdfs_writer.write.assert_called_once_with(b"data")
+        hdfs_writer.close.assert_called_once_with()
 
 
 if __name__ == "__main__":

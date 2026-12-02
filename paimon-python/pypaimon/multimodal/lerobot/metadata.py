@@ -244,6 +244,20 @@ def _prepare_metadata_tables(connection, frames_table, metadata):
     return tables
 
 
+def _metadata_write_tables(tables):
+    # Resolve each companion's own location, including on existing REST tables.
+    # OSS may resolve to Jindo, which cannot create data directories or write
+    # commit manifests through the native backend.
+    return {
+        name: table.copy({
+            "write.native.enabled": "false",
+            "commit.native.enabled": "false",
+        })
+        if str(table.table_path).startswith("oss://") else table
+        for name, table in tables.items()
+    }
+
+
 def _commit_metadata(
         connection,
         tables,
@@ -581,9 +595,8 @@ def _episode_task_indices(names, task_indices, episode_index):
         raise ValueError(
             "LeRobot Episode %d refers to an unknown task." % episode_index
         ) from error
-    if len(set(result)) != len(result):
-        raise ValueError("LeRobot Episode %d repeats a task." % episode_index)
-    return result
+    # This list is only for validation; preserve the original Episode row.
+    return list(dict.fromkeys(result))
 
 
 def _validated_episode_tables(metadata, video_fields=(), check_episode_fps=False):

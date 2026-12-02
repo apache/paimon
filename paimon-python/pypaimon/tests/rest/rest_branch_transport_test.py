@@ -76,6 +76,8 @@ def transport_server():
             output = body.encode()
             self.send_response(status)
             self.send_header('Content-Length', str(len(output)))
+            for name, value in self.server.response_headers.items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(output)
 
@@ -88,6 +90,7 @@ def transport_server():
     server.requests = []
     server.bodies = []
     server.respond = None
+    server.response_headers = {}
     server.require_v4 = False
     server.temporary_status = server.branch_requests = 0
     server.expected_token = DLFToken('test-key', 'test-secret', 'test-sts', None)

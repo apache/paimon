@@ -20,6 +20,7 @@ package org.apache.paimon.operation;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.KeyValue;
+import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.TestAppendFileStore;
 import org.apache.paimon.TestFileStore;
@@ -27,6 +28,7 @@ import org.apache.paimon.TestKeyValueGenerator;
 import org.apache.paimon.catalog.RenamingSnapshotCommit;
 import org.apache.paimon.catalog.SnapshotCommit;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.deletionvectors.BucketedDvMaintainer;
 import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.fs.Path;
@@ -41,22 +43,20 @@ import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.manifest.IndexManifestFile;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFile;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ManifestList;
-import org.apache.paimon.mergetree.compact.DeduplicateMergeFunction;
 import org.apache.paimon.operation.commit.CommitChanges;
 import org.apache.paimon.operation.commit.ConflictDetection;
 import org.apache.paimon.operation.commit.ManifestEntryChanges;
 import org.apache.paimon.operation.commit.RetryCommitResult;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.FileSystemSchemaManager;
-import org.apache.paimon.schema.Schema;
-import org.apache.paimon.schema.SchemaUtils;
-import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.ColStats;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.stats.StatsFileHandler;
@@ -74,18 +74,13 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
-import org.apache.paimon.utils.FailingFileIO;
-import org.apache.paimon.utils.JsonSerdeUtil;
+import org.apache.paimon.utils.FileOperationThreadPool;
 import org.apache.paimon.utils.Pair;
+import org.apache.paimon.utils.SlowFileIO;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.TraceableFileIO;
 
-import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.node.ObjectNode;
-
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -95,6 +90,8 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -107,11 +104,14 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -120,6 +120,7 @@ import static org.apache.paimon.partition.PartitionPredicate.createPartitionPred
 import static org.apache.paimon.stats.SimpleStats.EMPTY_STATS;
 import static org.apache.paimon.table.BucketMode.POSTPONE_BUCKET;
 import static org.apache.paimon.testutils.assertj.PaimonAssertions.anyCauseMatches;
+import static org.apache.paimon.utils.CommonTestUtils.waitUtil;
 import static org.apache.paimon.utils.HintFileUtils.LATEST;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -135,28 +136,9 @@ import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
 /** Tests for {@link FileStoreCommitImpl}. */
-public class FileStoreCommitTest {
+public class FileStoreCommitTest extends FileStoreCommitTestBase {
 
     private static final Logger LOG = LoggerFactory.getLogger(FileStoreCommitTest.class);
-
-    private TestKeyValueGenerator gen;
-    private String failingName;
-    @TempDir java.nio.file.Path tempDir;
-
-    @BeforeEach
-    public void beforeEach() {
-        gen = new TestKeyValueGenerator();
-        // for failure tests
-        failingName = UUID.randomUUID().toString();
-        FailingFileIO.reset(failingName, 100, 100);
-    }
-
-    @AfterEach
-    public void afterEach() {
-        Predicate<Path> pathPredicate = path -> path.toString().contains(tempDir.toString());
-        assertThat(FailingFileIO.openInputStreams(pathPredicate)).isEmpty();
-        assertThat(FailingFileIO.openOutputStreams(pathPredicate)).isEmpty();
-    }
 
     @ParameterizedTest
     @CsvSource({
@@ -880,6 +862,47 @@ public class FileStoreCommitTest {
     }
 
     @Test
+    public void testDropPartitionsByPredicate() throws Exception {
+        Map<BinaryRow, List<KeyValue>> data =
+                generateData(ThreadLocalRandom.current().nextInt(50, 1000));
+        TestFileStore store = createStore(false);
+        store.commitData(
+                data.values().stream().flatMap(Collection::stream).collect(Collectors.toList()),
+                gen::getPartition,
+                kv -> 0);
+
+        // A predicate on dt alone also drops an hr partition the first commit did not write.
+        BinaryString dropped = data.keySet().iterator().next().getString(0);
+        PartitionPredicate partitionFilter =
+                PartitionPredicate.fromPredicate(
+                        TestKeyValueGenerator.DEFAULT_PART_TYPE,
+                        new PredicateBuilder(TestKeyValueGenerator.DEFAULT_PART_TYPE)
+                                .equal(0, dropped));
+        store.commitData(
+                Collections.singletonList(
+                        gen.nextPartitionedData(RowKind.INSERT, dropped.toString(), 10)),
+                gen::getPartition,
+                kv -> 0);
+        try (FileStoreCommitImpl commit = store.newCommit()) {
+            commit.dropPartitions(partitionFilter, Long.MAX_VALUE);
+        }
+
+        Snapshot snapshot = store.snapshotManager().latestSnapshot();
+        assertThat(snapshot.commitKind()).isEqualTo(Snapshot.CommitKind.OVERWRITE);
+        List<KeyValue> expectedKvs = new ArrayList<>();
+        data.forEach(
+                (partition, kvs) -> {
+                    if (!partition.getString(0).equals(dropped)) {
+                        expectedKvs.addAll(kvs);
+                    }
+                });
+        gen.sort(expectedKvs);
+        List<KeyValue> actualKvs = store.readKvsFromSnapshot(snapshot.id());
+        gen.sort(actualKvs);
+        assertThat(store.toKvMap(actualKvs)).isEqualTo(store.toKvMap(expectedKvs));
+    }
+
+    @Test
     public void testDropEmptyPartition() throws Exception {
         TestFileStore store = createStore(false);
         assertThatThrownBy(() -> store.dropPartitions(Collections.emptyList()))
@@ -998,15 +1021,18 @@ public class FileStoreCommitTest {
     public void testMaterializedCompactionOnlyRefreshesGlobalIndexInSameBucket() throws Exception {
         TestFileStore store = createStore(false, 2);
         BinaryRow partition = gen.getPartition(gen.next());
-        IndexManifestEntry materializedBucketDelete =
-                globalIndexDeleteEntry(partition, 0, "materialized-bucket-index");
-        IndexManifestEntry otherBucketDelete =
-                globalIndexDeleteEntry(partition, 1, "other-bucket-index");
+        IndexManifestEntry materializedBucketIndex =
+                globalIndexEntry(partition, 0, "materialized-bucket-index");
+        IndexManifestEntry otherBucketIndex = globalIndexEntry(partition, 1, "other-bucket-index");
+        IndexManifestFile manifestFile = store.indexManifestFileFactory().create();
+        String manifest =
+                manifestFile.writeWithoutRolling(
+                        Arrays.asList(materializedBucketIndex, otherBucketIndex));
+        Snapshot snapshot = mock(Snapshot.class);
+        when(snapshot.indexManifest()).thenReturn(manifest);
         CommitChanges changes =
                 new CommitChanges(
-                        Collections.emptyList(),
-                        Collections.emptyList(),
-                        Arrays.asList(materializedBucketDelete, otherBucketDelete));
+                        Collections.emptyList(), Collections.emptyList(), Collections.emptyList());
 
         try (FileStoreCommitImpl commit = store.newCommit()) {
             CommitChanges refreshed =
@@ -1014,18 +1040,23 @@ public class FileStoreCommitTest {
                                     changes,
                                     Snapshot.CommitKind.COMPACT,
                                     Collections.singleton(Pair.of(partition, 0)))
-                            .provide(null);
+                            .provide(snapshot);
 
-            assertThat(refreshed.indexFiles).containsExactly(otherBucketDelete);
+            assertThat(refreshed.indexFiles)
+                    .containsExactly(materializedBucketIndex.toDeleteEntry());
+            String refreshedManifest =
+                    manifestFile.writeIndexFiles(
+                            manifest, refreshed.indexFiles, store.bucketMode());
+            assertThat(manifestFile.read(refreshedManifest)).containsExactly(otherBucketIndex);
         }
     }
 
-    private static IndexManifestEntry globalIndexDeleteEntry(
+    private static IndexManifestEntry globalIndexEntry(
             BinaryRow partition, int bucket, String fileName) {
         IndexFileMeta file =
                 new IndexFileMeta(
                         "btree", fileName, 1, 1, new GlobalIndexMeta(0, 0, 0, null, null), null);
-        return new IndexManifestEntry(FileKind.DELETE, partition, bucket, file);
+        return new IndexManifestEntry(FileKind.ADD, partition, bucket, file);
     }
 
     @Test
@@ -1105,6 +1136,12 @@ public class FileStoreCommitTest {
         CommitMessageImpl commitMessage0 =
                 store.writeDataFiles(partition, 0, Arrays.asList("f1", "f2"));
         store.commit(commitMessage0);
+        RefreshState refreshState = new RefreshState(Collections.singletonMap("events@main", 7L));
+        try (FileStoreCommitImpl commit = store.newCommit("refresh", null)) {
+            ManifestCommittable refresh = new ManifestCommittable(1);
+            commit.commit(refresh, false, refreshState);
+        }
+        assertThat(store.snapshotManager().latestSnapshot().refreshState()).isEqualTo(refreshState);
 
         // commit 1
         CommitMessageImpl commitMessage1 =
@@ -1116,6 +1153,7 @@ public class FileStoreCommitTest {
         store.commit(commitMessage1, commitMessage2);
 
         // assert 1
+        assertThat(store.snapshotManager().latestSnapshot().refreshState()).isNull();
         assertThat(store.scanDVIndexFiles(partition, 0).size()).isEqualTo(2);
         BucketedDvMaintainer maintainer = store.createOrRestoreDVMaintainer(partition, 0);
         Map<String, DeletionVector> dvs = maintainer.deletionVectors();
@@ -1179,7 +1217,9 @@ public class FileStoreCommitTest {
                                 Collections.singletonList(compactDeleted)));
 
         try (FileStoreCommitImpl commit = store.newCommit()) {
-            commit.abort(Collections.singletonList(commitMessage));
+            commit.abort(
+                    Collections.singletonList(commitMessage),
+                    store.options().fileOperationThreadNum());
         }
 
         assertThat(store.fileIO().exists(dataNewPath)).isFalse();
@@ -1215,7 +1255,9 @@ public class FileStoreCommitTest {
                                 Collections.emptyList()));
 
         try (FileStoreCommitImpl commit = store.newCommit()) {
-            commit.abort(Collections.singletonList(commitMessage));
+            commit.abort(
+                    Collections.singletonList(commitMessage),
+                    store.options().fileOperationThreadNum());
         }
 
         for (Path path : dataNew.collectFiles(pathFactory)) {
@@ -1261,8 +1303,12 @@ public class FileStoreCommitTest {
                                 Collections.emptyList()));
 
         try (FileStoreCommitImpl commit = store.newCommit()) {
-            commit.abort(Collections.singletonList(commitMessage));
-            commit.abort(Collections.singletonList(commitMessage));
+            commit.abort(
+                    Collections.singletonList(commitMessage),
+                    store.options().fileOperationThreadNum());
+            commit.abort(
+                    Collections.singletonList(commitMessage),
+                    store.options().fileOperationThreadNum());
         }
 
         for (Path path : reused.collectFiles(pathFactory)) {
@@ -1315,8 +1361,8 @@ public class FileStoreCommitTest {
             }
             assertThat(store.snapshotManager().latestSnapshotId()).isNull();
 
-            commit.abort(messages);
-            commit.abort(messages);
+            commit.abort(messages, store.options().fileOperationThreadNum());
+            commit.abort(messages, store.options().fileOperationThreadNum());
 
             for (Path path : pendingPaths) {
                 assertThat(store.fileIO().exists(path)).as("aborted file %s", path).isFalse();
@@ -1324,6 +1370,411 @@ public class FileStoreCommitTest {
             assertThat(store.snapshotManager().latestSnapshotId()).isNull();
         } finally {
             write.close();
+        }
+    }
+
+    @Test
+    public void testAbortDeletesFilesConcurrently() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.FILE_OPERATION_THREAD_NUM.key(), "4");
+        TestAppendFileStore store =
+                TestAppendFileStore.createAppendStore(tempDir, options, SlowFileIO.SCHEME);
+        BinaryRow partition = gen.getPartition(gen.next());
+        DataFilePathFactory pathFactory =
+                store.pathFactory().createDataFilePathFactory(partition, 0);
+        List<DataFileMeta> newFiles = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            newFiles.add(createDataFileWithExtraFile(store, pathFactory.newPath(), false));
+        }
+        DataFileMeta reused = createDataFileWithExtraFile(store, pathFactory.newPath(), false);
+        DataFileMeta compactNew = createDataFileWithExtraFile(store, pathFactory.newPath(), false);
+        CommitMessage commitMessage =
+                new CommitMessageImpl(
+                        partition,
+                        0,
+                        store.options().bucket(),
+                        new DataIncrement(
+                                newFiles, Collections.emptyList(), Collections.emptyList()),
+                        new CompactIncrement(
+                                Collections.singletonList(reused),
+                                Arrays.asList(reused.upgrade(1), compactNew),
+                                Collections.emptyList()));
+
+        // start every pool thread now, so no delete runs on a thread created by the caller below
+        // that inherited its context class loader; size the shared pool for 4 first, as a pool
+        // with fewer threads is replaced by a new one on the abort below
+        FileOperationThreadPool.getExecutorService(4);
+        List<ClassLoader> poolLoaders = poolThreadContextClassLoaders();
+        Thread caller = Thread.currentThread();
+        ClassLoader original = caller.getContextClassLoader();
+        try (URLClassLoader callerLoader = new URLClassLoader(new URL[0], original)) {
+            SlowFileIO.reset();
+            SlowFileIO.setDelayMillis(50);
+            caller.setContextClassLoader(callerLoader);
+            try (FileStoreCommitImpl commit = store.newCommit()) {
+                commit.abort(
+                        Collections.singletonList(commitMessage),
+                        store.options().fileOperationThreadNum());
+            } finally {
+                caller.setContextClassLoader(original);
+            }
+            // issue 11111: abort deleted one file at a time, so at most one delete was in flight;
+            // the deletes now overlap and stay within file-operation.thread-num
+            assertThat(SlowFileIO.maxActiveOperations()).isBetween(2, 4);
+            // the sequential abort deleted with the caller's context class loader, the pool
+            // threads use it only while deleting
+            assertThat(SlowFileIO.deleteContextClassLoaders())
+                    .isNotEmpty()
+                    .allMatch(loader -> loader == callerLoader);
+            assertThat(poolThreadContextClassLoaders())
+                    .containsExactlyInAnyOrderElementsOf(poolLoaders);
+        } finally {
+            SlowFileIO.reset();
+        }
+
+        newFiles.add(compactNew);
+        for (DataFileMeta file : newFiles) {
+            for (Path path : file.collectFiles(pathFactory)) {
+                assertThat(store.fileIO().exists(path)).as("aborted file %s", path).isFalse();
+            }
+        }
+        // PR 10582: a file reused by compaction is not owned by the aborted write
+        for (Path path : reused.collectFiles(pathFactory)) {
+            assertThat(store.fileIO().exists(path)).as("reused file %s", path).isTrue();
+        }
+    }
+
+    @Test
+    public void testAbortContinuesWhenOneDeleteFails() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.FILE_OPERATION_THREAD_NUM.key(), "4");
+        TestAppendFileStore store = TestAppendFileStore.createAppendStore(tempDir, options);
+        BinaryRow partition = gen.getPartition(gen.next());
+        DataFilePathFactory pathFactory =
+                store.pathFactory().createDataFilePathFactory(partition, 0);
+        List<DataFileMeta> newFiles = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            newFiles.add(createDataFileWithExtraFile(store, pathFactory.newPath(), false));
+        }
+        // A non-empty directory cannot be deleted non-recursively, so this delete fails for real.
+        DataFileMeta first = newFiles.get(0);
+        Path undeletable = new Path(pathFactory.newPath().getParent(), "undeletable-extra");
+        store.fileIO().newOutputStream(new Path(undeletable, "child"), false).close();
+        List<String> extraFiles = new ArrayList<>(first.extraFiles());
+        extraFiles.add(undeletable.getName());
+        newFiles.set(0, first.copy(extraFiles));
+        CommitMessage commitMessage =
+                new CommitMessageImpl(
+                        partition,
+                        0,
+                        store.options().bucket(),
+                        new DataIncrement(
+                                newFiles, Collections.emptyList(), Collections.emptyList()),
+                        new CompactIncrement(
+                                Collections.emptyList(),
+                                Collections.emptyList(),
+                                Collections.emptyList()));
+
+        // issue 11111: a failed delete is logged and neither throws nor skips the other files
+        try (FileStoreCommitImpl commit = store.newCommit()) {
+            commit.abort(
+                    Collections.singletonList(commitMessage),
+                    store.options().fileOperationThreadNum());
+        }
+
+        assertThat(store.fileIO().exists(undeletable)).isTrue();
+        for (DataFileMeta file : newFiles) {
+            for (Path path : file.collectFiles(pathFactory)) {
+                if (!path.equals(undeletable)) {
+                    assertThat(store.fileIO().exists(path)).as("aborted file %s", path).isFalse();
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testAbortDeletesAllFilesWhenCallerIsInterrupted() throws Exception {
+        // thread-num 1 is below the shared pool size, so deletes go through the bounded executor
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.FILE_OPERATION_THREAD_NUM.key(), "1");
+        TestAppendFileStore store = TestAppendFileStore.createAppendStore(tempDir, options);
+        BinaryRow partition = gen.getPartition(gen.next());
+        DataFilePathFactory pathFactory =
+                store.pathFactory().createDataFilePathFactory(partition, 0);
+        List<DataFileMeta> newFiles = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            newFiles.add(createDataFileWithExtraFile(store, pathFactory.newPath(), false));
+        }
+        CommitMessage commitMessage = newFilesCommitMessage(store, partition, newFiles);
+
+        boolean interruptedAfterAbort;
+        try (FileStoreCommitImpl commit = store.newCommit()) {
+            Thread.currentThread().interrupt();
+            try {
+                commit.abort(
+                        Collections.singletonList(commitMessage),
+                        store.options().fileOperationThreadNum());
+            } finally {
+                interruptedAfterAbort = Thread.interrupted();
+            }
+        }
+
+        // issue 11111: the sequential abort deleted every file under an interrupt, and the
+        // caller's interrupt flag must survive the cleanup
+        assertThat(interruptedAfterAbort).isTrue();
+        assertAllDeleted(store, pathFactory, newFiles);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testAbortWaitsForAllDeletesWhenInterruptedWhileWaiting(boolean failDeletes)
+            throws Exception {
+        // 2 data files with one extra file each, all 4 deletes can run at once
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.FILE_OPERATION_THREAD_NUM.key(), "4");
+        TestAppendFileStore store =
+                TestAppendFileStore.createAppendStore(tempDir, options, SlowFileIO.SCHEME);
+        BinaryRow partition = gen.getPartition(gen.next());
+        DataFilePathFactory pathFactory =
+                store.pathFactory().createDataFilePathFactory(partition, 0);
+        List<DataFileMeta> newFiles = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            newFiles.add(createDataFileWithExtraFile(store, pathFactory.newPath(), false));
+        }
+        CommitMessage commitMessage =
+                newFilesCommitMessage(store, partition, new ArrayList<>(newFiles));
+        List<DataFileMeta> failing = new ArrayList<>();
+        if (failDeletes) {
+            failing.add(newFiles.remove(0));
+            failing.add(newFiles.remove(0));
+        }
+
+        Thread caller = Thread.currentThread();
+        Throwable abortFailure = null;
+        boolean interruptedAfterAbort;
+        AtomicBoolean allDeletesStarted = new AtomicBoolean();
+        try (FileStoreCommitImpl commit = store.newCommit()) {
+            SlowFileIO.reset();
+            SlowFileIO.setDelayMillis(50);
+            SlowFileIO.failDeletesUnchecked(
+                    failing.stream().map(DataFileMeta::fileName).toArray(String[]::new));
+            // every delete has started, so all were submitted and abort is waiting for them
+            Thread interrupter =
+                    new Thread(
+                            () -> {
+                                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                                while (SlowFileIO.delayedOperations() < 4) {
+                                    if (System.nanoTime() > deadline) {
+                                        return;
+                                    }
+                                    Thread.yield();
+                                }
+                                allDeletesStarted.set(true);
+                                caller.interrupt();
+                            });
+            interrupter.start();
+            try {
+                commit.abort(
+                        Collections.singletonList(commitMessage),
+                        store.options().fileOperationThreadNum());
+            } catch (Throwable t) {
+                abortFailure = t;
+            } finally {
+                interruptedAfterAbort = Thread.interrupted();
+                interrupter.join(TimeUnit.SECONDS.toMillis(20));
+                // drops an interrupt that arrives only after a broken abort returned early
+                Thread.interrupted();
+            }
+            assertThat(interrupter.isAlive()).as("interrupter finished").isFalse();
+        } finally {
+            SlowFileIO.reset();
+        }
+        assertThat(allDeletesStarted).as("all deletes started within 10 seconds").isTrue();
+
+        // issue 11111: the sequential abort was not cut short by an interrupt, so every delete is
+        // still attempted and awaited, and the caller's interrupt flag survives the cleanup
+        assertThat(interruptedAfterAbort).isTrue();
+        assertAllDeleted(store, pathFactory, newFiles);
+        if (failDeletes) {
+            // only IOException is swallowed by deleteQuietly; unchecked failures keep their type,
+            // the first in input order is thrown and the later one is suppressed into it
+            assertThat(abortFailure)
+                    .isExactlyInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining(failing.get(0).fileName());
+            assertThat(abortFailure.getSuppressed())
+                    .singleElement()
+                    .isInstanceOf(IllegalStateException.class)
+                    .extracting(Throwable::getMessage)
+                    .asString()
+                    .contains(failing.get(1).fileName());
+            for (DataFileMeta file : failing) {
+                assertThat(store.fileIO().exists(pathFactory.toPath(file))).isTrue();
+                for (String extraFile : file.extraFiles()) {
+                    assertThat(store.fileIO().exists(pathFactory.toAlignedPath(extraFile, file)))
+                            .as("extra file %s", extraFile)
+                            .isFalse();
+                }
+            }
+        } else {
+            assertThat(abortFailure).isNull();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testAbortKeepsDeleteBoundWhenInterruptedWhileSubmitting(boolean interrupt)
+            throws Exception {
+        // file-operation.thread-num is "the maximum number of concurrent file operations"; 1 is
+        // below the shared pool size, so the 4 deletes (2 data files with one extra file each)
+        // must run one at a time
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.FILE_OPERATION_THREAD_NUM.key(), "1");
+        TestAppendFileStore store =
+                TestAppendFileStore.createAppendStore(tempDir, options, SlowFileIO.SCHEME);
+        BinaryRow partition = gen.getPartition(gen.next());
+        DataFilePathFactory pathFactory =
+                store.pathFactory().createDataFilePathFactory(partition, 0);
+        List<DataFileMeta> newFiles = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            newFiles.add(createDataFileWithExtraFile(store, pathFactory.newPath(), false));
+        }
+        CommitMessage commitMessage = newFilesCommitMessage(store, partition, newFiles);
+
+        // Start every thread of the shared pool and keep all but two busy: one runs the first
+        // delete, and the other is the only idle thread, so it runs queued tasks in order.
+        FileOperationThreadPool.getExecutorService(4);
+        ThreadPoolExecutor pool =
+                (ThreadPoolExecutor) FileOperationThreadPool.getExecutorService(0);
+        int poolSize = pool.getMaximumPoolSize();
+        CountDownLatch allRunning = new CountDownLatch(poolSize);
+        CountDownLatch freeTwo = new CountDownLatch(1);
+        CountDownLatch freeRest = new CountDownLatch(1);
+        List<Future<?>> blockers = new ArrayList<>();
+        SlowFileIO.reset();
+        CountDownLatch firstDelete = SlowFileIO.holdNextDelete();
+        Thread caller = null;
+        try {
+            for (int i = 0; i < poolSize; i++) {
+                CountDownLatch free = i < 2 ? freeTwo : freeRest;
+                blockers.add(
+                        pool.submit(
+                                () -> {
+                                    allRunning.countDown();
+                                    return free.await(30, TimeUnit.SECONDS);
+                                }));
+            }
+            assertThat(allRunning.await(10, TimeUnit.SECONDS)).isTrue();
+            freeTwo.countDown();
+            blockers.get(0).get(10, TimeUnit.SECONDS);
+            blockers.get(1).get(10, TimeUnit.SECONDS);
+
+            AtomicReference<Throwable> abortFailure = new AtomicReference<>();
+            AtomicBoolean interruptedAfterAbort = new AtomicBoolean();
+            FileStoreCommitImpl commit = store.newCommit();
+            caller =
+                    new Thread(
+                            () -> {
+                                try {
+                                    commit.abort(
+                                            Collections.singletonList(commitMessage),
+                                            store.options().fileOperationThreadNum());
+                                } catch (Throwable t) {
+                                    abortFailure.set(t);
+                                } finally {
+                                    interruptedAfterAbort.set(Thread.interrupted());
+                                    commit.close();
+                                }
+                            });
+            caller.start();
+            Thread abortCaller = caller;
+            // the first delete holds the only permit, so the caller waits to submit the next one
+            waitUtil(
+                    () ->
+                            SlowFileIO.activeDeletes() == 1
+                                    && abortCaller.getState() == Thread.State.WAITING,
+                    Duration.ofSeconds(10),
+                    Duration.ofMillis(1));
+            // Interrupt twice. If abort stopped waiting for its own permit on the first interrupt,
+            // it would go on to wait in the bounded executor, which keeps the bound on that
+            // interrupt and only runs a task without a permit on the next one.
+            if (interrupt) {
+                for (int i = 0; i < 2; i++) {
+                    abortCaller.interrupt();
+                    // the caller clears the flag when it handles the interrupt, then waits again
+                    waitUtil(
+                            () ->
+                                    !abortCaller.isInterrupted()
+                                            && abortCaller.getState() == Thread.State.WAITING,
+                            Duration.ofSeconds(10),
+                            Duration.ofMillis(1));
+                }
+            }
+            // the idle thread runs queued tasks in order, so after this probe any delete
+            // submitted while the first one is held has run
+            pool.submit(() -> {}).get(10, TimeUnit.SECONDS);
+            firstDelete.countDown();
+            caller.join(TimeUnit.SECONDS.toMillis(20));
+            assertThat(caller.isAlive()).as("abort finished").isFalse();
+
+            // issue 11111: an interrupt must not let a delete run without a permit, the bound
+            // holds, every file is deleted and the caller's interrupt flag survives the cleanup
+            assertThat(SlowFileIO.maxActiveDeletes()).isEqualTo(1);
+            assertThat(abortFailure.get()).isNull();
+            assertThat(interruptedAfterAbort.get()).isEqualTo(interrupt);
+            assertAllDeleted(store, pathFactory, newFiles);
+        } finally {
+            firstDelete.countDown();
+            freeTwo.countDown();
+            freeRest.countDown();
+            if (caller != null) {
+                caller.interrupt();
+                caller.join(TimeUnit.SECONDS.toMillis(20));
+            }
+            SlowFileIO.reset();
+        }
+    }
+
+    private static CommitMessage newFilesCommitMessage(
+            TestAppendFileStore store, BinaryRow partition, List<DataFileMeta> newFiles) {
+        return new CommitMessageImpl(
+                partition,
+                0,
+                store.options().bucket(),
+                new DataIncrement(newFiles, Collections.emptyList(), Collections.emptyList()),
+                new CompactIncrement(
+                        Collections.emptyList(), Collections.emptyList(), Collections.emptyList()));
+    }
+
+    /** Occupies every thread of the shared file operation pool and returns their loaders. */
+    private static List<ClassLoader> poolThreadContextClassLoaders() throws Exception {
+        ThreadPoolExecutor pool =
+                (ThreadPoolExecutor) FileOperationThreadPool.getExecutorService(0);
+        int poolSize = pool.getMaximumPoolSize();
+        CountDownLatch allRunning = new CountDownLatch(poolSize);
+        List<Future<ClassLoader>> loaders = new ArrayList<>();
+        for (int i = 0; i < poolSize; i++) {
+            loaders.add(
+                    pool.submit(
+                            () -> {
+                                allRunning.countDown();
+                                assertThat(allRunning.await(10, TimeUnit.SECONDS)).isTrue();
+                                return Thread.currentThread().getContextClassLoader();
+                            }));
+        }
+        List<ClassLoader> result = new ArrayList<>();
+        for (Future<ClassLoader> loader : loaders) {
+            result.add(loader.get(20, TimeUnit.SECONDS));
+        }
+        return result;
+    }
+
+    private static void assertAllDeleted(
+            TestAppendFileStore store, DataFilePathFactory pathFactory, List<DataFileMeta> files)
+            throws IOException {
+        for (DataFileMeta file : files) {
+            for (Path path : file.collectFiles(pathFactory)) {
+                assertThat(store.fileIO().exists(path)).as("aborted file %s", path).isFalse();
+            }
         }
     }
 
@@ -1497,121 +1948,15 @@ public class FileStoreCommitTest {
                 .isEqualTo(store.toKvMap(Collections.singletonList(original)));
     }
 
-    @ParameterizedTest
-    @CsvSource({
-        "false,false,default",
-        "false,true,default",
-        "true,false,default",
-        "true,true,default",
-        "false,false,true",
-        "false,true,true",
-        "true,false,true",
-        "true,true,true",
-        "false,false,false",
-        "false,true,false",
-        "true,false,false",
-        "true,true,false"
-    })
-    public void testCommitManifestMerge(
-            boolean sortEnabled, boolean writeOnly, String skipOnWriteOnly) throws Exception {
-        Map<String, String> options = new HashMap<>();
-        options.put(CoreOptions.MANIFEST_MERGE_MIN_COUNT.key(), "2");
-        options.put(CoreOptions.MANIFEST_SORT_ENABLED.key(), String.valueOf(sortEnabled));
-        options.put(CoreOptions.WRITE_ONLY.key(), String.valueOf(writeOnly));
-        if (!"default".equals(skipOnWriteOnly)) {
-            options.put(CoreOptions.MANIFEST_MERGE_SKIP_ON_WRITE_ONLY.key(), skipOnWriteOnly);
-        }
-        TestFileStore store = createStore(false, options);
-        // Override the randomized manifest size in TestFileStore to keep both files under budget.
-        store.options().toConfiguration().set(CoreOptions.MANIFEST_TARGET_FILE_SIZE.key(), "8 mb");
-        List<KeyValue> expected = new ArrayList<>();
-        List<ManifestFileMeta> previousManifests = Collections.emptyList();
-        for (int i = 0; i < 3; i++) {
-            KeyValue kv = gen.nextInsert("20211110", 8, (long) i, null, "value-" + i);
-            expected.add(kv);
-            Snapshot snapshot =
-                    store.commitData(Collections.singletonList(kv), gen::getPartition, value -> 0)
-                            .get(0);
-            if (i == 1) {
-                previousManifests =
-                        store.manifestListFactory().create().readDataManifests(snapshot);
-            }
-        }
-
-        Snapshot latest = store.snapshotManager().latestSnapshot();
-        List<ManifestFileMeta> baseManifests =
-                store.manifestListFactory()
-                        .create()
-                        .read(latest.baseManifestList(), latest.baseManifestListSize());
-        if (writeOnly && "true".equals(skipOnWriteOnly)) {
-            assertThat(baseManifests).hasSize(2).containsExactlyElementsOf(previousManifests);
-        } else {
-            assertThat(baseManifests).hasSize(1);
-            assertThat(baseManifests.get(0).numAddedFiles()).isEqualTo(2);
-        }
-        assertThat(store.toKvMap(store.readKvsFromSnapshot(latest.id())))
-                .isEqualTo(store.toKvMap(expected));
-    }
-
-    @ParameterizedTest
-    @CsvSource({"true,false", "false,false", "true,true", "false,true"})
-    public void testManifestCompact(boolean skipOnWriteOnly, boolean writeOnly) throws Exception {
-        Map<String, String> options = new HashMap<>();
-        options.put(
-                CoreOptions.MANIFEST_MERGE_SKIP_ON_WRITE_ONLY.key(),
-                String.valueOf(skipOnWriteOnly));
-        options.put(CoreOptions.WRITE_ONLY.key(), String.valueOf(writeOnly));
-        TestFileStore store = createStore(false, options);
-
-        List<KeyValue> keyValues = generateDataList(1);
-        BinaryRow partition = gen.getPartition(keyValues.get(0));
-        // commit 1
-        Snapshot snapshot1 = store.commitData(keyValues, s -> partition, kv -> 0).get(0);
-        // commit 2
-        Snapshot snapshot2 =
-                store.overwriteData(keyValues, s -> partition, kv -> 0, Collections.emptyMap())
-                        .get(0);
-        // commit 3
-        Snapshot snapshot3 =
-                store.overwriteData(keyValues, s -> partition, kv -> 0, Collections.emptyMap())
-                        .get(0);
-
-        long deleteNum =
-                store.manifestListFactory().create().readDataManifests(snapshot3).stream()
-                        .mapToLong(ManifestFileMeta::numDeletedFiles)
-                        .sum();
-        assertThat(deleteNum).isGreaterThan(0);
-        store.newCommit().compactManifest();
-        Snapshot latest = store.snapshotManager().latestSnapshot();
-        assertThat(
-                        store.manifestListFactory().create().readDataManifests(latest).stream()
-                                .mapToLong(ManifestFileMeta::numDeletedFiles)
-                                .sum())
-                .isEqualTo(0);
-    }
-
-    @Test
-    public void testManifestSortCompactManifestUsesFullCompactionThresholds() {
-        Options options = new Options();
-        options.set(CoreOptions.MANIFEST_SORT_ENABLED, true);
-        options.set(CoreOptions.MANIFEST_MERGE_MIN_COUNT, 100);
-        options.set(CoreOptions.MANIFEST_FULL_COMPACTION_FILE_SIZE.key(), Long.MAX_VALUE + "B");
-
-        CoreOptions compactOptions =
-                FileStoreCommitImpl.manifestCompactionOptions(new CoreOptions(options));
-
-        assertThat(compactOptions.manifestMergeMinCount()).isEqualTo(1);
-        assertThat(compactOptions.manifestFullCompactionThresholdSize().getBytes()).isEqualTo(1);
-    }
-
     @Test
     public void testRtasAppendAfterTruncateResetsInheritedIndexAndStats() throws Exception {
         TestFileStore store = createStore(false, 1, CoreOptions.ChangelogProducer.NONE);
         BinaryRow partition = gen.getPartition(gen.next());
 
         store.commitData(generateDataList(1), s -> partition, kv -> 0);
+        RefreshState refreshState = new RefreshState(Collections.singletonMap("events@main", 7L));
         try (FileStoreCommitImpl commit = store.newCommit()) {
-            commit.commit(indexCommittable(partition, "stale-index", 0, 0), false);
+            commit.commit(indexCommittable(partition, "stale-index", 0, 0), false, refreshState);
         }
 
         Snapshot latestSnapshot = checkNotNull(store.snapshotManager().latestSnapshot());
@@ -1623,11 +1968,14 @@ public class FileStoreCommitTest {
         try (FileStoreCommitImpl commit = store.newCommit()) {
             commit.commitStatistics(fakeStats, Long.MAX_VALUE);
         }
+        assertThat(checkNotNull(store.snapshotManager().latestSnapshot()).refreshState())
+                .isEqualTo(refreshState);
 
         try (FileStoreCommitImpl truncateCommit = store.newCommit()) {
             truncateCommit.withOperation(Snapshot.Operation.TRUNCATE);
             truncateCommit.truncateTable(1L);
         }
+        assertThat(checkNotNull(store.snapshotManager().latestSnapshot()).refreshState()).isNull();
 
         List<KeyValue> replacement = generateDataList(1);
         store.commitDataImpl(
@@ -1647,94 +1995,6 @@ public class FileStoreCommitTest {
         assertThat(rtasSnapshot.operation()).isEqualTo(Snapshot.Operation.REPLACE_TABLE_AS_SELECT);
         assertThat(rtasSnapshot.indexManifest()).isNull();
         assertThat(rtasSnapshot.statistics()).isNull();
-    }
-
-    @Test
-    public void testDropStatsForOverwrite() throws Exception {
-        TestFileStore store = createStore(false);
-        store.options().toConfiguration().set(CoreOptions.MANIFEST_DELETE_FILE_DROP_STATS, true);
-
-        List<KeyValue> keyValues = generateDataList(1);
-        BinaryRow partition = gen.getPartition(keyValues.get(0));
-        // commit 1
-        Snapshot snapshot1 = store.commitData(keyValues, s -> partition, kv -> 0).get(0);
-        // overwrite commit 2
-        Snapshot snapshot2 =
-                store.overwriteData(keyValues, s -> partition, kv -> 0, Collections.emptyMap())
-                        .get(0);
-        ManifestFile manifestFile = store.manifestFileFactory().create();
-        List<ManifestEntry> entries =
-                store.manifestListFactory().create().readDataManifests(snapshot2).stream()
-                        .flatMap(meta -> manifestFile.read(meta.fileName()).stream())
-                        .collect(Collectors.toList());
-        for (ManifestEntry manifestEntry : entries) {
-            if (manifestEntry.kind() == FileKind.DELETE) {
-                assertThat(manifestEntry.file().valueStats()).isEqualTo(EMPTY_STATS);
-            }
-        }
-    }
-
-    @Test
-    public void testManifestCompactFull() throws Exception {
-        // Disable full compaction by options.
-        TestFileStore store =
-                createStore(
-                        false,
-                        Collections.singletonMap(
-                                CoreOptions.MANIFEST_FULL_COMPACTION_FILE_SIZE.key(),
-                                String.valueOf(Long.MAX_VALUE)));
-
-        List<KeyValue> keyValues = generateDataList(1);
-        BinaryRow partition = gen.getPartition(keyValues.get(0));
-        // commit 1
-        Snapshot snapshot = store.commitData(keyValues, s -> partition, kv -> 0).get(0);
-
-        for (int i = 0; i < 100; i++) {
-            snapshot =
-                    store.overwriteData(keyValues, s -> partition, kv -> 0, Collections.emptyMap())
-                            .get(0);
-        }
-
-        long deleteNum =
-                store.manifestListFactory().create().readDataManifests(snapshot).stream()
-                        .mapToLong(ManifestFileMeta::numDeletedFiles)
-                        .sum();
-        assertThat(deleteNum).isGreaterThan(0);
-        store.newCommit().compactManifest();
-        Snapshot latest = store.snapshotManager().latestSnapshot();
-        assertThat(
-                        store.manifestListFactory().create().readDataManifests(latest).stream()
-                                .mapToLong(ManifestFileMeta::numDeletedFiles)
-                                .sum())
-                .isEqualTo(0);
-    }
-
-    @Test
-    public void testCommitManifestWithProperties() throws Exception {
-        TestFileStore store = createStore(false);
-
-        try (FileStoreCommit fileStoreCommit = store.newCommit()) {
-            fileStoreCommit.ignoreEmptyCommit(false);
-
-            // commit with empty properties, the properties in snapshot should be null
-            ManifestCommittable manifestCommittable = new ManifestCommittable(0);
-            fileStoreCommit.commit(manifestCommittable, false);
-            Snapshot snapshot = checkNotNull(store.snapshotManager().latestSnapshot());
-            assertThat(snapshot.properties()).isNull();
-
-            // commit with non-empty properties
-            manifestCommittable = new ManifestCommittable(0);
-            manifestCommittable.addProperty("k1", "v1");
-            manifestCommittable.addProperty("k2", "v2");
-            fileStoreCommit.commit(manifestCommittable, false);
-            snapshot = checkNotNull(store.snapshotManager().latestSnapshot());
-            Map<String, String> expectedProps = new HashMap<>();
-            expectedProps.put("k1", "v1");
-            expectedProps.put("k2", "v2");
-            Map<String, String> snapshotProps = snapshot.properties();
-            assertThat(snapshotProps).isNotNull();
-            assertThat(snapshotProps).isEqualTo(expectedProps);
-        }
     }
 
     @Test
@@ -2013,8 +2273,10 @@ public class FileStoreCommitTest {
         verify(callback, times(1)).call(any());
     }
 
-    @Test
-    public void testUnknownPublicationSurvivesLockAcquisitionFailure() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testUnknownPublicationSurvivesLockAcquisitionFailure(boolean exhaustRetries)
+            throws Exception {
         TestFileStore store = createStore(false);
         ManifestCommittable prepared = prepareLockRetryCommittable(store);
         AtomicInteger acquisitions = new AtomicInteger();
@@ -2048,10 +2310,23 @@ public class FileStoreCommitTest {
                                     .isTrue();
                             throw new IOException("Publication response lost");
                         });
-        try (FileStoreCommitImpl commit = newCommitWithSnapshotCommit(store, "writer", publisher)) {
-            assertThat(commit.commit(prepared, false)).isEqualTo(1);
+        Options options = Options.fromMap(store.options().toMap());
+        options.set(CoreOptions.COMMIT_MAX_RETRIES, exhaustRetries ? 1 : 2);
+        try (FileStoreCommitImpl commit =
+                newCommitWithSnapshotCommit(
+                        store, "writer", publisher, new CoreOptions(options), false)) {
+            if (exhaustRetries) {
+                RefreshState state = new RefreshState(Collections.singletonMap("events@main", 7L));
+                assertThatThrownBy(() -> commit.commit(prepared, false, state))
+                        .hasRootCauseMessage("Transient acquisition failure")
+                        .isNotInstanceOf(FileStoreCommit.CommitLockAcquisitionException.class);
+                assertThat(store.snapshotManager().latestSnapshot().refreshState())
+                        .isEqualTo(state);
+            } else {
+                assertThat(commit.commit(prepared, false)).isEqualTo(1);
+            }
         }
-        assertThat(acquisitions.get()).isEqualTo(3);
+        assertThat(acquisitions.get()).isEqualTo(exhaustRetries ? 2 : 3);
         verify(publisher, times(1)).commitImpl(any(), any(), any(), any());
         assertThat(store.snapshotManager().latestSnapshot().id()).isEqualTo(1);
         assertThat(store.readKvsFromSnapshot(1)).hasSize(1);
@@ -2334,6 +2609,7 @@ public class FileStoreCommitTest {
                         })
                 .when(callback)
                 .call(any());
+        RefreshState refreshState = new RefreshState(Collections.singletonMap("events@main", 7L));
         try (FileStoreCommitImpl commit =
                 newCommitWithSnapshotCommit(
                         store,
@@ -2342,12 +2618,14 @@ public class FileStoreCommitTest {
                         store.options(),
                         false,
                         Collections.singletonList(callback))) {
-            commit.commit(committable, false);
+            commit.commit(committable, false, refreshState);
         }
         assertThat(store.snapshotManager().snapshot(1).commitKind())
                 .isEqualTo(Snapshot.CommitKind.APPEND);
         assertThat(store.snapshotManager().snapshot(2).commitKind())
                 .isEqualTo(Snapshot.CommitKind.COMPACT);
+        assertThat(store.snapshotManager().snapshot(1).refreshState()).isEqualTo(refreshState);
+        assertThat(store.snapshotManager().snapshot(2).refreshState()).isEqualTo(refreshState);
         assertThat(events)
                 .containsExactly(
                         "acquire",
@@ -2493,36 +2771,10 @@ public class FileStoreCommitTest {
         assertThat(store.snapshotManager().latestSnapshot()).isEqualTo(head);
     }
 
-    @Test
-    public void testManifestReplacementAcceptsLegacySnapshotWithoutUuid() throws Exception {
-        TestFileStore store = createStore(false);
-        store.commitData(Collections.singletonList(gen.next()), gen::getPartition, value -> 0);
-        Snapshot snapshot = store.snapshotManager().latestSnapshot();
-        ObjectNode legacyJson = JsonSerdeUtil.fromJson(snapshot.toJson(), ObjectNode.class);
-        legacyJson.remove("uuid");
-        Snapshot legacy = Snapshot.fromJson(legacyJson.toString());
-        store.fileIO()
-                .overwriteFileUtf8(
-                        store.snapshotManager().snapshotPath(snapshot.id()), legacyJson.toString());
-        assertThat(store.snapshotManager().latestSnapshot().uuid()).isNull();
-        try (FileStoreCommitImpl commit = store.newCommit()) {
-            assertThat(
-                            commit.replaceManifestList(
-                                    legacy,
-                                    legacy.totalRecordCount(),
-                                    Pair.of(
-                                            legacy.baseManifestList(),
-                                            legacy.baseManifestListSize()),
-                                    Pair.of(
-                                            legacy.deltaManifestList(),
-                                            legacy.deltaManifestListSize())))
-                    .isTrue();
-        }
-        assertThat(store.readKvsFromSnapshot(2)).hasSize(1);
-    }
-
-    @Test
-    public void testCommitRetryAfterFalseSuccessDoesNotCleanManifest() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testCommitRetryAfterFalseSuccessDoesNotCleanManifest(boolean withRefreshState)
+            throws Exception {
         TestFileStore store = createStore(false);
         KeyValue kv = gen.next();
         AtomicReference<ManifestCommittable> committableRef = new AtomicReference<>();
@@ -2538,6 +2790,13 @@ public class FileStoreCommitTest {
                 (commit, committable) -> committableRef.set(committable));
 
         ManifestCommittable committable = checkNotNull(committableRef.get());
+        RefreshState refreshState =
+                withRefreshState
+                        ? new RefreshState(Collections.singletonMap("events@main", 7L))
+                        : null;
+        if (withRefreshState) {
+            committable.addProperty("test-property", "kept");
+        }
         String commitUser = "retry-false-success";
         try (FileStoreCommitImpl commit =
                 newCommitWithSnapshotCommit(
@@ -2546,12 +2805,18 @@ public class FileStoreCommitTest {
                         new FalseSuccessSnapshotCommit(
                                 new RenamingSnapshotCommit(
                                         store.snapshotManager(), Lock.empty())))) {
-            commit.commit(committable, false);
+            commit.commit(committable, false, refreshState);
         }
 
         Snapshot latestSnapshot = checkNotNull(store.snapshotManager().latestSnapshot());
+        assertThat(latestSnapshot.id()).isEqualTo(Snapshot.FIRST_SNAPSHOT_ID);
         assertThat(latestSnapshot.commitUser()).isEqualTo(commitUser);
         assertThat(latestSnapshot.commitIdentifier()).isEqualTo(identifier);
+        assertThat(latestSnapshot.refreshState()).isEqualTo(refreshState);
+        if (withRefreshState) {
+            assertThat(latestSnapshot.properties())
+                    .containsExactlyEntriesOf(Collections.singletonMap("test-property", "kept"));
+        }
         assertThat(store.readKvsFromSnapshot(latestSnapshot.id())).hasSize(1);
     }
 
@@ -3280,6 +3545,7 @@ public class FileStoreCommitTest {
                             previousSnapshot == null ? null : previousSnapshot.statistics(),
                             previousSnapshot == null ? null : previousSnapshot.properties(),
                             previousSnapshot == null ? null : previousSnapshot.nextRowId(),
+                            null,
                             null);
             assertThat(
                             delegate.commit(
@@ -3365,85 +3631,11 @@ public class FileStoreCommitTest {
         }
     }
 
-    private TestFileStore createStore(boolean failing, Map<String, String> options)
-            throws Exception {
-        return createStore(failing, 1, CoreOptions.ChangelogProducer.NONE, options);
-    }
-
     private TestFileStore createRowTrackingDataEvolutionStore() throws Exception {
         Map<String, String> options = new HashMap<>();
         options.put(CoreOptions.ROW_TRACKING_ENABLED.key(), "true");
         options.put(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true");
         return createStore(false, -1, CoreOptions.ChangelogProducer.NONE, options);
-    }
-
-    private TestFileStore createStore(boolean failing) throws Exception {
-        return createStore(failing, 1);
-    }
-
-    private TestFileStore createStore(boolean failing, int numBucket) throws Exception {
-        return createStore(
-                failing, numBucket, CoreOptions.ChangelogProducer.NONE, Collections.emptyMap());
-    }
-
-    private TestFileStore createStore(
-            boolean failing, int numBucket, CoreOptions.ChangelogProducer changelogProducer)
-            throws Exception {
-        return createStore(failing, numBucket, changelogProducer, Collections.emptyMap());
-    }
-
-    private TestFileStore createStore(
-            boolean failing,
-            int numBucket,
-            CoreOptions.ChangelogProducer changelogProducer,
-            Map<String, String> options)
-            throws Exception {
-        String root =
-                failing
-                        ? FailingFileIO.getFailingPath(failingName, tempDir.toString())
-                        : TraceableFileIO.SCHEME + "://" + tempDir.toString();
-        Path path = new Path(tempDir.toUri());
-        List<String> primaryKeys =
-                Boolean.parseBoolean(options.get(CoreOptions.ROW_TRACKING_ENABLED.key()))
-                        ? Collections.emptyList()
-                        : TestKeyValueGenerator.getPrimaryKeys(
-                                TestKeyValueGenerator.GeneratorMode.MULTI_PARTITIONED);
-        TableSchema tableSchema =
-                SchemaUtils.forceCommit(
-                        new FileSystemSchemaManager(new LocalFileIO(), path),
-                        new Schema(
-                                TestKeyValueGenerator.DEFAULT_ROW_TYPE.getFields(),
-                                TestKeyValueGenerator.DEFAULT_PART_TYPE.getFieldNames(),
-                                primaryKeys,
-                                options,
-                                null));
-        return new TestFileStore.Builder(
-                        "avro",
-                        root,
-                        numBucket,
-                        TestKeyValueGenerator.DEFAULT_PART_TYPE,
-                        TestKeyValueGenerator.KEY_TYPE,
-                        TestKeyValueGenerator.DEFAULT_ROW_TYPE,
-                        TestKeyValueGenerator.TestKeyValueFieldsExtractor.EXTRACTOR,
-                        DeduplicateMergeFunction.factory(),
-                        tableSchema)
-                .changelogProducer(changelogProducer)
-                .build();
-    }
-
-    private List<KeyValue> generateDataList(int numRecords) {
-        return generateData(numRecords).values().stream()
-                .flatMap(Collection::stream)
-                .collect(Collectors.toList());
-    }
-
-    private Map<BinaryRow, List<KeyValue>> generateData(int numRecords) {
-        Map<BinaryRow, List<KeyValue>> data = new HashMap<>();
-        for (int i = 0; i < numRecords; i++) {
-            KeyValue kv = gen.next();
-            data.computeIfAbsent(gen.getPartition(kv), p -> new ArrayList<>()).add(kv);
-        }
-        return data;
     }
 
     private List<KeyValue> kvMapToKvList(Map<BinaryRow, BinaryRow> map) {
