@@ -43,7 +43,42 @@ import java.util.zip.CRC32;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkState;
 
-/** Appends one R-tree file, flushing full pages and finishing with bitmaps and a footer. */
+/**
+ * Writes one packed R-tree index file. For example, eight non-empty geometries and one NULL with
+ * two entries per page produce this layout (P0 through P6 are physical page IDs).
+ *
+ * <pre>
+ * File order, from byte 0 to EOF
+ *
+ * [P0][P1][P2][P3][P4][P5][P6] [NULL row IDs][non-NULL row IDs] [footer]
+ *  |------ tree pages -------| |------ Roaring bitmaps -------| 88 bytes
+ *
+ * Page     [entry count | level | (bbox, ID) slots | zero padding | CRC32]
+ * Bitmap   [portable Roaring64 | CRC32]  (an empty bitmap takes zero bytes)
+ * Footer   [magic | version | page capacity | counts | row-ID bounds | file bbox |
+ *           NULL bitmap length | non-NULL bitmap length | CRC32]
+ *
+ * Tree followed by a spatial lookup
+ *
+ *                        P6 (root)
+ *                       /         \
+ *                 P2 (branch)   P5 (branch)      entry = (child bbox, child page ID)
+ *                  /     \       /     \
+ *                P0      P1    P3      P4        entry = (geometry bbox, relative row ID)
+ * </pre>
+ *
+ * <p><b>Write.</b> Engines supply entries in Hilbert order. Direct WKB input is sorted per file.
+ * Once P0 and P1 have been written, their bounding boxes and page IDs fill P2, so P2 is appended
+ * before P3. Only one unfinished page per level is needed during packing. {@link #finish()} flushes
+ * partial pages, then writes the two row-ID bitmaps and the footer. A NULL geometry contributes
+ * only to the NULL bitmap, and an empty geometry contributes only to the non-NULL bitmap.
+ *
+ * <p><b>Read.</b> The manifest holds a copy of the footer so the reader can prune files by bounding
+ * box. On opening a file it checks the footer at EOF. The last page of a non-empty tree is its
+ * root. A query intersecting only P2's branch descends from P6 to P2, then tests the child boxes
+ * there before reading P0 or P1. Each page starts at {@code pageId * (12 + 40 * pageCapacity)}. For
+ * a null predicate the footer's bitmap lengths let the reader go straight to the requested bitmap.
+ */
 public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Closeable {
 
     private final GlobalIndexFileWriter files;
