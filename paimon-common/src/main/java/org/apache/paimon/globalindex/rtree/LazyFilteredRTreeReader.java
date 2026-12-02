@@ -18,16 +18,13 @@
 
 package org.apache.paimon.globalindex.rtree;
 
-import org.apache.paimon.fs.FileRange;
-import org.apache.paimon.fs.SeekableInputStream;
-import org.apache.paimon.fs.VectoredReadUtils;
-import org.apache.paimon.fs.VectoredReadable;
+import org.apache.paimon.fs.Path;
 import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
-import org.apache.paimon.globalindex.rtree.RTreeIndexReadContext.PageBlock;
+import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.Range;
@@ -35,51 +32,35 @@ import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import javax.annotation.Nullable;
 
-import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.nio.ByteBuffer;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.BitSet;
-import java.util.Collections;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
-import java.util.concurrent.Executor;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.ForkJoinPool;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 import static org.apache.paimon.utils.FutureUtils.completedExceptionally;
 
-/** Demand-loaded R-tree reader using a shared byte-bounded cache and bounded page batches. */
+/** Prunes spatial files by metadata and delegates lookups to lazy physical readers. */
 final class LazyFilteredRTreeReader implements GlobalIndexReader {
-
-    // CompletableFuture's default executor starts a new thread per completion on small JVMs.
-    // A work-stealing pool also permits a callback to wait for another query's completion.
-    private static final Executor COMPLETIONS =
-            ForkJoinPool.getCommonPoolParallelism() > 1
-                    ? ForkJoinPool.commonPool()
-                    : new ForkJoinPool(1);
 
     private final DataField field;
     private final GlobalIndexFileReader fileReader;
-    private final List<GlobalIndexIOMeta> files;
-    private final List<RTreeIndexFile.Metadata> metadata = new ArrayList<>();
+    private final CacheManager cacheManager;
     private final long totalRowCount;
     private final ExecutorService executor;
-    private final RTreeIndexReadContext.FileWorkers fileWorkers;
-    private final RTreeIndexReadContext readContext;
-    private final List<RTreeIndexReadContext.FileKey> fileKeys = new ArrayList<>();
-    private final int readBatchBytes;
-    private final int readFileConcurrency;
+    private final Map<Path, RTreeIndexReader> readerCache = new ConcurrentHashMap<>();
     private volatile boolean closed;
+    @Nullable private final RoaringNavigableMap64 rowIdFilter;
+    private final Map<GlobalIndexIOMeta, RTreeIndexFile.Metadata> candidates =
+            new LinkedHashMap<>();
 
     LazyFilteredRTreeReader(
             DataField field,
@@ -88,18 +69,18 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
             long totalRowCount,
             @Nullable List<Range> rowRanges,
             ExecutorService executor,
-            RTreeIndexReadContext readContext,
-            int readBatchBytes,
-            int readFileConcurrency) {
+            CacheManager cacheManager) {
+        if (totalRowCount < 0) {
+            throw new IllegalArgumentException(
+                    "Total row count must be non-negative, but was " + totalRowCount + ".");
+        }
         this.field = field;
         this.fileReader = fileReader;
-        this.files = new ArrayList<>();
+        this.cacheManager = cacheManager;
         this.totalRowCount = totalRowCount;
         this.executor = executor;
-        this.fileWorkers = readContext.workers(executor);
-        this.readContext = readContext;
-        this.readBatchBytes = readBatchBytes;
-        this.readFileConcurrency = readFileConcurrency;
+        this.rowIdFilter =
+                rowRanges == null ? null : GlobalIndexResult.fromRanges(rowRanges).results();
         for (GlobalIndexIOMeta file : files) {
             RTreeIndexFile.Metadata meta = RTreeIndexFile.Metadata.read(file, totalRowCount);
             if (rowRanges == null
@@ -111,9 +92,7 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
                                                     range.to,
                                                     meta.firstRow,
                                                     meta.lastRow))) {
-                this.files.add(file);
-                metadata.add(meta);
-                fileKeys.add(new RTreeIndexReadContext.FileKey(file, meta.bytes));
+                candidates.put(file, meta);
             }
         }
     }
@@ -125,394 +104,97 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
             return unsupported();
         }
         BoundingBox query = BoundingBox.of(minX, minY, maxX, maxY);
-        return search(query, false);
+        return visitSelectedFiles(
+                selectFiles(meta -> meta.items > 0 && query.intersects(meta.bounds)),
+                reader -> reader.visitBBoxIntersects(query));
     }
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitIsNull(FieldRef fieldRef) {
-        return search(null, true);
+        return visitSelectedFiles(
+                selectFiles(meta -> meta.nulls > 0), RTreeIndexReader::visitIsNull);
     }
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitIsNotNull(FieldRef fieldRef) {
-        return search(null, false);
+        return visitSelectedFiles(
+                selectFiles(meta -> meta.nonNulls > 0), RTreeIndexReader::visitIsNotNull);
     }
 
-    private CompletableFuture<Optional<GlobalIndexResult>> search(
-            @Nullable BoundingBox query, boolean nulls) {
+    private List<GlobalIndexIOMeta> selectFiles(Predicate<RTreeIndexFile.Metadata> filter) {
+        return candidates.entrySet().stream()
+                .filter(entry -> filter.test(entry.getValue()))
+                .map(Map.Entry::getKey)
+                .collect(Collectors.toList());
+    }
+
+    private RTreeIndexReader openReader(GlobalIndexIOMeta file) {
+        try {
+            return new RTreeIndexReader(
+                    fileReader,
+                    file,
+                    candidates.get(file),
+                    cacheManager,
+                    totalRowCount,
+                    rowIdFilter);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to open R-tree index " + file.filePath(), e);
+        }
+    }
+
+    private CompletableFuture<Optional<GlobalIndexResult>> visitSelectedFiles(
+            List<GlobalIndexIOMeta> selected,
+            Function<RTreeIndexReader, Optional<GlobalIndexResult>> visitor) {
         if (closed) {
             return completedExceptionally(new IllegalStateException("R-tree reader is closed."));
         }
-        int first = 0;
-        while (first < files.size() && !mayMatch(first, query, nulls)) {
-            first++;
-        }
-        if (first == files.size()) {
+        if (selected.isEmpty()) {
             return CompletableFuture.completedFuture(Optional.of(GlobalIndexResult.createEmpty()));
         }
-        FileSearch search = new FileSearch(query, nulls, first);
-        int workers = Math.min(readFileConcurrency, files.size() - first);
-        for (int i = 0; i < workers && search.hasWork(); i++) {
+
+        List<CompletableFuture<Optional<GlobalIndexResult>>> futures =
+                new ArrayList<>(selected.size());
+        for (GlobalIndexIOMeta meta : selected) {
+            futures.add(
+                    CompletableFuture.supplyAsync(
+                            () ->
+                                    visitor.apply(
+                                            readerCache.computeIfAbsent(
+                                                    meta.filePath(), ignored -> openReader(meta))),
+                            executor));
+        }
+        return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
+                .thenApply(
+                        ignored -> {
+                            GlobalIndexResult result = GlobalIndexResult.createEmpty();
+                            for (CompletableFuture<Optional<GlobalIndexResult>> future : futures) {
+                                Optional<GlobalIndexResult> current = future.join();
+                                if (current.isPresent()) {
+                                    result = result.or(current.get());
+                                }
+                            }
+                            return Optional.of(result);
+                        });
+    }
+
+    @Override
+    public void close() throws IOException {
+        closed = true;
+        IOException failure = null;
+        for (RTreeIndexReader reader : readerCache.values()) {
             try {
-                fileWorkers.execute(executor, search);
-            } catch (RuntimeException e) {
-                search.fail(e);
-                break;
-            }
-        }
-        // Synchronous user continuations may submit and await another query on the same indexer.
-        // Publish success and failure outside the file worker that still owns the scheduling slot.
-        return search.completion.whenCompleteAsync((ignored, error) -> {}, COMPLETIONS);
-    }
-
-    /**
-     * Only workers that actually start own work. An executor may discard queued tasks on shutdown.
-     */
-    final class FileSearch implements Runnable {
-        @Nullable private final BoundingBox query;
-        private final boolean nulls;
-        private final AtomicInteger next;
-        private final CompletableFuture<Optional<GlobalIndexResult>> completion =
-                new CompletableFuture<>();
-        private volatile Throwable failure;
-        // Guarded by this. Each running worker owns a separate bitmap until it finishes.
-        private int running;
-        private RoaringNavigableMap64 rows;
-
-        private FileSearch(@Nullable BoundingBox query, boolean nulls, int first) {
-            this.next = new AtomicInteger(first);
-            this.query = query;
-            this.nulls = nulls;
-        }
-
-        private boolean hasWork() {
-            return failure == null && next.get() < files.size();
-        }
-
-        @Override
-        public void run() {
-            synchronized (this) {
-                if (!hasWork()) {
-                    return;
-                }
-                running++;
-            }
-            RoaringNavigableMap64 partial = null;
-            try {
-                partial = new RoaringNavigableMap64();
-                int file;
-                while (failure == null && (file = next.getAndIncrement()) < files.size()) {
-                    searchFile(file, query, nulls, partial);
-                }
-            } catch (RuntimeException | Error e) {
-                fail(e);
-            } finally {
-                finish(partial);
-            }
-        }
-
-        boolean readerClosed() {
-            return closed;
-        }
-
-        synchronized void discardIfIdle() {
-            // A worker that has started owns all remaining files of this search.
-            if (running == 0) {
-                fail(
-                        new RejectedExecutionException(
-                                "R-tree reader closed during executor shutdown."));
-            }
-        }
-
-        synchronized void fail(Throwable cause) {
-            if (failure == null) {
-                failure = cause;
-            }
-            if (running == 0) {
-                completion.completeExceptionally(failure);
-            }
-        }
-
-        private synchronized void finish(@Nullable RoaringNavigableMap64 partial) {
-            running--;
-            if (failure == null) {
-                try {
-                    if (rows == null) {
-                        rows = partial;
-                    } else {
-                        rows.or(partial);
-                    }
-                } catch (RuntimeException | Error e) {
-                    fail(e);
-                }
-            }
-            if (running == 0) {
-                if (failure != null) {
-                    completion.completeExceptionally(failure);
+                reader.close();
+            } catch (IOException e) {
+                if (failure == null) {
+                    failure = e;
                 } else {
-                    completion.complete(Optional.of(GlobalIndexResult.create(rows)));
+                    failure.addSuppressed(e);
                 }
             }
         }
-    }
-
-    private boolean mayMatch(int file, @Nullable BoundingBox query, boolean nulls) {
-        RTreeIndexFile.Metadata meta = metadata.get(file);
-        return query != null
-                ? meta.items > 0 && query.intersects(meta.bounds)
-                : (nulls ? meta.nulls : meta.nonNulls) != 0;
-    }
-
-    private void searchFile(
-            int file, @Nullable BoundingBox query, boolean nulls, RoaringNavigableMap64 result) {
-        if (!mayMatch(file, query, nulls)) {
-            return;
-        }
-        try {
-            // A running worker can drain its files after queued workers are discarded on shutdown.
-            if (!readContext.filePermits.tryAcquire()) {
-                readContext.filePermits.acquire();
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new CompletionException(e);
-        }
-        try (FileAccess access = new FileAccess(file)) {
-            if (query == null) {
-                readRows(access, nulls, result);
-            } else {
-                searchTree(access, query, result);
-            }
-        } catch (IOException e) {
-            throw new UncheckedIOException(
-                    "Failed to read R-tree index " + files.get(file).filePath(), e);
-        } finally {
-            readContext.filePermits.release();
-        }
-    }
-
-    private void searchTree(FileAccess access, BoundingBox query, RoaringNavigableMap64 result)
-            throws IOException {
-        RTreeIndexFile.Metadata meta = metadata.get(access.file);
-        ArrayDeque<Long> pending = new ArrayDeque<>();
-        BitSet children = new BitSet();
-        pending.push(((long) (meta.levelCounts.length - 1) << 32) | (meta.pages - 1L));
-        while (!pending.isEmpty()) {
-            int batchPages = Math.max(1, readBatchBytes / RTreeIndexFile.pageBytes(meta.pageSize));
-            List<Long> nodes = new ArrayList<>();
-            while (!pending.isEmpty() && nodes.size() < batchPages) {
-                nodes.add(pending.pop());
-            }
-            Map<Integer, PageBlock> batch = access.pages(nodes);
-            for (long node : nodes) {
-                int pageId = (int) node;
-                int expectedLevel = (int) (node >>> 32);
-                ByteBuffer page = batch.get(pageId).page(pageId);
-                int count = page.getInt();
-                int level = page.getInt();
-                if (count < 1 || count > meta.pageSize || level != expectedLevel) {
-                    throw new IOException("Invalid R-tree page header.");
-                }
-                for (int i = 0; i < count; i++) {
-                    BoundingBox box = RTreeIndexFile.getBox(page);
-                    long id = page.getLong();
-                    if (level == 0) {
-                        validateRow(id, meta);
-                    } else {
-                        if (id < 0 || id >= pageId || children.get((int) id)) {
-                            throw new IOException("Invalid R-tree child page.");
-                        }
-                        children.set((int) id);
-                    }
-                    if (query.intersects(box)) {
-                        if (level == 0) {
-                            result.add(id);
-                        } else {
-                            pending.push(((long) (level - 1) << 32) | id);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private void readRows(FileAccess access, boolean nulls, RoaringNavigableMap64 result)
-            throws IOException {
-        RTreeIndexFile.Metadata meta = metadata.get(access.file);
-        long offset = meta.rowsOffset() + (nulls ? 0 : meta.nullsSize);
-        int length = nulls ? meta.nullsSize : meta.nonNullsSize;
-        int count = nulls ? meta.nulls : meta.nonNulls;
-        byte[] block = access.read(offset, length);
-        RTreeIndexFile.verify(block);
-
-        RoaringNavigableMap64 rows = new RoaringNavigableMap64();
-        rows.deserialize(block, 0, length - Integer.BYTES);
-        if (rows.getLongCardinality() != count) {
-            throw new IOException("Invalid R-tree bitmap row count.");
-        }
-        validateRow(rows.iterator().next(), meta);
-        validateRow(rows.last(), meta);
-        result.or(rows);
-    }
-
-    private void validateRow(long id, RTreeIndexFile.Metadata meta) throws IOException {
-        if (id < meta.firstRow || id > meta.lastRow || id >= totalRowCount) {
-            throw new IOException("Invalid R-tree row ID.");
-        }
-    }
-
-    private final class FileAccess implements AutoCloseable {
-        private final int file;
-        private SeekableInputStream input;
-
-        private FileAccess(int file) {
-            this.file = file;
-        }
-
-        private void open() throws IOException {
-            if (input == null) {
-                input = fileReader.getInputStream(files.get(file));
-                byte[] footer = new byte[RTreeIndexFile.FOOTER_SIZE];
-                input.seek(files.get(file).fileSize() - footer.length);
-                new DataInputStream(input).readFully(footer);
-                if (!Arrays.equals(footer, metadata.get(file).bytes)) {
-                    throw new IOException("R-tree file footer disagrees with container metadata.");
-                }
-            }
-        }
-
-        private DataInputStream readFrom(long offset) throws IOException {
-            open();
-            input.seek(offset);
-            return new DataInputStream(input);
-        }
-
-        private byte[] read(long offset, int length) throws IOException {
-            byte[] bytes = new byte[length];
-            readFrom(offset).readFully(bytes);
-            return bytes;
-        }
-
-        private Map<Integer, PageBlock> pages(List<Long> nodes) throws IOException {
-            RTreeIndexFile.Metadata meta = metadata.get(file);
-            RTreeIndexReadContext.FileKey key = fileKeys.get(file);
-            int pageBytes = RTreeIndexFile.pageBytes(meta.pageSize);
-            Map<Integer, PageBlock> batch = new HashMap<>();
-            List<Integer> missing = new ArrayList<>();
-            for (long node : nodes) {
-                int pageId = (int) node;
-                if (pageId < 0 || pageId >= meta.pages) {
-                    throw new IOException("Invalid R-tree page ID.");
-                }
-                PageBlock cached = readContext.get(key, pageId);
-                if (cached == null) {
-                    if (!batch.containsKey(pageId)) {
-                        missing.add(pageId);
-                    }
-                }
-                batch.put(pageId, cached);
-            }
-            if (!missing.isEmpty()) {
-                open();
-                Collections.sort(missing);
-                int level = (int) (nodes.get(0) >>> 32);
-                boolean completeLevel =
-                        nodes.size() == meta.levelCounts[level]
-                                && nodes.stream().allMatch(node -> (node >>> 32) == level);
-                int maxGap = completeLevel ? Integer.MAX_VALUE : meta.levelCounts.length - 1;
-                int extraPages = Math.max(1, readBatchBytes / pageBytes) - missing.size();
-                List<FileRange> ranges = new ArrayList<>();
-                for (int first = 0; first < missing.size(); ) {
-                    int end = first + 1;
-                    while (end < missing.size()) {
-                        int gap = missing.get(end) - missing.get(end - 1) - 1;
-                        if (gap > maxGap || gap > extraPages) {
-                            break;
-                        }
-                        extraPages -= gap;
-                        end++;
-                    }
-                    ranges.add(
-                            FileRange.createFileRange(
-                                    (long) missing.get(first) * pageBytes,
-                                    (missing.get(end - 1) - missing.get(first) + 1) * pageBytes));
-                    first = end;
-                }
-                if (input instanceof VectoredReadable) {
-                    readPositioned((VectoredReadable) input, ranges);
-                } else {
-                    for (FileRange range : ranges) {
-                        range.getData().complete(read(range.getOffset(), range.getLength()));
-                    }
-                }
-                for (FileRange range : ranges) {
-                    int first = (int) (range.getOffset() / pageBytes);
-                    byte[] bytes = range.getData().join();
-                    PageBlock block = new PageBlock(first, pageBytes, bytes);
-                    for (int offset = 0; offset < bytes.length; offset += pageBytes) {
-                        RTreeIndexFile.verify(bytes, offset, pageBytes);
-                        batch.put(first + offset / pageBytes, block);
-                    }
-                    readContext.put(key, block);
-                }
-            }
-            return batch;
-        }
-
-        private void readPositioned(VectoredReadable input, List<FileRange> ranges)
-                throws IOException {
-            int parallelism = Math.min(4, Math.max(1, input.parallelismForVectorReads()));
-            for (int first = 0; first < ranges.size(); first += parallelism) {
-                List<CompletableFuture<byte[]>> submitted = new ArrayList<>();
-                IOException failure = null;
-                int end = Math.min(ranges.size(), first + parallelism);
-                try {
-                    for (int i = first; i < end; i++) {
-                        FileRange range = ranges.get(i);
-                        submitted.add(
-                                CompletableFuture.supplyAsync(
-                                        () -> {
-                                            byte[] bytes = new byte[range.getLength()];
-                                            try {
-                                                input.preadFully(
-                                                        range.getOffset(), bytes, 0, bytes.length);
-                                                return bytes;
-                                            } catch (IOException e) {
-                                                throw new UncheckedIOException(e);
-                                            }
-                                        },
-                                        VectoredReadUtils.IO_THREAD_POOL));
-                    }
-                } catch (RuntimeException e) {
-                    failure = new IOException("Failed to schedule R-tree page batch.", e);
-                }
-                try {
-                    // Join only submitted tasks, including on scheduling failure. The pool is
-                    // independent of the query executor, and joining is uninterruptible, so an
-                    // interrupted query cannot close the stream while reads are still active.
-                    CompletableFuture.allOf(submitted.toArray(new CompletableFuture<?>[0])).join();
-                } catch (CompletionException e) {
-                    if (failure == null) {
-                        failure =
-                                new IOException("Failed to read R-tree page batch.", e.getCause());
-                    } else {
-                        failure.addSuppressed(e);
-                    }
-                }
-                if (failure != null) {
-                    throw failure;
-                }
-                for (int i = first; i < end; i++) {
-                    ranges.get(i).getData().complete(submitted.get(i - first).join());
-                }
-            }
-        }
-
-        @Override
-        public void close() throws IOException {
-            if (input != null) {
-                input.close();
-            }
+        readerCache.clear();
+        if (failure != null) {
+            throw failure;
         }
     }
 
@@ -590,13 +272,5 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
     public CompletableFuture<Optional<GlobalIndexResult>> visitNotIn(
             FieldRef fieldRef, List<Object> literals) {
         return unsupported();
-    }
-
-    @Override
-    public void close() {
-        closed = true;
-        if (executor.isShutdown()) {
-            fileWorkers.discardQueued(executor.isTerminated());
-        }
     }
 }

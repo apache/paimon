@@ -170,28 +170,21 @@ Global settings use the `rtree-index.` prefix. Field overrides in
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `rtree-index.page-size` | `4096` | Maximum entries per page, from 2 to 4096. |
-| `rtree-index.read-cache-size` | `8 MiB` | Maximum cached page bytes across all readers from one indexer. Zero disables caching. Cache keys and other Java object overhead are additional. |
-| `rtree-index.read-batch-size` | `1 MiB` | Maximum page bytes per read batch, from 4 KiB to 16 MiB; at least one page is read. Temporary merge buffers can add another batch of bytes. |
-| `rtree-index.read-file-concurrency` | `4` | Maximum physical index files traversed concurrently across all shards sharing an indexer, including null predicates. A value of 1 serializes file reads within that indexer. |
-| `rtree-index.read-cache-pages` | unset | Legacy shared cache budget in pages of the configured page size. Used only if explicitly set and `read-cache-size` is absent. |
+| `rtree-index.block-size` | `64 KiB` | Target size in bytes for a leaf or branch page. The minimum is 92 bytes. |
+| `rtree-index.cache-size` | `128 MiB` | Block cache budget shared by readers created by the same indexer. |
+| `rtree-index.high-priority-pool-ratio` | `0.1` | Fraction of the block cache reserved for footers and branch pages. |
 
 Flink and Spark sort each contiguous row-ID range and rotate files using the shared
 `sorted-index.records-per-file` setting. The default target is 25,000,000 source
 rows, and the shared writer rotates at 30,000,000 rows. Null and empty geometries
 count toward this threshold.
 
-Readers sharing one indexer queue excess file traversals before submitting work to the
-global-index executor. The executor can further limit effective concurrency. Each active
-spatial traversal can issue up to four disjoint positioned reads within its own batch.
-Temporary batches, row lists and result bitmaps can grow with the number of active files.
-Independent indexers have separate cache and concurrency budgets.
-
-Closing a reader stops new queries. If its executor is shutting down, closing also
-cancels queued searches of closed readers if they have no active worker. Once the executor has
-terminated, all queued searches are discarded. Each active traversal closes its own stream. Cached pages remain available to other readers
-until eviction or release of the owning indexer. Empty `IS NULL` / `IS NOT NULL` results are
-answered from metadata counts without reading the row-ID block.
+A reader filters index files using their manifest metadata before submitting work
+to the global-index executor. It opens each selected file on first use, reads
+the footer at open, and loads pages and row-ID blocks on demand through the
+shared block cache. Closing a reader releases its opened files and their
+cached blocks. Empty `IS NULL` and `IS NOT NULL` results can be answered
+from the manifest counts.
 
 ## File Format, Version 1
 
@@ -238,8 +231,10 @@ The two row-ID blocks follow the pages.
 Each nonempty block contains a portable 64-bit Roaring bitmap and trailing
 CRC32/IEEE. A zero-length block represents an empty bitmap. For `P` pages,
 the file length is `P * (12 + 40 * B) + nullBlockBytes + nonNullBlockBytes + 88`.
-The footer stores row counts as signed 32-bit integers. Page capacity ranges
-from 2 through 4096.
+The footer stores row counts as signed 32-bit integers. The writer takes the
+largest capacity `B` for which `12 + 40 * B` fits inside
+`rtree-index.block-size`. A 64 KiB block holds 1,638 entries and occupies
+65,532 bytes on disk.
 
 Relative row IDs may be sparse. They use the logical shard's base and satisfy
 `0 <= id < logicalRowDomainSize <= Long.MAX_VALUE`. The two bitmaps are

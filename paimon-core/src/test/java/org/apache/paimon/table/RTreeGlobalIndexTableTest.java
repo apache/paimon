@@ -85,7 +85,7 @@ class RTreeGlobalIndexTableTest extends DataEvolutionTestBase {
                 .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
                 .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
                 .option("scalar-index.search-mode", "full")
-                .option("rtree-index.page-size", "2")
+                .option("rtree-index.block-size", "92 b")
                 .build();
     }
 

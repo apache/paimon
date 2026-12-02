@@ -35,11 +35,13 @@ final class RTreeIndexFile {
     static final int MAGIC = 0x50525431;
     static final int VERSION = 1;
     static final int FOOTER_SIZE = 88;
+    static final int PAGE_OVERHEAD_BYTES = 12;
+    static final int ENTRY_BYTES = 40;
 
     private RTreeIndexFile() {}
 
     static int pageBytes(int pageSize) {
-        return 12 + 40 * pageSize;
+        return PAGE_OVERHEAD_BYTES + ENTRY_BYTES * pageSize;
     }
 
     static int pageCount(int items, int pageSize) {
@@ -171,7 +173,7 @@ final class RTreeIndexFile {
             firstRow = buffer.getLong();
             lastRow = buffer.getLong();
             if (pageSize < 2
-                    || pageSize > 4096
+                    || pageSize > (Integer.MAX_VALUE - PAGE_OVERHEAD_BYTES) / ENTRY_BYTES
                     || nulls < 0
                     || nonNulls < 0
                     || (long) nulls + nonNulls > Integer.MAX_VALUE

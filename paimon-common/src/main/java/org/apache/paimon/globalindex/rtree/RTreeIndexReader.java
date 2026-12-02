@@ -1,0 +1,211 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.paimon.globalindex.rtree;
+
+import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.geo.BoundingBox;
+import org.apache.paimon.globalindex.GlobalIndexIOMeta;
+import org.apache.paimon.globalindex.GlobalIndexResult;
+import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
+import org.apache.paimon.io.cache.CacheManager;
+import org.apache.paimon.memory.MemorySlice;
+import org.apache.paimon.sst.BlockCache;
+import org.apache.paimon.utils.IOUtils;
+import org.apache.paimon.utils.LazyField;
+import org.apache.paimon.utils.RoaringNavigableMap64;
+
+import javax.annotation.Nullable;
+
+import java.io.Closeable;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
+import java.util.BitSet;
+import java.util.Optional;
+
+/** Reads the tree pages and row-ID bitmaps in one R-tree index file. */
+final class RTreeIndexReader implements Closeable {
+
+    private final RTreeIndexFile.Metadata metadata;
+    private final SeekableInputStream input;
+    private final BlockCache blockCache;
+    private final long totalRowCount;
+    @Nullable private final RoaringNavigableMap64 rowIdFilter;
+    private final LazyField<RoaringNavigableMap64> nullBitmap;
+    private final LazyField<RoaringNavigableMap64> nonNullBitmap;
+
+    RTreeIndexReader(
+            GlobalIndexFileReader fileReader,
+            GlobalIndexIOMeta file,
+            RTreeIndexFile.Metadata metadata,
+            CacheManager cacheManager,
+            long totalRowCount,
+            @Nullable RoaringNavigableMap64 rowIdFilter)
+            throws IOException {
+        this.metadata = metadata;
+        this.totalRowCount = totalRowCount;
+        this.rowIdFilter = rowIdFilter;
+        this.input = fileReader.getInputStream(file);
+        this.blockCache = new BlockCache(file.filePath(), input, cacheManager);
+        try {
+            MemorySlice footer =
+                    blockCache.getBlockSlice(
+                            file.fileSize() - RTreeIndexFile.FOOTER_SIZE,
+                            RTreeIndexFile.FOOTER_SIZE,
+                            MemorySlice::wrap,
+                            true);
+            if (!footer.equals(MemorySlice.wrap(metadata.bytes))) {
+                throw new IOException("R-tree file footer disagrees with container metadata.");
+            }
+        } catch (IOException | RuntimeException e) {
+            IOUtils.closeQuietly(blockCache);
+            IOUtils.closeQuietly(input);
+            throw e;
+        }
+        nullBitmap =
+                new LazyField<>(
+                        () ->
+                                readBitmap(
+                                        metadata.rowsOffset(), metadata.nullsSize, metadata.nulls));
+        nonNullBitmap =
+                new LazyField<>(
+                        () ->
+                                readBitmap(
+                                        metadata.rowsOffset() + metadata.nullsSize,
+                                        metadata.nonNullsSize,
+                                        metadata.nonNulls));
+    }
+
+    Optional<GlobalIndexResult> visitIsNull() {
+        return bitmapResult(nullBitmap.get());
+    }
+
+    Optional<GlobalIndexResult> visitIsNotNull() {
+        return bitmapResult(nonNullBitmap.get());
+    }
+
+    private Optional<GlobalIndexResult> bitmapResult(RoaringNavigableMap64 rows) {
+        return Optional.of(
+                GlobalIndexResult.create(
+                        rowIdFilter == null ? rows : RoaringNavigableMap64.and(rows, rowIdFilter)));
+    }
+
+    Optional<GlobalIndexResult> visitBBoxIntersects(BoundingBox query) {
+        try {
+            return Optional.of(GlobalIndexResult.create(searchTree(query)));
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to search R-tree index.", e);
+        }
+    }
+
+    private RoaringNavigableMap64 searchTree(BoundingBox query) throws IOException {
+        RoaringNavigableMap64 result = new RoaringNavigableMap64();
+        if (metadata.pages == 0) {
+            return result;
+        }
+        ArrayDeque<Long> pending = new ArrayDeque<>();
+        BitSet children = new BitSet();
+        int pageBytes = RTreeIndexFile.pageBytes(metadata.pageSize);
+        pending.push(((long) (metadata.levelCounts.length - 1) << 32) | (metadata.pages - 1L));
+        while (!pending.isEmpty()) {
+            long node = pending.pop();
+            int pageId = (int) node;
+            int expectedLevel = (int) (node >>> 32);
+            MemorySlice block =
+                    blockCache.getBlockSlice(
+                            (long) pageId * pageBytes,
+                            pageBytes,
+                            RTreeIndexReader::verifiedBlock,
+                            expectedLevel > 0);
+            ByteBuffer page = block.segment().wrap(block.offset(), block.length());
+            int count = page.getInt();
+            int level = page.getInt();
+            if (count < 1 || count > metadata.pageSize || level != expectedLevel) {
+                throw new IOException("Invalid R-tree page header.");
+            }
+            for (int i = 0; i < count; i++) {
+                BoundingBox box = RTreeIndexFile.getBox(page);
+                long id = page.getLong();
+                if (level == 0) {
+                    validateRow(id);
+                    if (query.intersects(box)
+                            && (rowIdFilter == null || rowIdFilter.contains(id))) {
+                        result.add(id);
+                    }
+                } else {
+                    if (id < 0 || id >= pageId || children.get((int) id)) {
+                        throw new IOException("Invalid R-tree child page.");
+                    }
+                    children.set((int) id);
+                    if (query.intersects(box)) {
+                        pending.push(((long) (level - 1) << 32) | id);
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    private RoaringNavigableMap64 readBitmap(long offset, int length, int count) {
+        RoaringNavigableMap64 rows = new RoaringNavigableMap64();
+        if (length == 0) {
+            return rows;
+        }
+        MemorySlice block =
+                blockCache.getBlockSlice(offset, length, RTreeIndexReader::verifiedBlock, false);
+        try {
+            rows.deserialize(block.getHeapMemory(), block.offset(), length - Integer.BYTES);
+            if (rows.getLongCardinality() != count) {
+                throw new IOException("Invalid R-tree bitmap row count.");
+            }
+            validateRow(rows.iterator().next());
+            validateRow(rows.last());
+            return rows;
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to read R-tree bitmap.", e);
+        }
+    }
+
+    private void validateRow(long id) throws IOException {
+        if (id < metadata.firstRow || id > metadata.lastRow || id >= totalRowCount) {
+            throw new IOException("Invalid R-tree row ID.");
+        }
+    }
+
+    private static MemorySlice verifiedBlock(byte[] bytes) {
+        try {
+            RTreeIndexFile.verify(bytes);
+            return MemorySlice.wrap(bytes);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    @Override
+    public void close() throws IOException {
+        try {
+            IOUtils.closeAll(blockCache, input);
+        } catch (IOException | RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException(e);
+        }
+    }
+}

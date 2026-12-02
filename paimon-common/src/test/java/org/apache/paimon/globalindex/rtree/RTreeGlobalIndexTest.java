@@ -23,7 +23,6 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
-import org.apache.paimon.fs.VectoredReadable;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
@@ -36,8 +35,8 @@ import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.UnionGlobalIndexReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
-import org.apache.paimon.globalindex.rtree.RTreeIndexReadContext.PageBlock;
 import org.apache.paimon.globalindex.sorted.SortedIndexOptions;
+import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.Predicate;
@@ -48,7 +47,6 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
 
 import org.apache.paimon.shade.guava30.com.google.common.io.Resources;
-import org.apache.paimon.shade.guava30.com.google.common.util.concurrent.ForwardingExecutorService;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -69,18 +67,13 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.paimon.geo.WkbTestUtils.line;
 import static org.apache.paimon.geo.WkbTestUtils.point;
 import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
-import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -118,7 +111,7 @@ class RTreeGlobalIndexTest {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {2, 3, 16, 256})
+    @ValueSource(ints = {2, 3, 16, 256, 5000})
     void testReloadedMultiFileIndexMatchesIndependentEnvelopeScan(int pageSize) throws Exception {
         RTreeGlobalIndexer indexer = indexer(pageSize, 4);
         List<byte[]> values = new ArrayList<>();
@@ -295,29 +288,29 @@ class RTreeGlobalIndexTest {
     }
 
     @Test
-    void testCacheIsSharedAcrossReadersAndSurvivesReaderClose() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 32);
-        List<byte[]> values = new ArrayList<>();
-        for (int i = 0; i < 128; i++) {
-            values.add(point(i, 0));
-        }
-        List<GlobalIndexIOMeta> files = write(indexer, values);
-        AtomicInteger opens = new AtomicInteger();
-        GlobalIndexFileReader counted =
+    void testSharesBlockCacheAcrossOpenReaders() throws Exception {
+        RTreeGlobalIndexer indexer = indexer(2, 1024);
+        List<GlobalIndexIOMeta> files =
+                write(indexer, Arrays.asList(point(0, 0), point(1, 1), point(2, 2)));
+        byte[] bytes = Files.readAllBytes(java.nio.file.Paths.get(files.get(0).filePath().toUri()));
+        List<MemoryInput> streams = new ArrayList<>();
+        GlobalIndexFileReader traced =
                 file -> {
-                    opens.incrementAndGet();
-                    return input.getInputStream(file);
+                    MemoryInput stream = new MemoryInput(bytes);
+                    streams.add(stream);
+                    return stream;
                 };
-        try (GlobalIndexReader reader =
-                indexer.createReader(counted, files, 128, null, newDirectExecutorService())) {
-            assertRows(reader.visitBBoxIntersects(ref, 0, 0, 0, 0), Collections.singletonList(0L));
+        try (GlobalIndexReader first =
+                        indexer.createReader(traced, files, 3, null, newDirectExecutorService());
+                GlobalIndexReader second =
+                        indexer.createReader(traced, files, 3, null, newDirectExecutorService())) {
+            assertRows(first.visitBBoxIntersects(ref, 0, 0, 0, 0), Collections.singletonList(0L));
+            assertRows(second.visitBBoxIntersects(ref, 0, 0, 0, 0), Collections.singletonList(0L));
+            assertThat(streams).hasSize(2);
+            assertThat(streams.get(0).reads).hasValue(3);
+            assertThat(streams.get(1).reads).hasValue(0);
         }
-        assertThat(opens).hasValue(1);
-        try (GlobalIndexReader reader =
-                indexer.createReader(counted, files, 128, null, newDirectExecutorService())) {
-            assertRows(reader.visitBBoxIntersects(ref, 0, 0, 0, 0), Collections.singletonList(0L));
-        }
-        assertThat(opens).hasValue(1);
+        assertThat(streams).allMatch(stream -> stream.closed);
     }
 
     @Test
@@ -340,76 +333,8 @@ class RTreeGlobalIndexTest {
     }
 
     @Test
-    void testAdjacentPagesAreCoalescedWithoutVectoredSupport() throws Exception {
+    void testOpensOnlyFilesThatMayMatch() throws Exception {
         RTreeGlobalIndexer indexer = indexer(2, 0);
-        List<byte[]> values = new ArrayList<>();
-        List<Long> expected = new ArrayList<>();
-        for (int i = 0; i < 128; i++) {
-            values.add(point(i, 0));
-            expected.add((long) i);
-        }
-        List<GlobalIndexIOMeta> files = write(indexer, values);
-        MemoryInput stream =
-                new MemoryInput(
-                        Files.readAllBytes(
-                                java.nio.file.Paths.get(files.get(0).filePath().toUri())));
-        try (GlobalIndexReader reader =
-                indexer.createReader(
-                        file -> stream, files, 128, null, newDirectExecutorService())) {
-            assertRows(reader.visitBBoxIntersects(ref, 0, 0, 127, 0), expected);
-        }
-        // Footer plus one range per level rather than 127 individual page requests.
-        assertThat(stream.reads.get()).isLessThanOrEqualTo(9);
-        assertThat(stream.closed).isTrue();
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testDisjointReadsAreParallelAndDrainedBeforeClose(boolean fail) throws Exception {
-        RTreeGlobalIndexer indexer = indexer(4, 0);
-        List<byte[]> values = new ArrayList<>();
-        List<Long> expected = new ArrayList<>();
-        for (int y = 0; y < 64; y++) {
-            for (int x = 0; x < 64; x++) {
-                values.add(point(x, y));
-                if (y == 32) {
-                    expected.add((long) y * 64 + x);
-                }
-            }
-        }
-        List<GlobalIndexIOMeta> files = write(indexer, values);
-        ParallelInput stream =
-                new ParallelInput(
-                        Files.readAllBytes(
-                                java.nio.file.Paths.get(files.get(0).filePath().toUri())),
-                        fail);
-        ExecutorService executor = Executors.newSingleThreadExecutor();
-        try (GlobalIndexReader reader =
-                indexer.createReader(file -> stream, files, values.size(), null, executor)) {
-            CompletableFuture<Optional<GlobalIndexResult>> future =
-                    reader.visitBBoxIntersects(ref, 0, 32, 63, 32);
-            if (fail) {
-                assertThatThrownBy(() -> future.get(10, TimeUnit.SECONDS))
-                        .hasRootCauseMessage("injected parallel read failure");
-            } else {
-                future.get(10, TimeUnit.SECONDS);
-                assertRows(future, expected);
-            }
-        } finally {
-            executor.shutdownNow();
-        }
-        assertThat(stream.maxActive.get()).isBetween(2, 4);
-        assertThat(stream.active.get()).isZero();
-        assertThat(stream.closedWhileActive).isFalse();
-        assertThat(stream.closed).isTrue();
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"bbox", "null", "non-null", "corrupt", "shards"})
-    void testBoundedFileQueries(String predicate) throws Exception {
-        Options options = new Options();
-        options.set(RTreeIndexOptions.READ_FILE_CONCURRENCY, 2);
-        RTreeGlobalIndexer indexer = new RTreeGlobalIndexer(field, options);
         List<byte[]> values =
                 Arrays.asList(
                         null,
@@ -421,278 +346,22 @@ class RTreeGlobalIndexTest {
                         null,
                         point(100, 0));
         List<GlobalIndexIOMeta> files = writeFiles(indexer, values, 2);
-        CountDownLatch started = new CountDownLatch(2);
-        CountDownLatch release = new CountDownLatch(1);
         AtomicInteger opens = new AtomicInteger();
-        AtomicInteger active = new AtomicInteger();
-        AtomicInteger peak = new AtomicInteger();
-        GlobalIndexFileReader tracked =
+        GlobalIndexFileReader counted =
                 file -> {
-                    byte[] bytes =
-                            Files.readAllBytes(java.nio.file.Paths.get(file.filePath().toUri()));
-                    if ("corrupt".equals(predicate) && file == files.get(0)) {
-                        bytes[bytes.length - RTreeIndexFile.FOOTER_SIZE] ^= 1;
-                    }
                     opens.incrementAndGet();
-                    peak.accumulateAndGet(active.incrementAndGet(), Math::max);
-                    started.countDown();
-                    try {
-                        if (!release.await(10, TimeUnit.SECONDS)) {
-                            throw new AssertionError("Files did not overlap");
-                        }
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new IOException(e);
-                    }
-                    return new MemoryInput(bytes) {
-                        @Override
-                        public void close() {
-                            super.close();
-                            active.decrementAndGet();
-                        }
-                    };
+                    return input.getInputStream(file);
                 };
-        ExecutorService executor = Executors.newFixedThreadPool("shards".equals(predicate) ? 3 : 6);
-        try (GlobalIndexReader reader =
-                "shards".equals(predicate)
-                        ? new UnionGlobalIndexReader(
-                                files.stream()
-                                        .map(
-                                                file ->
-                                                        indexer.createReader(
-                                                                tracked,
-                                                                Collections.singletonList(file),
-                                                                8,
-                                                                null,
-                                                                executor))
-                                        .collect(java.util.stream.Collectors.toList()))
-                        : indexer.createReader(tracked, files, 8, null, executor)) {
-            CompletableFuture<Optional<GlobalIndexResult>> result;
-            List<Long> expected;
-            if ("null".equals(predicate)) {
-                result = reader.visitIsNull(ref);
-                expected = Arrays.asList(0L, 2L, 4L, 6L);
-            } else if ("non-null".equals(predicate) || "shards".equals(predicate)) {
-                result = reader.visitIsNotNull(ref);
-                expected = Arrays.asList(1L, 3L, 5L, 7L);
-            } else {
-                result = reader.visitBBoxIntersects(ref, 0, 0, 2, 0);
-                expected = Arrays.asList(1L, 3L, 5L);
-            }
-            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
-            assertThat(result).isNotDone();
-            if ("shards".equals(predicate)) {
-                // The two active file reads leave the third executor thread available to other
-                // queries.
-                assertThat(executor.submit(() -> true).get(5, TimeUnit.SECONDS)).isTrue();
-            }
-            release.countDown();
-            if ("corrupt".equals(predicate)) {
-                assertThatThrownBy(() -> result.get(5, TimeUnit.SECONDS))
-                        .hasRootCauseMessage(
-                                "R-tree file footer disagrees with container metadata.");
-            } else {
-                result.get(5, TimeUnit.SECONDS);
-                assertRows(result, expected);
-                assertThat(opens.get()).isEqualTo("bbox".equals(predicate) ? 3 : 4);
-            }
-            assertThat(active).hasValue(0);
-            assertThat(peak).hasValue(2);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try (GlobalIndexReader reader = indexer.createReader(counted, files, 8, null, executor)) {
+            assertRows(reader.visitBBoxIntersects(ref, 0, 0, 2, 0), Arrays.asList(1L, 3L, 5L));
+            assertThat(opens).hasValue(3);
+            assertRows(reader.visitIsNull(ref), Arrays.asList(0L, 2L, 4L, 6L));
+            assertThat(opens).hasValue(4);
+            assertRows(reader.visitIsNotNull(ref), Arrays.asList(1L, 3L, 5L, 7L));
+            assertThat(opens).hasValue(4);
         } finally {
-            release.countDown();
             executor.shutdownNow();
-        }
-    }
-
-    @Test
-    void testRejectedWorkerDrainsAdmittedFile() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 0);
-        List<GlobalIndexIOMeta> files =
-                writeFiles(indexer, Arrays.asList(point(0, 0), point(1, 0)), 1);
-        CountDownLatch opened = new CountDownLatch(1);
-        CountDownLatch release = new CountDownLatch(1);
-        byte[] bytes = Files.readAllBytes(java.nio.file.Paths.get(files.get(0).filePath().toUri()));
-        MemoryInput stream = new MemoryInput(bytes);
-        GlobalIndexFileReader blocking =
-                file -> {
-                    assertThat(file).isSameAs(files.get(0));
-                    opened.countDown();
-                    try {
-                        if (!release.await(10, TimeUnit.SECONDS)) {
-                            throw new IOException("Timed out waiting for file release");
-                        }
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new IOException(e);
-                    }
-                    return stream;
-                };
-        ExecutorService pool = Executors.newSingleThreadExecutor();
-        ExecutorService rejecting =
-                new ForwardingExecutorService() {
-                    private int submissions;
-
-                    @Override
-                    protected ExecutorService delegate() {
-                        return pool;
-                    }
-
-                    @Override
-                    public void execute(Runnable command) {
-                        if (++submissions == 2) {
-                            try {
-                                assertThat(opened.await(5, TimeUnit.SECONDS)).isTrue();
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                                throw new AssertionError(e);
-                            }
-                            throw new RejectedExecutionException("injected rejection");
-                        }
-                        super.execute(command);
-                    }
-                };
-        try (GlobalIndexReader reader = indexer.createReader(blocking, files, 2, null, rejecting)) {
-            CompletableFuture<Optional<GlobalIndexResult>> query =
-                    reader.visitBBoxIntersects(ref, 0, 0, 1, 0);
-            assertThat(query).isNotDone();
-            release.countDown();
-            assertThatThrownBy(() -> query.get(5, TimeUnit.SECONDS))
-                    .hasRootCauseMessage("injected rejection");
-            assertThat(stream.closed).isTrue();
-        } finally {
-            release.countDown();
-            pool.shutdownNow();
-        }
-    }
-
-    @Test
-    void testRunningWorkerFinishesWhenExecutorDiscardsQueuedWorkers() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 0);
-        List<GlobalIndexIOMeta> files =
-                writeFiles(indexer, Arrays.asList(point(0, 0), point(1, 0)), 1);
-        CountDownLatch started = new CountDownLatch(1);
-        CountDownLatch release = new CountDownLatch(1);
-        List<byte[]> bodies = new ArrayList<>();
-        for (GlobalIndexIOMeta file : files) {
-            bodies.add(Files.readAllBytes(java.nio.file.Paths.get(file.filePath().toUri())));
-        }
-        GlobalIndexFileReader input =
-                file -> {
-                    started.countDown();
-                    if (!awaitUninterruptibly(release, 10, TimeUnit.SECONDS)) {
-                        throw new IOException("Timed out waiting for executor shutdown");
-                    }
-                    return new MemoryInput(bodies.get(files.indexOf(file)));
-                };
-        ExecutorService pool = Executors.newSingleThreadExecutor();
-        try (GlobalIndexReader reader = indexer.createReader(input, files, 2, null, pool)) {
-            CompletableFuture<Optional<GlobalIndexResult>> query =
-                    reader.visitBBoxIntersects(ref, 0, 0, 1, 0);
-            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
-            assertThat(pool.shutdownNow()).isNotEmpty();
-            release.countDown();
-            query.get(3, TimeUnit.SECONDS);
-            assertRows(query, Arrays.asList(0L, 1L));
-        } finally {
-            release.countDown();
-            pool.shutdownNow();
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testCompletionCanWaitForAnotherQueryOnTheSameReader(boolean failFirst) throws Exception {
-        Options options = new Options();
-        options.set(RTreeIndexOptions.READ_FILE_CONCURRENCY, 1);
-        RTreeGlobalIndexer indexer = new RTreeGlobalIndexer(field, options);
-        List<GlobalIndexIOMeta> files = write(indexer, Arrays.asList(null, point(0, 0)));
-        byte[] bytes = Files.readAllBytes(java.nio.file.Paths.get(files.get(0).filePath().toUri()));
-        CountDownLatch release = new CountDownLatch(1);
-        ExecutorService pool = Executors.newFixedThreadPool(2);
-        AtomicInteger opens = new AtomicInteger();
-        GlobalIndexFileReader input =
-                file -> {
-                    if (!awaitUninterruptibly(release, 5, TimeUnit.SECONDS)) {
-                        throw new IOException("Timed out waiting for callback registration");
-                    }
-                    if (failFirst && opens.getAndIncrement() == 0) {
-                        throw new IOException("Injected read failure");
-                    }
-                    return new MemoryInput(bytes);
-                };
-        try (GlobalIndexReader reader = indexer.createReader(input, files, 2, null, pool)) {
-            CompletableFuture<Optional<GlobalIndexResult>> next =
-                    reader.visitIsNull(ref)
-                            .handle(
-                                    (ignored, error) -> {
-                                        assertThat(error != null).isEqualTo(failFirst);
-                                        try {
-                                            return reader.visitIsNotNull(ref)
-                                                    .get(5, TimeUnit.SECONDS);
-                                        } catch (Exception e) {
-                                            throw new AssertionError(e);
-                                        }
-                                    });
-            release.countDown();
-            next.get(10, TimeUnit.SECONDS);
-            assertRows(next, Collections.singletonList(1L));
-        } finally {
-            release.countDown();
-            pool.shutdownNow();
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testCloseFailsQueuedReadsDuringOrAfterExecutorShutdown(boolean terminated)
-            throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 0);
-        List<GlobalIndexIOMeta> files = write(indexer, Collections.singletonList(point(1, 1)));
-        ExecutorService pool = Executors.newSingleThreadExecutor();
-        CountDownLatch started = new CountDownLatch(1);
-        CountDownLatch release = new CountDownLatch(1);
-        pool.submit(
-                () -> {
-                    started.countDown();
-                    awaitUninterruptibly(release);
-                });
-        GlobalIndexReader reader =
-                indexer.createReader(
-                        f -> {
-                            throw new AssertionError();
-                        },
-                        files,
-                        1,
-                        null,
-                        pool);
-        try (GlobalIndexReader sibling =
-                indexer.createReader(
-                        f -> {
-                            throw new AssertionError();
-                        },
-                        files,
-                        1,
-                        null,
-                        pool)) {
-            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
-            CompletableFuture<Optional<GlobalIndexResult>> siblingQuery =
-                    sibling.visitIsNotNull(ref);
-            sibling.close();
-            CompletableFuture<Optional<GlobalIndexResult>> pending = reader.visitIsNotNull(ref);
-            assertThat(pool.shutdownNow()).isNotEmpty();
-            if (terminated) {
-                release.countDown();
-                assertThat(pool.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
-            }
-            reader.close();
-            assertThatThrownBy(() -> pending.get(5, TimeUnit.SECONDS))
-                    .hasRootCauseInstanceOf(RejectedExecutionException.class);
-            assertThatThrownBy(() -> siblingQuery.get(5, TimeUnit.SECONDS))
-                    .hasRootCauseInstanceOf(RejectedExecutionException.class);
-        } finally {
-            release.countDown();
-            pool.shutdownNow();
-            reader.close();
         }
     }
 
@@ -719,86 +388,6 @@ class RTreeGlobalIndexTest {
     }
 
     @Test
-    void testFileConcurrencyMustBePositive() {
-        Options options = new Options();
-        options.set(RTreeIndexOptions.READ_FILE_CONCURRENCY, 0);
-        assertThatThrownBy(() -> new RTreeGlobalIndexer(field, options))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("file concurrency");
-    }
-
-    @Test
-    void testCacheBudgetAndFileIdentity() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 0);
-        GlobalIndexIOMeta first = write(indexer, Collections.singletonList(point(1, 1))).get(0);
-        GlobalIndexIOMeta second = write(indexer, Collections.singletonList(point(2, 2))).get(0);
-        RTreeIndexReadContext context = new RTreeIndexReadContext(200, 1);
-        RTreeIndexReadContext.FileKey a =
-                new RTreeIndexReadContext.FileKey(first, first.metadata());
-        RTreeIndexReadContext.FileKey b =
-                new RTreeIndexReadContext.FileKey(second, second.metadata());
-        PageBlock firstPage = new PageBlock(0, 92, new byte[92]);
-        PageBlock nextPage = new PageBlock(1, 92, new byte[92]);
-        context.put(a, firstPage);
-        context.put(b, new PageBlock(0, 92, new byte[92]));
-        assertThat(context.get(a, 0)).isSameAs(firstPage);
-        context.put(a, nextPage);
-        assertThat(context.cachedBytes()).isEqualTo(184);
-        assertThat(context.get(b, 0)).isNull();
-        // An oversized page must not displace useful cached pages.
-        context.put(b, new PageBlock(1, 201, new byte[201]));
-        assertThat(context.get(a, 0)).isSameAs(firstPage);
-        assertThat(context.get(a, 1)).isSameAs(nextPage);
-        // Reusing a path with different metadata must not reuse old pages.
-        RTreeIndexReadContext.FileKey changed =
-                new RTreeIndexReadContext.FileKey(first, second.metadata());
-        assertThat(context.get(changed, 0)).isNull();
-    }
-
-    @Test
-    void testOverlappingPageBlocksChargeLiveBackingArrays() throws Exception {
-        GlobalIndexIOMeta file =
-                write(indexer(2, 0), Collections.singletonList(point(1, 1))).get(0);
-        RTreeIndexReadContext.FileKey key =
-                new RTreeIndexReadContext.FileKey(file, file.metadata());
-        RTreeIndexReadContext context = new RTreeIndexReadContext(4, 1);
-        PageBlock first = new PageBlock(0, 1, new byte[] {10, 11});
-        PageBlock overlap = new PageBlock(1, 1, new byte[] {11, 12});
-        context.put(key, first);
-        context.put(key, overlap);
-        assertThat(context.cachedBytes()).isEqualTo(4);
-        assertThat(context.get(key, 0)).isSameAs(first);
-        assertThat(context.get(key, 1)).isSameAs(overlap);
-        assertThat(context.get(key, 2)).isSameAs(overlap);
-
-        context.put(key, new PageBlock(3, 1, new byte[] {13}));
-        assertThat(context.get(key, 0)).isNull();
-        assertThat(context.cachedBytes()).isEqualTo(3);
-        // A query holding the evicted block can still read it with its own cursor.
-        assertThat(first.page(1).get()).isEqualTo((byte) 11);
-        assertThat(overlap.page(1).get()).isEqualTo((byte) 11);
-        assertThat(overlap.page(2).get()).isEqualTo((byte) 12);
-    }
-
-    @Test
-    void testOversizedBlockCachesOnlyWholePagesThatFit() throws Exception {
-        GlobalIndexIOMeta file =
-                write(indexer(2, 0), Collections.singletonList(point(1, 1))).get(0);
-        RTreeIndexReadContext.FileKey key =
-                new RTreeIndexReadContext.FileKey(file, file.metadata());
-        RTreeIndexReadContext context = new RTreeIndexReadContext(5, 1);
-        PageBlock source = new PageBlock(7, 2, new byte[] {10, 11, 12, 13, 14, 15});
-        context.put(key, source);
-        assertThat(context.cachedBytes()).isEqualTo(4);
-        assertThat(context.get(key, 7)).isNull();
-        PageBlock tail = context.get(key, 8);
-        assertThat(tail).isNotSameAs(source);
-        assertThat(context.get(key, 9)).isSameAs(tail);
-        assertThat(tail.page(8).getShort()).isEqualTo((short) 0x0c0d);
-        assertThat(tail.page(9).getShort()).isEqualTo((short) 0x0e0f);
-    }
-
-    @Test
     void testChecksumUsesIndividualPageBoundariesInMergedRead() throws IOException {
         byte[] a = {1, 2, 3, 4, 0, 0, 0, 0};
         byte[] b = {5, 6, 7, 8, 0, 0, 0, 0};
@@ -811,54 +400,6 @@ class RTreeGlobalIndexTest {
         assertThatThrownBy(() -> RTreeIndexFile.verify(merged, 8, 8))
                 .isInstanceOf(IOException.class)
                 .hasMessageContaining("checksum");
-    }
-
-    @Test
-    void testQueryInterruptionDrainsPositionedReadsBeforeClose() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(4, 0);
-        List<byte[]> values = new ArrayList<>();
-        List<Long> expected = new ArrayList<>();
-        for (int y = 0; y < 64; y++) {
-            for (int x = 0; x < 64; x++) {
-                values.add(point(x, y));
-                if (y == 32) {
-                    expected.add((long) y * 64 + x);
-                }
-            }
-        }
-        List<GlobalIndexIOMeta> files = write(indexer, values);
-        CountDownLatch started = new CountDownLatch(4);
-        CountDownLatch release = new CountDownLatch(1);
-        ParallelInput stream =
-                new ParallelInput(
-                        Files.readAllBytes(
-                                java.nio.file.Paths.get(files.get(0).filePath().toUri())),
-                        false,
-                        started,
-                        release);
-        ExecutorService executor = Executors.newSingleThreadExecutor();
-        try (GlobalIndexReader reader =
-                indexer.createReader(file -> stream, files, values.size(), null, executor)) {
-            CompletableFuture<Optional<GlobalIndexResult>> future =
-                    reader.visitBBoxIntersects(ref, 0, 32, 63, 32);
-            try {
-                assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
-                executor.shutdownNow();
-                // Held I/O must keep both the query and stream alive after interruption.
-                assertThatThrownBy(() -> future.get(100, TimeUnit.MILLISECONDS))
-                        .isInstanceOf(TimeoutException.class);
-                assertThat(stream.closed).isFalse();
-            } finally {
-                release.countDown();
-            }
-            future.get(10, TimeUnit.SECONDS);
-            assertRows(future, expected);
-        } finally {
-            release.countDown();
-            executor.shutdownNow();
-        }
-        assertThat(stream.closedWhileActive).isFalse();
-        assertThat(stream.closed).isTrue();
     }
 
     @Test
@@ -937,7 +478,7 @@ class RTreeGlobalIndexTest {
                                                         : reader.visitBBoxIntersects(
                                                                 ref, -1, -1, 3, 3))
                                                 .join())
-                        .hasCauseInstanceOf(java.io.UncheckedIOException.class);
+                        .hasRootCauseInstanceOf(IOException.class);
             }
         }
     }
@@ -946,7 +487,7 @@ class RTreeGlobalIndexTest {
     void testOptionsDiscoveryWriterLifecycleAndMalformedInput() throws Exception {
         Options options = new Options();
         options.set("global-index.rtree.index-columns", "geom");
-        options.set("fields.geom.index-options", "{\"page-size\":2}");
+        options.set("fields.geom.index-options", "{\"block-size\":\"92 b\"}");
         GlobalIndexer resolved =
                 GlobalIndexer.create("rtree", Collections.singletonList(field), options);
         assertThat(resolved).isInstanceOf(RTreeGlobalIndexer.class);
@@ -979,10 +520,12 @@ class RTreeGlobalIndexTest {
                                             new DataField(1, "bad", type), new Options()))
                     .hasMessageContaining("GEOMETRY");
         }
-        for (int pageSize : new int[] {0, 1, 4097}) {
-            assertThatThrownBy(() -> indexer(pageSize, 0)).hasMessageContaining("page size");
+        for (long blockSize : new long[] {0, 91, (long) Integer.MAX_VALUE + 1}) {
+            Options invalid = new Options();
+            invalid.set(RTreeIndexOptions.BLOCK_SIZE, MemorySize.ofBytes(blockSize));
+            assertThatThrownBy(() -> new RTreeGlobalIndexer(field, invalid))
+                    .hasMessageContaining("block size");
         }
-        assertThatThrownBy(() -> indexer(2, -1)).hasMessageContaining("cache page count");
     }
 
     @Test
@@ -1161,28 +704,30 @@ class RTreeGlobalIndexTest {
                         return output.newOutputStream(filePath);
                     }
                 };
+        int pageCapacity = 1638;
         Object point = new RTreeIndexKeyExtractor().key(BoundingBox.of(1, 1, 1, 1));
         List<GlobalIndexIOMeta> files;
         try (RTreeIndexWriter writer = indexer.createSortedWriter(streamed)) {
-            for (int i = 0; i < 4096; i++) {
+            for (int i = 0; i < pageCapacity; i++) {
                 writer.write(point, i);
             }
-            assertThat(Files.size(path)).isEqualTo(RTreeIndexFile.pageBytes(4096));
-            writer.write(point, 4096);
+            assertThat(Files.size(path)).isEqualTo(65_532);
+            writer.write(point, pageCapacity);
             files = metas(writer.finish());
         }
 
-        RTreeIndexFile.Metadata footer = RTreeIndexFile.Metadata.read(files.get(0), 4097);
-        assertThat(footer.pageSize).isEqualTo(4096);
+        RTreeIndexFile.Metadata footer =
+                RTreeIndexFile.Metadata.read(files.get(0), pageCapacity + 1);
+        assertThat(footer.pageSize).isEqualTo(pageCapacity);
         assertThat(footer.pages).isEqualTo(3);
-        try (GlobalIndexReader reader = reader(indexer, files, 4097)) {
+        try (GlobalIndexReader reader = reader(indexer, files, pageCapacity + 1)) {
             assertThat(
                             reader.visitBBoxIntersects(ref, 1, 1, 1, 1)
                                     .join()
                                     .get()
                                     .results()
                                     .getLongCardinality())
-                    .isEqualTo(4097);
+                    .isEqualTo(pageCapacity + 1);
         }
     }
 
@@ -1247,33 +792,30 @@ class RTreeGlobalIndexTest {
                                 return super.read(target, offset, length);
                             }
                         };
+        RTreeGlobalIndexer indexer = indexer(3, 0);
+        List<GlobalIndexIOMeta> files = Collections.singletonList(file);
         try (GlobalIndexReader reader =
-                indexer(3, 0)
-                        .createReader(
-                                traced,
-                                Collections.singletonList(file),
-                                totalRows,
-                                null,
-                                newDirectExecutorService())) {
+                indexer.createReader(traced, files, totalRows, null, newDirectExecutorService())) {
             reader.visitIsNull(ref).join();
             reader.visitIsNotNull(ref).join();
+            reader.visitIsNull(ref).join();
             assertThat(offsets)
-                    .containsExactly(
-                            footerOffset, (long) rowsOffset, footerOffset, (long) nonNullOffset);
+                    .containsExactly(footerOffset, (long) rowsOffset, (long) nonNullOffset);
             assertThat(lengths)
-                    .containsExactly(
-                            RTreeIndexFile.FOOTER_SIZE,
-                            meta.nullsSize,
-                            RTreeIndexFile.FOOTER_SIZE,
-                            meta.nonNullsSize);
-
-            bytes[rowsOffset] ^= 1;
+                    .containsExactly(RTreeIndexFile.FOOTER_SIZE, meta.nullsSize, meta.nonNullsSize);
+        }
+        bytes[rowsOffset] ^= 1;
+        try (GlobalIndexReader reader =
+                indexer.createReader(traced, files, totalRows, null, newDirectExecutorService())) {
             assertThatThrownBy(() -> reader.visitIsNull(ref).join())
                     .hasRootCauseMessage("R-tree checksum mismatch.");
             assertThat(reader.visitIsNotNull(ref).join().get().results().getLongCardinality())
                     .isEqualTo(54);
-            bytes[rowsOffset] ^= 1;
-            bytes[nonNullOffset] ^= 1;
+        }
+        bytes[rowsOffset] ^= 1;
+        bytes[nonNullOffset] ^= 1;
+        try (GlobalIndexReader reader =
+                indexer.createReader(traced, files, totalRows, null, newDirectExecutorService())) {
             assertThatThrownBy(() -> reader.visitIsNotNull(ref).join())
                     .hasRootCauseMessage("R-tree checksum mismatch.");
             assertThat(reader.visitIsNull(ref).join().get().results().getLongCardinality())
@@ -1307,8 +849,10 @@ class RTreeGlobalIndexTest {
 
     private RTreeGlobalIndexer indexer(int pageSize, int cachePages) {
         Options options = new Options();
-        options.set(RTreeIndexOptions.PAGE_SIZE, pageSize);
-        options.set(RTreeIndexOptions.READ_CACHE_PAGES, cachePages);
+        int blockSize = RTreeIndexFile.pageBytes(pageSize);
+        options.set(RTreeIndexOptions.BLOCK_SIZE, MemorySize.ofBytes(blockSize));
+        options.set(
+                RTreeIndexOptions.CACHE_SIZE, MemorySize.ofBytes((long) cachePages * blockSize));
         return new RTreeGlobalIndexer(field, options);
     }
 
@@ -1398,67 +942,6 @@ class RTreeGlobalIndexTest {
         @Override
         public void close() {
             closed = true;
-        }
-    }
-
-    private static final class ParallelInput extends MemoryInput implements VectoredReadable {
-        private final byte[] pageData;
-        private final boolean fail;
-        private final CountDownLatch started;
-        private final CountDownLatch release;
-        private final CountDownLatch leafReads = new CountDownLatch(2);
-        private final AtomicInteger active = new AtomicInteger();
-        private final AtomicInteger maxActive = new AtomicInteger();
-        private volatile boolean closedWhileActive;
-
-        ParallelInput(byte[] bytes, boolean fail) {
-            this(bytes, fail, null, null);
-        }
-
-        ParallelInput(byte[] bytes, boolean fail, CountDownLatch started, CountDownLatch release) {
-            super(bytes);
-            this.pageData = bytes;
-            this.fail = fail;
-            this.started = started;
-            this.release = release;
-        }
-
-        @Override
-        public int pread(long position, byte[] target, int offset, int length) throws IOException {
-            int running = active.incrementAndGet();
-            maxActive.accumulateAndGet(running, Math::max);
-            try {
-                if (ByteBuffer.wrap(pageData).getInt((int) position + Integer.BYTES) == 0) {
-                    leafReads.countDown();
-                    try {
-                        if (!leafReads.await(2, TimeUnit.SECONDS)) {
-                            throw new IOException("Expected overlapping leaf reads");
-                        }
-                        if (started != null) {
-                            started.countDown();
-                            if (!release.await(10, TimeUnit.SECONDS)) {
-                                throw new IOException("Timed out waiting for test read release");
-                            }
-                        }
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new IOException(e);
-                    }
-                    if (fail) {
-                        throw new IOException("injected parallel read failure");
-                    }
-                }
-                System.arraycopy(bytes, (int) position, target, offset, length);
-                return length;
-            } finally {
-                active.decrementAndGet();
-            }
-        }
-
-        @Override
-        public void close() {
-            closedWhileActive = active.get() != 0;
-            super.close();
         }
     }
 }
