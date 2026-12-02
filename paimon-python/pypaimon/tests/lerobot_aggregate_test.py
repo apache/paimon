@@ -75,6 +75,36 @@ def test_metadata_writer_fallback_covers_import_and_append(setup):
     assert rows(conn, "metadata_writers_frames").num_rows == 10
 
 
+def test_load_creates_and_append_extends_one_group(setup):
+    from pypaimon.multimodal.lerobot import load_from_lerobot
+
+    conn, sources = setup
+    conn.load_from_lerobot("robot", sources[0], options={"target-file-size": "256 mb"})
+    with pytest.raises(ValueError, match="already exists"):
+        conn.load_from_lerobot("robot", sources[1])
+    with pytest.raises(ValueError, match="cannot change table options"):
+        load_from_lerobot(conn, "robot", sources[1], append=True, options={"target-file-size": "64 mb"})
+    conn.append_to_lerobot("robot", sources[1])
+
+    assert set(conn.catalog.list_tables("default")) == {"robot_frames", "robot_episodes", "robot_datasets"}
+    assert rows(conn, "robot_frames").num_rows == 10
+    assert_dataset_uuids(conn, "robot", 2)
+
+
+@pytest.mark.parametrize("component", ["frames", "episodes"])
+def test_append_rejects_partial_group(setup, component):
+    conn, sources = setup
+    conn.load_from_lerobot("robot", sources[0])
+    conn.drop_table("robot_" + component)
+    remaining = set(conn.catalog.list_tables("default"))
+    with pytest.raises(TableNotExistException):
+        conn.append_to_lerobot("robot", sources[1])
+    if component == "frames":
+        with pytest.raises(ValueError, match="incomplete"):
+            conn.load_from_lerobot("robot", sources[1])
+    assert set(conn.catalog.list_tables("default")) == remaining
+
+
 def variant_value(value):
     return None if value is None else GenericVariant.from_arrow_struct(value).to_python()
 
@@ -1257,14 +1287,15 @@ def test_video_sources_with_identical_paths(tmp_path, import_parallelism):
         video = variant_value(episode["videos"])
         assert set(video) == {"camera/" + suffix for suffix in (
             "chunk_index", "file_index", "from_timestamp", "to_timestamp")}
-    for source_index, uri in enumerate(sources):
-        descriptor = VideoFrameDescriptor.deserialize(
-            imported["camera"][source_index * 5].as_py()).payload_descriptor
-        reader = table.file_io.uri_reader_factory.create(descriptor.uri)
-        stored_mp4 = Blob.from_descriptor(reader, descriptor).to_data()
-        original_mp4 = (Path(uri[7:]) /
-                        "videos/camera/chunk-000/file-000.mp4").read_bytes()
-        assert stored_mp4 == original_mp4
+    if import_parallelism == 1:
+        for source_index, uri in enumerate(sources):
+            descriptor = VideoFrameDescriptor.deserialize(
+                imported["camera"][source_index * 5].as_py()).payload_descriptor
+            reader = table.file_io.uri_reader_factory.create(descriptor.uri)
+            stored_mp4 = Blob.from_descriptor(reader, descriptor).to_data()
+            original_mp4 = (Path(uri[7:]) /
+                            "videos/camera/chunk-000/file-000.mp4").read_bytes()
+            assert stored_mp4 == original_mp4
     dataset = pm.PaimonLeRobotDataset(conn.get_table("merged_frames"), tag_name="train", video_backend="pyav")
     assert dataset[0]["camera"].mean().item() < 0.05
     assert dataset[5]["camera"].mean().item() > 0.3
@@ -2207,6 +2238,8 @@ def test_ray_groups_within_each_source(setup, ray_cluster, multiple):
     def track_remote(**options):
         def decorate(function):
             worker = remote(**options)(function)
+            if isinstance(function, type):
+                return worker
 
             class TrackedWorker:
                 def remote(self, *args):
@@ -2569,8 +2602,8 @@ def test_schema_evolution_option_requires_boolean(tmp_path, value):
 
 
 @pytest.mark.parametrize("import_parallelism", [1, 2], indirect=True)
-@pytest.mark.parametrize("via_load", [False, True])
-def test_append_evolves_frame_and_dataset_columns(setup, tmp_path, import_parallelism, via_load):
+@pytest.mark.parametrize("via_module", [False, True])
+def test_append_evolves_frame_and_dataset_columns(setup, tmp_path, import_parallelism, via_module):
     pytest.importorskip("datasets")
     pytest.importorskip("torch")
     conn, sources = setup
@@ -2585,7 +2618,7 @@ def test_append_evolves_frame_and_dataset_columns(setup, tmp_path, import_parall
     (tmp_path / "third/notes.md").write_text("# Third dataset")
     kwargs = dict(parallelism=import_parallelism, tag_name="after", dataset_name="third",
                   extra_dataset_fields={"notes": "notes.md"})
-    if via_load:
+    if via_module:
         from pypaimon.multimodal.lerobot import load_from_lerobot
         load_from_lerobot(conn, "merged", third, append=True, **kwargs)
     else:

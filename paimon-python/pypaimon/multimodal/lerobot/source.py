@@ -271,17 +271,24 @@ class _RemoteLeRobotDataset:
         "data/file_index",
     ]
 
-    def __init__(self, source, info):
+    def __init__(self, source, info, *, worker_index=None):
         self.source = source
         self.root = source.path
         self._file_io = source.file_io
-        self._episodes = self._load_episodes(info)
-        self._tasks = self._load_tasks(info)
+        if worker_index is None:
+            self._episodes = self._load_episodes(info)
+            self._tasks = self._load_tasks(info)
+            self._data_ranges = self._build_data_ranges(info)
+        else:
+            self._episodes, self._tasks, self._data_ranges = worker_index
         self.meta = _RemoteLeRobotMeta(info, self._episodes, self._tasks)
         self._episode_starts = self._episodes.starts
-        self._data_ranges = self._build_data_ranges(info)
         self._cached_data_path = None
         self._cached_data_table = None
+
+    def _worker_index(self):
+        """Share validated metadata without passing FileIO or cached frame data."""
+        return self._episodes, self._tasks, self._data_ranges
 
     def __len__(self):
         return int(self.meta.info.get("total_frames", 0))

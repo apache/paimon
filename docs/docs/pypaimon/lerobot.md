@@ -178,7 +178,8 @@ conn.load_from_lerobot(
 ```
 
 The call returns `None` on success. Omitting `tag_name` imports the tables
-without creating tags. The importer requires a new target and a non-empty source.
+without creating tags. The importer requires a non-empty source.
+An existing target is an error by default.
 
 Pass an ordered list to merge sources into one table group. `robot_merged` is
 just an example prefix; choose any unused name:
@@ -298,27 +299,17 @@ removing suffixes, and names that overwrite standard `_datasets` columns are
 rejected before creating target tables. Training readers project only required
 source metadata and skip extra text columns.
 
-Append another Dataset to a source-local group with `append_to_lerobot`:
+Append another Dataset to an existing source-local group with `append_to_lerobot`.
 
 ```python
 conn.load_from_lerobot("robot_merged", ["/data/source_a", "/data/source_b"])
 conn.append_to_lerobot("robot_merged", "/data/source_c", tag_name="after-append")
 ```
 
-One driver submits and commits the entire append; Ray workers can prepare its
-sources concurrently. Do not run separate `append_to_lerobot` calls against the
-same table group at the same time. The three component tables do not share a
-transaction, so interleaved appends can leave the group inconsistent. Queue
-additional appends through the same driver. To append multiple sources with
-Ray-parallel preparation:
-
-```python
-import ray
-
-ray.init(address="auto")
-conn.append_to_lerobot("robot_merged", ["/data/source_d", "/data/source_e"],
-                       parallelism=2)
-```
+The target must be a complete LeRobot table group. Table options are set during
+creation. Serialize imports to the same table group because its three component
+tables commit separately. Pass a source list to prepare multiple sources in a
+single call with Ray.
 
 If source C adds `humidity`, the append adds that column to `_frames`, keeps A
 and B, and reads their humidity values as null. New `extra_dataset_fields` columns
@@ -355,10 +346,25 @@ conn.load_from_lerobot(table_name="robot_data", source="oss://source-bucket/lero
                        parallelism=8)
 ```
 
-The default `parallelism=1` uses one process. Ray groups Episodes within each source,
-keeping shared files together and limiting total concurrency to `parallelism`.
-Workers need source and target
-storage access; pass OSS `source_options` as above. Ray accepts FileIO URIs or
+The default `parallelism=1` uses one process. With an integer greater than one,
+Ray partitions each source into up to that many contiguous Episode ranges and
+applies the same limit to the number of outstanding tasks across all sources.
+
+With `parallelism="auto"`, the SDK estimates one task per about 4 GiB of
+source data. It counts each referenced Parquet and video file once, including
+files shared by several Episodes. If source sizes are unavailable, it estimates
+a task per million frames.
+Set `max_parallelism` to the maximum number of running and queued tasks across
+the sources in one import. The default limit is 16.
+For example, `parallelism="auto", max_parallelism=8` can run hundreds of tasks
+with only eight outstanding at a time.
+
+Ray splits at Episode boundaries and balances frame counts. With
+`write.lerobot.remux-episodes=false`, it favors cuts that share fewer source
+MP4s across tasks. Each task requests one logical CPU and reuses files within
+its range.
+Workers need source and target storage access. Pass OSS `source_options` as
+above. Ray accepts FileIO URIs or
 shared directories, not Hub IDs. Keep the source unchanged during import.
 Failed imports may leave partial tables; retry with a new name.
 
@@ -396,14 +402,28 @@ Scalars map to scalar types, numeric tensors to `ARRAY` (nested for higher ranks
 and images to `BLOB`. Tensor shapes remain in the feature metadata; images keep
 their compressed bytes. Previously imported `VECTOR` features remain readable.
 
-Video features map to `BLOB`. Each MP4 is copied once per aligned file group for range
-reads. Imports require a bucket-unaware table and check rolling before each Episode. Use
+Video features map to `BLOB`. Original MP4 payloads are reused across Episodes
+within a writer; a size threshold alone does not roll a shared video at each
+Episode boundary. Normal-data and vector size limits, and explicit row limits,
+still apply at Episode boundaries. Imports require a bucket-unaware table. Use
 `VideoFrameCollator` for scans or `PaimonLeRobotDataset` for training.
 
-By default, imports copy the original videos. Set
-`options={"write.lerobot.remux-episodes": "true"}` to split them by Episode without
-re-encoding (requires PyAV 14.2+), retaining decoding dependencies. Each clip is limited
-to 64 MiB and 65,536 packets; unsupported timestamps fail the import.
+The `write.lerobot.remux-episodes` option controls video writes:
+
+- `false` (default) copies MP4s owned by one task whole. For an MP4 shared
+  across Ray tasks, each task remuxes the range from its first requested video
+  timestamp to its last into one temporary MP4. The task's Episodes share that
+  clip through their frame indexes. If the clip cannot safely preserve the
+  requested frames, the task copies the source MP4 whole. Ray removes temporary
+  clips after use.
+- `true` remuxes each Episode into its own MP4, with a 64 MiB and 65,536 packet
+  limit per clip.
+
+Remux requires PyAV 14.2+ and copies encoded packets. It retains decoding
+dependencies and stops at the first following keyframe when all requested
+frames are available. Frame timestamps must match the source video. Remux uses
+a 1 MiB input buffer and retains up to 64 MiB of remote source blocks per writer
+for reuse across adjacent Episodes.
 
 ## Capture LeRobot frames directly into Paimon
 
