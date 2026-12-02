@@ -309,11 +309,34 @@ def test_merge_without_source_stats_allows_later_append(tmp_path):
 
 
 @pytest.mark.python_read
-def test_merge_reuses_decoded_parquet_row_groups(tmp_path):
+@pytest.mark.python_write
+@pytest.mark.parametrize("wide", [False, True])
+def test_merge_reuses_decoded_parquet_row_groups(tmp_path, wide):
     from pypaimon.execution.python.read.reader.format_pyarrow_reader import FormatPyArrowReader
+    from pypaimon.execution.python.read.reader.parquet_page_index_reader import ParquetPageIndexReader
 
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
-    conn.load_from_lerobot("stored", source(tmp_path / "a", frames=4200))
+    uri = source(tmp_path / "a", frames=4200)
+    if wide:
+        root = Path(uri[7:])
+        path = root / "data/chunk-000/file-000.parquet"
+        data = pq.read_table(path)
+        values = np.arange(4200 * 4096, dtype=np.float32).reshape(4200, 4096)
+        data = data.set_column(data.schema.get_field_index("observation.state"), "observation.state",
+                               pa.ListArray.from_arrays(pa.array(np.arange(4201) * 4096, type=pa.int32()),
+                                                        pa.array(values.ravel())))
+        pq.write_table(data, path)
+        info_path = root / "meta/info.json"
+        info = json.loads(info_path.read_text())
+        info["features"]["observation.state"].update(shape=[4096], names=None)
+        info_path.write_text(json.dumps(info))
+        stats_path = root / "meta/stats.json"
+        stats = json.loads(stats_path.read_text())
+        stats["observation.state"] = {name: getattr(values, name)(axis=0).tolist()
+                                      for name in ("min", "max", "mean", "std")}
+        stats["observation.state"]["count"] = [4200]
+        stats_path.write_text(json.dumps(stats))
+    conn.load_from_lerobot("stored", uri)
     decoded = []
     original = FormatPyArrowReader._read_parquet_row_group_batches
 
@@ -323,10 +346,20 @@ def test_merge_reuses_decoded_parquet_row_groups(tmp_path):
                 decoded.append(batch.num_rows)
             yield batch
 
-    with patch.object(FormatPyArrowReader, "_read_parquet_row_group_batches", tracked):
+    with patch.object(FormatPyArrowReader, "_read_parquet_row_group_batches", tracked), \
+            patch.object(ParquetPageIndexReader, "read_row_group", autospec=True,
+                         side_effect=ParquetPageIndexReader.read_row_group) as pages:
         conn.merge_lerobot_datasets("merged", "stored")
-    assert sum(decoded) == 4200
-    assert rows(conn, "merged_frames")["index"].to_pylist() == list(range(4200))
+    if wide:
+        assert sum(decoded) == 0
+        assert pages.call_count >= 7
+    else:
+        assert sum(decoded) == 4200
+    result = rows(conn, "merged_frames")
+    assert result["index"].to_pylist() == list(range(4200))
+    if wide:
+        np.testing.assert_array_equal(result["observation.state"].combine_chunks().values.to_numpy(),
+                                      values.ravel())
 
 
 @pytest.mark.python_plan
