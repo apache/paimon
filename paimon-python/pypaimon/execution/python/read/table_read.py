@@ -529,10 +529,6 @@ class PythonTableRead:
         elif read.table.options.data_evolution_enabled():
             if nested_name_paths and any(
                     len(p) > 1 for p in nested_name_paths):
-                if not self._only_map_key_nested_paths():
-                    raise NotImplementedError(
-                        "ROW nested-field projection on data-evolution tables "
-                        "is not yet supported")
                 scan_read_type = read._with_predicate_extra_fields(
                     self._widen_to_top_level_for_merge(nested_name_paths))
                 outer_extract_name_paths = nested_name_paths

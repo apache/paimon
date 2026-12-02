@@ -160,14 +160,7 @@ def test_data_evolution_partial_row_keeps_arrow_boundary(tmp_path, read_backend)
             'user_id': 'id', 'city': 'profile.city', 'source': "attributes['source']",
         })
         read, splits = builder.new_read(), builder.new_scan().plan().splits()
-        if read_backend == 'python':
-            message = 'ROW nested-field projection on data-evolution tables is not yet supported'
-            with pytest.raises(NotImplementedError, match=message):
-                read.to_arrow(splits)
-            with pytest.raises(NotImplementedError, match=message):
-                read.to_torch(splits, streaming=False)
-        else:
-            _assert_materialized_indexing(read, splits)
+        _assert_materialized_indexing(read, splits)
 
 
 @pytest.mark.parametrize('limit', [None, 0, 1, 3])
@@ -204,3 +197,96 @@ def test_named_map_keeps_authorization_boundary(projected_table):
             read.to_arrow(splits)
         with pytest.raises(NotImplementedError, match='with query authorization'):
             read.to_torch(splits, streaming=False)
+
+
+@pytest.mark.parametrize('filter_first', [True, False])
+@pytest.mark.parametrize('read_backend', ['python'], indirect=True)
+def test_data_evolution_named_whole_row_and_nested_field_with_filter(
+        tmp_path, filter_first, read_backend):
+    schema = pa.schema([
+        pa.field('id', pa.int64(), nullable=False),
+        ('detail_city', pa.string()),
+        ('detail', pa.struct([
+            ('city', pa.string()),
+            ('origin', pa.string()),
+        ])),
+    ])
+    options = {
+        'bucket': '-1',
+        'file.format': 'parquet',
+        'data-evolution.enabled': 'true',
+        'row-tracking.enabled': 'true',
+        'read.native.enabled': 'false',
+        'scan.native-plan.enabled': 'false',
+        'write.native.enabled': 'false',
+        'commit.native.enabled': 'false',
+    }
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('db', True)
+    catalog.create_table(
+        'db.t', Schema.from_pyarrow_schema(schema, options=options), False)
+    table = catalog.get_table('db.t')
+
+    def write_commit(rows):
+        writer_builder = table.new_batch_write_builder()
+        writer, commit = writer_builder.new_write(), writer_builder.new_commit()
+        try:
+            writer.write_arrow(pa.Table.from_pylist(rows, schema=schema))
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+
+    # First commit contains one matching and one nonmatching physical row.
+    write_commit([
+        {
+            'id': 1,
+            'detail_city': 'east',
+            'detail': {'city': 'Rome', 'origin': 'A'},
+        },
+        {
+            'id': 2,
+            'detail_city': 'west',
+            'detail': {'city': 'east', 'origin': 'B'},
+        },
+    ])
+
+    # Second commit adds two more rows matching the physical-column filter.
+    write_commit([
+        {
+            'id': 3,
+            'detail_city': 'east',
+            'detail': {'city': 'Paris', 'origin': 'C'},
+        },
+        {
+            'id': 4,
+            'detail_city': 'east',
+            'detail': {'city': 'Berlin', 'origin': 'D'},
+        },
+    ])
+
+    with torch_named_projection_test._read_with_backend(
+            table, read_backend) as table:
+        builder = table.new_read_builder()
+        if filter_first:
+            builder.with_filter("detail_city = 'east'")
+
+        builder.with_projection({
+            'id': 'id',
+            'payload': 'detail',
+            'city': 'detail.city',
+        })
+
+        if not filter_first:
+            builder.with_filter("detail_city = 'east'")
+
+        read = builder.new_read()
+        splits = builder.new_scan().plan().splits()
+        result = read.to_arrow(splits, parallelism=1).to_pylist()
+
+    assert sorted(result, key=lambda row: row['id']) == [
+        {'id': 1, 'payload': {'city': 'Rome', 'origin': 'A'}, 'city': 'Rome'},
+        {'id': 3, 'payload': {'city': 'Paris', 'origin': 'C'}, 'city': 'Paris'},
+        {'id': 4, 'payload': {'city': 'Berlin', 'origin': 'D'}, 'city': 'Berlin'},
+    ]
