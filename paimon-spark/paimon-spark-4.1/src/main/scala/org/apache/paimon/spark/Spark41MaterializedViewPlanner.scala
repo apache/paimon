@@ -79,9 +79,10 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
       case filter: Filter => filter.condition.exists(_.isInstanceOf[SubqueryExpression])
       case aggregate: Aggregate =>
         aggregate.groupingExpressions.size > 1 ||
-        aggregate.groupingExpressions.exists(_.isInstanceOf[BaseGroupingSets])
+        aggregate.groupingExpressions.exists(_.isInstanceOf[BaseGroupingSets]) ||
+        aggregate.child.exists(_.isInstanceOf[Aggregate])
       case project: Project =>
-        project.projectList.exists(_.exists {
+        project.child.exists(_.isInstanceOf[Aggregate]) || project.projectList.exists(_.exists {
           case function: UnresolvedFunction =>
             RowGenerators.contains(function.nameParts.last.toLowerCase(Locale.ROOT)) &&
             SparkMaterializedView.isBuiltin(function.nameParts)
@@ -166,7 +167,8 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
   }
 
   override def preferIncrementalQuery(plan: LogicalPlan): Boolean =
-    SparkMaterializedQueryRefresh.preferIncrementalQuery(plan)
+    SparkMaterializedQueryRefresh.preferIncrementalQuery(plan) ||
+      SparkMaterializedIntermediateRefresh.supportsDistinctCount(plan)
 
   override def bind(
       spark: SparkSession,
@@ -174,7 +176,7 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
       catalog: StagingTableCatalog,
       identifier: Identifier,
       creating: Boolean): FileStoreTable => Unit =
-    SparkGroupedTopKRefresh.bind(
+    SparkMaterializedIntermediateRefresh.bind(
       spark,
       plan,
       catalog,

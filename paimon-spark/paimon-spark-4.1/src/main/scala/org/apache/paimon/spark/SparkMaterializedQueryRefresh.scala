@@ -56,10 +56,10 @@ private[spark] object SparkMaterializedQueryRefresh {
   private val SelectRequirement = "Query refresh requires a SELECT over Data Evolution tables."
 
   // A key probe runs independently of the surrounding query and must preserve its evaluation.
-  private def canProbeKeys(plan: LogicalPlan): Boolean =
+  private[spark] def canProbeKeys(plan: LogicalPlan): Boolean =
     !plan.exists(node => !canProbeExpressions(node.expressions))
 
-  private def canProbeExpressions(expressions: Seq[Expression]): Boolean =
+  private[spark] def canProbeExpressions(expressions: Seq[Expression]): Boolean =
     !expressions.exists(_.exists {
       case _: Attribute | _: Literal | _: Alias | _: BinaryComparison | _: In | _: InSet | _: And |
           _: Or | _: Not | _: IsNull | _: IsNotNull =>
@@ -76,6 +76,35 @@ private[spark] object SparkMaterializedQueryRefresh {
     canProbeExpressions(aggregateFunctions(aggregate).flatMap {
       call => call.aggregateFunction.children ++ call.filter.toSeq
     })
+
+  private[spark] def canApplyGroupedChanges(aggregate: Aggregate): Boolean =
+    canReplayGroupKeys(aggregate) && canMeasureGroups(aggregate) &&
+      SparkGroupedAggregateRefresh.bind(aggregate).nonEmpty
+
+  private def canReplayGroupKeys(aggregate: Aggregate): Boolean =
+    aggregate.groupingExpressions.nonEmpty && aggregate.groupingExpressions.forall {
+      case key: AttributeReference =>
+        supportedKey(key) && UnsafeRowUtils.isBinaryStable(key.dataType)
+      case _ => false
+    }
+
+  private[spark] def canReplayAggregate(aggregate: Aggregate): Boolean =
+    canReplayGroupKeys(aggregate) && aggregateFunctions(aggregate).forall {
+      expression =>
+        expression.aggregateFunction match {
+          case _: Count => true
+          case min: Min => supportedKey(min.child)
+          case max: Max => supportedKey(max.child)
+          case _: PivotFirst => pivotCells(aggregate)
+          case function @ (_: Sum | _: Average) =>
+            SparkMaterializedView.groupReplayRows(function) > 0L
+          case _ => false
+        }
+    }
+
+  private[spark] def canReplayAggregateOverTable(aggregate: Aggregate): Boolean =
+    canReplayAggregate(aggregate) || (aggregate.groupingExpressions.isEmpty &&
+      canMeasureGroups(aggregate) && SparkScalarAggregateRefresh.bind(aggregate).nonEmpty)
 
   private def bindScalarProbe(
       aggregate: Aggregate,
@@ -122,7 +151,10 @@ private[spark] object SparkMaterializedQueryRefresh {
     case _ => false
   }
 
-  def bind(spark: SparkSession, query: LogicalPlan): FileStoreTable => Unit = {
+  def bind(
+      spark: SparkSession,
+      query: LogicalPlan,
+      preserveIntermediateRows: Boolean = false): FileStoreTable => Unit = {
     val orderedLimit = SparkMaterializedTopKRefresh.orderedLimitOperators(query)
     query.foreachWithSubqueries {
       case _: Project | _: Filter | _: Distinct | _: Expand | _: SetOperation | _: Union |
@@ -223,9 +255,16 @@ private[spark] object SparkMaterializedQueryRefresh {
     }.toList
     val renderer = new QueryPlans(spark, indexes, tables)
     val strategy = renderer.strategy(lowered)
-    val fullRefreshDiff: FullRefreshDiff = query match {
-      case PhysicalOperation(projects, _, aggregate: Aggregate)
-          if strategy.incremental && canDiffGroupedOutput(aggregate, projects) =>
+    val canDiffResult = query match {
+      case PhysicalOperation(projects, _, aggregate: Aggregate) =>
+        canDiffGroupedOutput(aggregate, projects)
+      case _ => false
+    }
+    val canDiffIntermediate = preserveIntermediateRows && query.output.forall {
+      field => supportedKey(field) && UnsafeRowUtils.isBinaryStable(field.dataType)
+    }
+    val fullRefreshDiff: FullRefreshDiff =
+      if (strategy.incremental && (canDiffResult || canDiffIntermediate)) {
         (inputs, sink) =>
           DataEvolutionMaterializedQueryRefresh.readChangedInputs(
             () => {
@@ -233,8 +272,9 @@ private[spark] object SparkMaterializedQueryRefresh {
               val current = renderer.pin(query, inputs.asScala.toSeq, before = false)
               SparkMaterializedRowChanges.stage(spark, previous, current, sink)
             })
-      case _ => null
-    }
+      } else {
+        null
+      }
     target =>
       new DataEvolutionMaterializedQueryRefresh(target, sources.asJava).refresh(
         strategy.incremental,
@@ -263,7 +303,7 @@ private[spark] object SparkMaterializedQueryRefresh {
     })
 
   // Spark lowers PIVOT to two aggregates. Each cell receives one inner group.
-  private def pivotCells(aggregate: Aggregate): Boolean = aggregate.child match {
+  private[spark] def pivotCells(aggregate: Aggregate): Boolean = aggregate.child match {
     case inner: Aggregate =>
       val groups = AttributeSet(aggregate.groupingExpressions.flatMap(_.references))
       val innerGroups = AttributeSet(inner.groupingExpressions.flatMap(_.references))
@@ -337,12 +377,25 @@ private[spark] object SparkMaterializedQueryRefresh {
   private[spark] def canPushKeyFilter(expression: Expression): Boolean =
     SparkMaterializedView.supportsFileComparison(expression.dataType)
 
-  private def supportedKey(expression: Expression): Boolean = expression.dataType match {
+  private[spark] def supportedKey(expression: Expression): Boolean = expression.dataType match {
     case StringType | TimestampType | TimestampNTZType => true
     case _ => canPushKeyFilter(expression)
   }
 
-  private def joinKeys(join: Join): Seq[(AttributeReference, AttributeReference)] = {
+  private[spark] def windowKeys(window: Window): Option[Seq[Expression]] =
+    windowReplayKeys(window).filter(keys => keys.isEmpty || canProbeKeys(window.child))
+
+  private[spark] def windowReplayKeys(window: Window): Option[Seq[Expression]] =
+    SparkMaterializedWindowRefresh.refreshKeys(window).filter {
+      keys =>
+        keys.isEmpty || (keys.forall {
+          case key: AttributeReference => supportedKey(key)
+          case _ => false
+        } && (!SparkMaterializedWindowRefresh.needsUniqueOrder(window) ||
+          window.orderSpec.forall(order => supportedKey(order.child))))
+    }
+
+  private[spark] def joinKeys(join: Join): Seq[(AttributeReference, AttributeReference)] = {
     def orient(
         a: AttributeReference,
         b: AttributeReference): Seq[(AttributeReference, AttributeReference)] = {
@@ -1098,16 +1151,6 @@ private[spark] object SparkMaterializedQueryRefresh {
       case _ => None
     }
 
-    private def windowKeys(window: Window): Option[Seq[Expression]] =
-      SparkMaterializedWindowRefresh.refreshKeys(window).filter {
-        keys =>
-          keys.isEmpty || (canProbeKeys(window.child) && keys.forall {
-            case key: AttributeReference => supportedKey(key)
-            case _ => false
-          } && (!SparkMaterializedWindowRefresh.needsUniqueOrder(window) ||
-            window.orderSpec.forall(order => supportedKey(order.child))))
-      }
-
     private def canFindChanges(plan: LogicalPlan): Boolean = plan match {
       case _: DataSourceV2Relation => true
       case _: Project | _: Filter | _: Expand | _: Generate | _: Union =>
@@ -1117,24 +1160,8 @@ private[spark] object SparkMaterializedQueryRefresh {
       case window: Window =>
         windowKeys(window).isDefined && canFindChanges(window.child)
       case aggregate: Aggregate =>
-        val groups = aggregate.groupingExpressions
-        groups.forall {
-          case key: AttributeReference => UnsafeRowUtils.isBinaryStable(key.dataType)
-          case _ => false
-        } && canSplitPartitions(groups, aggregate.child) &&
-        (canProbeKeys(aggregate.child) || pivotCells(aggregate)) &&
-        aggregateFunctions(aggregate).forall {
-          expression =>
-            expression.aggregateFunction match {
-              case _: Count => true
-              case min: Min => supportedKey(min.child)
-              case max: Max => supportedKey(max.child)
-              case _: PivotFirst => pivotCells(aggregate)
-              case function @ (_: Sum | _: Average) =>
-                SparkMaterializedView.groupReplayRows(function) > 0L
-              case _ => false
-            }
-        }
+        canReplayAggregate(aggregate) && canFindChanges(aggregate.child) &&
+        (canProbeKeys(aggregate.child) || pivotCells(aggregate))
       case set: SetOperation =>
         set.output.forall(supportedKey) && set.children.forall(canFindChanges)
       case join: Join =>
