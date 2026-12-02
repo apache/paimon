@@ -188,6 +188,56 @@ class GeneratedColumnITCase extends CatalogITCaseBase {
                 .containsExactly(Row.ofKind(RowKind.UPDATE_AFTER, 1, "changed", "HELLO"));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testChangelogMetadataFeedsGeneratedColumns(boolean generatedKindField) throws Exception {
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT());
+        if (generatedKindField) {
+            schema.generatedColumn("original_kind", DataTypes.STRING(), "CAST(id AS STRING)");
+        } else {
+            schema.column("original_kind", DataTypes.STRING());
+        }
+        createTable(
+                "event_log",
+                schema.column("emitted_ms", DataTypes.BIGINT())
+                        .generatedColumn("kind_lower", DataTypes.STRING(), "LOWER(original_kind)")
+                        .generatedColumn(
+                                "emitted_text", DataTypes.STRING(), "CAST(emitted_ms AS STRING)")
+                        .partitionKeys("kind_lower")
+                        .option("bucket", "-1")
+                        .option("sink.changelog-as-append", "true")
+                        .option("sink.changelog-as-append.kind-field", "original_kind")
+                        .option("sink.changelog-as-append.time-field", "emitted_ms")
+                        .build());
+
+        String dataId =
+                TestValuesTableFactory.registerData(
+                        Arrays.asList(
+                                Row.ofKind(RowKind.INSERT, 1), Row.ofKind(RowKind.DELETE, 1)));
+        sEnv.executeSql(
+                "CREATE TEMPORARY TABLE changes (id INT) WITH ("
+                        + "'connector'='values', 'bounded'='true', 'changelog-mode'='I,D', "
+                        + "'data-id'='"
+                        + dataId
+                        + "')");
+        sEnv.executeSql(
+                        generatedKindField
+                                ? "INSERT INTO event_log (id, emitted_ms) "
+                                        + "SELECT id, CAST(NULL AS BIGINT) FROM changes"
+                                : "INSERT INTO event_log (id, original_kind, emitted_ms) "
+                                        + "SELECT id, CAST(NULL AS STRING), CAST(NULL AS BIGINT) FROM changes")
+                .await();
+
+        assertThat(
+                        sql(
+                                "SELECT id, original_kind, emitted_text = CAST(emitted_ms AS STRING) "
+                                        + "FROM event_log WHERE kind_lower = 'delete'"))
+                .containsExactly(Row.of(1, "DELETE", true));
+        assertThat(sql("SELECT `partition` FROM event_log$partitions"))
+                .containsExactlyInAnyOrder(
+                        Row.of("kind_lower=insert"), Row.of("kind_lower=delete"));
+    }
+
     @Test
     void testStaticGeneratedPartitionAndOverwrite() throws Exception {
         createTable(

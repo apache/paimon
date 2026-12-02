@@ -149,7 +149,9 @@ public abstract class FlinkTableSinkBase
 
     @Override
     public SinkRuntimeProvider getSinkRuntimeProvider(Context context) {
-        if (changelogAsAppend()) {
+        Options conf = Options.fromMap(table.options());
+        boolean materializeChangelog = conf.get(SINK_CHANGELOG_AS_APPEND);
+        if (materializeChangelog) {
             validateChangelogAsAppend();
         }
         if (overwrite && !context.isBounded()) {
@@ -157,7 +159,7 @@ public abstract class FlinkTableSinkBase
                     "Paimon doesn't support streaming INSERT OVERWRITE.");
         }
         String name = tableIdentifier.asSummaryString();
-        int[] generatedColumns = omittedGeneratedColumns(context);
+        int[] generatedColumns = omittedGeneratedColumns(context, conf);
 
         if (table instanceof FormatTable) {
             FormatTable formatTable = (FormatTable) table;
@@ -170,24 +172,11 @@ public abstract class FlinkTableSinkBase
                     table);
         }
 
-        Options conf = Options.fromMap(table.options());
         // Do not sink to log store when overwrite mode
         return new PaimonDataStreamSinkProvider(
                 (dataStream) -> {
                     DataStream<RowData> input = dataStream;
-                    if (generatedColumns.length > 0) {
-                        input =
-                                input.map(
-                                                new GeneratedColumnMapFunction(
-                                                        table.rowType(), generatedColumns),
-                                                input.getType())
-                                        .name("Paimon generated columns");
-                    }
-                    FlinkSinkBuilder builder = createSinkBuilder();
-                    input =
-                            new DataStream<>(
-                                    input.getExecutionEnvironment(), input.getTransformation());
-                    if (changelogAsAppend()) {
+                    if (materializeChangelog) {
                         RowType rowType = (RowType) toLogicalType(table.rowType());
                         SingleOutputStreamOperator<RowData> materialized =
                                 input.map(
@@ -200,7 +189,22 @@ public abstract class FlinkTableSinkBase
                         forwardParallelism(materialized, input);
                         input = materialized;
                     }
-                    builder.forRowData(input);
+                    if (generatedColumns.length > 0) {
+                        SingleOutputStreamOperator<RowData> generated =
+                                input.map(
+                                                new GeneratedColumnMapFunction(
+                                                        table.rowType(), generatedColumns),
+                                                input.getType())
+                                        .name("Paimon generated columns");
+                        if (materializeChangelog) {
+                            forwardParallelism(generated, input);
+                        }
+                        input = generated;
+                    }
+                    FlinkSinkBuilder builder = createSinkBuilder();
+                    builder.forRowData(
+                            new DataStream<>(
+                                    input.getExecutionEnvironment(), input.getTransformation()));
                     if (!conf.get(CLUSTERING_INCREMENTAL)
                             || conf.get(CLUSTERING_INCREMENTAL_OPTIMIZE_WRITE)) {
                         builder.clusteringIfPossible(
@@ -219,7 +223,7 @@ public abstract class FlinkTableSinkBase
                 table);
     }
 
-    private int[] omittedGeneratedColumns(Context context) {
+    private int[] omittedGeneratedColumns(Context context, Options conf) {
         if (rowLevelUpdate || !GeneratedColumnRow.hasGeneratedColumns(table.rowType())) {
             return new int[0];
         }
@@ -236,6 +240,11 @@ public abstract class FlinkTableSinkBase
         List<String> columnNames =
                 this.context.getCatalogTable().getResolvedSchema().getColumnNames();
         Set<String> supplied = new HashSet<>(staticPartitions.keySet());
+        if (conf.get(SINK_CHANGELOG_AS_APPEND)) {
+            // Materialization supplies these fields before generated expressions run.
+            supplied.add(conf.get(SINK_CHANGELOG_KIND_FIELD));
+            supplied.add(conf.get(SINK_CHANGELOG_TIME_FIELD));
+        }
         for (int[] path : targets) {
             // Target paths include virtual columns, while the runtime row contains physical ones.
             supplied.add(columnNames.get(path[0]));
