@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, And, AttributeReference
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, ReplaceExpressions}
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Filter, Generate, GlobalLimit, Join, LateralJoin, LocalLimit, LogicalPlan, OneRowRelation, Pivot, Project, SetOperation, Sort, SubqueryAlias, Union, Unpivot, UnresolvedWith, WithCTE, WithWindowDefinition}
-import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
+import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, TableCatalog}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 
 import java.util.Locale
@@ -168,8 +168,19 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
   override def preferIncrementalQuery(plan: LogicalPlan): Boolean =
     SparkMaterializedQueryRefresh.preferIncrementalQuery(plan)
 
-  override def bind(spark: SparkSession, plan: LogicalPlan): FileStoreTable => Unit =
-    SparkMaterializedQueryRefresh.bind(spark, plan)
+  override def bind(
+      spark: SparkSession,
+      plan: LogicalPlan,
+      catalog: StagingTableCatalog,
+      identifier: Identifier,
+      creating: Boolean): FileStoreTable => Unit =
+    SparkGroupedTopKRefresh.bind(
+      spark,
+      plan,
+      catalog,
+      identifier,
+      creating,
+      SparkMaterializedQueryRefresh.bind(spark, plan))
 
   private def lowerLateralGenerators(plan: LogicalPlan): LogicalPlan =
     plan.transformUpWithSubqueries {

@@ -80,7 +80,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       throw new TableAlreadyExistsException(identifier)
     }
 
-    val query = bind(spark, catalog.name(), identifier, definition)
+    val query = bind(spark, catalog, identifier, definition, creating = true)
     require(
       !query.output.fieldNames.exists(_.equalsIgnoreCase(SOURCE_ROW_ID)),
       s"$SOURCE_ROW_ID is reserved for materialized view refreshes."
@@ -109,7 +109,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
 
   def refresh(
       spark: SparkSession,
-      catalog: TableCatalog,
+      catalog: StagingTableCatalog,
       identifier: Identifier,
       target: SparkMaterializedViewTable): Unit = {
     val targetTable = target.table
@@ -122,7 +122,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
 
     // A post-commit callback can fail after publishing the refreshed snapshot.
     PaimonUtils.withFailureCleanup {
-      bind(spark, catalog.name(), identifier, definition).refresh(targetTable)
+      bind(spark, catalog, identifier, definition, creating = false).refresh(targetTable)
     }(refreshCache())
     refreshCache()
   }
@@ -140,9 +140,10 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
 
   private def bind(
       spark: SparkSession,
-      catalog: String,
+      catalog: StagingTableCatalog,
       identifier: Identifier,
-      definition: String): BoundDefinition = {
+      definition: String,
+      creating: Boolean): BoundDefinition = {
     require(
       !PaimonUtils.usesSqlVariableSubstitution(definition),
       "The materialized table definition cannot use SQL variable substitution.")
@@ -151,8 +152,8 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     val namespace = identifier.namespace().toSeq
     val parsed = PaimonUtils.parseQueryCompat(session.sqlParser, definition)
     val (plan, sourceNames) = compoundPlanner match {
-      case Some(planner) => planner.analyze(spark, catalog, namespace, parsed)
-      case None => analyzeSimple(spark, catalog, namespace, parsed)
+      case Some(planner) => planner.analyze(spark, catalog.name(), namespace, parsed)
+      case None => analyzeSimple(spark, catalog.name(), namespace, parsed)
     }
     def compound(): BoundDefinition = compoundPlanner match {
       case Some(planner) if plan.subqueriesAll.nonEmpty || plan.exists {
@@ -161,7 +162,9 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
               true
             case _ => false
           } =>
-        BoundDefinition(outputSchema(plan.output), planner.bind(spark, plan))
+        BoundDefinition(
+          outputSchema(plan.output),
+          planner.bind(spark, plan, catalog, identifier, creating))
       case _ => throw new IllegalArgumentException(SelectRequirement)
     }
     if (plan.subqueriesAll.nonEmpty) return compound()

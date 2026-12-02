@@ -330,6 +330,34 @@ actually stored in the target, including the chosen members of a tie. Include
 a unique tie breaker in `ORDER BY` if the query needs a repeatable order for equal
 keys.
 
+### Refresh top-K groups through a catalog intermediate table
+
+For eligible `GROUP BY` queries over one source with a top-level `ORDER BY` and `LIMIT`,
+Paimon can maintain the grouped results in a separate Data Evolution table in the same catalog
+and database. Project the grouping keys and use supported scalar grouping and order columns.
+The following view keeps the ten event IDs with the highest counts.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.top_event_counts AS
+SELECT id, COUNT(*) AS n FROM events
+GROUP BY id
+ORDER BY n DESC, id
+LIMIT 10;
+
+REFRESH MATERIALIZED VIEW paimon.default.top_event_counts;
+
+SELECT * FROM paimon.default.top_event_counts__mv_groups;
+```
+
+Every refresh first maintains the grouped rows, then evaluates top-K changes from the
+intermediate table's committed snapshots. Changes that stay outside the cutoff can advance
+the final view's position without rewriting its rows. If the final refresh fails after the
+grouped results commit, the next refresh resumes from the positions committed by each table.
+
+Paimon creates the intermediate table when it creates an eligible view on the main branch.
+Creation and refresh use the view name followed by `__mv_groups`. Both tables use the
+catalog's normal storage locations and permissions.
+
 ## Aggregate a Data Evolution table
 
 ### Compound groups
