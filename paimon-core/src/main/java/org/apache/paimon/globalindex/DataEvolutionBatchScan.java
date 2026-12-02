@@ -62,7 +62,6 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collections;
@@ -542,14 +541,6 @@ public class DataEvolutionBatchScan implements DataTableScan {
         // Store the effective mode so restored splits keep the original scan semantics.
         Map<String, String> indexOptions = new HashMap<>(table.options());
         indexOptions.put(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), searchMode.toString());
-        if (indexQuery.hasRTree()) {
-            return planSpatialIndex(
-                    (SnapshotReader.Plan) dataPlan,
-                    snapshot,
-                    indexQuery,
-                    new Options(indexOptions),
-                    searchMode);
-        }
         List<Split> indexQuerySplits = new ArrayList<>();
         for (Split split : splits) {
             DataSplit dataSplit = dataSplit(split);
@@ -569,62 +560,6 @@ public class DataEvolutionBatchScan implements DataTableScan {
             indexQuerySplits.add(withAuth(split, indexQuerySplit));
         }
         return () -> indexQuerySplits;
-    }
-
-    private Plan planSpatialIndex(
-            SnapshotReader.Plan dataPlan,
-            Snapshot snapshot,
-            GlobalIndexQuery query,
-            Options options,
-            GlobalIndexSearchMode mode) {
-        List<DataSplit> dataSplits =
-                dataPlan.splits().stream()
-                        .map(DataEvolutionBatchScan::dataSplit)
-                        .collect(Collectors.toList());
-        List<Range> joined = GlobalIndexBuilderUtils.calcRowRanges(dataSplits);
-        List<Range> ranges =
-                mode == GlobalIndexSearchMode.FAST
-                        ? Range.and(joined, query.indexedRanges())
-                        : joined;
-        Optional<GlobalIndexResult> matched;
-        try {
-            // Spatially ordered files can cover Row IDs from many data splits. Evaluate
-            // the selected files together so a matching file is not opened by every split.
-            matched = query.evaluateCandidates(table.fileIO(), options, ranges);
-        } catch (IOException e) {
-            throw new UncheckedIOException("Failed to evaluate R-tree", e);
-        }
-        if (!matched.isPresent()) {
-            return dataPlan;
-        }
-        RoaringNavigableMap64 candidates = matched.get().results();
-        int maxRanges = scalarSelectionRangeLimit();
-        Optional<RowRangeIndex> candidateRanges =
-                maxRanges == 0
-                        ? Optional.of(RowRangeIndex.fromBitmap(candidates))
-                        : RowRangeIndex.tryFromBitmap(candidates, maxRanges);
-        if (!candidateRanges.isPresent()) {
-            return mode == GlobalIndexSearchMode.FAST
-                    ? dataPlan
-                    : pruneFileGroups(dataPlan, candidates);
-        }
-        RowRangeIndex candidateIndex = candidateRanges.get();
-        List<Split> selected = new ArrayList<>();
-        for (int i = 0; i < dataSplits.size(); i++) {
-            DataSplit split = dataSplits.get(i);
-            List<Range> splitRows = new ArrayList<>();
-            for (Range range :
-                    GlobalIndexBuilderUtils.calcRowRanges(Collections.singletonList(split))) {
-                splitRows.addAll(candidateIndex.intersectedRanges(range.from, range.to));
-            }
-            if (!splitRows.isEmpty()) {
-                selected.add(
-                        withAuth(
-                                dataPlan.splits().get(i),
-                                new IndexedSplit(split, splitRows, null)));
-            }
-        }
-        return new PlanImpl(dataPlan.watermark(), dataPlan.snapshotId(), snapshot, selected);
     }
 
     @Override

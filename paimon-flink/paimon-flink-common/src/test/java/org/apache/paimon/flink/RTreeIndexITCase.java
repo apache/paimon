@@ -23,9 +23,13 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexerFactoryUtils;
+import org.apache.paimon.globalindex.IndexQuerySplit;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexer;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.manifest.IndexManifestEntry;
@@ -36,11 +40,12 @@ import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
-import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.Range;
@@ -49,11 +54,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -146,21 +153,38 @@ public class RTreeIndexITCase extends CatalogITCaseBase {
 
         PredicateBuilder predicates = new PredicateBuilder(table.rowType());
         Predicate box = predicates.bboxIntersects(1, 40, -25, 55, -15);
-        assertThat(query(table, box))
+        Set<String> indexFiles =
+                indexEntries(table).stream()
+                        .map(entry -> entry.indexFile().fileName())
+                        .collect(Collectors.toSet());
+        AtomicInteger indexOpens = new AtomicInteger();
+        FileStoreTable countedTable =
+                FileStoreTableFactory.create(
+                        new LocalFileIO() {
+                            @Override
+                            public SeekableInputStream newInputStream(Path path)
+                                    throws IOException {
+                                if (indexFiles.contains(path.getName())) {
+                                    indexOpens.incrementAndGet();
+                                }
+                                return super.newInputStream(path);
+                            }
+                        },
+                        table.location(),
+                        table.schema());
+        ReadBuilder read = countedTable.newReadBuilder().withFilter(box);
+        TableScan.Plan plan = read.newScan().plan();
+        assertThat(indexOpens).hasValue(0);
+        assertThat(plan.splits()).isNotEmpty().allMatch(IndexQuerySplit.class::isInstance);
+        assertThat(query(read, plan))
                 .containsExactlyInAnyOrderElementsOf(
                         IntStream.range(0, 1024)
                                 .filter(i -> i % 4 == 1)
                                 .boxed()
                                 .collect(Collectors.toList()));
+        assertThat(indexOpens.get()).isPositive();
         assertThat(query(table, predicates.isNull(1))).containsExactly(1024);
         assertThat(query(table, predicates.isNotNull(1))).contains(1025).doesNotContain(1024);
-        FileStoreTable limited =
-                table.copy(
-                        Collections.singletonMap(
-                                "data-evolution.scalar-index.max-selection-ranges", "1"));
-        assertThat(limited.newReadBuilder().withFilter(box).newScan().plan().splits())
-                .isNotEmpty()
-                .allMatch(DataSplit.class::isInstance);
 
         Snapshot snapshot = table.snapshotManager().latestSnapshot();
         DataField field = table.rowType().getField("geom");
@@ -261,9 +285,13 @@ public class RTreeIndexITCase extends CatalogITCaseBase {
 
     private static List<Integer> query(FileStoreTable table, Predicate filter) throws Exception {
         ReadBuilder builder = table.newReadBuilder().withFilter(filter);
+        return query(builder, builder.newScan().plan());
+    }
+
+    private static List<Integer> query(ReadBuilder builder, TableScan.Plan plan) throws Exception {
         List<Integer> rows = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
-                builder.newRead().executeFilter().createReader(builder.newScan().plan())) {
+                builder.newRead().executeFilter().createReader(plan)) {
             reader.forEachRemaining(row -> rows.add(row.getInt(0)));
         }
         return rows;

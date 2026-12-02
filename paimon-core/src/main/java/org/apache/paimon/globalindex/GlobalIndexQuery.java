@@ -229,12 +229,6 @@ class GlobalIndexQuery {
                 : new GlobalIndexQuery(null, union, children, Collections.emptyList());
     }
 
-    boolean hasRTree() {
-        return groups.stream()
-                        .anyMatch(group -> RTreeGlobalIndexerFactory.IDENTIFIER.equals(group.type))
-                || children.stream().anyMatch(GlobalIndexQuery::hasRTree);
-    }
-
     @Nullable
     private static CompositeCandidate selectComposite(
             Predicate predicate, Map<Integer, List<IndexGroup>> groups, Options options) {
