@@ -121,11 +121,13 @@ public abstract class SingleFileWriter<T, R> implements FileWriter<T, R> {
         try {
             IOUtils.closeQuietly(writer);
             writer = null;
-            IOUtils.closeQuietly(out);
-            out = null;
-            if (deleteFileUponAbort) {
-                fileIO.deleteQuietly(path);
-            }
+            boolean deleteFile = deleteFileUponAbort;
+            closeOutputQuietly(
+                    () -> {
+                        if (deleteFile) {
+                            fileIO.deleteQuietly(path);
+                        }
+                    });
         } catch (Throwable t) {
             // never let the cleanup replace the failure that caused it
             LOG.warn("Failed to clean up {} after the writer could not be opened.", path, t);
@@ -216,11 +218,23 @@ public abstract class SingleFileWriter<T, R> implements FileWriter<T, R> {
             IOUtils.closeQuietly(writer);
             writer = null;
         }
-        if (out != null) {
+        Optional<FileWriterAbortExecutor> abortExecutor = abortExecutor();
+        closeOutputQuietly(() -> abortExecutor.ifPresent(FileWriterAbortExecutor::abort));
+    }
+
+    /**
+     * Closes the output stream quietly, then runs {@code afterClose}. The worker of an async stream
+     * may still be closing the underlying stream after an interrupted close returned, and an object
+     * store may publish the file only then, so the worker runs {@code afterClose} after that.
+     */
+    private void closeOutputQuietly(Runnable afterClose) {
+        if (out instanceof AsyncPositionOutputStream) {
+            ((AsyncPositionOutputStream) out).closeQuietly(afterClose);
+        } else {
             IOUtils.closeQuietly(out);
-            out = null;
+            afterClose.run();
         }
-        abortExecutor().ifPresent(FileWriterAbortExecutor::abort);
+        out = null;
     }
 
     public Optional<FileWriterAbortExecutor> abortExecutor() {

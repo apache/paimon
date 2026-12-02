@@ -20,15 +20,14 @@ package org.apache.paimon.fs;
 
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.utils.FixLenByteArrayOutputStream;
-
-import javax.annotation.Nullable;
+import org.apache.paimon.utils.IOUtils;
 
 import java.io.IOException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -50,7 +49,7 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
     private final LinkedBlockingQueue<byte[]> bufferQueue;
     private final LinkedBlockingQueue<AsyncEvent> eventQueue;
     private final AtomicReference<Throwable> exception;
-    private final Future<?> future;
+    private final CompletableFuture<Void> future;
 
     private int totalBuffers;
     private long position;
@@ -62,7 +61,7 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
         this.eventQueue = new LinkedBlockingQueue<>();
         this.exception = new AtomicReference<>();
         this.position = 0;
-        this.future = EXECUTOR_SERVICE.submit(this::execute);
+        this.future = CompletableFuture.runAsync(this::execute, EXECUTOR_SERVICE);
         this.buffer = new FixLenByteArrayOutputStream();
         this.buffer.setBuffer(new byte[BUFFER_SIZE]);
         this.totalBuffers = 1;
@@ -94,8 +93,8 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
                 }
                 if (event instanceof DataEvent) {
                     DataEvent dataEvent = (DataEvent) event;
-                    // once the caller has failed this stream, skip the queued data so that a
-                    // cancelled close only waits for the underlying stream to be closed
+                    // once the caller has failed this stream, skip the queued data so that the
+                    // underlying stream is closed soon after a cancelled close
                     if (exception.get() == null) {
                         out.write(dataEvent.data, 0, dataEvent.length);
                     }
@@ -202,19 +201,21 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
         if (closed) {
             return;
         }
-        ExecutionException workerFailure;
         try {
             checkException();
             flushBuffer();
         } finally {
-            // The worker owns the underlying stream, so wait until it has closed it, even if this
-            // call fails or is interrupted. A caller may delete the file after close, and object
-            // stores can publish the file only when the stream is closed.
+            // the worker owns the underlying stream and closes it only after the end event
             sendEndEvent();
-            workerFailure = awaitWorker();
         }
-        if (workerFailure != null) {
-            throw new RuntimeException(workerFailure);
+        try {
+            this.future.get();
+        } catch (InterruptedException e) {
+            // Do not wait for a storage call that may be blocked. The worker still closes the
+            // underlying stream, use closeQuietly(Runnable) to act after that.
+            throw failOnInterrupt(e);
+        } catch (ExecutionException e) {
+            throw new RuntimeException(e);
         }
         checkException();
         this.bufferQueue.clear();
@@ -222,28 +223,17 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
     }
 
     /**
-     * Waits for the worker to finish. An interrupt does not end the wait: it fails this stream, so
-     * that the worker skips the queued data, and the interrupt status is restored afterwards.
+     * Closes this stream quietly and runs {@code afterClose} once the underlying stream is closed,
+     * for example to delete the file: object stores can publish the file only when the stream is
+     * closed. If the caller is interrupted, this returns without waiting for the worker, and the
+     * worker runs {@code afterClose} after it has closed the underlying stream.
      */
-    @Nullable
-    private ExecutionException awaitWorker() {
-        boolean interrupted = false;
-        try {
-            while (true) {
-                try {
-                    future.get();
-                    return null;
-                } catch (InterruptedException e) {
-                    interrupted = true;
-                    exception.compareAndSet(null, e);
-                } catch (ExecutionException e) {
-                    return e;
-                }
-            }
-        } finally {
-            if (interrupted) {
-                Thread.currentThread().interrupt();
-            }
+    public void closeQuietly(Runnable afterClose) {
+        IOUtils.closeQuietly(this);
+        if (future.isDone()) {
+            afterClose.run();
+        } else {
+            future.whenComplete((ignored, error) -> afterClose.run());
         }
     }
 
