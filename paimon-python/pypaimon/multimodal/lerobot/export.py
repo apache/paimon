@@ -439,12 +439,6 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
     v3_video_times = {}
     episode_stats = []
     source_stats = json.loads(source["stats"]) if source["stats"] else {}
-    if version == "v2.0" and source["stats"] is None:
-        parts = [_episode_stats(episode) for episode in episodes]
-        source_stats = {
-            name: _merge_stats([part.get(name, {}) for part in parts])
-            for name in set().union(*parts) - set(video_keys)
-        }
     v20_video_stats = {
         name: _RunningImageStats() for name in video_keys
     } if version == "v2.0" else {}
@@ -457,19 +451,21 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
         for episode in episodes:
             episode_index = episode["episode_index"]
             begin, end = episode["dataset_from_index"], episode["dataset_to_index"]
-            existing_stats = _episode_stats(episode) if version == "v2.1" else {}
-            stats_names = set(source_stats) | set(existing_stats)
+            existing_stats = _episode_stats(episode) if version.startswith("v2.") else {}
+            stats_names = set(info["features"]) | set(source_stats) | set(existing_stats)
+            if version == "v2.0":
+                stats_names = {name for name in stats_names if _needs_episode_stats(source_stats, name)}
             missing_stats = {
                 name: _RunningStats() for name in stats_names
                 if _needs_episode_stats(existing_stats, name)
                 and name in frame_schema.names and name in info["features"]
                 and info["features"][name]["dtype"].startswith(
                     ("float", "int", "uint", "bool"))
-            } if version == "v2.1" else {}
+            } if version.startswith("v2.") else {}
             missing_image_stats = {
                 name: _RunningImageStats() for name in stats_names
                 if _needs_episode_stats(existing_stats, name) and name in image_keys
-            } if version == "v2.1" else {}
+            } if version.startswith("v2.") else {}
             video_stats = {
                 name: _RunningImageStats() for name in stats_names
                 if name in video_keys
@@ -586,6 +582,9 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
             if version.startswith("v2."):
                 for group in (missing_stats, missing_image_stats):
                     for name, computed in group.items():
+                        if not computed.count:
+                            existing_stats.pop(name, None)
+                            continue
                         current = existing_stats.setdefault(name, {})
                         for key, value in computed.result().items():
                             if current.get(key) is None:
@@ -605,6 +604,16 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                 output_info["total_videos"] = sum(
                     len(files) for files in v3_video_files.values())
         else:
+            if version == "v2.0":
+                names = set(source_stats).union(*(episode["stats"] for episode in episode_stats))
+                for name in names - set(video_keys):
+                    if _needs_episode_stats(source_stats, name):
+                        parts = [episode["stats"][name] for episode in episode_stats
+                                 if not _needs_episode_stats(episode["stats"], name)]
+                        if parts:
+                            source_stats[name] = dict(source_stats.get(name) or {}, **_merge_stats(parts))
+                        else:
+                            source_stats.pop(name, None)
             if version == "v2.0" and v20_video_stats:
                 for name, computed in v20_video_stats.items():
                     source_stats[name] = computed.result()
@@ -772,6 +781,9 @@ class _RunningStats:
         self.m2 = None
 
     def update(self, values):
+        values = [value for value in values if value is not None]
+        if not values:
+            return
         batch = np.asarray(values)
         if batch.ndim == 1:
             batch = batch[:, None]

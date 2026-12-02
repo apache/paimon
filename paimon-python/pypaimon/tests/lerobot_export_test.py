@@ -814,6 +814,116 @@ def test_export_v20_aggregates_episode_statistics(tmp_path, video):
             np.testing.assert_allclose(actual["camera"][key], value)
 
 
+def _export_v20_without_global_stats(tmp_path, partial):
+    original = Path(source(tmp_path / "input")[7:])
+    expected = json.loads((original / "meta/stats.json").read_text())
+    if partial:
+        path = original / "meta/episodes/chunk-000/file-000.parquet"
+        episodes = pq.read_table(path)
+        for key, value in {"min": [0.0, -1.0], "max": [1.0, 0.0],
+                           "mean": [0.5, -0.5], "std": [0.5, 0.5], "count": [2]}.items():
+            episodes = episodes.append_column("stats/action/" + key, pa.array([value, None]))
+        pq.write_table(episodes, path)
+    (original / "meta/stats.json").unlink()
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", original.as_uri())
+    return _export_to_disk(conn, "robot", tmp_path / "v20", version="v2.0"), expected
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_export_v20_completes_missing_global_statistics(tmp_path, partial):
+    output, expected = _export_v20_without_global_stats(tmp_path, partial)
+    actual = json.loads((output / "meta/stats.json").read_text())
+    for name, stats in expected.items():
+        for key in ("min", "max", "mean", "std", "count"):
+            np.testing.assert_allclose(actual[name][key], stats[key])
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_export_v20_missing_stats_read_by_legacy_reader(tmp_path, partial):
+    lerobot = pytest.importorskip("lerobot")
+    if not lerobot.__version__.startswith("0.3."):
+        pytest.skip("This LeRobot version does not read v2.0 metadata.")
+    from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
+
+    output, expected = _export_v20_without_global_stats(tmp_path, partial)
+    metadata = LeRobotDatasetMetadata(repo_id="pypaimon/export-stats", root=output)
+    for name in ("action", "observation.state"):
+        np.testing.assert_allclose(metadata.stats[name]["mean"], expected[name]["mean"])
+        assert metadata.stats[name]["count"].item() == 5
+
+
+def _export_nullable_subtasks(tmp_path, version, labels):
+    original = Path(source(tmp_path / "input")[7:])
+    path = original / "data/chunk-000/file-000.parquet"
+    data = pq.read_table(path)
+    data = data.set_column(data.schema.get_field_index("subtask_index"), "subtask_index",
+                           pa.array(labels, type=pa.int64()))
+    pq.write_table(data, path)
+    path = original / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(path)
+    pq.write_table(episodes.drop([name for name in episodes.column_names
+                                 if name.startswith("stats/subtask_index/")]), path)
+    path = original / "meta/stats.json"
+    if version == "v2.0":
+        path.unlink()
+    else:
+        stats = json.loads(path.read_text())
+        present = np.asarray([value for value in labels if value is not None])
+        stats.pop("subtask_index")
+        if len(present):
+            stats["subtask_index"] = {key: [value] for key, value in (
+                ("min", int(present.min())), ("max", int(present.max())), ("mean", present.mean()),
+                ("std", present.std()), ("count", len(present)))}
+        path.write_text(json.dumps(stats))
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", original.as_uri())
+    return _export_to_disk(conn, "robot", tmp_path / version, version=version, batch_size=2)
+
+
+@pytest.mark.parametrize("version", ["v2.0", "v2.1"])
+@pytest.mark.parametrize("labels", [[0, None, 0, 1, None], [None, None, 0, 1, None], [None] * 5])
+def test_export_nullable_subtask_statistics(tmp_path, version, labels):
+    output = _export_nullable_subtasks(tmp_path, version, labels)
+    restored = [value for path in sorted(output.glob("data/**/*.parquet"))
+                for value in pq.read_table(path)["subtask_index"].to_pylist()]
+    assert restored == labels
+    if version == "v2.0":
+        statistics = [json.loads((output / "meta/stats.json").read_text())]
+        groups = [labels]
+    else:
+        statistics = [json.loads(line)["stats"] for line in
+                      (output / "meta/episodes_stats.jsonl").read_text().splitlines()]
+        groups = [labels[:2], labels[2:]]
+    for stats, values in zip(statistics, groups):
+        present = np.asarray([value for value in values if value is not None])
+        if not len(present):
+            assert "subtask_index" not in stats
+            continue
+        actual = stats["subtask_index"]
+        for key, expected in (("min", present.min()), ("max", present.max()), ("mean", present.mean()),
+                              ("std", present.std()), ("count", len(present))):
+            np.testing.assert_allclose(actual[key], [expected])
+
+
+@pytest.mark.parametrize("version", ["v2.0", "v2.1"])
+@pytest.mark.parametrize("labels", [[0, None, 0, 1, None], [None, None, 0, 1, None], [None] * 5])
+def test_export_nullable_stats_read_by_legacy_reader(tmp_path, version, labels):
+    lerobot = pytest.importorskip("lerobot")
+    if not lerobot.__version__.startswith("0.3."):
+        pytest.skip("This LeRobot version does not read v2 metadata.")
+    from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
+
+    output = _export_nullable_subtasks(tmp_path, version, labels)
+    metadata = LeRobotDatasetMetadata(repo_id="pypaimon/export-nullable", root=output)
+    present = [value for value in labels if value is not None]
+    if present:
+        assert metadata.stats["subtask_index"]["count"].item() == len(present)
+        np.testing.assert_allclose(metadata.stats["subtask_index"]["mean"], [np.mean(present)])
+    else:
+        assert "subtask_index" not in metadata.stats
+
+
 @pytest.mark.parametrize("version", ["v3.0", "v2.1"])
 def test_export_to_object_table(tmp_path, version):
     original = source(tmp_path / "input", video=True)
