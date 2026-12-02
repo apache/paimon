@@ -17,7 +17,7 @@
 
 """Reject commits whose staged files use a stale partition directory layout."""
 
-from typing import List, Optional
+from typing import List
 
 from pypaimon.schema.schema_manager import _partition_layout
 from pypaimon.write.commit_message import CommitMessage
