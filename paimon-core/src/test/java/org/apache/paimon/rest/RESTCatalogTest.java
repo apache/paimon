@@ -3764,6 +3764,7 @@ public abstract class RESTCatalogTest extends CatalogTestBase {
 
         // Verify table is external (path should be the specified external path)
         FileIO fileIO = table.fileIO();
+        assertThat(((FileStoreTable) table).catalogEnvironment().isExternal()).isTrue();
         assertTrue(fileIO.exists(externalTablePath), "External table path should exist");
 
         // Verify table metadata

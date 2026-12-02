@@ -168,8 +168,17 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
   override def preferIncrementalQuery(plan: LogicalPlan): Boolean =
     SparkMaterializedQueryRefresh.preferIncrementalQuery(plan)
 
-  override def bind(spark: SparkSession, plan: LogicalPlan): FileStoreTable => Unit =
-    SparkMaterializedQueryRefresh.bind(spark, plan)
+  override def bind(
+      spark: SparkSession,
+      plan: LogicalPlan,
+      catalog: TableCatalog,
+      identifier: Identifier): FileStoreTable => Unit =
+    SparkGroupedTopKRefresh.bind(
+      spark,
+      plan,
+      catalog,
+      identifier,
+      SparkMaterializedQueryRefresh.bind(spark, plan))
 
   private def lowerLateralGenerators(plan: LogicalPlan): LogicalPlan =
     plan.transformUpWithSubqueries {

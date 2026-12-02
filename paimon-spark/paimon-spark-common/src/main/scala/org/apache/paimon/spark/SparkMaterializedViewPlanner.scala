@@ -22,6 +22,7 @@ import org.apache.paimon.table.FileStoreTable
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
 
 /** The version-specific Catalyst planner for compound materialized view definitions. */
 trait SparkMaterializedViewPlanner {
@@ -34,5 +35,9 @@ trait SparkMaterializedViewPlanner {
 
   def preferIncrementalQuery(plan: LogicalPlan): Boolean = false
 
-  def bind(spark: SparkSession, plan: LogicalPlan): FileStoreTable => Unit
+  def bind(
+      spark: SparkSession,
+      plan: LogicalPlan,
+      catalog: TableCatalog,
+      identifier: Identifier): FileStoreTable => Unit
 }

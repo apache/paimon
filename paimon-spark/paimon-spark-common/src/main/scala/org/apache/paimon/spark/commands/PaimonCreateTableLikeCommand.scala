@@ -19,7 +19,7 @@
 package org.apache.paimon.spark.commands
 
 import org.apache.paimon.CoreOptions
-import org.apache.paimon.spark.{SparkMaterializedViewTable, SparkSource}
+import org.apache.paimon.spark.{SparkMaterializedViewIntermediateTable, SparkMaterializedViewTable, SparkSource}
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{Row, SparkSession}
@@ -130,6 +130,7 @@ case class PaimonCreateTableLikeCommand(
   private def filterCopiedProperties(sourceProperties: Map[String, String]): Map[String, String] = {
     sourceProperties.filterNot {
       case (key, _) if key == CoreOptions.PATH.key() => true
+      case (key, _) if SparkMaterializedViewIntermediateTable.isOwnershipProperty(key) => true
       case (TableCatalog.PROP_PROVIDER, _) => true
       case (TableCatalog.PROP_COMMENT, _) => true
       case (TableCatalog.PROP_LOCATION, _) => true
