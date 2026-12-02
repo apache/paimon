@@ -164,6 +164,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
         sql("REFRESH MATERIALIZED VIEW pose_mv")
       }
       assert(error.getMessage.contains("is not a Paimon materialized view"))
+      checkAnswer(sql("SELECT id FROM pose_mv"), Row(42))
 
       val reader = spark.newSession()
       reader.conf.set("spark.sql.catalog.paimon.cache-enabled", "false")
