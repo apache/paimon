@@ -52,6 +52,15 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
     "variant_explode",
     "variant_explode_outer")
 
+  private val useMaterializedBackingTable: PartialFunction[LogicalPlan, LogicalPlan] = {
+    // Keep the analyzed output, which contains only the columns exposed by the view.
+    case relation: DataSourceV2Relation =>
+      relation.table match {
+        case view: SparkMaterializedViewTable => relation.copy(table = SparkTable(view.table))
+        case _ => relation
+      }
+  }
+
   override def analyze(
       spark: SparkSession,
       catalog: String,
@@ -81,7 +90,8 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
       case _ => false
     }
     if (!compound) {
-      return SparkMaterializedView.analyzeSimple(spark, catalog, namespace, parsed)
+      val (plan, sources) = SparkMaterializedView.analyzeSimple(spark, catalog, namespace, parsed)
+      return (plan.transformUp(useMaterializedBackingTable), sources)
     }
     val session = spark.sessionState
     val resolver = session.conf.resolver
@@ -123,7 +133,7 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
         val physical = session.catalogManager.catalog(name.head) match {
           case tables: TableCatalog if name.size >= 2 =>
             tables.loadTable(Identifier.of(name.drop(1).dropRight(1).toArray, name.last)) match {
-              case SparkTable(_: FileStoreTable) => true
+              case SparkTable(_: FileStoreTable) | _: SparkMaterializedViewTable => true
               case _ => false
             }
           case _ => false
@@ -139,9 +149,10 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
       if (analyzed.collectWithSubqueries { case cte: WithCTE => cte }.nonEmpty) {
         InlineCTE(alwaysInline = true).apply(analyzed)
       } else analyzed
-    val normalized = ReplaceExpressions(inlined).transformUpWithSubqueries {
-      case alias: SubqueryAlias => alias.child
-    }
+    val normalized =
+      ReplaceExpressions(inlined).transformUpWithSubqueries(useMaterializedBackingTable.orElse {
+        case alias: SubqueryAlias => alias.child
+      })
     val used = mutable.Set.empty[Seq[String]]
     normalized.foreachWithSubqueries {
       case relation: DataSourceV2Relation =>

@@ -21,13 +21,13 @@ package org.apache.paimon.spark
 import org.apache.paimon.schema.TableSchema
 import org.apache.paimon.table.{DelegatedFileStoreTable, FileStoreTable}
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedQueryRefresh
-import org.apache.paimon.table.materialized.DataEvolutionMaterializedQueryRefresh.{Input, Source, Target}
+import org.apache.paimon.table.materialized.DataEvolutionMaterializedQueryRefresh.{FullRefreshDiff, Input, Source, Target}
 import org.apache.paimon.table.source.{InnerTableScan, ReadBuilder, ReadBuilderImpl}
 import org.apache.paimon.utils.Range
 
 import org.apache.spark.sql.{AnalysisException, PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.{InternalRow => CatalystRow}
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, AttributeReference, AttributeSet, BinaryComparison, Cast, Coalesce, EqualNullSafe, EqualTo, ExplodeBase, Expression, GreaterThan, In, Inline, InSet, IsNotNull, IsNull, JsonTuple, Literal, MetadataAttribute, Multiply, Not, Or, Predicate, Stack}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, AttributeReference, AttributeSet, BinaryComparison, Cast, Coalesce, EqualNullSafe, EqualTo, ExplodeBase, Expression, GreaterThan, In, Inline, InSet, IsNotNull, IsNull, JsonTuple, Literal, MetadataAttribute, Multiply, NamedExpression, Not, Or, Predicate, Stack}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Count, Max, Min, PivotFirst, Sum}
 import org.apache.spark.sql.catalyst.optimizer.{ColumnPruning, PullupCorrelatedPredicates, PushDownPredicates, RewritePredicateSubquery}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
@@ -86,12 +86,21 @@ private[spark] object SparkMaterializedQueryRefresh {
     ) SparkGroupedAggregateRefresh.bindChangedKeys(aggregate)
     else None
 
+  private def canDiffGroupedOutput(aggregate: Aggregate, projects: Seq[NamedExpression]): Boolean =
+    projects.forall(canPushKeyFilter) &&
+      SparkGroupedAggregateRefresh.projectsAllGroupKeys(aggregate, projects)
+
   def preferIncrementalQuery(plan: LogicalPlan): Boolean = plan match {
     case aggregate: Aggregate if canProbeKeys(aggregate.child) && canMeasureGroups(aggregate) =>
       SparkScalarAggregateRefresh.bind(aggregate).isDefined ||
       SparkGroupedAggregateRefresh.bind(aggregate).isDefined ||
       (aggregate.groupingExpressions.nonEmpty &&
         SparkGroupedAggregateRefresh.bindAppend(aggregate).isDefined)
+    case PhysicalOperation(projects, filters, aggregate: Aggregate)
+        if (plan ne aggregate) && aggregate.groupingExpressions.nonEmpty =>
+      canDiffGroupedOutput(aggregate, projects) &&
+      canProbeExpressions(projects ++ filters) &&
+      preferIncrementalQuery(aggregate)
     case PhysicalOperation(projects, filters, aggregate: Aggregate) if plan ne aggregate =>
       // Keep schema-dependent constants on the native path even before the first snapshot.
       val projectedMeasures = aggregate.aggregateExpressions.forall {
@@ -214,9 +223,22 @@ private[spark] object SparkMaterializedQueryRefresh {
     }.toList
     val renderer = new QueryPlans(spark, indexes, tables)
     val strategy = renderer.strategy(lowered)
+    val fullRefreshDiff: FullRefreshDiff = query match {
+      case PhysicalOperation(projects, _, aggregate: Aggregate)
+          if strategy.incremental && canDiffGroupedOutput(aggregate, projects) =>
+        (inputs, sink) =>
+          DataEvolutionMaterializedQueryRefresh.readChangedInputs(
+            () => {
+              val previous = DataSourceV2Relation.create(SparkTable(sink.readTable()), None, None)
+              val current = renderer.pin(query, inputs.asScala.toSeq, before = false)
+              SparkMaterializedRowChanges.stage(spark, previous, current, sink)
+            })
+      case _ => null
+    }
     target =>
       new DataEvolutionMaterializedQueryRefresh(target, sources.asJava).refresh(
         strategy.incremental,
+        fullRefreshDiff,
         (inputs, full, sink) => {
           val versions = inputs.asScala.toSeq
           try {
