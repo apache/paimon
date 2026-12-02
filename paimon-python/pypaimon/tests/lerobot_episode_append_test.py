@@ -304,7 +304,10 @@ def test_episode_append_rebuilds_missing_control_summaries(tmp_path):
     metadata._overwrite_arrow(table, pa.Table.from_pylist(rows, schema=_target_schema(table)))
     conn.append_to_lerobot("robot", sources[1], dataset_id=rows[0]["id"])
     for row in _rows(conn, "datasets").to_pylist():
-        assert set(json.loads(row[_READ_CONTROL_STATS_COLUMN])) == set(_CONTROLS)
+        stats = json.loads(row[_READ_CONTROL_STATS_COLUMN])
+        assert set(stats) == set(_CONTROLS) | ({"local"} if row["id"] == rows[0]["id"] else set())
+        if "local" in stats:
+            assert stats["local"] == {name: json.loads(row["stats"])[name] for name in _CONTROLS}
 
 
 def test_episode_append_keeps_quantiles_when_task_ids_are_reordered(tmp_path):
@@ -411,10 +414,18 @@ def test_small_appends_reuse_dataset_local_control_stats(tmp_path, cached):
             yield counted()
 
     for ordinal in range(3):
+        if cached == "missing" and ordinal == 1:
+            rows = _rows(conn, "datasets").to_pylist()
+            controls = json.loads(rows[1][_READ_CONTROL_STATS_COLUMN])
+            del controls["local"]["task_index"]
+            rows[1][_READ_CONTROL_STATS_COLUMN] = json.dumps(controls)
+            table = conn.get_table("robot_datasets").raw_table
+            metadata._overwrite_arrow(table, pa.Table.from_pylist(rows, schema=_target_schema(table)))
         scanned.clear()
         with patch.object(episode_append, "_batches", observed):
             conn.append_to_lerobot("robot", sources[2], dataset_id=target, batch_size=2)
-        expected = 300 if cached == "missing" and ordinal == 0 else 0
+        expected = (300 if cached != "no_stats" and ordinal == 0 else
+                    305 if cached == "missing" and ordinal == 1 else 0)
         assert sum(count for count, _ in scanned) == expected
         if expected:
             assert all(columns == ("task_index",) for _, columns in scanned)
@@ -429,3 +440,26 @@ def test_small_appends_reuse_dataset_local_control_stats(tmp_path, cached):
             np.testing.assert_allclose(local["std"], [values.std()])
         training = json.loads(row[_READ_CONTROL_STATS_COLUMN])["task_index"]
         np.testing.assert_allclose(training["mean"], [(1 - values).mean()])
+
+
+@pytest.mark.parametrize("sources_count", [1, 2])
+def test_episode_append_ignores_stale_source_stats_with_matching_count(tmp_path, sources_count):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    sources = [source(tmp_path / "a"), source(tmp_path / "b", tasks=("place", "pick"))]
+    target_source = sources[sources_count - 1]
+    path = Path(target_source[7:]) / "meta/stats.json"
+    stats = json.loads(path.read_text())
+    stats["task_index"]["mean"] = [0.5]
+    path.write_text(json.dumps(stats))
+    conn.load_from_lerobot("robot", sources[:sources_count])
+    target = _rows(conn, "datasets").to_pylist()[-1]
+    assert json.loads(target["stats"])["task_index"]["count"] == [5]
+    conn.append_to_lerobot("robot", target_source, dataset_id=target["id"])
+    row = _rows(conn, "datasets").to_pylist()[-1]
+    frames = [frame for frame in _rows(conn, "frames").to_pylist()
+              if frame["dataset_id"] == target["id"]]
+    values = np.asarray([frame["task_index"] for frame in frames])
+    np.testing.assert_allclose(values.mean(), 0.6)
+    result = json.loads(row["stats"])["task_index"]
+    np.testing.assert_allclose(result["mean"], [values.mean()])
+    np.testing.assert_allclose(result["std"], [values.std()])

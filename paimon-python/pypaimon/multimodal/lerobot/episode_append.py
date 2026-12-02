@@ -184,8 +184,9 @@ def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
     local_maps = {name: list(range(len(mapping))) for name, mapping in old_maps[ordinal].items()}
     local_stats = {}
     if target["stats"] is not None:
-        stored_stats = json.loads(target["stats"])
         read_stats = json.loads(sources[ordinal].get(_READ_CONTROL_STATS_COLUMN) or "{}")
+        # Only this internal cache is derived from written Frames, unlike source stats.
+        stored_stats = read_stats.get("local", {})
         controls = [name for name in _CONTROLS if name in _target_schema(frames).names
                     and (name != "subtask_index" or not read_stats or name in read_stats)]
         local_stats = {name: stored_stats[name] for name in controls
@@ -200,6 +201,9 @@ def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
     for index, row in enumerate(rows):
         row[_READ_CONTROL_STATS_COLUMN] = _remap_controls(
             frames, sources[index], old_ranges[index], old_maps[index], new_ranges[index], new_maps[index])
+        previous = json.loads(sources[index].get(_READ_CONTROL_STATS_COLUMN) or "{}")
+        if "local" in previous:
+            row[_READ_CONTROL_STATS_COLUMN]["local"] = previous["local"]
     files = {group: set() for group in _file_groups(info)}
     with _batches(episodes, dataset_id, ["meta", "data", "videos"]) as batches:
         for batch in batches:
@@ -296,6 +300,8 @@ def _finish_episode_append(state, plans, schema):
                           if name in stats]
             if summaries:
                 stats[name] = _merge_stats(summaries)
+        target[_READ_CONTROL_STATS_COLUMN]["local"] = {
+            name: stats[name] for name in _CONTROLS if name in stats}
         target["stats"] = json.dumps(stats, ensure_ascii=False)
     for plan in plans:
         for name in _CONTROLS:
