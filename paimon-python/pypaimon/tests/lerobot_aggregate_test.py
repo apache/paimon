@@ -75,7 +75,7 @@ def test_metadata_writer_fallback_covers_import_and_append(setup):
     assert rows(conn, "metadata_writers_frames").num_rows == 10
 
 
-def test_load_creates_and_append_extends_one_group(setup):
+def test_load_creates_and_appends_datasets_to_one_group(setup):
     from pypaimon.multimodal.lerobot import load_from_lerobot
 
     conn, sources = setup
@@ -84,7 +84,7 @@ def test_load_creates_and_append_extends_one_group(setup):
         conn.load_from_lerobot("robot", sources[1])
     with pytest.raises(ValueError, match="cannot change table options"):
         load_from_lerobot(conn, "robot", sources[1], append=True, options={"target-file-size": "64 mb"})
-    conn.append_to_lerobot("robot", sources[1])
+    conn.load_from_lerobot("robot", sources[1], append=True)
 
     assert set(conn.catalog.list_tables("default")) == {"robot_frames", "robot_episodes", "robot_datasets"}
     assert rows(conn, "robot_frames").num_rows == 10
@@ -98,7 +98,7 @@ def test_append_rejects_partial_group(setup, component):
     conn.drop_table("robot_" + component)
     remaining = set(conn.catalog.list_tables("default"))
     with pytest.raises(TableNotExistException):
-        conn.append_to_lerobot("robot", sources[1])
+        conn.load_from_lerobot("robot", sources[1], append=True)
     if component == "frames":
         with pytest.raises(ValueError, match="incomplete"):
             conn.load_from_lerobot("robot", sources[1])

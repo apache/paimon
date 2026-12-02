@@ -34,7 +34,6 @@ from pypaimon.tests import lerobot_aggregate_test as import_tests
 from pypaimon.tests.lerobot_aggregate_test import source
 
 
-import_parallelism = import_tests.import_parallelism
 ray_cluster = import_tests.ray_cluster
 pytestmark = pytest.mark.skipif(sys.version_info < (3, 10), reason="LeRobot import requires Python 3.10+")
 
@@ -129,8 +128,10 @@ def test_append_episode_training_stats_and_tags(tmp_path, ordinal):
             dataset.close()
 
 
-@pytest.mark.parametrize("import_parallelism", [1, 2], indirect=True)
-def test_append_multiple_video_sources_and_episode_extensions(tmp_path, import_parallelism):
+@pytest.mark.parametrize("parallelism", [1, 2, "auto"])
+def test_append_multiple_video_sources_and_episode_extensions(tmp_path, parallelism, request):
+    if parallelism != 1:
+        request.getfixturevalue("ray_cluster")
     conn, _ = _group(tmp_path, video=True)
     target = _rows(conn, "datasets")["id"][0].as_py()
     sources = [source(tmp_path / ("incoming%d" % index), video=True, value=70 + index * 30)
@@ -141,7 +142,8 @@ def test_append_multiple_video_sources_and_episode_extensions(tmp_path, import_p
         episodes = episodes.append_column("vendor/detail", pa.array([None, str(index)]))
         pq.write_table(episodes, path)
     original = _rows(conn, "frames").to_pylist()
-    conn.append_to_lerobot("robot", sources, dataset_id=target, batch_size=2, parallelism=import_parallelism)
+    conn.append_to_lerobot("robot", sources, dataset_id=target, batch_size=2, parallelism=parallelism,
+                           **({"max_parallelism": 2} if parallelism == "auto" else {}))
     assert _rows(conn, "datasets").num_rows == 2
     frames = _rows(conn, "frames").to_pylist()
     assert all(row in frames for row in original)
