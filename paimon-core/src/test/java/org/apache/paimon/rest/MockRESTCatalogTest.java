@@ -1980,11 +1980,11 @@ class MockRESTCatalogTest extends RESTCatalogTest {
         assertThat(snapshotBranch.latestSnapshot()).isEmpty();
 
         // The mock server cannot commit a branch through the main table's identifier, so check
-        // that full access passes without committing.
+        // without committing that full access passes the check that the commit runs.
         restCatalogServer.setColumnMaskingAuth(delta, Collections.emptyMap());
         assertThatCode(
                         () ->
-                                TableQueryAuthResult.rejectRewriteUnderQueryAuth(
+                                TableQueryAuthResult.rejectRewriteBeforeCommit(
                                         snapshotBranch, "Chain table compaction"))
                 .doesNotThrowAnyException();
 
