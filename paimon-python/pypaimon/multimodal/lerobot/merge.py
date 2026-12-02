@@ -104,6 +104,8 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
         if _feature_contract(info["features"]) != _feature_contract(first["features"]):
             raise ValueError("Merged Datasets must have the same feature contracts.")
     info = _merged_source_info(selected, tasks, subtasks or None)
+    if len(selected) == 1:
+        info["features"] = copy.deepcopy(first["features"])
     # Remap file coordinates for subsequent LeRobot exports.
     for key in ("data_path", "video_path", "chunks_size"):
         if key in first:
@@ -372,3 +374,13 @@ def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schem
                                       if name in global_stats else stats)
         frame_offset += source_info["total_frames"]
         episode_offset += source_info["total_episodes"]
+    # Quantiles remain reusable when a single source keeps its control IDs.
+    if len(sources) == 1:
+        original_stats = json.loads(sources[0]["stats"] or "{}")
+        mappings = {"task_index": task_maps[0], "subtask_index": subtask_maps[0]}
+        for name in _CONTROLS:
+            if name not in global_stats or any(local != merged for local, merged in mappings.get(name, {}).items()):
+                continue
+            summary = original_stats.get(name) or {}
+            global_stats[name].update({key: summary[key] for key in ("q01", "q10", "q50", "q90", "q99")
+                                       if key in summary})

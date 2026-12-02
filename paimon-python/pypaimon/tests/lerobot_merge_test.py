@@ -360,18 +360,28 @@ def test_merge_rejects_unowned_control_stats_column(tmp_path):
 
 
 @pytest.mark.parametrize("episode_frames", [1, 3])
-def test_merge_recorded_dataset(tmp_path, episode_frames):
+@pytest.mark.parametrize("with_subtasks", [False, True])
+def test_merge_recorded_dataset(tmp_path, episode_frames, with_subtasks):
     pytest.importorskip("lerobot")
     from pypaimon.multimodal.lerobot import PaimonLeRobotWriter
 
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
-    writer = PaimonLeRobotWriter(conn, "recorded", fps=10, features={
-        "action": {"dtype": "float32", "shape": (1,), "names": None}})
+    features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
+    if with_subtasks:
+        features["subtask_index"] = {"dtype": "int64", "shape": (1,), "names": None}
+    options = {"subtasks": ["reach", "grasp"]} if with_subtasks else {}
+    writer = PaimonLeRobotWriter(conn, "recorded", fps=10, features=features, **options)
     for task in ("pick", "place"):
         for index in range(episode_frames):
-            writer.add_frame({"action": np.array([index], dtype=np.float32), "task": task})
+            frame = {"action": np.array([index], dtype=np.float32), "task": task}
+            if with_subtasks:
+                frame["subtask_index"] = np.array([index % 2], dtype=np.int64)
+            writer.add_frame(frame)
         writer.save_episode()
     writer.finalize()
+    reopened_source = PaimonLeRobotWriter(conn, "recorded", fps=10, features=features, **options)
+    assert reopened_source.num_frames == episode_frames * 2
+    reopened_source.finalize()
     before = rows(conn, "recorded_episodes")
     conn.merge_lerobot_datasets("merged", "recorded", batch_size=1)
     after = rows(conn, "merged_episodes")
@@ -392,6 +402,27 @@ def test_merge_recorded_dataset(tmp_path, episode_frames):
     finally:
         original.close()
         merged.close()
+    target = rows(conn, "merged_datasets").to_pylist()[0]
+    resumed = PaimonLeRobotWriter(conn, "merged_frames", fps=10, features=features, **options)
+    assert (resumed.num_frames, resumed.num_episodes) == (episode_frames * 2, 2)
+    before_stats = json.loads(rows(conn, "recorded_datasets")["stats"][0].as_py())
+    after_stats = json.loads(target["stats"])
+    for name in ("index", "episode_index", "task_index") + (("subtask_index",) if with_subtasks else ()):
+        for key in ("q01", "q10", "q50", "q90", "q99"):
+            assert after_stats[name][key] == before_stats[name][key]
+    frame = {"action": np.array([42], dtype=np.float32), "task": "stack"}
+    if with_subtasks:
+        frame["subtask_index"] = np.array([1], dtype=np.int64)
+    resumed.add_frame(frame)
+    resumed.save_episode()
+    resumed.finalize()
+    again = PaimonLeRobotWriter(conn, "merged_frames", fps=10, features=features, **options)
+    assert (again.num_frames, again.num_episodes) == (episode_frames * 2 + 1, 3)
+    again.finalize()
+    dataset = rows(conn, "merged_datasets").to_pylist()[0]
+    assert dataset["id"] == target["id"]
+    assert [row["task"] for row in dataset["tasks"]] == ["pick", "place", "stack"]
+    assert rows(conn, "recorded").num_rows == episode_frames * 2
 
 
 def test_merge_without_source_stats_allows_later_append(tmp_path):
