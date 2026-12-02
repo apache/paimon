@@ -26,7 +26,8 @@ under the License.
 A materialized view stores the results of a query in a Paimon table. Use it to persist
 a frequently queried projection, such as values extracted from a VARIANT column.
 
-Use Spark 4.1 with a [Paimon catalog](./catalogs) and the Paimon Spark SQL extensions.
+Use Spark 4.1, 4.2, or 4.3 with the matching [Paimon Spark connector](./installation),
+a [Paimon catalog](./catalogs), and the Paimon Spark SQL extensions.
 The query can project or deduplicate columns and deterministic Spark built-in expressions from one
 [Data Evolution table](../multimodal-table/data-evolution), join Data Evolution inputs on
 equal keys, or aggregate their results with an optional `GROUP BY`. It can also combine

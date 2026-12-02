@@ -33,8 +33,8 @@ import java.util.Locale
 
 import scala.collection.mutable
 
-/** Analyzes Spark 4.1 compound queries and binds their incremental refresh plans. */
-final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner {
+/** Analyzes compound queries and binds their incremental refresh plans for Spark 4.1 and later. */
+final class Spark4MaterializedViewPlanner extends SparkMaterializedViewPlanner {
 
   private val SelectRequirement =
     "The materialized table definition must be a SELECT over one or more Paimon Data Evolution tables."
