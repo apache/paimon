@@ -27,6 +27,7 @@ import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
@@ -42,11 +43,14 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.utils.FutureUtils.completedExceptionally;
+import static org.apache.paimon.utils.Preconditions.checkState;
 
 /** Prunes spatial files by metadata and delegates lookups to lazy physical readers. */
 final class LazyFilteredRTreeReader implements GlobalIndexReader {
@@ -57,6 +61,7 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
     private final long totalRowCount;
     private final ExecutorService executor;
     private final Map<Path, RTreeIndexReader> readerCache = new ConcurrentHashMap<>();
+    private final ReentrantReadWriteLock lifecycleLock = new ReentrantReadWriteLock();
     private volatile boolean closed;
     @Nullable private final RoaringNavigableMap64 rowIdFilter;
     private final Map<GlobalIndexIOMeta, RTreeIndexFile.Metadata> candidates =
@@ -155,13 +160,7 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
         List<CompletableFuture<Optional<GlobalIndexResult>>> futures =
                 new ArrayList<>(selected.size());
         for (GlobalIndexIOMeta meta : selected) {
-            futures.add(
-                    CompletableFuture.supplyAsync(
-                            () ->
-                                    visitor.apply(
-                                            readerCache.computeIfAbsent(
-                                                    meta.filePath(), ignored -> openReader(meta))),
-                            executor));
+            futures.add(CompletableFuture.supplyAsync(() -> visitFile(meta, visitor), executor));
         }
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
                 .thenApply(
@@ -177,24 +176,35 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
                         });
     }
 
+    private Optional<GlobalIndexResult> visitFile(
+            GlobalIndexIOMeta file,
+            Function<RTreeIndexReader, Optional<GlobalIndexResult>> visitor) {
+        Lock readLock = lifecycleLock.readLock();
+        readLock.lock();
+        try {
+            checkState(!closed, "R-tree reader is closed.");
+            return visitor.apply(
+                    readerCache.computeIfAbsent(file.filePath(), ignored -> openReader(file)));
+        } finally {
+            readLock.unlock();
+        }
+    }
+
     @Override
     public void close() throws IOException {
+        // Reject queued work while waiting for the readers already in use.
         closed = true;
-        IOException failure = null;
-        for (RTreeIndexReader reader : readerCache.values()) {
-            try {
-                reader.close();
-            } catch (IOException e) {
-                if (failure == null) {
-                    failure = e;
-                } else {
-                    failure.addSuppressed(e);
-                }
-            }
-        }
-        readerCache.clear();
-        if (failure != null) {
-            throw failure;
+        Lock writeLock = lifecycleLock.writeLock();
+        writeLock.lock();
+        try {
+            IOUtils.closeAll(readerCache.values());
+        } catch (IOException | RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException(e);
+        } finally {
+            readerCache.clear();
+            writeLock.unlock();
         }
     }
 

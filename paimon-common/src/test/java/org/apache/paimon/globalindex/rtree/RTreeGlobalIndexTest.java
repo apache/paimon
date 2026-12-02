@@ -67,13 +67,18 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.paimon.geo.WkbTestUtils.line;
 import static org.apache.paimon.geo.WkbTestUtils.point;
 import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
+import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -268,6 +273,91 @@ class RTreeGlobalIndexTest {
                         newDirectExecutorService())) {
             assertRows(pruned.visitBBoxIntersects(ref, 0, 0, 127, 0), Collections.emptyList());
             assertThat(opens).hasValue(1);
+        }
+    }
+
+    @Test
+    void testClosePreventsQueuedQueryFromOpeningFile() throws Exception {
+        RTreeGlobalIndexer indexer = indexer(2, 0);
+        List<GlobalIndexIOMeta> files = write(indexer, Collections.singletonList(point(0, 0)));
+        AtomicInteger opens = new AtomicInteger();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        CountDownLatch releaseWorker = new CountDownLatch(1);
+        executor.submit(
+                () -> {
+                    releaseWorker.await();
+                    return null;
+                });
+        GlobalIndexFileReader counted =
+                file -> {
+                    opens.incrementAndGet();
+                    return input.getInputStream(file);
+                };
+        try (GlobalIndexReader reader = indexer.createReader(counted, files, 1, null, executor)) {
+            CompletableFuture<Optional<GlobalIndexResult>> result =
+                    reader.visitBBoxIntersects(ref, 0, 0, 0, 0);
+            reader.close();
+            releaseWorker.countDown();
+
+            assertThatThrownBy(() -> result.get(10, TimeUnit.SECONDS))
+                    .hasRootCauseMessage("R-tree reader is closed.");
+            assertThat(opens).hasValue(0);
+        } finally {
+            releaseWorker.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void testCloseWaitsForActiveFileRead() throws Exception {
+        RTreeGlobalIndexer indexer = indexer(2, 0);
+        List<GlobalIndexIOMeta> files = write(indexer, Collections.singletonList(point(0, 0)));
+        byte[] bytes = Files.readAllBytes(java.nio.file.Paths.get(files.get(0).filePath().toUri()));
+        CountDownLatch readingPage = new CountDownLatch(1);
+        CountDownLatch releaseRead = new CountDownLatch(1);
+        CountDownLatch closing = new CountDownLatch(1);
+        MemoryInput stream =
+                new MemoryInput(bytes) {
+                    @Override
+                    public int read(byte[] target, int offset, int length) {
+                        if (reads.get() == 1) {
+                            // Pause the tree page read after the footer has been read.
+                            readingPage.countDown();
+                            assertThat(awaitUninterruptibly(releaseRead, 10, TimeUnit.SECONDS))
+                                    .isTrue();
+                        }
+                        return super.read(target, offset, length);
+                    }
+                };
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try (GlobalIndexReader reader =
+                indexer.createReader(file -> stream, files, 1, null, executor)) {
+            CompletableFuture<Optional<GlobalIndexResult>> result =
+                    reader.visitBBoxIntersects(ref, 0, 0, 0, 0);
+            Future<?> close;
+            try {
+                assertThat(readingPage.await(10, TimeUnit.SECONDS)).isTrue();
+                close =
+                        executor.submit(
+                                () -> {
+                                    closing.countDown();
+                                    reader.close();
+                                    return null;
+                                });
+                assertThat(closing.await(10, TimeUnit.SECONDS)).isTrue();
+                assertThatThrownBy(() -> close.get(100, TimeUnit.MILLISECONDS))
+                        .isInstanceOf(TimeoutException.class);
+                assertThat(stream.closed).isFalse();
+            } finally {
+                releaseRead.countDown();
+            }
+
+            close.get(10, TimeUnit.SECONDS);
+            result.get(10, TimeUnit.SECONDS);
+            assertRows(result, Collections.singletonList(0L));
+            assertThat(stream.closed).isTrue();
+        } finally {
+            executor.shutdownNow();
         }
     }
 
