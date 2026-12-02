@@ -624,7 +624,7 @@ def _resolve_import_target(connection, table_name, if_exists):
         companion = _companion_identifier(prefix, suffix)
         if _table_exists(connection.catalog, companion):
             raise ValueError(
-                "LeRobot target %s is incomplete: %s exists without %s." % (prefix, companion, frames_name))
+                "LeRobot target %s is incomplete. %s already exists without %s." % (prefix, companion, frames_name))
     return None
 
 

@@ -1647,6 +1647,9 @@ class LeRobotValidationTest(unittest.TestCase):
 
     def test_import_validates_tag_before_source_access(self):
         connection = Mock()
+        target = Identifier("default", "robot")
+        connection._identifier.return_value = target.get_full_name()
+        connection.catalog.get_table.side_effect = TableNotExistException(target)
         with patch("pypaimon.multimodal.lerobot.aggregate._resolved_source",
                    side_effect=RuntimeError("source accessed")) as resolve:
             for tag_name in (1, "", " ", "a/b", "a\\b", "a\x00b"):
@@ -5153,11 +5156,12 @@ class LeRobotImportTest(unittest.TestCase):
         self.connection.catalog.rename_table(
             self.connection._identifier("other_group_datasets"), stale)
 
-        with self.assertRaisesRegex(ValueError, "already exists"):
+        with self.assertRaisesRegex(ValueError, "already exists without"):
             self.connection.load_from_lerobot(
                 "stale", self.image_source)
 
-        self.connection.get_table("stale_frames")
+        with self.assertRaises(TableNotExistException):
+            self.connection.get_table("stale_frames")
         self.connection.catalog.get_table(stale)
 
     def test_invalid_target_options_do_not_leave_table(self):
