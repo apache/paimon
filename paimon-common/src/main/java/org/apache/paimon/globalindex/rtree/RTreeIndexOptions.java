@@ -35,8 +35,7 @@ public class RTreeIndexOptions {
             ConfigOptions.key("rtree-index.partition-row-count")
                     .intType()
                     .defaultValue(65536)
-                    .withDescription(
-                            "Maximum source rows per R-tree file, from 1 to 10000000. Large builds spill to local disk.");
+                    .withDescription("Maximum source rows per R-tree file, from 1 to 10000000.");
 
     public static final ConfigOption<Integer> READ_CACHE_PAGES =
             ConfigOptions.key("rtree-index.read-cache-pages")

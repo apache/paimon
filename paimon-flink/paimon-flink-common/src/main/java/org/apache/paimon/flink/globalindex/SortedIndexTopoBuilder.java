@@ -38,7 +38,6 @@ import org.apache.paimon.flink.sorter.TableSortInfo;
 import org.apache.paimon.flink.utils.BoundedOneInputOperator;
 import org.apache.paimon.flink.utils.InternalTypeInfo;
 import org.apache.paimon.flink.utils.JavaTypeInfo;
-import org.apache.paimon.flink.utils.RuntimeContextUtils;
 import org.apache.paimon.flink.utils.StreamExecutionEnvironmentUtils;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.ResultEntry;
@@ -82,7 +81,6 @@ import org.apache.flink.table.data.RowData;
 
 import java.io.IOException;
 import java.io.Serializable;
-import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -681,15 +679,6 @@ public class SortedIndexTopoBuilder {
         public void open() throws Exception {
             super.open();
             commitMessages = new ArrayList<>();
-            String[] directories =
-                    getContainingTask()
-                            .getEnvironment()
-                            .getIOManager()
-                            .getSpillingDirectoriesPaths();
-            if (directories.length > 0) {
-                int subtask = RuntimeContextUtils.getIndexOfThisSubtask(getRuntimeContext());
-                writer.withSpillDirectory(Paths.get(directories[subtask % directories.length]));
-            }
             buildTasksById = new HashMap<>();
             for (SortedBuildTask task : buildTasks) {
                 buildTasksById.put(task.taskId, task);

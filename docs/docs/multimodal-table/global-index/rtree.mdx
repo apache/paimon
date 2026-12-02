@@ -29,8 +29,7 @@ The Java R-tree implementation indexes one `GEOMETRY` column in a
 and `bucket=-1`. Geometry values use 2D OGC WKB; data files use Parquet.
 
 Each source row contributes its XY bounding box and relative row ID. Index files
-contain packed trees built from Hilbert-ordered envelopes. Large files spill build
-records to local disk. Each output file has one root.
+contain packed trees built from Hilbert-ordered envelopes. Each output file has one root.
 Readers prune non-intersecting subtrees and load checksummed pages on demand.
 A byte-bounded page cache is shared by all readers created by the same indexer.
 Reads merge adjacent pages; streams supporting positioned reads also fetch
@@ -50,7 +49,7 @@ CALL sys.create_global_index(
 );
 ```
 
-Flink uses the sorted index topology. It groups source rows into contiguous
+Flink and Spark use their sorted index topologies. They group source rows into contiguous
 row-ID ranges within each partition, computes Hilbert keys from envelope centers,
 and range-shuffles and sorts each group before rolling index files. Subsequent
 builds index new or changed row-ID ranges.
@@ -60,7 +59,8 @@ opening them. Geometry data can be queried through Paimon's Java API or the
 
 
 Use implementation identifier `rtree` with the existing global-index build
-machinery. Direct Java builds sort envelopes separately for each file.
+machinery. Direct Java builds sort one file of envelopes in memory. Flink and Spark use
+their external sort before writing index files.
 
 ```java
 GlobalIndexer indexer = GlobalIndexer.create(
@@ -170,13 +170,13 @@ Global settings use the `rtree-index.` prefix. Field overrides in
 | Option | Default | Description |
 | --- | --- | --- |
 | `rtree-index.page-size` | `4096` | Maximum entries per page, from 2 to 4096. |
-| `rtree-index.partition-row-count` | `65536` | Maximum source rows per file, including null and empty geometries, from 1 to 10000000. Large builds spill sorting records to local disk. |
+| `rtree-index.partition-row-count` | `65536` | Maximum source rows per file, including null and empty geometries, from 1 to 10000000. |
 | `rtree-index.read-cache-size` | `8 MiB` | Maximum cached page bytes across all readers from one indexer. Zero disables caching. Cache keys and other Java object overhead are additional. |
 | `rtree-index.read-batch-size` | `1 MiB` | Maximum page bytes per read batch, from 4 KiB to 16 MiB; at least one page is read. Temporary merge buffers can add another batch of bytes. |
 | `rtree-index.read-file-concurrency` | `4` | Maximum physical index files traversed concurrently across all shards sharing an indexer, including null predicates. A value of 1 serializes file reads within that indexer. |
 | `rtree-index.read-cache-pages` | unset | Legacy shared cache budget in pages of the configured page size. Used only if explicitly set and `read-cache-size` is absent. |
 
-For a larger tree, increase `rtree-index.partition-row-count`. Flink sorts
+For a larger tree, increase `rtree-index.partition-row-count`. Flink and Spark sort
 each contiguous row-ID range before rolling index files.
 
 Readers sharing one indexer queue excess file traversals before submitting work to the
@@ -194,8 +194,8 @@ answered from metadata counts without reading the row-ID block.
 ## File Format, Version 1
 
 All integers and IEEE 754 doubles use big-endian byte order. The file starts with
-tree pages and ends with an 80-byte footer after both row-ID blocks. The writer
-streams each completed leaf page and keeps its summary for the parent level.
+tree pages and ends with an 88-byte footer after the row-ID bitmap blocks. The
+writer appends full pages as they form and keeps one pending page per level.
 It also stores the footer bytes in `GlobalIndexIOMeta.metadata` for file pruning.
 A manifest entry records the number of source rows in that physical file,
 including null and empty geometries.
@@ -212,34 +212,37 @@ including null and empty geometries.
 | 28 | int64 | Minimum relative source row ID. |
 | 36 | int64 | Maximum relative source row ID. |
 | 44 | 4 x float64 | Global bbox: minX, minY, maxX, maxY. |
-| 76 | uint32 | CRC32 of footer bytes 0 through 75. |
+| 76 | int32 | Byte length of the NULL row-ID bitmap block, including its CRC. |
+| 80 | int32 | Byte length of the non-NULL row-ID bitmap block, including its CRC. |
+| 84 | uint32 | CRC32 of footer bytes 0 through 83. |
 
 An empty tree has zero pages and bbox
 `(+Infinity, +Infinity, -Infinity, -Infinity)`.
 
-Pages are stored bottom-up, with zero-based IDs. Each occupies `12 + 40 * B`
-bytes: int32 entry count, int32 level, `B` slots of four bbox doubles plus one
-int64 ID, and a trailing CRC32 over all preceding page bytes. Unused slots are
-zero-filled. Level zero contains relative row IDs; higher levels contain page
-IDs whose level is one lower. The root is the final page.
+Pages have zero-based IDs. Each occupies `12 + 40 * B` bytes. The first
+eight bytes hold the entry count and level as int32 values, followed by `B`
+slots of four bbox doubles and one int64 ID, and a CRC32 over the preceding
+page bytes. Unused slots are zero-filled. Level zero contains relative row
+IDs. Each internal page contains the IDs and bounding boxes of pages on the
+next lower level. Child pages precede their parents. The root is the final
+tree page.
 
-After the pages, V1 stores the following two blocks and then the footer.
+The two row-ID blocks follow the pages.
 
 ```text
-[null IDs as int64][CRC32 of null IDs][non-null IDs as int64][CRC32 of non-null IDs]
+[NULL IDs bitmap and CRC32][non-NULL IDs bitmap and CRC32][footer]
 ```
 
-Each empty block stores a four-byte zero CRC. All checksums use CRC-32/IEEE.
-For `P` pages and `R` source rows the exact length is
-`88 + P * (12 + 40 * B) + 8 * R` bytes. Each file supports up to 10,000,000 source
-rows. With zero source rows the writer produces no file. Page capacity
-ranges from 2 through 4096. Each level contains the minimum number of pages
-needed at that capacity. Explicit child IDs identify the pages to visit.
+Each nonempty block contains a portable 64-bit Roaring bitmap and trailing
+CRC32/IEEE. A zero-length block represents an empty bitmap. For `P` pages,
+the file length is `P * (12 + 40 * B) + nullBlockBytes + nonNullBlockBytes + 88`.
+Each file supports up to 10,000,000 source rows. Page capacity ranges from 2
+through 4096.
 
 Relative row IDs may be sparse. They use the logical shard's base and satisfy
-`0 <= id < logicalRowDomainSize <= Long.MAX_VALUE`. The two ID lists are
-disjoint, unique and include every source row. A non-null empty geometry occurs
-only in the non-null list. Entries in each list may appear in any order.
+`0 <= id < logicalRowDomainSize <= Long.MAX_VALUE`. The two bitmaps are
+disjoint and include every source row. A non-null empty geometry occurs
+only in the non-null bitmap.
 
 Readers reject unknown versions. A null or non-null lookup verifies
 only its requested block. A zero target count can be answered from metadata.

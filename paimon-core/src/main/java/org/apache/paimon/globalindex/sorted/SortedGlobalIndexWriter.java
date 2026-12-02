@@ -44,11 +44,8 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
 
-import javax.annotation.Nullable;
-
 import java.io.IOException;
 import java.io.Serializable;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -67,7 +64,6 @@ public class SortedGlobalIndexWriter implements Serializable {
     private final FileStoreTable table;
     private final RowType rowType;
     private final Options options;
-    @Nullable private transient Path spillDirectory;
     private Options indexOptions;
 
     private List<DataField> indexFields;
@@ -125,10 +121,6 @@ public class SortedGlobalIndexWriter implements Serializable {
                 : indexOptions.get(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE);
     }
 
-    public void withSpillDirectory(Path spillDirectory) {
-        this.spillDirectory = spillDirectory;
-    }
-
     public Options indexOptions() {
         return indexOptions;
     }
@@ -166,11 +158,7 @@ public class SortedGlobalIndexWriter implements Serializable {
         }
         SortedGlobalIndexer indexer =
                 (SortedGlobalIndexer) GlobalIndexer.create(indexType, indexFields, indexOptions);
-        GlobalIndexWriter indexWriter =
-                indexer.createSortedWriter(
-                        fileReadWrite,
-                        spillDirectory,
-                        new CoreOptions(options).writeBufferSpillDiskSize().getBytes());
+        GlobalIndexWriter indexWriter = indexer.createSortedWriter(fileReadWrite);
         if (!(indexWriter instanceof GlobalIndexSingleColumnWriter)) {
             throw new RuntimeException(
                     "Unexpected implementation, the index writer of "

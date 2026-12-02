@@ -89,7 +89,8 @@ class RTreeIndexFileTest {
 
     private static GlobalIndexIOMeta file(int rows, long firstRow, long lastRow) {
         RTreeIndexFile.Metadata meta =
-                new RTreeIndexFile.Metadata(2, 0, rows, 0, firstRow, lastRow, BoundingBox.empty());
+                new RTreeIndexFile.Metadata(
+                        2, 0, rows, 0, firstRow, lastRow, BoundingBox.empty(), 32, 0);
         return new GlobalIndexIOMeta(new Path("rtree.index"), meta.fileSize(), rows, meta.bytes);
     }
 }

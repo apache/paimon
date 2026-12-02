@@ -25,6 +25,7 @@ import org.apache.paimon.data.serializer.BinaryRowSerializer;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.globalindex.ScanResult;
+import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexWriter;
 import org.apache.paimon.globalindex.sorted.SortedIndexOptions;
@@ -34,6 +35,7 @@ import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.spark.SparkRow;
+import org.apache.paimon.spark.SparkTypeUtils;
 import org.apache.paimon.spark.globalindex.GlobalIndexTopologyBuilder;
 import org.apache.paimon.spark.util.ScanPlanHelper$;
 import org.apache.paimon.table.FileStoreTable;
@@ -56,10 +58,14 @@ import org.apache.spark.sql.Column;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.PaimonUtils;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.api.java.UDF1;
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation;
 import org.apache.spark.sql.functions;
+import org.apache.spark.sql.paimon.shims.SparkShimLoader;
+import org.apache.spark.sql.types.StructField;
+import org.apache.spark.sql.types.StructType;
 
 import javax.annotation.Nullable;
 
@@ -89,7 +95,9 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
     private static final int BUILD_TASK_ID_FIELD_ID = -1;
 
     private static final HashSet<String> SUPPORTED_INDEX_TYPES =
-            new HashSet<>(Arrays.asList("btree", "bitmap", "multivalue"));
+            new HashSet<>(
+                    Arrays.asList(
+                            "btree", "bitmap", "multivalue", RTreeGlobalIndexerFactory.IDENTIFIER));
 
     public static boolean supports(String indexType) {
         return SUPPORTED_INDEX_TYPES.contains(indexType);
@@ -164,7 +172,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                 new SortedGlobalIndexWriter(table, indexType, options).withIndexFields(indexNames);
         Options indexOptions = indexWriter.indexOptions();
         // Calculate maximum parallelism bound
-        long recordsPerRange = indexOptions.get(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE);
+        long recordsPerRange = indexWriter.targetRecordsPerFile();
         int maxParallelism =
                 indexOptions.get(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM);
 
@@ -176,7 +184,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
         final int partitionKeyNum = table.partitionKeys().size();
         BinaryRowSerializer binaryRowSerializer = new BinaryRowSerializer(partitionKeyNum);
         final byte[] serializedWriter = InstantiationUtil.serializeObject(indexWriter);
-        if (keyExtractor.isIdentity()) {
+        if (keyExtractor.oneKeyPerRow()) {
             List<SortedBuildTask> buildTasks = new ArrayList<>();
             List<List<Split>> taskSplits = new ArrayList<>();
             for (Map.Entry<BinaryRow, Map<Range, List<Split>>> partitionEntry :
@@ -213,6 +221,9 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                                 taskIdField,
                                 buildTasks,
                                 taskSplits);
+                if (RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType)) {
+                    input = withRTreeKeys(spark, input, keyExtractor);
+                }
                 Dataset<Row> partitioned =
                         sortBuildTaskInput(
                                 input, partitionNum, taskIdField, indexField.name(), compressNulls);
@@ -327,6 +338,45 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
         }
         addDeletedIndexMessages(allMessages, scanResult.deletedIndexEntries());
         return allMessages;
+    }
+
+    private static Dataset<Row> withRTreeKeys(
+            SparkSession spark, Dataset<Row> input, GlobalIndexKeyExtractor extractor) {
+        RowType keyType = (RowType) extractor.keyType();
+        StructField[] fields = input.schema().fields().clone();
+        fields[1] =
+                new StructField(
+                        fields[1].name(),
+                        SparkTypeUtils.fromPaimonType(keyType),
+                        fields[1].nullable(),
+                        fields[1].metadata());
+        JavaRDD<Row> rows =
+                input.javaRDD()
+                        .map(
+                                row -> {
+                                    Object[] result = {row.getLong(0), null, row.getLong(2)};
+                                    if (!row.isNullAt(1)) {
+                                        byte[] wkb =
+                                                SparkShimLoader.shim().toPaimonGeometry(row.get(1));
+                                        extractor.extract(
+                                                wkb,
+                                                key -> {
+                                                    InternalRow normalized = (InternalRow) key;
+                                                    result[1] =
+                                                            RowFactory.create(
+                                                                    normalized.isNullAt(0)
+                                                                            ? null
+                                                                            : normalized.getBinary(
+                                                                                    0),
+                                                                    normalized.getDouble(1),
+                                                                    normalized.getDouble(2),
+                                                                    normalized.getDouble(3),
+                                                                    normalized.getDouble(4));
+                                                });
+                                    }
+                                    return RowFactory.create(result);
+                                });
+        return spark.createDataFrame(rows, new StructType(fields));
     }
 
     private static Dataset<Row> createBuildInput(

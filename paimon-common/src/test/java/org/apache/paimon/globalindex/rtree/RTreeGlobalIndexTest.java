@@ -76,7 +76,6 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.stream.Stream;
 
 import static org.apache.paimon.geo.WkbTestUtils.line;
 import static org.apache.paimon.geo.WkbTestUtils.point;
@@ -379,13 +378,10 @@ class RTreeGlobalIndexTest {
             }
         }
         List<GlobalIndexIOMeta> files = write(indexer, values);
-        RTreeIndexFile.Metadata meta = RTreeIndexFile.Metadata.read(files.get(0), values.size());
-        long leavesEnd = (long) ((meta.items + 3) / 4) * RTreeIndexFile.pageBytes(4);
         ParallelInput stream =
                 new ParallelInput(
                         Files.readAllBytes(
                                 java.nio.file.Paths.get(files.get(0).filePath().toUri())),
-                        leavesEnd,
                         fail);
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try (GlobalIndexReader reader =
@@ -829,14 +825,12 @@ class RTreeGlobalIndexTest {
             }
         }
         List<GlobalIndexIOMeta> files = write(indexer, values);
-        long leavesEnd = 1024L * RTreeIndexFile.pageBytes(4);
         CountDownLatch started = new CountDownLatch(4);
         CountDownLatch release = new CountDownLatch(1);
         ParallelInput stream =
                 new ParallelInput(
                         Files.readAllBytes(
                                 java.nio.file.Paths.get(files.get(0).filePath().toUri())),
-                        leavesEnd,
                         false,
                         started,
                         release);
@@ -1026,12 +1020,11 @@ class RTreeGlobalIndexTest {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(ints = {1, 65536})
-    void testUnorderedSourceIds(int bufferRows) throws Exception {
+    @Test
+    void testUnorderedSourceIds() throws Exception {
         RTreeGlobalIndexer indexer = indexer(2, 10, 0);
         for (long last : new long[] {3, 5}) {
-            try (RTreeIndexWriter writer = new RTreeIndexWriter(output, 2, bufferRows)) {
+            try (RTreeIndexWriter writer = new RTreeIndexWriter(output, 2, false)) {
                 writer.write(null, 5);
                 writer.write(point(0, 0), last);
                 if (last == 5) {
@@ -1071,9 +1064,7 @@ class RTreeGlobalIndexTest {
     void testEmptyGeometryOnlyAndPhysicalRowLimit() throws Exception {
         RTreeGlobalIndexer indexer = indexer(2, 10, 0);
         GlobalIndexIOMeta file = write(indexer, Collections.singletonList(line())).get(0);
-        byte[] body = Files.readAllBytes(java.nio.file.Paths.get(file.filePath().toUri()));
-        assertThat(body).hasSize(96);
-        assertThat(ByteBuffer.wrap(body).getInt(0)).isZero();
+        assertThat(RTreeIndexFile.Metadata.read(file, 1).pages).isZero();
         try (GlobalIndexReader reader = reader(indexer, Collections.singletonList(file), 1)) {
             assertRows(reader.visitBBoxIntersects(ref, 0, 0, 1, 1), Collections.emptyList());
             assertRows(reader.visitIsNotNull(ref), Collections.singletonList(0L));
@@ -1084,7 +1075,7 @@ class RTreeGlobalIndexTest {
             ByteBuffer.wrap(footer).putInt(24, count).putLong(36, count - 1);
             RTreeIndexFile.checksum(footer);
             GlobalIndexIOMeta manifest =
-                    new GlobalIndexIOMeta(file.filePath(), 88L + 8L * count, count, footer);
+                    new GlobalIndexIOMeta(file.filePath(), file.fileSize(), count, footer);
             if (count == maxRows) {
                 assertThat(RTreeIndexFile.Metadata.read(manifest, count).rowCount())
                         .isEqualTo(count);
@@ -1110,15 +1101,14 @@ class RTreeGlobalIndexTest {
                 .decode(Resources.toByteArray(Resources.getResource("rtree/" + name + ".b64")));
     }
 
-    @ParameterizedTest
-    @ValueSource(ints = {1, 65536})
-    void testMixedInteropFixtures(int bufferRows) throws Exception {
+    @Test
+    void testMixedInteropFixtures() throws Exception {
         RTreeGlobalIndexer indexer = indexer(3, 64, 0);
         List<Long> spatial = new ArrayList<>();
         List<Long> nulls = new ArrayList<>();
         List<Long> nonNulls = new ArrayList<>();
         byte[] golden = fixture("mixed-v1");
-        try (RTreeIndexWriter writer = new RTreeIndexWriter(output, 3, bufferRows)) {
+        try (RTreeIndexWriter writer = new RTreeIndexWriter(output, 3, false)) {
             for (int i = 0; i < 64; i++) {
                 long id = (1L << 33) + i * 13;
                 if (i % 7 == 0) {
@@ -1174,7 +1164,7 @@ class RTreeGlobalIndexTest {
                 };
         Object point = new RTreeIndexKeyExtractor().key(BoundingBox.of(1, 1, 1, 1));
         List<GlobalIndexIOMeta> files;
-        try (RTreeIndexWriter writer = indexer.createSortedWriter(streamed, directory, 0)) {
+        try (RTreeIndexWriter writer = indexer.createSortedWriter(streamed)) {
             for (int i = 0; i < 4096; i++) {
                 writer.write(point, i);
             }
@@ -1198,25 +1188,7 @@ class RTreeGlobalIndexTest {
     }
 
     @Test
-    void testPresortedBuildHonorsSpillBudgetAndCleansUp() throws Exception {
-        java.nio.file.Path scratch = Files.createDirectory(directory.resolve("spill"));
-        RTreeGlobalIndexer indexer = indexer(256, 100000, 0);
-        Object point = new RTreeIndexKeyExtractor().key(BoundingBox.of(1, 1, 1, 1));
-        try (RTreeIndexWriter writer = indexer.createSortedWriter(output, scratch, 64)) {
-            for (int i = 0; i < 65536; i++) {
-                writer.write(point, i);
-            }
-            assertThatThrownBy(() -> writer.write(point, 65536))
-                    .hasRootCauseMessage(
-                            "R-tree build exceeded the configured spill disk budget of 64 bytes.");
-        }
-        try (Stream<java.nio.file.Path> files = Files.list(scratch)) {
-            assertThat(files.count()).isZero();
-        }
-    }
-
-    @Test
-    void testLargePartitionReadsStreamedRowBlocks() throws Exception {
+    void testLargePartitionReadsCompressedRowBitmaps() throws Exception {
         int rowCount = 1_100_000;
         RTreeGlobalIndexer indexer = indexer(256, RTreeIndexFile.MAX_ROWS_PER_FILE, 0);
         List<GlobalIndexIOMeta> files;
@@ -1243,7 +1215,7 @@ class RTreeGlobalIndexTest {
         try (RandomAccessFile stream =
                 new RandomAccessFile(
                         java.nio.file.Paths.get(file.filePath().toUri()).toFile(), "rw")) {
-            long checksumOffset = meta.rowsOffset() + (long) meta.nulls * Long.BYTES;
+            long checksumOffset = meta.rowsOffset() + meta.nullsSize - Integer.BYTES;
             stream.seek(checksumOffset);
             int checksum = stream.readInt();
             stream.seek(checksumOffset);
@@ -1258,12 +1230,16 @@ class RTreeGlobalIndexTest {
     @Test
     void testIndependentRowBlockReadsAndChecksums() throws Exception {
         byte[] bytes = fixture("mixed-v1");
-        int rowsOffset = 26 * 132;
-        int footerOffset = bytes.length - RTreeIndexFile.FOOTER_SIZE;
+        GlobalIndexIOMeta file = fixtureFile(bytes, 64);
+        long totalRows = (1L << 33) + 64 * 13;
+        RTreeIndexFile.Metadata meta = RTreeIndexFile.Metadata.read(file, totalRows);
+        int rowsOffset = (int) meta.rowsOffset();
+        int nonNullOffset = rowsOffset + meta.nullsSize;
+        long footerOffset = bytes.length - RTreeIndexFile.FOOTER_SIZE;
         List<Long> offsets = new ArrayList<>();
         List<Integer> lengths = new ArrayList<>();
         GlobalIndexFileReader traced =
-                file ->
+                ignored ->
                         new MemoryInput(bytes) {
                             @Override
                             public int read(byte[] target, int offset, int length) {
@@ -1272,38 +1248,35 @@ class RTreeGlobalIndexTest {
                                 return super.read(target, offset, length);
                             }
                         };
-        GlobalIndexIOMeta file = fixtureFile(bytes, 64);
         try (GlobalIndexReader reader =
                 indexer(3, 64, 0)
                         .createReader(
                                 traced,
                                 Collections.singletonList(file),
-                                (1L << 33) + 64 * 13,
+                                totalRows,
                                 null,
                                 newDirectExecutorService())) {
             reader.visitIsNull(ref).join();
             reader.visitIsNotNull(ref).join();
             assertThat(offsets)
                     .containsExactly(
-                            (long) footerOffset,
-                            (long) rowsOffset,
-                            (long) footerOffset,
-                            rowsOffset + 84L);
-            assertThat(lengths).containsExactly(80, 84, 80, 436);
+                            footerOffset, (long) rowsOffset, footerOffset, (long) nonNullOffset);
+            assertThat(lengths)
+                    .containsExactly(
+                            RTreeIndexFile.FOOTER_SIZE,
+                            meta.nullsSize,
+                            RTreeIndexFile.FOOTER_SIZE,
+                            meta.nonNullsSize);
+
             bytes[rowsOffset] ^= 1;
             assertThatThrownBy(() -> reader.visitIsNull(ref).join())
                     .hasRootCauseMessage("R-tree checksum mismatch.");
             assertThat(reader.visitIsNotNull(ref).join().get().results().getLongCardinality())
                     .isEqualTo(54);
             bytes[rowsOffset] ^= 1;
-            // Duplicate the first non-null ID and repair the CRC. The null block stays valid.
-            int start = rowsOffset + 84;
-            byte[] block = Arrays.copyOfRange(bytes, start, footerOffset);
-            System.arraycopy(block, 0, block, 8, 8);
-            RTreeIndexFile.checksum(block);
-            System.arraycopy(block, 0, bytes, start, block.length);
+            bytes[nonNullOffset] ^= 1;
             assertThatThrownBy(() -> reader.visitIsNotNull(ref).join())
-                    .hasRootCauseMessage("Duplicate R-tree source row ID.");
+                    .hasRootCauseMessage("R-tree checksum mismatch.");
             assertThat(reader.visitIsNull(ref).join().get().results().getLongCardinality())
                     .isEqualTo(10);
         }
@@ -1317,15 +1290,18 @@ class RTreeGlobalIndexTest {
                 reader(indexer, Collections.singletonList(fixtureFile(bytes, 8)), 8)) {
             assertRows(reader.visitBBoxIntersects(ref, 0, 0, 3, 0), Arrays.asList(0L, 1L, 2L, 3L));
         }
-        for (long child : new long[] {0, 4}) {
+        for (long child : new long[] {0, 6}) {
             byte[] root = Arrays.copyOfRange(bytes, 6 * 92, 7 * 92);
-            ByteBuffer.wrap(root).putLong(80, child);
+            ByteBuffer.wrap(root).putLong(40, child);
             RTreeIndexFile.checksum(root);
             System.arraycopy(root, 0, bytes, 6 * 92, root.length);
             try (GlobalIndexReader reader =
                     reader(indexer, Collections.singletonList(fixtureFile(bytes, 8)), 8)) {
                 assertThatThrownBy(() -> reader.visitBBoxIntersects(ref, 0, 0, 3, 0).join())
-                        .hasRootCauseMessage("Invalid R-tree child page.");
+                        .hasRootCauseMessage(
+                                child == 0
+                                        ? "Invalid R-tree page header."
+                                        : "Invalid R-tree child page.");
             }
         }
     }
@@ -1417,7 +1393,7 @@ class RTreeGlobalIndexTest {
     }
 
     private static final class ParallelInput extends MemoryInput implements VectoredReadable {
-        private final long leavesEnd;
+        private final byte[] pageData;
         private final boolean fail;
         private final CountDownLatch started;
         private final CountDownLatch release;
@@ -1426,18 +1402,13 @@ class RTreeGlobalIndexTest {
         private final AtomicInteger maxActive = new AtomicInteger();
         private volatile boolean closedWhileActive;
 
-        ParallelInput(byte[] bytes, long leavesEnd, boolean fail) {
-            this(bytes, leavesEnd, fail, null, null);
+        ParallelInput(byte[] bytes, boolean fail) {
+            this(bytes, fail, null, null);
         }
 
-        ParallelInput(
-                byte[] bytes,
-                long leavesEnd,
-                boolean fail,
-                CountDownLatch started,
-                CountDownLatch release) {
+        ParallelInput(byte[] bytes, boolean fail, CountDownLatch started, CountDownLatch release) {
             super(bytes);
-            this.leavesEnd = leavesEnd;
+            this.pageData = bytes;
             this.fail = fail;
             this.started = started;
             this.release = release;
@@ -1448,7 +1419,7 @@ class RTreeGlobalIndexTest {
             int running = active.incrementAndGet();
             maxActive.accumulateAndGet(running, Math::max);
             try {
-                if (position < leavesEnd) {
+                if (ByteBuffer.wrap(pageData).getInt((int) position + Integer.BYTES) == 0) {
                     leafReads.countDown();
                     try {
                         if (!leafReads.await(2, TimeUnit.SECONDS)) {

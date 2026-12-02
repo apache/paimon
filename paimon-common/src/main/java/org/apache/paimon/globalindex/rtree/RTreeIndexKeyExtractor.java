@@ -69,18 +69,23 @@ final class RTreeIndexKeyExtractor implements GlobalIndexKeyExtractor {
     }
 
     InternalRow key(BoundingBox bounds) {
+        return GenericRow.of(
+                bounds.isEmpty() ? null : hilbertKey(bounds),
+                bounds.minX(),
+                bounds.minY(),
+                bounds.maxX(),
+                bounds.maxY());
+    }
+
+    byte[] hilbertKey(BoundingBox bounds) {
         if (hilbert == null) {
             hilbert = new HilbertIndexer(POINT_TYPE, POINT_TYPE.getFieldNames());
             hilbert.open();
         }
-        byte[] order =
-                bounds.isEmpty()
-                        ? null
-                        : hilbert.index(
-                                GenericRow.of(
-                                        bounds.minX() / 2 + bounds.maxX() / 2,
-                                        bounds.minY() / 2 + bounds.maxY() / 2));
-        return GenericRow.of(order, bounds.minX(), bounds.minY(), bounds.maxX(), bounds.maxY());
+        return hilbert.index(
+                GenericRow.of(
+                        bounds.minX() / 2 + bounds.maxX() / 2,
+                        bounds.minY() / 2 + bounds.maxY() / 2));
     }
 
     static BoundingBox bounds(InternalRow key) {

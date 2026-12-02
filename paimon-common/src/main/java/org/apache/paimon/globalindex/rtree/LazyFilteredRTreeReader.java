@@ -55,9 +55,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.zip.CRC32;
 
-import static org.apache.paimon.globalindex.rtree.RTreeIndexFile.ROW_BLOCK_BUFFER_BYTES;
 import static org.apache.paimon.utils.FutureUtils.completedExceptionally;
 
 /** Demand-loaded R-tree reader using a shared byte-bounded cache and bounded page batches. */
@@ -298,7 +296,7 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
         RTreeIndexFile.Metadata meta = metadata.get(access.file);
         ArrayDeque<Long> pending = new ArrayDeque<>();
         BitSet children = new BitSet();
-        pending.push(((long) (meta.levelStarts.length - 1) << 32) | (meta.pages - 1L));
+        pending.push(((long) (meta.levelCounts.length - 1) << 32) | (meta.pages - 1L));
         while (!pending.isEmpty()) {
             int batchPages = Math.max(1, readBatchBytes / RTreeIndexFile.pageBytes(meta.pageSize));
             List<Long> nodes = new ArrayList<>();
@@ -321,9 +319,7 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
                     if (level == 0) {
                         validateRow(id, meta);
                     } else {
-                        if (id < meta.levelStarts[level - 1]
-                                || id >= meta.levelStarts[level]
-                                || children.get((int) id)) {
+                        if (id < 0 || id >= pageId || children.get((int) id)) {
                             throw new IOException("Invalid R-tree child page.");
                         }
                         children.set((int) id);
@@ -343,54 +339,20 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
     private void readRows(FileAccess access, boolean nulls, RoaringNavigableMap64 result)
             throws IOException {
         RTreeIndexFile.Metadata meta = metadata.get(access.file);
-        long offset = meta.rowsOffset();
+        long offset = meta.rowsOffset() + (nulls ? 0 : meta.nullsSize);
+        int length = nulls ? meta.nullsSize : meta.nonNullsSize;
         int count = nulls ? meta.nulls : meta.nonNulls;
-        if (!nulls) {
-            offset += (long) meta.nulls * Long.BYTES + Integer.BYTES;
-        }
-        RoaringNavigableMap64 seen = new RoaringNavigableMap64();
-        int length = count * Long.BYTES;
-        if (length + Integer.BYTES <= ROW_BLOCK_BUFFER_BYTES) {
-            byte[] bytes = access.read(offset, length + Integer.BYTES);
-            RTreeIndexFile.verify(bytes);
-            readRowIds(ByteBuffer.wrap(bytes, 0, length), meta, seen);
-        } else {
-            readLargeRowBlock(access.readFrom(offset), count, meta, seen);
-        }
-        result.or(seen);
-    }
+        byte[] block = access.read(offset, length);
+        RTreeIndexFile.verify(block);
 
-    private void readLargeRowBlock(
-            DataInputStream input,
-            int count,
-            RTreeIndexFile.Metadata meta,
-            RoaringNavigableMap64 seen)
-            throws IOException {
-        byte[] bytes = new byte[ROW_BLOCK_BUFFER_BYTES];
-        CRC32 crc = new CRC32();
-        for (int remaining = count; remaining > 0; ) {
-            int length = Math.min(bytes.length, remaining * Long.BYTES);
-            input.readFully(bytes, 0, length);
-            crc.update(bytes, 0, length);
-            readRowIds(ByteBuffer.wrap(bytes, 0, length), meta, seen);
-            remaining -= length / Long.BYTES;
+        RoaringNavigableMap64 rows = new RoaringNavigableMap64();
+        rows.deserialize(block, 0, length - Integer.BYTES);
+        if (rows.getLongCardinality() != count) {
+            throw new IOException("Invalid R-tree bitmap row count.");
         }
-        if (input.readInt() != (int) crc.getValue()) {
-            throw new IOException("R-tree checksum mismatch.");
-        }
-    }
-
-    private void readRowIds(
-            ByteBuffer buffer, RTreeIndexFile.Metadata meta, RoaringNavigableMap64 seen)
-            throws IOException {
-        while (buffer.hasRemaining()) {
-            long id = buffer.getLong();
-            validateRow(id, meta);
-            if (seen.contains(id)) {
-                throw new IOException("Duplicate R-tree source row ID.");
-            }
-            seen.add(id);
-        }
+        validateRow(rows.iterator().next(), meta);
+        validateRow(rows.last(), meta);
+        result.or(rows);
     }
 
     private void validateRow(long id, RTreeIndexFile.Metadata meta) throws IOException {
@@ -453,16 +415,27 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
             if (!missing.isEmpty()) {
                 open();
                 Collections.sort(missing);
+                int level = (int) (nodes.get(0) >>> 32);
+                boolean completeLevel =
+                        nodes.size() == meta.levelCounts[level]
+                                && nodes.stream().allMatch(node -> (node >>> 32) == level);
+                int maxGap = completeLevel ? Integer.MAX_VALUE : meta.levelCounts.length - 1;
+                int extraPages = Math.max(1, readBatchBytes / pageBytes) - missing.size();
                 List<FileRange> ranges = new ArrayList<>();
                 for (int first = 0; first < missing.size(); ) {
                     int end = first + 1;
-                    while (end < missing.size() && missing.get(end) == missing.get(end - 1) + 1) {
+                    while (end < missing.size()) {
+                        int gap = missing.get(end) - missing.get(end - 1) - 1;
+                        if (gap > maxGap || gap > extraPages) {
+                            break;
+                        }
+                        extraPages -= gap;
                         end++;
                     }
                     ranges.add(
                             FileRange.createFileRange(
                                     (long) missing.get(first) * pageBytes,
-                                    (end - first) * pageBytes));
+                                    (missing.get(end - 1) - missing.get(first) + 1) * pageBytes));
                     first = end;
                 }
                 if (input instanceof VectoredReadable) {

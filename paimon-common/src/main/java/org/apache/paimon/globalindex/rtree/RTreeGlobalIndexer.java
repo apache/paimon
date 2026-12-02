@@ -37,7 +37,6 @@ import javax.annotation.Nullable;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.stream.Collectors;
@@ -90,7 +89,7 @@ public class RTreeGlobalIndexer implements SortedGlobalIndexer {
     public GeometryWriter createWriter(GlobalIndexFileWriter fileWriter) {
         return new GeometryWriter(
                 new SortedSingleColumnIndexWriter(
-                        rowsPerFile, () -> new RTreeIndexWriter(fileWriter, pageSize)));
+                        rowsPerFile, () -> new RTreeIndexWriter(fileWriter, pageSize, false)));
     }
 
     @Override
@@ -99,9 +98,8 @@ public class RTreeGlobalIndexer implements SortedGlobalIndexer {
     }
 
     @Override
-    public RTreeIndexWriter createSortedWriter(
-            GlobalIndexFileWriter fileWriter, @Nullable Path spillDirectory, long spillLimit) {
-        return RTreeIndexWriter.presorted(fileWriter, pageSize, spillDirectory, spillLimit);
+    public RTreeIndexWriter createSortedWriter(GlobalIndexFileWriter fileWriter) {
+        return new RTreeIndexWriter(fileWriter, pageSize, true);
     }
 
     @Override

@@ -20,10 +20,7 @@ package org.apache.paimon.globalindex;
 
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 
-import javax.annotation.Nullable;
-
 import java.io.IOException;
-import java.nio.file.Path;
 
 /** A global indexer whose normalized keys must be sorted before they are written. */
 public interface SortedGlobalIndexer extends GlobalIndexer {
@@ -35,8 +32,7 @@ public interface SortedGlobalIndexer extends GlobalIndexer {
     GlobalIndexKeyExtractor keyExtractor();
 
     /** Creates a file writer for already ordered, normalized keys. */
-    default GlobalIndexWriter createSortedWriter(
-            GlobalIndexFileWriter fileWriter, @Nullable Path spillDirectory, long spillLimit)
+    default GlobalIndexWriter createSortedWriter(GlobalIndexFileWriter fileWriter)
             throws IOException {
         return createWriter(fileWriter);
     }
