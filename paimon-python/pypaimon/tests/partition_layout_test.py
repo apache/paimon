@@ -300,4 +300,3 @@ class PartitionLayoutTest(unittest.TestCase):
         read_builder = table.new_read_builder()
         rows = read_builder.new_read().to_arrow(read_builder.new_scan().plan().splits())
         return rows.column("id").to_pylist()
-
