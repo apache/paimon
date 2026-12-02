@@ -27,18 +27,14 @@ import java.util.Arrays;
 import java.util.zip.CRC32;
 
 /**
- * An 80-byte big-endian header is followed by fixed-size checksummed pages and two row-ID lists. V1
- * checksums each list independently.
- *
- * <p>Pages are written bottom-up; the root is the final page. Empty geometries are non-null rows
- * without leaf entries. The header is also stored as container metadata.
+ * The R-tree file codec for fixed-size tree pages, two row-ID bitmaps, and a footer. See {@link
+ * RTreeIndexWriter} for the block layout and traversal.
  */
 final class RTreeIndexFile {
 
     static final int MAGIC = 0x50525431;
     static final int VERSION = 1;
     static final int FOOTER_SIZE = 88;
-    static final int MAX_ROWS_PER_FILE = 10_000_000;
 
     private RTreeIndexFile() {}
 
@@ -178,7 +174,7 @@ final class RTreeIndexFile {
                     || pageSize > 4096
                     || nulls < 0
                     || nonNulls < 0
-                    || (long) nulls + nonNulls > MAX_ROWS_PER_FILE
+                    || (long) nulls + nonNulls > RTreeIndexOptions.MAX_ROWS_PER_FILE
                     || nulls + nonNulls == 0
                     || items < 0
                     || items > nonNulls

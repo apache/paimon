@@ -135,7 +135,7 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
                 relativeRowId >= 0 && relativeRowId < Long.MAX_VALUE,
                 "R-tree relative row ID must be non-negative and less than Long.MAX_VALUE.");
         checkState(
-                rowCount < RTreeIndexFile.MAX_ROWS_PER_FILE,
+                rowCount < RTreeIndexOptions.MAX_ROWS_PER_FILE,
                 "R-tree file exceeds the maximum source row count.");
         BoundingBox envelope =
                 key == null

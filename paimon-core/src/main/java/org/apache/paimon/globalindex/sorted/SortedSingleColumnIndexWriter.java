@@ -44,7 +44,7 @@ public final class SortedSingleColumnIndexWriter implements Closeable {
     private long currentRecordCount;
     private boolean finished;
 
-    public SortedSingleColumnIndexWriter(long recordsPerRange, Factory factory) {
+    SortedSingleColumnIndexWriter(long recordsPerRange, Factory factory) {
         checkArgument(recordsPerRange > 0, "Records per range must be positive.");
         this.recordsPerRange = recordsPerRange;
         this.factory = factory;
@@ -61,7 +61,7 @@ public final class SortedSingleColumnIndexWriter implements Closeable {
     }
 
     /** Creates a non-rotating task writer with an explicit source-row coverage count. */
-    public static SortedSingleColumnIndexWriter forSourceRowCount(
+    static SortedSingleColumnIndexWriter forSourceRowCount(
             long sourceRowCount, GlobalIndexSingleColumnWriter writer) {
         return new SortedSingleColumnIndexWriter(sourceRowCount, writer);
     }
@@ -120,7 +120,7 @@ public final class SortedSingleColumnIndexWriter implements Closeable {
 
     /** Creates one underlying algorithm writer. */
     @FunctionalInterface
-    public interface Factory {
+    interface Factory {
         GlobalIndexSingleColumnWriter create() throws IOException;
     }
 }

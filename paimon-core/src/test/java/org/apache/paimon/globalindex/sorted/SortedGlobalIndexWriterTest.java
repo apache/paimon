@@ -23,6 +23,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.ResultEntry;
+import org.apache.paimon.globalindex.rtree.RTreeIndexOptions;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
@@ -121,6 +122,38 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
             assertThat(task.finish()).hasSize(2);
         }
         assertThat(options.get("btree-index.records-per-range")).isNull();
+    }
+
+    @Test
+    public void testRTreeTaskWriterRotatesAtConfiguredRowCount() throws Exception {
+        catalog.createTable(
+                identifier(),
+                Schema.newBuilder().column("geom", DataTypes.GEOMETRY()).build(),
+                false);
+        Options options = new Options();
+        options.set(RTreeIndexOptions.PARTITION_ROW_COUNT, 2);
+        SortedGlobalIndexWriter writer =
+                new SortedGlobalIndexWriter(getTableDefault(), "rtree", options)
+                        .withIndexFields(Collections.singletonList("geom"));
+
+        try (SortedSingleColumnIndexWriter task = writer.createTaskWriter(new Range(0, 2))) {
+            task.write(null, 0);
+            task.write(null, 1);
+            task.write(null, 2);
+            assertThat(task.finish())
+                    .allSatisfy(entries -> assertThat(entries).hasSize(1))
+                    .flatExtracting(entries -> entries)
+                    .extracting(ResultEntry::rowCount)
+                    .containsExactly(2L, 1L);
+        }
+
+        options.set(RTreeIndexOptions.PARTITION_ROW_COUNT, RTreeIndexOptions.MAX_ROWS_PER_FILE + 1);
+        SortedGlobalIndexWriter invalidWriter =
+                new SortedGlobalIndexWriter(getTableDefault(), "rtree", options)
+                        .withIndexFields(Collections.singletonList("geom"));
+        assertThatThrownBy(() -> invalidWriter.createTaskWriter(new Range(0, 2)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("partition row count");
     }
 
     @Test

@@ -27,7 +27,6 @@ import org.apache.paimon.data.serializer.BinaryRowSerializer;
 import org.apache.paimon.flink.globalindex.SortedIndexTopoBuilder.SortedBuildTask;
 import org.apache.paimon.flink.utils.InternalTypeInfo;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
-import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.globalindex.sorted.NullBitmapBuffer;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
@@ -64,7 +63,6 @@ import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
 import org.junit.jupiter.api.Test;
 
-import java.io.Closeable;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -300,9 +298,7 @@ public class SortedIndexTopoBuilderTest {
         long start = 1L << 33;
         Range range = new Range(start, start + 100);
         SortedGlobalIndexWriter writer = mock(SortedGlobalIndexWriter.class);
-        GlobalIndexSingleColumnWriter underlying = mock(GlobalIndexSingleColumnWriter.class);
-        SortedSingleColumnIndexWriter taskWriter =
-                SortedSingleColumnIndexWriter.forSourceRowCount(101, underlying);
+        SortedSingleColumnIndexWriter taskWriter = mock(SortedSingleColumnIndexWriter.class);
         when(writer.createTaskWriter(range)).thenReturn(taskWriter);
         OneInputStreamOperator<InternalRow, org.apache.paimon.flink.sink.Committable> operator =
                 (OneInputStreamOperator<InternalRow, org.apache.paimon.flink.sink.Committable>)
@@ -336,9 +332,9 @@ public class SortedIndexTopoBuilderTest {
             harness.processElement(new StreamRecord<>(GenericRow.of(0, 7, start + 4, null)));
             verify(writer).createTaskWriter(range);
             for (long i = 0; i < 4; i++) {
-                verify(underlying).write(null, i);
+                verify(taskWriter).write(null, i);
             }
-            verify(underlying).write(7, 4L);
+            verify(taskWriter).write(7, 4L);
         }
     }
 
@@ -394,12 +390,7 @@ public class SortedIndexTopoBuilderTest {
                         0,
                         0,
                         DataTypes.INT());
-        GlobalIndexSingleColumnWriter activeWriter =
-                mock(
-                        GlobalIndexSingleColumnWriter.class,
-                        org.mockito.Mockito.withSettings().extraInterfaces(Closeable.class));
-        SortedSingleColumnIndexWriter taskWriter =
-                SortedSingleColumnIndexWriter.forSourceRowCount(1, activeWriter);
+        SortedSingleColumnIndexWriter taskWriter = mock(SortedSingleColumnIndexWriter.class);
         Field currentWriter = operatorClass.getDeclaredField("currentWriter");
         currentWriter.setAccessible(true);
         currentWriter.set(operator, taskWriter);
@@ -407,7 +398,7 @@ public class SortedIndexTopoBuilderTest {
         Method close = operatorClass.getMethod("close");
         close.invoke(operator);
 
-        verify((Closeable) activeWriter).close();
+        verify(taskWriter).close();
     }
 
     @Test

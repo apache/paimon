@@ -25,6 +25,8 @@ import org.apache.paimon.options.MemorySize;
 /** Options for immutable, partitioned XY R-tree indexes. */
 public class RTreeIndexOptions {
 
+    public static final int MAX_ROWS_PER_FILE = 10_000_000;
+
     public static final ConfigOption<Integer> PAGE_SIZE =
             ConfigOptions.key("rtree-index.page-size")
                     .intType()

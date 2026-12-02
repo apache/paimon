@@ -21,12 +21,9 @@ package org.apache.paimon.globalindex.rtree;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.GlobalIndexReader;
-import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
-import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.SortedGlobalIndexer;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
-import org.apache.paimon.globalindex.sorted.SortedSingleColumnIndexWriter;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypeRoot;
@@ -34,12 +31,8 @@ import org.apache.paimon.utils.Range;
 
 import javax.annotation.Nullable;
 
-import java.io.Closeable;
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
-import java.util.stream.Collectors;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -48,7 +41,6 @@ public class RTreeGlobalIndexer implements SortedGlobalIndexer {
 
     private final DataField field;
     private final int pageSize;
-    private final int rowsPerFile;
     private final RTreeIndexReadContext readContext;
     private final int readBatchBytes;
     private final int readFileConcurrency;
@@ -61,13 +53,8 @@ public class RTreeGlobalIndexer implements SortedGlobalIndexer {
                 field.type());
         this.field = field;
         pageSize = options.get(RTreeIndexOptions.PAGE_SIZE);
-        rowsPerFile = options.get(RTreeIndexOptions.PARTITION_ROW_COUNT);
         int cachePages = options.get(RTreeIndexOptions.READ_CACHE_PAGES);
         checkArgument(pageSize >= 2 && pageSize <= 4096, "R-tree page size must be in [2, 4096].");
-        checkArgument(
-                rowsPerFile >= 1 && rowsPerFile <= RTreeIndexFile.MAX_ROWS_PER_FILE,
-                "R-tree partition row count per file must be in [1, %s].",
-                RTreeIndexFile.MAX_ROWS_PER_FILE);
         checkArgument(cachePages >= 0, "R-tree cache page count must be non-negative.");
         long cacheBytes = options.get(RTreeIndexOptions.READ_CACHE_SIZE).getBytes();
         if (!options.contains(RTreeIndexOptions.READ_CACHE_SIZE)
@@ -86,10 +73,8 @@ public class RTreeGlobalIndexer implements SortedGlobalIndexer {
     }
 
     @Override
-    public GeometryWriter createWriter(GlobalIndexFileWriter fileWriter) {
-        return new GeometryWriter(
-                new SortedSingleColumnIndexWriter(
-                        rowsPerFile, () -> new RTreeIndexWriter(fileWriter, pageSize, false)));
+    public RTreeIndexWriter createWriter(GlobalIndexFileWriter fileWriter) {
+        return new RTreeIndexWriter(fileWriter, pageSize, false);
     }
 
     @Override
@@ -124,34 +109,5 @@ public class RTreeGlobalIndexer implements SortedGlobalIndexer {
                 readContext,
                 readBatchBytes,
                 readFileConcurrency);
-    }
-
-    /** Rotates the geometry writer for builders that supply one unsorted row range. */
-    public static final class GeometryWriter implements GlobalIndexSingleColumnWriter, Closeable {
-
-        private final SortedSingleColumnIndexWriter writer;
-
-        private GeometryWriter(SortedSingleColumnIndexWriter writer) {
-            this.writer = writer;
-        }
-
-        @Override
-        public void write(@Nullable Object key, long relativeRowId) {
-            try {
-                writer.write(key, relativeRowId);
-            } catch (IOException e) {
-                throw new UncheckedIOException("Failed to write R-tree geometry.", e);
-            }
-        }
-
-        @Override
-        public List<ResultEntry> finish() {
-            return writer.finish().stream().flatMap(List::stream).collect(Collectors.toList());
-        }
-
-        @Override
-        public void close() throws IOException {
-            writer.close();
-        }
     }
 }

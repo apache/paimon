@@ -36,7 +36,6 @@ import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.UnionGlobalIndexReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
-import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexer.GeometryWriter;
 import org.apache.paimon.globalindex.rtree.RTreeIndexReadContext.PageBlock;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
@@ -120,7 +119,7 @@ class RTreeGlobalIndexTest {
     @ParameterizedTest
     @ValueSource(ints = {2, 3, 16, 256})
     void testReloadedMultiFileIndexMatchesIndependentEnvelopeScan(int pageSize) throws Exception {
-        RTreeGlobalIndexer indexer = indexer(pageSize, 37, 4);
+        RTreeGlobalIndexer indexer = indexer(pageSize, 4);
         List<byte[]> values = new ArrayList<>();
         List<double[]> rectangles = new ArrayList<>();
         List<Long> nulls = new ArrayList<>();
@@ -140,7 +139,7 @@ class RTreeGlobalIndexTest {
                 values.add(i % 19 == 0 ? line() : line(x, y, x + width, y + height));
             }
         }
-        List<GlobalIndexIOMeta> files = write(indexer, values);
+        List<GlobalIndexIOMeta> files = writeFiles(indexer, values, 37);
         assertThat(files).hasSize(14);
         assertThat(files.stream().mapToLong(GlobalIndexIOMeta::rowCount).sum()).isEqualTo(513);
         try (GlobalIndexReader reader = reader(indexer, files, values.size())) {
@@ -172,7 +171,7 @@ class RTreeGlobalIndexTest {
     @ParameterizedTest
     @ValueSource(ints = {0, 1, 2, 3, 4, 5, 8, 9, 17})
     void testPageBoundariesEmptyNullAndDegenerateTrees(int count) throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 100, 0);
+        RTreeGlobalIndexer indexer = indexer(2, 0);
         List<byte[]> values = new ArrayList<>();
         List<Long> expected = new ArrayList<>();
         for (int i = 0; i < count; i++) {
@@ -196,10 +195,10 @@ class RTreeGlobalIndexTest {
 
     @Test
     void testSparseLongRowIdsOffsetsAndCompoundEvaluation() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 3, 0);
+        RTreeGlobalIndexer indexer = indexer(2, 0);
         long largeId = 1L << 33;
         List<GlobalIndexIOMeta> files;
-        try (GeometryWriter writer = indexer.createWriter(output)) {
+        try (RTreeIndexWriter writer = indexer.createWriter(output)) {
             writer.write(point(0, 0), largeId);
             writer.write(null, 8);
             writer.write(point(1, 1), 3);
@@ -241,7 +240,7 @@ class RTreeGlobalIndexTest {
 
     @Test
     void testLazyPruningCacheAndClosedReader() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 256, 32);
+        RTreeGlobalIndexer indexer = indexer(2, 32);
         List<byte[]> points = new ArrayList<>();
         for (int i = 0; i < 128; i++) {
             points.add(point(i, 0));
@@ -280,7 +279,7 @@ class RTreeGlobalIndexTest {
 
     @Test
     void testExtremeFiniteBounds() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 10, 0);
+        RTreeGlobalIndexer indexer = indexer(2, 0);
         List<byte[]> values =
                 Arrays.asList(
                         point(-Double.MAX_VALUE, 0),
@@ -296,7 +295,7 @@ class RTreeGlobalIndexTest {
 
     @Test
     void testCacheIsSharedAcrossReadersAndSurvivesReaderClose() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 256, 32);
+        RTreeGlobalIndexer indexer = indexer(2, 32);
         List<byte[]> values = new ArrayList<>();
         for (int i = 0; i < 128; i++) {
             values.add(point(i, 0));
@@ -322,7 +321,7 @@ class RTreeGlobalIndexTest {
 
     @Test
     void testNullCountsCanAnswerEmptyResultsWithoutIo() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 100, 0);
+        RTreeGlobalIndexer indexer = indexer(2, 0);
         List<GlobalIndexIOMeta> nonNull = write(indexer, Arrays.asList(point(1, 1), line()));
         List<GlobalIndexIOMeta> allNull = write(indexer, Arrays.asList(null, null));
         GlobalIndexFileReader noIo =
@@ -341,7 +340,7 @@ class RTreeGlobalIndexTest {
 
     @Test
     void testAdjacentPagesAreCoalescedWithoutVectoredSupport() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 256, 0);
+        RTreeGlobalIndexer indexer = indexer(2, 0);
         List<byte[]> values = new ArrayList<>();
         List<Long> expected = new ArrayList<>();
         for (int i = 0; i < 128; i++) {
@@ -366,7 +365,7 @@ class RTreeGlobalIndexTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testDisjointReadsAreParallelAndDrainedBeforeClose(boolean fail) throws Exception {
-        RTreeGlobalIndexer indexer = indexer(4, 8192, 0);
+        RTreeGlobalIndexer indexer = indexer(4, 0);
         List<byte[]> values = new ArrayList<>();
         List<Long> expected = new ArrayList<>();
         for (int y = 0; y < 64; y++) {
@@ -409,7 +408,6 @@ class RTreeGlobalIndexTest {
     void testBoundedFileQueries(String predicate) throws Exception {
         Options options = new Options();
         options.set(RTreeIndexOptions.READ_FILE_CONCURRENCY, 2);
-        options.set(RTreeIndexOptions.PARTITION_ROW_COUNT, 2);
         RTreeGlobalIndexer indexer = new RTreeGlobalIndexer(field, options);
         List<byte[]> values =
                 Arrays.asList(
@@ -421,7 +419,7 @@ class RTreeGlobalIndexTest {
                         point(2, 0),
                         null,
                         point(100, 0));
-        List<GlobalIndexIOMeta> files = write(indexer, values);
+        List<GlobalIndexIOMeta> files = writeFiles(indexer, values, 2);
         CountDownLatch started = new CountDownLatch(2);
         CountDownLatch release = new CountDownLatch(1);
         AtomicInteger opens = new AtomicInteger();
@@ -507,8 +505,9 @@ class RTreeGlobalIndexTest {
 
     @Test
     void testRejectedWorkerDrainsAdmittedFile() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 1, 0);
-        List<GlobalIndexIOMeta> files = write(indexer, Arrays.asList(point(0, 0), point(1, 0)));
+        RTreeGlobalIndexer indexer = indexer(2, 0);
+        List<GlobalIndexIOMeta> files =
+                writeFiles(indexer, Arrays.asList(point(0, 0), point(1, 0)), 1);
         CountDownLatch opened = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         byte[] bytes = Files.readAllBytes(java.nio.file.Paths.get(files.get(0).filePath().toUri()));
@@ -567,8 +566,9 @@ class RTreeGlobalIndexTest {
 
     @Test
     void testRunningWorkerFinishesWhenExecutorDiscardsQueuedWorkers() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 1, 0);
-        List<GlobalIndexIOMeta> files = write(indexer, Arrays.asList(point(0, 0), point(1, 0)));
+        RTreeGlobalIndexer indexer = indexer(2, 0);
+        List<GlobalIndexIOMeta> files =
+                writeFiles(indexer, Arrays.asList(point(0, 0), point(1, 0)), 1);
         CountDownLatch started = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         List<byte[]> bodies = new ArrayList<>();
@@ -645,7 +645,7 @@ class RTreeGlobalIndexTest {
     @ValueSource(booleans = {false, true})
     void testCloseFailsQueuedReadsDuringOrAfterExecutorShutdown(boolean terminated)
             throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 1, 0);
+        RTreeGlobalIndexer indexer = indexer(2, 0);
         List<GlobalIndexIOMeta> files = write(indexer, Collections.singletonList(point(1, 1)));
         ExecutorService pool = Executors.newSingleThreadExecutor();
         CountDownLatch started = new CountDownLatch(1);
@@ -697,8 +697,9 @@ class RTreeGlobalIndexTest {
 
     @Test
     void testMetadataPruningCompletesWithoutSubmittingWork() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 1, 0);
-        List<GlobalIndexIOMeta> files = write(indexer, Arrays.asList(point(0, 0), point(1, 1)));
+        RTreeGlobalIndexer indexer = indexer(2, 0);
+        List<GlobalIndexIOMeta> files =
+                writeFiles(indexer, Arrays.asList(point(0, 0), point(1, 1)), 1);
         ExecutorService pool = Executors.newSingleThreadExecutor();
         // A terminated executor rejects any attempt to submit a file worker.
         pool.shutdown();
@@ -727,7 +728,7 @@ class RTreeGlobalIndexTest {
 
     @Test
     void testCacheBudgetAndFileIdentity() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 2, 0);
+        RTreeGlobalIndexer indexer = indexer(2, 0);
         GlobalIndexIOMeta first = write(indexer, Collections.singletonList(point(1, 1))).get(0);
         GlobalIndexIOMeta second = write(indexer, Collections.singletonList(point(2, 2))).get(0);
         RTreeIndexReadContext context = new RTreeIndexReadContext(200, 1);
@@ -756,7 +757,7 @@ class RTreeGlobalIndexTest {
     @Test
     void testOverlappingPageBlocksChargeLiveBackingArrays() throws Exception {
         GlobalIndexIOMeta file =
-                write(indexer(2, 2, 0), Collections.singletonList(point(1, 1))).get(0);
+                write(indexer(2, 0), Collections.singletonList(point(1, 1))).get(0);
         RTreeIndexReadContext.FileKey key =
                 new RTreeIndexReadContext.FileKey(file, file.metadata());
         RTreeIndexReadContext context = new RTreeIndexReadContext(4, 1);
@@ -781,7 +782,7 @@ class RTreeGlobalIndexTest {
     @Test
     void testOversizedBlockCachesOnlyWholePagesThatFit() throws Exception {
         GlobalIndexIOMeta file =
-                write(indexer(2, 2, 0), Collections.singletonList(point(1, 1))).get(0);
+                write(indexer(2, 0), Collections.singletonList(point(1, 1))).get(0);
         RTreeIndexReadContext.FileKey key =
                 new RTreeIndexReadContext.FileKey(file, file.metadata());
         RTreeIndexReadContext context = new RTreeIndexReadContext(5, 1);
@@ -813,7 +814,7 @@ class RTreeGlobalIndexTest {
 
     @Test
     void testQueryInterruptionDrainsPositionedReadsBeforeClose() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(4, 8192, 0);
+        RTreeGlobalIndexer indexer = indexer(4, 0);
         List<byte[]> values = new ArrayList<>();
         List<Long> expected = new ArrayList<>();
         for (int y = 0; y < 64; y++) {
@@ -861,7 +862,7 @@ class RTreeGlobalIndexTest {
 
     @Test
     void testCorruptMetadataIsRejectedBeforeRangePruning() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 10, 0);
+        RTreeGlobalIndexer indexer = indexer(2, 0);
         GlobalIndexIOMeta file = write(indexer, Collections.singletonList(point(1, 2))).get(0);
         byte[] bad = file.metadata().clone();
         bad[12] ^= 1;
@@ -902,7 +903,7 @@ class RTreeGlobalIndexTest {
 
     @Test
     void testCorruptFooterPageNullBlockAndTruncationFailQueries() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 10, 0);
+        RTreeGlobalIndexer indexer = indexer(2, 0);
         for (int kind = 0; kind < 4; kind++) {
             GlobalIndexIOMeta file =
                     write(indexer, Arrays.asList(point(0, 0), null, point(1, 1), point(2, 2)))
@@ -958,7 +959,7 @@ class RTreeGlobalIndexTest {
                                                 new Options()))
                 .hasMessageContaining("one GEOMETRY column");
         assertThat(CoreOptions.isVectorIndexType("rtree")).isFalse();
-        try (GeometryWriter writer = ((RTreeGlobalIndexer) resolved).createWriter(output)) {
+        try (RTreeIndexWriter writer = ((RTreeGlobalIndexer) resolved).createWriter(output)) {
             assertThatThrownBy(() -> writer.write(point(1, 2), -1))
                     .hasMessageContaining("non-negative");
             assertThatThrownBy(() -> writer.write(new byte[] {1}, 0))
@@ -978,16 +979,15 @@ class RTreeGlobalIndexTest {
                     .hasMessageContaining("GEOMETRY");
         }
         for (int pageSize : new int[] {0, 1, 4097}) {
-            assertThatThrownBy(() -> indexer(pageSize, 10, 0)).hasMessageContaining("page size");
+            assertThatThrownBy(() -> indexer(pageSize, 0)).hasMessageContaining("page size");
         }
-        assertThatThrownBy(() -> indexer(2, 0, 0)).hasMessageContaining("partition row count");
-        assertThatThrownBy(() -> indexer(2, 10, -1)).hasMessageContaining("cache page count");
+        assertThatThrownBy(() -> indexer(2, -1)).hasMessageContaining("cache page count");
     }
 
     @Test
     void testLargestInteroperableRowId() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 10, 0);
-        try (GeometryWriter writer = indexer.createWriter(output)) {
+        RTreeGlobalIndexer indexer = indexer(2, 0);
+        try (RTreeIndexWriter writer = indexer.createWriter(output)) {
             assertThatThrownBy(() -> writer.write(null, Long.MAX_VALUE))
                     .isInstanceOf(IllegalArgumentException.class);
             writer.write(null, Long.MAX_VALUE - 1);
@@ -1000,7 +1000,7 @@ class RTreeGlobalIndexTest {
 
     @Test
     void testWriteFailurePreservesCause() throws IOException {
-        RTreeGlobalIndexer indexer = indexer(2, 10, 0);
+        RTreeGlobalIndexer indexer = indexer(2, 0);
         GlobalIndexFileWriter failing =
                 new GlobalIndexFileWriter() {
                     @Override
@@ -1014,7 +1014,7 @@ class RTreeGlobalIndexTest {
                         throw new IOException("injected write failure");
                     }
                 };
-        try (GeometryWriter writer = indexer.createWriter(failing)) {
+        try (RTreeIndexWriter writer = indexer.createWriter(failing)) {
             writer.write(point(1, 2), 0);
             assertThatThrownBy(writer::finish).hasRootCauseMessage("injected write failure");
         }
@@ -1022,7 +1022,7 @@ class RTreeGlobalIndexTest {
 
     @Test
     void testUnorderedSourceIds() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 10, 0);
+        RTreeGlobalIndexer indexer = indexer(2, 0);
         for (long last : new long[] {3, 5}) {
             try (RTreeIndexWriter writer = new RTreeIndexWriter(output, 2, false)) {
                 writer.write(null, 5);
@@ -1040,21 +1040,12 @@ class RTreeGlobalIndexTest {
     }
 
     @Test
-    void testMultiFileWriterReportsRowsPerFile() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 2, 0);
-        List<GlobalIndexIOMeta> files;
-        try (GeometryWriter writer = indexer.createWriter(output)) {
-            writer.write(null, 0);
-            writer.write(point(1, 1), 1);
-            writer.write(line(), 2);
-            List<ResultEntry> entries = writer.finish();
-            assertThat(entries).extracting(ResultEntry::rowCount).containsExactly(2L, 1L);
-            files = metas(entries);
-        }
-        assertThat(files).extracting(GlobalIndexIOMeta::rowCount).containsExactly(2L, 1L);
-        assertThat(files)
-                .extracting(file -> RTreeIndexFile.Metadata.read(file, 3).rowCount())
-                .containsExactly(2, 1);
+    void testDirectWriterWritesOneFile() throws Exception {
+        Options options = new Options();
+        options.set(RTreeIndexOptions.PARTITION_ROW_COUNT, 2);
+        RTreeGlobalIndexer indexer = new RTreeGlobalIndexer(field, options);
+        List<GlobalIndexIOMeta> files = write(indexer, Arrays.asList(null, point(1, 1), line()));
+        assertThat(files).extracting(GlobalIndexIOMeta::rowCount).containsExactly(3L);
         try (GlobalIndexReader reader = reader(indexer, files, 3)) {
             assertRows(reader.visitIsNotNull(ref), Arrays.asList(1L, 2L));
         }
@@ -1062,14 +1053,14 @@ class RTreeGlobalIndexTest {
 
     @Test
     void testEmptyGeometryOnlyAndPhysicalRowLimit() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 10, 0);
+        RTreeGlobalIndexer indexer = indexer(2, 0);
         GlobalIndexIOMeta file = write(indexer, Collections.singletonList(line())).get(0);
         assertThat(RTreeIndexFile.Metadata.read(file, 1).pages).isZero();
         try (GlobalIndexReader reader = reader(indexer, Collections.singletonList(file), 1)) {
             assertRows(reader.visitBBoxIntersects(ref, 0, 0, 1, 1), Collections.emptyList());
             assertRows(reader.visitIsNotNull(ref), Collections.singletonList(0L));
         }
-        int maxRows = RTreeIndexFile.MAX_ROWS_PER_FILE;
+        int maxRows = RTreeIndexOptions.MAX_ROWS_PER_FILE;
         for (int count : new int[] {maxRows, maxRows + 1}) {
             byte[] footer = file.metadata().clone();
             ByteBuffer.wrap(footer).putInt(24, count).putLong(36, count - 1);
@@ -1103,7 +1094,7 @@ class RTreeGlobalIndexTest {
 
     @Test
     void testMixedInteropFixtures() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(3, 64, 0);
+        RTreeGlobalIndexer indexer = indexer(3, 0);
         List<Long> spatial = new ArrayList<>();
         List<Long> nulls = new ArrayList<>();
         List<Long> nonNulls = new ArrayList<>();
@@ -1190,9 +1181,9 @@ class RTreeGlobalIndexTest {
     @Test
     void testLargePartitionReadsCompressedRowBitmaps() throws Exception {
         int rowCount = 1_100_000;
-        RTreeGlobalIndexer indexer = indexer(256, RTreeIndexFile.MAX_ROWS_PER_FILE, 0);
+        RTreeGlobalIndexer indexer = indexer(256, 0);
         List<GlobalIndexIOMeta> files;
-        try (GeometryWriter writer = indexer.createWriter(output)) {
+        try (RTreeIndexWriter writer = indexer.createWriter(output)) {
             writer.write(point(1, 1), 0);
             for (int row = 1; row < rowCount - 1; row++) {
                 writer.write(null, row);
@@ -1249,7 +1240,7 @@ class RTreeGlobalIndexTest {
                             }
                         };
         try (GlobalIndexReader reader =
-                indexer(3, 64, 0)
+                indexer(3, 0)
                         .createReader(
                                 traced,
                                 Collections.singletonList(file),
@@ -1284,7 +1275,7 @@ class RTreeGlobalIndexTest {
 
     @Test
     void testInterleavedChildPages() throws Exception {
-        RTreeGlobalIndexer indexer = indexer(2, 8, 0);
+        RTreeGlobalIndexer indexer = indexer(2, 0);
         byte[] bytes = fixture("interleaved-v1");
         try (GlobalIndexReader reader =
                 reader(indexer, Collections.singletonList(fixtureFile(bytes, 8)), 8)) {
@@ -1306,22 +1297,32 @@ class RTreeGlobalIndexTest {
         }
     }
 
-    private RTreeGlobalIndexer indexer(int pageSize, int partitionRows, int cachePages) {
+    private RTreeGlobalIndexer indexer(int pageSize, int cachePages) {
         Options options = new Options();
         options.set(RTreeIndexOptions.PAGE_SIZE, pageSize);
-        options.set(RTreeIndexOptions.PARTITION_ROW_COUNT, partitionRows);
         options.set(RTreeIndexOptions.READ_CACHE_PAGES, cachePages);
         return new RTreeGlobalIndexer(field, options);
     }
 
     private List<GlobalIndexIOMeta> write(RTreeGlobalIndexer indexer, List<byte[]> values)
             throws IOException {
-        try (GeometryWriter writer = indexer.createWriter(output)) {
-            for (int i = 0; i < values.size(); i++) {
-                writer.write(values.get(i), i);
+        return writeFiles(indexer, values, Integer.MAX_VALUE);
+    }
+
+    private List<GlobalIndexIOMeta> writeFiles(
+            RTreeGlobalIndexer indexer, List<byte[]> values, int rowsPerFile) throws IOException {
+        List<ResultEntry> entries = new ArrayList<>();
+        for (int from = 0; from < values.size(); ) {
+            int to = from + Math.min(rowsPerFile, values.size() - from);
+            try (RTreeIndexWriter writer = indexer.createWriter(output)) {
+                for (int i = from; i < to; i++) {
+                    writer.write(values.get(i), i);
+                }
+                entries.addAll(writer.finish());
             }
-            return metas(writer.finish());
+            from = to;
         }
+        return metas(entries);
     }
 
     private List<GlobalIndexIOMeta> metas(List<ResultEntry> entries) throws IOException {

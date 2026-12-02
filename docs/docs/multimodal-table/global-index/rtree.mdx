@@ -59,8 +59,9 @@ opening them. Geometry data can be queried through Paimon's Java API or the
 
 
 Use implementation identifier `rtree` with the existing global-index build
-machinery. Direct Java builds sort one file of envelopes in memory. Flink and Spark use
-their external sort before writing index files.
+machinery. The Java SPI writer sorts envelopes in memory and writes a single index
+file. Flink and Spark use their external sort and rotate files through the shared
+sorted index writer.
 
 ```java
 GlobalIndexer indexer = GlobalIndexer.create(
@@ -170,7 +171,7 @@ Global settings use the `rtree-index.` prefix. Field overrides in
 | Option | Default | Description |
 | --- | --- | --- |
 | `rtree-index.page-size` | `4096` | Maximum entries per page, from 2 to 4096. |
-| `rtree-index.partition-row-count` | `65536` | Maximum source rows per file, including null and empty geometries, from 1 to 10000000. |
+| `rtree-index.partition-row-count` | `65536` | Maximum source rows per file in a sorted build, including null and empty geometries, from 1 to 10000000. |
 | `rtree-index.read-cache-size` | `8 MiB` | Maximum cached page bytes across all readers from one indexer. Zero disables caching. Cache keys and other Java object overhead are additional. |
 | `rtree-index.read-batch-size` | `1 MiB` | Maximum page bytes per read batch, from 4 KiB to 16 MiB; at least one page is read. Temporary merge buffers can add another batch of bytes. |
 | `rtree-index.read-file-concurrency` | `4` | Maximum physical index files traversed concurrently across all shards sharing an indexer, including null predicates. A value of 1 serializes file reads within that indexer. |
