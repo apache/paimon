@@ -33,6 +33,7 @@ import org.apache.paimon.table.source.{DataSplit, EndOfScanException}
 import org.apache.paimon.types.VectorType.isVectorStoreFile
 import org.apache.paimon.utils.DataEvolutionUtils
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.{AnalysisException, Row}
 
 import scala.collection.JavaConverters._
@@ -143,6 +144,70 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       } finally {
         sql("UNCACHE TABLE pose_mv")
       }
+    }
+  }
+
+  test("resolve materialized view targets in the global temp namespace to the session catalog") {
+    withDatabase("paimon.global_temp") {
+      sql("CREATE DATABASE paimon.global_temp")
+      withTable("events") {
+        sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+        insertEvents("(1)")
+        val definition = s"SELECT id FROM paimon.$dbName0.events"
+        val target = "paimon.global_temp.pose_mv"
+
+        val createError = intercept[IllegalArgumentException] {
+          sql(s"CREATE MATERIALIZED VIEW global_temp.pose_mv AS $definition")
+        }
+        assert(createError.getMessage.contains("Materialized views require a Paimon catalog"))
+        assert(!spark.catalog.tableExists(target))
+
+        sql(s"CREATE MATERIALIZED VIEW $target AS $definition")
+        insertEvents("(2)")
+        val refreshError = intercept[IllegalArgumentException] {
+          sql("REFRESH MATERIALIZED VIEW global_temp.pose_mv")
+        }
+        assert(refreshError.getMessage.contains("Materialized views require a Paimon catalog"))
+        checkAnswer(sql(s"SELECT id FROM $target"), Row(1))
+      }
+    }
+  }
+
+  test("propagate catalog loading failures when resolving materialized view targets") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1)")
+      val view = s"$dbName0.pose_mv"
+      val target = s"paimon.$view"
+      val definition = s"SELECT id FROM paimon.$dbName0.events"
+      val plugin = "missing.catalog.Plugin"
+      withSparkSQLConf(s"spark.sql.catalog.$dbName0" -> plugin) {
+        val expected = s"Cannot find catalog plugin class for catalog '$dbName0': $plugin"
+        val createError = intercept[SparkException] {
+          sql(s"CREATE MATERIALIZED VIEW $view AS $definition")
+        }
+        assert(createError.getMessage.contains(expected))
+        assert(!spark.catalog.tableExists(target))
+
+        sql(s"CREATE MATERIALIZED VIEW $target AS $definition")
+        insertEvents("(2)")
+        val refreshError = intercept[SparkException](sql(s"REFRESH MATERIALIZED VIEW $view"))
+        assert(refreshError.getMessage.contains(expected))
+        checkAnswer(sql(s"SELECT id FROM $target"), Row(1))
+      }
+    }
+  }
+
+  test("resolve database-qualified materialized view targets in the current catalog") {
+    val view = "default.pose_mv"
+    withTable("events", s"paimon.$view") {
+      sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1)")
+      sql(s"CREATE MATERIALIZED VIEW $view AS SELECT id FROM paimon.$dbName0.events")
+      checkAnswer(sql(s"SELECT id FROM paimon.$view"), Row(1))
+      insertEvents("(2)")
+      sql(s"REFRESH MATERIALIZED VIEW $view")
+      checkAnswer(sql(s"SELECT id FROM paimon.$view"), Seq(Row(1), Row(2)))
     }
   }
 

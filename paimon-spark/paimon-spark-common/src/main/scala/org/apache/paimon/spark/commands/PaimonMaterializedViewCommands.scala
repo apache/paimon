@@ -18,14 +18,12 @@
 
 package org.apache.paimon.spark.commands
 
-import org.apache.paimon.spark.{SparkMaterializedView, SparkMaterializedViewTable, SparkUtils}
+import org.apache.paimon.spark.{SparkMaterializedView, SparkMaterializedViewTable}
 import org.apache.paimon.spark.catalog.WithPaimonCatalog
 
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog}
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
-
-import scala.collection.JavaConverters._
 
 case class CreatePaimonMaterializedViewCommand(
     name: Seq[String],
@@ -58,11 +56,11 @@ case class RefreshPaimonMaterializedViewCommand(name: Seq[String]) extends LeafR
 private object PaimonMaterializedViewCommands {
 
   def resolve(spark: SparkSession, name: Seq[String]): (StagingTableCatalog, Identifier) = {
-    val current = spark.sessionState.catalogManager.currentCatalog
-    val resolved = SparkUtils.catalogAndIdentifier(spark, name.asJava, current)
-    resolved.catalog() match {
-      case catalog: StagingTableCatalog if catalog.isInstanceOf[WithPaimonCatalog] =>
-        (catalog, resolved.identifier())
+    val analyzer = spark.sessionState.analyzer
+    name match {
+      case analyzer.CatalogAndIdentifier(catalog: StagingTableCatalog, ident)
+          if catalog.isInstanceOf[WithPaimonCatalog] =>
+        (catalog, ident)
       case _ =>
         throw new IllegalArgumentException("Materialized views require a Paimon catalog.")
     }
