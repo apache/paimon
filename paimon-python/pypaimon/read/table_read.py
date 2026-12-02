@@ -129,9 +129,11 @@ class TableRead:
         """Lazily read batches using bounded native split concurrency.
 
         ``parallelism`` follows :meth:`to_arrow`: an explicit value overrides
-        ``read.parallelism``, otherwise the reader auto-scales to the available
-        splits and CPUs. Native workers buffer at most one batch each; batches
-        from different split groups are emitted as they become ready because
+        ``read.parallelism``. When neither is set, the CPU count is the native
+        budget; Core bounds actual workers by independent file groups, which
+        can include multiple groups within one split. Native workers buffer
+        at most one batch each; batches from different split groups are emitted
+        as they become ready because
         table reads do not guarantee row order. Python fallback reads remain
         serial. ``blob_parallelism`` follows the backend-specific defaults
         and total worker budget described in :meth:`to_arrow`.
@@ -195,7 +197,9 @@ class TableRead:
             parallelism: optional runtime override of the
                 ``read.parallelism`` table option. ``None`` (default) falls
                 back to the table option; when that is also unset the read
-                auto-scales to ``min(number of splits, CPU count)``. ``1``
+                uses the CPU count as the native budget; Core caps actual workers
+                by independent file groups. Python reads use
+                ``min(number of splits, CPU count)``. ``1``
                 keeps reads serial; ``>= 2`` caps the thread pool that reads
                 byte-balanced contiguous split groups concurrently and
                 assembles the final table in input order. An unfiltered row

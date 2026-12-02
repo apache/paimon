@@ -29,7 +29,6 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
-import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SnapshotManager;
@@ -69,7 +68,6 @@ final class MaterializedSource {
     final boolean previouslyEmpty;
     @Nullable final Snapshot head;
     @Nullable final Snapshot start;
-    private final String schemaVersion;
 
     MaterializedSource(
             FileStoreTable table,
@@ -79,41 +77,20 @@ final class MaterializedSource {
         checkCurrentSchema(table, "source");
         this.table = table;
         SnapshotManager snapshots = table.snapshotManager();
-        // Another table handle can roll back and replace a cached snapshot ID.
-        snapshots.invalidateCache();
         this.head = snapshots.latestSnapshot();
         this.input = head == null ? table : atSnapshot(table, head);
         validateBlobFields(input, columns, "source");
         this.inputType = input.rowType().project(columns);
         this.identity = identity;
-        // A rollback can also make a numeric read schema ID reusable.
-        this.schemaVersion =
-                input.schema().id()
-                        + ":"
-                        + Hashing.sha256()
-                                .hashString(
-                                        JsonSerdeUtil.toJson(inputType), StandardCharsets.UTF_8);
         Long previousId = previous == null ? null : previous.sourceSnapshots().get(identity);
-        String previousUuid =
-                previous == null ? null : previous.sourceSnapshotUuids().get(identity);
-        boolean sameSchema =
-                previous != null
-                        && schemaVersion.equals(previous.sourceSchemaVersions().get(identity));
-        this.previouslyEmpty = sameSchema && Objects.equals(previousId, 0L) && previousUuid == null;
-        this.unchanged =
-                sameSchema
-                        && Objects.equals(headId(), previousId)
-                        && (head == null
-                                || (head.uuid() != null && head.uuid().equals(previousUuid)));
+        // The current read schema can be newer than the latest data snapshot.
+        boolean sameSchema = head == null || head.schemaId() == input.schema().id();
+        this.previouslyEmpty = sameSchema && Objects.equals(previousId, 0L);
+        this.unchanged = sameSchema && Objects.equals(headId(), previousId);
         if (unchanged) {
             this.start = head;
         } else {
-            Snapshot candidate =
-                    sameSchema && previousUuid != null
-                            ? startSnapshot(snapshots, previousId)
-                            : null;
-            this.start =
-                    candidate != null && previousUuid.equals(candidate.uuid()) ? candidate : null;
+            this.start = sameSchema ? startSnapshot(snapshots, previousId) : null;
         }
     }
 
@@ -160,7 +137,7 @@ final class MaterializedSource {
     Optional<List<Range>> collectChangedKeys(
             String key, @Nullable Predicate scanPredicate, Set<BinaryRow> keys, boolean includeNull)
             throws Exception {
-        Optional<List<Range>> changes = keyChangeRanges();
+        Optional<List<Range>> changes = changesWithEmptyStart();
         if (!changes.isPresent()) {
             return Optional.empty();
         }
@@ -209,7 +186,7 @@ final class MaterializedSource {
         return Optional.of(nullKeyChanged ? ranges : Collections.emptyList());
     }
 
-    Optional<List<Range>> keyChangeRanges() throws IOException {
+    Optional<List<Range>> changesWithEmptyStart() throws IOException {
         Optional<List<Range>> changes = changes();
         if (changes.isPresent()) {
             return changes;
@@ -225,18 +202,44 @@ final class MaterializedSource {
                         : Collections.singletonList(new Range(0, nextRowId - 1)));
     }
 
+    List<Range> unchangedRanges(List<Range> changes) {
+        // An incremental plan requires monotonic row IDs. All unchanged rows existed at start.
+        Long nextRowId = start == null ? null : start.nextRowId();
+        return nextRowId == null || nextRowId == 0L
+                ? Collections.emptyList()
+                : new Range(0, nextRowId - 1).exclude(changes);
+    }
+
+    boolean hasCandidateChanges(@Nullable Predicate scanPredicate, List<Range> ranges) {
+        if (ranges.isEmpty()) {
+            return false;
+        }
+        if (scanPredicate == null) {
+            return true;
+        }
+        // Prune changed ranges using metadata before deciding whether to rebuild.
+        RowRangeIndex changedRows = RowRangeIndex.create(ranges);
+        return hasChangedSplits(after(), scanPredicate, changedRows)
+                || hasChangedSplits(before(), scanPredicate, changedRows);
+    }
+
+    private static boolean hasChangedSplits(
+            @Nullable FileStoreTable input, Predicate predicate, RowRangeIndex changedRows) {
+        return input != null
+                && !input.newScan()
+                        .withRowRangeIndex(changedRows)
+                        .withFilter(predicate)
+                        .plan()
+                        .splits()
+                        .isEmpty();
+    }
+
     static RefreshState progress(MaterializedSource... sources) {
         Map<String, Long> heads = new LinkedHashMap<>();
-        Map<String, String> uuids = new LinkedHashMap<>();
-        Map<String, String> schemas = new LinkedHashMap<>();
         for (MaterializedSource source : sources) {
             heads.put(source.identity, source.headId());
-            if (source.head != null && source.head.uuid() != null) {
-                uuids.put(source.identity, source.head.uuid());
-            }
-            schemas.put(source.identity, source.schemaVersion);
         }
-        return new RefreshState(heads, uuids, schemas);
+        return new RefreshState(heads);
     }
 
     @Nullable

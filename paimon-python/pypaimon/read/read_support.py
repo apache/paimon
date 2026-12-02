@@ -91,9 +91,11 @@ def to_arrow_batch_reader(
     """Lazily read batches using bounded native split concurrency.
 
     ``parallelism`` follows :meth:`to_arrow`: an explicit value overrides
-    ``read.parallelism``, otherwise the reader auto-scales to the available
-    splits and CPUs. Native workers buffer at most one batch each; batches
-    from different split groups are emitted as they become ready because
+    ``read.parallelism``. When neither is set, the CPU count is the native
+    budget; Core bounds actual workers by independent file groups, which
+    can include multiple groups within one split. Native workers buffer
+    at most one batch each; batches from different split groups are emitted
+    as they become ready because
     table reads do not guarantee row order. Python fallback reads remain
     serial.
     """

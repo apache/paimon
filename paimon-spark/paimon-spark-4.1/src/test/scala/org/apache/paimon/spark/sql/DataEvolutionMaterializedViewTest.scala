@@ -146,6 +146,35 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
     }
   }
 
+  test("reject refresh after another catalog replaces a materialized view with an ordinary table") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1)")
+      createMaterializedView("id")
+      checkAnswer(sql("SELECT id FROM pose_mv"), Row(1))
+
+      val peer = spark.newSession()
+      val target = s"paimon.$dbName0.pose_mv"
+      peer.sql(s"DROP TABLE $target")
+      peer.sql(s"CREATE TABLE $target (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      peer.sql(s"INSERT INTO $target VALUES (42)")
+      insertEvents("(2)")
+
+      val error = intercept[IllegalArgumentException] {
+        sql("REFRESH MATERIALIZED VIEW pose_mv")
+      }
+      assert(error.getMessage.contains("is not a Paimon materialized view"))
+      checkAnswer(sql("SELECT id FROM pose_mv"), Row(42))
+
+      val reader = spark.newSession()
+      reader.conf.set("spark.sql.catalog.paimon.cache-enabled", "false")
+      checkAnswer(reader.sql(s"SELECT id FROM $target"), Row(42))
+      checkAnswer(
+        reader.sql(s"SELECT snapshot_id FROM paimon.$dbName0.`pose_mv$$snapshots`"),
+        Row(1L))
+    }
+  }
+
   test("refresh a filtered projection with duplicate and null results") {
     withTable("events", "pose_mv") {
       sql(s"""
@@ -286,7 +315,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
     }
   }
 
-  test("bootstrap with the latest source schema after DDL alone") {
+  test("bootstrap and refresh with the latest source schema after DDL alone") {
     withTable("events", "pose_mv") {
       sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
       sql("INSERT INTO events VALUES (1)")
@@ -301,7 +330,11 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       val bootstrap = table("pose_mv").snapshotManager().latestSnapshot()
       checkProgress(bootstrap, head)
       sql("REFRESH MATERIALIZED VIEW pose_mv")
-      assert(table("pose_mv").snapshotManager().latestSnapshot() == bootstrap)
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(1, null))
+      val refreshed = table("pose_mv").snapshotManager().latestSnapshot()
+      assert(refreshed.id() == bootstrap.id() + 1L)
+      assert(refreshed.commitKind() == Snapshot.CommitKind.OVERWRITE)
+      checkProgress(refreshed, head)
     }
   }
 
@@ -778,8 +811,6 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
     val sourceId = s"${sourceTable.uuid()}@${sourceTable.snapshotManager().branch()}"
     val progress = target.refreshState()
     assert(progress.sourceSnapshots().asScala.toMap == Map(sourceId -> Long.box(source.id())))
-    assert(progress.sourceSnapshotUuids().get(sourceId) == source.uuid())
-    assert(progress.sourceSchemaVersions().containsKey(sourceId))
   }
 
   private def rowIds(name: String): Map[Int, Long] = {

@@ -293,12 +293,11 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
       }
   }
 
-  test("require one ordinary equality for an outer or existence join") {
+  test("require a conjunction of equalities for an outer or existence join") {
     withTable("events", "annotations", "pose_mv") {
       createSources("INT")
       val joins = Seq(
-        "LEFT OUTER JOIN annotations a ON e.k <=> a.k",
-        "FULL OUTER JOIN annotations a ON e.k = a.k AND e.id = a.id",
+        "LEFT OUTER JOIN annotations a ON e.k = a.k OR e.id = a.id",
         "LEFT ANTI JOIN annotations a ON e.k < a.k"
       )
       joins.foreach {
@@ -306,7 +305,7 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
           val failure = intercept[IllegalArgumentException] {
             sql(s"CREATE MATERIALIZED VIEW pose_mv AS SELECT e.id FROM events e $join")
           }
-          assert(failure.getMessage.contains("an equality JOIN of two Paimon tables"))
+          assert(failure.getMessage.contains("A materialized JOIN requires a conjunction"))
           assert(!spark.catalog.tableExists("pose_mv"))
       }
     }
@@ -670,7 +669,8 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
           val remote = s"other.$dbName0.events"
           withTable("events", remote, "pose_mv") {
             createSources("INT", names = Seq("events", remote))
-            sql("INSERT INTO events VALUES (1, 7, 10), (2, 8, 20)")
+            sql("INSERT INTO events VALUES (1, 7, 10)")
+            sql("INSERT INTO events VALUES (2, 8, 20)")
             sql(s"INSERT INTO $remote VALUES (11, 7, 1), (12, 8, 2)")
             val left = table("events")
             val right = spark.sessionState.catalogManager
@@ -690,9 +690,9 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
             checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 11), Row(2, 22)))
             val first = table("pose_mv").latestSnapshot().get()
             val state = first.refreshState()
-            val cursors = state.sourceSnapshotUuids().asScala.map(_.swap).toMap
-            val leftCursor = cursors(left.latestSnapshot().get().uuid())
-            val rightCursor = cursors(right.latestSnapshot().get().uuid())
+            val cursors = state.sourceSnapshots().asScala.map(_.swap).toMap
+            val leftCursor = cursors(left.latestSnapshot().get().id())
+            val rightCursor = cursors(right.latestSnapshot().get().id())
             assert(leftCursor != rightCursor)
             val stable = rowIds("id").find(_._1 == 2).get
 
@@ -706,10 +706,6 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
             val progress = refreshed.refreshState()
             assert(progress.sourceSnapshots().get(leftCursor) == left.latestSnapshot().get().id())
             assert(progress.sourceSnapshots().get(rightCursor) == right.latestSnapshot().get().id())
-            assert(
-              progress
-                .sourceSnapshotUuids()
-                .get(rightCursor) == right.latestSnapshot().get().uuid())
           }
         }
     }
@@ -790,7 +786,7 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
     }
   }
 
-  test("rebuild before collecting a delta that exceeds the Spark driver result limit") {
+  test("append a join delta larger than the Spark driver result limit") {
     withTable("events", "annotations", "pose_mv") {
       createSources("INT")
       sql("ALTER TABLE events ADD COLUMNS (payload STRING)")
@@ -813,10 +809,10 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
       checkAnswer(
         sql("SELECT version, count(*) FROM pose_mv GROUP BY version"),
         Seq(Row(11, 2048L), Row(12, 2048L)))
-      val rebuilt = checkProgress()
-      assert(rebuilt.id() == first.id() + 1L)
-      assert(rebuilt.commitKind() == Snapshot.CommitKind.OVERWRITE)
-      assert(rebuilt.nextRowId() == first.nextRowId().longValue() + 4096L)
+      val appended = checkProgress()
+      assert(appended.id() == first.id() + 1L)
+      assert(appended.commitKind() == Snapshot.CommitKind.APPEND)
+      assert(appended.nextRowId() == first.nextRowId().longValue() + 2048L)
     }
   }
 
@@ -872,10 +868,6 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
     assert(state.sourceSnapshots().asScala.toMap == sources.map {
       case (key, value) => key -> Long.box(Option(value).map(_.id()).getOrElse(0L))
     })
-    assert(state.sourceSnapshotUuids().asScala.toMap == sources.collect {
-      case (key, value) if value != null => key -> value.uuid()
-    })
-    assert(state.sourceSchemaVersions().asScala.keySet == sources.keySet)
     snapshot
   }
 

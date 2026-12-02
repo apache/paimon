@@ -208,6 +208,19 @@ public class FileSystemSchemaManager implements SchemaManager {
     public TableSchema commitChanges(List<SchemaChange> changes)
             throws Catalog.TableNotExistException, Catalog.ColumnAlreadyExistException,
                     Catalog.ColumnNotExistException {
+        return commitChanges(changes, true);
+    }
+
+    /**
+     * Update {@link SchemaChange}s, optionally reusing the latest schema if it is unchanged.
+     *
+     * @param allowSchemaReuse whether an unchanged result can reuse the latest schema version.
+     *     Callers that may roll back their schema commit must disable reuse so that each ALTER has
+     *     its own version to delete.
+     */
+    public TableSchema commitChanges(List<SchemaChange> changes, boolean allowSchemaReuse)
+            throws Catalog.TableNotExistException, Catalog.ColumnAlreadyExistException,
+                    Catalog.ColumnNotExistException {
         SnapshotManager snapshotManager =
                 new SnapshotManager(fileIO, tableRoot, branch, null, null);
         LazyField<Boolean> hasSnapshots =
@@ -232,6 +245,18 @@ public class FileSystemSchemaManager implements SchemaManager {
                             hasSnapshots,
                             lazyIdentifier,
                             this::liveFilesUsePartitionLayout);
+            // Ignore the revision ID and timestamp without normalizing the persisted content.
+            if (allowSchemaReuse
+                    && oldTableSchema.version() == newTableSchema.version()
+                    && oldTableSchema.highestFieldId() == newTableSchema.highestFieldId()
+                    && oldTableSchema.fields().equals(newTableSchema.fields())
+                    && oldTableSchema.partitionKeys().equals(newTableSchema.partitionKeys())
+                    && oldTableSchema.primaryKeys().equals(newTableSchema.primaryKeys())
+                    && oldTableSchema.options().equals(newTableSchema.options())
+                    && Objects.equals(oldTableSchema.comment(), newTableSchema.comment())) {
+                validateSchema(newTableSchema);
+                return oldTableSchema;
+            }
             try {
                 boolean success = commit(newTableSchema);
                 if (success) {
@@ -285,6 +310,12 @@ public class FileSystemSchemaManager implements SchemaManager {
 
     @VisibleForTesting
     public boolean commit(TableSchema newSchema) throws Exception {
+        validateSchema(newSchema);
+        Path schemaPath = toSchemaPath(newSchema.id());
+        return fileIO.tryToWriteAtomic(schemaPath, newSchema.toString());
+    }
+
+    private void validateSchema(TableSchema newSchema) {
         Optional<TableSchema> previous = latest();
         if (previous.isPresent()) {
             String strategy = CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();
@@ -297,8 +328,6 @@ public class FileSystemSchemaManager implements SchemaManager {
         SchemaValidation.validateHistoricalIcebergTypes(
                 this::listAll, new CoreOptions(newSchema.options()));
         SchemaValidation.validateFallbackBranch(this, newSchema);
-        Path schemaPath = toSchemaPath(newSchema.id());
-        return fileIO.tryToWriteAtomic(schemaPath, newSchema.toString());
     }
 
     /**

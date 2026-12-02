@@ -20,8 +20,11 @@ import io
 import logging
 import math
 import numbers
+import struct
 from array import array
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
+from fractions import Fraction
+from functools import partial
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -109,9 +112,10 @@ def _abort_messages(table, messages):
 
 def _prepare_dataset(
         table, dataset, info, source, source_schema, batch_size, metadata,
-        video_fields=(), episode_indices=None, transform=None):
+        video_fields=(), episode_indices=None, transform=None, on_prepared=None):
     from pypaimon.common.options import CoreOptions
-    remux_videos = table.options.options.get(CoreOptions.WRITE_LEROBOT_REMUX_EPISODES)
+    remux_file_keys = metadata.get("_remux_file_keys")
+    remux_videos = table.options.options.get(CoreOptions.WRITE_LEROBOT_REMUX_EPISODES) or bool(remux_file_keys)
     if video_fields and remux_videos:
         from pypaimon.multimodal.video_remux import _require_remux_av
         _require_remux_av()
@@ -127,6 +131,7 @@ def _prepare_dataset(
     expected_tasks = set()
     observed_tasks = set()
     video_sources = {}
+    remux_sources = None
     source_factory = None
 
     try:
@@ -139,7 +144,8 @@ def _prepare_dataset(
             if reader_factory is None:
                 source_factory = UriReaderFactory({})
                 reader_factory = source_factory
-            video_sources = _EpisodeVideoSources(reader_factory)
+            remux_sources = _EpisodeVideoSources(reader_factory, remux_file_keys, metadata.get("_remux_intervals"))
+            video_sources = remux_sources
             reader_factory = video_sources
         if video_fields and reader_factory is not None:
             table_write.with_blob_uri_reader_factory(reader_factory)
@@ -162,7 +168,7 @@ def _prepare_dataset(
                     table_write.roll_before_group_if_needed(
                         int(source_episode["length"]))
                     if remux_videos:
-                        video_sources.next_episode()
+                        video_sources.next_episode(episode_index)
             batch = _read_batch(
                 dataset,
                 info,
@@ -211,6 +217,13 @@ def _prepare_dataset(
                 % (expected_rows, row_count))
         messages = table_write.prepare_commit()
         prepared = True
+        if on_prepared is not None:
+            # Transfer ownership before writer.close(), which can also fail.
+            try:
+                on_prepared(messages)
+            except BaseException:
+                _abort_messages(table, messages)
+                raise
         return messages
     except BaseException:
         if table_write is not None and not prepared:
@@ -222,15 +235,17 @@ def _prepare_dataset(
                 try:
                     table_write.close()
                 except BaseException:
-                    # prepare_commit handed off these files; writer.abort() no
-                    # longer owns them, and no caller has received the messages.
-                    if messages is not None:
+                    # Without a callback, no caller has received these files
+                    # and writer.abort() no longer owns them after prepare.
+                    if messages is not None and on_prepared is None:
                         try:
                             _abort_messages(table, messages)
                         except Exception:
                             _LOGGER.exception("Failed to abort prepared LeRobot files.")
                     raise
         finally:
+            if remux_sources is not None:
+                remux_sources.close()
             if source_factory is not None:
                 source_factory.close()
 
@@ -351,7 +366,7 @@ def _validate_frame_controls(
 
 
 def _validate_episode_tasks(episode_index, expected, actual):
-    if actual != expected:
+    if not actual.issubset(expected):
         raise ValueError(
             "LeRobot Episode %d declares task indices %s but its "
             "frames use %s."
@@ -479,31 +494,32 @@ def _video_frame_descriptors(
         source = (uri, length, _video_sample_timestamps(dataset, uri))
         cache[source_key] = source
     uri, length, sample_timestamps = source
-    from pypaimon.multimodal.video_remux import _EpisodeVideoSources
-    if isinstance(cache, _EpisodeVideoSources):
-        ordinals = [
-            _video_frame_ordinal(sample_timestamps, timestamp, from_timestamp,
-                                 timestamp_type, name)
-            for unused_frame_index, timestamp in video_rows
-        ]
-        return cache.descriptors(
-            uri, from_timestamp, to_timestamp,
-            [sample_timestamps[ordinal] for ordinal in ordinals])
-    return [
-        VideoFrameDescriptor(
-            uri,
-            0,
-            length,
-            _video_frame_ordinal(
-                sample_timestamps,
-                timestamp,
-                from_timestamp,
-                timestamp_type,
-                name,
-            ),
-        ).serialize()
+    ordinals = [
+        _video_frame_ordinal(sample_timestamps, timestamp, from_timestamp, timestamp_type, name)
         for unused_frame_index, timestamp in video_rows
     ]
+    from pypaimon.multimodal.video_remux import _EpisodeVideoSources
+    if isinstance(cache, _EpisodeVideoSources) and cache.remuxes(source_key):
+        dataset_fps = float(info["fps"])
+        last_timestamp = from_timestamp + (episode_length - 1) / dataset_fps
+        descriptors = cache.descriptors(
+            uri, from_timestamp, to_timestamp,
+            [sample_timestamps[ordinal] for ordinal in ordinals], source_length=length,
+            required_timestamps=_video_timestamps_for_remux(sample_timestamps, from_timestamp, last_timestamp),
+            task_key=source_key, task_timestamps=partial(_task_remux_timestamps, sample_timestamps, dataset_fps))
+        if descriptors is not None:
+            return descriptors
+    return [VideoFrameDescriptor(uri, 0, length, ordinal).serialize() for ordinal in ordinals]
+
+
+def _video_timestamps_for_remux(samples, start, last, extra_slack=0):
+    # Both frame and video timestamps permit rounding at validation.
+    slack = 2 * _VIDEO_TIMESTAMP_TOLERANCE + (last - start) * 2 ** -23 + extra_slack
+    return samples[bisect_left(samples, start - slack):bisect_right(samples, last + slack)]
+
+
+def _task_remux_timestamps(samples, fps, start, end):
+    return _video_timestamps_for_remux(samples, start, end - 1 / fps, _VIDEO_TIMESTAMP_TOLERANCE)
 
 
 def _video_sample_timestamps(dataset, uri):
@@ -530,13 +546,27 @@ def _video_sample_timestamps(dataset, uri):
             input_stream = factory.create(uri).new_input_stream(uri)
             source = input_stream
         try:
-            with av.open(source) as container:
-                stream = container.streams.video[0]
-                values = [
-                    float(packet.pts * (packet.time_base or stream.time_base))
-                    for packet in container.demux(stream)
-                    if packet.pts is not None and not packet.is_discard
-                ]
+            values = None
+            seekable = getattr(input_stream, "seekable", None)
+            if callable(seekable) and seekable():
+                from pypaimon.multimodal.mp4 import _timeline
+                try:
+                    length = input_stream.seek(0, io.SEEK_END)
+                    pts, _, scale, _ = _timeline(input_stream, length)
+                    values = [float(Fraction(int(value), scale)) for value in pts]
+                except (ValueError, io.UnsupportedOperation, EOFError, OverflowError, IndexError, struct.error):
+                    # Fragmented MP4s and unsupported edit lists still use the
+                    # packet scan, with larger reads to amortize remote requests.
+                    input_stream.seek(0)
+            if values is None:
+                options = {"buffer_size": 1024 * 1024} if input_stream is not None else {}
+                with av.open(source, **options) as container:
+                    stream = container.streams.video[0]
+                    values = [
+                        float(packet.pts * (packet.time_base or stream.time_base))
+                        for packet in container.demux(stream)
+                        if packet.pts is not None and not packet.is_discard
+                    ]
         finally:
             if input_stream is not None:
                 input_stream.close()

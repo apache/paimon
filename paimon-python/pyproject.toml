@@ -90,7 +90,7 @@ paimon = "pypaimon.cli:main"
 
 [project.optional-dependencies]
 video = [
-    "av>=12,<19; python_version >= '3.10'",
+    "av>=14.2,<19; python_version >= '3.10'",
     "Pillow; python_version >= '3.10'",
 ]
 hdf5 = [
@@ -134,10 +134,10 @@ jindo = [
 lance = [
     "pylance>=13,<14",
 ]
-# Keep in step with vortex.jni.version in paimon-vortex/paimon-vortex-jni/pom.xml, so that both
-# sides read the files that the other side writes.
+# Keep in step with vortex.jni.version in paimon-vortex/paimon-vortex-jni/pom.xml.
+# PyPaimon uses the output-stream API introduced in 0.95.0.
 vortex = [
-    "vortex-data==0.93.0; python_version >= '3.11'",
+    "vortex-data==0.95.0; python_version >= '3.11'",
 ]
 mosaic = [
     "paimon-mosaic>=0.1.0; python_version >= '3.9'",

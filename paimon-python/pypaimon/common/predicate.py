@@ -226,6 +226,17 @@ class Predicate:
         literals = self.literals
         if schema is not None and self.field in schema.names:
             field_type = schema.field(self.field).type
+            if (pyarrow.types.is_integer(field_type) and literals
+                    and all(value is None or (isinstance(value, int) and not isinstance(value, bool))
+                            for value in literals)
+                    and any(value is not None and not -2 ** 63 <= value < 2 ** 63 for value in literals)
+                    and self.method in ('equal', 'notEqual', 'lessThan', 'lessOrEqual', 'greaterThan',
+                                        'greaterOrEqual', 'in', 'notIn', 'between', 'notBetween')):
+                # Arrow infers Python integers as int64. Compare wide literals
+                # exactly using a decimal type that fits every integer column.
+                integer_type = pyarrow.decimal128(20, 0)
+                return decimal_arrow_expression(
+                    field.cast(integer_type), integer_type, self.method, literals)
             if (pyarrow.types.is_timestamp(field_type) and literals
                     and any(getattr(value, 'nanosecond', 0) for value in literals)
                     and all(value is None or (isinstance(value, datetime)

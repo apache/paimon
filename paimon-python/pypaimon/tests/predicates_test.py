@@ -28,6 +28,7 @@ import pyarrow.dataset as ds
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.predicate import Predicate
+from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.binary_row import BinaryRow
@@ -98,6 +99,78 @@ def test_append_read_with_nan_stats(tmp_path):
     splits = read.new_scan().plan().splits()
     assert len(splits) == 1
     assert read.new_read().to_arrow(splits).column('d').to_pylist() == [3.0]
+
+
+@pytest.mark.parametrize('data_type', [pa.int8(), pa.int16(), pa.int32(), pa.int64()])
+@pytest.mark.parametrize('method', [
+    'equal', 'notEqual', 'lessThan', 'lessOrEqual', 'greaterThan', 'greaterOrEqual',
+    'in', 'notIn', 'between', 'notBetween',
+])
+def test_integer_arrow_filter_with_wide_literals(data_type, method):
+    minimum = -(2 ** (data_type.bit_width - 1))
+    maximum = 2 ** (data_type.bit_width - 1) - 1
+    values = [minimum, 0, 1, maximum, None]
+    table = pa.table({'n': pa.array(values, type=data_type), 'id': range(len(values))})
+    for value in [0, minimum, maximum, 2 ** 63, -2 ** 63 - 1, 2 ** 100, -2 ** 100, None]:
+        cases = [[value]]
+        if method in ('in', 'notIn'):
+            cases += [[1, value], [None, value], []]
+        elif method in ('between', 'notBetween'):
+            cases = [[0, value], [value, 1], [None, value], [value, None]]
+        for literals in cases:
+            predicate = Predicate(method, 0, 'n', literals)
+            expected = [index for index, value in enumerate(values)
+                        if predicate.test(OffsetRow([value], 0, 1))]
+            actual = ds.dataset(table).to_table(filter=predicate.to_arrow(table.schema))
+            assert actual.column('id').to_pylist() == expected, (data_type, method, literals)
+
+
+def test_wide_integer_membership_rejects_boolean_literal():
+    predicate = Predicate('in', 0, 'n', [True, 2 ** 63])
+    with pytest.raises(pa.ArrowInvalid):
+        predicate.to_arrow(pa.schema([('n', pa.int64())]))
+
+
+@pytest.mark.python_plan
+@pytest.mark.python_read
+@pytest.mark.python_write
+@pytest.mark.parametrize('source', ['equal-sdk', 'equal-sql', 'like-sdk', 'like-sql'])
+@pytest.mark.parametrize('combine', ['and', 'or'])
+def test_append_numeric_compound_filters(tmp_path, source, combine):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', False)
+    data = pa.table({
+        'id': [1, 2, 3, 4, 5], 'name': ['hit', 'hit', 'miss', None, 'miss'],
+        'n': pa.array([1, 2, 1, None, 3], type=pa.int32()),
+    })
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(
+        data.schema, options={'file.format': 'parquet', 'metadata.stats-mode': 'full'}), False)
+    table = catalog.get_table('default.t')
+    builder = table.new_batch_write_builder()
+    write, commit = builder.new_write(), builder.new_commit()
+    try:
+        write.write_arrow(data)
+        commit.commit(write.prepare_commit())
+    finally:
+        write.close()
+        commit.close()
+
+    pb = table.new_read_builder().new_predicate_builder()
+    first = pb.equal('name', 'hit') if source.startswith('equal') else pb.like('name', 'hit')
+    first_sql = "name = 'hit'" if source.startswith('equal') else "name LIKE 'hit'"
+    for companion, sql, expected_and, expected_or in [
+        (None, None, [1, 2], [1, 2]),
+        (pb.less_than('n', 2 ** 63), 'n < 9223372036854775808', [1, 2], [1, 2, 3, 5]),
+        (pb.is_in('n', [1, 2 ** 63]), 'n IN (1, 9223372036854775808)', [1], [1, 2, 3]),
+    ]:
+        if source.endswith('sql'):
+            predicate = first_sql if companion is None else '{} {} {}'.format(first_sql, combine, sql)
+        else:
+            predicate = first if companion is None else getattr(pb, combine + '_predicates')([first, companion])
+        read = table.new_read_builder().with_filter(predicate).with_projection(['id'])
+        result = read.new_read().to_arrow(read.new_scan().plan().splits())
+        assert result.schema.names == ['id']
+        assert sorted(result.column('id').to_pylist()) == (expected_and if combine == 'and' else expected_or)
 
 
 class PredicateTest(unittest.TestCase):
@@ -488,6 +561,50 @@ class PredicateTest(unittest.TestCase):
         predicate_builder = table.new_read_builder().new_predicate_builder()
         predicate = predicate_builder.like('f1', 'ab%')
         _check_filtered_result(table.new_read_builder().with_filter(predicate), self.df.loc[0:1])
+
+    @pytest.mark.python_plan
+    def test_like_prefix_file_pruning(self):
+        schema = pa.schema([('dt', pa.string()), ('id', pa.int32()), ('name', pa.string())])
+        self.catalog.create_table('default.like_prefix', Schema.from_pyarrow_schema(
+            schema, partition_keys=['dt'], options={
+                'file.format': 'parquet', 'write-only': 'true',
+                'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
+            }), False)
+        table = self.catalog.get_table('default.like_prefix')
+        for dt, ids, names in [
+            ('A', [1, 2, 3, 4], ['pro-1', 'pro-2', 'free-3', None]),
+            ('A', [5, 6], ['misc-5', 'misc-6']),
+            ('B', [7, 8], ['pro-7', 'pro-8']),
+        ]:
+            builder = table.new_batch_write_builder()
+            write, commit = builder.new_write(), builder.new_commit()
+            try:
+                write.write_arrow(pa.table({'dt': [dt] * len(ids), 'id': ids, 'name': names}, schema=schema))
+                commit.commit(write.prepare_commit())
+            finally:
+                write.close()
+                commit.close()
+
+        splits = table.new_read_builder().new_scan().plan().splits()
+        self.assertEqual(sum(len(split.files) for split in splits), 3)
+        pb = table.new_read_builder().new_predicate_builder()
+        for condition in ("name LIKE 'pro-%'", pb.like('name', 'pro-%'), pb.startswith('name', 'pro-')):
+            with self.subTest(condition=condition):
+                read = table.new_read_builder().with_filter(condition).with_projection(['id'])
+                splits = read.new_scan().plan().splits()
+                self.assertEqual(sum(len(split.files) for split in splits), 2)
+                ids = read.new_read().to_arrow(splits).column('id').to_pylist()
+                self.assertEqual(sorted(ids), [1, 2, 7, 8])
+
+    def test_like_operand_types(self):
+        for type_name, pattern, method, literal in [
+            ('CHAR(8)', 'a\n%', 'startsWith', 'a\n'), ('VARCHAR(20)', '%x', 'endsWith', 'x'),
+            ('INT', '42', 'like', '42'), ('INT', '4%', 'like', '4%'),
+            ('STRING', 42, 'like', 42), ('STRING', b'a', 'like', b'a'), ('STRING', None, 'like', None),
+        ]:
+            builder = PredicateBuilder([DataField(0, 'v', AtomicType(type_name, nullable=False))])
+            with self.subTest(type_name=type_name, pattern=pattern):
+                self.assertEqual(builder.like('v', pattern), Predicate(method, 0, 'v', [literal]))
 
     def test_like_pk(self):
         table = self.catalog.get_table('default.test_pk')

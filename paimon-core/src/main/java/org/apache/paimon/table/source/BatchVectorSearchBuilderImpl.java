@@ -19,6 +19,7 @@
 package org.apache.paimon.table.source;
 
 import org.apache.paimon.catalog.TableQueryAuthResult;
+import org.apache.paimon.globalindex.VectorIndexUtils;
 import org.apache.paimon.options.VectorIndexOptions;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
@@ -128,6 +129,9 @@ public class BatchVectorSearchBuilderImpl implements BatchVectorSearchBuilder {
     @Override
     public VectorScan newVectorScan() {
         TableQueryAuthResult.rejectSearchUnderQueryAuth(table);
+        if (vectorColumn != null) {
+            VectorIndexUtils.validateVectorColumn(vectorColumn);
+        }
         if (isPrimaryKeyVectorSearch()) {
             return new PrimaryKeyVectorScan(table, vectorColumn.id(), partitionFilter, filter);
         }
@@ -139,6 +143,7 @@ public class BatchVectorSearchBuilderImpl implements BatchVectorSearchBuilder {
         TableQueryAuthResult.rejectSearchUnderQueryAuth(table);
         checkArgument(limit > 0, "Limit must be positive, set via withLimit()");
         checkNotNull(vectorColumn, "Vector column must be set via withVectorColumn()");
+        VectorIndexUtils.validateVectorColumn(vectorColumn);
         checkArgument(
                 vectors != null && vectors.length > 0, "vectors must be set via withVectors()");
         for (float[] vector : vectors) {
