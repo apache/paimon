@@ -68,7 +68,9 @@ class BranchManagerTest(unittest.TestCase):
             with self.subTest(branch=branch):
                 with self.assertRaises(ValueError) as context:
                     BranchManager.validate_branch(branch)
-                self.assertIn("default branch", str(context.exception))
+                # As in Java, the message names main, not the variant.
+                self.assertEqual(
+                    str(context.exception), "Branch name 'main' is the default branch and cannot be used.")
 
     def test_validate_branch_blank(self):
         """Test validate_branch rejects blank branch names."""

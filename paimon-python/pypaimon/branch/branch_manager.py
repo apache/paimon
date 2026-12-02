@@ -173,7 +173,7 @@ class BranchManager:
         """
         if is_default_main(branch_name):
             raise ValueError(
-                f"Branch name '{branch_name}' is the default branch and cannot be used."
+                f"Branch name '{DEFAULT_MAIN_BRANCH}' is the default branch and cannot be used."
             )
         if is_null_or_whitespace_only(branch_name):
             raise ValueError("Branch name is blank.")
