@@ -120,8 +120,9 @@ def _append_stats(parts):
     result = _merge_stats(parts)
     for key in ("q01", "q10", "q50", "q90", "q99"):
         if all(part.get(key) is not None for part in parts):
-            result[key] = (sum(np.asarray(part[key]) * part["count"][0] for part in parts)
-                           / result["count"][0]).tolist()
+            result[key] = sum(
+                np.asarray(part[key], dtype=np.float64) * (part["count"][0] / result["count"][0])
+                for part in parts).tolist()
     return result
 
 
@@ -142,6 +143,8 @@ def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
         entries = target[singular + "s"] or []
         vocabularies[singular] = {entry[singular]: entry[singular + "_index"] for entry in entries}
     for plan in plans:
+        if "meta/pypaimon/source" in plan["metadata"]["episodes_schema"].names:
+            raise ValueError("Episode append has conflicting reserved field meta/pypaimon/source.")
         incoming = plan["info"]
         for metadata in (info, incoming):
             if metadata.get("splits", {"train": "0:%d" % metadata["total_episodes"]}) != {

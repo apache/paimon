@@ -101,6 +101,7 @@ the imported media through the frame table's BLOB values.
 Episode append assigns new file coordinates; `meta["pypaimon/source"]` retains
 the source path, original Episode index, path templates, and original
 `meta`, `data`, and `videos` values.
+Episode append rejects incoming metadata containing the reserved `meta/pypaimon/source` key.
 
 ### Frame fields
 

@@ -668,6 +668,45 @@ def test_episode_append_preserves_missing_file_coordinates(tmp_path, missing):
         (0, 0), missing, (1, 0), missing, (2, 0), missing]
 
 
+@pytest.mark.parametrize("value", [2**62, -(2**62), 2**64 - 1])
+def test_episode_append_quantile_weights_do_not_overflow(tmp_path, value):
+    sources = [source(tmp_path / name, frames=count) for name, count in (("old", 5), ("incoming", 7))]
+    for uri in sources:
+        path = Path(uri[7:]) / "meta/stats.json"
+        stats = json.loads(path.read_text())
+        for key in ("q01", "q10", "q50", "q90", "q99"):
+            stats["action"][key] = [value, value]
+        path.write_text(json.dumps(stats))
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", sources[0])
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    conn.append_to_lerobot("robot", sources[1], dataset_id=target)
+    stats = json.loads(_rows(conn, "datasets")["stats"][0].as_py())["action"]
+    assert stats["count"] == [12]
+    for key in ("q01", "q10", "q50", "q90", "q99"):
+        np.testing.assert_allclose(stats[key], [float(value)] * 2)
+
+
+@pytest.mark.parametrize("conflict", [0, 1])
+def test_episode_append_rejects_source_provenance_collision_before_writing(tmp_path, conflict):
+    sources = [source(tmp_path / name) for name in ("old", "incoming0", "incoming1")]
+    for uri in (sources[0], sources[conflict + 1]):
+        path = Path(uri[7:]) / "meta/episodes/chunk-000/file-000.parquet"
+        table = pq.read_table(path).append_column("meta/pypaimon/source", pa.array(["vendor", "vendor"]))
+        pq.write_table(table, path)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", sources[0])
+    before = {kind: _rows(conn, kind).to_pylist() for kind in ("frames", "episodes", "datasets")}
+    assert all(GenericVariant.from_arrow_struct(row["meta"]).to_python()["pypaimon/source"] == "vendor"
+               for row in before["episodes"])
+    with patch.object(aggregate, "_prepare_dataset", wraps=aggregate._prepare_dataset) as prepare:
+        with pytest.raises(ValueError, match="reserved.*meta/pypaimon/source"):
+            conn.append_to_lerobot("robot", sources[1:], dataset_id=before["datasets"][0]["id"])
+        prepare.assert_not_called()
+    for kind, rows in before.items():
+        assert _rows(conn, kind).to_pylist() == rows
+
+
 def test_episode_append_preserves_large_variant_integers(tmp_path):
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     sources = [source(tmp_path / name) for name in ("old", "incoming")]
