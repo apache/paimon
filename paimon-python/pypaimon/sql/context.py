@@ -25,6 +25,7 @@ class SQLContext:
         from pypaimon_rust.datafusion import SQLContext as NativeContext
         self._native = NativeContext(**kwargs)
         self._catalogs = {}
+        self._scan_options = {}
 
     def __getattr__(self, name):
         return getattr(self._native, name)
@@ -59,7 +60,10 @@ class SQLContext:
         from sqlglot import exp
         if not isinstance(table, exp.Table) or not isinstance(table.this, exp.Identifier):
             raise ValueError('Expected a table name')
-        current_catalog, current_database = self._native.current_namespace
+        settings = {row['name']: row['value'] for batch in self._native.sql('SHOW ALL')
+                    for row in batch.to_pylist()}
+        current_catalog = settings['datafusion.catalog.default_catalog']
+        current_database = settings['datafusion.catalog.default_schema']
         catalog = table.catalog or current_catalog
         database = table.db or current_database
         if catalog not in self._catalogs:
@@ -96,29 +100,56 @@ class SQLContext:
                 if column.catalog != name:
                     raise ValueError('Column qualifier must match the source catalog')
                 column.set('catalog', None)
-        options = {k: v for k, v in self._native.table_options.items() if k in SCAN_KEYS}
+        options = {k: v for k, v in self._scan_options.items() if k in SCAN_KEYS}
         _MaterializedView.create(catalog, identifier, query.sql(dialect='spark'), options=options)
+
+    def _execute_native(self, method, sql, *args):
+        result = getattr(self._native, method)(sql, *args)
+        # Remember only successful session selectors for future refreshes.
+        # Query execution and validation remain owned by the native context.
+        prefix = r'(?is)^\s*(?:SET\b|RESET\b|--|/\*)'
+        if not re.match(prefix, sql):
+            return result
+        from sqlglot.tokens import Tokenizer, TokenType
+        tokens = Tokenizer().tokenize(sql)
+        if not tokens or tokens[0].text.upper() not in {'SET', 'RESET'}:
+            return result
+        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
+        action = tokens[0].text.upper()
+        tail = [token for token in tokens[1:] if token.token_type != TokenType.SEMICOLON]
+        if action == 'SET' and tail and tail[0].text.upper() in {'LOCAL', 'SESSION'}:
+            tail = tail[1:]
+        split = next((i for i, token in enumerate(tail)
+                      if token.text == '=' or token.text.upper() == 'TO'), len(tail))
+        key = ''.join(token.text for token in tail[:split])
+        if key.startswith('paimon.') and key[7:] in SCAN_KEYS:
+            if action == 'RESET':
+                self._scan_options.pop(key[7:], None)
+            elif split + 1 < len(tail):
+                value = sql[tail[split + 1].start:tail[-1].end + 1]
+                self._scan_options[key[7:]] = value[1:-1] if value.startswith("'") else value
+        return result
 
     def sql(self, sql):
         statement = self._materialized_statement(sql)
         if statement is None:
-            return self._native.sql(sql)
+            return self._execute_native('sql', sql)
         self._execute_materialized(statement)
         return self._native.sql("SELECT 'OK' AS result")
 
     def sql_stream(self, sql):
         statement = self._materialized_statement(sql)
         if statement is None:
-            return self._native.sql_stream(sql)
+            return self._execute_native('sql_stream', sql)
         self._execute_materialized(statement)
         return self._native.sql_stream("SELECT 'OK' AS result")
 
     def sql_with_options(self, sql, options):
         if self._materialized_statement(sql) is not None:
             raise ValueError('Materialized-view commands require sql() or sql_stream()')
-        return self._native.sql_with_options(sql, options)
+        return self._execute_native('sql_with_options', sql, options)
 
     def sql_stream_with_options(self, sql, options):
         if self._materialized_statement(sql) is not None:
             raise ValueError('Materialized-view commands require sql() or sql_stream()')
-        return self._native.sql_stream_with_options(sql, options)
+        return self._execute_native('sql_stream_with_options', sql, options)

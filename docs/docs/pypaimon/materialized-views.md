@@ -25,8 +25,8 @@ under the License.
 # Single-node Materialized Views
 
 Create and fully refresh a single-table SQL projection on one machine, without
-Spark or Ray. Install `pypaimon[sql]` and a native runtime supporting
-`SQLContext.register_table`, `table_options` and `current_namespace`.
+Spark or Ray. Install `pypaimon[sql]`. Refresh uses the existing native SQL
+catalog, SET and streaming query APIs.
 
 This experimental implementation uses Python-specific metadata. It does not yet
 share Spark's materialized-view format or support incremental refresh.
@@ -78,9 +78,8 @@ available throughout refresh.
 
 ## Refresh behavior
 
-Refresh streams Arrow batches and commits the replacement and source progress
-together. Failure before publication preserves the old result; an empty result
-clears it. Failed initial population leaves an empty view; retry with REFRESH.
+Refresh streams Arrow batches into one overwrite commit. Failure before
+publication preserves the old result; an empty result clears it. Failed initial population leaves an empty view; retry with REFRESH.
 If a commit response is lost, inspect the latest snapshot before retrying.
 Changing the output schema, definition or source identity requires a new view.
 
@@ -89,5 +88,5 @@ writers do not share this lock: dedicate the destination to this API and
 coordinate cross-host writes externally. Windows is unsupported. Do not drop or
 recreate either table during refresh.
 
-The definition is stored in `python.materialized-view.definition`; output
-snapshots record `python.materialized-view.source-snapshot`.
+The query and selector are stored in `python.materialized-view.definition`.
+Full refresh does not maintain an incremental source cursor.

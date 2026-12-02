@@ -22,7 +22,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.materialized_view import _MaterializedView as MaterializedView, _DEFINITION, _SOURCE_SNAPSHOT
+from pypaimon.table.materialized_view import _MaterializedView as MaterializedView, _DEFINITION
 
 
 @pytest.fixture(params=[False, True], ids=['append', 'data-evolution'])
@@ -73,7 +73,6 @@ def test_reopen_refresh_and_null_array_elements(catalog):
     MaterializedView(catalog, 'db.view').refresh()
     assert rows(catalog) == [{'id': 1, 'pose': [2.0, None]}, {'id': 2, 'pose': [4.0, 5.0]}]
     target = catalog.get_table('db.view')
-    assert target.snapshot_manager().get_latest_snapshot().properties[_SOURCE_SNAPSHOT] == '2'
     assert 'ARRAY[x, y]' in json.loads(target.table_schema.options[_DEFINITION])['query']
 
 
@@ -85,8 +84,6 @@ def test_filter_full_refresh_removes_previous_rows(catalog):
     write(catalog, [{'id': 2, 'x': 4, 'y': 5}], overwrite=True)
     view.refresh()
     assert rows(catalog) == []
-    assert catalog.get_table('db.view').snapshot_manager().get_latest_snapshot().properties[
-        _SOURCE_SNAPSHOT] == '2'
 
 
 def test_empty_source_can_be_refreshed(catalog):
@@ -116,8 +113,8 @@ def test_reader_failure_preserves_old_result_and_progress(catalog):
 
     @contextmanager
     def failing_source(view, definition):
-        with original(view, definition) as (reader, snapshot_id):
-            yield FailingReader(reader), snapshot_id
+        with original(view, definition) as reader:
+            yield FailingReader(reader)
 
     with patch.object(MaterializedView, '_read_source', failing_source):
         with pytest.raises(IOError, match='injected'):
@@ -130,21 +127,16 @@ def test_reader_failure_preserves_old_result_and_progress(catalog):
     assert len(rows(catalog)) == 2
 
 
-def test_refresh_pins_source_before_planning(catalog):
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+def test_refresh_uses_one_sql_read_view(catalog):
     write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
-    original = TimeTravelUtil.resolve_snapshot
-    fired = []
+    original = MaterializedView._populate
 
-    def concurrent_append(table):
-        snapshot = original(table)
-        if not fired:
-            fired.append(True)
-            write(catalog, [{'id': 2, 'x': 4, 'y': 5}])
-        return snapshot
-    with patch.object(TimeTravelUtil, 'resolve_snapshot', concurrent_append):
+    def concurrent_append(view, table, reader):
+        write(catalog, [{'id': 2, 'x': 4, 'y': 5}])
+        original(view, table, reader)
+
+    with patch.object(MaterializedView, '_populate', concurrent_append):
         create(catalog)
-    assert fired
     assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}]
     assert len(rows(catalog, 'db.source')) == 2
 
@@ -242,8 +234,6 @@ def test_frozen_snapshot_survives_new_commits_and_reopen(catalog):
     write(catalog, [{'id': 2, 'x': 4, 'y': 5}], overwrite=True)
     MaterializedView(catalog, 'db.view').refresh()
     assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}]
-    assert catalog.get_table('db.view').snapshot_manager().get_latest_snapshot().properties[
-        _SOURCE_SNAPSHOT] == '1'
     assert view.identifier == 'db.view'
 
 
@@ -277,7 +267,7 @@ def test_missing_frozen_snapshot_does_not_fall_back_to_latest(catalog):
     write(catalog, [{'id': 2, 'x': 4, 'y': 5}])
     source = catalog.get_table('db.source')
     os.unlink(os.path.join(source.snapshot_manager().snapshot_dir, 'snapshot-1'))
-    with pytest.raises(ValueError, match="doesn't exist"):
+    with pytest.raises(ValueError, match="does not exist"):
         view.refresh()
     assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}]
 
@@ -356,22 +346,18 @@ def test_refresh_options_are_call_local(catalog):
 
 
 def test_tag_retarget_during_refresh_does_not_change_captured_view(catalog):
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
     write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
     write(catalog, [{'id': 2, 'x': 4, 'y': 5}])
     source = catalog.get_table('db.source')
     source.create_tag('training', 1)
-    original = TimeTravelUtil.resolve_snapshot
-    calls = []
+    original = MaterializedView._populate
 
-    def retarget(table):
-        snapshot = original(table)
-        calls.append(snapshot.id)
+    def retarget(view, table, reader):
         source.replace_tag('training', 2)
-        return snapshot
-    with patch.object(TimeTravelUtil, 'resolve_snapshot', retarget):
+        original(view, table, reader)
+
+    with patch.object(MaterializedView, '_populate', retarget):
         view = create(catalog, options={'scan.tag-name': 'training'})
-    assert calls == [1]
     assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}]
     view.refresh()
     assert len(rows(catalog)) == 2
@@ -513,3 +499,118 @@ def test_sql_materialized_view_with_rest_catalog(native_rest_catalog):
     source.replace_tag('training', 2)
     ctx.sql('REFRESH MATERIALIZED VIEW view')
     assert len(rows(catalog)) == 2
+
+
+def test_retained_tag_schema_and_rows_stay_together_during_refresh(catalog):
+    import os
+    from pypaimon.schema.schema_change import SchemaChange
+    from pypaimon.schema.data_types import AtomicType
+    write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
+    source = catalog.get_table('db.source')
+    source.create_tag('training', 1)
+    catalog.alter_table('db.source', [SchemaChange.update_column_type('x', AtomicType('DOUBLE'))], False)
+    builder = catalog.get_table('db.source').new_batch_write_builder().overwrite()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(pa.table({'id': [2], 'x': [4.5], 'y': pa.array([5.0], type=pa.float32())}))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    os.unlink(os.path.join(source.snapshot_manager().snapshot_dir, 'snapshot-1'))
+    original = MaterializedView._populate
+
+    def retarget(view, table, reader):
+        assert reader.schema.field('x').type == pa.float32()
+        source.replace_tag('training', 2)
+        original(view, table, reader)
+
+    with patch.object(MaterializedView, '_populate', retarget):
+        view = MaterializedView.create(catalog, 'db.view', 'SELECT id, x FROM db.source',
+                                       options={'scan.tag-name': 'training'})
+    assert rows(catalog) == [{'id': 1, 'x': 2.0}]
+    with pytest.raises(ValueError, match='schema changed'):
+        view.refresh()
+    assert rows(catalog) == [{'id': 1, 'x': 2.0}]
+
+
+def test_empty_read_stays_empty_during_population(catalog):
+    original = MaterializedView._populate
+
+    def append(view, table, reader):
+        write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
+        original(view, table, reader)
+
+    with patch.object(MaterializedView, '_populate', append):
+        view = create(catalog)
+    assert rows(catalog) == []
+    view.refresh()
+    assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}]
+
+
+@pytest.mark.parametrize('method', ['sql', 'sql_stream', 'sql_with_options', 'sql_stream_with_options'])
+def test_session_selector_capture_across_entry_points(catalog, method):
+    from pypaimon_rust.datafusion import SQLOptions
+    write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
+    write(catalog, [{'id': 2, 'x': 4, 'y': 5}])
+    ctx = sql_context(catalog)
+    args = [SQLOptions()] if method.endswith('with_options') else []
+    result = getattr(ctx, method)("/* selector */ SET 'paimon.scan.snapshot-id' TO '1'", *args)
+    if hasattr(result, 'close'):
+        result.close()
+    ctx.sql('CREATE MATERIALIZED VIEW view AS SELECT id FROM source')
+    assert rows(catalog) == [{'id': 1}]
+    result = getattr(ctx, method)("RESET 'paimon.scan.snapshot-id'", *args)
+    if hasattr(result, 'close'):
+        result.close()
+    ctx.sql('CREATE MATERIALIZED VIEW latest AS SELECT id FROM source')
+    assert rows(catalog, 'db.latest') == [{'id': 1}, {'id': 2}]
+    ctx.sql("SET 'paimon.scan.snapshot-id' = '2'")
+    ctx.sql('REFRESH MATERIALIZED VIEW view')
+    assert rows(catalog) == [{'id': 1}]
+
+
+def test_missing_tag_preserves_previous_result(catalog):
+    write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
+    source = catalog.get_table('db.source')
+    source.create_tag('training', 1)
+    view = create(catalog, options={'scan.tag-name': 'training'})
+    source.delete_tag('training')
+    write(catalog, [{'id': 2, 'x': 4, 'y': 5}])
+    with pytest.raises(ValueError):
+        view.refresh()
+    assert rows(catalog) == [{'id': 1, 'pose': [2.0, 3.0]}]
+
+
+def test_uses_only_existing_native_sql_apis(catalog, monkeypatch):
+    import pypaimon_rust.datafusion as native
+    original = native.SQLContext
+
+    class ExistingContext:
+        def __init__(self, **kwargs):
+            self.context = original(**kwargs)
+
+        def __getattr__(self, name):
+            if name in {'register_table', 'table_options', 'current_namespace'}:
+                raise AssertionError('Unexpected new native API: ' + name)
+            return getattr(self.context, name)
+
+    monkeypatch.setattr(native, 'SQLContext', ExistingContext)
+    write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
+    ctx = sql_context(catalog)
+    ctx.sql("SET 'paimon.scan.snapshot-id' = '1'")
+    ctx.sql('CREATE MATERIALIZED VIEW view AS SELECT id FROM source')
+    ctx.sql('REFRESH MATERIALIZED VIEW view')
+    assert rows(catalog) == [{'id': 1}]
+
+
+@pytest.mark.parametrize('modifier', ['LOCAL ', 'SESSION ', ''])
+def test_capture_tag_literal_and_session_modifier(catalog, modifier):
+    write(catalog, [{'id': 1, 'x': 2, 'y': 3}])
+    catalog.get_table('db.source').create_tag(';', 1)
+    ctx = sql_context(catalog)
+    ctx.sql("SET " + modifier + "'paimon.scan.tag-name' = ';';")
+    ctx.sql('CREATE MATERIALIZED VIEW view AS SELECT id FROM source')
+    write(catalog, [{'id': 2, 'x': 4, 'y': 5}])
+    ctx.sql('REFRESH MATERIALIZED VIEW view')
+    assert rows(catalog) == [{'id': 1}]

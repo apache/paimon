@@ -26,11 +26,10 @@ from contextlib import ExitStack, contextmanager
 
 
 from pypaimon.schema.schema import Schema
-from pypaimon.snapshot.time_travel_util import SCAN_KEYS, TimeTravelUtil
+from pypaimon.snapshot.time_travel_util import SCAN_KEYS
 
 
 _DEFINITION = 'python.materialized-view.definition'
-_SOURCE_SNAPSHOT = 'python.materialized-view.source-snapshot'
 
 
 class _MaterializedView:
@@ -51,12 +50,12 @@ class _MaterializedView:
         definition['source_identity'] = cls._source_identity(catalog.get_table(source))
         encoded = json.dumps(definition)
         view = cls(catalog, identifier)
-        with view._read_source(definition) as (reader, snapshot_id):
+        with view._read_source(definition) as reader:
             catalog.create_table(identifier, Schema.from_pyarrow_schema(
                 reader.schema, options={'bucket': '-1', _DEFINITION: encoded}), False)
             target = catalog.get_table(identifier)
             with view._refresh_lock(target):
-                view._populate(target, reader, snapshot_id)
+                view._populate(target, reader)
         return view
 
     def refresh(self, *, options=None):
@@ -74,8 +73,8 @@ class _MaterializedView:
             raise ValueError('Unsupported materialized-view definition version')
         if options is not None:
             definition['options'] = self._options(options)
-        with self._read_source(definition) as (reader, snapshot_id):
-            self._populate(table, reader, snapshot_id)
+        with self._read_source(definition) as reader:
+            self._populate(table, reader)
 
     @staticmethod
     def _options(options):
@@ -126,14 +125,10 @@ class _MaterializedView:
                     raise ValueError('Column qualifier must match the source table')
                 column.set('db', None)
                 column.set('table', exp.to_identifier(alias, quoted=True))
-        table.replace(exp.Table(this=exp.to_identifier('_mv_source'),
-                                alias=exp.TableAlias(this=exp.to_identifier(alias, quoted=True))))
         return source, select.sql(dialect='postgres')
 
     @contextmanager
     def _read_source(self, definition):
-        from pypaimon.common.json_util import JSON
-        from pypaimon.execution.native.table import _native_table
         from pypaimon_rust.datafusion import SQLContext, SQLOptions
 
         source_name, query = self._query(definition['query'])
@@ -144,18 +139,16 @@ class _MaterializedView:
             raise ValueError('Only append and Data Evolution sources are supported')
         if self._source_identity(source) != definition['source_identity']:
             raise ValueError('Source table identity changed; create a new view')
-        selected = source.copy_without_time_travel(self._options(definition['options']))
-        snapshot = TimeTravelUtil.resolve_snapshot(selected)
-        native = _native_table(source).copy_with_pinned_snapshot(
-            JSON.to_json(snapshot) if snapshot is not None else None, with_schema=True)
         context = SQLContext()
-        if not hasattr(context, 'register_table'):
-            raise RuntimeError('Upgrade pypaimon-rust to a version with SQLContext.register_table')
-        context.register_table('_mv_source', native)
+        context.register_catalog('paimon', source.catalog_environment.catalog_context().options.to_map(),
+                                 default_database='')
+        # Keep tag selection on the existing SQL path, including retained tags.
+        for key, value in self._options(definition['options']).items():
+            context.sql("SET 'paimon.%s' = '%s'" % (key, value.replace("'", "''")))
         restrictions = SQLOptions().with_allow_ddl(False).with_allow_dml(False).with_allow_statements(False)
         reader = context.sql_stream_with_options(query, restrictions)
         try:
-            yield reader, snapshot.id if snapshot is not None else None
+            yield reader
         finally:
             reader.close()
 
@@ -202,7 +195,7 @@ class _MaterializedView:
         finally:
             os.close(descriptor)
 
-    def _populate(self, table, reader, snapshot_id):
+    def _populate(self, table, reader):
         from pypaimon.schema.arrow_schema import read_arrow_schema
         expected = read_arrow_schema(table.fields)
         actual = reader.schema
@@ -216,5 +209,4 @@ class _MaterializedView:
             resources.callback(commit.close)
             for batch in reader:
                 writer.write_arrow(batch)
-            commit.commit(writer.prepare_commit(), snapshot_properties={
-                _SOURCE_SNAPSHOT: str(snapshot_id) if snapshot_id is not None else 'empty'})
+            commit.commit(writer.prepare_commit())
