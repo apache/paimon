@@ -1288,7 +1288,8 @@ public class CoreOptions implements Serializable {
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Whether to remove the whole row in partial-update engine when -D records are received.");
+                            "Whether to remove the whole row in partial-update engine when -D records are received, "
+                                    + "or when -U records are received without sequence.field configured.");
 
     @Immutable
     public static final ConfigOption<String> PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP =
