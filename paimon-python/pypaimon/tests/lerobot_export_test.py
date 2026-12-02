@@ -166,6 +166,95 @@ def test_export_v3_keeps_shared_mp4_and_reimports(tmp_path):
     assert conn.get_table("roundtrip_frames").scan().to_arrow().num_rows == 5
 
 
+@pytest.mark.parametrize("version", ["v2.0", "v2.1"])
+def test_export_v2_decodes_shared_mp4_once(tmp_path, version):
+    av = pytest.importorskip("av")
+    original = Path(source(tmp_path / "input", video=True, frames=64)[7:])
+    info_path = original / "meta/info.json"
+    info = json.loads(info_path.read_text())
+    info.update(total_episodes=32, splits={"train": "0:32"})
+    info_path.write_text(json.dumps(info))
+    frame_path = original / "data/chunk-000/file-000.parquet"
+    frames = pq.read_table(frame_path).to_pylist()
+    for row in frames:
+        row.update(episode_index=row["index"] // 2,
+                   frame_index=row["index"] % 2, timestamp=(row["index"] % 2) / 10)
+    table = pa.Table.from_pylist(frames)
+    table = table.set_column(table.schema.get_field_index("timestamp"), "timestamp",
+                             table["timestamp"].cast(pa.float32()))
+    pq.write_table(table, frame_path)
+    episodes = []
+    for index in range(32):
+        episodes.append({
+            "episode_index": index, "dataset_from_index": index * 2,
+            "dataset_to_index": index * 2 + 2, "length": 2,
+            "tasks": ["pick" if index < 16 else "place"],
+            "data/chunk_index": 0, "data/file_index": 0,
+            "videos/camera/chunk_index": 0, "videos/camera/file_index": 0,
+            "videos/camera/from_timestamp": index * 0.2,
+            "videos/camera/to_timestamp": (index + 1) * 0.2,
+        })
+    pq.write_table(pa.Table.from_pylist(episodes),
+                   original / "meta/episodes/chunk-000/file-000.parquet")
+    with av.open(str(original / "videos/camera/chunk-000/file-000.mp4")) as video:
+        expected = [frame.to_ndarray(format="rgb24") for frame in video.decode(video=0)]
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", original.as_uri())
+    original_open = av.open
+    counts = {"opens": 0, "frames": 0}
+
+    class TracedVideo:
+        def __init__(self, video):
+            self.video = video
+
+        def __getattr__(self, name):
+            return getattr(self.video, name)
+
+        def decode(self, *args, **kwargs):
+            for frame in self.video.decode(*args, **kwargs):
+                counts["frames"] += 1
+                yield frame
+
+    def traced_open(path, *args, **kwargs):
+        video = original_open(path, *args, **kwargs)
+        if ".source-videos" not in str(path):
+            return video
+        counts["opens"] += 1
+        return TracedVideo(video)
+
+    with mock.patch.object(av, "open", side_effect=traced_open):
+        output = _export_to_disk(conn, "robot", tmp_path / version, version=version)
+    assert counts == {"opens": 1, "frames": 64}
+    for index in range(32):
+        path = output / ("videos/chunk-000/camera/episode_%06d.mp4" % index)
+        with av.open(str(path)) as video:
+            actual = [frame.to_ndarray(format="rgb24") for frame in video.decode(video=0)]
+        assert len(actual) == 2
+        np.testing.assert_allclose(actual, expected[index * 2:index * 2 + 2], atol=3)
+
+
+def test_export_video_decoder_rewinds_and_changes_payload(tmp_path):
+    av = pytest.importorskip("av")
+    first = Path(source(tmp_path / "first", video=True)[7:])
+    second = Path(source(tmp_path / "second", video=True, value=90)[7:])
+    paths = [root / "videos/camera/chunk-000/file-000.mp4" for root in (first, second)]
+    decoder = export_module._EpisodeVideoDecoder()
+    try:
+        for path, wanted in [(paths[0], [2, 4]), (paths[0], [0, 1, 1]),
+                             (paths[1], [1, 3])]:
+            decoder.prepare(path, wanted[0])
+            with av.open(str(path)) as video:
+                expected = [frame.to_ndarray(format="rgb24") for frame in video.decode(video=0)]
+            for index in wanted:
+                np.testing.assert_array_equal(
+                    decoder.read(index).to_ndarray(format="rgb24"), expected[index])
+        with pytest.raises(ValueError, match="beyond the MP4 frames"):
+            decoder.read(5)
+    finally:
+        decoder.close()
+    assert decoder.source is None and decoder.frame is None
+
+
 def test_export_v3_preserves_map_episode_extension(tmp_path):
     original = Path(source(tmp_path / "input")[7:])
     episode_path = original / "meta/episodes/chunk-000/file-000.parquet"
@@ -1109,7 +1198,8 @@ def test_export_to_fuse_retries_after_empty_nested_directory(tmp_path, cached):
 
 
 @pytest.mark.parametrize("cached", [False, True])
-def test_export_to_fuse_cleans_pre_publish_marker_error(tmp_path, cached):
+@pytest.mark.parametrize("error_type", [OSError, KeyboardInterrupt])
+def test_export_to_fuse_cleans_pre_publish_marker_error(tmp_path, cached, error_type):
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("robot", source(tmp_path / "input"))
     fuse_root = tmp_path / "fuse"
@@ -1122,17 +1212,43 @@ def test_export_to_fuse_cleans_pre_publish_marker_error(tmp_path, cached):
     def fail_temp_open(path, *args, **kwargs):
         if "/.info.json." in str(path) and not failed[0]:
             failed[0] = True
-            raise OSError("injected temp creation EIO")
+            raise error_type("injected temp creation EIO")
         return original_open(path, *args, **kwargs)
 
     with _target_object_table(conn, fuse):
         with mock.patch("builtins.open", side_effect=fail_temp_open):
-            with pytest.raises(OSError, match="temp creation EIO"):
+            with pytest.raises(error_type, match="temp creation EIO"):
                 conn.export_to_lerobot("robot", output_table="exports")
         assert failed[0]
         assert not (fuse_root / dataset_id).exists()
         conn.export_to_lerobot("robot", output_table="exports")
     assert (fuse_root / dataset_id / "meta/info.json").exists()
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_cancelled_fuse_export_keeps_published_dataset(tmp_path, cached):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "input"))
+    fuse_root = tmp_path / "fuse"
+    fuse_root.mkdir()
+    fuse = _fuse_target(fuse_root, cached)
+    backend = fuse._delegate if cached else fuse
+    original_rename = backend.rename
+
+    def interrupted_after_rename(src, dst):
+        result = original_rename(src, dst)
+        if dst.endswith("/meta/info.json"):
+            assert result
+            raise KeyboardInterrupt("published before cancellation")
+        return result
+
+    with _target_object_table(conn, fuse), \
+            mock.patch.object(backend, "rename", side_effect=interrupted_after_rename):
+        with pytest.raises(KeyboardInterrupt, match="published before cancellation"):
+            conn.export_to_lerobot("robot", output_table="exports")
+    dataset_id = conn.get_table("robot_datasets").scan().to_arrow()["id"][0].as_py()
+    assert (fuse_root / dataset_id / "meta/info.json").exists()
+    assert pq.read_table(fuse_root / dataset_id / "data").num_rows == 5
 
 
 def test_export_to_fuse_accepts_published_info_after_false_rename(tmp_path):

@@ -200,6 +200,8 @@ def _upload_to_object_table(stage, prefix, file_io):
             if file_io.exists(info_uri):
                 with file_io.new_input_stream(info_uri) as stream:
                     if stream.read() == info.read_bytes():
+                        if not isinstance(error, Exception):
+                            raise
                         return
                 raise RuntimeError(
                     "LeRobot export info.json differs from the attempted "
@@ -208,9 +210,11 @@ def _upload_to_object_table(stage, prefix, file_io):
             raise RuntimeError(
                 "LeRobot export info.json status is uncertain: %s"
                 % info_uri) from read_error
-        if is_fuse and isinstance(error, OSError):
+        if is_fuse and (isinstance(error, OSError)
+                        or not isinstance(error, Exception)):
             # LocalFileIO.rename converts OSError to False. An OSError from
             # try_to_write_atomic itself therefore happened before rename.
+            # A cancelled local preparation with no marker is safe to clean up.
             _clean_failed_upload(prefix, uploaded, file_io, error)
             raise
         # OSS may complete a timed-out PUT after the existence check. Deleting
@@ -446,6 +450,7 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
         0, info["total_frames"] - 1, _image_sample_count(info["total_frames"])
     )).astype(int)) if v20_video_stats else set()
     encoded_video_formats = {}
+    video_decoders = {}
     source_video_cache = stage / ".source-videos"
     try:
         for episode in episodes:
@@ -547,7 +552,8 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                         (video_stats.get(key) if version == "v2.1"
                          else v20_video_stats.get(key)),
                         (media_samples if version == "v2.1"
-                         else v20_episode_samples))
+                         else v20_episode_samples),
+                        video_decoders.setdefault(key, _EpisodeVideoDecoder()))
                     if key in encoded_video_formats \
                             and encoded_video_formats[key] != pixel_format:
                         raise ValueError(
@@ -640,8 +646,12 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
         (stage / "meta/info.json").write_text(
             json.dumps(output_info, ensure_ascii=False), encoding="utf-8")
     finally:
-        if parquet_writer is not None:
-            parquet_writer.close()
+        try:
+            if parquet_writer is not None:
+                parquet_writer.close()
+        finally:
+            for decoder in video_decoders.values():
+                decoder.close()
         if source_video_cache.exists():
             shutil.rmtree(source_video_cache)
 
@@ -911,45 +921,81 @@ def _video_episode_offset(times, descriptors, timestamps, original, timestamp_ty
     return candidate
 
 
+class _EpisodeVideoDecoder:
+    """Keep one sequential decoder per camera across adjacent Episodes."""
+
+    def __init__(self):
+        self.source = None
+        self.path = None
+        self.ordinal = -1
+        self.frame = None
+
+    def prepare(self, path, first):
+        if self.path == path and first >= self.ordinal:
+            return
+        self.close()
+        import av
+
+        self.source = av.open(str(path))
+        if self.source.streams.audio:
+            self.close()
+            raise ValueError(
+                "LeRobot v2 export does not support audio tracks in the source MP4.")
+        self.path = path
+        self.frames = iter(self.source.decode(video=0))
+
+    def read(self, index):
+        while self.ordinal < index:
+            try:
+                self.frame = next(self.frames)
+            except StopIteration as error:
+                raise ValueError(
+                    "LeRobot video descriptor points beyond the MP4 frames.") from error
+            self.ordinal += 1
+        return self.frame
+
+    def close(self):
+        if self.source is not None:
+            self.source.close()
+        self.source = self.path = self.frame = None
+        self.frames = None
+        self.ordinal = -1
+
+
 def _encode_episode_video(source_path, output_path, descriptors, fps,
-                          statistics=None, sample_indices=()):
+                          statistics=None, sample_indices=(), decoder=None):
     try:
         import av
     except ImportError as error:
         raise ImportError("LeRobot v2 video export requires PyAV.") from error
 
     wanted = [item.frame_index for item in descriptors]
-    if wanted != sorted(wanted):
+    if not wanted or wanted != sorted(wanted) or wanted[0] < 0:
         raise ValueError("LeRobot Episode video frames are not ordered.")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    position = 0
-    with av.open(str(source_path)) as source, \
-            av.open(str(output_path), mode="w", format="mp4") as target:
-        if len(source.streams.audio):
-            raise ValueError(
-                "LeRobot v2 export does not support audio tracks in the source MP4.")
-        video = source.streams.video[0]
-        stream = target.add_stream("libx264", rate=fps)
-        stream.width, stream.height = video.width, video.height
-        pixel_format = "yuv420p" if video.width % 2 == 0 \
-            and video.height % 2 == 0 else "yuv444p"
-        stream.pix_fmt = pixel_format
-        stream.options = {"crf": "18", "threads": "4"}
-        for ordinal, frame in enumerate(source.decode(video=0)):
-            while position < len(wanted) and wanted[position] == ordinal:
-                pixels = frame.to_ndarray(format="rgb24")
-                encoded = av.VideoFrame.from_ndarray(
-                    pixels, format="rgb24")
+    own_decoder = decoder is None
+    decoder = decoder or _EpisodeVideoDecoder()
+    try:
+        decoder.prepare(source_path, wanted[0])
+        video = decoder.source.streams.video[0]
+        with av.open(str(output_path), mode="w", format="mp4") as target:
+            stream = target.add_stream("libx264", rate=fps)
+            stream.width, stream.height = video.width, video.height
+            pixel_format = ("yuv420p" if video.width % 2 == 0
+                            and video.height % 2 == 0 else "yuv444p")
+            stream.pix_fmt = pixel_format
+            stream.options = {"crf": "18", "threads": "4"}
+            for position, index in enumerate(wanted):
+                pixels = decoder.read(index).to_ndarray(format="rgb24")
+                encoded = av.VideoFrame.from_ndarray(pixels, format="rgb24")
                 encoded.pts = position
                 for packet in stream.encode(encoded):
                     target.mux(packet)
-                position += 1
-            if position == len(wanted):
-                break
-        if position != len(wanted):
-            raise ValueError("LeRobot video descriptor points beyond the MP4 frames.")
-        for packet in stream.encode():
-            target.mux(packet)
+            for packet in stream.encode():
+                target.mux(packet)
+    finally:
+        if own_decoder:
+            decoder.close()
     if statistics is not None:
         # The encoder may change pixels (notably yuv444p to yuv420p). LeRobot
         # will normalize decoded output frames, so sample those same pixels.
