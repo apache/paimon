@@ -233,6 +233,9 @@ class ReadBuilder:
         if self._output_projection is not None and not self._output_projection.named:
             fields, name_paths = reader_adapter(fields, self._table_read_fields(), self._output_projection)
             paths = {field.name: path for field, path in zip(fields, name_paths)}
+        elif self._read_type is not None:
+            # Bind top-level predicates to their source columns for file pruning.
+            paths = {field.name: [field.name] for field in fields}
         return _ReadPredicateBuilder(
             fields, self._map_key_output_names(), paths)
 

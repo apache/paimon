@@ -234,6 +234,36 @@ class ProjectionPredicateIndexTest(unittest.TestCase):
         self.assertEqual(actual.column_names, ['id', 'value'])
         self.assertEqual(rows, [{'id': 3, 'value': 30}])
 
+    def test_file_pruning_with_predicate_built_after_projection(self):
+        for tag_type, tag in ((pa.string(), 'zzz'), (pa.int32(), 42)):
+            schema = pa.schema([('tag', tag_type), ('name', pa.string())])
+            identifier = 'default.projected_stats_{}'.format(tag_type)
+            options = {'file.format': 'parquet', 'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'}
+            self.catalog.create_table(identifier, Schema.from_pyarrow_schema(schema, options=options), False)
+            table = self.catalog.get_table(identifier)
+            for name in ('pro-1', 'other'):
+                wb = table.new_batch_write_builder()
+                writer = wb.new_write()
+                writer.write_arrow(pa.Table.from_pydict({'tag': [tag], 'name': [name]}, schema=schema))
+                wb.new_commit().commit(writer.prepare_commit())
+                writer.close()
+
+            all_splits = table.new_read_builder().new_scan().plan().splits()
+            self.assertEqual(sum(len(split.files) for split in all_splits), 2)
+            for projection, output in (({'name': 'name'}, 'name'), ({'chosen': 'name'}, 'chosen'), (None, 'name')):
+                builder = table.new_read_builder()
+                if projection is None:
+                    builder.with_read_type([table.fields[1]])
+                else:
+                    builder.with_projection(projection)
+                pb = builder.new_predicate_builder()
+                for pred in (pb.startswith('name', 'pro-'), pb.equal('name', 'pro-1')):
+                    with self.subTest(tag_type=tag_type, projection=projection, predicate=pred.method):
+                        builder.with_filter(pred)
+                        splits = builder.new_scan().plan().splits()
+                        self.assertEqual(sum(len(split.files) for split in splits), 1)
+                        self.assertEqual(builder.new_read().to_arrow(splits).to_pydict(), {output: ['pro-1']})
+
     def test_append_only_filter_column_outside_projection_still_filters(self):
         table = self._populate_append('test_append_filter_outside_proj')
 

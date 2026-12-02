@@ -646,6 +646,21 @@ public class NativeVectorGlobalIndexTest {
         assertThat(top1.results().contains(10L)).isTrue();
     }
 
+    @Test
+    public void testNegativeSquaredL2DistanceScoresLikeZeroDistance() {
+        ScoredGlobalIndexResult result =
+                NativeVectorGlobalIndexReader.buildScoredResult(
+                                new long[] {10L, 20L, 30L, 40L},
+                                new float[] {-9.54e-6f, 0.0f, 1.0f, Float.NEGATIVE_INFINITY},
+                                "l2")
+                        .get();
+
+        assertThat(result.scoreGetter().score(10L)).isEqualTo(1.0f);
+        assertThat(result.scoreGetter().score(20L)).isEqualTo(1.0f);
+        assertThat(result.scoreGetter().score(30L)).isEqualTo(0.5f);
+        assertThat(result.scoreGetter().score(40L)).isEqualTo(-0.0f);
+    }
+
     // =================== Tests that NEED native library =====================
 
     @Test
