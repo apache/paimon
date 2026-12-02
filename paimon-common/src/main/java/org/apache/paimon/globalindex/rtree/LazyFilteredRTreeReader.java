@@ -29,7 +29,6 @@ import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.rtree.RTreeIndexReadContext.PageBlock;
 import org.apache.paimon.predicate.FieldRef;
-import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
@@ -62,7 +61,7 @@ import static org.apache.paimon.globalindex.rtree.RTreeIndexFile.ROW_BLOCK_BUFFE
 import static org.apache.paimon.utils.FutureUtils.completedExceptionally;
 
 /** Demand-loaded R-tree reader using a shared byte-bounded cache and bounded page batches. */
-final class RTreeGlobalIndexReader implements GlobalIndexReader {
+final class LazyFilteredRTreeReader implements GlobalIndexReader {
 
     // CompletableFuture's default executor starts a new thread per completion on small JVMs.
     // A work-stealing pool also permits a callback to wait for another query's completion.
@@ -71,7 +70,7 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
                     ? ForkJoinPool.commonPool()
                     : new ForkJoinPool(1);
 
-    private final List<DataField> fields;
+    private final DataField field;
     private final GlobalIndexFileReader fileReader;
     private final List<GlobalIndexIOMeta> files;
     private final List<RTreeIndexFile.Metadata> metadata = new ArrayList<>();
@@ -84,8 +83,8 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
     private final int readFileConcurrency;
     private volatile boolean closed;
 
-    RTreeGlobalIndexReader(
-            List<DataField> fields,
+    LazyFilteredRTreeReader(
+            DataField field,
             GlobalIndexFileReader fileReader,
             List<GlobalIndexIOMeta> files,
             long totalRowCount,
@@ -94,7 +93,7 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
             RTreeIndexReadContext readContext,
             int readBatchBytes,
             int readFileConcurrency) {
-        this.fields = fields;
+        this.field = field;
         this.fileReader = fileReader;
         this.files = new ArrayList<>();
         this.totalRowCount = totalRowCount;
@@ -124,31 +123,25 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitBBoxIntersects(
             FieldRef fieldRef, double minX, double minY, double maxX, double maxY) {
-        if (fields.size() != 1 || !fieldRef.type().equals(fields.get(0).type())) {
+        if (!fieldRef.type().equals(field.type())) {
             return unsupported();
         }
         BoundingBox query = BoundingBox.of(minX, minY, maxX, maxY);
-        return search(query::intersects, false);
-    }
-
-    @Override
-    public CompletableFuture<Optional<GlobalIndexResult>> visitComposite(Predicate predicate) {
-        Optional<RTreeNumericPredicate> plan = RTreeNumericPredicate.plan(fields, predicate);
-        return plan.isPresent() ? search(plan.get()::mayMatch, false) : unsupported();
+        return search(query, false);
     }
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitIsNull(FieldRef fieldRef) {
-        return fields.size() == 1 ? search(null, true) : unsupported();
+        return search(null, true);
     }
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitIsNotNull(FieldRef fieldRef) {
-        return fields.size() == 1 ? search(null, false) : unsupported();
+        return search(null, false);
     }
 
     private CompletableFuture<Optional<GlobalIndexResult>> search(
-            @Nullable BoxFilter query, boolean nulls) {
+            @Nullable BoundingBox query, boolean nulls) {
         if (closed) {
             return completedExceptionally(new IllegalStateException("R-tree reader is closed."));
         }
@@ -174,15 +167,11 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
         return search.completion.whenCompleteAsync((ignored, error) -> {}, COMPLETIONS);
     }
 
-    private interface BoxFilter {
-        boolean test(BoundingBox box);
-    }
-
     /**
      * Only workers that actually start own work. An executor may discard queued tasks on shutdown.
      */
     final class FileSearch implements Runnable {
-        @Nullable private final BoxFilter query;
+        @Nullable private final BoundingBox query;
         private final boolean nulls;
         private final AtomicInteger next;
         private final CompletableFuture<Optional<GlobalIndexResult>> completion =
@@ -192,7 +181,7 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
         private int running;
         private RoaringNavigableMap64 rows;
 
-        private FileSearch(@Nullable BoxFilter query, boolean nulls, int first) {
+        private FileSearch(@Nullable BoundingBox query, boolean nulls, int first) {
             this.next = new AtomicInteger(first);
             this.query = query;
             this.nulls = nulls;
@@ -269,15 +258,15 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
         }
     }
 
-    private boolean mayMatch(int file, @Nullable BoxFilter query, boolean nulls) {
+    private boolean mayMatch(int file, @Nullable BoundingBox query, boolean nulls) {
         RTreeIndexFile.Metadata meta = metadata.get(file);
         return query != null
-                ? meta.items > 0 && query.test(meta.bounds)
+                ? meta.items > 0 && query.intersects(meta.bounds)
                 : (nulls ? meta.nulls : meta.nonNulls) != 0;
     }
 
     private void searchFile(
-            int file, @Nullable BoxFilter query, boolean nulls, RoaringNavigableMap64 result) {
+            int file, @Nullable BoundingBox query, boolean nulls, RoaringNavigableMap64 result) {
         if (!mayMatch(file, query, nulls)) {
             return;
         }
@@ -304,7 +293,7 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
         }
     }
 
-    private void searchTree(FileAccess access, BoxFilter query, RoaringNavigableMap64 result)
+    private void searchTree(FileAccess access, BoundingBox query, RoaringNavigableMap64 result)
             throws IOException {
         RTreeIndexFile.Metadata meta = metadata.get(access.file);
         ArrayDeque<Long> pending = new ArrayDeque<>();
@@ -339,7 +328,7 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
                         }
                         children.set((int) id);
                     }
-                    if (query.test(box)) {
+                    if (query.intersects(box)) {
                         if (level == 0) {
                             result.add(id);
                         } else {

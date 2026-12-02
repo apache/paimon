@@ -258,15 +258,7 @@ public class SortedIndexTopoBuilder {
 
             List<IndexManifestEntry> deletedIndexEntries = scanResult.deletedIndexEntries();
             if (!deletedIndexEntries.isEmpty()) {
-                DataStream<Committable> deletes =
-                        StreamExecutionEnvironmentUtils.fromData(
-                                        env,
-                                        new CommittableTypeInfo(),
-                                        createDeleteCommittables(deletedIndexEntries)
-                                                .toArray(new Committable[0]))
-                                .name("Index Delete Source")
-                                .setParallelism(1);
-                commitMessages = commitMessages.union(deletes);
+                commitMessages = commitMessages.union(deleteStream(env, deletedIndexEntries));
             }
 
             allStreams.add(commitMessages);
@@ -278,6 +270,16 @@ public class SortedIndexTopoBuilder {
         DataStream<Committable>[] rest =
                 allStreams.subList(1, allStreams.size()).toArray(new DataStream[0]);
         return Optional.of(allStreams.get(0).union(rest));
+    }
+
+    static DataStream<Committable> deleteStream(
+            StreamExecutionEnvironment env, List<IndexManifestEntry> deletedEntries) {
+        return StreamExecutionEnvironmentUtils.fromData(
+                        env,
+                        new CommittableTypeInfo(),
+                        createDeleteCommittables(deletedEntries).toArray(new Committable[0]))
+                .name("Index Delete Source")
+                .setParallelism(1);
     }
 
     private static List<Committable> createDeleteCommittables(
@@ -412,6 +414,26 @@ public class SortedIndexTopoBuilder {
                     .setParallelism(parallelism);
         }
 
+        return rangeSort(
+                env,
+                input,
+                coreOptions,
+                readType,
+                createSortColumns(
+                        readType.getFieldNames().get(taskIdPos),
+                        readType.getFieldNames().get(indexFieldPos)),
+                compressNulls,
+                parallelism);
+    }
+
+    static DataStream<InternalRow> rangeSort(
+            StreamExecutionEnvironment env,
+            DataStream<InternalRow> input,
+            CoreOptions coreOptions,
+            RowType readType,
+            List<String> sortColumns,
+            boolean compressNulls,
+            int parallelism) {
         DataStream<RowData> rowData =
                 input.map(
                                 row -> (RowData) new FlinkRowData(row),
@@ -420,10 +442,7 @@ public class SortedIndexTopoBuilder {
                         .setParallelism(parallelism);
         TableSortInfo sortInfo =
                 new TableSortInfo.Builder()
-                        .setSortColumns(
-                                createSortColumns(
-                                        readType.getFieldNames().get(taskIdPos),
-                                        readType.getFieldNames().get(indexFieldPos)))
+                        .setSortColumns(sortColumns)
                         .setSortStrategy(CoreOptions.OrderType.ORDER)
                         .setSinkParallelism(parallelism)
                         .setLocalSampleSize(parallelism * coreOptions.getLocalSampleMagnification())
@@ -433,12 +452,7 @@ public class SortedIndexTopoBuilder {
         return new OrderSorter(env, rowData, coreOptions, readType, sortInfo)
                 .sort(
                         compressNulls
-                                ? new NullBitmapShuffleOperator(
-                                        readType.project(
-                                                createSortColumns(
-                                                        readType.getFieldNames().get(taskIdPos),
-                                                        readType.getFieldNames()
-                                                                .get(indexFieldPos))))
+                                ? new NullBitmapShuffleOperator(readType.project(sortColumns))
                                 : null,
                         compressNulls ? new NullBitmapExpandOperator() : null)
                 .map(FlinkRowWrapper::new, InternalTypeInfo.fromRowType(readType))
@@ -468,6 +482,10 @@ public class SortedIndexTopoBuilder {
             }
         }
 
+        return calculateParallelism(totalRecords, recordsPerRange, maxParallelism);
+    }
+
+    static int calculateParallelism(long totalRecords, long recordsPerRange, int maxParallelism) {
         long parallelism = Math.max(totalRecords / recordsPerRange, 1);
         return (int) Math.min(parallelism, maxParallelism);
     }
@@ -495,8 +513,7 @@ public class SortedIndexTopoBuilder {
         return new RowType(readType.isNullable(), fields);
     }
 
-    private static void commit(
-            FileStoreTable table, DataStream<Committable> written, String commitUser) {
+    static void commit(FileStoreTable table, DataStream<Committable> written, String commitUser) {
         OneInputStreamOperatorFactory<Committable, Committable> committerOperator =
                 new CommitterOperatorFactory<>(
                         false,

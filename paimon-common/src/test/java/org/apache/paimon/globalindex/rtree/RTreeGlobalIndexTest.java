@@ -36,6 +36,7 @@ import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.UnionGlobalIndexReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
+import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexer.GeometryWriter;
 import org.apache.paimon.globalindex.rtree.RTreeIndexReadContext.PageBlock;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
@@ -199,7 +200,7 @@ class RTreeGlobalIndexTest {
         RTreeGlobalIndexer indexer = indexer(2, 3, 0);
         long largeId = 1L << 33;
         List<GlobalIndexIOMeta> files;
-        try (RTreeGlobalIndexWriter writer = indexer.createWriter(output)) {
+        try (GeometryWriter writer = indexer.createWriter(output)) {
             writer.write(point(0, 0), largeId);
             writer.write(null, 8);
             writer.write(point(1, 1), 3);
@@ -957,8 +958,17 @@ class RTreeGlobalIndexTest {
         GlobalIndexer resolved =
                 GlobalIndexer.create("rtree", Collections.singletonList(field), options);
         assertThat(resolved).isInstanceOf(RTreeGlobalIndexer.class);
+        assertThatThrownBy(
+                        () ->
+                                new RTreeGlobalIndexerFactory()
+                                        .create(
+                                                Arrays.asList(
+                                                        new DataField(0, "x", DataTypes.INT()),
+                                                        new DataField(1, "y", DataTypes.INT())),
+                                                new Options()))
+                .hasMessageContaining("one GEOMETRY column");
         assertThat(CoreOptions.isVectorIndexType("rtree")).isFalse();
-        try (RTreeGlobalIndexWriter writer = ((RTreeGlobalIndexer) resolved).createWriter(output)) {
+        try (GeometryWriter writer = ((RTreeGlobalIndexer) resolved).createWriter(output)) {
             assertThatThrownBy(() -> writer.write(point(1, 2), -1))
                     .hasMessageContaining("non-negative");
             assertThatThrownBy(() -> writer.write(new byte[] {1}, 0))
@@ -987,7 +997,7 @@ class RTreeGlobalIndexTest {
     @Test
     void testLargestInteroperableRowId() throws Exception {
         RTreeGlobalIndexer indexer = indexer(2, 10, 0);
-        try (RTreeGlobalIndexWriter writer = indexer.createWriter(output)) {
+        try (GeometryWriter writer = indexer.createWriter(output)) {
             assertThatThrownBy(() -> writer.write(null, Long.MAX_VALUE))
                     .isInstanceOf(IllegalArgumentException.class);
             writer.write(null, Long.MAX_VALUE - 1);
@@ -999,7 +1009,7 @@ class RTreeGlobalIndexTest {
     }
 
     @Test
-    void testWriteFailurePreservesCause() {
+    void testWriteFailurePreservesCause() throws IOException {
         RTreeGlobalIndexer indexer = indexer(2, 10, 0);
         GlobalIndexFileWriter failing =
                 new GlobalIndexFileWriter() {
@@ -1014,7 +1024,7 @@ class RTreeGlobalIndexTest {
                         throw new IOException("injected write failure");
                     }
                 };
-        try (RTreeGlobalIndexWriter writer = indexer.createWriter(failing)) {
+        try (GeometryWriter writer = indexer.createWriter(failing)) {
             writer.write(point(1, 2), 0);
             assertThatThrownBy(writer::finish).hasRootCauseMessage("injected write failure");
         }
@@ -1025,8 +1035,7 @@ class RTreeGlobalIndexTest {
     void testUnorderedSourceIds(int bufferRows) throws Exception {
         RTreeGlobalIndexer indexer = indexer(2, 10, 0);
         for (long last : new long[] {3, 5}) {
-            try (RTreeGlobalIndexWriter writer =
-                    new RTreeGlobalIndexWriter(output, 2, 10, bufferRows)) {
+            try (RTreeIndexWriter writer = new RTreeIndexWriter(output, 2, bufferRows)) {
                 writer.write(null, 5);
                 writer.write(point(0, 0), last);
                 if (last == 5) {
@@ -1045,7 +1054,7 @@ class RTreeGlobalIndexTest {
     void testMultiFileWriterReportsRowsPerFile() throws Exception {
         RTreeGlobalIndexer indexer = indexer(2, 2, 0);
         List<GlobalIndexIOMeta> files;
-        try (RTreeGlobalIndexWriter writer = indexer.createWriter(output)) {
+        try (GeometryWriter writer = indexer.createWriter(output)) {
             writer.write(null, 0);
             writer.write(point(1, 1), 1);
             writer.write(line(), 2);
@@ -1073,7 +1082,7 @@ class RTreeGlobalIndexTest {
             assertRows(reader.visitBBoxIntersects(ref, 0, 0, 1, 1), Collections.emptyList());
             assertRows(reader.visitIsNotNull(ref), Collections.singletonList(0L));
         }
-        int maxRows = RTreeIndexFile.MAX_PARTITION_ROWS;
+        int maxRows = RTreeIndexFile.MAX_ROWS_PER_FILE;
         for (int count : new int[] {maxRows, maxRows + 1}) {
             byte[] header = file.metadata().clone();
             ByteBuffer.wrap(header).putInt(24, count).putLong(36, count - 1);
@@ -1110,8 +1119,7 @@ class RTreeGlobalIndexTest {
         List<Long> nulls = new ArrayList<>();
         List<Long> nonNulls = new ArrayList<>();
         byte[] golden = fixture("mixed-v1");
-        try (RTreeGlobalIndexWriter writer =
-                new RTreeGlobalIndexWriter(output, 3, 64, bufferRows)) {
+        try (RTreeIndexWriter writer = new RTreeIndexWriter(output, 3, bufferRows)) {
             for (int i = 0; i < 64; i++) {
                 long id = (1L << 33) + i * 13;
                 if (i % 7 == 0) {
@@ -1148,11 +1156,11 @@ class RTreeGlobalIndexTest {
         java.nio.file.Path scratch = Files.createDirectory(directory.resolve("spill"));
         RTreeGlobalIndexer indexer = indexer(256, 100000, 0);
         BoundingBox point = BoundingBox.of(1, 1, 1, 1);
-        try (RTreeGlobalIndexWriter writer = indexer.createPresortedWriter(output, scratch, 64)) {
+        try (RTreeIndexWriter writer = indexer.createPresortedWriter(output, scratch, 64)) {
             for (int i = 0; i < 65536; i++) {
-                writer.writeSortedBounds(point, i);
+                writer.write(point, i);
             }
-            assertThatThrownBy(() -> writer.writeSortedBounds(point, 65536))
+            assertThatThrownBy(() -> writer.write(point, 65536))
                     .hasRootCauseMessage(
                             "R-tree build exceeded the configured spill disk budget of 64 bytes.");
         }
@@ -1164,9 +1172,9 @@ class RTreeGlobalIndexTest {
     @Test
     void testLargePartitionReadsStreamedRowBlocks() throws Exception {
         int rowCount = 1_100_000;
-        RTreeGlobalIndexer indexer = indexer(256, RTreeIndexFile.MAX_PARTITION_ROWS, 0);
+        RTreeGlobalIndexer indexer = indexer(256, RTreeIndexFile.MAX_ROWS_PER_FILE, 0);
         List<GlobalIndexIOMeta> files;
-        try (RTreeGlobalIndexWriter writer = indexer.createWriter(output)) {
+        try (GeometryWriter writer = indexer.createWriter(output)) {
             writer.write(point(1, 1), 0);
             for (int row = 1; row < rowCount - 1; row++) {
                 writer.write(null, row);
@@ -1280,7 +1288,7 @@ class RTreeGlobalIndexTest {
 
     private List<GlobalIndexIOMeta> write(RTreeGlobalIndexer indexer, List<byte[]> values)
             throws IOException {
-        try (RTreeGlobalIndexWriter writer = indexer.createWriter(output)) {
+        try (GeometryWriter writer = indexer.createWriter(output)) {
             for (int i = 0; i < values.size(); i++) {
                 writer.write(values.get(i), i);
             }

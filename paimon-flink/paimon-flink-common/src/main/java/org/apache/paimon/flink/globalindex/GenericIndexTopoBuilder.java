@@ -321,7 +321,8 @@ public class GenericIndexTopoBuilder {
         return createShardIndexedSplits(table, entries, rowsPerShard, rowRangesToBuild);
     }
 
-    static List<Committable> createDeleteCommittables(List<IndexManifestEntry> deletedEntries) {
+    private static List<Committable> createDeleteCommittables(
+            List<IndexManifestEntry> deletedEntries) {
         List<Committable> committables = new ArrayList<>();
         for (IndexManifestEntry entry : deletedEntries) {
             CommitMessage msg =
@@ -336,7 +337,8 @@ public class GenericIndexTopoBuilder {
         return committables;
     }
 
-    static void commit(FileStoreTable table, String indexType, DataStream<Committable> written) {
+    private static void commit(
+            FileStoreTable table, String indexType, DataStream<Committable> written) {
         OneInputStreamOperatorFactory<Committable, Committable> committerOperator =
                 new CommitterOperatorFactory<>(
                         false,

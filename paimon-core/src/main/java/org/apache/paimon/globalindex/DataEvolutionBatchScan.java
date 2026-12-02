@@ -542,8 +542,8 @@ public class DataEvolutionBatchScan implements DataTableScan {
         // Store the effective mode so restored splits keep the original scan semantics.
         Map<String, String> indexOptions = new HashMap<>(table.options());
         indexOptions.put(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), searchMode.toString());
-        if (indexQuery.hasNumericRTree()) {
-            return planNumericRTree(
+        if (indexQuery.hasRTree()) {
+            return planSpatialIndex(
                     (SnapshotReader.Plan) dataPlan,
                     snapshot,
                     indexQuery,
@@ -571,7 +571,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
         return () -> indexQuerySplits;
     }
 
-    private Plan planNumericRTree(
+    private Plan planSpatialIndex(
             SnapshotReader.Plan dataPlan,
             Snapshot snapshot,
             GlobalIndexQuery query,
@@ -592,7 +592,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
             // the selected files together so a matching file is not opened by every split.
             matched = query.evaluateCandidates(table.fileIO(), options, ranges);
         } catch (IOException e) {
-            throw new UncheckedIOException("Failed to evaluate numeric R-tree", e);
+            throw new UncheckedIOException("Failed to evaluate R-tree", e);
         }
         if (!matched.isPresent()) {
             return dataPlan;

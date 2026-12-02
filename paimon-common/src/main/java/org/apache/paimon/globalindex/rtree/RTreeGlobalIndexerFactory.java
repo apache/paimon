@@ -18,6 +18,7 @@
 
 package org.apache.paimon.globalindex.rtree;
 
+import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.GlobalIndexerFactory;
@@ -31,10 +32,9 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.types.DataField;
 
 import java.util.List;
-import java.util.Optional;
 import java.util.stream.Collectors;
 
-/** Factory for packed R-trees on a GEOMETRY column or a pair of numeric columns. */
+/** Factory for the R-tree global index on one GEOMETRY column. */
 public class RTreeGlobalIndexerFactory implements GlobalIndexerFactory {
 
     public static final String IDENTIFIER = "rtree";
@@ -59,23 +59,39 @@ public class RTreeGlobalIndexerFactory implements GlobalIndexerFactory {
 
     @Override
     public GlobalIndexer create(List<DataField> indexFields, Options options) {
-        return new RTreeGlobalIndexer(indexFields, options);
+        if (indexFields.size() != 1) {
+            throw new UnsupportedOperationException("R-tree requires one GEOMETRY column.");
+        }
+        return new RTreeGlobalIndexer(indexFields.get(0), options);
     }
 
     @Override
     public List<GlobalIndexIOMeta> selectFiles(
             List<DataField> indexFields, Predicate predicate, List<GlobalIndexIOMeta> files) {
-        Optional<RTreeNumericPredicate> plan = RTreeNumericPredicate.plan(indexFields, predicate);
-        if (!plan.isPresent()) {
+        if (!canEvaluate(predicate)) {
             return files;
         }
-        return files.stream()
-                .filter(
-                        file ->
-                                plan.get()
-                                        .mayMatch(
-                                                RTreeIndexFile.Metadata.read(file, Long.MAX_VALUE)
-                                                        .bounds))
-                .collect(Collectors.toList());
+        LeafPredicate leaf = (LeafPredicate) predicate;
+        java.util.function.Predicate<RTreeIndexFile.Metadata> mayMatch;
+        if (leaf.function() instanceof BBoxIntersects) {
+            List<Object> bounds = leaf.literals();
+            BoundingBox query =
+                    BoundingBox.of(
+                            (double) bounds.get(0), (double) bounds.get(1),
+                            (double) bounds.get(2), (double) bounds.get(3));
+            mayMatch = meta -> query.intersects(meta.bounds);
+        } else if (leaf.function() instanceof IsNull) {
+            mayMatch = meta -> meta.nulls > 0;
+        } else {
+            mayMatch = meta -> meta.nonNulls > 0;
+        }
+        List<GlobalIndexIOMeta> selected =
+                files.stream()
+                        .filter(
+                                file ->
+                                        mayMatch.test(
+                                                RTreeIndexFile.Metadata.read(file, Long.MAX_VALUE)))
+                        .collect(Collectors.toList());
+        return selected.size() == files.size() ? files : selected;
     }
 }

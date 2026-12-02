@@ -22,6 +22,7 @@ import org.apache.paimon.flink.globalindex.GenericIndexTopoBuilder;
 import org.apache.paimon.flink.globalindex.RTreeIndexTopoBuilder;
 import org.apache.paimon.flink.globalindex.SortedIndexTopoBuilder;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
+import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
@@ -135,11 +136,11 @@ public class CreateGlobalIndexProcedure extends ProcedureBase {
                             + " global index created successfully for table: "
                             + table.name()
                 };
-            } else if ("rtree".equals(indexType) && indexFields.size() == 2) {
+            } else if (RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType)) {
                 RTreeIndexTopoBuilder.buildIndexAndExecute(
                         procedureContext.getExecutionEnvironment(),
                         table,
-                        indexFields,
+                        indexFields.get(0),
                         partitionPredicate,
                         userOptions);
             } else {

@@ -89,7 +89,9 @@ public class DataEvolutionGlobalIndexCoverage {
                     || !schema.isCompatible(indexFile)) {
                 continue;
             }
-            addCoverage(meta.indexFieldId(), meta.rowRange());
+            for (Range range : meta.coveredRowRanges()) {
+                addCoverage(meta.indexFieldId(), range);
+            }
         }
     }
 

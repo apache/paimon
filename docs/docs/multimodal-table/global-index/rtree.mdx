@@ -28,11 +28,9 @@ The Java R-tree implementation indexes one `GEOMETRY` column in a
 `data-evolution.enabled=true`, `row-tracking.enabled=true`, no primary key,
 and `bucket=-1`. Geometry values use 2D OGC WKB; data files use Parquet.
 
-Each source row contributes its XY bounding box and relative row ID. The writer
-computes the file's overall bounding box, sorts envelopes by a 16-bit-per-axis
-Hilbert key, then streams the sorted records into an immutable tree. Large builds
-spill temporary records and sorted runs to local disk, with a bounded fan-in for
-merging runs. Each output file has one root.
+Each source row contributes its XY bounding box and relative row ID. Index files
+contain packed trees built from Hilbert-ordered envelopes. Large files spill build
+records to local disk. Each output file has one root.
 Readers prune non-intersecting subtrees and load checksummed pages on demand.
 A byte-bounded page cache is shared by all readers created by the same indexer.
 Reads merge adjacent pages; streams supporting positioned reads also fetch
@@ -41,8 +39,27 @@ independently of the cache.
 
 ## Build and Query
 
+In Flink, the global-index procedure builds a GEOMETRY index on an existing
+Paimon table.
+
+```sql
+CALL sys.create_global_index(
+  `table` => 'default.places',
+  index_column => 'geom',
+  index_type => 'rtree'
+);
+```
+
+Flink computes a Hilbert key from each envelope center, range-shuffles and
+sorts the keys within each table partition, then rolls the sorted stream into
+files. Subsequent builds rescan and replace the indexes of affected partitions.
+Queries can prune files using their XY bounds in the index metadata before
+opening them. Geometry data can be queried through Paimon's Java API or the
+[Spatial predicates in Spark SQL](#spark-sql) described below.
+
+
 Use implementation identifier `rtree` with the existing global-index build
-machinery. At the Java SPI level:
+machinery. Direct Java builds sort envelopes separately for each file.
 
 ```java
 GlobalIndexer indexer = GlobalIndexer.create(
@@ -134,32 +151,6 @@ Deletion vectors are applied when reading the indexed rows.
 
 ## Supported Input
 
-### Numeric column pairs in Flink
-
-On a Data Evolution append table, Flink can also build a composite R-tree on
-two numeric columns. For example:
-
-```sql
-CALL sys.create_global_index(
-  `table` => 'default.measurements',
-  index_column => 'a,b',
-  index_type => 'rtree'
-);
-
-SELECT * FROM measurements WHERE a > 10 AND b < 20;
-```
-
-A build covers a full table snapshot. The Flink topology computes one common
-Hilbert coordinate domain, range-shuffles and sorts within each table partition,
-then rolls the sorted stream into files. Each file stores its axis bounds in
-index metadata. Conjunctions with a range or equality on both axes can eliminate
-files from metadata before opening any of them. Rows with a NULL on either axis
-do not match these conjunctions. Coordinates must be finite. BIGINT and DECIMAL
-values are rounded conservatively for index lookup and refined by the original
-data predicate. `rtree-index.partition-row-count` controls the output file size.
-
-### Geometry columns
-
 This version supports 2D Point, LineString, Polygon, MultiPoint, MultiLineString,
 MultiPolygon, and GeometryCollection WKB, in either byte order. Collections may
 contain mixed byte orders. Empty points use two NaNs. Z/M variants, EWKB, malformed
@@ -184,9 +175,8 @@ Global settings use the `rtree-index.` prefix. Field overrides in
 | `rtree-index.read-file-concurrency` | `4` | Maximum physical index files traversed concurrently across all shards sharing an indexer, including null predicates. A value of 1 serializes file reads within that indexer. |
 | `rtree-index.read-cache-pages` | unset | Legacy shared cache budget in pages of the configured page size. Used only if explicitly set and `read-cache-size` is absent. |
 
-For a larger tree, set `global-index.row-count-per-shard` and
-`rtree-index.partition-row-count` to the same higher value. The first option
-controls the build tasks and the second controls file rolling within each task.
+For a larger tree, increase `rtree-index.partition-row-count`. Flink sorts a
+whole table partition before rolling index files.
 
 Readers sharing one indexer queue excess file traversals before submitting work to the
 global-index executor. The executor can further limit effective concurrency. Each active

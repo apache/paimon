@@ -40,8 +40,8 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
@@ -52,8 +52,8 @@ import static org.apache.paimon.globalindex.rtree.RTreeSpillSorter.closeAll;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkState;
 
-/** Sorts each file's envelopes with bounded memory before streaming its packed R-tree pages. */
-public class RTreeGlobalIndexWriter implements GlobalIndexSingleColumnWriter, Closeable {
+/** Writes the packed pages and row IDs of one R-tree index file. */
+public class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Closeable {
 
     private static final int BUILD_BUFFER_ROWS = 65536;
     private static final SmallHilbertCurve HILBERT_CURVE =
@@ -111,78 +111,67 @@ public class RTreeGlobalIndexWriter implements GlobalIndexSingleColumnWriter, Cl
 
     private final GlobalIndexFileWriter files;
     private final int pageSize;
-    private final int partitionRows;
     private final int bufferRows;
     private final boolean presorted;
     private final @Nullable SpillBudget spillBudget;
-    private final List<ResultEntry> results = new ArrayList<>();
-    private Partition partition;
+    private final BufferedRows rows;
     private boolean finished;
 
-    RTreeGlobalIndexWriter(GlobalIndexFileWriter files, int pageSize, int partitionRows) {
-        this(files, pageSize, partitionRows, BUILD_BUFFER_ROWS);
+    RTreeIndexWriter(GlobalIndexFileWriter files, int pageSize) {
+        this(files, pageSize, BUILD_BUFFER_ROWS);
     }
 
-    RTreeGlobalIndexWriter(
-            GlobalIndexFileWriter files, int pageSize, int partitionRows, int bufferRows) {
-        this(files, pageSize, partitionRows, bufferRows, false, null);
+    RTreeIndexWriter(GlobalIndexFileWriter files, int pageSize, int bufferRows) {
+        this(files, pageSize, bufferRows, false, null);
     }
 
-    static RTreeGlobalIndexWriter presorted(
+    static RTreeIndexWriter presorted(
             GlobalIndexFileWriter files,
             int pageSize,
-            int partitionRows,
             @Nullable Path spillDirectory,
             long spillLimit) {
-        return new RTreeGlobalIndexWriter(
+        return new RTreeIndexWriter(
                 files,
                 pageSize,
-                partitionRows,
                 BUILD_BUFFER_ROWS,
                 true,
                 new SpillBudget(spillDirectory, spillLimit));
     }
 
-    private RTreeGlobalIndexWriter(
+    private RTreeIndexWriter(
             GlobalIndexFileWriter files,
             int pageSize,
-            int partitionRows,
             int bufferRows,
             boolean presorted,
             @Nullable SpillBudget spillBudget) {
         checkArgument(bufferRows > 0, "R-tree build buffer must hold at least one row.");
         this.files = files;
         this.pageSize = pageSize;
-        this.partitionRows = partitionRows;
         this.bufferRows = bufferRows;
         this.presorted = presorted;
         this.spillBudget = spillBudget;
-        this.partition = new Partition();
+        this.rows = new BufferedRows();
     }
 
     @Override
     public void write(@Nullable Object key, long relativeRowId) {
-        checkState(!presorted, "Use writeSortedBounds for a presorted R-tree.");
         checkState(!finished, "R-tree writer is already finished or closed.");
-        append(key == null ? null : BoundingBox.fromWkb((byte[]) key), relativeRowId);
-    }
-
-    /** Writes the next envelope from the spatially ordered stream of unique source rows. */
-    public void writeSortedBounds(@Nullable BoundingBox bounds, long relativeRowId) {
-        checkState(presorted, "This R-tree writer does not accept presorted envelopes.");
+        BoundingBox bounds =
+                key == null
+                        ? null
+                        : presorted ? (BoundingBox) key : BoundingBox.fromWkb((byte[]) key);
         append(bounds, relativeRowId);
     }
 
     private void append(@Nullable BoundingBox box, long relativeRowId) {
-        checkState(!finished, "R-tree writer is already finished or closed.");
         checkArgument(
                 relativeRowId >= 0 && relativeRowId < Long.MAX_VALUE,
                 "R-tree relative row ID must be non-negative and less than Long.MAX_VALUE.");
-        if (partition.rowCount() == partitionRows) {
-            flush();
-        }
+        checkState(
+                rows.rowCount() < RTreeIndexFile.MAX_ROWS_PER_FILE,
+                "R-tree file exceeds the maximum source row count.");
         try {
-            partition.add(box, relativeRowId);
+            rows.add(box, relativeRowId);
         } catch (IOException e) {
             try {
                 close();
@@ -197,19 +186,14 @@ public class RTreeGlobalIndexWriter implements GlobalIndexSingleColumnWriter, Cl
     public List<ResultEntry> finish() {
         checkState(!finished, "R-tree writer is already finished or closed.");
         finished = true;
-        flush();
-        return results;
-    }
-
-    private void flush() {
-        if (partition.rowCount() == 0) {
-            return;
+        if (rows.rowCount() == 0) {
+            return Collections.emptyList();
         }
-        try (Partition current = partition) {
+        try (BufferedRows current = rows) {
             RTreeIndexFile.Metadata meta = current.metadata();
             if (presorted) {
                 try (Cursor<Entry> input = current.entries.open()) {
-                    writeFile(current, meta, input);
+                    return Collections.singletonList(writeFile(current, meta, input));
                 }
             } else {
                 current.verifyUniqueIds();
@@ -217,21 +201,21 @@ public class RTreeGlobalIndexWriter implements GlobalIndexSingleColumnWriter, Cl
                         new RTreeSpillSorter<>(bufferRows, SORTED_CODEC, HILBERT_ORDER)) {
                     prepareSort(current, sorter);
                     try (Cursor<SortedEntry> sorted = sorter.open()) {
-                        writeFile(current, meta, () -> Objects.requireNonNull(sorted.next()).entry);
+                        return Collections.singletonList(
+                                writeFile(
+                                        current,
+                                        meta,
+                                        () -> Objects.requireNonNull(sorted.next()).entry));
                     }
                 }
             }
         } catch (IOException e) {
-            finished = true;
             throw new UncheckedIOException("Failed to write R-tree index.", e);
-        } catch (RuntimeException e) {
-            finished = true;
-            throw e;
         }
-        partition = new Partition();
     }
 
-    private void writeFile(Partition current, RTreeIndexFile.Metadata meta, Cursor<Entry> sorted)
+    private ResultEntry writeFile(
+            BufferedRows current, RTreeIndexFile.Metadata meta, Cursor<Entry> sorted)
             throws IOException {
         String filePath = files.newFilePath("rtree");
         try (PositionOutputStream output = files.newOutputStream(filePath)) {
@@ -242,10 +226,10 @@ public class RTreeGlobalIndexWriter implements GlobalIndexSingleColumnWriter, Cl
             writeRowBlock(output, current.nulls);
             writeRowBlock(output, current.nonNulls);
         }
-        results.add(new ResultEntry(filePath, meta.rowCount(), meta.bytes));
+        return new ResultEntry(filePath, meta.rowCount(), meta.bytes);
     }
 
-    private void prepareSort(Partition data, RTreeSpillSorter<SortedEntry> sorter)
+    private void prepareSort(BufferedRows data, RTreeSpillSorter<SortedEntry> sorter)
             throws IOException {
         if (data.entries.size() == 0) {
             return;
@@ -265,8 +249,7 @@ public class RTreeGlobalIndexWriter implements GlobalIndexSingleColumnWriter, Cl
         data.entries.close();
     }
 
-    /** Calculates a Hilbert key in a coordinate domain shared by an entire build. */
-    public static long hilbertKey(double x, double y, BoundingBox bounds) {
+    private static long hilbertKey(double x, double y, BoundingBox bounds) {
         return HILBERT_CURVE.index(
                 normalize(x, bounds.minX(), bounds.maxX()),
                 normalize(y, bounds.minY(), bounds.maxY()));
@@ -358,13 +341,13 @@ public class RTreeGlobalIndexWriter implements GlobalIndexSingleColumnWriter, Cl
     public void close() {
         finished = true;
         try {
-            partition.close();
+            rows.close();
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to clean up R-tree build records.", e);
         }
     }
 
-    private final class Partition implements Closeable {
+    private final class BufferedRows implements Closeable {
         private final RTreeSpillBuffer<Entry> entries = newEntryBuffer();
         private final RTreeSpillBuffer<Long> nulls =
                 new RTreeSpillBuffer<>(bufferRows, ROW_CODEC, spillBudget, Long.BYTES);

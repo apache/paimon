@@ -20,7 +20,7 @@ package org.apache.paimon.globalindex.rtree;
 
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
-import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexReader.FileSearch;
+import org.apache.paimon.globalindex.rtree.LazyFilteredRTreeReader.FileSearch;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.MapMaker;
 

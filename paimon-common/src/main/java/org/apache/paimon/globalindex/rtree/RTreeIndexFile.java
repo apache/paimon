@@ -38,7 +38,7 @@ final class RTreeIndexFile {
     static final int MAGIC = 0x50525431;
     static final int VERSION = 1;
     static final int HEADER_SIZE = 80;
-    static final int MAX_PARTITION_ROWS = 10_000_000;
+    static final int MAX_ROWS_PER_FILE = 10_000_000;
     static final int ROW_BLOCK_BUFFER_BYTES = 64 * 1024;
 
     private RTreeIndexFile() {}
@@ -174,7 +174,7 @@ final class RTreeIndexFile {
                     || pageSize > 4096
                     || nulls < 0
                     || nonNulls < 0
-                    || (long) nulls + nonNulls > MAX_PARTITION_ROWS
+                    || (long) nulls + nonNulls > MAX_ROWS_PER_FILE
                     || nulls + nonNulls == 0
                     || items < 0
                     || items > nonNulls

@@ -20,9 +20,12 @@ package org.apache.paimon.globalindex.rtree;
 
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
+import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexer;
+import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
+import org.apache.paimon.globalindex.sorted.SortedSingleColumnIndexWriter;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypeRoot;
@@ -30,52 +33,41 @@ import org.apache.paimon.utils.Range;
 
 import javax.annotation.Nullable;
 
+import java.io.Closeable;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Path;
-import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
+import java.util.stream.Collectors;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Immutable R-tree with bounded-memory builds and demand-loaded pages. */
 public class RTreeGlobalIndexer implements GlobalIndexer {
 
-    private final List<DataField> fields;
+    private final DataField field;
     private final int pageSize;
-    private final int partitionRows;
+    private final int rowsPerFile;
     private final RTreeIndexReadContext readContext;
     private final int readBatchBytes;
     private final int readFileConcurrency;
 
     public RTreeGlobalIndexer(DataField field, Options options) {
-        this(Collections.singletonList(field), options);
-    }
-
-    public RTreeGlobalIndexer(List<DataField> fields, Options options) {
-        if (fields.size() == 1) {
-            DataField field = fields.get(0);
-            checkArgument(
-                    field.type().is(DataTypeRoot.GEOMETRY),
-                    "R-tree index requires GEOMETRY, but field '%s' is %s.",
-                    field.name(),
-                    field.type());
-        } else {
-            checkArgument(
-                    fields.size() == 2
-                            && fields.stream()
-                                    .allMatch(
-                                            field -> RTreeNumericPredicate.supports(field.type())),
-                    "A composite R-tree requires two numeric columns.");
-        }
-        this.fields = fields;
+        checkArgument(
+                field.type().is(DataTypeRoot.GEOMETRY),
+                "R-tree index requires GEOMETRY, but field '%s' is %s.",
+                field.name(),
+                field.type());
+        this.field = field;
         pageSize = options.get(RTreeIndexOptions.PAGE_SIZE);
-        partitionRows = options.get(RTreeIndexOptions.PARTITION_ROW_COUNT);
+        rowsPerFile = options.get(RTreeIndexOptions.PARTITION_ROW_COUNT);
         int cachePages = options.get(RTreeIndexOptions.READ_CACHE_PAGES);
         checkArgument(pageSize >= 2 && pageSize <= 4096, "R-tree page size must be in [2, 4096].");
         checkArgument(
-                partitionRows >= 1 && partitionRows <= RTreeIndexFile.MAX_PARTITION_ROWS,
-                "R-tree partition row count must be in [1, %s].",
-                RTreeIndexFile.MAX_PARTITION_ROWS);
+                rowsPerFile >= 1 && rowsPerFile <= RTreeIndexFile.MAX_ROWS_PER_FILE,
+                "R-tree partition row count per file must be in [1, %s].",
+                RTreeIndexFile.MAX_ROWS_PER_FILE);
         checkArgument(cachePages >= 0, "R-tree cache page count must be non-negative.");
         long cacheBytes = options.get(RTreeIndexOptions.READ_CACHE_SIZE).getBytes();
         if (!options.contains(RTreeIndexOptions.READ_CACHE_SIZE)
@@ -94,16 +86,15 @@ public class RTreeGlobalIndexer implements GlobalIndexer {
     }
 
     @Override
-    public RTreeGlobalIndexWriter createWriter(GlobalIndexFileWriter fileWriter) {
-        checkArgument(
-                fields.size() == 1, "Build a numeric R-tree through the sorted Flink topology.");
-        return new RTreeGlobalIndexWriter(fileWriter, pageSize, partitionRows);
+    public GeometryWriter createWriter(GlobalIndexFileWriter fileWriter) {
+        return new GeometryWriter(
+                new SortedSingleColumnIndexWriter(
+                        rowsPerFile, () -> new RTreeIndexWriter(fileWriter, pageSize)));
     }
 
-    public RTreeGlobalIndexWriter createPresortedWriter(
+    public RTreeIndexWriter createPresortedWriter(
             GlobalIndexFileWriter fileWriter, @Nullable Path spillDirectory, long spillLimit) {
-        return RTreeGlobalIndexWriter.presorted(
-                fileWriter, pageSize, partitionRows, spillDirectory, spillLimit);
+        return RTreeIndexWriter.presorted(fileWriter, pageSize, spillDirectory, spillLimit);
     }
 
     @Override
@@ -118,8 +109,8 @@ public class RTreeGlobalIndexer implements GlobalIndexer {
                 !files.isEmpty() || totalRowCount == 0,
                 "R-tree index files are missing for %s source rows.",
                 totalRowCount);
-        return new RTreeGlobalIndexReader(
-                fields,
+        return new LazyFilteredRTreeReader(
+                field,
                 fileReader,
                 files,
                 totalRowCount,
@@ -128,5 +119,34 @@ public class RTreeGlobalIndexer implements GlobalIndexer {
                 readContext,
                 readBatchBytes,
                 readFileConcurrency);
+    }
+
+    /** Rotates the geometry writer for builders that supply one unsorted row range. */
+    public static final class GeometryWriter implements GlobalIndexSingleColumnWriter, Closeable {
+
+        private final SortedSingleColumnIndexWriter writer;
+
+        private GeometryWriter(SortedSingleColumnIndexWriter writer) {
+            this.writer = writer;
+        }
+
+        @Override
+        public void write(@Nullable Object key, long relativeRowId) {
+            try {
+                writer.write(key, relativeRowId);
+            } catch (IOException e) {
+                throw new UncheckedIOException("Failed to write R-tree geometry.", e);
+            }
+        }
+
+        @Override
+        public List<ResultEntry> finish() {
+            return writer.finish().stream().flatMap(List::stream).collect(Collectors.toList());
+        }
+
+        @Override
+        public void close() throws IOException {
+            writer.close();
+        }
     }
 }
