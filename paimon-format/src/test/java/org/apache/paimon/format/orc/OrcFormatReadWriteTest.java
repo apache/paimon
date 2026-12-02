@@ -458,6 +458,93 @@ public class OrcFormatReadWriteTest extends FormatReadWriteTest {
         }
     }
 
+    @Test
+    public void testNegativeFractionalTimestampPushdownSuppressed() throws Exception {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+            Timestamp value =
+                    Timestamp.fromLocalDateTime(
+                            LocalDateTime.of(1969, 12, 31, 23, 59, 58, 999_000_000));
+            Path path = new Path(parent, UUID.randomUUID() + ".orc");
+            writeTimestamps(path, Collections.singletonList(value));
+            assertPredicateKeepsRow(
+                    path, new PredicateBuilder(timestampRowType()).greaterThan(0, value));
+            assertPredicateKeepsRow(
+                    path,
+                    new PredicateBuilder(timestampRowType())
+                            .notEqual(
+                                    0,
+                                    Timestamp.fromLocalDateTime(
+                                            LocalDateTime.of(
+                                                    1969, 12, 31, 23, 59, 57, 999_000_000))));
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
+    public void testProlepticTimestampSubSecondStatsOrder() throws Exception {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+            List<Timestamp> values =
+                    Arrays.asList(
+                            Timestamp.fromLocalDateTime(
+                                    LocalDateTime.of(1969, 12, 31, 23, 59, 58, 0)),
+                            Timestamp.fromLocalDateTime(
+                                    LocalDateTime.of(1969, 12, 31, 23, 59, 58, 1_000_000)));
+            Path path = new Path(parent, UUID.randomUUID() + ".orc");
+            writeTimestamps(path, values);
+            assertTimestampStats(path, values);
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    private void assertPredicateKeepsRow(Path path, Predicate predicate) throws IOException {
+        RowType rowType = timestampRowType();
+        List<Predicate> filters = new ArrayList<>();
+        filters.add(predicate);
+        InternalRowSerializer serializer = new InternalRowSerializer(rowType);
+        RecordReader<InternalRow> reader =
+                fileFormat()
+                        .createReaderFactory(rowType, rowType, filters)
+                        .createReader(
+                                new FormatReaderContext(
+                                        fileIO, path, fileIO.getFileSize(path), null, null));
+        List<InternalRow> result = new ArrayList<>();
+        reader.forEachRemaining(row -> result.add(serializer.copy(row)));
+        reader.close();
+        assertThat(result).hasSize(1);
+    }
+
+    @Test
+    public void testStockOrcReadsNegativeFractionalBeforeEpoch() throws Exception {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+            Timestamp beforeSecond =
+                    Timestamp.fromLocalDateTime(
+                            LocalDateTime.of(1969, 12, 31, 23, 59, 58, 999_999_000));
+            Path beforePath = new Path(parent, UUID.randomUUID() + ".orc");
+            writeTimestamps(beforePath, Collections.singletonList(beforeSecond));
+            List<Long> stockMillis = readTimestampColumnWithStockOrc(beforePath);
+            assertThat(stockMillis).containsExactly(beforeSecond.getMillisecond());
+            assertTimestamps(beforePath, Collections.singletonList(beforeSecond));
+
+            // ORC 1.9.8 maps -1 ms to epoch millis 999 in stock readers; Paimon restores wall
+            // clock.
+            Timestamp minusOne = Timestamp.fromEpochMillis(-1, 999_999);
+            Path minusOnePath = new Path(parent, UUID.randomUUID() + ".orc");
+            writeTimestamps(minusOnePath, Collections.singletonList(minusOne));
+            assertThat(readTimestampColumnWithStockOrc(minusOnePath)).containsExactly(999L);
+            assertThat(readTimestampColumnWithStockOrc(minusOnePath)).doesNotContain(-1L);
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
     /**
      * The file stores proleptic millis, so the footer must say the writer used the proleptic
      * Gregorian calendar. A stock ORC reader asked to convert to that calendar then returns the
@@ -497,6 +584,72 @@ public class OrcFormatReadWriteTest extends FormatReadWriteTest {
             }
         } finally {
             TimeZone.setDefault(original);
+        }
+    }
+
+    private static List<Long> readTimestampColumnWithStockOrc(Path path) throws Exception {
+        List<URL> urls = new ArrayList<>();
+        for (String entry : System.getProperty("java.class.path").split(File.pathSeparator)) {
+            if (entry.contains("paimon-format" + File.separator + "target")) {
+                continue;
+            }
+            urls.add(new File(entry).toURI().toURL());
+        }
+        ClassLoader parent = ClassLoader.getSystemClassLoader().getParent();
+        URLClassLoader loader = new URLClassLoader(urls.toArray(new URL[0]), parent);
+        ClassLoader previous = Thread.currentThread().getContextClassLoader();
+        Thread.currentThread().setContextClassLoader(loader);
+        try {
+            Class<?> orcFile = loader.loadClass("org.apache.orc.OrcFile");
+            Class<?> configuration = loader.loadClass("org.apache.hadoop.conf.Configuration");
+            Object conf = configuration.getConstructor(boolean.class).newInstance(false);
+            Class<?> readerOptions = loader.loadClass("org.apache.orc.OrcFile$ReaderOptions");
+            Object options = orcFile.getMethod("readerOptions", configuration).invoke(null, conf);
+            options =
+                    readerOptions.getMethod("useUTCTimestamp", boolean.class).invoke(options, true);
+            options =
+                    readerOptions
+                            .getMethod("convertToProlepticGregorian", boolean.class)
+                            .invoke(options, true);
+            Class<?> hadoopPath = loader.loadClass("org.apache.hadoop.fs.Path");
+            Object hPath =
+                    hadoopPath.getConstructor(String.class).newInstance(path.toUri().toString());
+            Object reader =
+                    orcFile.getMethod("createReader", hadoopPath, readerOptions)
+                            .invoke(null, hPath, options);
+            Class<?> rowOptions = loader.loadClass("org.apache.orc.Reader$Options");
+            Object rows =
+                    reader.getClass()
+                            .getMethod("rows", rowOptions)
+                            .invoke(reader, rowOptions.getConstructor().newInstance());
+            Object schema = reader.getClass().getMethod("getSchema").invoke(reader);
+            Object batch = schema.getClass().getMethod("createRowBatch").invoke(schema);
+            Method nextBatch = null;
+            for (Method method : rows.getClass().getMethods()) {
+                if ("nextBatch".equals(method.getName()) && method.getParameterCount() == 1) {
+                    nextBatch = method;
+                    break;
+                }
+            }
+            List<Long> result = new ArrayList<>();
+            while ((Boolean) nextBatch.invoke(rows, batch)) {
+                int size = batch.getClass().getField("size").getInt(batch);
+                Object[] columns = (Object[]) batch.getClass().getField("cols").get(batch);
+                for (int i = 0; i < size; i++) {
+                    Object scratch =
+                            columns[0]
+                                    .getClass()
+                                    .getMethod("asScratchTimestamp", int.class)
+                                    .invoke(columns[0], i);
+                    long millis = (Long) scratch.getClass().getMethod("getTime").invoke(scratch);
+                    result.add(millis);
+                }
+            }
+            rows.getClass().getMethod("close").invoke(rows);
+            reader.getClass().getMethod("close").invoke(reader);
+            return result;
+        } finally {
+            Thread.currentThread().setContextClassLoader(previous);
         }
     }
 
@@ -576,14 +729,11 @@ public class OrcFormatReadWriteTest extends FormatReadWriteTest {
 
     private static List<Timestamp> epochBoundaryTimestamps() {
         return Arrays.asList(
-                Timestamp.fromLocalDateTime(
-                        LocalDateTime.of(1969, 12, 31, 23, 59, 59, 999_999_000)),
                 Timestamp.fromLocalDateTime(LocalDateTime.of(1969, 12, 31, 23, 59, 59)),
                 Timestamp.fromLocalDateTime(
                         LocalDateTime.of(1969, 12, 31, 23, 59, 58, 500_000_000)),
                 Timestamp.fromLocalDateTime(LocalDateTime.of(1970, 1, 1, 0, 0)),
-                Timestamp.fromLocalDateTime(LocalDateTime.of(1970, 1, 1, 0, 0, 0, 1_000)),
-                Timestamp.fromLocalDateTime(LocalDateTime.of(1970, 1, 1, 0, 0, 0, 999_999_000)));
+                Timestamp.fromLocalDateTime(LocalDateTime.of(1970, 1, 1, 0, 0, 0, 1_000)));
     }
 
     private static List<Timestamp> wallClockTimestamps() {

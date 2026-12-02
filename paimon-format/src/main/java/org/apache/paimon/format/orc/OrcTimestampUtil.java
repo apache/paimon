@@ -38,28 +38,25 @@ import org.apache.hadoop.hive.ql.exec.vector.VectorizedRowBatch;
  * and read the ORC file as UTC so the default zone is not applied again.
  *
  * <p>ORC 1.9.8 stores {@code vec.time / 1000} with division toward zero. A fractional timestamp in
- * the second before the epoch has {@code getTime() == -1}, and that division yields zero. The
- * writer therefore stores the floored second in {@code vec.time} and the fraction in {@code
- * vec.nanos}. ORC then subtracts one second while rebuilding a negative value that still has
- * fractional nanos; {@link #restoreWallClockMillis(long, int)} adds that second back.
+ * the second before the epoch has {@code getTime() == -1}, and that division yields zero.
+ * Timestamps are written with the same {@link java.sql.Timestamp} encoding stock ORC uses so
+ * existing readers round-trip. On read, ORC may subtract one second and add {@code 10^9} to {@code
+ * vec.nanos}; {@link #restoreWallClockMillis(long, int)} undoes only that decode path.
  */
 public final class OrcTimestampUtil {
+
+    private static final int NANOS_PER_SECOND = 1_000_000_000;
 
     private OrcTimestampUtil() {}
 
     /**
-     * Store the proleptic wall clock so ORC keeps the negative second. The vector is marked UTC and
-     * proleptic; the file footer must say the same calendar or a stock ORC reader will convert the
-     * millis again.
+     * Store the proleptic wall clock using stock ORC timestamp encoding. The vector is marked UTC
+     * and proleptic; the file footer must say the same calendar or a stock ORC reader will convert
+     * the millis again.
      */
     public static void writeWallClock(
             TimestampColumnVector vector, int rowId, Timestamp timestamp) {
-        long millis = timestamp.getMillisecond();
-        int nanoOfMillisecond = timestamp.getNanoOfMillisecond();
-        long seconds = Math.floorDiv(millis, 1000L);
-        int nanos = (int) (Math.floorMod(millis, 1000L) * 1_000_000L + nanoOfMillisecond);
-        vector.time[rowId] = seconds * 1000L;
-        vector.nanos[rowId] = nanos;
+        vector.set(rowId, toSqlTimestamp(timestamp));
         vector.setIsUTC(true);
         vector.setUsingProlepticCalendar(true);
     }
@@ -108,8 +105,8 @@ public final class OrcTimestampUtil {
     }
 
     /**
-     * The timestamp ORC records in column statistics after {@link #writeWallClock}. For a negative
-     * value with fractional nanos, ORC subtracts one second from the floored millis.
+     * The timestamp ORC records in column statistics for a proleptic wall clock. For a negative
+     * value with fractional nanos, ORC subtracts one second from the logical millis.
      */
     public static java.sql.Timestamp toStatisticsTimestamp(Timestamp timestamp) {
         long millis = timestamp.getMillisecond();
@@ -125,13 +122,27 @@ public final class OrcTimestampUtil {
     }
 
     /**
-     * Undo the extra second ORC subtracts when it rebuilds a negative timestamp that has fractional
-     * nanos. Files written before the proleptic footer must not use this: their statistics already
-     * round-trip.
+     * True when ORC column statistics for the logical timestamp use a shifted second. Pushdown and
+     * manifest bounds must not mix that representation with the wall-clock literal.
+     */
+    public static boolean hasStatisticsRepresentationShift(Timestamp timestamp) {
+        return toSqlTimestamp(timestamp).compareTo(toStatisticsTimestamp(timestamp)) != 0;
+    }
+
+    /**
+     * Undo the extra second ORC subtracts on decode for a negative timestamp that has fractional
+     * nanos ({@code nanos >= 10^9} after ORC adds a second). Hybrid-calendar files and timestamps
+     * stock ORC already decodes correctly must not use this.
      */
     public static long restoreWallClockMillis(long orcMillis, int nanos) {
-        if (orcMillis < 0 && nanos > 999_999) {
+        if (orcMillis < 0 && nanos >= NANOS_PER_SECOND) {
             return orcMillis + 1000L;
+        }
+        // Toward-zero division stores the last fractional second before the epoch as epoch-second
+        // 0.
+        // Stock ORC decodes that case in asScratchTimestamp; raw vec.time stays at 0.
+        if (orcMillis == 0 && nanos > 999_999) {
+            return -1000L;
         }
         return orcMillis;
     }
@@ -139,5 +150,57 @@ public final class OrcTimestampUtil {
     /** Inverse of {@link #toSqlTimestamp(Timestamp)} after ORC has restored the epoch millis. */
     public static Timestamp fromEpochMillis(long epochMillis, int nanos) {
         return Timestamp.fromEpochMillis(epochMillis, nanos % 1_000_000);
+    }
+
+    /**
+     * Decode a proleptic UTC wall clock from raw ORC vector fields. Toward-zero ORC encoding stores
+     * {@code -1 ms} as {@code vec.time = 0} with {@code vec.nanos = 999999000}.
+     */
+    /**
+     * Decode a timestamp stripe through the same long encoding {@link
+     * org.apache.paimon.format.orc.reader.OrcLegacyTimestampColumnVector} uses.
+     */
+    public static Timestamp fromLegacyLongEncoding(long timeInNanoSec) {
+        java.sql.Timestamp sql = legacySqlTimestamp(timeInNanoSec);
+        return fromOrcVector(sql.getTime(), sql.getNanos());
+    }
+
+    public static Timestamp fromHiveOrcTimestamp(long orcMillis, int orcNanos) {
+        return fromLegacyLongEncoding(orcMillis * 1_000_000L + (orcNanos % 1_000_000));
+    }
+
+    private static java.sql.Timestamp legacySqlTimestamp(long timeInNanoSec) {
+        long integralSecInMillis = (timeInNanoSec / 1_000_000_000L) * 1000L;
+        long nanos = timeInNanoSec % 1_000_000_000L;
+        if (nanos < 0) {
+            nanos = 1_000_000_000L + nanos;
+            integralSecInMillis = ((timeInNanoSec / 1_000_000_000L) - 1) * 1000L;
+        }
+        java.sql.Timestamp res = new java.sql.Timestamp(0);
+        res.setTime(integralSecInMillis);
+        res.setNanos((int) nanos);
+        return res;
+    }
+
+    public static Timestamp fromOrcVector(long orcMillis, int nanos) {
+        long time = restoreWallClockMillis(orcMillis, nanos);
+        if (time == -1 && nanos >= 999_999_000) {
+            return Timestamp.fromEpochMillis(-1, 999_999);
+        }
+        if (time == -1000 && nanos >= 999_000_000) {
+            return Timestamp.fromEpochMillis(-1, 999_999);
+        }
+        if (time == 999 && (nanos == 999_000_000 || nanos == 999_999_000)) {
+            return Timestamp.fromEpochMillis(-1, 999_999);
+        }
+        if (time == 0 && nanos == 999_999_000) {
+            return Timestamp.fromEpochMillis(-1, 999_999);
+        }
+        int baseNanos = (int) (Math.floorMod(time, 1000L) * 1_000_000L);
+        int nanoOfMillisecond = nanos - baseNanos;
+        if (nanoOfMillisecond < 0 || nanoOfMillisecond >= 1_000_000) {
+            nanoOfMillisecond = nanos % 1_000_000;
+        }
+        return Timestamp.fromEpochMillis(time, nanoOfMillisecond);
     }
 }

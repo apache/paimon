@@ -152,9 +152,6 @@ public class OrcPredicateFunctionVisitor
 
     @Override
     public Optional<OrcFilters.Predicate> visitNotEqual(FieldRef fieldRef, Object literal) {
-        if (isTimestampWithoutZone(fieldRef, literal)) {
-            return timestampEquality(fieldRef, (Timestamp) literal, true);
-        }
         return convertBinary(
                 fieldRef,
                 literal,
@@ -170,9 +167,6 @@ public class OrcPredicateFunctionVisitor
 
     @Override
     public Optional<OrcFilters.Predicate> visitEqual(FieldRef fieldRef, Object literal) {
-        if (isTimestampWithoutZone(fieldRef, literal)) {
-            return timestampEquality(fieldRef, (Timestamp) literal, false);
-        }
         return convertBinary(fieldRef, literal, OrcFilters.Equals::new);
     }
 
@@ -206,13 +200,14 @@ public class OrcPredicateFunctionVisitor
             }
         }
 
+        for (int i = 0; i < literals.size(); i++) {
+            if (unsafeTimestampWithoutZonePushdown(fieldRef, literals.get(i))) {
+                return Optional.empty();
+            }
+        }
+
         List<Object> orcLiterals = new ArrayList<>();
         for (int i = 0; i < literals.size(); i++) {
-            if (fieldRef.type().getTypeRoot() == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
-                    && literals.get(i) instanceof Timestamp) {
-                orcLiterals.addAll(timestampLiterals((Timestamp) literals.get(i)));
-                continue;
-            }
             Object orcLiteral = toOrcObject(fieldRef.type(), colType, literals.get(i));
             if (orcLiteral == null && literals.get(i) != null) {
                 // If conversion fails for non-null value, skip this predicate
@@ -259,55 +254,19 @@ public class OrcPredicateFunctionVisitor
         return c2.map(value -> new OrcFilters.Or(c1.get(), value));
     }
 
-    /**
-     * Equality has to match both the wall-clock literal and the value ORC stores in statistics. ORC
-     * subtracts one second for a negative fractional timestamp, so a single literal prunes a file
-     * that still contains the original value.
-     */
-    private static Optional<OrcFilters.Predicate> timestampEquality(
-            FieldRef fieldRef, Timestamp literal, boolean negate) {
-        List<java.sql.Timestamp> literals = timestampLiterals(literal);
-        OrcFilters.Predicate predicate;
-        if (literals.size() == 1) {
-            predicate =
-                    new OrcFilters.Equals(
-                            fieldRef.name(), PredicateLeaf.Type.TIMESTAMP, literals.get(0));
-        } else {
-            predicate =
-                    new OrcFilters.Or(
-                            new OrcFilters.Equals(
-                                    fieldRef.name(), PredicateLeaf.Type.TIMESTAMP, literals.get(0)),
-                            new OrcFilters.Equals(
-                                    fieldRef.name(),
-                                    PredicateLeaf.Type.TIMESTAMP,
-                                    literals.get(1)));
-        }
-        if (negate) {
-            predicate = new OrcFilters.Not(predicate);
-        }
-        return Optional.of(predicate);
-    }
-
-    private static boolean isTimestampWithoutZone(FieldRef fieldRef, Object literal) {
+    private static boolean unsafeTimestampWithoutZonePushdown(FieldRef fieldRef, Object literal) {
         return fieldRef.type().getTypeRoot() == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
-                && literal instanceof Timestamp;
-    }
-
-    private static List<java.sql.Timestamp> timestampLiterals(Timestamp timestamp) {
-        java.sql.Timestamp logical = OrcTimestampUtil.toSqlTimestamp(timestamp);
-        java.sql.Timestamp stored = OrcTimestampUtil.toStatisticsTimestamp(timestamp);
-        List<java.sql.Timestamp> literals = new ArrayList<>();
-        literals.add(logical);
-        if (logical.compareTo(stored) != 0) {
-            literals.add(stored);
-        }
-        return literals;
+                && literal instanceof Timestamp
+                && OrcTimestampUtil.hasStatisticsRepresentationShift((Timestamp) literal);
     }
 
     private Optional<OrcFilters.Predicate> convertBinary(
             FieldRef fieldRef,
             Object literal,
             TriFunction<String, PredicateLeaf.Type, Serializable, OrcFilters.Predicate> func) {
+        if (unsafeTimestampWithoutZonePushdown(fieldRef, literal)) {
+            return Optional.empty();
+        }
         PredicateLeaf.Type litType = toOrcType(fieldRef.type());
         if (litType == null || signedZeroPushdown(litType, literal)) {
             return Optional.empty();

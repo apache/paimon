@@ -127,6 +127,7 @@ public class OrcReaderFactory implements FormatReaderFactory {
                     readPlan.isIdentity() ? schema : convertToOrcSchema(physicalReadType);
             ReadBatchSizer readBatchSizer = context.readBatchSizer();
             int defaultBatchSize = Math.max(1, batchSize / poolSize);
+            final boolean prolepticWallClock = fileReader.writerUsedProlepticGregorian();
             Pool<OrcReaderBatch> poolOfBatches =
                     createPoolOfBatches(
                             context.filePath(),
@@ -134,7 +135,8 @@ public class OrcReaderFactory implements FormatReaderFactory {
                             context.fileIO(),
                             physicalReadSchema,
                             physicalReadType,
-                            readBatchSizer);
+                            readBatchSizer,
+                            prolepticWallClock);
             IntFunction<OrcReaderBatch> batchFactory =
                     size ->
                             createReaderBatch(
@@ -142,7 +144,8 @@ public class OrcReaderFactory implements FormatReaderFactory {
                                     createBatchWrapper(physicalReadSchema, size),
                                     poolOfBatches.recycler(),
                                     context.fileIO(),
-                                    physicalReadType);
+                                    physicalReadType,
+                                    prolepticWallClock);
 
             OrcRecordReader orcReader =
                     createRecordReader(
@@ -180,7 +183,7 @@ public class OrcReaderFactory implements FormatReaderFactory {
             VectorizedRowBatch orcBatch,
             Pool.Recycler<OrcReaderBatch> recycler,
             FileIO fileIO) {
-        return createReaderBatch(filePath, orcBatch, recycler, fileIO, tableType);
+        return createReaderBatch(filePath, orcBatch, recycler, fileIO, tableType, false);
     }
 
     private OrcReaderBatch createReaderBatch(
@@ -188,7 +191,8 @@ public class OrcReaderFactory implements FormatReaderFactory {
             VectorizedRowBatch orcBatch,
             Pool.Recycler<OrcReaderBatch> recycler,
             FileIO fileIO,
-            RowType readType) {
+            RowType readType,
+            boolean prolepticWallClock) {
         List<String> tableFieldNames = readType.getFieldNames();
         List<DataType> tableFieldTypes = readType.getFieldTypes();
 
@@ -205,7 +209,12 @@ public class OrcReaderFactory implements FormatReaderFactory {
                             legacyTimestampLtzType);
         }
         return new OrcReaderBatch(
-                filePath, orcBatch, new VectorizedColumnBatch(vectors), recycler, fileIO);
+                filePath,
+                orcBatch,
+                new VectorizedColumnBatch(vectors),
+                recycler,
+                fileIO,
+                prolepticWallClock);
     }
 
     // ------------------------------------------------------------------------
@@ -218,7 +227,7 @@ public class OrcReaderFactory implements FormatReaderFactory {
     // ------------------------------------------------------------------------
 
     private Pool<OrcReaderBatch> createPoolOfBatches(Path filePath, int numBatches, FileIO fileIO) {
-        return createPoolOfBatches(filePath, numBatches, fileIO, schema, tableType, null);
+        return createPoolOfBatches(filePath, numBatches, fileIO, schema, tableType, null, false);
     }
 
     private Pool<OrcReaderBatch> createPoolOfBatches(
@@ -227,7 +236,8 @@ public class OrcReaderFactory implements FormatReaderFactory {
             FileIO fileIO,
             TypeDescription readSchema,
             RowType readType,
-            @Nullable ReadBatchSizer readBatchSizer) {
+            @Nullable ReadBatchSizer readBatchSizer,
+            boolean prolepticWallClock) {
         final Pool<OrcReaderBatch> pool = new Pool<>(numBatches);
         int defaultBatchSize = Math.max(1, batchSize / numBatches);
         int allocatedBatchSize =
@@ -238,7 +248,13 @@ public class OrcReaderFactory implements FormatReaderFactory {
         for (int i = 0; i < numBatches; i++) {
             final VectorizedRowBatch orcBatch = createBatchWrapper(readSchema, allocatedBatchSize);
             final OrcReaderBatch batch =
-                    createReaderBatch(filePath, orcBatch, pool.recycler(), fileIO, readType);
+                    createReaderBatch(
+                            filePath,
+                            orcBatch,
+                            pool.recycler(),
+                            fileIO,
+                            readType,
+                            prolepticWallClock);
             pool.add(batch);
         }
 
@@ -251,6 +267,7 @@ public class OrcReaderFactory implements FormatReaderFactory {
 
         private final VectorizedRowBatch orcVectorizedRowBatch;
         private final Pool.Recycler<OrcReaderBatch> recycler;
+        private final boolean prolepticWallClock;
 
         private final VectorizedColumnBatch paimonColumnBatch;
         private final VectorizedRowIterator result;
@@ -260,9 +277,11 @@ public class OrcReaderFactory implements FormatReaderFactory {
                 final VectorizedRowBatch orcVectorizedRowBatch,
                 final VectorizedColumnBatch paimonColumnBatch,
                 final Pool.Recycler<OrcReaderBatch> recycler,
-                final FileIO fileIO) {
+                final FileIO fileIO,
+                final boolean prolepticWallClock) {
             this.orcVectorizedRowBatch = checkNotNull(orcVectorizedRowBatch);
             this.recycler = checkNotNull(recycler);
+            this.prolepticWallClock = prolepticWallClock;
             this.paimonColumnBatch = paimonColumnBatch;
             ColumnarRow row = new ColumnarRow(paimonColumnBatch);
             row.setFileIO(fileIO);
@@ -288,6 +307,9 @@ public class OrcReaderFactory implements FormatReaderFactory {
 
         private ColumnarRowIterator convertAndGetIterator(
                 VectorizedRowBatch orcBatch, long rowNumber) {
+            if (prolepticWallClock) {
+                OrcTimestampUtil.markProleptic(orcBatch);
+            }
             // no copying from the ORC column vectors to the Paimon columns vectors necessary,
             // because they point to the same data arrays internally design
             paimonColumnBatch.setNumRows(orcBatch.size);

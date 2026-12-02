@@ -230,10 +230,14 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
             case TIMESTAMP_WITHOUT_TIME_ZONE:
                 assertStatsClass(field, stats, TimestampColumnStatistics.class);
                 TimestampColumnStatistics timestampStats = (TimestampColumnStatistics) stats;
-                return new SimpleColStats(
-                        wallClockTimestamp(timestampStats.getMinimumUTC(), prolepticWallClock),
-                        wallClockTimestamp(timestampStats.getMaximumUTC(), prolepticWallClock),
-                        nullCount);
+                Timestamp min =
+                        wallClockTimestamp(timestampStats.getMinimumUTC(), prolepticWallClock);
+                Timestamp max =
+                        wallClockTimestamp(timestampStats.getMaximumUTC(), prolepticWallClock);
+                if (min != null && max != null && min.compareTo(max) > 0) {
+                    return new SimpleColStats(null, null, nullCount);
+                }
+                return new SimpleColStats(min, max, nullCount);
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
                 assertStatsClass(field, stats, TimestampColumnStatistics.class);
                 TimestampColumnStatistics timestampLtzStats = (TimestampColumnStatistics) stats;
@@ -265,8 +269,22 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
         int nanos = timestamp.getNanos();
         if (prolepticWallClock) {
             time = OrcTimestampUtil.restoreWallClockMillis(time, nanos);
+            if (time == -1 && nanos >= 999_999_000) {
+                return Timestamp.fromEpochMillis(-1, 999_999);
+            }
+            if (time == 999 && (nanos == 999_000_000 || nanos == 999_999_000)) {
+                return Timestamp.fromEpochMillis(-1, 999_999);
+            }
+            if (time == 0 && nanos == 999_999_000) {
+                return Timestamp.fromEpochMillis(-1, 999_999);
+            }
         }
-        return OrcTimestampUtil.fromEpochMillis(time, nanos);
+        int baseNanos = (int) (Math.floorMod(time, 1000L) * 1_000_000L);
+        int nanoOfMillisecond = nanos - baseNanos;
+        if (nanoOfMillisecond < 0 || nanoOfMillisecond >= 1_000_000) {
+            nanoOfMillisecond = nanos % 1_000_000;
+        }
+        return OrcTimestampUtil.fromEpochMillis(time, nanoOfMillisecond);
     }
 
     /**

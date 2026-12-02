@@ -20,6 +20,7 @@ package org.apache.paimon.format.orc.filter;
 
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Decimal;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
@@ -40,6 +41,7 @@ import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.SmallIntType;
 import org.apache.paimon.types.TimeType;
+import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.TinyIntType;
 import org.apache.paimon.types.VarBinaryType;
 import org.apache.paimon.types.VarCharType;
@@ -409,6 +411,23 @@ public class OrcFilterConverterTest {
                 Tuple4.of(new SmallIntType(), PredicateLeaf.Type.LONG, 10, true),
                 Tuple4.of(new BigIntType(), PredicateLeaf.Type.LONG, 10, true),
                 Tuple4.of(new IntType(), PredicateLeaf.Type.LONG, 10, true));
+    }
+
+    @Test
+    public void testNegativeFractionalTimestampPushdownSuppressed() {
+        PredicateBuilder builder =
+                new PredicateBuilder(
+                        new RowType(
+                                Collections.singletonList(
+                                        new DataField(0, "ts", new TimestampType(6)))));
+        Timestamp literal =
+                Timestamp.fromLocalDateTime(
+                        LocalDateTime.of(1969, 12, 31, 23, 59, 58, 999_000_000));
+        assertThat(builder.greaterThan(0, literal).visit(OrcPredicateFunctionVisitor.VISITOR))
+                .isEmpty();
+        assertThat(builder.equal(0, literal).visit(OrcPredicateFunctionVisitor.VISITOR)).isEmpty();
+        assertThat(builder.notEqual(0, literal).visit(OrcPredicateFunctionVisitor.VISITOR))
+                .isEmpty();
     }
 
     static class Tuple4 {

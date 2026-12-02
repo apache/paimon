@@ -58,11 +58,8 @@ public class OrcTimestampColumnVector extends AbstractOrcColumnVector
         if (!(dataType instanceof TimestampType) && legacyTimestampLtzType) {
             return DateTimeUtils.toInternal(time, nanos % 1_000_000);
         }
-        // Files written with the proleptic footer store a floored second. ORC subtracts one
-        // second for a negative fractional timestamp; put that second back. Older hybrid files
-        // already round-trip without it.
-        if (dataType instanceof TimestampType && vector.usingProlepticCalendar()) {
-            time = OrcTimestampUtil.restoreWallClockMillis(time, nanos);
+        if (dataType instanceof TimestampType) {
+            return OrcTimestampUtil.fromOrcVector(time, nanos);
         }
         return Timestamp.fromEpochMillis(time, nanos % 1_000_000);
     }
