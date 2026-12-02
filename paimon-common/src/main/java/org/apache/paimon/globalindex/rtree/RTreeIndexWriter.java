@@ -48,6 +48,28 @@ import static org.apache.paimon.utils.Preconditions.checkState;
  * two entries per page produce this layout (P0 through P6 are physical page IDs).
  *
  * <pre>
+ * Physical blocks and when they are read (EOF at the top)
+ *
+ *    EOF +--------------------------+
+ *        | Footer (88 bytes)        |----> Checked on file open
+ *        +--------------------------+
+ *        | Non-NULL row-ID bitmap   |----> IS NOT NULL lookup
+ *        +--------------------------+
+ *        | NULL row-ID bitmap       |----> IS NULL lookup
+ *        +--------------------------+
+ *        | P6      Root page        |----> Spatial lookup starts here
+ *        +--------------------------+----+
+ *        | P5      Branch page      |    |
+ *        +--------------------------+    |
+ *        | P4, P3  Leaf pages       |    +--> Follow intersecting child boxes
+ *        +--------------------------+    |
+ *        | P2      Branch page      |    |
+ *        +--------------------------+    |
+ *        | P1, P0  Leaf pages       |    |
+ * Byte 0 +--------------------------+----+
+ * </pre>
+ *
+ * <pre>
  * File order, from byte 0 to EOF
  *
  * [P0][P1][P2][P3][P4][P5][P6] [NULL row IDs][non-NULL row IDs] [footer]
