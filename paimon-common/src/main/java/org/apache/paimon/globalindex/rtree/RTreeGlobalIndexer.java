@@ -36,7 +36,34 @@ import java.util.concurrent.ExecutorService;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
-/** Immutable R-tree with bounded-memory builds and demand-loaded pages. */
+/**
+ * The {@link SortedGlobalIndexer} for an R-tree index on one GEOMETRY column. The index manifest
+ * stores a bounding box for each file. Each file packs its non-empty geometries into an independent
+ * tree.
+ *
+ * <pre>
+ *                            R-tree global index
+ *                                      |
+ *                        Index manifest (file bounds)
+ *                           /                      \
+ *      +-----------------------------+  +-----------------------------+
+ *      | File A: [0,10] x [0,10]     |  | File B: [100,110] x [0,10]  |
+ *      +-----------------------------+  +-----------------------------+
+ *      |          Root page          |  |          Root page          |
+ *      |           /     \           |  |           /     \           |
+ *      |       Branch   Branch       |  |       Branch   Branch       |
+ *      |        / \       / \        |  |        / \       / \        |
+ *      |     Leaf pages (row IDs)    |  |     Leaf pages (row IDs)    |
+ *      +-----------------------------+  +-----------------------------+
+ * </pre>
+ *
+ * <p>A query for [3,4] x [3,4] skips file B using the manifest. The reader starts at the root of
+ * file A and follows intersecting child boxes to the leaf pages. See {@link RTreeIndexWriter} for
+ * the byte layout of a file.
+ *
+ * <p>In a sorted build, the key extractor gives the shared sorter a Hilbert key for each geometry
+ * envelope. The shared writer rolls files, and each {@link RTreeIndexWriter} packs one file.
+ */
 public class RTreeGlobalIndexer implements SortedGlobalIndexer {
 
     private final DataField field;
