@@ -98,6 +98,9 @@ In Python, decode a scanned VARIANT value with
 
 These data/video locations describe the original LeRobot files. Paimon reads
 the imported media through the frame table's BLOB values.
+Episode append assigns new file coordinates; `meta["pypaimon/source"]` retains
+the source path, original Episode index, path templates, and original
+`meta`, `data`, and `videos` values.
 
 ### Frame fields
 

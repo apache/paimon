@@ -173,6 +173,11 @@ def test_append_multiple_video_sources_and_episode_extensions(tmp_path, parallel
         values = [GenericVariant.from_arrow_struct(row[group]).to_python() for row in episodes]
         assert all(value[prefix + "file_index"] < chunks_size for value in values
                    if prefix + "file_index" in value)
+    for n, row in enumerate(episodes[2:]):
+        origin = GenericVariant.from_arrow_struct(row["meta"]).to_python()["pypaimon/source"]
+        assert origin["path"] == sources[n // 2]
+        assert origin["meta"]["episodes/chunk_index"] == origin["meta"]["episodes/file_index"] == 0
+        assert origin["data"]["chunk_index"] == origin["data"]["file_index"] == 0
     info = json.loads(_rows(conn, "datasets")["info"][0].as_py())
     assert info["total_videos"] == 3
     assert info["total_chunks"] == (3 if chunks_size == 1 else 2)
@@ -549,3 +554,175 @@ def test_episode_append_ignores_stale_source_stats_with_matching_count(tmp_path,
     result = json.loads(row["stats"])["task_index"]
     np.testing.assert_allclose(result["mean"], [values.mean()])
     np.testing.assert_allclose(result["std"], [values.std()])
+
+
+@pytest.mark.parametrize("global_stats", [False, True])
+def test_episode_append_preserves_empty_subtask_vocabulary(tmp_path, global_stats):
+    pytest.importorskip("torch")
+    pytest.importorskip("datasets")
+    sources = [source(tmp_path / name) for name in ("old", "incoming")]
+    for uri in sources:
+        root = Path(uri[7:])
+        path = root / "meta/info.json"
+        info = json.loads(path.read_text())
+        info["total_subtasks"] = 0
+        path.write_text(json.dumps(info))
+        path = root / "meta/subtasks.parquet"
+        pq.write_table(pq.read_table(path).slice(0, 0), path)
+        path = root / "data/chunk-000/file-000.parquet"
+        table = pq.read_table(path)
+        table = table.set_column(table.schema.get_field_index("subtask_index"), "subtask_index",
+                                 pa.nulls(table.num_rows, type=pa.int64()))
+        pq.write_table(table, path)
+        path = root / "meta/episodes/chunk-000/file-000.parquet"
+        table = pq.read_table(path)
+        pq.write_table(table.drop([n for n in table.column_names if n.startswith("stats/subtask_index/")]), path)
+        path = root / "meta/stats.json"
+        if global_stats:
+            stats = json.loads(path.read_text())
+            stats.pop("subtask_index")
+            path.write_text(json.dumps(stats))
+        else:
+            path.unlink()
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", sources[0])
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    for length in (5, 10, 15):
+        if length > 5:
+            conn.append_to_lerobot("robot", sources[1], dataset_id=target)
+        row = _rows(conn, "datasets").to_pylist()[0]
+        assert row["subtasks"] == []
+        assert json.loads(row["info"])["total_subtasks"] == 0
+        dataset = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"))
+        try:
+            assert len(dataset) == length
+            assert len(dataset.reader.get_items([0, length - 1])) == 2
+        finally:
+            dataset.close()
+
+
+@pytest.mark.parametrize("normalize", [False, True])
+def test_episode_append_preserves_normalization_quantiles(tmp_path, normalize):
+    pytest.importorskip("lerobot")
+    from lerobot.datasets.compute_stats import aggregate_feature_stats
+    if normalize:
+        normalizer_module = pytest.importorskip("lerobot.processor.normalize_processor")
+        from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature
+        import torch
+
+    sources = [source(tmp_path / str(n), frames=count) for n, count in enumerate((5, 7, 9))]
+    parts = []
+    for uri in sources:
+        root = Path(uri[7:])
+        path = root / "meta/stats.json"
+        stats = json.loads(path.read_text())
+        frames = pq.read_table(root / "data/chunk-000/file-000.parquet")
+        for name in ("action", "observation.state"):
+            for key in ("q01", "q10", "q50", "q90", "q99"):
+                stats[name][key] = np.quantile(frames[name].to_pylist(), int(key[1:]) / 100, axis=0).tolist()
+        path.write_text(json.dumps(stats))
+        parts.append(stats)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", sources[0])
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    for n, uri in enumerate(sources[1:], 2):
+        conn.append_to_lerobot("robot", uri, dataset_id=target)
+        dataset = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"))
+        try:
+            stored = json.loads(_rows(conn, "datasets")["stats"][0].as_py())
+            for name in ("action", "observation.state"):
+                expected = aggregate_feature_stats([
+                    {k: np.asarray(v) for k, v in part[name].items()} for part in parts[:n]])
+                for key in ("q01", "q10", "q50", "q90", "q99"):
+                    np.testing.assert_allclose(stored[name][key], expected[key])
+                    np.testing.assert_allclose(dataset.meta.stats[name][key], expected[key])
+            if normalize:
+                normalizer = normalizer_module.NormalizerProcessorStep.from_lerobot_dataset(
+                    dataset, features={"action": PolicyFeature(type=FeatureType.ACTION, shape=(2,))},
+                    norm_map={FeatureType.ACTION: NormalizationMode.QUANTILES})
+                value = normalizer._normalize_action(torch.zeros(2), inverse=False)
+                stats = dataset.meta.stats["action"]
+                expected = -2 * stats["q01"] / (stats["q99"] - stats["q01"]) - 1
+                np.testing.assert_allclose(value.numpy(), expected, rtol=1e-6)
+        finally:
+            dataset.close()
+
+
+@pytest.mark.parametrize("missing", [(None, None), (None, 0), (0, None)])
+def test_episode_append_preserves_missing_file_coordinates(tmp_path, missing):
+    sources = [source(tmp_path / name) for name in ("old", "incoming")]
+    for uri in sources:
+        path = Path(uri[7:]) / "meta/episodes/chunk-000/file-000.parquet"
+        table = pq.read_table(path)
+        for name, value in zip(("chunk_index", "file_index"), missing):
+            table = table.append_column("meta/episodes/" + name, pa.array([0, value], type=pa.int64()))
+        pq.write_table(table, path)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", sources[0])
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    for _ in range(2):
+        conn.append_to_lerobot("robot", sources[1], dataset_id=target)
+    rows = _rows(conn, "episodes").to_pylist()
+    values = [GenericVariant.from_arrow_struct(row["meta"]).to_python() for row in rows]
+    assert [(row["episodes/chunk_index"], row["episodes/file_index"]) for row in values] == [
+        (0, 0), missing, (1, 0), missing, (2, 0), missing]
+
+
+def test_episode_append_preserves_large_variant_integers(tmp_path):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    sources = [source(tmp_path / name) for name in ("old", "incoming")]
+    path = Path(sources[1][7:]) / "meta/episodes/chunk-000/file-000.parquet"
+    table = pq.read_table(path).append_column("data/vendor_id", pa.array([2**64 - 1, 2**64 - 2], pa.uint64()))
+    table = table.append_column("stats/vendor/min", pa.array([[2**64 - 1], [2**64 - 2]], pa.list_(pa.uint64())))
+    pq.write_table(table, path)
+    conn.load_from_lerobot("robot", sources[0])
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    conn.append_to_lerobot("robot", sources[1], dataset_id=target)
+    for n, row in enumerate(_rows(conn, "episodes").to_pylist()[2:]):
+        data = GenericVariant.from_arrow_struct(row["data"]).to_python()
+        stats = GenericVariant.from_arrow_struct(row["stats"]).to_python()
+        assert data["vendor_id"] == stats["vendor"]["min"][0] == 2**64 - 1 - n
+
+
+@pytest.mark.parametrize("key", ["info", "video_info"])
+def test_episode_append_normalizes_video_metadata(tmp_path, key):
+    sources = [source(tmp_path / name, video=True) for name in ("old", "incoming")]
+    for n, uri in enumerate(sources):
+        path = Path(uri[7:]) / "meta/info.json"
+        info = json.loads(path.read_text())
+        info["features"]["camera"][key] = {"video.fps": 10} if n == 0 else "producer"
+        path.write_text(json.dumps(info))
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", sources[0])
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    conn.append_to_lerobot("robot", sources[1], dataset_id=target)
+    info = json.loads(_rows(conn, "datasets")["info"][0].as_py())
+    assert info["features"]["camera"][key] == {}
+    assert _rows(conn, "frames").num_rows == 10
+
+
+def test_episode_append_preserves_source_file_locations(tmp_path):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    sources = [source(tmp_path / name, video=True) for name in ("old", "incoming")]
+    path = Path(sources[1][7:]) / "meta/episodes/chunk-000/file-000.parquet"
+    original = pq.read_table(path).append_column("meta/source", pa.array(["vendor", "vendor"]))
+    pq.write_table(original, path)
+    conn.load_from_lerobot("robot", sources[0])
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    conn.append_to_lerobot("robot", sources[1], dataset_id=target)
+    root = Path(sources[1][7:])
+    for n, row in enumerate(_rows(conn, "episodes").to_pylist()[2:]):
+        meta = GenericVariant.from_arrow_struct(row["meta"]).to_python()
+        origin = meta["pypaimon/source"]
+        assert meta["source"] == origin["meta"]["source"] == "vendor"
+        assert origin["path"] == root.as_uri()
+        assert origin["episode_index"] == n
+        assert origin["data"]["chunk_index"] == origin["data"]["file_index"] == 0
+        info = json.loads((root / "meta/info.json").read_text())
+        assert origin["data_path"] == info["data_path"]
+        assert (root / origin["data_path"].format(**origin["data"])).is_file()
+        video = origin["videos"]
+        assert video["camera/chunk_index"] == video["camera/file_index"] == 0
+        video_path = origin["video_path"].format(
+            video_key="camera", chunk_index=video["camera/chunk_index"], file_index=video["camera/file_index"])
+        assert (root / video_path).is_file()

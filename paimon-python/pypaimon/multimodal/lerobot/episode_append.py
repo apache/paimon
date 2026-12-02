@@ -28,7 +28,7 @@ import pyarrow.compute as pc
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.multimodal.lerobot.aggregate import (
     _CONTROLS, _READ_CONTROL_STATS_COLUMN, _REBUILT_INFO, _STATS,
-    _batch_stats, _feature_contract, _json_table, _merge_stats, _variant_value,
+    _batch_stats, _feature_contract, _json_table, _merge_stats,
     _vocabulary_rows,
 )
 from pypaimon.multimodal.lerobot.dataset import _source_dataset_ranges, _source_vocabulary
@@ -104,6 +104,27 @@ def _file_groups(info):
         if feature["dtype"] == "video"]
 
 
+def _file_coordinate(values, prefix):
+    pair = tuple(values.get(prefix + name) for name in ("chunk_index", "file_index"))
+    return pair if all(isinstance(value, int) and not isinstance(value, bool) and value >= 0
+                       for value in pair) else None
+
+
+def _encode_variant(value):
+    variant = GenericVariant.from_python(value)
+    return {"value": variant.value(), "metadata": variant.metadata()}
+
+
+def _append_stats(parts):
+    # LeRobot aggregates quantile summaries with sample-count weights.
+    result = _merge_stats(parts)
+    for key in ("q01", "q10", "q50", "q90", "q99"):
+        if all(part.get(key) is not None for part in parts):
+            result[key] = (sum(np.asarray(part[key]) * part["count"][0] for part in parts)
+                           / result["count"][0]).tolist()
+    return result
+
+
 def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
     ids = [row["id"] for row in sources]
     if dataset_id not in ids:
@@ -137,9 +158,10 @@ def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
                 feature["nullable"] = True
             if feature["dtype"] == "video":
                 for key in ("info", "video_info"):
-                    if isinstance(feature.get(key), dict):
-                        feature[key] = {name: value for name, value in feature[key].items()
-                                        if (other.get(key) or {}).get(name) == value}
+                    left, right = feature.get(key), other.get(key)
+                    left = left if isinstance(left, dict) else {}
+                    right = right if isinstance(right, dict) else {}
+                    feature[key] = {name: value for name, value in left.items() if right.get(name) == value}
         for key, value in incoming.items():
             if key not in _REBUILT_INFO and key not in ("features", "fps", "robot_type", "codebase_version"):
                 if key in info and info[key] != value:
@@ -177,8 +199,9 @@ def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
     for singular, vocabulary in vocabularies.items():
         entries = [{singular + "_index": index, singular: text}
                    for text, index in sorted(vocabulary.items(), key=lambda item: item[1])]
-        target[singular + "s"] = entries or None
-        if entries or singular == "task":
+        declared = singular + "_index" in info["features"]
+        target[singular + "s"] = entries if declared else None
+        if declared:
             info["total_%ss" % singular] = len(entries)
     info.update(total_frames=frame_offset, total_episodes=episode_offset,
                 splits={"train": "0:%d" % episode_offset})
@@ -217,8 +240,9 @@ def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
                 for group, coordinates in files.items():
                     column, prefix = group
                     values = groups[column]
-                    if prefix + "chunk_index" in values and prefix + "file_index" in values:
-                        coordinates.add((values[prefix + "chunk_index"], values[prefix + "file_index"]))
+                    coordinate = _file_coordinate(values, prefix)
+                    if coordinate is not None:
+                        coordinates.add(coordinate)
     next_chunks = {group: (max((chunk for chunk, _ in coords), default=-1) + 1) * chunk_size
                    for group, coords in files.items()}
     for plan in plans:
@@ -272,13 +296,20 @@ def _append_episode_row(plan, row, original_index):
                     left, right = [values[index] for index in np.searchsorted(cumulative, ranks, side="right")]
                     original[key] = [left + (right - left) * (position - lower)]
         stats[name] = dict(original, **summary)
-    row["stats"] = _variant_value(stats)
+    row["stats"] = _encode_variant(stats)
+    groups = {name: GenericVariant.from_arrow_struct(row[name]).to_python()
+              for name in ("meta", "data", "videos")}
+    source = plan["source"]
+    origin = dict(copy.deepcopy(groups),
+                  path=source.root.as_uri() if source.root is not None else source.path,
+                  episode_index=original_index,
+                  data_path=plan["info"].get("data_path"), video_path=plan["info"].get("video_path"))
     for group, coordinates in plan["file_groups"].items():
         column, prefix = group
-        values = GenericVariant.from_arrow_struct(row[column]).to_python()
+        values = groups[column]
         keys = prefix + "chunk_index", prefix + "file_index"
-        if all(key in values for key in keys):
-            source = (values[keys[0]], values[keys[1]])
+        source = _file_coordinate(values, prefix)
+        if source is not None:
             mapping = plan["file_coordinates"].setdefault(group, {})
             if source not in mapping:
                 coordinate = divmod(plan["next_chunks"][group], plan["chunk_size"])
@@ -286,7 +317,9 @@ def _append_episode_row(plan, row, original_index):
                 mapping[source] = coordinate
                 coordinates.add(coordinate)
             values.update(zip(keys, mapping[source]))
-            row[column] = _variant_value(values)
+    groups["meta"]["pypaimon/source"] = origin
+    for column, values in groups.items():
+        row[column] = _encode_variant(values)
     return row
 
 
@@ -297,7 +330,7 @@ def _finish_episode_append(state, plans, schema):
               if plan["metadata"]["stats_table"] is not None]
     if parts:
         names = dict.fromkeys(name for part in parts for name in part if name not in _CONTROLS)
-        stats = {name: _merge_stats([part[name] for part in parts if name in part]) for name in names}
+        stats = {name: _append_stats([part[name] for part in parts if name in part]) for name in names}
         for name in _CONTROLS:
             summaries = ([state["local_stats"][name]] if name in state["local_stats"] else [])
             summaries += [stats[name] for plan in plans for stats in plan["stored_control_stats"].values()
