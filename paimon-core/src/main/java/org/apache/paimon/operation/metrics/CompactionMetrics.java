@@ -19,6 +19,7 @@
 package org.apache.paimon.operation.metrics;
 
 import org.apache.paimon.annotation.VisibleForTesting;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.metrics.Counter;
 import org.apache.paimon.metrics.MetricGroup;
@@ -72,7 +73,11 @@ public class CompactionMetrics {
     private Counter compactionsQueuedCounter;
 
     public CompactionMetrics(MetricRegistry registry, String tableName) {
-        this.metricGroup = registry.createTableMetricGroup(GROUP_NAME, tableName);
+        this(registry, Identifier.create(Identifier.UNKNOWN_DATABASE, tableName));
+    }
+
+    public CompactionMetrics(MetricRegistry registry, Identifier tableIdentifier) {
+        this.metricGroup = registry.createTableMetricGroup(GROUP_NAME, tableIdentifier);
         this.reporters = new HashMap<>();
         this.compactTimers = new ConcurrentHashMap<>();
         this.compactionTimes = new ConcurrentLinkedQueue<>();

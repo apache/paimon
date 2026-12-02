@@ -18,6 +18,7 @@
 
 package org.apache.paimon.spark.sql
 
+import org.apache.paimon.catalog.Identifier
 import org.apache.paimon.data.{InternalRow => PaimonRow}
 import org.apache.paimon.disk.IOManager
 import org.apache.paimon.reader.RecordReader
@@ -133,8 +134,9 @@ class PaimonMetricTest extends PaimonSparkTestBase with ScanPlanHelper {
 
   test("Paimon Metric: registered metrics are exposed through JMX") {
     val tableName = "jmx-metric-test-" + System.nanoTime()
+    val identifier = Identifier.create("metrics_db", tableName)
     val registry = SparkMetricRegistry()
-    val group = registry.createTableMetricGroup("commit", tableName)
+    val group = registry.createTableMetricGroup("commit", identifier)
     group.gauge("lastCommitDuration", () => 42L)
     val counter = group.counter("recordsWritten")
     counter.inc(3)
@@ -150,6 +152,9 @@ class PaimonMetricTest extends PaimonSparkTestBase with ScanPlanHelper {
         name
     }
     assert(metricName.isDefined, s"JMX metric missing for $tableName: $names")
+    assert(
+      metricName.get.getKeyProperty("name") ==
+        s"commit.database.metrics_db.table.$tableName.lastCommitDuration")
     assert(server.getAttribute(metricName.get, "Value") == 42L)
     assert(group.getMetrics.get("lastCommitDuration") != null)
 
@@ -169,10 +174,54 @@ class PaimonMetricTest extends PaimonSparkTestBase with ScanPlanHelper {
     assert(server.getAttribute(histogramName, "Value") == 7.0)
 
     val metricCount = PaimonMetricsSource.metricRegistry.getMetrics.size()
-    val nextGroup = registry.createTableMetricGroup("commit", tableName)
+    val nextGroup = registry.createTableMetricGroup("commit", identifier)
     nextGroup.gauge("lastCommitDuration", () => 99L)
     assert(server.getAttribute(metricName.get, "Value") == 99L)
     assert(PaimonMetricsSource.metricRegistry.getMetrics.size() == metricCount)
+  }
+
+  test("Paimon Metric: database labels isolate same-named tables") {
+    val databases = Seq("metrics_db1" -> 1, "metrics_db2" -> 2)
+    val table = "database_metrics"
+    val server = ManagementFactory.getPlatformMBeanServer
+
+    def jmxValue(database: String, group: String, metric: String): AnyRef = {
+      val path = s"$group.database.$database.table.$table.$metric"
+      val names = server.queryNames(new ObjectName("paimon:*"), null)
+      val objectName = names.toArray.collectFirst {
+        case name: ObjectName if name.getKeyProperty("name") == path => name
+      }
+      assert(objectName.isDefined, s"JMX metric missing: $path")
+      server.getAttribute(objectName.get, "Value")
+    }
+
+    for (useV2Write <- Seq("false", "true")) {
+      withSparkSQLConf("spark.paimon.write.use-v2-write" -> useV2Write) {
+        try {
+          databases.foreach {
+            case (database, records) =>
+              sql(s"CREATE DATABASE $database")
+              sql(s"CREATE TABLE $database.$table (id INT)")
+              val values = (1 to records).map(id => s"($id)").mkString(", ")
+              sql(s"INSERT INTO $database.$table VALUES $values")
+              assert(sql(s"SELECT * FROM $database.$table").collect().length == records)
+          }
+          databases.foreach {
+            case (database, records) =>
+              assert(jmxValue(database, "commit", "lastDeltaRecordsAppended") == records.toLong)
+              assert(jmxValue(database, "scan", "lastScannedSnapshotId") == 1L)
+              if (useV2Write == "true") {
+                jmxValue(database, "writerBuffer", "numWriters")
+                jmxValue(database, "compaction", "maxLevel0FileCount")
+              }
+          }
+        } finally {
+          databases.foreach {
+            case (database, _) => sql(s"DROP DATABASE IF EXISTS $database CASCADE")
+          }
+        }
+      }
+    }
   }
 
   test("Paimon Metric: V1 commit metrics are exposed through JMX") {
