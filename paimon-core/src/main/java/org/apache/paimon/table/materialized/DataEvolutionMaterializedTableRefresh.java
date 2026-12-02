@@ -152,10 +152,7 @@ public final class DataEvolutionMaterializedTableRefresh {
         Snapshot base = target.snapshotManager().latestSnapshot();
         MaterializedSource version =
                 new MaterializedSource(
-                        source,
-                        inputColumns,
-                        MaterializedSource.sourceIdentity(source),
-                        base == null ? null : base.refreshState());
+                        source, inputColumns, base == null ? null : base.refreshState());
         Snapshot head = version.head;
         FileStoreTable input = version.input;
         RowType outputType = target.rowType();

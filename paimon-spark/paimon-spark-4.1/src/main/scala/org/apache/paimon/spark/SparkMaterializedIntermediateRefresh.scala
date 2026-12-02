@@ -79,15 +79,23 @@ private[spark] object SparkMaterializedIntermediateRefresh {
       if (optimizerRuleEnabled(spark, ColumnPruning.ruleName)) guarded.map(pruneStage) else guarded
     prepared.filter(canSeparate) match {
       case Some(Stages(producer, suffix, consumer, _, _)) =>
+        val view = toIdentifier(identifier, catalog.name())
+        val stage = Identifier.of(Array(view.getDatabaseName), view.getTableName + suffix)
+        // Keep the direct and staged progress distinguishable by name.
+        if (sources(producer).exists(_.name() == stage.name())) return directRefresh
+
         val output = producer.output.map(_.asInstanceOf[AttributeReference])
         val schema = StructType(
           output.map(field => StructField(field.name, field.dataType, field.nullable)))
         val refreshIntermediate =
           SparkMaterializedQueryRefresh.bind(spark, producer, preserveIntermediateRows = true)
-        val producerSources = sources(producer).map(sourceIdentity)
-        val view = toIdentifier(identifier, catalog.name())
-        val stage = Identifier.of(Array(view.getDatabaseName), view.getTableName + suffix)
-        val stageName = stage.name()
+        val directSourceNames = sources(query).map(_.name())
+        DataEvolutionMaterializedQueryRefresh.validateSourceNames(directSourceNames.asJava)
+        val stageSourceNames =
+          stage.name() +: sources(consumer(LocalRelation(output))).map(_.name())
+        if (creating) {
+          DataEvolutionMaterializedQueryRefresh.validateSourceNames(stageSourceNames.asJava)
+        }
         target => {
           val committedSources =
             if (creating) Set.empty[String]
@@ -97,19 +105,20 @@ private[spark] object SparkMaterializedIntermediateRefresh {
                 .fold(Set.empty[String])(_.sourceSnapshots().keySet().asScala.toSet)
             }
           // Schema changes can make a previously direct plan eligible for an intermediate.
-          val wasDirect = !committedSources.contains(stageName) && producerSources.exists {
-            source => committedSources.exists(key => key == source || key.startsWith(source + ":"))
-          }
+          val wasDirect = committedSources == directSourceNames.toSet
           if (target.snapshotManager().branch() != DEFAULT_MAIN_BRANCH || wasDirect) {
             directRefresh(target)
           } else {
+            if (!creating) {
+              DataEvolutionMaterializedQueryRefresh.validateSourceNames(stageSourceNames.asJava)
+            }
             def refresh(): Unit = {
               catalog.invalidateTable(stage)
               val loaded = stageTable(stage, catalog.loadTable(stage))
               if (!creating) {
                 val stageSnapshot = Option(loaded.snapshotManager().latestSnapshot())
                 require(
-                  committedSources.contains(stageName) && stageSnapshot.exists(
+                  committedSources.contains(stage.name()) && stageSnapshot.exists(
                     _.refreshState() != null),
                   s"Intermediate table $stage does not match the view's source snapshot."
                 )
@@ -119,10 +128,7 @@ private[spark] object SparkMaterializedIntermediateRefresh {
               val relation = DataSourceV2Relation
                 .create(SparkTable(intermediate), None, None)
                 .copy(output = output)
-              val refreshConsumer = SparkMaterializedQueryRefresh.bind(
-                spark,
-                consumer(relation),
-                intermediateSource = Some(relation -> stageName))
+              val refreshConsumer = SparkMaterializedQueryRefresh.bind(spark, consumer(relation))
               refreshIntermediate(intermediate)
               refreshConsumer(target)
             }
@@ -268,9 +274,6 @@ private[spark] object SparkMaterializedIntermediateRefresh {
     plan.collect { case relation: DataSourceV2Relation => relation.table }.collect {
       case SparkTable(table: FileStoreTable) => table
     }
-
-  private def sourceIdentity(table: FileStoreTable): String =
-    s"${table.uuid()}@${table.snapshotManager().branch()}"
 
   private def rankedStages(query: LogicalPlan): Option[Stages] =
     SparkMaterializedTopKRefresh

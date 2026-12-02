@@ -59,15 +59,11 @@ abstract class DataEvolutionMaterializedQueryTestBase extends PaimonSparkTestBas
 
   protected def targetSnapshot: Snapshot = table("pose_mv").snapshotManager().latestSnapshot()
 
-  protected def checkSourcePositions(
-      snapshot: Snapshot,
-      sources: Seq[String],
-      intermediate: Option[String] = None): Unit = {
-    val positions = (sources ++ intermediate.toSeq).map {
+  protected def checkSourcePositions(snapshot: Snapshot, sources: Seq[String]): Unit = {
+    val positions = sources.map {
       name =>
         val source = table(name)
-        val key = if (intermediate.contains(name)) name else sourceIdentity(source)
-        key -> Option(source.snapshotManager().latestSnapshot()).fold(0L)(_.id())
+        source.name() -> Option(source.snapshotManager().latestSnapshot()).fold(0L)(_.id())
     }
     assert(snapshot.refreshState().sourceSnapshots().asScala.toMap == positions.toMap)
   }
@@ -143,9 +139,6 @@ abstract class DataEvolutionMaterializedQueryTestBase extends PaimonSparkTestBas
     assert(deltaFiles(source, after).isEmpty)
     assert(after.indexManifest() != before.indexManifest())
   }
-
-  protected def sourceIdentity(source: FileStoreTable): String =
-    s"${source.uuid()}@${source.snapshotManager().branch()}"
 
   protected val dataEvolutionOptions = """
                                          |'bucket' = '-1',

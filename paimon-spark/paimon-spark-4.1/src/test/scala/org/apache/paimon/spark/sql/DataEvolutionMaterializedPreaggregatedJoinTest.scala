@@ -60,7 +60,7 @@ class DataEvolutionMaterializedPreaggregatedJoinTest
 
       def checkPositions(): Unit = {
         checkSourcePositions(stageSnapshot, Seq("events"))
-        checkSourcePositions(targetSnapshot, Seq("customers"), Some(stageName))
+        checkSourcePositions(targetSnapshot, Seq(stageName, "customers"))
       }
 
       checkPositions()

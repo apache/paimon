@@ -54,7 +54,7 @@ class DataEvolutionMaterializedCdcLatestTest extends DataEvolutionMaterializedQu
       def refresh(): Unit = {
         sql("REFRESH MATERIALIZED VIEW pose_mv")
         checkSourcePositions(latestSnapshot, Seq("events"))
-        checkSourcePositions(targetSnapshot, Nil, Some(stageName))
+        checkSourcePositions(targetSnapshot, Seq(stageName))
       }
 
       insertEvents("(1, 10, 1, 'new', false), (2, 10, 2, 'paid', false)")
@@ -104,7 +104,7 @@ class DataEvolutionMaterializedCdcLatestTest extends DataEvolutionMaterializedQu
       sql("ALTER TABLE pose_mv UNSET TBLPROPERTIES ('commit.callbacks')")
       spark.newSession().sql(s"REFRESH MATERIALIZED VIEW paimon.$dbName0.pose_mv")
       assert(latestSnapshot.id() == published.id())
-      checkSourcePositions(targetSnapshot, Nil, Some(stageName))
+      checkSourcePositions(targetSnapshot, Seq(stageName))
       checkAnswer(sql("SELECT * FROM pose_mv"), sql(definition))
       checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE status = 'sent'"), unchanged)
       val refreshed = targetSnapshot
@@ -120,13 +120,13 @@ class DataEvolutionMaterializedCdcLatestTest extends DataEvolutionMaterializedQu
       createEvents()
       insertEvents("(1, 10, 1, 'new', false), (2, 10, 2, 'paid', false), (3, 10, 3, NULL, true)")
       createView(definition.replace("rn = 1", "rn <= 2"))
-      checkSourcePositions(targetSnapshot, Nil, Some(candidates))
+      checkSourcePositions(targetSnapshot, Seq(candidates))
       checkAnswer(sql("SELECT * FROM pose_mv"), Row("paid", 1L))
 
       deleteWithDv(3)
       sql("REFRESH MATERIALIZED VIEW pose_mv")
       checkSourcePositions(table(candidates).snapshotManager().latestSnapshot(), Seq("events"))
-      checkSourcePositions(targetSnapshot, Nil, Some(candidates))
+      checkSourcePositions(targetSnapshot, Seq(candidates))
       checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row("new", 1L), Row("paid", 1L)))
     }
   }

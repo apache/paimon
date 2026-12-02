@@ -19,6 +19,7 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.Snapshot
+import org.apache.paimon.spark.SparkCatalog
 import org.apache.paimon.utils.ExceptionUtils
 
 import org.apache.spark.sql.Row
@@ -31,7 +32,7 @@ class DataEvolutionMaterializedIntermediateComposeTest
 
   private def checkPositions(stage: String, otherSources: String*): Unit = {
     checkSourcePositions(snapshot(stage), Seq("events"))
-    checkSourcePositions(targetSnapshot, otherSources, Some(stage))
+    checkSourcePositions(targetSnapshot, stage +: otherSources)
   }
 
   test("refill a global Top-K from each shard's committed candidates") {
@@ -148,7 +149,7 @@ class DataEvolutionMaterializedIntermediateComposeTest
         sql("REFRESH MATERIALIZED VIEW engaged_mv")
         checkPositions(stage)
         checkSourcePositions(snapshot(scalarStage), Seq("events"))
-        checkSourcePositions(snapshot("engaged_mv"), Nil, Some(scalarStage))
+        checkSourcePositions(snapshot("engaged_mv"), Seq(scalarStage))
       }
 
       insertEvents("(6, 1, 20)")
@@ -333,7 +334,7 @@ class DataEvolutionMaterializedIntermediateComposeTest
         sql("REFRESH MATERIALIZED VIEW pivot_mv")
         checkPositions(stage)
         checkSourcePositions(snapshot(pivotStage), Seq("events"))
-        checkSourcePositions(snapshot("pivot_mv"), Nil, Some(pivotStage))
+        checkSourcePositions(snapshot("pivot_mv"), Seq(pivotStage))
         checkAnswer(sql("SELECT * FROM pose_mv"), sql(rollup))
         checkAnswer(sql("SELECT * FROM pivot_mv"), sql(pivot))
       }
@@ -613,6 +614,34 @@ class DataEvolutionMaterializedIntermediateComposeTest
       checkQueryRefresh("*", definition, Seq("events", "dimensions"))
       checkAnswer(sql("SELECT * FROM pose_mv"), Row(3, Seq(30)))
       assert(!paimonCatalog.listTables(dbName0).contains(stage))
+    }
+  }
+
+  test("reject an ordered prefix when its intermediate and peer share a name") {
+    val stage = "pose_mv__mv_topk"
+    withTempDir {
+      warehouse =>
+        withSparkSQLConf(
+          "spark.sql.catalog.other" -> classOf[SparkCatalog].getName,
+          "spark.sql.catalog.other.warehouse" -> warehouse.getCanonicalPath) {
+          sql(s"CREATE DATABASE other.$dbName0")
+          val peer = s"other.$dbName0.$stage"
+          withTable("events", "pose_mv", stage, peer) {
+            sql(s"CREATE TABLE events (id INT, g INT) TBLPROPERTIES ($dataEvolutionOptions)")
+            sql(s"CREATE TABLE $peer (g INT, label STRING) TBLPROPERTIES ($dataEvolutionOptions)")
+            sql(s"INSERT INTO $peer VALUES (1, 'a')")
+            val definition =
+              s"""WITH leaders AS (SELECT * FROM events ORDER BY id DESC LIMIT 2)
+                 |SELECT p.id, d.label FROM leaders p JOIN $peer d ON p.g = d.g""".stripMargin
+            val error = intercept[IllegalArgumentException](createView(definition))
+            assert(
+              error.getMessage.contains(s"Duplicate materialized view input table name '$stage'"))
+            val names = paimonCatalog.listTables(dbName0)
+            assert(!names.contains("pose_mv"))
+            assert(!names.contains(stage))
+            checkAnswer(sql(s"SELECT * FROM $peer"), Row(1, "a"))
+          }
+        }
     }
   }
 

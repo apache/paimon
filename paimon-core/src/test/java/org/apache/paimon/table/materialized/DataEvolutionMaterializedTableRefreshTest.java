@@ -834,7 +834,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
     }
 
     private String sourceId() {
-        return source.uuid() + "@" + source.snapshotManager().branch();
+        return source.name();
     }
 
     private static List<Integer> readIntValues(FileStoreTable table) throws Exception {

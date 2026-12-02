@@ -176,8 +176,7 @@ private[spark] object SparkMaterializedQueryRefresh {
       spark: SparkSession,
       query: LogicalPlan,
       preserveIntermediateRows: Boolean = false,
-      nestedOrderedLimit: Seq[LogicalPlan] = Nil,
-      intermediateSource: Option[(DataSourceV2Relation, String)] = None): FileStoreTable => Unit = {
+      nestedOrderedLimit: Seq[LogicalPlan] = Nil): FileStoreTable => Unit = {
     val orderedLimit =
       SparkMaterializedTopKRefresh.orderedLimitOperators(query) ++ nestedOrderedLimit
     query.foreachWithSubqueries {
@@ -272,12 +271,11 @@ private[spark] object SparkMaterializedQueryRefresh {
           relation -> (sourceTables.size - 1)
         }
     }.toMap
-    val namedSource = intermediateSource.map { case (relation, name) => indexes(relation) -> name }
+    DataEvolutionMaterializedQueryRefresh.validateSourceNames(sourceTables.map(_.name()).asJava)
     val sources = sourceTables.zipWithIndex.map {
       case (table, index) =>
         val columns = relations.filter(indexes(_) == index).flatMap(referencedColumns).distinct
-        val intermediateName = namedSource.collect { case (`index`, name) => name }.orNull
-        new Source(table, columns.asJava, intermediateName)
+        new Source(table, columns.asJava)
     }.toList
     val renderer = new QueryPlans(spark, indexes, tables)
     val strategy = renderer.strategy(lowered)
