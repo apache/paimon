@@ -53,6 +53,14 @@ class IdentifierTest {
     }
 
     @Test
+    void testDefaultMainVariantsEncodeAsMain() {
+        // equalsIgnoreCase also takes the dotted and the dotless i for i, as PyPaimon does.
+        for (String branch : Arrays.asList("main", "MAIN", "ma\u0130n", "ma\u0131n")) {
+            assertThat(new Identifier("db", "t", branch).getObjectName()).isEqualTo("t");
+        }
+    }
+
+    @Test
     void testNonWhitespaceBranchIsNotBlank() {
         // Character.isWhitespace does not take these for whitespace, nor U+180E after Java 8.
         for (String branch : Arrays.asList("\u00A0", "\u2007", "\u202F", "\u0085", "\u180E")) {
