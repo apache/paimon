@@ -834,6 +834,13 @@ def _validate_options(options: dict, previous_options: Optional[dict] = None):
         if not isinstance(value, str) or value.lower() not in valid_values:
             raise ValueError(f"Invalid value {value!r} for '{key}'. Expected one of {', '.join(valid_values)}.")
 
+    sequence_field_key = CoreOptions.SEQUENCE_FIELD.key()
+    if options.get(sequence_field_key) == "":
+        raise ValueError(
+            f"Option '{sequence_field_key}' must not be empty. "
+            "Omit or remove it to use the default record ordering."
+        )
+
     core_options = CoreOptions(Options(options))
     target_file_row_num = core_options.target_file_row_num()
     max_value = CoreOptions.TARGET_FILE_ROW_NUM.default_value()
