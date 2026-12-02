@@ -18,7 +18,7 @@
 
 package org.apache.paimon.spark
 
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, Cast, Coalesce, Divide, EqualNullSafe, EqualTo, EvalMode, Expression, GreaterThan, Greatest, If, IsNotNull, Least, Literal, Multiply, NamedExpression, Not, Or}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, AttributeSet, Cast, Coalesce, Divide, EqualNullSafe, EqualTo, EvalMode, Expression, GreaterThan, Greatest, If, IsNotNull, Least, Literal, Multiply, NamedExpression, Not, Or}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Count, Max, Min, Sum}
 import org.apache.spark.sql.catalyst.plans.LeftOuter
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LogicalPlan, Project, Union}
@@ -107,6 +107,18 @@ private[spark] object SparkGroupedAggregateRefresh {
 
   private def groupingPositions(aggregate: Aggregate, outputs: Seq[Expression]): Seq[Int] =
     aggregate.groupingExpressions.map(key => outputs.indexWhere(_.semanticEquals(key)))
+
+  def projectsAllGroupKeys(aggregate: Aggregate, projects: Seq[NamedExpression]): Boolean = {
+    val visible = AttributeSet(projects.collect {
+      case attribute: Attribute => attribute
+      case Alias(attribute: Attribute, _) => attribute
+    })
+    val outputs = values(aggregate).zip(aggregate.output).collect {
+      case (value, attribute) if visible.contains(attribute) => value
+    }
+    val keys = groupingPositions(aggregate, outputs)
+    keys.nonEmpty && !keys.contains(-1)
+  }
 
   def bindAppend(aggregate: Aggregate): Option[AppendPlan] = {
     val outputs = values(aggregate)

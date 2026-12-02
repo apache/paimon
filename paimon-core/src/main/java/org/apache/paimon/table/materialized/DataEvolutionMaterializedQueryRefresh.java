@@ -94,6 +94,12 @@ public final class DataEvolutionMaterializedQueryRefresh {
     }
 
     public void refresh(boolean incremental, QueryWriter writer) throws Exception {
+        refresh(incremental, null, writer);
+    }
+
+    public void refresh(
+            boolean incremental, @Nullable FullRefreshDiff fullRefreshDiff, QueryWriter writer)
+            throws Exception {
         checkCurrentSchema(target, "target");
         Snapshot base = target.snapshotManager().latestSnapshot();
         RefreshState previous = base == null ? null : base.refreshState();
@@ -130,26 +136,55 @@ public final class DataEvolutionMaterializedQueryRefresh {
             return;
         }
 
-        boolean overwrite = !incremental || previous == null;
-        if (!overwrite) {
+        boolean fullRefresh = !incremental || previous == null;
+        if (!fullRefresh) {
             for (Input input : inputs) {
                 if (!input.plan()) {
-                    overwrite = true;
+                    fullRefresh = true;
                     break;
                 }
             }
         }
 
+        FullRefreshDiff diff = previous == null ? null : fullRefreshDiff;
         try {
-            commit(base, progress, inputs, overwrite, writer);
+            if (fullRefresh) {
+                rebuild(base, progress, inputs, diff, writer);
+            } else {
+                commit(base, progress, inputs, false, writer);
+            }
         } catch (ClearTargetException clear) {
             commit(base, progress, inputs, true, (ignored, full, sink) -> {});
         } catch (RebuildRequiredException rebuild) {
-            if (overwrite) {
+            if (fullRefresh) {
                 throw rebuild;
             }
+            // Incremental execution may already have exceeded the row-change budget.
             commit(base, progress, inputs, true, writer);
         }
+    }
+
+    private void rebuild(
+            @Nullable Snapshot base,
+            RefreshState progress,
+            List<Input> inputs,
+            @Nullable FullRefreshDiff diff,
+            QueryWriter writer)
+            throws Exception {
+        if (diff != null) {
+            try {
+                commit(
+                        base,
+                        progress,
+                        inputs,
+                        false,
+                        (pinned, ignored, sink) -> diff.write(pinned, sink));
+                return;
+            } catch (RebuildRequiredException ignored) {
+                // The old result may be unavailable or its deletions may exceed the budget.
+            }
+        }
+        commit(base, progress, inputs, true, writer);
     }
 
     private void commit(
@@ -436,6 +471,13 @@ public final class DataEvolutionMaterializedQueryRefresh {
     public interface QueryWriter {
 
         void write(List<Input> inputs, boolean fullRefresh, Target target) throws Exception;
+    }
+
+    /** Stages row changes between a recomputed result and the committed target snapshot. */
+    @FunctionalInterface
+    public interface FullRefreshDiff {
+
+        void write(List<Input> inputs, Target target) throws Exception;
     }
 
     private static final class ClearTargetException extends RuntimeException {}

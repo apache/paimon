@@ -34,8 +34,8 @@ projections and filters from multiple Data Evolution tables with set operations,
 rows with built-in generators, and use Spark window functions.
 Nonrecursive `WITH` clauses can compose these queries. A `WHERE` clause can use
 supported predicate subqueries.
-Use the current branch head of each source. Unqualified source names resolve in the view's
-database. Qualify a source name when it is in another database or catalog.
+Use the current branch head of each source table or materialized view. Unqualified source names
+resolve in the view's database. Qualify a source name when it is in another database or catalog.
 
 ## Create a materialized view
 
@@ -104,6 +104,35 @@ the session time zone, for creation and refresh. Use `DROP TABLE` to remove the
 materialization. Recreate the view to change its query definition.
 Recreate the view after a source rollback that reuses snapshot IDs or a rename that makes the
 definition resolve to different tables.
+
+## Refresh a dependent materialized view
+
+Use an existing Paimon materialized view as a source for another view. For example, maintain event
+counts by ID and use the counts to maintain a top-K result.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.counts_by_id AS
+SELECT id, COUNT(*) AS n FROM events GROUP BY id;
+
+CREATE MATERIALIZED VIEW paimon.default.top_event_ids AS
+SELECT id, n FROM counts_by_id ORDER BY n DESC, id LIMIT 10;
+
+REFRESH MATERIALIZED VIEW paimon.default.counts_by_id;
+REFRESH MATERIALIZED VIEW paimon.default.top_event_ids;
+```
+
+Each refresh reads the committed snapshots of its direct sources. Refresh upstream views first to
+include changes to their inputs. Paimon commits the consumed source snapshot IDs with the
+dependent view's results. Keep the upstream snapshot history between refreshes for incremental
+evaluation. If that history expires, Paimon can rebuild the dependent view from the current pinned
+upstream snapshot.
+
+When a source schema change or missing snapshot prevents incremental planning for an eligible
+grouped view, Paimon reevaluates the query and can publish just the changed result rows. The view
+must project all grouping keys and use supported scalar output types. Eligible views can use
+`HAVING` and rename keys through outer projections. Unchanged groups retain their row IDs.
+Paimon can fall back to an overwrite if the previous result is unavailable or the row changes
+exceed the refresh budget.
 
 ## Combine projections with UNION ALL
 
