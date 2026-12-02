@@ -1152,6 +1152,9 @@ def _source_vocabulary(sources, singular):
     values = [source.get(field) for source in sources]
     if all(value is None for value in values) and singular == "subtask":
         return None, None
+    unresolved = singular == "subtask" and any(
+        value is None and index in json.loads(source["info"])["features"]
+        for source, value in zip(sources, values))
     if singular == "subtask":
         values = [value if value is not None else [] for value in values]
     elif any(value is None for value in values):
@@ -1175,6 +1178,10 @@ def _source_vocabulary(sources, singular):
                 rows.append({index: len(rows), singular: label})
             mapping[local] = by_text[label]
         maps.append(mapping)
+    if unresolved:
+        # A partial vocabulary cannot assign global IDs to unresolved sources.
+        # Validate known dictionaries, but preserve physical IDs for this view.
+        return None, None
     frame = pd.DataFrame(rows, columns=[index, singular]).set_index(singular)
     return frame, maps
 
@@ -1236,6 +1243,10 @@ def _merged_source_info(sources, tasks, subtasks):
 
 
 def _merged_source_stats(sources, episodes_table):
+    controls = tuple(name for name in _CONTROLS if name != "subtask_index"
+                     or all(source.get("subtasks") is not None
+                            or name not in json.loads(source["info"])["features"]
+                            for source in sources))
     values = [source.get("stats") for source in sources]
     if all(value is None for value in values):
         return None
@@ -1276,14 +1287,14 @@ def _merged_source_stats(sources, episodes_table):
                                 episode[name] = [value + episode_offset
                                                  for value in episode[name]]
                     decoded_rows.append(stats)
-        for name in _CONTROLS:
+        for name in controls:
             parts = [row[name] for row in decoded_rows if name in row
                      and row[name].get("count") is not None]
             if parts:
                 merged[name] = _merge_stats(parts)
         return _numpy_stats(merged)
     fields_by_name = {}
-    for name in _CONTROLS:
+    for name in controls:
         fields = ["stats/%s/%s" % (name, stat)
                   for stat in ("min", "max", "mean", "std", "count")]
         if all(field in columns for field in fields):
@@ -1538,7 +1549,7 @@ def _validate_component_metadata(features, total_tasks, tasks, subtasks):
             % (task_count, total_tasks))
     has_subtasks = subtasks is not None
     has_subtask_feature = "subtask_index" in features
-    if has_subtasks != has_subtask_feature:
+    if has_subtasks and not has_subtask_feature:
         raise ValueError(
             "Paimon LeRobot subtask metadata does not match the "
             "subtask_index feature.")
@@ -1921,6 +1932,8 @@ def _attach_task_labels(rows, task_names, subtask_names):
             subtask_index = row["subtask_index"]
             row["subtask"] = (None if subtask_index is None
                               else subtask_names[operator.index(subtask_index)])
+        elif "subtask_index" in row:
+            row["subtask"] = None
 
 
 def _decode_video_windows(

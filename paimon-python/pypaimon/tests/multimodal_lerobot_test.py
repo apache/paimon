@@ -3027,8 +3027,7 @@ class LeRobotValidationTest(unittest.TestCase):
         import pandas as pd
 
         info = {"features": {"subtask_index": {}}}
-        with self.assertRaisesRegex(ValueError, "subtasks.parquet is missing"):
-            _subtask_indices(None, info)
+        self.assertIsNone(_subtask_indices(None, info))
         reordered = pa.Table.from_pandas(pd.DataFrame(
             {"subtask_index": [1, 0]},
             index=pd.Index(["reach", "grasp"], name="instruction"),
