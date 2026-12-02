@@ -20,7 +20,7 @@ package org.apache.paimon.spark.sql
 
 import org.apache.paimon.catalog.Identifier
 import org.apache.paimon.schema.Schema
-import org.apache.paimon.spark.PaimonSparkTestBase
+import org.apache.paimon.spark.{PaimonSparkTestBase, SparkCatalog}
 import org.apache.paimon.types.{DataTypes, VectorType}
 import org.apache.paimon.utils.ExceptionUtils
 
@@ -412,15 +412,7 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
       val location = loadTable("q").location()
       val fileIO = loadTable("q").fileIO()
 
-      val e = intercept[RuntimeException] {
-        sql("REPLACE TABLE q AS SELECT * FROM q WHERE dt = 'a'")
-      }
-      val messages = Iterator
-        .iterate(e: Throwable)(_.getCause)
-        .takeWhile(_ != null)
-        .map(t => String.valueOf(t.getMessage))
-        .mkString(" | ")
-      Assertions.assertTrue(messages.contains("Cannot replace table"), messages)
+      assertCannotReplace("REPLACE TABLE q AS SELECT * FROM q WHERE dt = 'a'", nonAtomicReplace)
 
       Assertions.assertTrue(sql("SHOW TABLES").collect().exists(_.getString(1) == "q"))
       Assertions.assertTrue(fileIO.exists(location))
@@ -437,7 +429,16 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
       sql("CREATE TABLE t (id INT, dt STRING) USING paimon")
       sql("INSERT INTO t VALUES (1, 'x'), (2, 'y')")
 
-      sql("CREATE OR REPLACE TABLE t AS SELECT * FROM src WHERE id IN (SELECT id FROM t)")
+      sql(
+        "CREATE OR REPLACE TABLE t TBLPROPERTIES ('k' = 'v') " +
+          "AS SELECT * FROM src WHERE id IN (SELECT id FROM t)")
+
+      checkAnswer(sql("SELECT * FROM t ORDER BY id"), Row(1, "a") :: Row(2, "b") :: Nil)
+      val options = loadTable("t").options()
+      Assertions.assertEquals("v", options.get("k"))
+      Assertions.assertTrue(options.asScala.keys.forall(!_.contains(marker)), options.toString)
+
+      sql("CREATE OR REPLACE TABLE t AS SELECT * FROM src WHERE id <= (SELECT max(id) FROM t)")
 
       checkAnswer(sql("SELECT * FROM t ORDER BY id"), Row(1, "a") :: Row(2, "b") :: Nil)
     }
@@ -450,22 +451,451 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
       sql("CREATE TABLE q (id INT, dt STRING) USING paimon PARTITIONED BY (dt)")
       sql("INSERT INTO q VALUES (1, 'x'), (2, 'y')")
 
-      val e = intercept[RuntimeException] {
-        sql("REPLACE TABLE q AS SELECT * FROM src WHERE id IN (SELECT id FROM q)")
-      }
-      val messages = Iterator
-        .iterate(e: Throwable)(_.getCause)
-        .takeWhile(_ != null)
-        .map(t => String.valueOf(t.getMessage))
-        .mkString(" | ")
-      Assertions.assertTrue(messages.contains("Cannot replace table"), messages)
+      assertCannotReplace(
+        "REPLACE TABLE q AS SELECT * FROM src WHERE id IN (SELECT id FROM q)",
+        nonAtomicReplace)
+      // Spark 3.2 and 3.3 rewrite IN into a join, but keep a scalar subquery.
+      assertCannotReplace(
+        "REPLACE TABLE q AS SELECT * FROM src WHERE id > (SELECT max(id) FROM q)",
+        nonAtomicReplace)
 
       checkAnswer(sql("SELECT * FROM q ORDER BY id"), Row(1, "x") :: Row(2, "y") :: Nil)
     }
   }
 
+  // The catalog rejects switching to this strategy in place and falls back to drop-and-create.
+  private def entropyTemplateProperties(dir: java.io.File): String =
+    s"""TBLPROPERTIES (
+       |  'data-file.external-paths.strategy' = 'entropy-inject-template',
+       |  'data-file.external-paths' = 'file://${dir.getCanonicalPath}/{hash}/t')""".stripMargin
+
+  Seq("REPLACE", "CREATE OR REPLACE").foreach {
+    verb =>
+      test(s"Paimon DDL: self-referencing $verb the catalog cannot do in place keeps the table") {
+        withTempDir {
+          dir =>
+            withTable("t") {
+              sql("CREATE TABLE t (id INT) USING paimon")
+              sql("INSERT INTO t VALUES (7), (8)")
+
+              assertCannotReplace(
+                s"$verb TABLE t USING paimon ${entropyTemplateProperties(dir)} AS SELECT * FROM t",
+                catalogRejected,
+                "Switching to or from entropy-inject-template")
+
+              checkAnswer(sql("SELECT * FROM t ORDER BY id"), Row(7) :: Row(8) :: Nil)
+            }
+        }
+      }
+  }
+
+  test("Paimon DDL: a reads-table marker in OPTIONS does not turn the rejection off") {
+    withTempDir {
+      dir =>
+        withTable("t") {
+          sql("CREATE TABLE t (id INT) USING paimon")
+          sql("INSERT INTO t VALUES (7), (8)")
+
+          // Spark merges OPTIONS over TBLPROPERTIES when it builds the staged properties.
+          assertCannotReplace(
+            s"REPLACE TABLE t USING paimon OPTIONS ('$marker' = 'false') " +
+              s"${entropyTemplateProperties(dir)} AS SELECT * FROM t",
+            catalogRejected,
+            "Switching to or from entropy-inject-template"
+          )
+
+          checkAnswer(sql("SELECT * FROM t ORDER BY id"), Row(7) :: Row(8) :: Nil)
+        }
+        // Spark also copies OPTIONS as `option.<key>`; neither form is stored.
+        withTable("x") {
+          sql(s"CREATE TABLE x (id INT) USING paimon OPTIONS ('$marker' = 'true')")
+
+          val options = loadTable("x").options().asScala
+          Assertions.assertTrue(options.keys.forall(!_.contains(marker)), options.toString)
+        }
+    }
+  }
+
+  test("Paimon DDL: self-referencing RTAS into a system table is rejected by the catalog") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT) USING paimon")
+      sql("INSERT INTO t VALUES (7), (8)")
+
+      val e = intercept[Exception](sql("REPLACE TABLE `t$ro` AS SELECT * FROM t"))
+      assert(
+        ExceptionUtils.findThrowableWithMessage(e, "for system table").isPresent,
+        ExceptionUtils.stringifyException(e))
+
+      checkAnswer(sql("SELECT * FROM t ORDER BY id"), Row(7) :: Row(8) :: Nil)
+    }
+  }
+
+  test("Paimon DDL: RTAS the catalog cannot replace in place drops and re-creates the table") {
+    withTempDir {
+      dir =>
+        withTable("t", "src") {
+          sql("CREATE TABLE src (id INT) USING paimon")
+          sql("INSERT INTO src VALUES (1)")
+          sql("CREATE TABLE t (id INT) USING paimon")
+          sql("INSERT INTO t VALUES (7), (8)")
+
+          sql(
+            s"REPLACE TABLE t USING paimon ${entropyTemplateProperties(dir)} AS SELECT * FROM src")
+
+          checkAnswer(sql("SELECT * FROM t"), Row(1) :: Nil)
+          // A new table starts its schema chain again, an in-place replace appends to it.
+          Assertions.assertEquals(0L, loadTable("t").schema().id())
+          Assertions.assertEquals(
+            "entropy-inject-template",
+            loadTable("t").options().get("data-file.external-paths.strategy"))
+        }
+    }
+  }
+
+  test("Paimon DDL: self-referencing RTAS on a materialized table keeps the table") {
+    withTable("m") {
+      sql("CREATE TABLE m (id INT) USING paimon TBLPROPERTIES ('type' = 'materialized-table')")
+      sql("INSERT INTO m VALUES (7), (8)")
+
+      assertCannotReplace(
+        "REPLACE TABLE m USING paimon TBLPROPERTIES ('type' = 'materialized-table') " +
+          "AS SELECT * FROM m",
+        catalogRejected,
+        "Replacing it with a table of type 'materialized-table' drops"
+      )
+
+      checkAnswer(sql("SELECT * FROM m ORDER BY id"), Row(7) :: Row(8) :: Nil)
+    }
+  }
+
+  test("Paimon DDL: self-referencing RTAS the table defaults make another type keeps the table") {
+    withTempDir {
+      dir =>
+        val conf = "spark.sql.catalog.paimon_td"
+        spark.conf.set(conf, classOf[SparkCatalog].getName)
+        spark.conf.set(s"$conf.warehouse", dir.getCanonicalPath)
+        spark.conf.set(s"$conf.table-default.type", "materialized-table")
+        try {
+          sql("CREATE DATABASE paimon_td.db")
+          withTable("paimon_td.db.t") {
+            sql(
+              "CREATE TABLE paimon_td.db.t (id INT) USING paimon TBLPROPERTIES ('type' = 'table')")
+            sql("INSERT INTO paimon_td.db.t VALUES (7), (8)")
+
+            assertCannotReplace(
+              "REPLACE TABLE paimon_td.db.t AS SELECT * FROM paimon_td.db.t",
+              catalogRejected,
+              "Replacing it with a table of type 'materialized-table' drops")
+
+            checkAnswer(sql("SELECT * FROM paimon_td.db.t ORDER BY id"), Row(7) :: Row(8) :: Nil)
+
+            // A lake-stream table keeps the catalog's own error.
+            withTable("paimon_td.db.ls") {
+              sql(
+                "CREATE TABLE paimon_td.db.ls (id INT) USING paimon " +
+                  "TBLPROPERTIES ('type' = 'table', 'lakestream.enabled' = 'true')")
+              val e = intercept[Exception] {
+                sql("REPLACE TABLE paimon_td.db.ls AS SELECT * FROM paimon_td.db.ls")
+              }
+              assert(
+                ExceptionUtils.findThrowableWithMessage(e, "for lake-stream table").isPresent,
+                ExceptionUtils.stringifyException(e))
+            }
+
+            // The catalog itself rejects a branch target.
+            sql("CALL paimon_td.sys.create_tag(table => 'db.t', tag => 'tg')")
+            sql("CALL paimon_td.sys.create_branch(table => 'db.t', branch => 'b', tag => 'tg')")
+            val e = intercept[Exception] {
+              sql("REPLACE TABLE paimon_td.db.`t$branch_b` AS SELECT * FROM paimon_td.db.t")
+            }
+            assert(
+              ExceptionUtils.findThrowableWithMessage(e, "for branch table").isPresent,
+              ExceptionUtils.stringifyException(e))
+
+            // An explicit type wins over the table default, so this replaces in place.
+            sql(
+              "REPLACE TABLE paimon_td.db.t TBLPROPERTIES ('type' = 'table') " +
+                "AS SELECT * FROM paimon_td.db.t")
+            checkAnswer(sql("SELECT * FROM paimon_td.db.t ORDER BY id"), Row(7) :: Row(8) :: Nil)
+            checkAnswer(sql("SELECT max(schema_id) FROM paimon_td.db.`t$schemas`"), Row(1L) :: Nil)
+          }
+        } finally {
+          Seq(conf, s"$conf.warehouse", s"$conf.table-default.type").foreach(spark.conf.unset)
+        }
+    }
+  }
+
+  test("Paimon DDL: non-atomic RTAS reading a branch or system table of the table keeps it") {
+    withTable("q", "src") {
+      sql("CREATE TABLE src (id INT, dt STRING) USING paimon")
+      sql("INSERT INTO src VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+      sql("CREATE TABLE q (id INT, dt STRING) USING paimon PARTITIONED BY (dt)")
+      // Unlike the rows any replace from src would write.
+      sql("INSERT INTO q VALUES (7, 'a'), (8, 'b')")
+      sql("CALL paimon.sys.create_tag(table => 'test.q', tag => 'tg')")
+      sql("CALL paimon.sys.create_branch(table => 'test.q', branch => 'b', tag => 'tg')")
+
+      assertCannotReplace("REPLACE TABLE q AS SELECT * FROM `q$branch_b`", nonAtomicReplace)
+      assertCannotReplace(
+        "REPLACE TABLE q AS SELECT * FROM src WHERE id <= (SELECT count(*) FROM `q$snapshots`)",
+        nonAtomicReplace)
+      // In place, a system table is read after the truncate, so it cannot be pinned either.
+      assertCannotReplace(
+        "REPLACE TABLE q PARTITIONED BY (dt) AS SELECT * FROM src " +
+          "WHERE id <= (SELECT count(*) FROM `q$snapshots`)",
+        "q$snapshots, which is read after the replace"
+      )
+      assertCannotReplace(
+        "REPLACE TABLE q PARTITIONED BY (dt) AS SELECT * FROM src " +
+          "WHERE id <= (SELECT count(*) FROM `q$branch_main$snapshots`)",
+        "q$branch_main$snapshots, which is read after the replace"
+      )
+      withTempView("s") {
+        // A view of a cached DataFrame keeps its plan, so Spark 3.2 and 3.3 substitute the cache.
+        val cached = spark.table("`q$snapshots`").select("snapshot_id").cache()
+        cached.createOrReplaceTempView("s")
+        try {
+          assertCannotReplace(
+            "REPLACE TABLE q AS SELECT * FROM src WHERE id <= (SELECT count(*) FROM s)",
+            nonAtomicReplace)
+          // On Spark 3.2 and 3.3 the cached plan reads the system table when it fills.
+          assertCannotReplace(
+            "REPLACE TABLE q PARTITIONED BY (dt) AS SELECT * FROM src " +
+              "WHERE id <= (SELECT count(*) FROM s)",
+            if (gteqSpark3_4) "through q$snapshots, which is read after"
+            else "through a cached plan, which is read after"
+          )
+        } finally {
+          cached.unpersist()
+        }
+      }
+
+      val rows = Row(7, "a") :: Row(8, "b") :: Nil
+      checkAnswer(sql("SELECT * FROM q ORDER BY id"), rows)
+      checkAnswer(sql("SELECT * FROM `q$branch_b` ORDER BY id"), rows)
+
+      // Only the main branch is truncated, so a system table of branch b is read as it is:
+      // one snapshot, against at least two on main.
+      sql("INSERT INTO q VALUES (9, 'c')")
+      sql(
+        "REPLACE TABLE q PARTITIONED BY (dt) AS SELECT * FROM src " +
+          "WHERE id <= (SELECT count(*) FROM `q$branch_b$snapshots`)")
+      checkAnswer(sql("SELECT * FROM q ORDER BY id"), Row(1, "a") :: Nil)
+    }
+  }
+
+  test("Paimon DDL: RTAS reading a system table of the table reads the old rows") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT, dt STRING) USING paimon")
+      sql("INSERT INTO t VALUES (1, 'a'), (2, 'b')")
+
+      sql("REPLACE TABLE t AS SELECT * FROM `t$ro`")
+
+      checkAnswer(sql("SELECT * FROM t ORDER BY id"), Row(1, "a") :: Row(2, "b") :: Nil)
+    }
+    withTable("t", "src") {
+      sql("CREATE TABLE src (id INT, dt STRING) USING paimon")
+      sql("INSERT INTO src VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+      sql("CREATE TABLE t (id INT, dt STRING) USING paimon PARTITIONED BY (dt)")
+      sql("INSERT INTO t VALUES (7, 'a'), (8, 'b')")
+
+      // A global system table computes its rows when it is loaded, before the replace.
+      sql(
+        "REPLACE TABLE t PARTITIONED BY (dt) AS SELECT * FROM src WHERE id <= (" +
+          "SELECT sum(record_count) FROM paimon.sys.`partitions` " +
+          "WHERE database_name = 'test' AND table_name = 't')")
+
+      checkAnswer(sql("SELECT * FROM t ORDER BY id"), Row(1, "a") :: Row(2, "b") :: Nil)
+      // Replaced in place, so the schema history is kept.
+      checkAnswer(sql("SELECT max(schema_id) FROM `t$schemas`"), Row(1L) :: Nil)
+    }
+  }
+
+  test("Paimon DDL: non-atomic RTAS reading the cached table keeps the table") {
+    withTable("q") {
+      sql("CREATE TABLE q (id INT, dt STRING) USING paimon PARTITIONED BY (dt)")
+      sql("INSERT INTO q VALUES (1, 'a'), (2, 'b')")
+      sql("CACHE TABLE q")
+      try {
+        assertCannotReplace("REPLACE TABLE q AS SELECT * FROM q", nonAtomicReplace)
+      } finally {
+        sql("UNCACHE TABLE IF EXISTS q")
+      }
+
+      checkAnswer(sql("SELECT * FROM q ORDER BY id"), Row(1, "a") :: Row(2, "b") :: Nil)
+    }
+  }
+
+  test("Paimon DDL: RTAS reading a tag of the table through read options reads the tag") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT) USING paimon")
+      sql("INSERT INTO t VALUES (1)")
+      sql("CALL paimon.sys.create_tag(table => 'test.t', tag => 'tg')")
+      sql("INSERT INTO t VALUES (2)")
+
+      spark.read.option("scan.tag-name", "tg").table("t").writeTo("t").replace()
+
+      checkAnswer(sql("SELECT * FROM t"), Row(1) :: Nil)
+    }
+  }
+
+  test("Paimon DDL: RTAS reading a branch of the table through read options reads the branch") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT) USING paimon")
+      sql("INSERT INTO t VALUES (1)")
+      sql("CALL paimon.sys.create_tag(table => 'test.t', tag => 'tg')")
+      sql("CALL paimon.sys.create_branch(table => 'test.t', branch => 'b', tag => 'tg')")
+      sql("INSERT INTO t VALUES (2)")
+
+      spark.read.option("branch", "b").table("t").writeTo("t").replace()
+
+      checkAnswer(sql("SELECT * FROM t"), Row(1) :: Nil)
+    }
+  }
+
+  private val nonAtomicReplace = "requires a non-atomic drop-and-create"
+  private val marker = SparkCatalog.REPLACE_READS_TABLE
+  private val catalogRejected = "the catalog cannot replace it in place."
+
+  private def assertCannotReplace(statement: String, reasons: String*): Unit =
+    assertCannotReplace(() => sql(statement), reasons: _*)
+
+  private def assertCannotReplace(replace: () => Unit, reasons: String*): Unit = {
+    val e = intercept[Exception](replace())
+    val rejected = Iterator
+      .iterate[Throwable](e)(_.getCause)
+      .takeWhile(_ != null)
+      .exists {
+        t =>
+          val message = String.valueOf(t.getMessage)
+          message.contains("Cannot replace table") && reasons.forall(message.contains)
+      }
+    assert(rejected, ExceptionUtils.stringifyException(e))
+  }
+
+  test(
+    "Paimon DDL: self-referencing RTAS with a dynamic partition pruning join reads the old rows") {
+    // The runtime filter plans the splits again when the query runs, after the truncate.
+    withSparkSQLConf(
+      "spark.sql.optimizer.dynamicPartitionPruning.enabled" -> "true",
+      "spark.sql.optimizer.dynamicPartitionPruning.reuseBroadcastOnly" -> "false",
+      "spark.sql.optimizer.dynamicPartitionPruning.useStats" -> "false",
+      "spark.sql.optimizer.dynamicPartitionPruning.fallbackFilterRatio" -> "1.0"
+    ) {
+      withTable("q", "d") {
+        sql("CREATE TABLE q (id INT, dt STRING) USING paimon PARTITIONED BY (dt)")
+        sql("INSERT INTO q VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+        // A comparison, unlike a bare boolean column, counts as a selective filter for DPP.
+        sql("CREATE TABLE d (dt STRING, keep INT) USING paimon")
+        sql("INSERT INTO d VALUES ('a', 1), ('b', 0)")
+
+        val select = "SELECT q.id, q.dt FROM q JOIN d ON q.dt = d.dt WHERE d.keep = 1"
+        val plan = sql(s"EXPLAIN $select").head().getString(0)
+        assert(plan.contains("dynamicpruning#"), plan)
+
+        sql(s"REPLACE TABLE q PARTITIONED BY (dt) AS $select")
+
+        checkAnswer(sql("SELECT * FROM q"), Row(1, "a") :: Nil)
+      }
+    }
+  }
+
+  test("Paimon DDL: self-referencing RTAS reading a lazily cached pruning join keeps the table") {
+    withSparkSQLConf(
+      "spark.sql.optimizer.dynamicPartitionPruning.enabled" -> "true",
+      "spark.sql.optimizer.dynamicPartitionPruning.reuseBroadcastOnly" -> "false",
+      "spark.sql.optimizer.dynamicPartitionPruning.useStats" -> "false",
+      "spark.sql.optimizer.dynamicPartitionPruning.fallbackFilterRatio" -> "1.0"
+    ) {
+      withTempView("v") {
+        withTable("q", "d") {
+          sql("CREATE TABLE q (id INT, dt STRING) USING paimon PARTITIONED BY (dt)")
+          sql("INSERT INTO q VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+          sql("CREATE TABLE d (dt STRING, keep INT) USING paimon")
+          sql("INSERT INTO d VALUES ('a', 1), ('b', 0)")
+          sql(
+            "CACHE LAZY TABLE v AS SELECT q.id, q.dt FROM q JOIN d ON q.dt = d.dt WHERE d.keep = 1")
+          try {
+            val replace = "REPLACE TABLE q PARTITIONED BY (dt) AS SELECT * FROM v"
+            if (gteqSpark3_4) {
+              sql(replace)
+              checkAnswer(sql("SELECT * FROM q ORDER BY id"), Row(1, "a") :: Nil)
+            } else {
+              // Spark 3.2 and 3.3 build the cached plan before the replace, so it cannot be pinned.
+              assertCannotReplace(replace, "through a cached plan, which is read after")
+              checkAnswer(
+                sql("SELECT * FROM q ORDER BY id"),
+                Row(1, "a") :: Row(2, "b") :: Row(3, "c") :: Nil)
+            }
+          } finally {
+            sql("UNCACHE TABLE IF EXISTS v")
+          }
+        }
+      }
+    }
+  }
+
+  test(
+    "Paimon DDL: self-referencing RTAS on a table with an explicit scan mode reads the old rows") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT) USING paimon TBLPROPERTIES ('scan.mode' = 'latest-full')")
+      sql("INSERT INTO t VALUES (1), (2)")
+
+      sql("REPLACE TABLE t AS SELECT * FROM t")
+
+      checkAnswer(sql("SELECT * FROM t ORDER BY id"), Row(1) :: Row(2) :: Nil)
+
+      // A delta of the latest snapshot would be the truncate.
+      sql("ALTER TABLE t SET TBLPROPERTIES ('scan.mode' = 'latest-delta')")
+      assertCannotReplace("REPLACE TABLE t AS SELECT * FROM t", "in scan mode 'latest-delta'")
+      sql("ALTER TABLE t SET TBLPROPERTIES ('scan.mode' = 'latest-full')")
+      checkAnswer(sql("SELECT * FROM t ORDER BY id"), Row(1) :: Row(2) :: Nil)
+
+      if (gteqSpark3_4) {
+        // The read option is applied over the pinned table, so it cannot be pinned.
+        assertCannotReplace(
+          () => spark.read.option("scan.mode", "latest-full").table("t").writeTo("t").replace(),
+          "in its read options")
+        checkAnswer(sql("SELECT * FROM t ORDER BY id"), Row(1) :: Row(2) :: Nil)
+
+        spark.read.option("scan.mode", "default").table("t").writeTo("t").replace()
+        checkAnswer(sql("SELECT * FROM t ORDER BY id"), Row(1) :: Row(2) :: Nil)
+      } else {
+        // Spark 3.2 and 3.3 accept the read option.
+        spark.read.option("scan.mode", "latest-full").table("t").writeTo("t").replace()
+        checkAnswer(sql("SELECT * FROM t ORDER BY id"), Row(1) :: Row(2) :: Nil)
+      }
+    }
+    withTable("f") {
+      sql(
+        "CREATE TABLE f (id INT) USING paimon " +
+          "TBLPROPERTIES ('scan.file-creation-time-millis' = '0')")
+      sql("INSERT INTO f VALUES (1), (2)")
+
+      assertCannotReplace(
+        "REPLACE TABLE f AS SELECT * FROM f",
+        "in scan mode 'from-file-creation-time'")
+
+      checkAnswer(sql("SELECT * FROM f ORDER BY id"), Row(1) :: Row(2) :: Nil)
+    }
+  }
+
+  test("Paimon DDL: self-referencing RTAS reading the lazily cached table replaces in place") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT) USING paimon")
+      sql("INSERT INTO t VALUES (1), (2)")
+      sql("CACHE LAZY TABLE t")
+      try {
+        sql("REPLACE TABLE t AS SELECT * FROM t")
+      } finally {
+        sql("UNCACHE TABLE IF EXISTS t")
+      }
+
+      checkAnswer(sql("SELECT * FROM t ORDER BY id"), Row(1) :: Row(2) :: Nil)
+    }
+  }
+
   test("Paimon DDL: self-referencing RTAS restating partitioning replaces in place") {
-    assume(gteqSpark3_4)
     withTable("q") {
       sql("CREATE TABLE q (id INT, dt STRING) USING paimon PARTITIONED BY (dt)")
       sql("INSERT INTO q VALUES (1, 'a'), (2, 'b'), (3, 'c')")
@@ -477,7 +907,6 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
   }
 
   test("Paimon DDL: self-referencing RTAS on an unpartitioned table replaces in place") {
-    assume(gteqSpark3_4)
     withTable("q2") {
       sql("CREATE TABLE q2 (id INT, dt STRING) USING paimon")
       sql("INSERT INTO q2 VALUES (1, 'a'), (2, 'b'), (3, 'c')")
@@ -612,7 +1041,6 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
   }
 
   test("Paimon DDL: REPLACE TABLE AS SELECT from same table preserves data") {
-    assume(gteqSpark3_4)
     withTable("t") {
       sql("""
             |CREATE TABLE t (id INT, data STRING)
@@ -628,7 +1056,8 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
   }
 
   test("Paimon DDL: REPLACE TABLE AS SELECT with time travel reads specified snapshot") {
-    assume(gteqSpark3_4)
+    // VERSION AS OF needs Spark 3.3.
+    assume(gteqSpark3_3)
     withTable("t") {
       sql("""
             |CREATE TABLE t (id INT, data STRING)

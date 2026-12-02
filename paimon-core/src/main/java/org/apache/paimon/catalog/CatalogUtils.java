@@ -131,6 +131,15 @@ public class CatalogUtils {
         }
     }
 
+    /**
+     * Whether {@link AbstractCatalog#replaceTable} drops and re-creates {@code existing} instead of
+     * replacing it in place, given the target options with the table defaults applied.
+     */
+    public static boolean replaceDropsTable(Table existing, Map<String, String> targetOptions) {
+        return !(existing instanceof FileStoreTable)
+                || Options.fromMap(targetOptions).get(CoreOptions.TYPE) != TableType.TABLE;
+    }
+
     public static boolean isTableInSystemDatabase(Identifier identifier) {
         return isSystemDatabase(identifier.getDatabaseName()) || identifier.isSystemTable();
     }

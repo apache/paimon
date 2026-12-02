@@ -695,6 +695,12 @@ class TableValuedFunctionsTest extends PaimonHiveTestBase with AdaptiveSparkPlan
       checkAnswer(
         sql(s"SELECT * FROM paimon_incremental_to_auto_tag('t', '2024-12-04') ORDER BY a"),
         Seq(Row(3, "c")))
+
+      // Reads between tags are not affected by the in-place replace, so they are not pinned.
+      sql(
+        "REPLACE TABLE t USING paimon TBLPROPERTIES ('primary-key' = 'a', 'bucket' = '1') " +
+          "AS SELECT * FROM paimon_incremental_to_auto_tag('t', '2024-12-02')")
+      checkAnswer(sql("SELECT * FROM t"), Seq(Row(2, "b")))
     }
   }
 
@@ -926,6 +932,42 @@ class TableValuedFunctionsTest extends PaimonHiveTestBase with AdaptiveSparkPlan
       .format("paimon")
       .option("incremental-between", s"$start,$end")
       .table(tableIdent)
+  }
+
+  test("self-referencing RTAS with a lateral vector search over the table is rejected") {
+    withTable("vector_search_source", "probe") {
+      createVectorSearchSource()
+      spark.sql("CREATE TABLE probe (gid BIGINT, embs ARRAY<FLOAT>, dt STRING) USING paimon")
+      // The search reads the target too when the outer side reads another table.
+      val selects = Seq("vector_search_source", "probe").map {
+        outer =>
+          s"""SELECT q.gid, q.embs, q.dt FROM $outer AS q, LATERAL (
+             |  SELECT gid AS nid FROM vector_search('vector_search_source', 'embs', q.embs, 3)
+             |) AS r""".stripMargin
+      }
+      for (
+        select <- selects;
+        (partitioning, reason) <- Seq(
+          "" -> "requires a non-atomic drop-and-create",
+          "PARTITIONED BY (dt)" -> "through a lateral vector search")
+      ) {
+        val e = intercept[Exception] {
+          spark.sql(s"REPLACE TABLE vector_search_source USING paimon $partitioning AS $select")
+        }
+        assert(
+          Iterator
+            .iterate[Throwable](e)(_.getCause)
+            .takeWhile(_ != null)
+            .exists {
+              t =>
+                val message = String.valueOf(t.getMessage)
+                message.contains("Cannot replace table") && message.contains(reason)
+            },
+          e.toString
+        )
+      }
+      assert(spark.catalog.tableExists("vector_search_source"))
+    }
   }
 
   private def createVectorSearchSource(): Unit = {

@@ -79,9 +79,16 @@ case class PaimonReplaceTableAsSelectStrategy(spark: SparkSession)
         else Snapshot.Operation.REPLACE_TABLE_AS_SELECT
       val writeOpts = new CaseInsensitiveStringMap(
         (writeOptions + (PaimonWriteOptions.OPERATION_OPTION -> operation.name())).asJava)
-      val pinnedQuery =
-        pinSnapshotInQuery(catalog, ident, analyzedQuery.get)
       if (canAtomicReplace(catalog, ident, qualifiedSpec, parts)) {
+        val (stagedSpec, pinnedQuery) =
+          if (readsTable(catalog, ident, analyzedQuery.get)) {
+            checkInPlaceReads(catalog, ident, analyzedQuery.get)
+            (
+              markSpecReadsTable(qualifiedSpec),
+              pinSnapshotInQuery(catalog, ident, analyzedQuery.get))
+          } else {
+            (qualifiedSpec, analyzedQuery.get)
+          }
         PaimonTableAsSelectWriteExec.prepare(
           AtomicReplaceTableAsSelectExec(
             catalog.asInstanceOf[StagingTableCatalog],
@@ -89,7 +96,7 @@ case class PaimonReplaceTableAsSelectStrategy(spark: SparkSession)
             parts,
             pinnedQuery,
             planLater(query),
-            qualifiedSpec,
+            stagedSpec,
             writeOpts,
             orCreate = orCreate,
             invalidateCache
@@ -101,7 +108,7 @@ case class PaimonReplaceTableAsSelectStrategy(spark: SparkSession)
             catalog,
             ident,
             parts,
-            pinnedQuery,
+            analyzedQuery.get,
             planLater(query),
             qualifiedSpec,
             writeOpts,

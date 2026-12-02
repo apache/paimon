@@ -38,6 +38,7 @@ import org.apache.paimon.spark.catalog.functions.FunctionIdentifierConverter;
 import org.apache.paimon.spark.catalog.functions.PaimonFunctions;
 import org.apache.paimon.spark.catalyst.analysis.PaimonGeneratedColumn;
 import org.apache.paimon.spark.utils.CatalogUtils;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FormatTable;
 import org.apache.paimon.table.iceberg.IcebergTable;
 import org.apache.paimon.table.lance.LanceTable;
@@ -144,6 +145,12 @@ public class SparkCatalog extends SparkBaseCatalog
     }
 
     private static final String PRIMARY_KEY_IDENTIFIER = "primary-key";
+
+    /**
+     * Set by the RTAS strategies when the query reads the table being replaced. Dropping that table
+     * first would delete the files the query still has to read, so it must be replaced in place.
+     */
+    public static final String REPLACE_READS_TABLE = "__paimon_replace_reads_table";
 
     private Catalog catalog;
     private String defaultDatabase;
@@ -553,8 +560,13 @@ public class SparkCatalog extends SparkBaseCatalog
             Transform[] partitions,
             Map<String, String> properties)
             throws NoSuchNamespaceException, NoSuchTableException {
+        // Spark merges OPTIONS after TBLPROPERTIES, so do not let a value turn the guard off.
+        boolean queryReadsTable = properties.containsKey(REPLACE_READS_TABLE);
         org.apache.paimon.catalog.Identifier tableIdent = toIdentifier(ident, catalogName);
         Schema targetSchema = toInitialSchema(schema, partitions, properties);
+        if (queryReadsTable) {
+            checkReplacesDataTable(ident, tableIdent, targetSchema);
+        }
 
         try {
             catalog.replaceTable(tableIdent, targetSchema, false);
@@ -562,6 +574,9 @@ public class SparkCatalog extends SparkBaseCatalog
         } catch (Catalog.TableNotExistException e) {
             throw new NoSuchTableException(ident);
         } catch (UnsupportedOperationException e) {
+            if (queryReadsTable) {
+                throw cannotReplaceTableReadByQuery(ident, e);
+            }
             // Catalog cannot replace in-place; fall back to drop+create, losing snapshot history.
             LOG.warn(
                     "Catalog {} does not support replaceTable, falling back to drop+create for {}.",
@@ -588,6 +603,57 @@ public class SparkCatalog extends SparkBaseCatalog
             throw new NoSuchNamespaceException(ident.namespace());
         }
         return new RollbackStagedTable(loadTable(ident), () -> {});
+    }
+
+    /**
+     * Rejects up front what {@link org.apache.paimon.catalog.CatalogUtils#replaceDropsTable}
+     * reports the catalog would drop and re-create.
+     */
+    private void checkReplacesDataTable(
+            Identifier ident, org.apache.paimon.catalog.Identifier tableIdent, Schema targetSchema)
+            throws NoSuchTableException {
+        // The catalog rejects these targets itself, before touching the table.
+        if (org.apache.paimon.catalog.CatalogUtils.isTableInSystemDatabase(tableIdent)
+                || tableIdent.getBranchName() != null) {
+            return;
+        }
+        org.apache.paimon.table.Table existing;
+        try {
+            existing = catalog.getTable(tableIdent);
+        } catch (Catalog.TableNotExistException e) {
+            throw new NoSuchTableException(ident);
+        }
+        // The catalog decides after adding its table defaults.
+        Map<String, String> targetOptions =
+                new HashMap<>(
+                        org.apache.paimon.catalog.CatalogUtils.tableDefaultOptions(
+                                catalog.options()));
+        targetOptions.putAll(targetSchema.options());
+        if (org.apache.paimon.catalog.CatalogUtils.replaceDropsTable(existing, targetOptions)) {
+            // Keep the catalog's own error for a table it refuses to replace at all.
+            org.apache.paimon.catalog.CatalogUtils.checkNotLakeStreamTable(
+                    existing, tableIdent, "replaceTable");
+            String reason =
+                    existing instanceof FileStoreTable
+                            ? "Replacing it with a table of type '"
+                                    + Options.fromMap(targetOptions).get(TYPE)
+                                    + "' drops and re-creates it."
+                            : "A table that is not a Paimon data table is replaced by dropping"
+                                    + " and re-creating it.";
+            throw cannotReplaceTableReadByQuery(ident, new UnsupportedOperationException(reason));
+        }
+    }
+
+    private static UnsupportedOperationException cannotReplaceTableReadByQuery(
+            Identifier ident, UnsupportedOperationException cause) {
+        String reason = cause.getMessage() == null ? cause.toString() : cause.getMessage();
+        return new UnsupportedOperationException(
+                String.format(
+                        "Cannot replace table %s because the replacement query reads from the "
+                                + "same table and the catalog cannot replace it in place. "
+                                + "Write the query result to a temporary table first. Cause: %s",
+                        ident, reason),
+                cause);
     }
 
     private SchemaChange toSchemaChange(Identifier ident, TableChange change) {
@@ -703,6 +769,9 @@ public class SparkCatalog extends SparkBaseCatalog
             }
         }
         normalizedProperties.remove(TableCatalog.PROP_PROVIDER);
+        normalizedProperties.remove(REPLACE_READS_TABLE);
+        // Spark also copies OPTIONS with this prefix.
+        normalizedProperties.remove(TableCatalog.OPTION_PREFIX + REPLACE_READS_TABLE);
         normalizedProperties.remove(PRIMARY_KEY_IDENTIFIER);
         normalizedProperties.remove(TableCatalog.PROP_COMMENT);
         if (normalizedProperties.containsKey(TableCatalog.PROP_LOCATION)) {
