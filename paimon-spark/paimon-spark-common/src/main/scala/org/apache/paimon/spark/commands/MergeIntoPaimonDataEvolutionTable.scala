@@ -677,7 +677,15 @@ case class MergeIntoPaimonDataEvolutionTable(
         val targetScan =
           if (staticTargetPruned) createNewScanPlan(tableSplits, targetRelation)
           else targetRelation
-        val targetDss = createDataset(sparkSession, targetScan)
+        // Bind the target RowID before joining. Spark 3.2 can otherwise add metadata columns
+        // to the source UNION while resolving the RowID projection above the join.
+        val neededMetadata = targetRelation.metadataOutput.filter {
+          attr =>
+            !targetScan.outputSet.contains(attr) &&
+            (attr.name == ROW_ID_NAME || matchedCondition.references.contains(attr))
+        }
+        val probe = targetScan.copy(output = targetScan.output ++ neededMetadata)
+        val targetDss = createDataset(sparkSession, probe)
         findRelatedFirstRowIds(
           targetDss.alias("_left").join(sourceDss, toColumn(matchedCondition), "inner"),
           sparkSession,
