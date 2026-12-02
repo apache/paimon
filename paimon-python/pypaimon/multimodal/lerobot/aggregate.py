@@ -29,7 +29,6 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pypaimon import Schema as PaimonSchema
-from pypaimon.catalog.catalog_exception import DatabaseNotExistException, TableNotExistException
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.multimodal.arrow_utils import strict_arrow_table
 from pypaimon.multimodal.lerobot.loader import (
@@ -607,18 +606,15 @@ def _store_read_control_stats(metadata, plans):
         rows, schema=metadata["datasets_table"].schema)
 
 
-def _resolve_import_target(connection, table_name, if_exists):
+def _resolve_import_target(connection, table_name, append):
     from pypaimon.multimodal.connection import _table_exists
 
     prefix = connection._identifier(table_name)
     frames_name = _companion_identifier(prefix, "_frames")
-    if if_exists == "append":
-        try:
-            return connection.get_table(frames_name)
-        except (DatabaseNotExistException, TableNotExistException):
-            pass
-    elif _table_exists(connection.catalog, frames_name):
-        raise ValueError("LeRobot target %s already exists; use if_exists='append' to append." % frames_name)
+    if append:
+        return connection.get_table(frames_name)
+    if _table_exists(connection.catalog, frames_name):
+        raise ValueError("LeRobot target %s already exists; use a new target table." % frames_name)
 
     for suffix in _TABLE_SUFFIXES.values():
         companion = _companion_identifier(prefix, suffix)
@@ -631,7 +627,7 @@ def _resolve_import_target(connection, table_name, if_exists):
 def _import_sources(connection, table_name, sources, batch_size, options,
                     source_options, tag_name, parallelism=1,
                     dataset_name=None, extra_dataset_fields=None,
-                    schema_evolution=True, if_exists="error", max_parallelism=None):
+                    schema_evolution=True, append=False, max_parallelism=None):
     from functools import partial
     from pypaimon.multimodal.lerobot.api import _create_target_table, _validated_counts
 
@@ -641,7 +637,7 @@ def _import_sources(connection, table_name, sources, batch_size, options,
         _require_ray()
         sources = [_ray_source_uri(source) for source in sources]
     _validate_source_kerberos(sources, source_options, "LeRobot")
-    table = _resolve_import_target(connection, table_name, if_exists)
+    table = _resolve_import_target(connection, table_name, append)
     with ExitStack() as stack:
         plans = []
         for ordinal, source in enumerate(sources):
@@ -671,18 +667,14 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                           "metadata": _load_dataset_metadata(dataset, info, resolved)})
         existing = None
         if table is not None:
-            if options and any(table.raw_table.table_schema.options.get(str(key)) != str(value)
-                               for key, value in options.items()):
+            if options:
                 raise ValueError("LeRobot append cannot change table options.")
             from pypaimon.multimodal.lerobot.dataset import (
                 _read_arrow, _source_dataset_ranges,
             )
             identifiers = _companion_table_identifiers(table.raw_table)
-            try:
-                tables = {name: connection.catalog.get_table(identifier)
-                          for name, identifier in identifiers.items()}
-            except (DatabaseNotExistException, TableNotExistException) as error:
-                raise ValueError("LeRobot target %s has missing component tables." % table_name) from error
+            tables = {name: connection.catalog.get_table(identifier)
+                      for name, identifier in identifiers.items()}
             datasets_schema = _target_schema(tables["datasets"])
             if _READ_CONTROL_STATS_COLUMN in datasets_schema.names:
                 field = datasets_schema.field(_READ_CONTROL_STATS_COLUMN)

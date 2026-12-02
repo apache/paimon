@@ -3516,6 +3516,11 @@ class LeRobotValidationTest(unittest.TestCase):
     def test_remuxed_episode_payload_can_be_decoded(self):
         self._assert_imported_video_payload_can_be_decoded(False, remux=True)
 
+    @unittest.skipUnless(av is not None, "PyAV is required for MP4 decoding")
+    def test_remuxed_episode_preserves_valid_timestamp_roundoff(self):
+        self._assert_imported_video_payload_can_be_decoded(
+            False, remux=True, timestamp_roundoff=0.000075)
+
     @unittest.skipUnless(
         av is not None
         and sys.version_info >= (3, 10)
@@ -3532,7 +3537,7 @@ class LeRobotValidationTest(unittest.TestCase):
             False, remux=True, remote_destination=True)
 
     def _assert_imported_video_payload_can_be_decoded(
-            self, training_reads, remux=False, remote_destination=False):
+            self, training_reads, remux=False, remote_destination=False, timestamp_roundoff=0.0):
         import pandas as pd
 
         temp_dir = Path(tempfile.mkdtemp(prefix="pypaimon_lerobot_mp4_"))
@@ -3614,6 +3619,11 @@ class LeRobotValidationTest(unittest.TestCase):
                 55: 168, 56: 216, 61: 56, 62: 88, 63: 120,
             }
 
+            for episode in episodes:
+                for key in episode:
+                    if key.endswith(("/from_timestamp", "/to_timestamp")):
+                        episode[key] -= 2 * timestamp_roundoff
+
             info_dir = temp_dir / "meta"
             info_dir.mkdir()
             (info_dir / "info.json").write_text(json.dumps(info))
@@ -3678,7 +3688,7 @@ class LeRobotValidationTest(unittest.TestCase):
                     "frame_index": pa.array(
                         [0, 1, 0, 1, 2], type=pa.int64()),
                     "timestamp": pa.array(
-                        [0.0, 0.1, 0.0, 0.1, 0.2],
+                        [t + timestamp_roundoff for t in (0.0, 0.1, 0.0, 0.1, 0.2)],
                         type=pa.float32(),
                     ),
                     "task_index": pa.array([0] * 5, type=pa.int64()),

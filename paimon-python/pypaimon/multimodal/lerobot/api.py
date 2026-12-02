@@ -52,7 +52,7 @@ def load_from_lerobot(
         dataset_name=None,
         extra_dataset_fields: Optional[Mapping[str, str]] = None,
         schema_evolution: bool = True,
-        if_exists: str = "error",
+        append: bool = False,
         max_parallelism: Optional[int] = None,
 ) -> None:
     """Import one or more LeRobot v3 sources into a new Paimon table group.
@@ -65,9 +65,9 @@ def load_from_lerobot(
     text file paths or globs in each source. Globs produce maps keyed by paths
     relative to their static directory prefix, without the final suffix.
     ``_datasets`` retains source metadata. ``tag_name`` pins component snapshots.
-    FileIO credentials come from ``source_options``. Use ``if_exists="append"``
-    to allow a compatible existing group. ``options`` applies only when creating
-    a group. An integer parallelism above one or ``parallelism="auto"`` uses Ray.
+    FileIO credentials come from ``source_options``. Use ``append=True`` to
+    append to an existing group. ``options`` applies when creating a group.
+    An integer parallelism above one or ``parallelism="auto"`` uses Ray.
     In auto mode, ``max_parallelism`` limits how many Ray tasks are outstanding.
     """
     if sys.version_info < (3, 10):
@@ -86,8 +86,6 @@ def load_from_lerobot(
             raise ValueError("max_parallelism must be a positive integer.")
         if parallelism != "auto":
             raise ValueError('max_parallelism requires parallelism="auto".')
-    if if_exists not in ("error", "append"):
-        raise ValueError('if_exists must be "error" or "append".')
     if not isinstance(schema_evolution, bool):
         raise ValueError("schema_evolution must be a boolean.")
     if dataset_name is not None:
@@ -112,7 +110,7 @@ def load_from_lerobot(
     return _import_sources(
         connection, table_name, source, batch_size, options,
         _validated_source_options(source_options), tag_name, parallelism,
-        dataset_name, extra_dataset_fields, schema_evolution, if_exists, max_parallelism)
+        dataset_name, extra_dataset_fields, schema_evolution, append, max_parallelism)
 
 
 def _validated_counts(info, source):

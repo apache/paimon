@@ -114,12 +114,43 @@ def _counted_video_prepare_group(trace_path, *args):
 
 
 class LeRobotRayPlanningTest(unittest.TestCase):
-    def test_auto_uses_smaller_tasks_for_episode_remux(self):
+    def test_cut_prefers_video_boundary_near_balanced_size(self):
+        from pypaimon.multimodal.lerobot.ray_loader import _shared_video_files, _video_file_spans
+
+        episodes = [
+            {"length": 100, "videos/camera/chunk_index": 0,
+             "videos/camera/file_index": int(index >= 19),
+             "videos/wrist/chunk_index": 0, "videos/wrist/file_index": 0}
+            for index in range(40)
+        ]
+        cameras = ("camera", "wrist")
+        spans = _video_file_spans(episodes, cameras)
+        groups = _task_groups({}, episodes, cameras, 2, video_spans=spans)
+        self.assertEqual([list(range(19)), list(range(19, 40))], groups)
+        self.assertEqual({("wrist", 0, 0)}, _shared_video_files(groups, spans))
+
+        # Align both cameras at 19 so copying whole videos can use two tasks.
+        spans[("wrist", 0, 0)] = (0, 18)
+        spans[("wrist", 0, 1)] = (19, 39)
+        groups = _task_groups({}, episodes, cameras, 2, video_spans=spans)
+        self.assertEqual([list(range(19)), list(range(19, 40))], groups)
+        self.assertFalse(_shared_video_files(groups, spans))
+
+    def test_task_video_span_includes_single_episodes_and_gaps(self):
+        from pypaimon.multimodal.lerobot.ray_loader import _task_video_intervals
+
+        key = ("camera", 0, 0)
+        episodes = [{"videos/camera/chunk_index": 0, "videos/camera/file_index": 0,
+                     "videos/camera/from_timestamp": start, "videos/camera/to_timestamp": start + 1}
+                    for start in (0, 4)]
+        self.assertEqual({key: (4.0, 5.0, 1)}, _task_video_intervals(episodes, [1], ("camera",), {key}))
+        self.assertEqual({key: (0.0, 5.0, 1)}, _task_video_intervals(episodes, [0, 1], ("camera",), {key}))
+
+    def test_auto_uses_four_gib_target_with_or_without_videos(self):
         episodes = [{"length": 2}] * 4
         with patch("pypaimon.multimodal.lerobot.ray_loader._source_bytes", return_value=8 * 1024 ** 3):
-            self.assertEqual([[0, 1, 2, 3]], _task_groups({}, episodes, (), "auto"))
-            self.assertEqual([[0, 1, 2, 3]], _task_groups({}, episodes, (), "auto", remux=True))
-            self.assertEqual([[0, 1], [2, 3]], _task_groups({}, episodes, ("camera",), "auto", remux=True))
+            self.assertEqual([[0, 1], [2, 3]], _task_groups({}, episodes, (), "auto"))
+            self.assertEqual([[0, 1], [2, 3]], _task_groups({}, episodes, ("camera",), "auto"))
 
     def test_auto_uses_bytes_when_available_and_frames_when_listing_fails(self):
         episodes = [{"length": 2}] * 4
@@ -318,13 +349,11 @@ class LeRobotRayImportTest(unittest.TestCase):
         with patch("pypaimon.multimodal.lerobot.ray_loader._source_bytes", return_value=None), \
                 patch("pypaimon.multimodal.lerobot.ray_loader._AUTO_TASK_FRAMES", 3), \
                 patch.object(ray, "wait", wraps=ray.wait) as wait:
-            self.conn.load_from_lerobot("auto", sources, if_exists="append",
-                                        parallelism="auto", max_parallelism=3)
+            self.conn.load_from_lerobot("auto", sources, parallelism="auto", max_parallelism=3)
         waiting = [call.args[0] for call in wait.call_args_list]
         self.assertEqual(3, max(map(len, waiting)))
         self.assertEqual(6, len({task for batch in waiting for task in batch}))
-        self.conn.load_from_lerobot("auto", sources[0], if_exists="append",
-                                    parallelism="auto", max_parallelism=3)
+        self.conn.append_to_lerobot("auto", sources[0], parallelism="auto")
         table = self.conn.get_table("auto_frames").raw_table
         builder = table.new_read_builder()
         frames = builder.new_read().to_arrow(builder.new_scan().plan().splits())
@@ -476,24 +505,31 @@ class LeRobotRayImportTest(unittest.TestCase):
         self._check_staggered_video_frames("bounded")
 
     @unittest.skipUnless(importlib.util.find_spec("av"), "PyAV is required")
-    def test_parallel_staggered_videos_copy_only_task_boundaries(self):
+    def test_parallel_remux_modes(self):
         self._staggered_video_source()
-        trace_path = self.root / "video-copies.jsonl"
+        for mode, clip_prefix, clip_count, whole_count in (
+                (True, "paimon-remux:episode-", 12, 0), (False, "paimon-remux:task-", 4, 4)):
+            with self.subTest(mode=mode):
+                name = "remux_" + str(mode).lower()
+                trace_path = self.root / (name + ".jsonl")
 
-        def counted_prepare(*args):
-            return _counted_video_prepare_group(str(trace_path), *args)
+                def counted_prepare(*args):
+                    return _counted_video_prepare_group(str(trace_path), *args)
 
-        with patch("pypaimon.multimodal.lerobot.ray_loader._prepare_merged_source", counted_prepare):
-            self.conn.load_from_lerobot(
-                "parallel_staggered", self.source.as_uri(), batch_size=1, parallelism=2,
-                options={"blob.target-file-size": "1 b"})
-        events = [json.loads(line) for line in trace_path.read_text().splitlines()]
-        self.assertEqual([[0, 1], [2, 3]], sorted(
-            event["episodes"] for event in events if "episodes" in event))
-        copies = Counter(event["video"] for event in events if "video" in event)
-        self.assertEqual([1, 1, 1, 1, 2, 2], sorted(copies.values()))
-        self.assertEqual(8, sum(copies.values()))
-        self._check_staggered_video_frames("parallel_staggered")
+                with patch(
+                        "pypaimon.multimodal.lerobot.ray_loader._prepare_merged_source", counted_prepare), patch(
+                        "pypaimon.multimodal.lerobot.ray_loader._source_bytes", return_value=8 * 1024 ** 3):
+                    self.conn.load_from_lerobot(
+                        name, self.source.as_uri(), batch_size=1, parallelism="auto",
+                        options={"write.lerobot.remux-episodes": mode, "blob.target-file-size": "1 b"})
+                events = [json.loads(line) for line in trace_path.read_text().splitlines()]
+                self.assertEqual([[0, 1], [2, 3]], sorted(
+                    event["episodes"] for event in events if "episodes" in event))
+                copies = [event["video"] for event in events if "video" in event]
+                self.assertEqual(clip_count + whole_count, len(copies))
+                self.assertEqual(clip_count, sum(uri.startswith(clip_prefix) for uri in copies))
+                self.assertEqual(whole_count, len({uri for uri in copies if uri.startswith("file:")}))
+                self._check_staggered_video_frames(name)
 
     def _import_serial(self):
         # FileIO sources use the native Parquet reader, not the LeRobot class.

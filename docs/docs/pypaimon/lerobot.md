@@ -299,14 +299,11 @@ removing suffixes, and names that overwrite standard `_datasets` columns are
 rejected before creating target tables. Training readers project only required
 source metadata and skip extra text columns.
 
-Use `if_exists="append"` to create a missing group or add a Dataset to an
-existing compatible source-local group:
+Append another Dataset to an existing source-local group with `append_to_lerobot`.
 
 ```python
-conn.load_from_lerobot("robot_merged", ["/data/source_a", "/data/source_b"],
-                       if_exists="append")
-conn.load_from_lerobot("robot_merged", "/data/source_c", if_exists="append",
-                       tag_name="after-append")
+conn.load_from_lerobot("robot_merged", ["/data/source_a", "/data/source_b"])
+conn.append_to_lerobot("robot_merged", "/data/source_c", tag_name="after-append")
 ```
 
 The target must be a complete LeRobot table group. Table options are set during
@@ -317,7 +314,7 @@ single call with Ray.
 If source C adds `humidity`, the append adds that column to `_frames`, keeps A
 and B, and reads their humidity values as null. New `extra_dataset_fields` columns
 are added to `_datasets` in the same way; omitted extra fields receive nulls.
-Pass `schema_evolution=False` to reject new columns.
+Pass `schema_evolution=False` to `append_to_lerobot` to reject new columns.
 
 If the sole writer stops between component commits, call
 `conn.recover_lerobot_append("robot_merged")` before retrying. This rolls
@@ -353,19 +350,19 @@ The default `parallelism=1` uses one process. With an integer greater than one,
 Ray partitions each source into up to that many contiguous Episode ranges and
 applies the same limit to the number of outstanding tasks across all sources.
 
-With `parallelism="auto"`, the SDK estimates a task per about 4 GiB for
-remuxed video sources and 8 GiB for other sources. It counts
-referenced Parquet and video files once, including files shared by several
-Episodes. If source sizes are unavailable, it estimates a task per million
-frames.
+With `parallelism="auto"`, the SDK estimates one task per about 4 GiB of
+source data. It counts each referenced Parquet and video file once, including
+files shared by several Episodes. If source sizes are unavailable, it estimates
+a task per million frames.
 Set `max_parallelism` to the maximum number of running and queued tasks across
 the sources in one import. The default limit is 16.
 For example, `parallelism="auto", max_parallelism=8` can run hundreds of tasks
 with only eight outstanding at a time.
 
-Ray splits only at Episode boundaries and balances frame counts. Each task
-requests one logical CPU and reuses files within its range. Source files
-referenced by multiple tasks may be read or copied by each.
+Ray splits at Episode boundaries and balances frame counts. With
+`write.lerobot.remux-episodes=false`, it favors cuts that share fewer source
+MP4s across tasks. Each task requests one logical CPU and reuses files within
+its range.
 Workers need source and target storage access. Pass OSS `source_options` as
 above. Ray accepts FileIO URIs or
 shared directories, not Hub IDs. Keep the source unchanged during import.
@@ -411,10 +408,18 @@ Episode boundary. Normal-data and vector size limits, and explicit row limits,
 still apply at Episode boundaries. Imports require a bucket-unaware table. Use
 `VideoFrameCollator` for scans or `PaimonLeRobotDataset` for training.
 
-By default, imports copy the original videos. Set
-`options={"write.lerobot.remux-episodes": "true"}` to split them by Episode without
-re-encoding (requires PyAV 14.2+), retaining decoding dependencies. Each clip is limited
-to 64 MiB and 65,536 packets; unsupported timestamps fail the import. Remux uses
+The `write.lerobot.remux-episodes` option controls video writes:
+
+- `false` (default) copies MP4s owned by one task whole. For an MP4 shared
+  across Ray tasks, each task remuxes the range from its first requested video
+  timestamp to its last into one temporary MP4. The task's Episodes share that
+  clip through their frame indexes. Ray removes the temporary file after use.
+- `true` remuxes each Episode into its own MP4, with a 64 MiB and 65,536 packet
+  limit per clip.
+
+Remux requires PyAV 14.2+ and copies encoded packets. It retains decoding
+dependencies and stops at the first following keyframe when all requested
+frames are available. Unsupported timestamps fail the import. Remux uses
 a 1 MiB input buffer and retains up to 64 MiB of remote source blocks per writer
 for reuse across adjacent Episodes.
 

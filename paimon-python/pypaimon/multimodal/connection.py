@@ -145,14 +145,11 @@ class MultimodalConnection:
             dataset_name=None,
             extra_dataset_fields=None,
             schema_evolution=True,
-            if_exists="error",
             max_parallelism=None) -> None:
         """Import LeRobot v3 sources using table_name as the group prefix.
 
         Creates <table_name>_frames, <table_name>_episodes, and
-        <table_name>_datasets. Set if_exists="append" to also allow adding
-        compatible sources to a complete existing group. Serialize writes
-        to each target group because its tables commit separately.
+        <table_name>_datasets. Use append_to_lerobot for an existing group.
 
         parallelism="auto" sizes Ray tasks from the source data.
         max_parallelism limits the number of outstanding tasks in auto mode.
@@ -170,8 +167,35 @@ class MultimodalConnection:
             dataset_name=dataset_name,
             extra_dataset_fields=extra_dataset_fields,
             schema_evolution=schema_evolution,
-            if_exists=if_exists,
             max_parallelism=max_parallelism,
+        )
+
+    def append_to_lerobot(
+            self,
+            table_name: str,
+            source,
+            *,
+            batch_size: int = 1024,
+            source_options=None,
+            tag_name=None,
+            parallelism=1,
+            dataset_name=None,
+            extra_dataset_fields=None,
+            schema_evolution=True) -> None:
+        """Append LeRobot v3 datasets to a source-local three-table group.
+
+        Pass multiple sources in one call for Ray-parallel preparation. Only
+        one append call may commit to a given group at a time; its three tables
+        do not share a transaction.
+        """
+        from pypaimon.multimodal.lerobot import load_from_lerobot
+        load_from_lerobot(
+            self, table_name, source, batch_size=batch_size,
+            source_options=source_options, tag_name=tag_name,
+            parallelism=parallelism, dataset_name=dataset_name,
+            extra_dataset_fields=extra_dataset_fields,
+            schema_evolution=schema_evolution,
+            append=True,
         )
 
     def recover_lerobot_append(self, table_name: str):

@@ -78,6 +78,23 @@ def test_remux_uses_larger_input_buffer(video, monkeypatch):
     assert input_buffers == [1024 * 1024]
 
 
+def test_remux_omits_following_gop_when_required_packets_are_present(video):
+    with av.open(str(video)) as source:
+        expected = [f.to_ndarray(format="rgb24") for f in source.decode(video=0)
+                    if f.pts * f.time_base < 1]
+    required = [i / 10 for i in range(len(expected))]
+    original, original_map = remux_video_interval(str(video), 0, 1)
+    payload, mapping = remux_video_interval(
+        str(video), 0, 1, required_timestamps=required)
+
+    assert [float(pts) for pts, _ in mapping] == required
+    assert len(mapping) < len(original_map)
+    assert len(payload) < len(original)
+    with av.open(io.BytesIO(payload)) as source:
+        for actual, pixels in zip(source.decode(video=0), expected):
+            np.testing.assert_array_equal(actual.to_ndarray(format="rgb24"), pixels)
+
+
 def test_remux_reuses_remote_source_blocks_between_episodes(video):
     from unittest.mock import Mock
 
