@@ -27,7 +27,8 @@ from pypaimon.read.query_auth_split import QueryAuthSplit
 class _PaimonTableFrameReader:
     """Read logical frame rows from one indexed Paimon table."""
 
-    def __init__(self, frames_table, *, columns):
+    def __init__(self, frames_table, *, columns, row_group_cache=None):
+        self._row_group_cache = row_group_cache
         self._table, self.snapshot_id, splits = _indexed_read_table(
             frames_table, columns)
         from pypaimon.read.read_dispatch import configure_indexed_read
@@ -71,17 +72,21 @@ class _PaimonTableFrameReader:
         builder.with_filter(predicate)
         plan = plan_indexed_read(builder.new_scan())
         if plan is not None:
-            return builder.new_read().to_arrow(plan.splits())
-        builder = self._table.new_read_builder().with_projection(columns)
-        splits, needs_filter = (
-            self._locator.locate(indices) if indices is not None
-            else self._locator.locate_predicate(predicate))
-        if needs_filter:
-            builder = builder.with_filter(predicate)
-        return builder.new_read().to_arrow(splits)
+            splits = plan.splits()
+        else:
+            builder = self._table.new_read_builder().with_projection(columns)
+            splits, needs_filter = (
+                self._locator.locate(indices) if indices is not None
+                else self._locator.locate_predicate(predicate))
+            if needs_filter:
+                builder = builder.with_filter(predicate)
+        read = builder.new_read()
+        read._parquet_row_group_cache = self._row_group_cache
+        return read.to_arrow(splits)
 
     def close(self):
         self._locator.close()
+        self._row_group_cache = None
 
 
 class _FrameLocator:

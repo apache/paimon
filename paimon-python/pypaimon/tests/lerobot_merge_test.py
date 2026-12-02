@@ -140,14 +140,14 @@ def test_merge_rejects_mixed_fps_before_creating_tables(tmp_path):
 
 @pytest.mark.python_write
 def test_merge_aborts_prepared_files_after_read_failure(tmp_path):
-    conn, _, _ = stored(tmp_path)
+    conn, ids, _ = stored(tmp_path)
     original = _PaimonTableFrameReader.read_keys
     calls = 0
 
     def failed(reader, keys, columns):
         nonlocal calls
         calls += 1
-        if calls == 3:
+        if calls == len(ids) + 3:
             assert list((tmp_path / "warehouse").glob("default.db/failed_frames/bucket-0/*.parquet"))
             raise OSError("injected source read")
         return original(reader, keys, columns)
@@ -254,3 +254,92 @@ def test_merge_rejects_unowned_control_stats_column(tmp_path):
     with pytest.raises(ValueError, match="conflicts with internal control statistics"):
         conn.merge_lerobot_datasets("invalid", "stored")
     assert not any("invalid" in str(name) for name in conn.catalog.list_tables("default"))
+
+
+@pytest.mark.parametrize("episode_frames", [1, 3])
+def test_merge_recorded_dataset(tmp_path, episode_frames):
+    pytest.importorskip("lerobot")
+    from pypaimon.multimodal.lerobot import PaimonLeRobotWriter
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    writer = PaimonLeRobotWriter(conn, "recorded", fps=10, features={
+        "action": {"dtype": "float32", "shape": (1,), "names": None}})
+    for task in ("pick", "place"):
+        for index in range(episode_frames):
+            writer.add_frame({"action": np.array([index], dtype=np.float32), "task": task})
+        writer.save_episode()
+    writer.finalize()
+    before = rows(conn, "recorded_episodes")
+    conn.merge_lerobot_datasets("merged", "recorded", batch_size=1)
+    after = rows(conn, "merged_episodes")
+    assert after.schema.equals(before.schema, check_metadata=True)
+    for name in before.column_names:
+        if name != "dataset_id":
+            if name.startswith("stats/"):
+                np.testing.assert_allclose(after[name].to_pylist(), before[name].to_pylist(), atol=1e-12)
+            else:
+                np.testing.assert_equal(after[name].to_pylist(), before[name].to_pylist())
+    original = pm.PaimonLeRobotDataset(conn.get_table("recorded"))
+    merged = pm.PaimonLeRobotDataset(conn.get_table("merged_frames"))
+    try:
+        assert len(merged) == len(original) == episode_frames * 2
+        for index in range(len(merged)):
+            for name in ("action", "timestamp", "frame_index", "index", "episode_index", "task_index"):
+                np.testing.assert_array_equal(merged[index][name], original[index][name])
+    finally:
+        original.close()
+        merged.close()
+
+
+def test_merge_without_source_stats_allows_later_append(tmp_path):
+    from pypaimon.multimodal.lerobot.aggregate import _READ_CONTROL_STATS_COLUMN
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    sources = [source(tmp_path / name) for name in ("a", "b", "incoming")]
+    for uri in sources:
+        (Path(uri[7:]) / "meta/stats.json").unlink()
+    conn.load_from_lerobot("stored", sources[:2])
+    conn.merge_lerobot_datasets("merged", "stored")
+    dataset = rows(conn, "merged_datasets").to_pylist()[0]
+    assert dataset["stats"] is None
+    assert json.loads(dataset[_READ_CONTROL_STATS_COLUMN])["index"]["mean"] == [4.5]
+    conn.append_to_lerobot("merged", sources[2])
+    assert rows(conn, "merged_datasets")["stats"].to_pylist() == [None, None]
+    assert rows(conn, "merged_frames").num_rows == 15
+
+
+@pytest.mark.python_read
+def test_merge_reuses_decoded_parquet_row_groups(tmp_path):
+    from pypaimon.execution.python.read.reader.format_pyarrow_reader import FormatPyArrowReader
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("stored", source(tmp_path / "a", frames=4200))
+    decoded = []
+    original = FormatPyArrowReader._read_parquet_row_group_batches
+
+    def tracked(reader, row_group, columns):
+        for batch in original(reader, row_group, columns):
+            if "stored_frames/" in reader._row_group_cache_path:
+                decoded.append(batch.num_rows)
+            yield batch
+
+    with patch.object(FormatPyArrowReader, "_read_parquet_row_group_batches", tracked):
+        conn.merge_lerobot_datasets("merged", "stored")
+    assert sum(decoded) == 4200
+    assert rows(conn, "merged_frames")["index"].to_pylist() == list(range(4200))
+
+
+@pytest.mark.python_plan
+@pytest.mark.python_read
+def test_merge_checks_readable_index_before_creating_tables(tmp_path):
+    conn, _, _ = stored(tmp_path)
+    frames = conn.get_table("stored_frames").raw_table
+    for name in ("index", "dataset_id"):
+        assert frames.drop_global_index(name) > 0
+    with pytest.raises(RuntimeError, match="readable global index"):
+        conn.merge_lerobot_datasets("merged", "stored")
+    assert not any("merged" in str(name) for name in conn.catalog.list_tables("default"))
+    for name in ("index", "dataset_id"):
+        assert frames.create_global_index(name) > 0
+    conn.merge_lerobot_datasets("merged", "stored")
+    assert rows(conn, "merged_frames").num_rows == 10

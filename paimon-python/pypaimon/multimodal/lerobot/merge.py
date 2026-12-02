@@ -45,6 +45,7 @@ from pypaimon.multimodal.lerobot.metadata import (
 from pypaimon.multimodal.lerobot.reader import _PaimonTableFrameReader
 from pypaimon.multimodal.lerobot.schema import _video_feature_names
 from pypaimon.multimodal.table import _target_schema
+from pypaimon.read.read_support import _ParquetRowGroupCacheRequest
 from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 
 
@@ -145,8 +146,11 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
                 "datasets_table": pa.Table.from_pylist([dataset], schema=dataset_schema)}
     # Validate indexed reads before creating output tables.
     with ExitStack() as stack:
-        reader = _PaimonTableFrameReader(source["frames"], columns=frame_schema.names)
+        reader = _PaimonTableFrameReader(source["frames"], columns=frame_schema.names,
+                                         row_group_cache=_ParquetRowGroupCacheRequest(64 * 1024 * 1024))
         stack.callback(reader.close)
+        for selected_source in selected:
+            _read_frames(reader, [(selected_source["id"], 0)], frame_schema.names)
         frames = _create_target_table(connection, table_name, frame_schema, options,
                                       metadata, _video_feature_names(info))
         tables = _metadata_write_tables(_prepare_metadata_tables(connection, frames.raw_table, metadata))
@@ -167,7 +171,8 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
             _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schema,
                          selected, episode_groups, task_maps, subtask_maps, merged_id,
                          batch_size, global_stats)
-            dataset["stats"] = json.dumps(global_stats, ensure_ascii=False) if global_stats else None
+            dataset["stats"] = (json.dumps(global_stats, ensure_ascii=False)
+                                if selected[0]["stats"] is not None else None)
             if _READ_CONTROL_STATS_COLUMN in dataset:
                 dataset[_READ_CONTROL_STATS_COLUMN] = json.dumps(
                     {name: global_stats[name] for name in _CONTROLS if name in global_stats})
@@ -226,6 +231,8 @@ def _vocabulary(sources, singular):
 
 
 def _source_stats(sources):
+    if any((source["stats"] is None) != (sources[0]["stats"] is None) for source in sources):
+        raise ValueError("Merged Datasets must agree on statistics metadata.")
     parts = {}
     for source in sources:
         for name, stats in json.loads(source["stats"] or "{}").items():
@@ -252,6 +259,13 @@ def _file_coordinates(value, mappings, source_id, chunk_size, prefixes):
     return value
 
 
+def _read_frames(reader, keys, columns):
+    batch = reader.read_keys(keys, columns).sort_by("index")
+    if list(zip(batch["dataset_id"].to_pylist(), batch["index"].to_pylist())) != keys:
+        raise ValueError("Source LeRobot frame keys are missing or duplicated.")
+    return batch
+
+
 def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schema,
                  sources, episode_groups, task_maps, subtask_maps, merged_id,
                  batch_size, global_stats):
@@ -273,9 +287,7 @@ def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schem
             for begin in range(original["dataset_from_index"], original["dataset_to_index"], batch_size):
                 end = min(begin + batch_size, original["dataset_to_index"])
                 keys = [(source["id"], index) for index in range(begin, end)]
-                batch = reader.read_keys(keys, frame_schema.names).sort_by("index")
-                if list(zip(batch["dataset_id"].to_pylist(), batch["index"].to_pylist())) != keys:
-                    raise ValueError("Source LeRobot frame keys are missing or duplicated.")
+                batch = _read_frames(reader, keys, frame_schema.names)
                 _validate_frame_controls(
                     batch, source_info["fps"], original["episode_index"],
                     original["dataset_from_index"], begin, allowed_tasks,
@@ -305,14 +317,23 @@ def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schem
                            dataset_from_index=original["dataset_from_index"] + frame_offset,
                            dataset_to_index=original["dataset_to_index"] + frame_offset)
             for group in files:
+                if group not in original:
+                    continue
                 prefixes = ("",) if group == "data" else tuple(
                     name + "/" for name in _video_feature_names(source_info))
                 episode[group] = _variant_value(_file_coordinates(
                     _decode_variant(original[group]), files[group], source["id"], chunk_size, prefixes))
-            stats = {name: value for name, value in _decode_variant(original["stats"]).items()
-                     if name not in _CONTROLS}
-            stats.update(control_stats)
-            episode["stats"] = _variant_value(stats)
+            if "stats" in original:
+                stats = {name: value for name, value in _decode_variant(original["stats"]).items()
+                         if name not in _CONTROLS}
+                stats.update(control_stats)
+                episode["stats"] = _variant_value(stats)
+            else:
+                for name, summary in control_stats.items():
+                    for stat, value in summary.items():
+                        column = "stats/%s/%s" % (name, stat)
+                        if column in episode:
+                            episode[column] = value
             episode_write.write_arrow(pa.Table.from_pylist([episode], schema=episode_schema))
             for name, stats in control_stats.items():
                 global_stats[name] = (_merge_stats([global_stats[name], stats])
