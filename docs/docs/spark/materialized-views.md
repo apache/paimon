@@ -87,12 +87,11 @@ SELECT id, try_variant_get(payload, '$.pose', 'array<float>') AS pose
 FROM paimon.default.events VERSION AS OF 'published_training';
 ```
 
-Each refresh resolves the tag again and pins its snapshot and historical schema for that execution.
-A tag retained after snapshot expiration remains readable. An unchanged tag does not follow new
-branch commits; moving the tag forwards or backwards rebuilds the result. Keep the tag and its
-files available throughout refresh. A missing tag fails the refresh without replacing the result.
-Repeated references to the same source must use the same tag or all read its branch head.
-Numeric snapshot IDs and timestamp selectors are not supported in materialized-view definitions.
+Each refresh pins the tag's snapshot and schema. Moving the tag rebuilds the result;
+otherwise, branch updates do not affect it. Snapshots retained only by a tag are supported.
+Keep the tag and its files available during refresh; a missing tag leaves the result unchanged.
+Use the same selector for repeated references to one source. Snapshot IDs and timestamps
+are not supported.
 
 ## Refresh a materialized view
 
