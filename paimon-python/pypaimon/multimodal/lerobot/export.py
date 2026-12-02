@@ -760,7 +760,7 @@ def _safe_path(root, relative):
 def _episode_stats(episode):
     stats = {}
     for key, value in episode.items():
-        if key.startswith("stats/"):
+        if key.startswith("stats/") and value is not None:
             feature, name = key[6:].rsplit("/", 1)
             stats.setdefault(feature, {})[name] = value
     return stats

@@ -222,11 +222,11 @@ def test_export_v2_creates_one_exact_video_per_episode(tmp_path, version):
     assert pq.read_table(output / "data/chunk-000/episode_000001.parquet").num_rows == 3
 
 
-def _export_v21_partial_episode_stats(tmp_path):
+def _export_v21_partial_episode_stats(tmp_path, sparse=False):
     original = Path(source(tmp_path / "input")[7:])
     episode_path = original / "meta/episodes/chunk-000/file-000.parquet"
     episodes = pq.read_table(episode_path)
-    quantiles = [[0.5, -0.5], [3.0, -3.0]]
+    quantiles = [[0.5, -0.5], None if sparse else [3.0, -3.0]]
     episodes = episodes.append_column("stats/action/q50", pa.array(quantiles))
     pq.write_table(episodes, episode_path)
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
@@ -235,23 +235,28 @@ def _export_v21_partial_episode_stats(tmp_path):
     return output, quantiles
 
 
-def test_export_v21_completes_partial_episode_stats(tmp_path):
-    output, quantiles = _export_v21_partial_episode_stats(tmp_path)
+@pytest.mark.parametrize("sparse", [False, True])
+def test_export_v21_completes_partial_episode_stats(tmp_path, sparse):
+    output, quantiles = _export_v21_partial_episode_stats(tmp_path, sparse)
     rows = [json.loads(line)["stats"] for line in
             (output / "meta/episodes_stats.jsonl").read_text().splitlines()]
     required = {"min", "max", "mean", "std", "count"}
     for row, q50 in zip(rows, quantiles):
         assert required.issubset(row["action"])
-        assert row["action"]["q50"] == q50
+        if q50 is None:
+            assert "q50" not in row["action"]
+        else:
+            assert row["action"]["q50"] == q50
 
 
-def test_export_v21_partial_stats_read_by_legacy_reader(tmp_path):
+@pytest.mark.parametrize("sparse", [False, True])
+def test_export_v21_partial_stats_read_by_legacy_reader(tmp_path, sparse):
     lerobot = pytest.importorskip("lerobot")
     if not lerobot.__version__.startswith("0.3."):
         pytest.skip("This LeRobot version does not read v2.1 metadata.")
     from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
 
-    output, _ = _export_v21_partial_episode_stats(tmp_path)
+    output, _ = _export_v21_partial_episode_stats(tmp_path, sparse)
     metadata = LeRobotDatasetMetadata(repo_id="pypaimon/export-stats", root=output)
     assert metadata.stats["action"]["count"].item() == 5
 
