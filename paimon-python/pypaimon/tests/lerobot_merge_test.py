@@ -19,6 +19,7 @@ import json
 import shutil
 import sys
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -31,6 +32,7 @@ pytest.importorskip("torch")
 
 import pypaimon.multimodal as pm
 from pypaimon.multimodal.lerobot.reader import _PaimonTableFrameReader
+from pypaimon.multimodal.lerobot import merge as merge_module
 from pypaimon.multimodal.table import _target_schema
 from pypaimon.tests.lerobot_aggregate_test import source, rows, variant_value
 
@@ -119,6 +121,106 @@ def test_merge_subset_and_tag_isolation(tmp_path):
     assert len(rows(conn, "stored_datasets")) == 3
 
 
+def test_merge_subset_filters_and_batches_episode_metadata(tmp_path):
+    from pypaimon.multimodal.lerobot.aggregate import _batch_stats
+    from pypaimon.read.table_read import TableRead
+
+    large = source(tmp_path / "large", frames=1200)
+    root = Path(large[7:])
+    path = root / "data/chunk-000/file-000.parquet"
+    data = pq.read_table(path)
+    for name, values in (("episode_index", range(1200)), ("frame_index", [0] * 1200),
+                         ("timestamp", pa.array([0] * 1200, type=pa.float32()))):
+        data = data.set_column(data.schema.get_field_index(name), name, pa.array(values))
+    pq.write_table(data, path)
+    path = root / "meta/episodes/chunk-000/file-000.parquet"
+    template = pq.read_table(path).to_pylist()[0]
+    episodes = []
+    for index, frame in enumerate(data.to_pylist()):
+        row = dict(template, episode_index=index, dataset_from_index=index,
+                   dataset_to_index=index + 1, length=1, tasks=[("pick", "place")[frame["task_index"]]])
+        for name in ("index", "episode_index", "task_index", "subtask_index"):
+            row.update({"stats/%s/%s" % (name, stat): value
+                        for stat, value in _batch_stats([frame[name]]).items()})
+            row["stats/%s/q50" % name] = [frame[name]]
+        episodes.append(row)
+    pq.write_table(pa.Table.from_pylist(episodes), path)
+    path = root / "meta/info.json"
+    info = json.loads(path.read_text())
+    info.update(total_episodes=1200, splits={"train": "0:1200"})
+    path.write_text(json.dumps(info))
+    path = root / "meta/stats.json"
+    stats = json.loads(path.read_text())
+    stats["episode_index"] = _batch_stats(range(1200))
+    path.write_text(json.dumps(stats))
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("stored", [large, source(tmp_path / "small")])
+    target = rows(conn, "stored_datasets").sort_by("id")["id"][1].as_py()
+    episode_id = conn.get_table("stored_episodes").raw_table.identifier
+    read_all, stream = merge_module._read_arrow, TableRead._to_managed_arrow_batch_reader
+    observed = []
+
+    def reject_full_read(table, *args, **kwargs):
+        assert table.identifier != episode_id, "Episodes must be filtered and streamed"
+        return read_all(table, *args, **kwargs)
+
+    @contextmanager
+    def observed_stream(read, *args, **kwargs):
+        with stream(read, *args, **kwargs) as batches:
+            def counted():
+                for batch in batches:
+                    if read.table.identifier == episode_id:
+                        assert read.predicate is not None
+                        assert batch.num_rows <= 1
+                        observed.extend(batch["dataset_id"].to_pylist())
+                    yield batch
+            yield counted()
+
+    with patch.object(merge_module, "_read_arrow", reject_full_read), \
+            patch.object(TableRead, "_to_managed_arrow_batch_reader", observed_stream), \
+            patch("tempfile.tempdir", str(tmp_path)):
+        conn.merge_lerobot_datasets("subset", "stored", dataset_ids=[target], batch_size=1)
+    assert observed == [target] * 2
+    assert rows(conn, "subset_frames")["index"].to_pylist() == list(range(5))
+    assert rows(conn, "subset_episodes").num_rows == 2
+    assert not list(tmp_path.glob("paimon_lerobot_merge_*"))
+
+
+def test_merge_orders_shuffled_episode_metadata(tmp_path):
+    from pypaimon.multimodal.lerobot.metadata import _overwrite_arrow
+
+    conn, ids, _ = stored(tmp_path)
+    original = rows(conn, "stored_episodes")
+    shuffled = original.take(pa.array([3, 0, 2, 1]))
+    table = conn.get_table("stored_episodes").raw_table
+    _overwrite_arrow(table, pa.Table.from_pylist(shuffled.to_pylist(), schema=_target_schema(table)))
+    conn.merge_lerobot_datasets("merged", "stored", dataset_ids=ids[::-1], batch_size=1)
+    episodes = rows(conn, "merged_episodes").sort_by("episode_index")
+    assert episodes["episode_index"].to_pylist() == [0, 1, 2, 3]
+    assert episodes["dataset_from_index"].to_pylist() == [0, 2, 5, 7]
+    assert rows(conn, "stored_episodes").equals(shuffled)
+
+
+@pytest.mark.parametrize("invalid", ["duplicate", "range", "null"])
+def test_invalid_episode_metadata_fails_before_creation_and_cleans_sort(tmp_path, invalid):
+    from pypaimon.multimodal.lerobot.metadata import _overwrite_arrow
+
+    conn, _, _ = stored(tmp_path)
+    table = conn.get_table("stored_episodes").raw_table
+    episodes = rows(conn, "stored_episodes").to_pylist()
+    if invalid == "duplicate":
+        episodes[1]["episode_index"] = episodes[0]["episode_index"]
+    elif invalid == "range":
+        episodes[1]["dataset_from_index"] += 1
+    else:
+        episodes[1]["episode_index"] = None
+    _overwrite_arrow(table, pa.Table.from_pylist(episodes, schema=_target_schema(table)))
+    with patch("tempfile.tempdir", str(tmp_path)), pytest.raises(ValueError, match="Source"):
+        conn.merge_lerobot_datasets("invalid", "stored", batch_size=1)
+    assert not any("invalid" in str(name) for name in conn.catalog.list_tables("default"))
+    assert not list(tmp_path.glob("paimon_lerobot_merge_*"))
+
+
 @pytest.mark.parametrize("kwargs", [
     {"batch_size": 0}, {"batch_size": True}, {"dataset_ids": []},
     {"dataset_ids": "bad"}, {"dataset_ids": ["bad"]}, {"dataset_ids": ["a", "a"]},
@@ -152,10 +254,11 @@ def test_merge_aborts_prepared_files_after_read_failure(tmp_path):
             raise OSError("injected source read")
         return original(reader, keys, columns)
 
-    with patch.object(_PaimonTableFrameReader, "read_keys", failed):
+    with patch.object(_PaimonTableFrameReader, "read_keys", failed), patch("tempfile.tempdir", str(tmp_path)):
         with pytest.raises(OSError, match="injected source read"):
             conn.merge_lerobot_datasets("failed", "stored", batch_size=1,
                                         options={"target-file-row-num": "1"})
+    assert not list(tmp_path.glob("paimon_lerobot_merge_*"))
     for name in ("frames", "episodes", "datasets"):
         table = conn.get_table("failed_" + name).raw_table
         assert table.snapshot_manager().get_latest_snapshot() is None

@@ -19,8 +19,10 @@
 
 import copy
 import json
+import os
+import pickle
 import sys
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -115,37 +117,15 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
             raise ValueError("Merged Dataset extension %r differs between sources." % field)
     dataset["info"] = json.dumps(info, ensure_ascii=False)
     global_stats = _source_stats(selected)
-    episodes = _read_arrow(source["episodes"])
-    if episodes.num_rows != ranges[-1][2]:
+    if TimeTravelUtil.resolve_snapshot(source["episodes"]).total_record_count != ranges[-1][2]:
         raise ValueError("Source Episodes and Dataset metadata disagree.")
-    episode_order = pc.sort_indices(
-        episodes.select(["dataset_id", "episode_index"]),
-        sort_keys=[("dataset_id", "ascending"), ("episode_index", "ascending")])
-    episode_ranges = {row["id"]: (bounds[1], bounds[2]) for row, bounds in zip(sources, ranges)}
-    episode_groups = []
-    for identifier, source_info in zip(ids, infos):
-        begin, end = episode_ranges[identifier]
-        rows = episodes.take(episode_order.slice(begin, end - begin))
-        expected = 0
-        if rows.num_rows != source_info["total_episodes"] \
-                or rows["dataset_id"].null_count \
-                or not pc.all(pc.equal(rows["dataset_id"], identifier)).as_py():
-            raise ValueError("Source Dataset %s has missing Episodes." % identifier)
-        for ordinal, row in enumerate(rows.select([
-                "episode_index", "dataset_from_index", "dataset_to_index", "length"]).to_pylist()):
-            if row["episode_index"] != ordinal or row["dataset_from_index"] != expected \
-                    or row["length"] <= 0 or row["dataset_to_index"] != expected + row["length"]:
-                raise ValueError("Source Dataset %s has invalid Episode ranges." % identifier)
-            expected = row["dataset_to_index"]
-        if expected != source_info["total_frames"]:
-            raise ValueError("Source Dataset %s has invalid frame counts." % identifier)
-        episode_groups.append(rows)
     frame_schema = _target_schema(source["frames"])
     episode_schema = _target_schema(source["episodes"])
     metadata = {"episodes_schema": episode_schema,
                 "datasets_table": pa.Table.from_pylist([dataset], schema=dataset_schema)}
     # Validate indexed reads before creating output tables.
     with ExitStack() as stack:
+        episode_groups = _prepare_episodes(source["episodes"], selected, batch_size, stack)
         reader = _PaimonTableFrameReader(source["frames"], columns=frame_schema.names,
                                          row_group_cache=_ParquetRowGroupCacheRequest(64 * 1024 * 1024))
         stack.callback(reader.close)
@@ -266,6 +246,59 @@ def _read_frames(reader, keys, columns):
     return batch
 
 
+def _prepare_episodes(table, sources, batch_size, stack):
+    import sqlite3
+    from tempfile import TemporaryDirectory
+
+    directory = stack.enter_context(TemporaryDirectory(prefix="paimon_lerobot_merge_"))
+    database = sqlite3.connect(os.path.join(directory, "episodes.sqlite"))
+    stack.callback(database.close)
+    database.execute("PRAGMA cache_size = -2048")
+    database.execute("CREATE TABLE episodes (source_ordinal INTEGER NOT NULL, episode_index INTEGER NOT NULL, "
+                     "frame_begin INTEGER NOT NULL, frame_end INTEGER NOT NULL, length INTEGER NOT NULL, "
+                     "payload BLOB NOT NULL, PRIMARY KEY (source_ordinal, episode_index))")
+    ordinals = {source["id"]: index for index, source in enumerate(sources)}
+    builder = table.copy({"read.batch-size": str(batch_size)}).new_read_builder()
+    builder.with_filter(builder.new_predicate_builder().is_in("dataset_id", list(ordinals)))
+    try:
+        with database, builder.new_read()._to_managed_arrow_batch_reader(
+                builder.new_scan().plan().splits(), parallelism=1) as batches:
+            for batch in batches:
+                for offset in range(0, batch.num_rows, batch_size):
+                    database.executemany("INSERT INTO episodes VALUES (?, ?, ?, ?, ?, ?)", (
+                        (ordinals[row["dataset_id"]], row["episode_index"], row["dataset_from_index"],
+                         row["dataset_to_index"], row["length"], pickle.dumps(row, protocol=pickle.HIGHEST_PROTOCOL))
+                        for row in batch.slice(offset, batch_size).to_pylist()))
+    except sqlite3.IntegrityError as error:
+        raise ValueError("Source Episodes have missing or duplicated keys or ranges.") from error
+    groups = []
+    for ordinal, source in enumerate(sources):
+        info = json.loads(source["info"])
+        expected = count = 0
+        with closing(database.execute(
+                "SELECT episode_index, frame_begin, frame_end, length FROM episodes "
+                "WHERE source_ordinal = ? ORDER BY episode_index", (ordinal,))) as cursor:
+            for rows in iter(lambda: cursor.fetchmany(batch_size), []):
+                for index, begin, end, length in rows:
+                    if index != count or begin != expected or length <= 0 or end != expected + length:
+                        raise ValueError("Source Dataset %s has invalid Episode ranges." % source["id"])
+                    expected, count = end, count + 1
+        if count != info["total_episodes"] or expected != info["total_frames"]:
+            raise ValueError("Source Dataset %s has invalid Episode or frame counts." % source["id"])
+        group = _episode_rows(database, ordinal, batch_size)
+        stack.callback(group.close)
+        groups.append(group)
+    return groups
+
+
+def _episode_rows(database, ordinal, batch_size):
+    with closing(database.execute("SELECT payload FROM episodes WHERE source_ordinal = ? ORDER BY episode_index",
+                                  (ordinal,))) as cursor:
+        for rows in iter(lambda: cursor.fetchmany(batch_size), []):
+            for payload, in rows:
+                yield pickle.loads(payload)
+
+
 def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schema,
                  sources, episode_groups, task_maps, subtask_maps, merged_id,
                  batch_size, global_stats):
@@ -277,8 +310,7 @@ def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schem
     for source, episodes, tasks, subtasks in zip(sources, episode_groups, task_maps, subtask_maps):
         source_info = json.loads(source["info"])
         task_indices = {entry["task"]: entry["task_index"] for entry in source["tasks"]}
-        for original in (row for batch in episodes.to_batches(max_chunksize=batch_size)
-                         for row in batch.to_pylist()):
+        for original in episodes:
             episode = dict(original)
             control_stats = {}
             allowed_tasks = _episode_task_indices(original["tasks"], task_indices,

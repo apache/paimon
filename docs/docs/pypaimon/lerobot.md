@@ -421,6 +421,7 @@ Omit `dataset_ids` to merge all in UUID order. Frame/Episode indices and task ID
 are rebuilt. Output copies data to a new group; sources remain unchanged.
 FPS, robot type, feature contracts, and Dataset extension values must agree.
 Pause source writes or pass a consistent `source_tag`.
+Selected Episode metadata is sorted in temporary files with bounded memory.
 
 ## Capture LeRobot frames directly into Paimon
 
