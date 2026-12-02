@@ -33,6 +33,19 @@ import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.predicate.And;
+import org.apache.paimon.predicate.Between;
+import org.apache.paimon.predicate.CompareUtils;
+import org.apache.paimon.predicate.CompoundPredicate;
+import org.apache.paimon.predicate.Equal;
+import org.apache.paimon.predicate.GreaterOrEqual;
+import org.apache.paimon.predicate.GreaterThan;
+import org.apache.paimon.predicate.In;
+import org.apache.paimon.predicate.LeafFunction;
+import org.apache.paimon.predicate.LeafPredicate;
+import org.apache.paimon.predicate.LessOrEqual;
+import org.apache.paimon.predicate.LessThan;
+import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateVisitor;
 import org.apache.paimon.predicate.TopN;
@@ -52,6 +65,7 @@ import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Filter;
+import org.apache.paimon.utils.InternalRowUtils;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.SegmentsCache;
@@ -67,6 +81,7 @@ import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -737,6 +752,11 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
                     newPartitionListingScan(false).listPartitions().stream()
                             .filter(p -> !completePartitions.contains(p))
                             .collect(Collectors.toList());
+            if (remainingPartitions.isEmpty() && completePartitions.isEmpty()) {
+                // No partition matches the query in either branch. Optionally widen an equality or
+                // IN partition filter to "less or equal" and read the latest existing partition.
+                remainingPartitions = fallbackLastPartitions();
+            }
             if (!remainingPartitions.isEmpty()) {
                 // Restrict fallback reads to partitions missing from the main branch.
                 fallbackScan.withInternalPartitionFilter(
@@ -747,6 +767,191 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
                 }
             }
             return new DataFilePlan<>(splits);
+        }
+
+        /**
+         * Returns the latest partition whose value is not greater than the query's upper bound.
+         *
+         * <p>Only applies when {@code chain-table.fallback-last-enabled} is true and the query
+         * constrains a single partition key by an upper bound: equality and IN are widened to
+         * less-or-equal on the largest queried value, and a range keeps only its upper bound.
+         */
+        private List<BinaryRow> fallbackLastPartitions() {
+            if (!wrappedTable.coreOptions().chainTableFallbackLastEnabled()) {
+                return Collections.emptyList();
+            }
+            PartitionPredicate lastPartitionPredicate =
+                    toUpperBoundPartitionPredicate(getMainPartitionPredicate());
+            if (lastPartitionPredicate == null) {
+                return Collections.emptyList();
+            }
+            List<BinaryRow> candidates =
+                    newPartitionListingScan(false, lastPartitionPredicate).listPartitions();
+            if (candidates.isEmpty()) {
+                return Collections.emptyList();
+            }
+            return Collections.singletonList(
+                    Collections.max(candidates, fallbackPartitionComparator()));
+        }
+
+        @Nullable
+        private PartitionPredicate toUpperBoundPartitionPredicate(PartitionPredicate predicate) {
+            if (predicate == null || tableSchema.partitionKeys().size() != 1) {
+                return null;
+            }
+            if (predicate instanceof PartitionPredicate.DefaultPartitionPredicate) {
+                Predicate widened =
+                        toUpperBoundPredicate(
+                                ((PartitionPredicate.DefaultPartitionPredicate) predicate)
+                                        .predicate());
+                return widened == null
+                        ? null
+                        : PartitionPredicate.fromPredicate(
+                                tableSchema.logicalPartitionType(), widened);
+            }
+            if (predicate instanceof PartitionPredicate.AndPartitionPredicate) {
+                List<PartitionPredicate> widened = new ArrayList<>();
+                for (PartitionPredicate child :
+                        ((PartitionPredicate.AndPartitionPredicate) predicate).predicates()) {
+                    PartitionPredicate newChild = toUpperBoundPartitionPredicate(child);
+                    if (newChild != null) {
+                        widened.add(newChild);
+                    } else if (!isLowerBoundOnly(child)) {
+                        return null;
+                    }
+                }
+                return PartitionPredicate.and(widened);
+            }
+            return null;
+        }
+
+        /**
+         * Rewrites the predicate so that the partition key keeps only an upper bound: equality and
+         * IN become less-or-equal, a range keeps its upper bound, and lower bounds are dropped.
+         *
+         * @return null if the predicate has no upper bound or cannot be widened
+         */
+        @Nullable
+        private Predicate toUpperBoundPredicate(Predicate predicate) {
+            if (predicate instanceof LeafPredicate) {
+                LeafPredicate leaf = (LeafPredicate) predicate;
+                LeafFunction function = leaf.function();
+                if (function instanceof Equal) {
+                    return toUpperBound(leaf, literalAt(leaf, 0));
+                }
+                if (function instanceof In) {
+                    return toUpperBound(leaf, maxInLiteral(leaf));
+                }
+                if (function instanceof Between) {
+                    return toUpperBound(leaf, literalAt(leaf, 1));
+                }
+                if (function instanceof LessOrEqual || function instanceof LessThan) {
+                    return leaf;
+                }
+                return null;
+            }
+            if (predicate instanceof CompoundPredicate) {
+                CompoundPredicate compound = (CompoundPredicate) predicate;
+                if (compound.function() instanceof And) {
+                    List<Predicate> children = new ArrayList<>();
+                    for (Predicate child : compound.children()) {
+                        if (isLowerBoundOnly(child)) {
+                            continue;
+                        }
+                        Predicate widened = toUpperBoundPredicate(child);
+                        if (widened == null) {
+                            return null;
+                        }
+                        children.add(widened);
+                    }
+                    return children.isEmpty()
+                            ? null
+                            : new CompoundPredicate(And.INSTANCE, children);
+                }
+                if (compound.function() instanceof Or) {
+                    List<Predicate> children = new ArrayList<>();
+                    for (Predicate child : compound.children()) {
+                        Predicate widened = toUpperBoundPredicate(child);
+                        if (widened == null) {
+                            return null;
+                        }
+                        children.add(widened);
+                    }
+                    return new CompoundPredicate(Or.INSTANCE, children);
+                }
+            }
+            return null;
+        }
+
+        @Nullable
+        private Predicate toUpperBound(LeafPredicate leaf, @Nullable Object upperBound) {
+            return upperBound == null
+                    ? null
+                    : new LeafPredicate(
+                            leaf.transform(),
+                            LessOrEqual.INSTANCE,
+                            Collections.singletonList(upperBound));
+        }
+
+        @Nullable
+        private Object literalAt(LeafPredicate leaf, int index) {
+            List<Object> literals = leaf.literals();
+            return literals == null || literals.size() <= index ? null : literals.get(index);
+        }
+
+        @Nullable
+        private Object maxInLiteral(LeafPredicate leaf) {
+            List<Object> literals = leaf.literals();
+            if (literals == null) {
+                return null;
+            }
+            DataType type = leaf.transform().outputType();
+            Object max = null;
+            for (Object literal : literals) {
+                if (literal == null) {
+                    continue;
+                }
+                if (max == null || CompareUtils.compareLiteral(type, literal, max) > 0) {
+                    max = literal;
+                }
+            }
+            return max;
+        }
+
+        private boolean isLowerBoundOnly(PartitionPredicate predicate) {
+            return predicate instanceof PartitionPredicate.DefaultPartitionPredicate
+                    && isLowerBoundOnly(
+                            ((PartitionPredicate.DefaultPartitionPredicate) predicate).predicate());
+        }
+
+        private boolean isLowerBoundOnly(Predicate predicate) {
+            if (predicate instanceof LeafPredicate) {
+                LeafFunction function = ((LeafPredicate) predicate).function();
+                return function instanceof GreaterOrEqual || function instanceof GreaterThan;
+            }
+            if (predicate instanceof CompoundPredicate
+                    && ((CompoundPredicate) predicate).function() instanceof And) {
+                List<Predicate> children = ((CompoundPredicate) predicate).children();
+                if (children.isEmpty()) {
+                    return false;
+                }
+                for (Predicate child : children) {
+                    if (!isLowerBoundOnly(child)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            return false;
+        }
+
+        private Comparator<BinaryRow> fallbackPartitionComparator() {
+            DataType partitionType = tableSchema.logicalPartitionType().getTypeAt(0);
+            return (left, right) ->
+                    CompareUtils.compareLiteral(
+                            partitionType,
+                            InternalRowUtils.get(left, 0, partitionType),
+                            InternalRowUtils.get(right, 0, partitionType));
         }
 
         @Override
@@ -799,6 +1004,14 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
         private DataTableScan newPartitionListingScan(boolean isMain) {
             DataTableScan scan = scanCreator.apply(isMain ? wrappedTable : fallbackTable);
             configureBranchScan(scan, isMain);
+            return scan;
+        }
+
+        private DataTableScan newPartitionListingScan(
+                boolean isMain, PartitionPredicate partitionPredicate) {
+            DataTableScan scan = scanCreator.apply(isMain ? wrappedTable : fallbackTable);
+            scan.withReadType(branchReadType());
+            scan.withPartitionFilter(partitionPredicate);
             return scan;
         }
 
