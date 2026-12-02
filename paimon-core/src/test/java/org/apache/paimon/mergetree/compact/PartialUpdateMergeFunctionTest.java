@@ -1531,12 +1531,59 @@ public class PartialUpdateMergeFunctionTest {
         function.reset();
         add(function, 1, 10);
         add(function, RowKind.DELETE, 1, 10);
-        add(function, RowKind.UPDATE_BEFORE, 1, 10);
+        // Apply non-null -U fields while DELETE is pending so a later restore reads the same row
+        // across write-buffer splits.
+        add(function, RowKind.UPDATE_BEFORE, 1, 15);
         assertThat(function.getResult().valueKind()).isEqualTo(RowKind.DELETE);
+        validate(function, 1, 15);
 
         add(function, RowKind.INSERT, 1, 20);
         assertThat(function.getResult().valueKind()).isEqualTo(RowKind.INSERT);
         validate(function, 1, 20);
+    }
+
+    @Test
+    public void testRemoveRecordOnDeleteIgnoresUpdateBeforeWithSequenceField() {
+        Options options = new Options();
+        options.set("partial-update.remove-record-on-delete", "true");
+        options.set("sequence.field", "f1");
+        RowType rowType =
+                RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT(), DataTypes.INT());
+        MergeFunctionFactory<KeyValue> factory =
+                PartialUpdateMergeFunction.factory(options, rowType, ImmutableList.of("f0"));
+        MergeFunction<KeyValue> function = factory.create();
+
+        // With sequence.field configured, UPDATE_BEFORE must be ignored so a buffered merge does
+        // not advance the sequence field or carry older column values across files.
+        function.reset();
+        add(function, 1, 5, null, 5);
+        add(function, RowKind.UPDATE_BEFORE, 1, 10, 100, null);
+        add(function, RowKind.UPDATE_BEFORE, 1, 30, null, 7);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+        validate(function, 1, 5, null, 5);
+
+        // A lone UPDATE_BEFORE keeps the row alive, while DELETE still removes it and a following
+        // UPDATE_BEFORE leaves the pending DELETE and its fields untouched.
+        function.reset();
+        add(function, 1, 10, 100, 200);
+        add(function, RowKind.UPDATE_BEFORE, 1, 20, 100, 200);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+        validate(function, 1, 10, 100, 200);
+        add(function, RowKind.DELETE, 1, 30, 100, null);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.DELETE);
+        validate(function, 1, 30, 100, null);
+        add(function, RowKind.UPDATE_BEFORE, 1, 40, 150, 250);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.DELETE);
+        validate(function, 1, 30, 100, null);
+
+        // Projected reads that omit the sequence field still preserve the sequence.field exclusion.
+        RowType projectedType = rowType.project("f0", "f2");
+        MergeFunction<KeyValue> projected = factory.create(projectedType);
+        projected.reset();
+        add(projected, 1, 100);
+        add(projected, RowKind.UPDATE_BEFORE, 1, 999);
+        assertThat(projected.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+        validate(projected, 1, 100);
     }
 
     @Test

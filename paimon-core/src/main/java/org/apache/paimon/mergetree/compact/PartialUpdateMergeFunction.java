@@ -134,6 +134,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     private final boolean fieldSequenceEnabled;
     private final List<WrapperWithFieldIndex<FieldAggregator>> fieldAggregators;
     private final boolean removeRecordOnDelete;
+    private final boolean removeRecordOnUpdateBefore;
     private final Set<Integer> sequenceGroupPartialDelete;
     private final boolean[] nullables;
 
@@ -145,9 +146,8 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     private boolean notNullColumnFilled;
 
     /**
-     * If the first value is retract, and no insert record is received, the row kind should be
-     * RowKind.DELETE. (Partial update sequence group may not correctly set currentDeleteRow if no
-     * RowKind.INSERT value is received)
+     * Whether this merge received an INSERT or UPDATE_AFTER. A retract-only merge returns DELETE
+     * when no whole-row removal is pending.
      */
     private boolean meetInsert;
 
@@ -167,6 +167,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
             Map<Integer, FieldAggregator> fieldAggregators,
             boolean fieldSequenceEnabled,
             boolean removeRecordOnDelete,
+            boolean removeRecordOnUpdateBefore,
             Set<Integer> sequenceGroupPartialDelete,
             boolean[] nullables) {
         this.getters = getters;
@@ -175,6 +176,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         this.fieldAggregators = getKeySortedListFromMap(fieldAggregators);
         this.fieldSequenceEnabled = fieldSequenceEnabled;
         this.removeRecordOnDelete = removeRecordOnDelete;
+        this.removeRecordOnUpdateBefore = removeRecordOnUpdateBefore;
         this.sequenceGroupPartialDelete = sequenceGroupPartialDelete;
         this.nullables = nullables;
     }
@@ -216,13 +218,14 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
             }
 
             if (removeRecordOnDelete) {
-                currentDeleteRow = true;
                 if (kv.valueKind() == RowKind.DELETE) {
+                    currentDeleteRow = true;
                     meetDelete = true;
                     row = new GenericRow(getters.length);
                     initRow(row, kv.value());
-                } else {
+                } else if (removeRecordOnUpdateBefore) {
                     // -U only marks the row removed and keeps the fields of other writers
+                    currentDeleteRow = true;
                     updateNonNullFields(kv);
                 }
                 return;
@@ -479,12 +482,19 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
 
         private final boolean removeRecordOnDelete;
 
+        private final boolean removeRecordOnUpdateBefore;
+
         private Set<Integer> sequenceGroupPartialDelete;
 
         private Factory(Options options, RowType rowType, List<String> primaryKeys) {
+            CoreOptions coreOptions = new CoreOptions(options);
             this.ignoreDelete = options.get(CoreOptions.IGNORE_DELETE);
             this.rowType = rowType;
             this.removeRecordOnDelete = options.get(PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE);
+            // Exclude sequence.field tables from whole-row -U retraction until per-field sequence
+            // ordering can be preserved across merge boundaries.
+            this.removeRecordOnUpdateBefore =
+                    this.removeRecordOnDelete && coreOptions.sequenceField().isEmpty();
             String removeRecordOnSequenceGroup =
                     options.get(PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP);
             this.sequenceGroupPartialDelete = new HashSet<>();
@@ -566,7 +576,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                             primaryKeys,
                             allSequenceFields,
                             fieldsProtectedBySequenceGroup,
-                            new CoreOptions(options));
+                            coreOptions);
 
             // check if partial-update.remove-record-on-delete and ignore-delete are enabled at the
             Preconditions.checkState(
@@ -690,6 +700,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                     projectedAggregators,
                     !fieldSeqComparators.isEmpty(),
                     removeRecordOnDelete,
+                    removeRecordOnUpdateBefore,
                     projectedSequenceGroupPartialDelete,
                     ArrayUtils.toPrimitiveBoolean(
                             fieldTypes.stream().map(DataType::isNullable).toArray(Boolean[]::new)));
