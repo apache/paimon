@@ -33,13 +33,10 @@ import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SnapshotManager;
 
-import org.apache.paimon.shade.guava30.com.google.common.hash.Hashing;
-
 import javax.annotation.Nullable;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -63,17 +60,13 @@ final class MaterializedSource {
     final FileStoreTable table;
     final FileStoreTable input;
     final RowType inputType;
-    final String identity;
     final boolean unchanged;
     final boolean previouslyEmpty;
     @Nullable final Snapshot head;
     @Nullable final Snapshot start;
 
     MaterializedSource(
-            FileStoreTable table,
-            List<String> columns,
-            String identity,
-            @Nullable RefreshState previous) {
+            FileStoreTable table, List<String> columns, @Nullable RefreshState previous) {
         checkCurrentSchema(table, "source");
         this.table = table;
         SnapshotManager snapshots = table.snapshotManager();
@@ -81,8 +74,7 @@ final class MaterializedSource {
         this.input = head == null ? table : atSnapshot(table, head);
         validateBlobFields(input, columns, "source");
         this.inputType = input.rowType().project(columns);
-        this.identity = identity;
-        Long previousId = previous == null ? null : previous.sourceSnapshots().get(identity);
+        Long previousId = previous == null ? null : previous.sourceSnapshots().get(table.name());
         // The current read schema can be newer than the latest data snapshot.
         boolean sameSchema = head == null || head.schemaId() == input.schema().id();
         this.previouslyEmpty = sameSchema && Objects.equals(previousId, 0L);
@@ -92,16 +84,6 @@ final class MaterializedSource {
         } else {
             this.start = sameSchema ? startSnapshot(snapshots, previousId) : null;
         }
-    }
-
-    static String sourceIdentity(FileStoreTable table) {
-        return table.uuid() + "@" + table.snapshotManager().branch();
-    }
-
-    static String qualifyIdentity(String identity, FileStoreTable table) {
-        return identity
-                + ":"
-                + Hashing.sha256().hashString(table.location().toString(), StandardCharsets.UTF_8);
     }
 
     long headId() {
@@ -237,7 +219,7 @@ final class MaterializedSource {
     static RefreshState progress(MaterializedSource... sources) {
         Map<String, Long> heads = new LinkedHashMap<>();
         for (MaterializedSource source : sources) {
-            heads.put(source.identity, source.headId());
+            heads.put(source.table.name(), source.headId());
         }
         return new RefreshState(heads);
     }

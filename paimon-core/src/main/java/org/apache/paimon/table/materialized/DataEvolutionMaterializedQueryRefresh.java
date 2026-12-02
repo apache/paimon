@@ -57,6 +57,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.stream.Collectors;
@@ -71,6 +72,7 @@ import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTabl
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.validateReadScope;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.validateSource;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.validateTarget;
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Pins and plans the inputs of a materialized query and publishes its changes in one snapshot. */
 @Experimental
@@ -78,6 +80,7 @@ public final class DataEvolutionMaterializedQueryRefresh {
 
     private final FileStoreTable target;
     private final List<Source> sources;
+    private final Set<String> sourceNames;
 
     public DataEvolutionMaterializedQueryRefresh(FileStoreTable target, List<Source> sources) {
         validateTarget(target);
@@ -87,6 +90,11 @@ public final class DataEvolutionMaterializedQueryRefresh {
         }
         this.target = target;
         this.sources = new ArrayList<>(sources);
+        this.sourceNames =
+                validateSourceNames(
+                        this.sources.stream()
+                                .map(source -> source.table.name())
+                                .collect(Collectors.toList()));
     }
 
     public void refresh(QueryWriter writer) throws Exception {
@@ -103,31 +111,13 @@ public final class DataEvolutionMaterializedQueryRefresh {
         checkCurrentSchema(target, "target");
         Snapshot base = target.snapshotManager().latestSnapshot();
         RefreshState previous = base == null ? null : base.refreshState();
-        List<String> identities =
-                sources.stream()
-                        .map(source -> MaterializedSource.sourceIdentity(source.table))
-                        .collect(Collectors.toList());
-        Map<String, Long> identityCounts =
-                identities.stream().collect(Collectors.groupingBy(id -> id, Collectors.counting()));
-        for (int i = 0; i < sources.size(); i++) {
-            String identity = identities.get(i);
-            if (identityCounts.get(identity) > 1) {
-                identities.set(
-                        i, MaterializedSource.qualifyIdentity(identity, sources.get(i).table));
-            }
-        }
-        if (previous != null
-                && !previous.sourceSnapshots().keySet().equals(new HashSet<>(identities))) {
+        if (previous != null && !previous.sourceSnapshots().keySet().equals(sourceNames)) {
             previous = null;
         }
 
         List<Input> inputs = new ArrayList<>();
-        for (int i = 0; i < sources.size(); i++) {
-            Source source = sources.get(i);
-            inputs.add(
-                    new Input(
-                            new MaterializedSource(
-                                    source.table, source.columns, identities.get(i), previous)));
+        for (Source source : sources) {
+            inputs.add(new Input(new MaterializedSource(source.table, source.columns, previous)));
         }
         MaterializedSource[] versions =
                 inputs.stream().map(input -> input.version).toArray(MaterializedSource[]::new);
@@ -215,6 +205,16 @@ public final class DataEvolutionMaterializedQueryRefresh {
 
     public static boolean sameSource(FileStoreTable left, FileStoreTable right) throws IOException {
         return DataEvolutionMaterializedJoinRefresh.sameSource(left, right);
+    }
+
+    /** Ensures every distinct input has its own key in the refresh progress. */
+    public static Set<String> validateSourceNames(List<String> sourceNames) {
+        Set<String> seen = new HashSet<>();
+        for (String name : sourceNames) {
+            checkArgument(
+                    seen.add(name), "Duplicate materialized view input table name '%s'.", name);
+        }
+        return seen;
     }
 
     /** Reads changed inputs before staging output. An expired file requires a full refresh. */

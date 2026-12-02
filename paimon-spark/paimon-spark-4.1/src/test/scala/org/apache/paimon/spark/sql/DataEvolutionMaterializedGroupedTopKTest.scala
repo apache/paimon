@@ -126,6 +126,101 @@ class DataEvolutionMaterializedGroupedTopKTest extends DataEvolutionMaterialized
     }
   }
 
+  test("refresh partitioned Top-K from committed changes to grouped rows") {
+    withTable("events", "pose_mv", stageName) {
+      sql(
+        s"CREATE TABLE events (id INT, region INT, sku INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      val partitioned =
+        """WITH products AS (
+          |  SELECT region, sku, COUNT(*) AS n FROM events GROUP BY region, sku
+          |), ranked AS (
+          |  SELECT region, sku, n, ROW_NUMBER() OVER (PARTITION BY region ORDER BY n DESC, sku) AS rn
+          |  FROM products
+          |)
+          |SELECT region, sku, n FROM ranked WHERE rn <= 2""".stripMargin
+      createView(partitioned)
+      val stage = table(stageName)
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq.empty[Row])
+
+      def refresh(): Unit = {
+        sql("REFRESH MATERIALIZED VIEW pose_mv")
+        checkSourcePositions(snapshot(stage), Seq("events"))
+        checkIntermediatePosition(stage)
+      }
+
+      insertEvents(
+        "(1, 1, 10), (2, 1, 10), (3, 1, 20), (4, 1, 20), (5, 1, 30), (6, 1, 40), " +
+          "(7, 2, 10), (8, 2, 20), (9, NULL, 50)")
+      refresh()
+      checkAnswer(sql("SELECT * FROM pose_mv"), sql(partitioned))
+      val initial = targetSnapshot
+      val otherRegion = targetSql("SELECT _ROW_ID FROM pose_mv WHERE region = 2").collect().toSeq
+      val source = table("events")
+      val history = deltaFiles(source, snapshot(source)).head.fileName()
+
+      insertEvents("(10, 1, 30)")
+      withUnavailableDataFile(source, history) {
+        refresh()
+      }
+      val outside = targetSnapshot
+      assert(outside.id() == initial.id() + 1L)
+      assert(outside.nextRowId() == initial.nextRowId())
+      checkAnswer(sql(s"SELECT n FROM $stageName WHERE region = 1 AND sku = 30"), Row(2L))
+      checkAnswer(sql("SELECT * FROM pose_mv"), sql(partitioned))
+
+      deleteWithDv(1)
+      deleteWithDv(2)
+      refresh()
+      checkAnswer(sql("SELECT sku FROM pose_mv WHERE region = 1"), Seq(Row(20), Row(30)))
+      checkAnswer(sql(s"SELECT sku FROM $stageName WHERE region = 1 AND sku = 10"), Seq.empty[Row])
+      val beforeMove = targetSnapshot
+      val beforeMoveStage = snapshot(stage)
+
+      sql("UPDATE events SET region = NULL WHERE id = 5")
+      sql(
+        "ALTER TABLE pose_mv SET TBLPROPERTIES ('commit.callbacks'='example.AbsentCommitCallback')")
+      val error = intercept[Exception](sql("REFRESH MATERIALIZED VIEW pose_mv"))
+      assert(ExceptionUtils.findThrowable(error, classOf[ClassNotFoundException]).isPresent)
+      val publishedStage = snapshot(stage)
+      assert(publishedStage.id() == beforeMoveStage.id() + 1L)
+      checkSourcePositions(publishedStage, Seq("events"))
+      assert(targetSnapshot.id() == beforeMove.id())
+
+      sql("ALTER TABLE pose_mv UNSET TBLPROPERTIES ('commit.callbacks')")
+      refresh()
+      assert(snapshot(stage).id() == publishedStage.id())
+      checkAnswer(sql("SELECT * FROM pose_mv"), sql(partitioned))
+      checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE region = 2"), otherRegion)
+      val refreshed = targetSnapshot
+      refresh()
+      assert(targetSnapshot.id() == refreshed.id())
+      assert(snapshot(stage).id() == publishedStage.id())
+    }
+  }
+
+  test("refresh a partitioned top-K with a reserved intermediate alias directly") {
+    withTable("events", "pose_mv", stageName) {
+      sql(s"CREATE TABLE events (g INT, h INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, 10), (1, 20), (1, 20), (2, 30)")
+      val definition =
+        """WITH counts AS (
+          |  SELECT g AS rowkind, h, COUNT(*) AS n FROM events GROUP BY g,h
+          |), ranked AS (
+          |  SELECT h, n, ROW_NUMBER() OVER (PARTITION BY rowkind ORDER BY n DESC, h) AS rn
+          |  FROM counts
+          |)
+          |SELECT h, n FROM ranked WHERE rn <= 1""".stripMargin
+      createView(definition)
+      checkSourcePositions(targetSnapshot, Seq("events"))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(20, 2L), Row(30, 1L)))
+
+      insertEvents("(1, 10), (1, 10)")
+      checkQueryRefresh("*", definition, Seq("events"))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(10, 3L), Row(30, 1L)))
+      assert(!paimonCatalog.listTables(dbName0).contains(stageName))
+    }
+  }
+
   test("remove the catalog intermediate when initial MV population fails") {
     withTable("events", "pose_mv", stageName) {
       sql(s"CREATE TABLE events (g INT) TBLPROPERTIES ($dataEvolutionOptions)")
@@ -184,7 +279,7 @@ class DataEvolutionMaterializedGroupedTopKTest extends DataEvolutionMaterialized
   private def checkIntermediatePosition(stage: FileStoreTable): Unit =
     assert(
       targetSnapshot.refreshState().sourceSnapshots().asScala.toMap ==
-        Map(sourceIdentity(stage) -> Long.box(snapshot(stage).id())))
+        Map(stageName -> Long.box(snapshot(stage).id())))
 }
 
 class DataEvolutionMaterializedGroupedTopKRestTest extends PaimonSparkTestWithRestCatalogBase {

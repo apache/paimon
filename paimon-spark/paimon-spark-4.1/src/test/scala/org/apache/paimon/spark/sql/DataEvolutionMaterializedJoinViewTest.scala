@@ -24,7 +24,6 @@ import org.apache.paimon.fs.Path
 import org.apache.paimon.predicate.PredicateBuilder
 import org.apache.paimon.reader.RecordReaderIterator
 import org.apache.paimon.spark.{PaimonSparkTestBase, SparkCatalog}
-import org.apache.paimon.spark.catalog.WithPaimonCatalog
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.SpecialFields.{rowTypeWithRowId, ROW_ID}
 import org.apache.paimon.table.source.DataSplit
@@ -33,8 +32,6 @@ import org.apache.paimon.utils.Range
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.Row
 
-import java.nio.file.{Files, Paths}
-import java.nio.file.attribute.FileTime
 import java.util.Collections
 
 import scala.collection.JavaConverters._
@@ -659,7 +656,7 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
     }
   }
 
-  test("track same-named filesystem sources in different warehouses independently") {
+  test("reject same-named filesystem sources in different warehouses") {
     withTempDir {
       warehouse =>
         withSparkSQLConf(
@@ -669,43 +666,23 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
           val remote = s"other.$dbName0.events"
           withTable("events", remote, "pose_mv") {
             createSources("INT", names = Seq("events", remote))
-            sql("INSERT INTO events VALUES (1, 7, 10)")
-            sql("INSERT INTO events VALUES (2, 8, 20)")
-            sql(s"INSERT INTO $remote VALUES (11, 7, 1), (12, 8, 2)")
-            val left = table("events")
-            val right = spark.sessionState.catalogManager
-              .catalog("other")
-              .asInstanceOf[WithPaimonCatalog]
-              .paimonCatalog()
-              .getTable(Identifier.create(dbName0, "events"))
-              .asInstanceOf[FileStoreTable]
-            val schema = Paths.get(right.location().toUri.getPath, "schema", "schema-0")
-            Files.setLastModifiedTime(
-              schema,
-              FileTime.fromMillis(left.schemaManager().earliestCreationTime()))
-            assert(left.uuid() == right.uuid())
-            val query =
-              s"SELECT e.id, e.value + a.value AS score FROM events e JOIN $remote a ON e.k = a.k"
-            sql(s"CREATE MATERIALIZED VIEW pose_mv AS $query")
-            checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 11), Row(2, 22)))
-            val first = table("pose_mv").latestSnapshot().get()
-            val state = first.refreshState()
-            val cursors = state.sourceSnapshots().asScala.map(_.swap).toMap
-            val leftCursor = cursors(left.latestSnapshot().get().id())
-            val rightCursor = cursors(right.latestSnapshot().get().id())
-            assert(leftCursor != rightCursor)
-            val stable = rowIds("id").find(_._1 == 2).get
-
-            sql(s"UPDATE $remote SET value = 3 WHERE id = 11")
-            sql("REFRESH MATERIALIZED VIEW pose_mv")
-            checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 13), Row(2, 22)))
-            val refreshed = table("pose_mv").latestSnapshot().get()
-            assert(refreshed.id() == first.id() + 1L)
-            assert(refreshed.nextRowId() == first.nextRowId().longValue() + 1L)
-            assert(rowIds("id").contains(stable))
-            val progress = refreshed.refreshState()
-            assert(progress.sourceSnapshots().get(leftCursor) == left.latestSnapshot().get().id())
-            assert(progress.sourceSnapshots().get(rightCursor) == right.latestSnapshot().get().id())
+            val definitions = Seq(
+              s"SELECT e.id, e.value + a.value AS score FROM events e JOIN $remote a ON e.k = a.k",
+              s"""WITH leaders AS (SELECT * FROM events ORDER BY id LIMIT 2)
+                 |SELECT e.id, a.value FROM leaders e JOIN $remote a ON e.k = a.k""".stripMargin
+            )
+            definitions.foreach {
+              definition =>
+                val error = intercept[IllegalArgumentException] {
+                  sql(s"CREATE MATERIALIZED VIEW pose_mv AS $definition")
+                }
+                assert(
+                  error.getMessage.contains(
+                    "Duplicate materialized view input table name 'events'"))
+                val names = paimonCatalog.listTables(dbName0)
+                assert(!names.contains("pose_mv"))
+                assert(!names.contains("pose_mv__mv_topk"))
+            }
           }
         }
     }
@@ -859,11 +836,9 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
 
   private def checkProgress(): Snapshot = {
     val snapshot = table("pose_mv").snapshotManager().latestSnapshot()
-    val sources = Seq(table("events"), table("annotations")).map {
-      source =>
-        val manager = source.snapshotManager()
-        s"${source.uuid()}@${manager.branch()}" -> manager.latestSnapshot()
-    }.toMap
+    val sources = Seq(table("events"), table("annotations"))
+      .map(source => source.name() -> source.snapshotManager().latestSnapshot())
+      .toMap
     val state = snapshot.refreshState()
     assert(state.sourceSnapshots().asScala.toMap == sources.map {
       case (key, value) => key -> Long.box(Option(value).map(_.id()).getOrElse(0L))

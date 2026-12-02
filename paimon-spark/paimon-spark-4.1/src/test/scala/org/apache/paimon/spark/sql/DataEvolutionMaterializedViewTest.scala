@@ -808,7 +808,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
 
   private def checkProgress(target: Snapshot, source: Snapshot): Unit = {
     val sourceTable = table("events")
-    val sourceId = s"${sourceTable.uuid()}@${sourceTable.snapshotManager().branch()}"
+    val sourceId = sourceTable.name()
     val progress = target.refreshState()
     assert(progress.sourceSnapshots().asScala.toMap == Map(sourceId -> Long.box(source.id())))
   }

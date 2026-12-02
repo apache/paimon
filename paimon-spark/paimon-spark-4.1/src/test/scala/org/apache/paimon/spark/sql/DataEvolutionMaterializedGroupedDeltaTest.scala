@@ -24,6 +24,93 @@ import org.apache.spark.sql.Row
 
 class DataEvolutionMaterializedGroupedDeltaTest extends DataEvolutionMaterializedQueryTestBase {
 
+  test("refresh grouped distinct counts from committed member changes") {
+    val stageName = "pose_mv__mv_groups"
+    withTable("events", "pose_mv", stageName) {
+      sql(s"""CREATE TABLE events (id INT, week_id INT, channel INT, user_id INT)
+             |TBLPROPERTIES ($dataEvolutionOptions)""".stripMargin)
+      val definition =
+        """SELECT week_id AS week, channel, COUNT(DISTINCT user_id) AS n
+          |FROM events GROUP BY week_id, channel""".stripMargin
+      createView(definition)
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq.empty[Row])
+
+      def stageSnapshot: Snapshot = table(stageName).snapshotManager().latestSnapshot()
+
+      def refresh(): Unit = {
+        sql("REFRESH MATERIALIZED VIEW pose_mv")
+        checkSourcePositions(stageSnapshot, Seq("events"))
+        checkSourcePositions(targetSnapshot, Seq(stageName))
+      }
+
+      insertEvents(
+        "(1, 10, 1, 7), (2, 10, 1, 7), (3, 10, 1, NULL), (4, 10, 2, NULL), " +
+          "(5, 11, 1, 8), (6, NULL, 1, 9)")
+      refresh()
+      checkAnswer(
+        sql("SELECT * FROM pose_mv"),
+        Seq(Row(10, 1, 1L), Row(10, 2, 0L), Row(11, 1, 1L), Row(null, 1, 1L)))
+      val initial = targetSnapshot
+      val untouched =
+        targetSql("SELECT _ROW_ID FROM pose_mv WHERE week = 10 AND channel = 2").head()
+      val source = table("events")
+      val history = deltaFiles(source, source.snapshotManager().latestSnapshot()).head.fileName()
+
+      insertEvents("(7, 10, 1, 7), (8, 11, 1, 8)")
+      withUnavailableDataFile(source, history) {
+        refresh()
+      }
+      assert(targetSnapshot.id() == initial.id() + 1L)
+      assert(targetSnapshot.nextRowId() == initial.nextRowId())
+      checkAnswer(
+        sql(
+          s"SELECT __mv_count FROM $stageName WHERE week_id = 10 AND channel = 1 AND user_id = 7"),
+        Row(3L))
+
+      deleteWithDv(1)
+      deleteWithDv(2)
+      refresh()
+      assert(targetSnapshot.nextRowId() == initial.nextRowId())
+      checkAnswer(sql("SELECT n FROM pose_mv WHERE week = 10 AND channel = 1"), Row(1L))
+
+      deleteWithDv(7)
+      refresh()
+      checkAnswer(sql("SELECT n FROM pose_mv WHERE week = 10 AND channel = 1"), Row(0L))
+      checkAnswer(
+        sql(s"SELECT user_id FROM $stageName WHERE week_id = 10 AND channel = 1"),
+        Row(null))
+
+      deleteWithDv(3)
+      sql("UPDATE events SET week_id = NULL WHERE id = 5")
+      refresh()
+      checkAnswer(sql("SELECT * FROM pose_mv"), sql(definition))
+      checkAnswer(sql("SELECT n FROM pose_mv WHERE week IS NULL"), Row(2L))
+      checkAnswer(
+        targetSql("SELECT _ROW_ID FROM pose_mv WHERE week = 10 AND channel = 2"),
+        untouched)
+      val latestStage = stageSnapshot.id()
+      val latestView = targetSnapshot.id()
+      refresh()
+      assert(stageSnapshot.id() == latestStage)
+      assert(targetSnapshot.id() == latestView)
+    }
+  }
+
+  test("route a single grouping key with a distinct count through an intermediate table") {
+    val stageName = "pose_mv__mv_groups"
+    withTable("events", "pose_mv", stageName) {
+      sql(s"CREATE TABLE events (g INT, user_id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, 7), (1, 7), (1, NULL), (2, NULL)")
+      createView("SELECT g, COUNT(DISTINCT user_id) AS n FROM events GROUP BY g")
+      checkSourcePositions(targetSnapshot, Seq(stageName))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 1L), Row(2, 0L)))
+      insertEvents("(1, 8)")
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
+      checkSourcePositions(targetSnapshot, Seq(stageName))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 2L), Row(2, 0L)))
+    }
+  }
+
   test("update grouped sums and averages from projected aggregate values") {
     withTable("events", "pose_mv") {
       sql(s"""CREATE TABLE events (id INT, g INT, zone INT, value INT)
