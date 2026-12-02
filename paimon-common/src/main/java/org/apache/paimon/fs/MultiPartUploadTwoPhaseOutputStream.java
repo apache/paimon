@@ -136,7 +136,17 @@ public abstract class MultiPartUploadTwoPhaseOutputStream<T, C> extends TwoPhase
         }
         closed = true;
         // Only last upload part can be smaller than part size threshold
-        uploadPartUtil();
+        try {
+            uploadPartUtil();
+        } catch (IOException e) {
+            // No committer can be handed to the caller after a failed final upload.
+            try {
+                multiPartUploadStore.abortMultipartUpload(objectName, uploadId);
+            } catch (Exception cleanupFailure) {
+                e.addSuppressed(cleanupFailure);
+            }
+            throw e;
+        }
         return committer();
     }
 

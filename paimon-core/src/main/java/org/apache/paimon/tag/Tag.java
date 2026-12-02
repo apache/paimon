@@ -18,6 +18,7 @@
 
 package org.apache.paimon.tag;
 
+import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
@@ -83,6 +84,7 @@ public class Tag extends Snapshot {
             @JsonProperty(FIELD_PROPERTIES) Map<String, String> properties,
             @JsonProperty(FIELD_NEXT_ROW_ID) @Nullable Long nextRowId,
             @JsonProperty(FIELD_OPERATION) @Nullable Operation operation,
+            @JsonProperty(FIELD_REFRESH_STATE) @Nullable RefreshState refreshState,
             @JsonProperty(FIELD_TAG_CREATE_TIME) @Nullable LocalDateTime tagCreateTime,
             @JsonProperty(FIELD_TAG_TIME_RETAINED) @Nullable Duration tagTimeRetained) {
         super(
@@ -109,7 +111,8 @@ public class Tag extends Snapshot {
                 statistics,
                 properties,
                 nextRowId,
-                operation);
+                operation,
+                refreshState);
         this.tagCreateTime = tagCreateTime;
         this.tagTimeRetained = tagTimeRetained;
     }
@@ -151,6 +154,7 @@ public class Tag extends Snapshot {
                 snapshot.properties(),
                 snapshot.nextRowId(),
                 snapshot.operation(),
+                snapshot.refreshState(),
                 tagCreateTime,
                 tagTimeRetained);
     }
@@ -180,7 +184,8 @@ public class Tag extends Snapshot {
                 statistics,
                 properties,
                 nextRowId,
-                operation);
+                operation,
+                refreshState);
     }
 
     @Override
