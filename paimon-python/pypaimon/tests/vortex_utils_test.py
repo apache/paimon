@@ -83,6 +83,83 @@ class VortexUtilsTest(unittest.TestCase):
         file_io.new_input_stream.assert_called_once_with(path)
         self.assertTrue(stream.closed)
 
+    def test_schemeless_hdfs_paths_use_streams_and_isolate_footer_cache(self):
+        from pypaimon.common.options import Options
+        from pypaimon.filesystem.caching_file_io import CachingFileIO
+        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+
+        path = os.path.join(self.temp_dir, 'same-path.vortex')
+        local_table = pa.table({'local': [99]})
+        vortex_utils.write_vortex_file(self.file_io, path, local_table)
+        with vortex_utils.open_vortex_file(self.file_io, path) as local_file:
+            self.assertTrue(local_file.to_arrow(schema=local_table.schema).read_all().equals(local_table))
+
+        for scheme in ('hdfs', 'viewfs'):
+            for wrapped in (False, True):
+                with self.subTest(scheme=scheme, wrapped=wrapped):
+                    native = HdfsNativeFileIO.__new__(HdfsNativeFileIO)
+                    native._scheme = scheme
+                    native._netloc = 'cluster-{}'.format(wrapped)
+                    native.properties = Options({})
+                    backing_path = os.path.join(self.temp_dir, '{}-{}.vortex'.format(scheme, wrapped))
+                    output = self.file_io.new_output_stream(backing_path)
+                    self.addCleanup(output.close)
+                    native.new_output_stream = mock.Mock(return_value=output)
+                    native.new_input_stream = mock.Mock(
+                        side_effect=lambda _: self.file_io.new_input_stream(backing_path))
+                    file_io = CachingFileIO(native, None) if wrapped else native
+                    row_count = 2 if wrapped else 1
+                    table = pa.table({
+                        'id': list(range(row_count)),
+                        'vector': pa.array([[1, 2]] * row_count, type=pa.list_(pa.float32(), 2)),
+                    })
+
+                    vortex_utils.write_vortex_file(file_io, path, table)
+                    native.new_output_stream.assert_called_once_with(path)
+                    self.assertTrue(output.closed)
+                    with vortex_utils.open_vortex_file(file_io, path) as vortex_file:
+                        self.assertTrue(vortex_file.to_arrow(schema=table.schema).read_all().equals(table))
+                    native.new_input_stream.assert_called_once_with(path)
+
+        # An identical local path must still read its own cached footer and file.
+        with vortex_utils.open_vortex_file(self.file_io, path) as local_file:
+            self.assertTrue(local_file.to_arrow(schema=local_table.schema).read_all().equals(local_table))
+
+    def test_reader_closes_stream_even_if_batch_reader_close_fails(self):
+        from pypaimon.execution.python.read.reader.format_vortex_reader import FormatVortexReader
+        from pypaimon.schema.data_types import AtomicType, DataField
+
+        for fail_close in (False, True):
+            with self.subTest(fail_close=fail_close):
+                path = 'hdfs://cluster{}/reader-{}.vortex'.format(self.temp_dir, fail_close)
+                stream = io.BytesIO()
+                file_io = mock.Mock(spec=FileIO)
+                file_io.new_input_stream.return_value = stream
+                batch_reader = mock.Mock(spec=pa.RecordBatchReader)
+                vortex_file = mock.Mock()
+                vortex_file.dtype.to_arrow_schema.return_value = pa.schema([('id', pa.int64())])
+                vortex_file.to_arrow.return_value = batch_reader
+
+                def close_batch_reader():
+                    self.assertFalse(stream.closed)
+                    if fail_close:
+                        raise OSError('batch reader close failed')
+
+                batch_reader.close.side_effect = close_batch_reader
+                with mock.patch('vortex.open_readable', return_value=vortex_file):
+                    reader = FormatVortexReader(file_io, path, [DataField(0, 'id', AtomicType('BIGINT'))],
+                                                None)
+                self.assertFalse(stream.closed)
+                if fail_close:
+                    with self.assertRaisesRegex(OSError, 'batch reader close failed'):
+                        reader.close()
+                else:
+                    reader.close()
+                self.assertTrue(stream.closed)
+                self.assertIsNone(reader.record_batch_reader)
+                reader.close()
+                batch_reader.close.assert_called_once_with()
+
     def test_hdfs_write_removes_partial_file_after_stream_closes(self):
         path = 'hdfs://cluster/warehouse/partial.vortex'
         stream = _FailingVortexOutput()

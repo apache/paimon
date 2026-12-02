@@ -204,6 +204,11 @@ class FormatVortexReader(RecordBatchReader):
             return None
 
     def close(self):
+        reader = self.record_batch_reader
         self.record_batch_reader = None
         self._pending = None
-        self._resources.close()
+        try:
+            if reader is not None:
+                reader.close()
+        finally:
+            self._resources.close()

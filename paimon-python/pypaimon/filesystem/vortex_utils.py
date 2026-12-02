@@ -29,6 +29,26 @@ from pypaimon.common.options.config import OssOptions
 _HDFS_SCHEMES = {'hdfs', 'viewfs'}
 
 
+def _hdfs_location(file_io: FileIO, file_path: str) -> Optional[Tuple[str, str, str]]:
+    """Identify HDFS paths and keep their footer cache separate from local files."""
+    parsed = urlparse(file_path)
+    if parsed.scheme:
+        if parsed.scheme in _HDFS_SCHEMES:
+            return parsed.scheme, parsed.netloc, parsed.path
+        return None
+
+    from pypaimon.filesystem.caching_file_io import CachingFileIO
+    from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+
+    if hasattr(file_io, 'file_io'):
+        file_io = file_io.file_io()
+    while isinstance(file_io, CachingFileIO):
+        file_io = file_io._delegate
+    if isinstance(file_io, HdfsNativeFileIO):
+        return file_io._scheme, file_io._netloc or '', file_path
+    return None
+
+
 def to_vortex_specified(file_io: FileIO, file_path: str) -> Tuple[str, Optional[Dict[str, str]]]:
     """Convert path and extract storage options for Vortex store.from_url().
 
@@ -78,7 +98,7 @@ def to_vortex_specified(file_io: FileIO, file_path: str) -> Tuple[str, Optional[
 # Paimon never rewrites a data file in place, and every data file has a unique name. So a footer,
 # read once, stays valid for the path, and a later open of the same file needs no footer IO.
 _FOOTER_CACHE_SIZE = 1024
-_footer_cache: "OrderedDict[str, Any]" = OrderedDict()
+_footer_cache: "OrderedDict[Any, Any]" = OrderedDict()
 _store_cache: Dict[Tuple[str, Tuple[Tuple[str, str], ...]], Any] = {}
 _cache_lock = threading.Lock()
 
@@ -109,7 +129,7 @@ def _store_for(url: str, store_kwargs: Dict[str, str]) -> Tuple[Any, str]:
     return vortex_store, key
 
 
-def _cached_footer(cache_key: str) -> Any:
+def _cached_footer(cache_key: Any) -> Any:
     with _cache_lock:
         footer = _footer_cache.get(cache_key)
         if footer is not None:
@@ -117,7 +137,7 @@ def _cached_footer(cache_key: str) -> Any:
         return footer
 
 
-def _cache_footer(cache_key: str, footer: Any) -> None:
+def _cache_footer(cache_key: Any, footer: Any) -> None:
     with _cache_lock:
         _footer_cache[cache_key] = footer
         _footer_cache.move_to_end(cache_key)
@@ -160,12 +180,13 @@ def open_vortex_file(file_io: FileIO, file_path: str) -> Iterator[Any]:
     """
     import vortex
 
-    if urlparse(file_path).scheme in _HDFS_SCHEMES:
-        footer = _cached_footer(file_path)
+    hdfs_location = _hdfs_location(file_io, file_path)
+    if hdfs_location is not None:
+        footer = _cached_footer(hdfs_location)
         with file_io.new_input_stream(file_path) as stream:
             vortex_file = vortex.open_readable(stream, footer=footer)
             if footer is None:
-                _cache_footer(file_path, vortex_file.footer)
+                _cache_footer(hdfs_location, vortex_file.footer)
             yield vortex_file
         return
 
@@ -201,7 +222,7 @@ def write_vortex_file(file_io: FileIO, path: str, data: Any, compact: bool = Fal
         options = options.with_edition(edition)
 
     array = vortex.array(data)
-    if urlparse(path).scheme in _HDFS_SCHEMES:
+    if _hdfs_location(file_io, path) is not None:
         stream = file_io.new_output_stream(path)
         try:
             with stream as output:
