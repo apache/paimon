@@ -26,9 +26,15 @@ import org.apache.paimon.types.RowType;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Tests for Vortex records reader schema handling. */
 public class VortexRecordsReaderTest {
@@ -96,5 +102,92 @@ public class VortexRecordsReaderTest {
         assertEquals(1, physicalReadRowType.getFieldCount());
         assertEquals("old_name", physicalReadRowType.getFields().get(0).name());
         assertArrayEquals(new int[] {0, -1}, physicalFieldMapping);
+    }
+
+    @Test
+    public void testPhysicalReadRowTypeUsesFileFieldNamesAndPreservesNestedProjection() {
+        DataField a = new DataField(1, "a", DataTypes.INT());
+        DataField b = new DataField(2, "b", DataTypes.INT());
+        DataField itemK = new DataField(4, "k", DataTypes.STRING());
+        DataField itemV = new DataField(5, "v", DataTypes.INT());
+        RowType tableDataSchema =
+                SpecialFields.rowTypeWithRowTracking(
+                        RowType.of(
+                                new DataField(0, "payload", RowType.of(a, b)),
+                                new DataField(
+                                        3, "items", DataTypes.ARRAY(RowType.of(itemK, itemV)))),
+                        true,
+                        true);
+        RowType projectedRowType =
+                RowType.of(
+                        new DataField(0, "payload", RowType.of(b)),
+                        new DataField(3, "items", DataTypes.ARRAY(RowType.of(itemV))),
+                        SpecialFields.ROW_ID,
+                        SpecialFields.SEQUENCE_NUMBER);
+
+        // Uncompacted file omits physical _ROW_ID and _SEQUENCE_NUMBER even though tableDataSchema
+        // declares them.
+        Set<String> uncompactedFileFields = new HashSet<>(Arrays.asList("payload", "items"));
+        RowType physicalReadRowType =
+                VortexRecordsReader.physicalReadRowType(
+                        tableDataSchema, projectedRowType, uncompactedFileFields);
+        int[] physicalFieldMapping =
+                VortexRecordsReader.physicalFieldMapping(
+                        tableDataSchema,
+                        physicalReadRowType,
+                        projectedRowType,
+                        uncompactedFileFields);
+
+        assertEquals(
+                RowType.of(
+                        new DataField(0, "payload", RowType.of(b)),
+                        new DataField(3, "items", DataTypes.ARRAY(RowType.of(itemV)))),
+                physicalReadRowType);
+        assertArrayEquals(new int[] {0, 1, -1, -1}, physicalFieldMapping);
+
+        // Compacted file stores _ROW_ID and _SEQUENCE_NUMBER physically.
+        Set<String> compactedFileFields =
+                new HashSet<>(
+                        Arrays.asList(
+                                "payload",
+                                "items",
+                                SpecialFields.ROW_ID.name(),
+                                SpecialFields.SEQUENCE_NUMBER.name()));
+        assertEquals(
+                projectedRowType,
+                VortexRecordsReader.physicalReadRowType(
+                        tableDataSchema, projectedRowType, compactedFileFields));
+        assertNull(
+                VortexRecordsReader.physicalFieldMapping(
+                        tableDataSchema, projectedRowType, projectedRowType, compactedFileFields));
+    }
+
+    @Test
+    public void testNeedsPhysicalFieldCheck() {
+        RowType appendDataSchema =
+                SpecialFields.rowTypeWithRowTracking(
+                        RowType.of(new DataField(0, "id", DataTypes.INT())), true, true);
+        assertFalse(
+                VortexRecordsReader.needsPhysicalFieldCheck(
+                        appendDataSchema, RowType.of(new DataField(0, "id", DataTypes.INT()))));
+        assertTrue(
+                VortexRecordsReader.needsPhysicalFieldCheck(
+                        appendDataSchema,
+                        RowType.of(new DataField(0, "id", DataTypes.INT()), SpecialFields.ROW_ID)));
+        assertTrue(
+                VortexRecordsReader.needsPhysicalFieldCheck(
+                        appendDataSchema, RowType.of(SpecialFields.SEQUENCE_NUMBER)));
+
+        RowType pkDataSchema =
+                RowType.of(
+                        new DataField(0, "k", DataTypes.INT()),
+                        SpecialFields.SEQUENCE_NUMBER,
+                        SpecialFields.VALUE_KIND,
+                        new DataField(1, "v", DataTypes.BIGINT()));
+        assertFalse(
+                VortexRecordsReader.needsPhysicalFieldCheck(
+                        pkDataSchema,
+                        pkDataSchema.project(
+                                Collections.singletonList(SpecialFields.SEQUENCE_NUMBER.name()))));
     }
 }

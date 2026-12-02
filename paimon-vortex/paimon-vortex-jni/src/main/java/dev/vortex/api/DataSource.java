@@ -22,6 +22,13 @@ import dev.vortex.io.NativeReadable;
 import dev.vortex.jni.NativeDataSource;
 import dev.vortex.jni.NativeScan;
 
+import org.apache.arrow.c.ArrowSchema;
+import org.apache.arrow.c.NativeUtil;
+import org.apache.arrow.memory.BufferAllocator;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 
@@ -64,6 +71,34 @@ public final class DataSource implements AutoCloseable {
             throw new RuntimeException("Failed to open Vortex data source: " + readable.name());
         }
         return new DataSource(session, ptr);
+    }
+
+    /**
+     * Returns the top-level field names of this data source without importing Arrow data types, so
+     * files containing view types are also supported under Arrow Java 15.
+     */
+    public List<String> fieldNames(BufferAllocator allocator) {
+        try (ArrowSchema cSchema = ArrowSchema.allocateNew(allocator)) {
+            NativeDataSource.arrowSchema(
+                    session.nativePointer(), pointer, cSchema.memoryAddress());
+            try {
+                ArrowSchema.Snapshot root = cSchema.snapshot();
+                if (root.n_children <= 0 || root.children == 0) {
+                    return Collections.emptyList();
+                }
+                long[] children = NativeUtil.toJavaArray(root.children, (int) root.n_children);
+                List<String> names = new ArrayList<>(children.length);
+                for (long childAddr : children) {
+                    ArrowSchema.Snapshot child = ArrowSchema.wrap(childAddr).snapshot();
+                    names.add(child.name == 0 ? "" : NativeUtil.toJavaString(child.name));
+                }
+                return names;
+            } finally {
+                if (cSchema.snapshot().release != 0) {
+                    cSchema.release();
+                }
+            }
+        }
     }
 
     public long rowCount() {
