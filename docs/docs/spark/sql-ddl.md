@@ -368,8 +368,15 @@ resolves some names only later in analysis: the table argument of a Paimon table
 function, an `IDENTIFIER(...)` clause (on Spark 4.2 and later, only one whose argument is not a
 string literal), and a CTE in a subquery expression, such as an IN, EXISTS or scalar subquery,
 under `spark.sql.legacy.ctePrecedencePolicy = LEGACY`. For a query with any of these, `CREATE
-VIEW` records `'false'` instead. Otherwise, a view with `'true'` does not read temporary views,
-as Spark's own persistent views do not, and `CREATE VIEW` fails if its query reads one.
+VIEW` records `'false'` instead, and fails if `TBLPROPERTIES` sets `'true'`. Otherwise, a view
+with `'true'` does not read temporary views, as Spark's own persistent views do not, and `CREATE
+VIEW` fails if its query reads one. Such a view also records the catalogs its query names, as
+the view property `'spark.view.referred-catalogs'`, so that a catalog registered later under the
+name of a database does not change what the view reads. Spark's `sys.alter_view_dialect` records
+them again for a new `spark` query; Flink's removes the record, after which reads take the
+catalogs registered in the reading session. Reading such a view fails if the reading session
+lacks a recorded catalog, or resolves some names of its query later in analysis, for example
+under `spark.sql.legacy.ctePrecedencePolicy = LEGACY`.
 
 A view without this property, or with it set to `'false'`, resolves its table names in the
 current catalog and database, as views created by Paimon 2.1 or earlier and views created by

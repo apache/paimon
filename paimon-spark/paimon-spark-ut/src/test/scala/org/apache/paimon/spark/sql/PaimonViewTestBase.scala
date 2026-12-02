@@ -28,6 +28,8 @@ import org.apache.spark.sql.connector.catalog.Identifier
 
 import java.util.Collections
 
+import scala.collection.JavaConverters._
+
 abstract class PaimonViewTestBase extends PaimonHiveTestBase {
 
   test("Paimon View: create and drop view") {
@@ -120,24 +122,38 @@ abstract class PaimonViewTestBase extends PaimonHiveTestBase {
       sql("CREATE DATABASE view_db1")
       sql("CREATE DATABASE view_db2")
       withTable("view_db1.orders", "view_db2.orders") {
-        withView("view_db1.v") {
+        withView("view_db1.v", "view_db1.v_default", "view_db1.v_true") {
           sql("CREATE TABLE view_db1.orders (id INT) USING paimon")
           sql("INSERT INTO view_db1.orders VALUES (1), (2)")
           sql("CREATE TABLE view_db2.orders (id INT) USING paimon")
           sql("INSERT INTO view_db2.orders VALUES (2), (3)")
+          val body = "SELECT * FROM orders " +
+            "WHERE id IN (WITH c AS (SELECT id FROM orders) SELECT id FROM c)"
+          sql("USE view_db1")
+          sql(s"CREATE VIEW v_default AS $body")
           withSQLConf("spark.sql.legacy.ctePrecedencePolicy" -> "LEGACY") {
-            sql("USE view_db1")
-            sql("""
-                  |CREATE VIEW v AS SELECT * FROM orders
-                  |WHERE id IN (WITH c AS (SELECT id FROM orders) SELECT id FROM c)
-                  |""".stripMargin)
+            sql(s"CREATE VIEW v AS $body")
+            val error = intercept[UnsupportedOperationException] {
+              sql(s"""
+                     |CREATE VIEW v_true
+                     |TBLPROPERTIES ('spark.view.resolve-in-view-namespace' = 'true')
+                     |AS $body
+                     |""".stripMargin)
+            }
+            assert(error.getMessage.contains("cannot resolve its tables in its own namespace"))
             // Such a body cannot be qualified, so all its names bind in the current namespace,
             // never some here and some there.
             sql("USE view_db2")
             checkAnswer(sql("SELECT * FROM view_db1.v"), Seq(Row(2), Row(3)))
+            // A view created under another policy is not read in the current namespace instead.
+            val readError = intercept[UnsupportedOperationException] {
+              sql("SELECT * FROM view_db1.v_default").collect()
+            }
+            assert(readError.getMessage.contains("resolves some of its names later in analysis"))
           }
           // The view records it, so it binds the same way under another CTE policy.
           checkAnswer(sql("SELECT * FROM view_db1.v"), Seq(Row(2), Row(3)))
+          checkAnswer(sql("SELECT * FROM view_db1.v_default"), Seq(Row(1), Row(2)))
         }
       }
     }
@@ -160,12 +176,77 @@ abstract class PaimonViewTestBase extends PaimonHiveTestBase {
         sql("INSERT INTO view_db2.orders VALUES (2), (3)")
         bodies.foreach {
           body =>
-            withView("view_db1.v") {
+            withView("view_db1.v", "view_db1.v_true") {
               sql("USE view_db1")
               sql(s"CREATE VIEW v AS SELECT * FROM orders WHERE id IN ($body)")
               sql("USE view_db2")
               checkAnswer(sql("SELECT * FROM view_db1.v ORDER BY id"), Seq(Row(2), Row(3)))
+              // Such a body cannot resolve in the namespace of the view.
+              val error = intercept[UnsupportedOperationException] {
+                sql(s"""
+                       |CREATE VIEW view_db1.v_true
+                       |TBLPROPERTIES ('spark.view.resolve-in-view-namespace' = 'true')
+                       |AS SELECT * FROM orders WHERE id IN ($body)
+                       |""".stripMargin)
+              }
+              assert(error.getMessage.contains("cannot resolve its tables in its own namespace"))
             }
+        }
+      }
+    }
+  }
+
+  test("Paimon View: catalogs registered later do not change what a view reads") {
+    sql(s"USE $paimonHiveCatalogName")
+    withDatabase("review_sales", "review_app") {
+      sql("CREATE DATABASE review_sales")
+      sql("CREATE DATABASE review_app")
+      withTable("review_sales.orders") {
+        withView("review_app.v") {
+          sql("CREATE TABLE review_sales.orders (id INT) USING paimon")
+          sql("INSERT INTO review_sales.orders VALUES (11)")
+          sql("CREATE VIEW review_app.v AS SELECT * FROM review_sales.orders")
+          val view = s"$paimonHiveCatalogName.review_app.v"
+          checkAnswer(sql(s"SELECT * FROM $view"), Row(11))
+          withTempDir {
+            dir =>
+              // Another session registers a catalog named like the database.
+              val session = spark.newSession()
+              session.conf.set("spark.sql.catalog.review_sales", classOf[SparkCatalog].getName)
+              session.conf.set("spark.sql.catalog.review_sales.warehouse", dir.getCanonicalPath)
+              session.sql("CREATE TABLE review_sales.default.probe (id INT)")
+              checkAnswer(session.sql("SELECT count(*) FROM review_sales.default.probe"), Row(0))
+              checkAnswer(session.sql(s"SELECT * FROM $view"), Row(11))
+          }
+        }
+      }
+    }
+  }
+
+  test("Paimon View: a view reads the catalogs it recorded") {
+    sql(s"USE $paimonHiveCatalogName")
+    withDatabase("view_db1") {
+      sql("CREATE DATABASE view_db1")
+      withView("view_db1.v") {
+        withTempDir {
+          dir =>
+            // A session where the catalog extra exists creates the view.
+            val session = spark.newSession()
+            session.conf.set("spark.sql.catalog.extra", classOf[SparkCatalog].getName)
+            session.conf.set("spark.sql.catalog.extra.warehouse", dir.getCanonicalPath)
+            session.sql("CREATE TABLE extra.default.orders (id INT)")
+            session.sql("INSERT INTO extra.default.orders VALUES (7)")
+            session.sql(
+              s"CREATE VIEW $paimonHiveCatalogName.view_db1.v AS SELECT * FROM extra.default.orders")
+            val view = s"$paimonHiveCatalogName.view_db1.v"
+            checkAnswer(session.sql(s"SELECT * FROM $view"), Row(7))
+            val properties = session.sql(s"DESC EXTENDED $view").collect().map(_.toString)
+            assert(properties.exists(_.contains("""spark.view.referred-catalogs=["extra"]""")))
+            // Without that catalog, the read fails instead of resolving the name elsewhere.
+            val error = intercept[UnsupportedOperationException] {
+              sql(s"SELECT * FROM $view").collect()
+            }
+            assert(error.getMessage.contains("reads catalog extra"), error.getMessage)
         }
       }
     }
@@ -182,19 +263,32 @@ abstract class PaimonViewTestBase extends PaimonHiveTestBase {
           sql("INSERT INTO view_db1.orders VALUES (1)")
           sql("CREATE TABLE view_db2.orders (id INT) USING paimon")
           sql("INSERT INTO view_db2.orders VALUES (2)")
-          // Simulate a view persisted by an older Paimon version, which has no such option.
-          spark.sessionState.catalogManager.currentCatalog
-            .asInstanceOf[SupportView]
-            .createView(
+          val viewCatalog =
+            spark.sessionState.catalogManager.currentCatalog.asInstanceOf[SupportView]
+          def storeView(options: Map[String, String]): Unit = {
+            viewCatalog.dropView(Identifier.of(Array("view_db1"), "v"), true)
+            viewCatalog.createView(
               Identifier.of(Array("view_db1"), "v"),
               sql("SELECT * FROM view_db1.orders").schema,
               "SELECT * FROM orders",
               null,
-              Collections.emptyMap[String, String](),
-              false
-            )
+              options.asJava,
+              false)
+          }
+          // Simulate a view persisted by an older Paimon version, which has no such option.
+          storeView(Map.empty)
           sql("USE view_db2")
           checkAnswer(sql("SELECT * FROM view_db1.v"), Seq(Row(2)))
+
+          // A record of catalogs that is not a JSON array fails the read.
+          storeView(
+            Map(
+              "spark.view.resolve-in-view-namespace" -> "true",
+              "spark.view.referred-catalogs" -> "not json"))
+          val error = intercept[IllegalArgumentException] {
+            sql("SELECT * FROM view_db1.v").collect()
+          }
+          assert(error.getMessage.contains("has an invalid 'spark.view.referred-catalogs'"))
 
           // CREATE VIEW sets the option unless the statement sets it.
           sql("USE view_db1")
@@ -604,6 +698,7 @@ abstract class PaimonViewTestBase extends PaimonHiveTestBase {
                     |COMMENT 'test comment'
                     |TBLPROPERTIES \(
                     |  'k1' = 'v1',
+                    |  'spark.view.referred-catalogs' = '\[\]',
                     |  'spark.view.resolve-in-view-namespace' = 'true',
                     |  'transient_lastDdlTime' = '\d+'\)
                     |AS

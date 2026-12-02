@@ -22,11 +22,10 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.spark.catalog.SupportView;
 import org.apache.paimon.spark.catalog.WithPaimonCatalog;
+import org.apache.paimon.spark.catalyst.analysis.PaimonViewRelations$;
 import org.apache.paimon.spark.utils.CatalogUtils;
 import org.apache.paimon.utils.StringUtils;
 import org.apache.paimon.view.ViewChange;
-
-import org.apache.paimon.shade.guava30.com.google.common.collect.ImmutableList;
 
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
@@ -35,6 +34,10 @@ import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.Metadata;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
 
 import static org.apache.spark.sql.types.DataTypes.StringType;
 
@@ -129,12 +132,47 @@ public class AlterViewDialectProcedure extends BaseProcedure {
                     throw new IllegalArgumentException("Unsupported action: " + args.getString(1));
                 }
         }
+        List<ViewChange> changes = new ArrayList<>();
+        changes.add(viewChange);
+        if (SupportView.DIALECT.equals(dialect)) {
+            referredCatalogsChange(paimonCatalog, paimonCatalogName, view, args.getString(1), query)
+                    .ifPresent(changes::add);
+        }
         try {
-            paimonCatalog.alterView(view, ImmutableList.of(viewChange), false);
+            paimonCatalog.alterView(view, changes, false);
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
         return new InternalRow[] {newInternalRow(true)};
+    }
+
+    /**
+     * A view resolving in its namespace records the catalogs its Spark query names, so a new Spark
+     * query records them again, from the catalogs of this session as in {@code CREATE VIEW}.
+     * Dropping the Spark dialect makes the default query apply.
+     */
+    private Optional<ViewChange> referredCatalogsChange(
+            Catalog paimonCatalog,
+            String paimonCatalogName,
+            Identifier view,
+            String action,
+            String query) {
+        org.apache.paimon.view.View current;
+        try {
+            current = paimonCatalog.getView(view);
+        } catch (Catalog.ViewNotExistException e) {
+            return Optional.empty();
+        }
+        PaimonViewRelations$ relations = PaimonViewRelations$.MODULE$;
+        if (!relations.resolvesInViewNamespace(current)) {
+            return Optional.empty();
+        }
+        String queryText = "drop".equals(action) ? current.query() : query;
+        String viewName = paimonCatalogName + "." + view.getFullName();
+        return Optional.of(
+                ViewChange.setOption(
+                        relations.REFERRED_CATALOGS(),
+                        relations.referredCatalogsOf(spark(), viewName, queryText)));
     }
 
     public static ProcedureBuilder builder() {
