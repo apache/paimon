@@ -86,7 +86,6 @@ class RTreeGlobalIndexTableTest extends DataEvolutionTestBase {
                 .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
                 .option("scalar-index.search-mode", "full")
                 .option("rtree-index.page-size", "2")
-                .option("rtree-index.partition-row-count", "2")
                 .build();
     }
 
@@ -114,7 +113,7 @@ class RTreeGlobalIndexTableTest extends DataEvolutionTestBase {
         table = getTableDefault();
         assertThat(table.store().newIndexFileHandler().scan("rtree"))
                 .extracting(entry -> entry.indexFile().rowCount())
-                .containsExactlyInAnyOrder(2L, 1L, 2L, 1L);
+                .containsExactlyInAnyOrder(3L, 3L);
         try (DataEvolutionGlobalIndexScanner scanner =
                 DataEvolutionGlobalIndexScanner.create(table, PartitionPredicate.ALWAYS_TRUE, box)
                         .get()) {

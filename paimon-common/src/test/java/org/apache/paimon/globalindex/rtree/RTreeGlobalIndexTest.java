@@ -37,6 +37,7 @@ import org.apache.paimon.globalindex.UnionGlobalIndexReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.globalindex.rtree.RTreeIndexReadContext.PageBlock;
+import org.apache.paimon.globalindex.sorted.SortedIndexOptions;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.Predicate;
@@ -1042,7 +1043,7 @@ class RTreeGlobalIndexTest {
     @Test
     void testDirectWriterWritesOneFile() throws Exception {
         Options options = new Options();
-        options.set(RTreeIndexOptions.PARTITION_ROW_COUNT, 2);
+        options.set(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE, 2L);
         RTreeGlobalIndexer indexer = new RTreeGlobalIndexer(field, options);
         List<GlobalIndexIOMeta> files = write(indexer, Arrays.asList(null, point(1, 1), line()));
         assertThat(files).extracting(GlobalIndexIOMeta::rowCount).containsExactly(3L);

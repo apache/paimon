@@ -31,12 +31,6 @@ public class RTreeIndexOptions {
                     .defaultValue(4096)
                     .withDescription("Maximum entries in an R-tree page, from 2 to 4096.");
 
-    public static final ConfigOption<Integer> PARTITION_ROW_COUNT =
-            ConfigOptions.key("rtree-index.partition-row-count")
-                    .intType()
-                    .defaultValue(65536)
-                    .withDescription("Maximum source rows per R-tree file in a sorted build.");
-
     public static final ConfigOption<Integer> READ_CACHE_PAGES =
             ConfigOptions.key("rtree-index.read-cache-pages")
                     .intType()

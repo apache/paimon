@@ -259,13 +259,13 @@ public class RTreeIndexITCase extends CatalogITCaseBase {
         return paimonTable(name);
     }
 
-    private void buildIndex(String table, String partitions, int fileRows) {
+    private void buildIndex(String table, String partitions, int recordsPerFile) {
         String partitionArg = partitions == null ? "" : ", partitions => '" + partitions + "'";
         sql(
                 "CALL sys.create_global_index(`table` => 'default.%s', "
                         + "index_column => 'geom', index_type => 'rtree'%s, "
-                        + "options => 'rtree-index.partition-row-count=%d;sorted-index.build.max-parallelism=2')",
-                table, partitionArg, fileRows);
+                        + "options => 'sorted-index.records-per-file=%d;sorted-index.build.max-parallelism=2')",
+                table, partitionArg, recordsPerFile);
     }
 
     private static void append(FileStoreTable table, InternalRow row) throws Exception {

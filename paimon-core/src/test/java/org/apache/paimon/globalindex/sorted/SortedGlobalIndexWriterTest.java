@@ -23,7 +23,6 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.ResultEntry;
-import org.apache.paimon.globalindex.rtree.RTreeIndexOptions;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
@@ -125,41 +124,48 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
     }
 
     @Test
-    public void testRTreeTaskWriterRotatesAtConfiguredRowCount() throws Exception {
+    public void testRTreeTaskWriterUsesSharedFileRotation() throws Exception {
         catalog.createTable(
                 identifier(),
-                Schema.newBuilder().column("geom", DataTypes.GEOMETRY()).build(),
+                Schema.newBuilder()
+                        .column("geom", DataTypes.GEOMETRY())
+                        .column("id", DataTypes.INT())
+                        .build(),
                 false);
         Options options = new Options();
-        options.set(RTreeIndexOptions.PARTITION_ROW_COUNT, 2);
+        options.set(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE, 5L);
         SortedGlobalIndexWriter writer =
                 new SortedGlobalIndexWriter(getTableDefault(), "rtree", options)
                         .withIndexFields(Collections.singletonList("geom"));
 
-        try (SortedSingleColumnIndexWriter task = writer.createTaskWriter(new Range(0, 2))) {
-            task.write(null, 0);
-            task.write(null, 1);
-            task.write(null, 2);
+        try (SortedSingleColumnIndexWriter task = writer.createTaskWriter(new Range(0, 6))) {
+            for (long rowId = 0; rowId < 7; rowId++) {
+                task.write(null, rowId);
+            }
             assertThat(task.finish())
                     .allSatisfy(entries -> assertThat(entries).hasSize(1))
                     .flatExtracting(entries -> entries)
                     .extracting(ResultEntry::rowCount)
-                    .containsExactly(2L, 1L);
+                    .containsExactly(6L, 1L);
         }
 
-        options.set(RTreeIndexOptions.PARTITION_ROW_COUNT, 10_000_001);
-        SortedGlobalIndexWriter largeWriter =
-                new SortedGlobalIndexWriter(getTableDefault(), "rtree", options)
+        SortedGlobalIndexWriter defaultRTreeWriter =
+                new SortedGlobalIndexWriter(getTableDefault(), "rtree")
                         .withIndexFields(Collections.singletonList("geom"));
-        assertThat(largeWriter.recordsPerRange()).isEqualTo(10_000_001L);
+        SortedGlobalIndexWriter defaultBTreeWriter =
+                new SortedGlobalIndexWriter(getTableDefault(), "btree")
+                        .withIndexFields(Collections.singletonList("id"));
+        assertThat(defaultRTreeWriter.recordsPerRange())
+                .isEqualTo(defaultBTreeWriter.recordsPerRange())
+                .isEqualTo(30_000_000L);
 
-        options.set(RTreeIndexOptions.PARTITION_ROW_COUNT, 0);
+        options.set(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE, 0L);
         SortedGlobalIndexWriter invalidWriter =
                 new SortedGlobalIndexWriter(getTableDefault(), "rtree", options)
                         .withIndexFields(Collections.singletonList("geom"));
         assertThatThrownBy(() -> invalidWriter.createTaskWriter(new Range(0, 2)))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("partition row count");
+                .hasMessageContaining("sorted-index.records-per-file");
     }
 
     @Test

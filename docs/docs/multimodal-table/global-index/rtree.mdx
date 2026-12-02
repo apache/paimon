@@ -171,14 +171,15 @@ Global settings use the `rtree-index.` prefix. Field overrides in
 | Option | Default | Description |
 | --- | --- | --- |
 | `rtree-index.page-size` | `4096` | Maximum entries per page, from 2 to 4096. |
-| `rtree-index.partition-row-count` | `65536` | Maximum source rows per file in a sorted build, including null and empty geometries. |
 | `rtree-index.read-cache-size` | `8 MiB` | Maximum cached page bytes across all readers from one indexer. Zero disables caching. Cache keys and other Java object overhead are additional. |
 | `rtree-index.read-batch-size` | `1 MiB` | Maximum page bytes per read batch, from 4 KiB to 16 MiB; at least one page is read. Temporary merge buffers can add another batch of bytes. |
 | `rtree-index.read-file-concurrency` | `4` | Maximum physical index files traversed concurrently across all shards sharing an indexer, including null predicates. A value of 1 serializes file reads within that indexer. |
 | `rtree-index.read-cache-pages` | unset | Legacy shared cache budget in pages of the configured page size. Used only if explicitly set and `read-cache-size` is absent. |
 
-For a larger tree, increase `rtree-index.partition-row-count`. Flink and Spark sort
-each contiguous row-ID range before rolling index files.
+Flink and Spark sort each contiguous row-ID range and rotate files using the shared
+`sorted-index.records-per-file` setting. The default target is 25,000,000 source
+rows, and the shared writer rotates at 30,000,000 rows. Null and empty geometries
+count toward this threshold.
 
 Readers sharing one indexer queue excess file traversals before submitting work to the
 global-index executor. The executor can further limit effective concurrency. Each active

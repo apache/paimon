@@ -29,8 +29,6 @@ import org.apache.paimon.globalindex.GlobalIndexWriter;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.SortedGlobalIndexer;
-import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
-import org.apache.paimon.globalindex.rtree.RTreeIndexOptions;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
@@ -109,18 +107,12 @@ public class SortedGlobalIndexWriter implements Serializable {
     }
 
     public long recordsPerRange() {
-        long target = targetRecordsPerFile();
-        return RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType)
-                ? target
-                : (long) (target * FLOATING);
+        return (long) (targetRecordsPerFile() * FLOATING);
     }
 
     public long targetRecordsPerFile() {
-        if (!RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType)) {
-            return indexOptions.get(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE);
-        }
-        int target = indexOptions.get(RTreeIndexOptions.PARTITION_ROW_COUNT);
-        checkArgument(target > 0, "R-tree partition row count per file must be positive.");
+        long target = indexOptions.get(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE);
+        checkArgument(target > 0, "sorted-index.records-per-file must be positive.");
         return target;
     }
 
