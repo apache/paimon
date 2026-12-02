@@ -32,7 +32,6 @@ import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.expressions.Expression;
 import org.apache.spark.sql.catalyst.expressions.Literal;
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan;
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation;
 import org.apache.spark.sql.types.StringType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -53,12 +52,23 @@ public class SparkProcedureUtils {
 
     private static final Logger LOG = LoggerFactory.getLogger(SparkProcedureUtils.class);
 
+    /**
+     * Converts a filter on the partition columns of a table which Spark does not load, such as a
+     * table of another catalog given by its options.
+     */
+    @Nullable
+    public static PartitionPredicate convertToPartitionPredicate(
+            @Nullable String where, RowType partitionType, SparkSession sparkSession) {
+        return convertToPartitionPredicate(
+                where, partitionType, sparkSession, ExpressionUtils.emptyRelation(partitionType));
+    }
+
     @Nullable
     public static PartitionPredicate convertToPartitionPredicate(
             @Nullable String where,
             RowType partitionType,
             SparkSession sparkSession,
-            DataSourceV2Relation relation) {
+            LogicalPlan relation) {
         if (StringUtils.isNullOrWhitespaceOnly(where)) {
             return null;
         }
@@ -78,7 +88,7 @@ public class SparkProcedureUtils {
 
         Predicate predicate =
                 ExpressionUtils.convertConditionToPaimonPredicate(
-                                condition, ((LogicalPlan) relation).output(), partitionType, false)
+                                condition, relation.output(), partitionType, false)
                         .get();
         return PartitionPredicate.fromPredicate(partitionType, predicate);
     }

@@ -24,6 +24,7 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.hive.HiveCatalog;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.migrate.FileMetaUtils;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.schema.Schema;
@@ -198,6 +199,21 @@ public class HiveCloneUtils {
                         .withOverwrite()
                         .newCommit()) {
             commit.commit(commitMessages);
+        }
+    }
+
+    /**
+     * Deletes files copied by {@link HiveCloneFileCopier} which no commit references, after a
+     * failure. Do not call it once the commit of the files has started, because the commit may have
+     * succeeded.
+     */
+    public static void deleteFiles(FileStoreTable table, Map<BinaryRow, List<DataFileMeta>> files) {
+        for (Map.Entry<BinaryRow, List<DataFileMeta>> entry : files.entrySet()) {
+            DataFilePathFactory pathFactory =
+                    table.store().pathFactory().createDataFilePathFactory(entry.getKey(), 0);
+            for (DataFileMeta file : entry.getValue()) {
+                table.fileIO().deleteQuietly(pathFactory.toPath(file));
+            }
         }
     }
 

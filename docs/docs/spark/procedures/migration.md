@@ -23,7 +23,7 @@ under the License.
 
 # Migration and Copy
 
-Migrate Hive tables or copy existing Paimon table files. See
+Migrate or clone Hive tables, or copy existing Paimon table files. See
 [Migration from Hive](../../migration/migration-from-hive) for migration prerequisites.
 Import CSV, JSON, or Parquet files, use [COPY INTO](../copy-into).
 
@@ -89,6 +89,45 @@ Copy Paimon table files.
 CALL sys.copy(source_table => "t1", target_table => "t1_copy");
 
 CALL sys.copy(source_table => "t1", target_table => "t1_copy", where => "day = '2025-08-17'");
+```
+
+## clone
+
+Clone a Hive table into a Paimon table by copying its data files as they are. The Hive source is
+read from the catalog in `catalog_conf`, not from the catalog the procedure is called from. The
+target table is created if it does not exist. Only the partitions which receive files are
+replaced. See [Copy Data Files](../../migration/clone-to-paimon#copy-data-files) for the
+requirements on the target.
+
+If a copy fails, the procedure deletes the files it copied, and the files of the table do not
+change. Files can stay in the table directory without a snapshot when the commit fails or a
+driver or an executor crashes. Remove them with
+[remove_orphan_files](./maintenance#remove_orphan_files).
+
+**Arguments**
+
+- `database` (`STRING`, required): the source Hive database.
+- `table` (`STRING`, required): the source Hive table.
+- `catalog_conf` (`STRING`, required): the options of the Hive catalog, as `key=value` pairs separated by `;`.
+- `target_database` (`STRING`, required): the target database.
+- `target_table` (`STRING`, required): the target table.
+- `target_catalog_conf` (`STRING`, required): the options of the target Paimon catalog, as `key=value` pairs separated by `;`.
+- `copy_files` (`BOOLEAN`, optional): must be `true`, the only mode this procedure supports.
+- `recursive_listing` (`BOOLEAN`, optional): also copy the files in sub directories of each partition. Default is false.
+- `parallelism` (`INT`, optional): the maximum number of tasks which copy files, at most one for each file. Default is the larger of the default parallelism of Spark and `spark.sql.shuffle.partitions`.
+- `where` (`STRING`, optional): partition predicate. Omit for all partitions.
+
+```sql
+CALL sys.clone(
+  database => 'default',
+  `table` => 'hivetable',
+  catalog_conf => 'metastore=hive;uri=thrift://localhost:9083',
+  target_database => 'analytics',
+  target_table => 'hivetable_copy',
+  target_catalog_conf => 'warehouse=hdfs:///paimon-warehouse',
+  copy_files => true,
+  where => "dt = '2026-09-10'"
+);
 ```
 
 ## import_files
