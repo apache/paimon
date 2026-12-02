@@ -299,46 +299,22 @@ removing suffixes, and names that overwrite standard `_datasets` columns are
 rejected before creating target tables. Training readers project only required
 source metadata and skip extra text columns.
 
-Use `load_from_lerobot` to import new Datasets; set `append=True` for an existing group:
+Use `load_from_lerobot` for new Datasets and `append_to_lerobot` for new Episodes:
 
 ```python
 conn.load_from_lerobot("robot_merged", ["/data/source_a", "/data/source_b"])
-conn.load_from_lerobot("robot_merged", "/data/source_c", append=True, tag_name="after-load")
-```
-
-To add Episodes to an existing Dataset, pass its `_datasets.id`:
-
-```python
+conn.load_from_lerobot("robot_merged", "/data/source_c", append=True)
 conn.append_to_lerobot("robot_merged", "/data/new_episodes", dataset_id=dataset_id)
 ```
 
-The UUID and name stay unchanged. Frame/Episode indices continue within that
-Dataset; task labels and statistics are updated. FPS, robot type, and feature
-contracts must match. `append_to_lerobot` requires `dataset_id`.
-Use full train splits. Repeating a successful call appends the Episodes again.
+`dataset_id` is the destination `_datasets.id`. Episode appends keep its UUID
+and name, continue local indices, and update labels and statistics. FPS, robot
+type, and feature contracts must match; only full train splits are supported.
+Repeating a successful call adds the Episodes again.
 
-Serialize `load_from_lerobot(..., append=True)` and `append_to_lerobot` calls per
-table group. Ray workers prepare files; one driver commits the three tables,
-which do not share a transaction. To load multiple new Datasets with Ray:
-
-```python
-import ray
-
-ray.init(address="auto")
-conn.load_from_lerobot("robot_merged", ["/data/source_d", "/data/source_e"],
-                       append=True, parallelism=2)
-```
-
-If source C adds `humidity`, the append adds that column to `_frames`, keeps A
-and B, and reads their humidity values as null. New `extra_dataset_fields` columns
-are added to `_datasets` in the same way; omitted extra fields receive nulls.
-Pass `schema_evolution=False` to `load_from_lerobot` to reject new columns.
-
-If the sole writer stops between component commits, call
-`conn.recover_lerobot_append("robot_merged")` before retrying. This rolls
-unfinished Frame and Episode commits back to the Dataset metadata boundary.
-Nullable columns added before a failed append remain in the schema and are
-reused on retry. This recovery is not a repair mechanism for concurrent appends.
+Serialize writes per group: the three tables commit separately. After an
+interrupted append, call `conn.recover_lerobot_append("robot_merged")` before
+retrying. Recovery retains added nullable columns and does not repair concurrent writes.
 
 For FileIO URIs, pass credentials through `source_options`:
 
