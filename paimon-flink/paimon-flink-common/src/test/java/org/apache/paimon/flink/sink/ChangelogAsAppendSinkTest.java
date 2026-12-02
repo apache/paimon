@@ -31,6 +31,7 @@ import org.apache.paimon.types.VarCharType;
 
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.catalog.ObjectIdentifier;
 import org.apache.flink.table.connector.ChangelogMode;
 import org.apache.flink.table.data.GenericRowData;
@@ -38,6 +39,7 @@ import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
@@ -77,37 +79,38 @@ class ChangelogAsAppendSinkTest {
                 .isEqualTo(ChangelogMode.insertOnly());
     }
 
-    @Test
-    void rejectsIncompatibleTableSettings() {
-        for (Map<String, String> options :
-                java.util.Arrays.asList(
-                        Collections.singletonMap("ignore-delete", "true"),
-                        Collections.singletonMap("rowkind.field", "kind"),
-                        Collections.singletonMap("sink.key-only-deletes.enabled", "true"),
-                        Collections.singletonMap(
-                                "sink.changelog-as-append.time-field", "missing"))) {
-            assertThatThrownBy(
-                            () -> sink(true, options, false).getChangelogMode(ChangelogMode.all()))
-                    .isInstanceOf(IllegalArgumentException.class);
-        }
-        assertThatThrownBy(
-                        () ->
-                                sink(true, Collections.emptyMap(), true)
-                                        .getChangelogMode(ChangelogMode.all()))
-                .isInstanceOf(IllegalArgumentException.class);
-        FlinkTableSink sink = sink(true, Collections.emptyMap(), false);
-        sink.applyOverwrite(true);
+    @ParameterizedTest
+    @CsvSource({
+        "ignore-delete, true, ignore-delete=true",
+        "ignore-update-before, true, ignore-update-before=true",
+        "rowkind.field, kind, rowkind.field",
+        "sink.key-only-deletes.enabled, true, sink.key-only-deletes.enabled=true"
+    })
+    void rejectsIncompatibleTableSettings(String option, String value, String rejectedSetting) {
+        FlinkTableSink sink = sink(true, Collections.singletonMap(option, value), false);
         assertThatThrownBy(() -> sink.getChangelogMode(ChangelogMode.all()))
-                .isInstanceOf(IllegalArgumentException.class);
+                .isInstanceOf(ValidationException.class)
+                .hasMessage("sink.changelog-as-append does not support " + rejectedSetting + ".");
     }
 
     @Test
-    void rejectsIgnoringUpdateBefore() {
-        FlinkTableSink sink =
-                sink(true, Collections.singletonMap("ignore-update-before", "true"), false);
+    void rejectsPrimaryKeyTables() {
+        FlinkTableSink sink = sink(true, Collections.emptyMap(), true);
         assertThatThrownBy(() -> sink.getChangelogMode(ChangelogMode.all()))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("ignore-update-before");
+                .isInstanceOf(ValidationException.class)
+                .hasMessage("sink.changelog-as-append requires a non-keyed file-store table.");
+    }
+
+    @Test
+    void rejectsMissingMetadataField() {
+        FlinkTableSink sink =
+                sink(
+                        true,
+                        Collections.singletonMap("sink.changelog-as-append.time-field", "missing"),
+                        false);
+        assertThatThrownBy(() -> sink.getChangelogMode(ChangelogMode.all()))
+                .isInstanceOf(ValidationException.class)
+                .hasMessage("Changelog metadata requires a physical BIGINT field: missing");
     }
 
     @Test
@@ -120,7 +123,7 @@ class ChangelogAsAppendSinkTest {
                 new FlinkTableSink(ObjectIdentifier.of("catalog", "db", "log"), table, null);
 
         assertThatThrownBy(() -> sink.getChangelogMode(ChangelogMode.all()))
-                .isInstanceOf(IllegalArgumentException.class)
+                .isInstanceOf(ValidationException.class)
                 .hasMessageContaining("default")
                 .hasMessageContaining("played");
     }
@@ -134,7 +137,7 @@ class ChangelogAsAppendSinkTest {
                         () ->
                                 new FlinkFormatTableSink(
                                         ObjectIdentifier.of("catalog", "db", "log"), table, null))
-                .isInstanceOf(IllegalArgumentException.class)
+                .isInstanceOf(ValidationException.class)
                 .hasMessage("sink.changelog-as-append is not supported for format tables.");
     }
 
@@ -177,7 +180,7 @@ class ChangelogAsAppendSinkTest {
             FlinkTableSink sink =
                     new FlinkTableSink(ObjectIdentifier.of("catalog", "db", "log"), table, null);
             assertThatThrownBy(() -> sink.getChangelogMode(ChangelogMode.all()))
-                    .isInstanceOf(IllegalArgumentException.class)
+                    .isInstanceOf(ValidationException.class)
                     .hasMessageContaining("cannot be partition fields");
         }
     }
@@ -189,8 +192,11 @@ class ChangelogAsAppendSinkTest {
         sink.applyOverwrite(true);
         // Validation must run again if an ability is applied after changelog negotiation.
         assertThatThrownBy(() -> sink.getSinkRuntimeProvider(null))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("overwrite");
+                .isInstanceOf(ValidationException.class)
+                .hasMessage("sink.changelog-as-append does not support INSERT OVERWRITE.");
+        assertThatThrownBy(() -> sink.getChangelogMode(ChangelogMode.all()))
+                .isInstanceOf(ValidationException.class)
+                .hasMessage("sink.changelog-as-append does not support INSERT OVERWRITE.");
     }
 
     private FlinkTableSink sink(boolean enabled, Map<String, String> extra, boolean keyed) {

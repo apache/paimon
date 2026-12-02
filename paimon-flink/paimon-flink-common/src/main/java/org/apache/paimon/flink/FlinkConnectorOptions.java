@@ -48,7 +48,8 @@ public class FlinkConnectorOptions {
                                     + "Duplicate payloads are retained. Requires explicit kind and time fields "
                                     + "and payload columns without defaults. Does not support lake-stream writes, "
                                     + "overwrite, ignore-delete, ignore-update-before, rowkind.field or key-only deletes. "
-                                    + "Only applies to the Flink SQL table sink. Disabled by default.");
+                                    + "Only the Flink SQL table sink fills the metadata fields. "
+                                    + "Other writers use the values they receive. Disabled by default.");
 
     public static final ConfigOption<String> SINK_CHANGELOG_KIND_FIELD =
             key("sink.changelog-as-append.kind-field")

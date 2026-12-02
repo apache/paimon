@@ -19,6 +19,7 @@
 package org.apache.paimon.flink.sink;
 
 import org.apache.flink.api.common.functions.MapFunction;
+import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
@@ -43,20 +44,20 @@ final class ChangelogAsAppend implements MapFunction<RowData, RowData> {
         this.kindField = field(rowType, kindField, LogicalTypeRoot.VARCHAR);
         this.timeField = field(rowType, timeField, LogicalTypeRoot.BIGINT);
         if (this.kindField == this.timeField) {
-            throw new IllegalArgumentException("Changelog metadata fields must be distinct.");
+            throw new ValidationException("Changelog metadata fields must be distinct.");
         }
     }
 
     private static int field(RowType rowType, String name, LogicalTypeRoot type) {
         int index = rowType.getFieldNames().indexOf(name);
         if (index < 0 || rowType.getTypeAt(index).getTypeRoot() != type) {
-            throw new IllegalArgumentException(
+            throw new ValidationException(
                     "Changelog metadata requires a physical " + type + " field: " + name);
         }
         if (!rowType.getTypeAt(index).isNullable()
                 || (type == LogicalTypeRoot.VARCHAR
                         && ((VarCharType) rowType.getTypeAt(index)).getLength() < 13)) {
-            throw new IllegalArgumentException(
+            throw new ValidationException(
                     "Changelog metadata fields must be nullable; kind field must fit UPDATE_BEFORE.");
         }
         return index;

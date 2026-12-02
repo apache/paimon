@@ -88,7 +88,15 @@ increase storage volume compared with keyed state.
 The mode rejects primary-key tables, format tables, delegated lake-stream writes, `INSERT OVERWRITE`,
 `ignore-delete=true`, `ignore-update-before=true`, `rowkind.field`, and `sink.key-only-deletes.enabled=true`. Payload
 fields must have no defaults so that received NULL values are preserved. The configured kind and time fields cannot
-be partition fields. Generated partition expressions can derive their values from the materialized kind or time.
+be partition fields.
+
+When a physical generated column references either metadata field, the sink evaluates its expression after filling
+the metadata. This replaces any supplied value for that generated column, including in a full-row insert. A generated
+partition column derived from metadata must use dynamic partitioning.
+
+The option can be stored in the table properties, but only the Flink SQL sink fills the kind and time fields. Spark,
+the Java write API, and Flink DataStream and CDC writers use their input values for those fields. When using these
+writers for backfills into the same table, supply compatible kind and time values explicitly.
 
 :::note Conversion time and replay
 

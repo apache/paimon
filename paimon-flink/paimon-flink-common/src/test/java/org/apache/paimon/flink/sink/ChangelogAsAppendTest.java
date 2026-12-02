@@ -18,6 +18,7 @@
 
 package org.apache.paimon.flink.sink;
 
+import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.types.logical.BigIntType;
@@ -85,11 +86,11 @@ class ChangelogAsAppendTest {
     @Test
     void requiresExplicitMetadataFieldsWithCorrectTypes() {
         assertThatThrownBy(() -> new ChangelogAsAppend(type, null, "emitted_ms"))
-                .isInstanceOf(IllegalArgumentException.class);
+                .isInstanceOf(ValidationException.class);
         assertThatThrownBy(() -> new ChangelogAsAppend(type, "played", "emitted_ms"))
-                .isInstanceOf(IllegalArgumentException.class);
+                .isInstanceOf(ValidationException.class);
         assertThatThrownBy(() -> new ChangelogAsAppend(type, "kind", "nested"))
-                .isInstanceOf(IllegalArgumentException.class);
+                .isInstanceOf(ValidationException.class);
     }
 
     @Test
@@ -102,7 +103,7 @@ class ChangelogAsAppendTest {
                 }) {
             RowType metadata = RowType.of(fields, new String[] {"kind", "emitted_ms"});
             assertThatThrownBy(() -> new ChangelogAsAppend(metadata, "kind", "emitted_ms"))
-                    .isInstanceOf(IllegalArgumentException.class)
+                    .isInstanceOf(ValidationException.class)
                     .hasMessageContaining("nullable; kind field must fit UPDATE_BEFORE");
         }
     }

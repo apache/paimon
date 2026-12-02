@@ -35,6 +35,7 @@ import org.apache.paimon.types.RowType;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.ImmutableMap;
 
+import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.types.Row;
 import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.Test;
@@ -143,7 +144,7 @@ public class FormatTableITCase extends RESTCatalogITCaseBase {
                                         "INSERT INTO %s VALUES (1, CAST(NULL AS STRING), CAST(NULL AS BIGINT))",
                                         tableName))
                 .rootCause()
-                .isInstanceOf(IllegalArgumentException.class)
+                .isInstanceOf(ValidationException.class)
                 .hasMessage("sink.changelog-as-append is not supported for format tables.");
     }
 

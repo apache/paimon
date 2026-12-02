@@ -22,6 +22,7 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.types.DataTypes;
 
+import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.planner.factories.TestValuesTableFactory;
 import org.apache.flink.types.Row;
 import org.apache.flink.types.RowKind;
@@ -188,23 +189,10 @@ class GeneratedColumnITCase extends CatalogITCaseBase {
                 .containsExactly(Row.ofKind(RowKind.UPDATE_AFTER, 1, "changed", "HELLO"));
     }
 
-    @Test
-    void testChangelogMetadataFeedsGeneratedColumns() throws Exception {
-        createTable(
-                "event_log",
-                Schema.newBuilder()
-                        .column("id", DataTypes.INT())
-                        .column("original_kind", DataTypes.STRING())
-                        .column("emitted_ms", DataTypes.BIGINT())
-                        .generatedColumn("kind_lower", DataTypes.STRING(), "LOWER(original_kind)")
-                        .generatedColumn(
-                                "emitted_text", DataTypes.STRING(), "CAST(emitted_ms AS STRING)")
-                        .partitionKeys("kind_lower")
-                        .option("bucket", "-1")
-                        .option("sink.changelog-as-append", "true")
-                        .option("sink.changelog-as-append.kind-field", "original_kind")
-                        .option("sink.changelog-as-append.time-field", "emitted_ms")
-                        .build());
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testChangelogMetadataFeedsGeneratedColumns(boolean fullRow) throws Exception {
+        createGeneratedChangelogLog();
 
         String dataId =
                 TestValuesTableFactory.registerData(
@@ -217,18 +205,58 @@ class GeneratedColumnITCase extends CatalogITCaseBase {
                         + dataId
                         + "')");
         sEnv.executeSql(
-                        "INSERT INTO event_log (id, original_kind, emitted_ms) "
-                                + "SELECT id, CAST(NULL AS STRING), CAST(NULL AS BIGINT) FROM changes")
+                        fullRow
+                                ? "INSERT INTO event_log SELECT id, CAST(NULL AS STRING), "
+                                        + "CAST(NULL AS BIGINT), CAST(NULL AS STRING), "
+                                        + "'placeholder', 'from-query' FROM changes"
+                                : "INSERT INTO event_log (id, original_kind, emitted_ms, id_text) "
+                                        + "SELECT id, CAST(NULL AS STRING), CAST(NULL AS BIGINT), "
+                                        + "'from-query' FROM changes")
                 .await();
 
         assertThat(
                         sql(
-                                "SELECT id, original_kind, emitted_text = CAST(emitted_ms AS STRING) "
+                                "SELECT id, original_kind, id_text, emitted_text = CAST(emitted_ms AS STRING) "
                                         + "FROM event_log WHERE kind_lower = 'delete'"))
-                .containsExactly(Row.of(1, "DELETE", true));
+                .containsExactly(Row.of(1, "DELETE", "from-query", true));
         assertThat(sql("SELECT `partition` FROM event_log$partitions"))
                 .containsExactlyInAnyOrder(
                         Row.of("kind_lower=insert"), Row.of("kind_lower=delete"));
+    }
+
+    @Test
+    void testChangelogMetadataRejectsStaticGeneratedPartition() throws Exception {
+        createGeneratedChangelogLog();
+
+        assertThatThrownBy(
+                        () ->
+                                tEnv.executeSql(
+                                        "INSERT INTO event_log PARTITION (kind_lower = 'fixed') "
+                                                + "(id, original_kind, emitted_ms) VALUES "
+                                                + "(1, CAST(NULL AS STRING), CAST(NULL AS BIGINT))"))
+                .isInstanceOf(ValidationException.class)
+                .hasMessage(
+                        "sink.changelog-as-append cannot assign a static partition to 'kind_lower' "
+                                + "because it depends on changelog metadata.");
+    }
+
+    private void createGeneratedChangelogLog() throws Exception {
+        createTable(
+                "event_log",
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("original_kind", DataTypes.STRING())
+                        .column("emitted_ms", DataTypes.BIGINT())
+                        .generatedColumn("kind_lower", DataTypes.STRING(), "LOWER(original_kind)")
+                        .generatedColumn(
+                                "emitted_text", DataTypes.STRING(), "CAST(emitted_ms AS STRING)")
+                        .generatedColumn("id_text", DataTypes.STRING(), "CAST(id AS STRING)")
+                        .partitionKeys("kind_lower")
+                        .option("bucket", "-1")
+                        .option("sink.changelog-as-append", "true")
+                        .option("sink.changelog-as-append.kind-field", "original_kind")
+                        .option("sink.changelog-as-append.time-field", "emitted_ms")
+                        .build());
     }
 
     @Test
