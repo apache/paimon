@@ -26,6 +26,7 @@ import org.apache.paimon.globalindex.GlobalIndexEvaluator.Evaluation;
 import org.apache.paimon.globalindex.btree.BTreeIndexOptions;
 import org.apache.paimon.globalindex.btree.CompositeBTreePredicate;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
+import org.apache.paimon.globalindex.rtree.RTreeNumericPredicate;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexPathFactory;
 import org.apache.paimon.io.DataInputView;
@@ -162,6 +163,7 @@ class GlobalIndexQuery {
         List<GlobalIndexQuery> children = new ArrayList<>();
         List<Predicate> predicates = GlobalIndexEvaluator.normalizedChildren(compound);
         if (!union) {
+            selectNumericRTree(predicates, groups, children);
             while (!predicates.isEmpty()) {
                 CompositeCandidate selected =
                         selectComposite(PredicateBuilder.and(predicates), groups, options);
@@ -227,6 +229,48 @@ class GlobalIndexQuery {
         return children.isEmpty()
                 ? null
                 : new GlobalIndexQuery(null, union, children, Collections.emptyList());
+    }
+
+    private static void selectNumericRTree(
+            List<Predicate> predicates,
+            Map<Integer, List<IndexGroup>> groups,
+            List<GlobalIndexQuery> children) {
+        if (predicates.size() < 2) {
+            return;
+        }
+        Predicate conjunction = PredicateBuilder.and(predicates);
+        for (List<IndexGroup> fieldGroups : groups.values()) {
+            for (IndexGroup group : fieldGroups) {
+                if (!group.isNumericRTree()) {
+                    continue;
+                }
+                Optional<RTreeNumericPredicate> planned =
+                        RTreeNumericPredicate.plan(group.indexFields(), conjunction);
+                if (!planned.isPresent()) {
+                    continue;
+                }
+                List<Predicate> used = planned.get().predicates();
+                Predicate covered = PredicateBuilder.and(used);
+                List<IndexGroup> selected =
+                        fieldGroups.stream()
+                                .filter(
+                                        other ->
+                                                other.isNumericRTree()
+                                                        && other.indexFields()
+                                                                .equals(group.indexFields()))
+                                .map(other -> other.selectFiles(covered))
+                                .collect(Collectors.toList());
+                children.add(
+                        new GlobalIndexQuery(covered, false, Collections.emptyList(), selected));
+                predicates.removeAll(used);
+                return;
+            }
+        }
+    }
+
+    boolean hasNumericRTree() {
+        return groups.stream().anyMatch(IndexGroup::isNumericRTree)
+                || children.stream().anyMatch(GlobalIndexQuery::hasNumericRTree);
     }
 
     @Nullable
@@ -366,12 +410,12 @@ class GlobalIndexQuery {
     }
 
     boolean hasCompositeQuery() {
-        return groups.stream().anyMatch(IndexGroup::isCompositeBTree)
+        return groups.stream().anyMatch(IndexGroup::isComposite)
                 || children.stream().anyMatch(GlobalIndexQuery::hasCompositeQuery);
     }
 
     boolean hasScalarQuery() {
-        return groups.stream().anyMatch(group -> !group.isCompositeBTree())
+        return groups.stream().anyMatch(group -> !group.isComposite())
                 || children.stream().anyMatch(GlobalIndexQuery::hasScalarQuery);
     }
 
@@ -613,7 +657,7 @@ class GlobalIndexQuery {
         for (IndexGroup group : groups) {
             if (group.files.isEmpty()) {
                 supported = true;
-                fields.addAll(collectFieldIds(new RowType(group.indexFields()), predicate));
+                group.addExactFields(fields, predicate);
                 coverage.add(group.range);
                 continue;
             }
@@ -641,7 +685,7 @@ class GlobalIndexQuery {
                     throw new IOException("Index reader does not support predicate: " + predicate);
                 }
                 supported = true;
-                fields.addAll(collectFieldIds(new RowType(group.indexFields()), predicate));
+                group.addExactFields(fields, predicate);
                 coverage.add(group.range);
                 // Clip in index-local coordinates before offset() iterates the retained rows.
                 result = result.or(splitRows.and(matches.get()).offset(group.range.from));
@@ -660,7 +704,7 @@ class GlobalIndexQuery {
 
     private Function<GlobalIndexReader, CompletableFuture<Optional<GlobalIndexResult>>>
             predicateQuery(IndexGroup group) {
-        if (group.isCompositeBTree()) {
+        if (group.isCompositeBTree() || group.isNumericRTree()) {
             return reader -> reader.visitComposite(predicate);
         }
         if (predicate instanceof LeafPredicate) {
@@ -872,6 +916,21 @@ class GlobalIndexQuery {
 
         private boolean isCompositeBTree() {
             return "btree".equals(type) && !extraFields.isEmpty();
+        }
+
+        private boolean isNumericRTree() {
+            return RTreeGlobalIndexerFactory.IDENTIFIER.equals(type) && extraFields.size() == 1;
+        }
+
+        private boolean isComposite() {
+            return isCompositeBTree() || isNumericRTree();
+        }
+
+        private void addExactFields(Set<Integer> fields, Predicate predicate) {
+            List<DataField> definition = indexFields();
+            if (!isNumericRTree() || RTreeNumericPredicate.exact(definition)) {
+                fields.addAll(collectFieldIds(new RowType(definition), predicate));
+            }
         }
 
         private boolean routed() {

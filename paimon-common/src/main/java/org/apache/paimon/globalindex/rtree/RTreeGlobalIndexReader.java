@@ -29,6 +29,7 @@ import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.rtree.RTreeIndexReadContext.PageBlock;
 import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
@@ -70,7 +71,7 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
                     ? ForkJoinPool.commonPool()
                     : new ForkJoinPool(1);
 
-    private final DataField field;
+    private final List<DataField> fields;
     private final GlobalIndexFileReader fileReader;
     private final List<GlobalIndexIOMeta> files;
     private final List<RTreeIndexFile.Metadata> metadata = new ArrayList<>();
@@ -84,7 +85,7 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
     private volatile boolean closed;
 
     RTreeGlobalIndexReader(
-            DataField field,
+            List<DataField> fields,
             GlobalIndexFileReader fileReader,
             List<GlobalIndexIOMeta> files,
             long totalRowCount,
@@ -93,7 +94,7 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
             RTreeIndexReadContext readContext,
             int readBatchBytes,
             int readFileConcurrency) {
-        this.field = field;
+        this.fields = fields;
         this.fileReader = fileReader;
         this.files = new ArrayList<>();
         this.totalRowCount = totalRowCount;
@@ -123,25 +124,31 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitBBoxIntersects(
             FieldRef fieldRef, double minX, double minY, double maxX, double maxY) {
-        if (!fieldRef.type().equals(field.type())) {
+        if (fields.size() != 1 || !fieldRef.type().equals(fields.get(0).type())) {
             return unsupported();
         }
         BoundingBox query = BoundingBox.of(minX, minY, maxX, maxY);
-        return search(query, false);
+        return search(query::intersects, false);
+    }
+
+    @Override
+    public CompletableFuture<Optional<GlobalIndexResult>> visitComposite(Predicate predicate) {
+        Optional<RTreeNumericPredicate> plan = RTreeNumericPredicate.plan(fields, predicate);
+        return plan.isPresent() ? search(plan.get()::mayMatch, false) : unsupported();
     }
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitIsNull(FieldRef fieldRef) {
-        return search(null, true);
+        return fields.size() == 1 ? search(null, true) : unsupported();
     }
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitIsNotNull(FieldRef fieldRef) {
-        return search(null, false);
+        return fields.size() == 1 ? search(null, false) : unsupported();
     }
 
     private CompletableFuture<Optional<GlobalIndexResult>> search(
-            @Nullable BoundingBox query, boolean nulls) {
+            @Nullable BoxFilter query, boolean nulls) {
         if (closed) {
             return completedExceptionally(new IllegalStateException("R-tree reader is closed."));
         }
@@ -167,11 +174,15 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
         return search.completion.whenCompleteAsync((ignored, error) -> {}, COMPLETIONS);
     }
 
+    private interface BoxFilter {
+        boolean test(BoundingBox box);
+    }
+
     /**
      * Only workers that actually start own work. An executor may discard queued tasks on shutdown.
      */
     final class FileSearch implements Runnable {
-        @Nullable private final BoundingBox query;
+        @Nullable private final BoxFilter query;
         private final boolean nulls;
         private final AtomicInteger next;
         private final CompletableFuture<Optional<GlobalIndexResult>> completion =
@@ -181,7 +192,7 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
         private int running;
         private RoaringNavigableMap64 rows;
 
-        private FileSearch(@Nullable BoundingBox query, boolean nulls, int first) {
+        private FileSearch(@Nullable BoxFilter query, boolean nulls, int first) {
             this.next = new AtomicInteger(first);
             this.query = query;
             this.nulls = nulls;
@@ -258,15 +269,15 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
         }
     }
 
-    private boolean mayMatch(int file, @Nullable BoundingBox query, boolean nulls) {
+    private boolean mayMatch(int file, @Nullable BoxFilter query, boolean nulls) {
         RTreeIndexFile.Metadata meta = metadata.get(file);
         return query != null
-                ? meta.bounds.intersects(query)
+                ? meta.items > 0 && query.test(meta.bounds)
                 : (nulls ? meta.nulls : meta.nonNulls) != 0;
     }
 
     private void searchFile(
-            int file, @Nullable BoundingBox query, boolean nulls, RoaringNavigableMap64 result) {
+            int file, @Nullable BoxFilter query, boolean nulls, RoaringNavigableMap64 result) {
         if (!mayMatch(file, query, nulls)) {
             return;
         }
@@ -293,7 +304,7 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
         }
     }
 
-    private void searchTree(FileAccess access, BoundingBox query, RoaringNavigableMap64 result)
+    private void searchTree(FileAccess access, BoxFilter query, RoaringNavigableMap64 result)
             throws IOException {
         RTreeIndexFile.Metadata meta = metadata.get(access.file);
         ArrayDeque<Long> pending = new ArrayDeque<>();
@@ -328,7 +339,7 @@ final class RTreeGlobalIndexReader implements GlobalIndexReader {
                         }
                         children.set((int) id);
                     }
-                    if (box.intersects(query)) {
+                    if (query.test(box)) {
                         if (level == 0) {
                             result.add(id);
                         } else {

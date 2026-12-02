@@ -134,6 +134,32 @@ Deletion vectors are applied when reading the indexed rows.
 
 ## Supported Input
 
+### Numeric column pairs in Flink
+
+On a Data Evolution append table, Flink can also build a composite R-tree on
+two numeric columns. For example:
+
+```sql
+CALL sys.create_global_index(
+  `table` => 'default.measurements',
+  index_column => 'a,b',
+  index_type => 'rtree'
+);
+
+SELECT * FROM measurements WHERE a > 10 AND b < 20;
+```
+
+A build covers a full table snapshot. The Flink topology computes one common
+Hilbert coordinate domain, range-shuffles and sorts within each table partition,
+then rolls the sorted stream into files. Each file stores its axis bounds in
+index metadata. Conjunctions with a range or equality on both axes can eliminate
+files from metadata before opening any of them. Rows with a NULL on either axis
+do not match these conjunctions. Coordinates must be finite. BIGINT and DECIMAL
+values are rounded conservatively for index lookup and refined by the original
+data predicate. `rtree-index.partition-row-count` controls the output file size.
+
+### Geometry columns
+
 This version supports 2D Point, LineString, Polygon, MultiPoint, MultiLineString,
 MultiPolygon, and GeometryCollection WKB, in either byte order. Collections may
 contain mixed byte orders. Empty points use two NaNs. Z/M variants, EWKB, malformed

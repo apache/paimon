@@ -25,6 +25,7 @@ import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.VectoredReadable;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -74,6 +75,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 
 import static org.apache.paimon.geo.WkbTestUtils.line;
 import static org.apache.paimon.geo.WkbTestUtils.point;
@@ -1138,6 +1140,24 @@ class RTreeGlobalIndexTest {
             assertRows(reader.visitBBoxIntersects(ref, -4, -6, 4, 6), spatial);
             assertRows(reader.visitIsNull(ref), nulls);
             assertRows(reader.visitIsNotNull(ref), nonNulls);
+        }
+    }
+
+    @Test
+    void testPresortedBuildHonorsSpillBudgetAndCleansUp() throws Exception {
+        java.nio.file.Path scratch = Files.createDirectory(directory.resolve("spill"));
+        RTreeGlobalIndexer indexer = indexer(256, 100000, 0);
+        BoundingBox point = BoundingBox.of(1, 1, 1, 1);
+        try (RTreeGlobalIndexWriter writer = indexer.createPresortedWriter(output, scratch, 64)) {
+            for (int i = 0; i < 65536; i++) {
+                writer.writeSortedBounds(point, i);
+            }
+            assertThatThrownBy(() -> writer.writeSortedBounds(point, 65536))
+                    .hasRootCauseMessage(
+                            "R-tree build exceeded the configured spill disk budget of 64 bytes.");
+        }
+        try (Stream<java.nio.file.Path> files = Files.list(scratch)) {
+            assertThat(files.count()).isZero();
         }
     }
 

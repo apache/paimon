@@ -39,33 +39,55 @@ final class RTreeSpillBuffer<T> implements Closeable {
 
     private final int memoryRows;
     private final Codec<T> codec;
+    private final @Nullable SpillBudget budget;
+    private final int recordBytes;
     private final List<T> memory = new ArrayList<>();
     private @Nullable Path file;
     private @Nullable DataOutputStream output;
     private boolean sealed;
     private int size;
+    private long spillBytes;
 
     RTreeSpillBuffer(int memoryRows, Codec<T> codec) {
+        this(memoryRows, codec, null, 0);
+    }
+
+    RTreeSpillBuffer(
+            int memoryRows, Codec<T> codec, @Nullable SpillBudget budget, int recordBytes) {
         this.memoryRows = memoryRows;
         this.codec = codec;
+        this.budget = budget;
+        this.recordBytes = recordBytes;
     }
 
     void add(T value) throws IOException {
         checkState(!sealed, "Cannot append to a sealed R-tree build buffer.");
         if (output == null && memory.size() == memoryRows) {
-            file = Files.createTempFile("paimon-rtree-", ".run");
+            Path directory = budget == null ? null : budget.directory;
+            file =
+                    directory == null
+                            ? Files.createTempFile("paimon-rtree-", ".run")
+                            : Files.createTempFile(directory, "paimon-rtree-", ".run");
             output = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(file)));
             for (T record : memory) {
-                codec.write(output, record);
+                writeRecord(output, record);
             }
             memory.clear();
         }
         if (output == null) {
             memory.add(value);
         } else {
-            codec.write(output, value);
+            writeRecord(output, value);
         }
         size++;
+    }
+
+    private void writeRecord(DataOutputStream output, T value) throws IOException {
+        if (budget != null) {
+            budget.reserve(recordBytes);
+            spillBytes += recordBytes;
+        }
+        codec.write(output, value);
     }
 
     int size() {
@@ -127,7 +149,32 @@ final class RTreeSpillBuffer<T> implements Closeable {
             if (file != null) {
                 Files.deleteIfExists(file);
                 file = null;
+                if (budget != null) {
+                    budget.used -= spillBytes;
+                    spillBytes = 0;
+                }
             }
+        }
+    }
+
+    static final class SpillBudget {
+        private final @Nullable Path directory;
+        private final long limit;
+        private long used;
+
+        SpillBudget(@Nullable Path directory, long limit) {
+            this.directory = directory;
+            this.limit = limit;
+        }
+
+        private void reserve(int bytes) throws IOException {
+            if (bytes > limit - used) {
+                throw new IOException(
+                        "R-tree build exceeded the configured spill disk budget of "
+                                + limit
+                                + " bytes.");
+            }
+            used += bytes;
         }
     }
 

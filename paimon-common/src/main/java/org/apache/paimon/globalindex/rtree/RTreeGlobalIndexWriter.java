@@ -26,6 +26,7 @@ import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.globalindex.rtree.RTreeIndexFile.Entry;
 import org.apache.paimon.globalindex.rtree.RTreeSpillBuffer.Codec;
 import org.apache.paimon.globalindex.rtree.RTreeSpillBuffer.Cursor;
+import org.apache.paimon.globalindex.rtree.RTreeSpillBuffer.SpillBudget;
 
 import org.davidmoten.hilbert.HilbertCurve;
 import org.davidmoten.hilbert.SmallHilbertCurve;
@@ -38,6 +39,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -54,6 +56,8 @@ import static org.apache.paimon.utils.Preconditions.checkState;
 public class RTreeGlobalIndexWriter implements GlobalIndexSingleColumnWriter, Closeable {
 
     private static final int BUILD_BUFFER_ROWS = 65536;
+    private static final SmallHilbertCurve HILBERT_CURVE =
+            HilbertCurve.small().bits(16).dimensions(2);
     private static final Codec<Long> ROW_CODEC =
             new Codec<Long>() {
                 @Override
@@ -109,6 +113,8 @@ public class RTreeGlobalIndexWriter implements GlobalIndexSingleColumnWriter, Cl
     private final int pageSize;
     private final int partitionRows;
     private final int bufferRows;
+    private final boolean presorted;
+    private final @Nullable SpillBudget spillBudget;
     private final List<ResultEntry> results = new ArrayList<>();
     private Partition partition;
     private boolean finished;
@@ -119,21 +125,59 @@ public class RTreeGlobalIndexWriter implements GlobalIndexSingleColumnWriter, Cl
 
     RTreeGlobalIndexWriter(
             GlobalIndexFileWriter files, int pageSize, int partitionRows, int bufferRows) {
+        this(files, pageSize, partitionRows, bufferRows, false, null);
+    }
+
+    static RTreeGlobalIndexWriter presorted(
+            GlobalIndexFileWriter files,
+            int pageSize,
+            int partitionRows,
+            @Nullable Path spillDirectory,
+            long spillLimit) {
+        return new RTreeGlobalIndexWriter(
+                files,
+                pageSize,
+                partitionRows,
+                BUILD_BUFFER_ROWS,
+                true,
+                new SpillBudget(spillDirectory, spillLimit));
+    }
+
+    private RTreeGlobalIndexWriter(
+            GlobalIndexFileWriter files,
+            int pageSize,
+            int partitionRows,
+            int bufferRows,
+            boolean presorted,
+            @Nullable SpillBudget spillBudget) {
         checkArgument(bufferRows > 0, "R-tree build buffer must hold at least one row.");
         this.files = files;
         this.pageSize = pageSize;
         this.partitionRows = partitionRows;
         this.bufferRows = bufferRows;
+        this.presorted = presorted;
+        this.spillBudget = spillBudget;
         this.partition = new Partition();
     }
 
     @Override
     public void write(@Nullable Object key, long relativeRowId) {
+        checkState(!presorted, "Use writeSortedBounds for a presorted R-tree.");
+        checkState(!finished, "R-tree writer is already finished or closed.");
+        append(key == null ? null : BoundingBox.fromWkb((byte[]) key), relativeRowId);
+    }
+
+    /** Writes the next envelope from the spatially ordered stream of unique source rows. */
+    public void writeSortedBounds(@Nullable BoundingBox bounds, long relativeRowId) {
+        checkState(presorted, "This R-tree writer does not accept presorted envelopes.");
+        append(bounds, relativeRowId);
+    }
+
+    private void append(@Nullable BoundingBox box, long relativeRowId) {
         checkState(!finished, "R-tree writer is already finished or closed.");
         checkArgument(
                 relativeRowId >= 0 && relativeRowId < Long.MAX_VALUE,
                 "R-tree relative row ID must be non-negative and less than Long.MAX_VALUE.");
-        BoundingBox box = key == null ? null : BoundingBox.fromWkb((byte[]) key);
         if (partition.rowCount() == partitionRows) {
             flush();
         }
@@ -161,24 +205,22 @@ public class RTreeGlobalIndexWriter implements GlobalIndexSingleColumnWriter, Cl
         if (partition.rowCount() == 0) {
             return;
         }
-        try (Partition current = partition;
-                RTreeSpillSorter<SortedEntry> sorter =
-                        new RTreeSpillSorter<>(bufferRows, SORTED_CODEC, HILBERT_ORDER)) {
-            current.verifyUniqueIds();
+        try (Partition current = partition) {
             RTreeIndexFile.Metadata meta = current.metadata();
-            prepareSort(current, sorter);
-            String filePath = files.newFilePath("rtree");
-            try (Cursor<SortedEntry> sorted = sorter.open();
-                    PositionOutputStream output = files.newOutputStream(filePath)) {
-                output.write(meta.bytes);
-                if (meta.items > 0) {
-                    writeLevels(
-                            output, () -> Objects.requireNonNull(sorted.next()).entry, meta.items);
+            if (presorted) {
+                try (Cursor<Entry> input = current.entries.open()) {
+                    writeFile(current, meta, input);
                 }
-                writeRowBlock(output, current.nulls);
-                writeRowBlock(output, current.nonNulls);
+            } else {
+                current.verifyUniqueIds();
+                try (RTreeSpillSorter<SortedEntry> sorter =
+                        new RTreeSpillSorter<>(bufferRows, SORTED_CODEC, HILBERT_ORDER)) {
+                    prepareSort(current, sorter);
+                    try (Cursor<SortedEntry> sorted = sorter.open()) {
+                        writeFile(current, meta, () -> Objects.requireNonNull(sorted.next()).entry);
+                    }
+                }
             }
-            results.add(new ResultEntry(filePath, meta.rowCount(), meta.bytes));
         } catch (IOException e) {
             finished = true;
             throw new UncheckedIOException("Failed to write R-tree index.", e);
@@ -189,40 +231,56 @@ public class RTreeGlobalIndexWriter implements GlobalIndexSingleColumnWriter, Cl
         partition = new Partition();
     }
 
+    private void writeFile(Partition current, RTreeIndexFile.Metadata meta, Cursor<Entry> sorted)
+            throws IOException {
+        String filePath = files.newFilePath("rtree");
+        try (PositionOutputStream output = files.newOutputStream(filePath)) {
+            output.write(meta.bytes);
+            if (meta.items > 0) {
+                writeLevels(output, sorted, meta.items);
+            }
+            writeRowBlock(output, current.nulls);
+            writeRowBlock(output, current.nonNulls);
+        }
+        results.add(new ResultEntry(filePath, meta.rowCount(), meta.bytes));
+    }
+
     private void prepareSort(Partition data, RTreeSpillSorter<SortedEntry> sorter)
             throws IOException {
         if (data.entries.size() == 0) {
             return;
         }
-        SmallHilbertCurve curve = HilbertCurve.small().bits(16).dimensions(2);
         try (Cursor<Entry> input = data.entries.open()) {
             for (Entry entry = input.next(); entry != null; entry = input.next()) {
                 BoundingBox box = entry.box;
-                long x =
-                        normalize(
-                                box.minX() / 2 + box.maxX() / 2,
-                                data.bounds.minX(),
-                                data.bounds.maxX());
-                long y =
-                        normalize(
-                                box.minY() / 2 + box.maxY() / 2,
-                                data.bounds.minY(),
-                                data.bounds.maxY());
-                sorter.add(new SortedEntry(entry, curve.index(x, y)));
+                sorter.add(
+                        new SortedEntry(
+                                entry,
+                                hilbertKey(
+                                        box.minX() / 2 + box.maxX() / 2,
+                                        box.minY() / 2 + box.maxY() / 2,
+                                        data.bounds)));
             }
         }
         data.entries.close();
     }
 
+    /** Calculates a Hilbert key in a coordinate domain shared by an entire build. */
+    public static long hilbertKey(double x, double y, BoundingBox bounds) {
+        return HILBERT_CURVE.index(
+                normalize(x, bounds.minX(), bounds.maxX()),
+                normalize(y, bounds.minY(), bounds.maxY()));
+    }
+
     private void writeLevels(PositionOutputStream output, Cursor<Entry> leaves, int items)
             throws IOException {
-        RTreeSpillBuffer<Entry> parents = new RTreeSpillBuffer<>(bufferRows, ENTRY_CODEC);
+        RTreeSpillBuffer<Entry> parents = newEntryBuffer();
         try {
             long nextPage = writeLevel(output, leaves, items, 0, 0, parents);
             int depth = 1;
             while (parents.size() > 1) {
                 RTreeSpillBuffer<Entry> level = parents;
-                parents = new RTreeSpillBuffer<>(bufferRows, ENTRY_CODEC);
+                parents = newEntryBuffer();
                 try (RTreeSpillBuffer<Entry> previous = level;
                         Cursor<Entry> input = previous.open()) {
                     nextPage =
@@ -232,6 +290,10 @@ public class RTreeGlobalIndexWriter implements GlobalIndexSingleColumnWriter, Cl
         } finally {
             parents.close();
         }
+    }
+
+    private RTreeSpillBuffer<Entry> newEntryBuffer() {
+        return new RTreeSpillBuffer<>(bufferRows, ENTRY_CODEC, spillBudget, 5 * Long.BYTES);
     }
 
     private long writeLevel(
@@ -303,11 +365,11 @@ public class RTreeGlobalIndexWriter implements GlobalIndexSingleColumnWriter, Cl
     }
 
     private final class Partition implements Closeable {
-        private final RTreeSpillBuffer<Entry> entries =
-                new RTreeSpillBuffer<>(bufferRows, ENTRY_CODEC);
-        private final RTreeSpillBuffer<Long> nulls = new RTreeSpillBuffer<>(bufferRows, ROW_CODEC);
+        private final RTreeSpillBuffer<Entry> entries = newEntryBuffer();
+        private final RTreeSpillBuffer<Long> nulls =
+                new RTreeSpillBuffer<>(bufferRows, ROW_CODEC, spillBudget, Long.BYTES);
         private final RTreeSpillBuffer<Long> nonNulls =
-                new RTreeSpillBuffer<>(bufferRows, ROW_CODEC);
+                new RTreeSpillBuffer<>(bufferRows, ROW_CODEC, spillBudget, Long.BYTES);
         private BoundingBox bounds = BoundingBox.empty();
         private long firstRow = Long.MAX_VALUE;
         private long lastRow = -1;

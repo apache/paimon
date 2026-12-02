@@ -433,9 +433,11 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                 return query.evaluateWithCoverage(
                         fileIO,
                         options,
-                        indexFiles.stream()
-                                .map(file -> file.globalIndexMeta().rowRange())
-                                .collect(Collectors.toList()));
+                        Range.sortAndMergeOverlap(
+                                indexFiles.stream()
+                                        .map(file -> file.globalIndexMeta().rowRange())
+                                        .collect(Collectors.toList()),
+                                true));
             } catch (IOException e) {
                 throw new RuntimeException("Failed to evaluate composite global index query", e);
             }

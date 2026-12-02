@@ -30,6 +30,8 @@ import org.apache.paimon.utils.Range;
 
 import javax.annotation.Nullable;
 
+import java.nio.file.Path;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 
@@ -38,7 +40,7 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
 /** Immutable R-tree with bounded-memory builds and demand-loaded pages. */
 public class RTreeGlobalIndexer implements GlobalIndexer {
 
-    private final DataField field;
+    private final List<DataField> fields;
     private final int pageSize;
     private final int partitionRows;
     private final RTreeIndexReadContext readContext;
@@ -46,12 +48,26 @@ public class RTreeGlobalIndexer implements GlobalIndexer {
     private final int readFileConcurrency;
 
     public RTreeGlobalIndexer(DataField field, Options options) {
-        checkArgument(
-                field.type().is(DataTypeRoot.GEOMETRY),
-                "R-tree index requires GEOMETRY, but field '%s' is %s.",
-                field.name(),
-                field.type());
-        this.field = field;
+        this(Collections.singletonList(field), options);
+    }
+
+    public RTreeGlobalIndexer(List<DataField> fields, Options options) {
+        if (fields.size() == 1) {
+            DataField field = fields.get(0);
+            checkArgument(
+                    field.type().is(DataTypeRoot.GEOMETRY),
+                    "R-tree index requires GEOMETRY, but field '%s' is %s.",
+                    field.name(),
+                    field.type());
+        } else {
+            checkArgument(
+                    fields.size() == 2
+                            && fields.stream()
+                                    .allMatch(
+                                            field -> RTreeNumericPredicate.supports(field.type())),
+                    "A composite R-tree requires two numeric columns.");
+        }
+        this.fields = fields;
         pageSize = options.get(RTreeIndexOptions.PAGE_SIZE);
         partitionRows = options.get(RTreeIndexOptions.PARTITION_ROW_COUNT);
         int cachePages = options.get(RTreeIndexOptions.READ_CACHE_PAGES);
@@ -79,7 +95,15 @@ public class RTreeGlobalIndexer implements GlobalIndexer {
 
     @Override
     public RTreeGlobalIndexWriter createWriter(GlobalIndexFileWriter fileWriter) {
+        checkArgument(
+                fields.size() == 1, "Build a numeric R-tree through the sorted Flink topology.");
         return new RTreeGlobalIndexWriter(fileWriter, pageSize, partitionRows);
+    }
+
+    public RTreeGlobalIndexWriter createPresortedWriter(
+            GlobalIndexFileWriter fileWriter, @Nullable Path spillDirectory, long spillLimit) {
+        return RTreeGlobalIndexWriter.presorted(
+                fileWriter, pageSize, partitionRows, spillDirectory, spillLimit);
     }
 
     @Override
@@ -95,7 +119,7 @@ public class RTreeGlobalIndexer implements GlobalIndexer {
                 "R-tree index files are missing for %s source rows.",
                 totalRowCount);
         return new RTreeGlobalIndexReader(
-                field,
+                fields,
                 fileReader,
                 files,
                 totalRowCount,

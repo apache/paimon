@@ -18,6 +18,7 @@
 
 package org.apache.paimon.globalindex.rtree;
 
+import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.GlobalIndexerFactory;
 import org.apache.paimon.options.Options;
@@ -30,10 +31,10 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.types.DataField;
 
 import java.util.List;
+import java.util.Optional;
+import java.util.stream.Collectors;
 
-import static org.apache.paimon.utils.Preconditions.checkArgument;
-
-/** Factory for an immutable packed R-tree on one GEOMETRY column. */
+/** Factory for packed R-trees on a GEOMETRY column or a pair of numeric columns. */
 public class RTreeGlobalIndexerFactory implements GlobalIndexerFactory {
 
     public static final String IDENTIFIER = "rtree";
@@ -58,8 +59,23 @@ public class RTreeGlobalIndexerFactory implements GlobalIndexerFactory {
 
     @Override
     public GlobalIndexer create(List<DataField> indexFields, Options options) {
-        checkArgument(
-                indexFields.size() == 1, "R-tree index requires exactly one GEOMETRY column.");
-        return new RTreeGlobalIndexer(indexFields.get(0), options);
+        return new RTreeGlobalIndexer(indexFields, options);
+    }
+
+    @Override
+    public List<GlobalIndexIOMeta> selectFiles(
+            List<DataField> indexFields, Predicate predicate, List<GlobalIndexIOMeta> files) {
+        Optional<RTreeNumericPredicate> plan = RTreeNumericPredicate.plan(indexFields, predicate);
+        if (!plan.isPresent()) {
+            return files;
+        }
+        return files.stream()
+                .filter(
+                        file ->
+                                plan.get()
+                                        .mayMatch(
+                                                RTreeIndexFile.Metadata.read(file, Long.MAX_VALUE)
+                                                        .bounds))
+                .collect(Collectors.toList());
     }
 }
