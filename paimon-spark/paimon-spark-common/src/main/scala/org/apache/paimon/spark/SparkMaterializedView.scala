@@ -27,7 +27,7 @@ import org.apache.paimon.spark.catalog.SupportView
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.data.SparkInternalRow
 import org.apache.paimon.table.FileStoreTable
-import org.apache.paimon.table.materialized.{DataEvolutionMaterializedDistinctRefresh, DataEvolutionMaterializedGroupRefresh, DataEvolutionMaterializedJoinRefresh, DataEvolutionMaterializedScalarRefresh, DataEvolutionMaterializedTableRefresh}
+import org.apache.paimon.table.materialized.{DataEvolutionMaterializedDistinctRefresh, DataEvolutionMaterializedGroupRefresh, DataEvolutionMaterializedJoinRefresh, DataEvolutionMaterializedQueryRefresh, DataEvolutionMaterializedScalarRefresh, DataEvolutionMaterializedTableRefresh}
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.{Projection, SOURCE_ROW_ID}
 import org.apache.paimon.types.{DataType, DataTypeChecks, DataTypeRoot, RowType}
 
@@ -180,7 +180,8 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       case MaterializedAggregate(aggregate)
           if sourceNames.size == 1 && (compoundPlanner.isEmpty ||
             canBindNativeAggregate(aggregate, sourceNames.head, session.conf.resolver)) =>
-        bindAggregate(spark, plan, aggregate, sourceNames.head, session.conf.resolver)
+        if (compoundPlanner.exists(_.preferIncrementalQuery(plan))) compound()
+        else bindAggregate(spark, plan, aggregate, sourceNames.head, session.conf.resolver)
       case PhysicalOperation(projects, filters, relation: DataSourceV2Relation)
           if sourceNames.size == 1 && matchesSource(
             relation,
@@ -206,7 +207,16 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
               sourceNames.head,
               session.conf.resolver) &&
             matchesSource(right, sourceNames(1), session.conf.resolver) =>
-        bindJoin(spark, plan, projects, filters, joinType, left, right, a, b)
+        if (compoundPlanner.exists(_.preferIncrementalQuery(plan))) {
+          (left.table, right.table) match {
+            case (SparkTable(lhs: FileStoreTable), SparkTable(rhs: FileStoreTable)) =>
+              require(
+                !DataEvolutionMaterializedQueryRefresh.sameSource(lhs, rhs),
+                "A materialized JOIN requires two distinct sources.")
+            case _ => throw new IllegalArgumentException(SelectRequirement)
+          }
+          compound()
+        } else bindJoin(spark, plan, projects, filters, joinType, left, right, a, b)
       case _ => compound()
     }
   }
@@ -412,7 +422,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
 
   // Spark can aggregate in a different order after pruning. Bound intermediate sums so
   // replayed before-images cannot change through rounding or accumulator overflow.
-  private def groupReplayRows(function: AggregateFunction): Long = function match {
+  private[spark] def groupReplayRows(function: AggregateFunction): Long = function match {
     case _: Count => Long.MaxValue
     case min: Min => if (supportsNativeComparison(min.child.dataType)) Long.MaxValue else 0L
     case max: Max => if (supportsNativeComparison(max.child.dataType)) Long.MaxValue else 0L

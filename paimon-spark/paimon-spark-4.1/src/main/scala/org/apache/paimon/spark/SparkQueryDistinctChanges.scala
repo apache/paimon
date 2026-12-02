@@ -22,7 +22,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, EqualTo, Literal, Not}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LocalRelation, LogicalPlan, Project, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Limit, LocalRelation, LogicalPlan, Project, Union}
 
 /** Finds keys entering or leaving a distinct result, with a signed column after the keys. */
 private[spark] object SparkQueryDistinctChanges {
@@ -60,9 +60,12 @@ private[spark] object SparkQueryDistinctChanges {
       Project(keys :+ minDirection, Filter(EqualTo(minDirection, maxDirection), summary))
 
     val sample = SparkMaterializedQueryRefresh.compactSample(spark, candidates, MaxLiteralKeys + 1)
-    if (sample.exists(_.isEmpty)) {
-      return None
-    }
+    val empty = sample.fold {
+      // Wide keys can still use a bounded presence probe before reading unchanged rows.
+      val probe = Limit(Literal(1), Project(Seq(Alias(Literal(1), "present")()), candidates))
+      SparkMaterializedQueryRefresh.compactSample(spark, probe, 1).exists(_.isEmpty)
+    }(_.isEmpty)
+    if (empty) return None
     val localRows = sample.filter(_.length <= MaxLiteralKeys).map(_.toSeq)
     val unchanged = survivors(candidates, localRows)
     val (dirty, remaining) = localRows match {

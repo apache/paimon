@@ -264,23 +264,28 @@ class DataEvolutionMaterializedCompoundGroupTest extends DataEvolutionMaterializ
     }
   }
 
-  test("evaluate compound SUM and AVG with the original Spark grouping plan") {
+  test("replay only affected decimal SUM and AVG groups") {
     withTable("events", "pose_mv") {
       sql(s"""CREATE TABLE events (id INT, tenant INT, zone INT, value DECIMAL(20, 4))
              |TBLPROPERTIES ($dataEvolutionOptions)""".stripMargin)
-      insertEvents("(1, 7, 1, 1.0001), (2, 7, 1, NULL), (3, 8, 1, 20.0000)")
+      insertEvents("(1, 7, 1, 1.0001), (2, 7, 1, NULL)")
+      insertEvents("(3, 8, 1, 20.0000)")
+      val source = table("events")
+      val unrelated = deltaFiles(source, source.snapshotManager().latestSnapshot()).head.fileName()
       val definition =
         """SELECT tenant, zone, sum(value) AS total, avg(value) AS mean
           |FROM events GROUP BY tenant, zone""".stripMargin
       createView(definition)
       val first = targetSnapshot
+      val stable = targetSql("SELECT _ROW_ID FROM pose_mv WHERE tenant = 8").head()
       sql("UPDATE events SET value = 2.0002 WHERE id = 2")
-      val refreshed = refresh(definition, "events")
+      val refreshed = checkQueryRefreshWithoutFile("events", unrelated, definition)
       assert(refreshed.id() == first.id() + 1L)
-      assert(refreshed.nextRowId() == first.nextRowId().longValue() + 2L)
+      assert(refreshed.nextRowId() == first.nextRowId().longValue() + 1L)
       checkAnswer(
         sql("SELECT total = 3.0003 AND mean = 1.500150 FROM pose_mv WHERE tenant = 7"),
         Row(true))
+      checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE tenant = 8"), stable)
     }
   }
 
