@@ -177,28 +177,32 @@ public class PartitionRefresher implements Closeable {
                         return;
                     }
 
-                    try {
-                        publishRefreshResult(newTable, newPartitions, newPath, refreshGeneration);
-                        LOG.info("Async partition refresh completed for table {}.", tableName);
-                    } catch (IOException e) {
-                        LOG.error(
-                                "Failed to close superseded async partition refresh for table {}.",
-                                tableName,
-                                e);
-                        partitionRefreshException.set(new RefreshFailure(e, refreshGeneration));
-                    }
+                    publishRefreshResult(newTable, newPartitions, newPath, refreshGeneration);
+                    LOG.info("Async partition refresh completed for table {}.", tableName);
                 });
     }
 
     @VisibleForTesting
     void publishRefreshResult(
-            LookupTable lookupTable, List<BinaryRow> partitions, File refreshPath, long generation)
-            throws IOException {
+            LookupTable lookupTable,
+            List<BinaryRow> partitions,
+            File refreshPath,
+            long generation) {
         RefreshResult previous =
                 pendingRefresh.getAndSet(
                         new RefreshResult(lookupTable, partitions, refreshPath, generation));
         if (previous != null) {
-            previous.lookupTable.close();
+            try {
+                previous.lookupTable.close();
+            } catch (IOException e) {
+                LOG.error(
+                        "Failed to close superseded async partition refresh for table {}.",
+                        tableName,
+                        e);
+                // tag it with the closed result's generation, so failing to dispose of an
+                // obsolete cache does not fail the lookup
+                partitionRefreshException.set(new RefreshFailure(e, previous.generation));
+            }
         }
     }
 
@@ -227,8 +231,16 @@ public class PartitionRefresher implements Closeable {
             return null;
         }
         if (refreshResult.generation != generation) {
-            // Built for a selection that was cleared afterwards.
-            refreshResult.lookupTable.close();
+            // Built for a selection that was cleared afterwards, failing to dispose of it must not
+            // fail the lookup.
+            try {
+                refreshResult.lookupTable.close();
+            } catch (IOException e) {
+                LOG.warn(
+                        "Failed to close obsolete async partition refresh for table {}.",
+                        tableName,
+                        e);
+            }
             return null;
         }
 

@@ -87,6 +87,31 @@ class PartitionRefresherTest {
         }
     }
 
+    @Test
+    void testObsoleteCacheCloseFailureDoesNotFailLookup() throws Exception {
+        TestingLookupTable current = new TestingLookupTable();
+        PartitionRefresher refresher = createRefresher(partitions(1));
+
+        try {
+            // a cache built before the selection became empty fails to close when discarded
+            File obsoletePath = tempDir.resolve("refresh-2").toFile();
+            refresher.publishRefreshResult(
+                    new TestingLookupTable(true), partitions(2), obsoletePath, 0);
+            refresher.clearPartitions();
+            assertThat(refresher.getNewLookupTable()).isNull();
+
+            // or when a cache built for the new selection supersedes it
+            refresher.publishRefreshResult(
+                    new TestingLookupTable(true), partitions(2), obsoletePath, 0);
+            refresher.publishRefreshResult(
+                    current, partitions(3), tempDir.resolve("refresh-3").toFile(), 1);
+            assertThat(refresher.getNewLookupTable()).isSameAs(current);
+        } finally {
+            refresher.close();
+            current.close();
+        }
+    }
+
     private PartitionRefresher createRefresher(List<BinaryRow> initialPartitions) {
         return new PartitionRefresher(true, "table", tempDir.toString(), initialPartitions);
     }
@@ -101,7 +126,16 @@ class PartitionRefresherTest {
 
     private static class TestingLookupTable implements LookupTable {
 
+        private final boolean failClose;
         private boolean closed;
+
+        private TestingLookupTable() {
+            this(false);
+        }
+
+        private TestingLookupTable(boolean failClose) {
+            this.failClose = failClose;
+        }
 
         @Override
         public void specifyPartitions(List<BinaryRow> scanPartitions, Predicate partitionFilter) {}
@@ -128,6 +162,9 @@ class PartitionRefresherTest {
         @Override
         public void close() throws IOException {
             closed = true;
+            if (failClose) {
+                throw new IOException("cannot delete the cache directory");
+            }
         }
     }
 }
