@@ -20,7 +20,7 @@ package org.apache.spark.sql.execution
 
 import org.apache.paimon.CoreOptions.StartupMode
 import org.apache.paimon.catalog.DelegateCatalog
-import org.apache.paimon.partition.PartitionStatistics
+import org.apache.paimon.partition.{Partition, PartitionStatistics}
 import org.apache.paimon.rest.RESTCatalog
 import org.apache.paimon.spark.SparkTable
 import org.apache.paimon.spark.catalog.SparkBaseCatalog
@@ -96,26 +96,39 @@ case class PaimonDescribeTableExec(
   }
 
   /**
-   * Whether a REST catalog lists the partition, as it lists one registered before its first write.
-   * Other catalogs list partitions by scanning the table, as loadPartitionMetadata already did.
-   * Asked only for a table partitioned in the metastore whose scan reads the latest snapshot: the
-   * catalog lists the partitions of that snapshot. The full listing is served by REST servers
-   * without the list-by-names endpoint too.
+   * Whether a REST catalog lists the partition without reporting files in it, as it lists one
+   * registered before its first write. Other catalogs list partitions by scanning the table, as
+   * loadPartitionMetadata already did. Asked only for a table partitioned in the metastore and
+   * scanned in latest mode, since the catalog lists the table's current partitions. The full
+   * listing is served by REST servers without the list-by-names endpoint too. The root catalog is
+   * asked, so no partition cache answers.
    */
   private def isRegistered(fileStoreTable: FileStoreTable, spec: ResolvedPartitionSpec): Boolean =
-    DelegateCatalog.rootCatalog(catalog.paimonCatalog()).isInstanceOf[RESTCatalog] &&
-      fileStoreTable.coreOptions().partitionedTableInMetastore() &&
-      readsLatestSnapshot(fileStoreTable) &&
-      table.catalogPartitionSpec(spec.ident).exists {
-        partitionSpec =>
-          catalog
-            .paimonCatalog()
-            .listPartitions(toIdentifier(identifier, catalog.name()))
-            .asScala
-            .exists(_.spec() == partitionSpec)
-      }
+    DelegateCatalog.rootCatalog(catalog.paimonCatalog()) match {
+      case restCatalog: RESTCatalog =>
+        fileStoreTable.coreOptions().partitionedTableInMetastore() &&
+        readsLatestSnapshot(fileStoreTable) &&
+        table.catalogPartitionSpec(spec.ident).exists {
+          partitionSpec =>
+            // The loaded table's identifier names the branch `spark.paimon.branch` selects.
+            val tableIdentifier = Option(fileStoreTable.catalogEnvironment().identifier())
+              .getOrElse(toIdentifier(identifier, catalog.name()))
+            restCatalog.listPartitions(tableIdentifier).asScala.exists {
+              partition => partition.spec() == partitionSpec && !reportsFiles(partition)
+            }
+        }
+      case _ => false
+    }
 
-  /** Whether a batch scan of the table reads its latest snapshot, as resolved from its options. */
+  /**
+   * Whether the catalog reports files in the partition. The scan finds such a partition unless the
+   * read leaves its files out, e.g. by `scan.bucket` or a row filter, or a blank value shares its
+   * name with the NULL partition.
+   */
+  private def reportsFiles(partition: Partition): Boolean =
+    PartitionStatistics.isKnown(partition.fileCount()) && partition.fileCount() > 0
+
+  /** Whether the table's startup mode is latest, so a batch scan reads the latest snapshot. */
   private def readsLatestSnapshot(fileStoreTable: FileStoreTable): Boolean =
     fileStoreTable.coreOptions().startupMode() match {
       case StartupMode.LATEST_FULL | StartupMode.LATEST => true

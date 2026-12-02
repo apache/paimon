@@ -317,6 +317,32 @@ abstract class DescribeTableTestBase extends PaimonSparkTestBase {
     }
   }
 
+  test("Paimon describe: describe a timestamp partition finer than its column's precision") {
+    // A write keeps a value finer than the column's precision: the milliseconds of a compact
+    // column, the microseconds of one with precision 4 or 5.
+    Seq(0 -> "2026-01-01 10:00:00.123", 5 -> "2026-01-01 10:00:00.123456").foreach {
+      case (precision, value) =>
+        val name = s"dp_finer_$precision"
+        withTable(name) {
+          paimonCatalog.createTable(
+            Identifier.create(dbName0, name),
+            Schema
+              .newBuilder()
+              .column("id", DataTypes.INT())
+              .column("ts", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(precision))
+              .partitionKeys("ts")
+              .build(),
+            false
+          )
+          sql(s"INSERT INTO $name VALUES (1, TIMESTAMP'$value')")
+
+          val details = partitionDetailsOf(s"DESCRIBE FORMATTED $name PARTITION (ts = '$value')")
+          assert(details("Partition Values") == s"[ts=$value]", details)
+          assert(recordCountOf(details) == 1, details)
+        }
+    }
+  }
+
   test("Paimon describe: describe a partition held only by the fallback branch") {
     withTable("dp_fallback") {
       sql("CREATE TABLE dp_fallback (id INT, dt STRING) PARTITIONED BY (dt)")
