@@ -146,6 +146,37 @@ public class FormatTableITCase extends RESTCatalogITCaseBase {
                 .rootCause()
                 .isInstanceOf(ValidationException.class)
                 .hasMessage("sink.changelog-as-append is not supported for format tables.");
+
+        tEnv.getConfig()
+                .getConfiguration()
+                .setString("paimon.*.*.*.sink.changelog-as-append", "false");
+        sql("INSERT INTO %s VALUES (1, CAST(NULL AS STRING), CAST(NULL AS BIGINT))", tableName);
+        assertThat(sql("SELECT * FROM %s", tableName)).containsExactly(Row.of(1, null, null));
+    }
+
+    @Test
+    public void testRejectChangelogAsAppendFromSession() {
+        String tableName = "format_changelog_log";
+        sql(
+                "CREATE TABLE %s (id INT, original_kind STRING, emitted_ms BIGINT) "
+                        + "WITH ('type'='format-table', 'file.format'='parquet')",
+                tableName);
+        setDataToken(tableName);
+
+        String option = "paimon.*.*.*.sink.changelog-as-append";
+        tEnv.getConfig().getConfiguration().setString(option, "true");
+        tEnv.getConfig().getConfiguration().setString(option + ".kind-field", "original_kind");
+        tEnv.getConfig().getConfiguration().setString(option + ".time-field", "emitted_ms");
+        assertThatThrownBy(
+                        () ->
+                                sql(
+                                        "INSERT INTO %s VALUES (1, CAST(NULL AS STRING), CAST(NULL AS BIGINT))",
+                                        tableName))
+                .rootCause()
+                .isInstanceOf(ValidationException.class)
+                .hasMessage("sink.changelog-as-append is not supported for format tables.");
+
+        assertThat(sql("SELECT * FROM %s", tableName)).isEmpty();
     }
 
     @Test

@@ -236,7 +236,15 @@ public abstract class AbstractFlinkTableFactory
 
         Table table;
         if (origin instanceof FormatCatalogTable) {
-            table = ((FormatCatalogTable) origin).table();
+            FormatTable formatTable = ((FormatCatalogTable) origin).table();
+            // The format sink validates this flag against the table options.
+            String changelogAsAppend = dynamicOptions.get(SINK_CHANGELOG_AS_APPEND.key());
+            table =
+                    changelogAsAppend == null
+                            ? formatTable
+                            : formatTable.copy(
+                                    Collections.singletonMap(
+                                            SINK_CHANGELOG_AS_APPEND.key(), changelogAsAppend));
         } else {
             FileStoreTable fileStoreTable;
             if (origin instanceof DataCatalogTable) {
