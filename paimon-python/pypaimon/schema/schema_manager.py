@@ -369,6 +369,46 @@ def _partition_layout(options) -> tuple:
     )
 
 
+def _table_schema_from_options(base_schema: TableSchema, options) -> TableSchema:
+    return TableSchema(
+        base_schema.version,
+        base_schema.id,
+        base_schema.fields,
+        base_schema.highest_field_id,
+        base_schema.partition_keys,
+        base_schema.primary_keys,
+        dict(options),
+        base_schema.comment,
+        base_schema.time_millis,
+    )
+
+
+def _partition_directory_path(path_factory, partition_values) -> str:
+    relative = path_factory.relative_bucket_path(
+        tuple(partition_values), 0, canonical_partition=True)
+    bucket = "/" + path_factory.BUCKET_PATH_PREFIX
+    if bucket in relative:
+        relative = relative.rsplit(bucket, 1)[0]
+    elif relative.startswith(path_factory.BUCKET_PATH_PREFIX):
+        return ""
+    return relative.rstrip("/")
+
+
+def _entry_matches_proposed_partition_layout(
+        scan_table, entry, file_schema, proposed_schema) -> bool:
+    if _partition_layout(file_schema.options) == _partition_layout(proposed_schema.options):
+        return True
+    from pypaimon.table.file_store_table import FileStoreTable
+    partition = tuple(entry.partition.values)
+    written_table = FileStoreTable(
+        scan_table.file_io, scan_table.identifier, scan_table.table_path, file_schema)
+    proposed_table = FileStoreTable(
+        scan_table.file_io, scan_table.identifier, scan_table.table_path, proposed_schema)
+    written_path = _partition_directory_path(written_table.path_factory(), partition)
+    proposed_path = _partition_directory_path(proposed_table.path_factory(), partition)
+    return written_path == proposed_path
+
+
 def _is_unchanged_normalized_key(key, old_value, new_value, old_table_schema) -> bool:
     """Values whose canonical home is outside the options map (or the implicit
     default) are not a change when replayed. Mirrors the Java SchemaManager's
@@ -1250,49 +1290,52 @@ class SchemaManager:
         return self._live_files_use_partition_layout(proposed)
 
     def _live_files_use_partition_layout(self, proposed_options) -> bool:
-        """True when at least one live file exists and each uses ``proposed_options``.
+        """True when every retained data file is readable under ``proposed_options``.
 
-        A non-snapshot latest value (tests that only stub "has snapshots") cannot
-        prove a match, so the change stays rejected.
+        Compares rendered partition directories, not only stored option values, and
+        walks every snapshot so tagged history stays readable after a repair.
         """
         from pypaimon.common.identifier import Identifier
         from pypaimon.manifest.manifest_file_manager import ManifestFileManager
         from pypaimon.manifest.manifest_list_manager import ManifestListManager
         from pypaimon.manifest.schema.file_entry import FileEntry
-        from pypaimon.snapshot.snapshot import Snapshot
         from pypaimon.snapshot.snapshot_manager import SnapshotManager
         from pypaimon.table.file_store_table import FileStoreTable
 
-        snapshot = SnapshotManager(
-            self.file_io, self.table_path, self.branch).get_latest_snapshot()
-        if not isinstance(snapshot, Snapshot):
+        snapshot_manager = SnapshotManager(
+            self.file_io, self.table_path, self.branch)
+        if not snapshot_manager.list_snapshot_ids():
             return False
         current = self.latest()
         if current is None:
             return False
-        # branch_path is the directory that holds this branch's manifest files.
-        # Identifier stays on main so the managers do not append another branch.
+        proposed_schema = _table_schema_from_options(current, proposed_options)
         table = FileStoreTable(
-            self.file_io, Identifier("unknown", "table"), self.branch_path, current)
-        manifests = ManifestListManager(table).read_all(snapshot)
-        entries = FileEntry.merge_entries(
-            ManifestFileManager(table).read_entries_parallel(manifests, drop_stats=True))
-        proposed = _partition_layout(proposed_options)
+            self.file_io,
+            Identifier("unknown", "table", branch=self.branch),
+            self.table_path,
+            current)
         schemas = {}
         saw_file = False
-        for entry in entries:
-            if entry.kind != 0:
-                continue
-            saw_file = True
-            schema_id = entry.file.schema_id
-            file_schema = schemas.get(schema_id)
-            if file_schema is None:
-                file_schema = self.get_schema(schema_id)
+        for snapshot in snapshot_manager.list_snapshots():
+            manifests = ManifestListManager(table).read_all(snapshot)
+            entries = FileEntry.merge_entries(
+                ManifestFileManager(table).read_entries_parallel(
+                    manifests, drop_stats=True))
+            for entry in entries:
+                if entry.kind != 0:
+                    continue
+                saw_file = True
+                schema_id = entry.file.schema_id
+                file_schema = schemas.get(schema_id)
                 if file_schema is None:
+                    file_schema = self.get_schema(schema_id)
+                    if file_schema is None:
+                        return False
+                    schemas[schema_id] = file_schema
+                if not _entry_matches_proposed_partition_layout(
+                        table, entry, file_schema, proposed_schema):
                     return False
-                schemas[schema_id] = file_schema
-            if _partition_layout(file_schema.options) != proposed:
-                return False
         return saw_file
 
     def _generate_table_schema(

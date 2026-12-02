@@ -248,8 +248,11 @@ class FileSystemCatalog(Catalog):
             table_path,
             branch=identifier.get_branch_name_or_default(),
         )
+        from pypaimon.snapshot.table_publication_lock import publication_lock
         try:
-            schema_manager.commit_changes(changes)
+            with publication_lock(
+                    table_path, identifier.get_branch_name_or_default()):
+                schema_manager.commit_changes(changes)
         except Exception as e:
             raise RuntimeError(f"Failed to alter table {identifier.get_full_name()}: {e}") from e
 

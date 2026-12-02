@@ -462,6 +462,10 @@ def commit_table_messages(
     if prepared is None:
         execution, messages = python_commit(owner), non_empty_messages
     else:
+        from pypaimon.write.partition_layout_commit import (
+            reject_stale_partition_layout_messages,
+        )
+        reject_stale_partition_layout_messages(owner.table, non_empty_messages)
         execution, messages = prepared
     # Mutation is deliberately outside the preparation fallback boundary:
     # an exception can mean the snapshot was already published.

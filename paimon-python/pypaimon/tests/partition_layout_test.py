@@ -18,6 +18,7 @@
 import os
 import shutil
 import tempfile
+import threading
 import unittest
 from datetime import date
 
@@ -98,6 +99,119 @@ class PartitionLayoutTest(unittest.TestCase):
             table_write.close()
             table_commit.close()
         self.assertIsNotNone(table.snapshot_manager().get_latest_snapshot())
+
+    def test_publication_lock_serializes_alter_with_first_snapshot(self):
+        from pypaimon.snapshot.table_publication_lock import publication_lock
+
+        identifier = "test_db.concurrent_first_snapshot"
+        schema = pa.schema([("id", pa.int64()), ("pt", pa.string())])
+        self._create(identifier, schema)
+        table = self.catalog.get_table(identifier)
+        lock = publication_lock(table.table_path, table.current_branch())
+        lock.acquire()
+        try:
+            finished = threading.Event()
+
+            def alter():
+                try:
+                    self.catalog.alter_table(
+                        identifier, [SchemaChange.set_option(
+                            "partition.default-name", "EMPTY")])
+                finally:
+                    finished.set()
+
+            thread = threading.Thread(target=alter)
+            thread.start()
+            thread.join(timeout=0.2)
+            self.assertFalse(finished.is_set())
+        finally:
+            lock.release()
+        finished.wait(timeout=5)
+        self.assertTrue(finished.is_set())
+        self.assertEqual(
+            "EMPTY",
+            self.catalog.get_table(identifier).table_schema.options.get(
+                "partition.default-name"))
+        write_builder = table.new_stream_write_builder()
+        table_write = write_builder.new_write()
+        table_commit = write_builder.new_commit()
+        try:
+            table_write.write_arrow(pa.Table.from_pydict(
+                {"id": [1], "pt": [None]}, schema=schema))
+            with self.assertRaises(RuntimeError):
+                table_commit.commit(table_write.prepare_commit(1), 1)
+        finally:
+            table_write.close()
+            table_commit.close()
+        self.assertIsNone(table.snapshot_manager().get_latest_snapshot())
+
+    def test_reset_allows_same_physical_path_under_different_options(self):
+        identifier = "test_db.same_physical_path"
+        schema = pa.schema([("id", pa.int64()), ("pt", pa.string())])
+        self._create(identifier, schema)
+        self._append(identifier, {"id": [1], "pt": [None]}, schema)
+        self._diverge(identifier, {"partition.default-name": "EMPTY"})
+        self._append(identifier, {"id": [2], "pt": ["x"]}, schema)
+        self.catalog.alter_table(
+            identifier, [SchemaChange.remove_option("partition.default-name")])
+        self.assertEqual([1, 2], self._read_ids(identifier))
+
+    def test_reset_rejected_when_retained_tag_would_break(self):
+        identifier = "test_db.retained_tag"
+        schema = pa.schema([("id", pa.int64()), ("pt", pa.string())])
+        self._create(identifier, schema, {"partition.default-name": "EMPTY"})
+        self._append(identifier, {"id": [1], "pt": [None]}, schema)
+        self.catalog.create_tag(identifier, "keep", 1)
+        self._diverge(identifier, {"partition.default-name": "__DEFAULT_PARTITION__"})
+        self._append(identifier, {"id": [2], "pt": [None]}, schema)
+        self._diverge(identifier, {"partition.default-name": "EMPTY"})
+        table = self.catalog.get_table(identifier)
+        tagged = table.copy({
+            "scan.snapshot-id": "1",
+            "partition.default-name": "EMPTY",
+        })
+        self.assertEqual([1], self._read_ids_from_table(tagged))
+        with self.assertRaises(RuntimeError) as rejected:
+            self.catalog.alter_table(
+                identifier, [SchemaChange.remove_option("partition.default-name")])
+        self.assertIn("not supported yet", str(rejected.exception))
+
+    def test_native_commit_rejects_stale_partition_layout(self):
+        from unittest.mock import Mock
+        from pypaimon.common.options.core_options import CoreOptions
+        from pypaimon.manifest.schema.data_file_meta import DataFileMeta
+        from pypaimon.schema.table_schema import TableSchema
+        from pypaimon.write.commit_message import CommitMessage
+        from pypaimon.write.partition_layout_commit import reject_stale_partition_layout_messages
+
+        identifier = "test_db.native_stale"
+        schema = pa.schema([("id", pa.int64()), ("pt", pa.string())])
+        self._create(identifier, schema)
+        table = self.catalog.get_table(identifier)
+        current = table.schema_manager.latest()
+        old_options = dict(current.options)
+        old_options["partition.default-name"] = "EMPTY"
+        old_schema = TableSchema(
+            current.version, current.id, current.fields, current.highest_field_id,
+            current.partition_keys, current.primary_keys, old_options,
+            current.comment, current.time_millis)
+        staged = DataFileMeta.create(
+            file_name="data-0-0.parquet", file_size=10, row_count=1,
+            min_key=None, max_key=None, key_stats=None, value_stats=None,
+            min_sequence_number=0, max_sequence_number=0,
+            schema_id=old_schema.id, level=0, extra_files=[])
+        message = CommitMessage((None,), 0, [staged])
+        table.schema_manager.latest = Mock(return_value=TableSchema(
+            current.version, current.id + 1, current.fields, current.highest_field_id,
+            current.partition_keys, current.primary_keys,
+            {CoreOptions.PARTITION_DEFAULT_NAME.key(): "OTHER", **{
+                k: v for k, v in current.options.items()
+                if k != CoreOptions.PARTITION_DEFAULT_NAME.key()}},
+            current.comment, current.time_millis))
+        table.schema_manager.get_schema = Mock(return_value=old_schema)
+        with self.assertRaises(RuntimeError) as rejected:
+            reject_stale_partition_layout_messages(table, [message])
+        self.assertIn("partition layout", str(rejected.exception))
 
     def test_restating_effective_partition_defaults_is_not_a_change(self):
         identifier = "test_db.restate_defaults"
@@ -180,7 +294,10 @@ class PartitionLayoutTest(unittest.TestCase):
         self.assertTrue(table.schema_manager.commit(diverged, current.options))
 
     def _read_ids(self, identifier):
-        table = self.catalog.get_table(identifier)
+        return self._read_ids_from_table(self.catalog.get_table(identifier))
+
+    def _read_ids_from_table(self, table):
         read_builder = table.new_read_builder()
         rows = read_builder.new_read().to_arrow(read_builder.new_scan().plan().splits())
         return rows.column("id").to_pylist()
+
