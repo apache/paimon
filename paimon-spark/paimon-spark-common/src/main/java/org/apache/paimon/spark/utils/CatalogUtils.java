@@ -288,7 +288,9 @@ public class CatalogUtils {
     /**
      * Converts a SQL default value to Paimon's default value literal. Paimon reads only an unquoted
      * lowercase {@code null} inside an array, map or row literal as a null element, key, value or
-     * field, so the case-insensitive SQL keyword is lowercased there. Elsewhere the text is kept.
+     * field, so the case-insensitive SQL keyword is lowercased there. Paimon quotes strings there
+     * only with double quotes, so single-quoted SQL strings are double-quoted. Elsewhere the text
+     * is kept.
      */
     @Nullable
     public static String toPaimonDefaultValue(@Nullable String sql) {
@@ -301,15 +303,21 @@ public class CatalogUtils {
         for (int i = 0; i < sql.length(); i++) {
             char c = sql.charAt(i);
             if (quote != 0) {
-                result.append(c);
+                // a single-quoted string inside a literal becomes a double-quoted one
+                boolean doubleQuote = quote == '\'' && depth > 0;
                 if (c == '\\' && quote != '`' && i + 1 < sql.length()) {
-                    result.append(sql.charAt(++i));
+                    result.append(c).append(sql.charAt(++i));
                 } else if (c == quote) {
                     quote = 0;
+                    result.append(doubleQuote ? '"' : c);
+                } else if (doubleQuote && c == '"') {
+                    result.append("\\\"");
+                } else {
+                    result.append(c);
                 }
             } else if (c == '\'' || c == '"' || c == '`') {
                 quote = c;
-                result.append(c);
+                result.append(c == '\'' && depth > 0 ? '"' : c);
             } else if (Character.isLetterOrDigit(c) || c == '_') {
                 int end = i + 1;
                 while (end < sql.length()

@@ -57,6 +57,16 @@ class DefaultValueTest extends PaimonSparkTestBase {
     }
   }
 
+  test("Default Value: single-quoted strings in an array and a struct") {
+    withTable("t") {
+      sql(
+        "CREATE TABLE t (id INT, a ARRAY<STRING> DEFAULT ARRAY('NULL', NULL), " +
+          "r STRUCT<s: STRING> DEFAULT STRUCT('say \"hi\"'))")
+      sql("INSERT INTO t (id) VALUES (1)")
+      checkAnswer(sql("SELECT a, r FROM t"), Seq(Row(Seq("NULL", null), Row("say \"hi\""))))
+    }
+  }
+
   test("Default Value: NULL array and struct") {
     withTable("t") {
       sql("CREATE TABLE t (id INT, a ARRAY<INT> DEFAULT NULL, r STRUCT<b: INT> DEFAULT NULL)")
