@@ -21,42 +21,31 @@ package org.apache.paimon.spark.sql
 import org.apache.paimon.spark.PaimonSparkTestWithRestCatalogBase
 
 import org.apache.spark.sql.Row
-import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
-
-import scala.collection.JavaConverters._
 
 /** Merging scalar subqueries over tables with query auth, which needs a REST catalog. */
 abstract class MergeScalarSubqueriesQueryAuthTestBase extends PaimonSparkTestWithRestCatalogBase {
 
-  /** Scans in the executed plan; a reused subquery is a leaf and is not counted. */
-  private def scanCount(sqlText: String): Int = {
-    var n = -1
+  /** The columns of each scan in the executed plan; a reused subquery is a leaf and not listed. */
+  private def scanColumns(sqlText: String): Seq[Seq[String]] = {
+    var columns: Seq[Seq[String]] = Seq.empty
     withSparkSQLConf("spark.sql.adaptive.enabled" -> "false") {
-      n = sql(sqlText).queryExecution.executedPlan.collectWithSubqueries {
-        case s: BatchScanExec => s
-      }.size
+      columns = sql(sqlText).queryExecution.executedPlan
+        .collectWithSubqueries { case s: BatchScanExec => s.scan.readSchema().fieldNames.toSeq }
+        .map(_.sorted)
+        .sortBy(_.mkString(","))
     }
-    n
+    columns
   }
 
   private val query = "SELECT (SELECT sum(a) FROM T), (SELECT sum(b) FROM T)"
-
-  /** Whether the table lets Spark merge its scans that read different columns (`SCAN_MERGING`). */
-  private def mergedBySpark(tableName: String): Boolean =
-    spark.sessionState.catalogManager.currentCatalog
-      .asInstanceOf[TableCatalog]
-      .loadTable(Identifier.of(Array(dbName0), tableName))
-      .capabilities()
-      .asScala
-      .exists(_.name == "SCAN_MERGING")
 
   test("merge subqueries that read different columns of a table without query auth") {
     withTable("T") {
       sql("CREATE TABLE T (a INT, b INT)")
       sql("INSERT INTO T VALUES (1, 10), (2, 20)")
       checkAnswer(sql(query), Row(3L, 30L))
-      assert(scanCount(query) == 1)
+      assert(scanColumns(query) == Seq(Seq("a", "b")))
     }
   }
 
@@ -65,7 +54,7 @@ abstract class MergeScalarSubqueriesQueryAuthTestBase extends PaimonSparkTestWit
       sql("CREATE TABLE T (a INT, b INT) TBLPROPERTIES ('query-auth.enabled' = 'true')")
       sql("INSERT INTO T VALUES (1, 10), (2, 20)")
       checkAnswer(sql(query), Row(3L, 30L))
-      assert(scanCount(query) == 2)
+      assert(scanColumns(query) == Seq(Seq("a"), Seq("b")))
     }
   }
 
@@ -75,7 +64,7 @@ abstract class MergeScalarSubqueriesQueryAuthTestBase extends PaimonSparkTestWit
       sql("INSERT INTO T VALUES (1, 10), (2, 20)")
       val sameColumns = "SELECT (SELECT sum(a) FROM T), (SELECT avg(a) FROM T)"
       checkAnswer(sql(sameColumns), Row(3L, 1.5))
-      assert(scanCount(sameColumns) == 1)
+      assert(scanColumns(sameColumns) == Seq(Seq("a")))
     }
   }
 
@@ -85,7 +74,7 @@ abstract class MergeScalarSubqueriesQueryAuthTestBase extends PaimonSparkTestWit
       sql("INSERT INTO T VALUES (1, 10), (2, 20)")
       withSparkSQLConf("spark.paimon.query-auth.enabled" -> "true") {
         checkAnswer(sql(query), Row(3L, 30L))
-        assert(scanCount(query) == 2)
+        assert(scanColumns(query) == Seq(Seq("a"), Seq("b")))
       }
     }
   }
@@ -94,14 +83,11 @@ abstract class MergeScalarSubqueriesQueryAuthTestBase extends PaimonSparkTestWit
     withTable("T") {
       sql("CREATE TABLE T (a INT, b INT)")
       sql("INSERT INTO T VALUES (1, 10), (2, 20)")
-      // When the table declares SCAN_MERGING, Spark decides by its capabilities, which do not see
-      // read options.
-      assume(!mergedBySpark("T"))
       withTempView("v") {
         spark.read.option("query-auth.enabled", "true").table("T").createOrReplaceTempView("v")
         val viewQuery = "SELECT (SELECT sum(a) FROM v), (SELECT sum(b) FROM v)"
         checkAnswer(sql(viewQuery), Row(3L, 30L))
-        assert(scanCount(viewQuery) == 2)
+        assert(scanColumns(viewQuery) == Seq(Seq("a"), Seq("b")))
       }
     }
   }
