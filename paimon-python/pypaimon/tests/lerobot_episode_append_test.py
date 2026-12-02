@@ -233,7 +233,7 @@ def test_append_episode_rejects_invalid_target_without_writing(tmp_path, change)
         else:
             info["features"]["action"]["names"] = ["other", "labels"]
         path.write_text(json.dumps(info))
-    with pytest.raises(ValueError):
+    with pytest.raises(TypeError if change == "name" else ValueError):
         conn.append_to_lerobot("robot", sources[1], **options)
     for name, rows in before.items():
         assert _rows(conn, name).to_pylist() == rows
@@ -244,7 +244,7 @@ def test_repeated_episode_append_then_new_dataset_append(tmp_path):
     target = _rows(conn, "datasets")["id"][0].as_py()
     for _ in range(2):
         conn.append_to_lerobot("robot", sources[1], dataset_id=target)
-    conn.append_to_lerobot("robot", sources[0])
+    conn.load_from_lerobot("robot", sources[0], append=True)
     datasets = _rows(conn, "datasets").to_pylist()
     assert len(datasets) == 3
     assert json.loads(datasets[0]["info"])["total_frames"] == 19
@@ -331,3 +331,43 @@ def test_episode_append_keeps_quantiles_when_task_ids_are_reordered(tmp_path):
         stats = GenericVariant.from_arrow_struct(row["stats"]).to_python()["task_index"]
         for key in ("q01", "q10", "q50", "q90", "q99"):
             np.testing.assert_allclose(stats[key], [np.quantile(values, int(key[1:]) / 100)])
+
+
+@pytest.mark.parametrize("via_function", [False, True])
+def test_load_creates_datasets_and_append_requires_existing_dataset(tmp_path, via_function):
+    from functools import partial
+    from pypaimon.multimodal.lerobot import append_to_lerobot, load_from_lerobot
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    load = partial(load_from_lerobot, conn) if via_function else conn.load_from_lerobot
+    append = partial(append_to_lerobot, conn) if via_function else conn.append_to_lerobot
+    incoming = source(tmp_path / "input")
+    load("robot", incoming)
+    first_id = _rows(conn, "datasets")["id"][0].as_py()
+    load("robot", incoming, append=True, dataset_name="second")
+    ids = _rows(conn, "datasets")["id"].to_pylist()
+    assert len(ids) == 2 and len(set(ids)) == 2
+    assert ids[0] == first_id
+    append("robot", incoming, dataset_id=first_id)
+    assert _rows(conn, "datasets")["id"].to_pylist() == ids
+    assert json.loads(_rows(conn, "datasets")["info"][0].as_py())["total_frames"] == 10
+    before = _rows(conn, "frames").to_pylist()
+    with pytest.raises(TypeError, match="dataset_id"):
+        append("robot", incoming)
+    with pytest.raises(TypeError, match="dataset_id"):
+        load("robot", incoming, append=True, dataset_id=first_id)
+    assert _rows(conn, "frames").to_pylist() == before
+
+
+@pytest.mark.parametrize("via_function", [False, True])
+@pytest.mark.parametrize("dataset_id", [None, "", 7])
+def test_append_rejects_invalid_identity_before_creating_tables(tmp_path, via_function, dataset_id):
+    from pypaimon.multimodal.lerobot import append_to_lerobot
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    with pytest.raises(ValueError, match="dataset_id"):
+        if via_function:
+            append_to_lerobot(conn, "robot", "unused", dataset_id=dataset_id)
+        else:
+            conn.append_to_lerobot("robot", "unused", dataset_id=dataset_id)
+    assert conn.catalog.list_databases() == []

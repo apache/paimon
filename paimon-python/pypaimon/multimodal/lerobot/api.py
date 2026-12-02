@@ -53,24 +53,34 @@ def load_from_lerobot(
         extra_dataset_fields: Optional[Mapping[str, str]] = None,
         schema_evolution: bool = True,
         append: bool = False,
-        dataset_id=None,
         max_parallelism: Optional[int] = None,
 ) -> None:
-    """Import one or more LeRobot v3 sources into a new Paimon table group.
+    """Import LeRobot v3 sources, creating one Dataset per source.
 
-    ``table_name`` is the group prefix; frames are stored in ``<table_name>_frames``.
-    Schema evolution adds new columns by default; missing values become null.
-    Common fields must keep their types and feature definitions. Differing
-    source FPS is handled automatically. ``dataset_name`` is a label or an ordered
-    list of labels. ``extra_dataset_fields`` maps columns to relative UTF-8
-    text file paths or globs in each source. Globs produce maps keyed by paths
-    relative to their static directory prefix, without the final suffix.
-    ``_datasets`` retains source metadata. ``tag_name`` pins component snapshots.
-    FileIO credentials come from ``source_options``. Use ``append=True`` to
-    append to an existing group. ``options`` applies when creating a group.
-    An integer parallelism above one or ``parallelism="auto"`` uses Ray.
-    In auto mode, ``max_parallelism`` limits how many Ray tasks are outstanding.
+    ``table_name`` is the group prefix. Use ``append=True`` for an existing group.
+    ``parallelism="auto"`` sizes Ray tasks; ``max_parallelism`` bounds concurrency.
     """
+    return _load_from_lerobot(
+        connection, table_name, source, batch_size, options, source_options,
+        tag_name, parallelism, dataset_name, extra_dataset_fields, schema_evolution, append,
+        max_parallelism=max_parallelism)
+
+
+def append_to_lerobot(connection, table_name, source, *, dataset_id, batch_size=1024,
+                      source_options=None, tag_name=None, parallelism=1,
+                      extra_dataset_fields=None, schema_evolution=True, max_parallelism=None):
+    """Append v3 Episodes to an existing Dataset UUID."""
+    if not isinstance(dataset_id, str) or not dataset_id.strip():
+        raise ValueError("dataset_id must be an existing Dataset UUID.")
+    return _load_from_lerobot(
+        connection, table_name, source, batch_size, None, source_options,
+        tag_name, parallelism, None, extra_dataset_fields, schema_evolution, True,
+        dataset_id=dataset_id, max_parallelism=max_parallelism)
+
+
+def _load_from_lerobot(connection, table_name, source, batch_size, options, source_options,
+                       tag_name, parallelism, dataset_name, extra_dataset_fields,
+                       schema_evolution, append, dataset_id=None, max_parallelism=None):
     if sys.version_info < (3, 10):
         raise RuntimeError(
             "load_from_lerobot requires Python 3.10 or newer; install and "
@@ -89,11 +99,8 @@ def load_from_lerobot(
             raise ValueError('max_parallelism requires parallelism="auto".')
     if not isinstance(schema_evolution, bool):
         raise ValueError("schema_evolution must be a boolean.")
-    if dataset_id is not None:
-        if not append or not isinstance(dataset_id, str) or not dataset_id.strip():
-            raise ValueError("dataset_id requires append=True and an existing Dataset UUID.")
-        if dataset_name is not None:
-            raise ValueError("Appending Episodes keeps the existing dataset_name.")
+    if not isinstance(append, bool):
+        raise ValueError("append must be a boolean.")
     if dataset_name is not None:
         if isinstance(dataset_name, str):
             dataset_name = [dataset_name]

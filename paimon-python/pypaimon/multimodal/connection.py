@@ -145,15 +145,9 @@ class MultimodalConnection:
             dataset_name=None,
             extra_dataset_fields=None,
             schema_evolution=True,
+            append=False,
             max_parallelism=None) -> None:
-        """Import LeRobot v3 sources using table_name as the group prefix.
-
-        Creates <table_name>_frames, <table_name>_episodes, and
-        <table_name>_datasets. Use append_to_lerobot for an existing group.
-
-        parallelism="auto" sizes Ray tasks from the source data.
-        max_parallelism limits the number of outstanding tasks in auto mode.
-        """
+        """Import new Datasets; append=True adds them to an existing table group."""
         from pypaimon.multimodal.lerobot import load_from_lerobot
         load_from_lerobot(
             self,
@@ -167,6 +161,7 @@ class MultimodalConnection:
             dataset_name=dataset_name,
             extra_dataset_fields=extra_dataset_fields,
             schema_evolution=schema_evolution,
+            append=append,
             max_parallelism=max_parallelism,
         )
 
@@ -175,29 +170,24 @@ class MultimodalConnection:
             table_name: str,
             source,
             *,
+            dataset_id,
             batch_size: int = 1024,
             source_options=None,
             tag_name=None,
             parallelism=1,
-            dataset_id=None,
-            dataset_name=None,
             extra_dataset_fields=None,
-            schema_evolution=True) -> None:
-        """Append LeRobot v3 datasets to a source-local three-table group.
-
-        Pass multiple sources in one call for Ray-parallel preparation. Only
-        one append call may commit to a given group at a time; its three tables
-        do not share a transaction. Pass dataset_id to extend an existing Dataset.
-        """
-        from pypaimon.multimodal.lerobot import load_from_lerobot
-        load_from_lerobot(
+            schema_evolution=True,
+            max_parallelism=None) -> None:
+        """Append Episodes to an existing Dataset, keeping its UUID and name."""
+        from pypaimon.multimodal.lerobot import append_to_lerobot
+        append_to_lerobot(
             self, table_name, source, batch_size=batch_size,
             source_options=source_options, tag_name=tag_name,
-            parallelism=parallelism, dataset_name=dataset_name,
+            parallelism=parallelism,
             dataset_id=dataset_id,
             extra_dataset_fields=extra_dataset_fields,
             schema_evolution=schema_evolution,
-            append=True,
+            max_parallelism=max_parallelism,
         )
 
     def recover_lerobot_append(self, table_name: str):

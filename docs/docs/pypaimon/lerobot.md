@@ -299,11 +299,11 @@ removing suffixes, and names that overwrite standard `_datasets` columns are
 rejected before creating target tables. Training readers project only required
 source metadata and skip extra text columns.
 
-Append another Dataset to an existing source-local group with `append_to_lerobot`.
+Use `load_from_lerobot` to import new Datasets; set `append=True` for an existing group:
 
 ```python
 conn.load_from_lerobot("robot_merged", ["/data/source_a", "/data/source_b"])
-conn.append_to_lerobot("robot_merged", "/data/source_c", tag_name="after-append")
+conn.load_from_lerobot("robot_merged", "/data/source_c", append=True, tag_name="after-load")
 ```
 
 To add Episodes to an existing Dataset, pass its `_datasets.id`:
@@ -314,28 +314,25 @@ conn.append_to_lerobot("robot_merged", "/data/new_episodes", dataset_id=dataset_
 
 The UUID and name stay unchanged. Frame/Episode indices continue within that
 Dataset; task labels and statistics are updated. FPS, robot type, and feature
-contracts must match. Without `dataset_id`, each source creates a new Dataset.
+contracts must match. `append_to_lerobot` requires `dataset_id`.
 Use full train splits. Repeating a successful call appends the Episodes again.
 
-One driver submits and commits the entire append; Ray workers can prepare its
-sources concurrently. Do not run separate `append_to_lerobot` calls against the
-same table group at the same time. The three component tables do not share a
-transaction, so interleaved appends can leave the group inconsistent. Queue
-additional appends through the same driver. To append multiple sources with
-Ray-parallel preparation:
+Serialize `load_from_lerobot(..., append=True)` and `append_to_lerobot` calls per
+table group. Ray workers prepare files; one driver commits the three tables,
+which do not share a transaction. To load multiple new Datasets with Ray:
 
 ```python
 import ray
 
 ray.init(address="auto")
-conn.append_to_lerobot("robot_merged", ["/data/source_d", "/data/source_e"],
-                       parallelism=2)
+conn.load_from_lerobot("robot_merged", ["/data/source_d", "/data/source_e"],
+                       append=True, parallelism=2)
 ```
 
 If source C adds `humidity`, the append adds that column to `_frames`, keeps A
 and B, and reads their humidity values as null. New `extra_dataset_fields` columns
 are added to `_datasets` in the same way; omitted extra fields receive nulls.
-Pass `schema_evolution=False` to `append_to_lerobot` to reject new columns.
+Pass `schema_evolution=False` to `load_from_lerobot` to reject new columns.
 
 If the sole writer stops between component commits, call
 `conn.recover_lerobot_append("robot_merged")` before retrying. This rolls
