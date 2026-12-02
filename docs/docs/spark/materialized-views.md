@@ -39,7 +39,8 @@ An [ordinary append table](../append-table/) can also source a projection with a
 filter or a query with multiple joins. The join inputs can be ordinary append or Data Evolution
 tables. Combine these inputs and joins with `UNION ALL` or apply `DISTINCT`, scalar aggregation,
 or `GROUP BY` to the result.
-Use the current branch head of each source table or materialized view. Unqualified source names
+Use the current branch head of each source table or materialized view, or select a source tag
+with `VERSION AS OF 'tag_name'`. Unqualified source names
 resolve in the view's database. Qualify a source name when it is in another database or catalog.
 
 ## Create a materialized view
@@ -99,6 +100,20 @@ WHERE enabled;
 
 SELECT * FROM paimon.default.pose_mv ORDER BY id;
 ```
+
+## Read a source tag
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.frozen_pose AS
+SELECT id, try_variant_get(payload, '$.pose', 'array<float>') AS pose
+FROM paimon.default.events VERSION AS OF 'published_training';
+```
+
+Each refresh pins the tag's snapshot and schema. Moving the tag rebuilds the result;
+otherwise, branch updates do not affect it. Snapshots retained only by a tag are supported.
+Keep the tag and its files available during refresh; a missing tag leaves the result unchanged.
+Use the same selector for repeated references to one source. Snapshot IDs and timestamps
+are not supported.
 
 ## Refresh a materialized view
 

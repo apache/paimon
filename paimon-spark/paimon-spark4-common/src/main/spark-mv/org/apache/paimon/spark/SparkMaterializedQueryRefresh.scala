@@ -308,8 +308,14 @@ private[spark] object SparkMaterializedQueryRefresh extends PredicateHelper {
         val table = tables(relation)
         val index =
           sourceTables.indexWhere(DataEvolutionMaterializedQueryRefresh.sameSource(_, table))
-        if (index >= 0) relation -> index
-        else {
+        if (index >= 0) {
+          require(
+            Option(sourceTables(index).coreOptions().scanTagName()) ==
+              Option(table.coreOptions().scanTagName()),
+            "Repeated materialized view inputs must use the same tag or all read the branch head."
+          )
+          relation -> index
+        } else {
           sourceTables += table
           relation -> (sourceTables.size - 1)
         }
