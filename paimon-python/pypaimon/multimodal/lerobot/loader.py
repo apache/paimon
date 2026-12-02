@@ -494,35 +494,22 @@ def _video_frame_descriptors(
         source = (uri, length, _video_sample_timestamps(dataset, uri))
         cache[source_key] = source
     uri, length, sample_timestamps = source
+    ordinals = [
+        _video_frame_ordinal(sample_timestamps, timestamp, from_timestamp, timestamp_type, name)
+        for unused_frame_index, timestamp in video_rows
+    ]
     from pypaimon.multimodal.video_remux import _EpisodeVideoSources
     if isinstance(cache, _EpisodeVideoSources) and cache.remuxes(source_key):
         dataset_fps = float(info["fps"])
         last_timestamp = from_timestamp + (episode_length - 1) / dataset_fps
-        ordinals = [
-            _video_frame_ordinal(sample_timestamps, timestamp, from_timestamp,
-                                 timestamp_type, name)
-            for unused_frame_index, timestamp in video_rows
-        ]
-        return cache.descriptors(
+        descriptors = cache.descriptors(
             uri, from_timestamp, to_timestamp,
             [sample_timestamps[ordinal] for ordinal in ordinals], source_length=length,
             required_timestamps=_video_timestamps_for_remux(sample_timestamps, from_timestamp, last_timestamp),
             task_key=source_key, task_timestamps=partial(_task_remux_timestamps, sample_timestamps, dataset_fps))
-    return [
-        VideoFrameDescriptor(
-            uri,
-            0,
-            length,
-            _video_frame_ordinal(
-                sample_timestamps,
-                timestamp,
-                from_timestamp,
-                timestamp_type,
-                name,
-            ),
-        ).serialize()
-        for unused_frame_index, timestamp in video_rows
-    ]
+        if descriptors is not None:
+            return descriptors
+    return [VideoFrameDescriptor(uri, 0, length, ordinal).serialize() for ordinal in ordinals]
 
 
 def _video_timestamps_for_remux(samples, start, last, extra_slack=0):

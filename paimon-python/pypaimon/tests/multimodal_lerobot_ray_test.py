@@ -23,6 +23,7 @@ import time
 import unittest
 from collections import Counter
 from contextlib import contextmanager
+from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -260,7 +261,7 @@ class LeRobotRayImportTest(unittest.TestCase):
     def tearDown(self):
         self.directory.cleanup()
 
-    def _source(self, video=False, data_files=1, path_backed=False):
+    def _source(self, video=False, data_files=1, path_backed=False, video_start_tick=0):
         root = self.source
         (root / "meta/episodes/chunk-000").mkdir(parents=True, exist_ok=True)
         (root / "data/chunk-000").mkdir(parents=True, exist_ok=True)
@@ -308,13 +309,18 @@ class LeRobotRayImportTest(unittest.TestCase):
             for v in range(2):
                 path = root / ("videos/camera/chunk-000/file-%03d.mp4" % v)
                 path.parent.mkdir(parents=True, exist_ok=True)
-                with av.open(str(path), "w") as container:
+                time_base = Fraction(1, 20000)
+                with av.open(str(path), "w", options={
+                        "video_track_timescale": "20000", "movie_timescale": "20000"}) as container:
                     stream = container.add_stream("mpeg4", rate=10)
                     stream.width = stream.height = 16
                     stream.pix_fmt = "yuv420p"
+                    stream.codec_context.time_base = time_base
                     for i in range(4):
                         frame = av.VideoFrame.from_ndarray(
                             np.full((16, 16, 3), (v * 4 + i) * 20, dtype=np.uint8), format="rgb24")
+                        frame.pts = video_start_tick + 2000 * i
+                        frame.time_base = time_base
                         for packet in stream.encode(frame):
                             container.mux(packet)
                     for packet in stream.encode():
@@ -388,10 +394,10 @@ class LeRobotRayImportTest(unittest.TestCase):
                             2 if data_files == 1 else 1,
                             reads["data/chunk-000/file-%03d.parquet" % file_index])
 
-    def _staggered_video_source(self):
+    def _staggered_video_source(self, video_start_tick=0):
         import av
 
-        self._source(video=True)
+        self._source(video=True, video_start_tick=video_start_tick)
         info_path = self.source / "meta/info.json"
         info = json.loads(info_path.read_text())
         episode_path = self.source / "meta/episodes/chunk-000/file-000.parquet"
@@ -530,6 +536,26 @@ class LeRobotRayImportTest(unittest.TestCase):
                 self.assertEqual(clip_count, sum(uri.startswith(clip_prefix) for uri in copies))
                 self.assertEqual(whole_count, len({uri for uri in copies if uri.startswith("file:")}))
                 self._check_staggered_video_frames(name)
+
+    @unittest.skipUnless(importlib.util.find_spec("av"), "PyAV is required")
+    def test_parallel_remux_when_first_video_pts_follows_episode_start(self):
+        self._staggered_video_source(video_start_tick=1)
+        trace_path = self.root / "shifted.jsonl"
+
+        def counted_prepare(*args):
+            return _counted_video_prepare_group(str(trace_path), *args)
+
+        with patch("pypaimon.multimodal.lerobot.ray_loader._prepare_merged_source",
+                   counted_prepare):
+            self.conn.load_from_lerobot(
+                "shifted", self.source.as_uri(), batch_size=1, parallelism=3)
+        events = [json.loads(line) for line in trace_path.read_text().splitlines()]
+        self.assertEqual([[0], [1, 2], [3]], sorted(
+            event["episodes"] for event in events if "episodes" in event))
+        copies = [event["video"] for event in events if "video" in event]
+        self.assertEqual(7, sum(uri.startswith("paimon-remux:task-") for uri in copies))
+        self.assertEqual(3, sum(uri.startswith("file:") for uri in copies))
+        self._check_staggered_video_frames("shifted")
 
     def _import_serial(self):
         # FileIO sources use the native Parquet reader, not the LeRobot class.

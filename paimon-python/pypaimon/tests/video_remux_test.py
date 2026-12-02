@@ -16,6 +16,9 @@
 
 import io
 from fractions import Fraction
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -135,6 +138,53 @@ def test_remux_rejects_empty_interval(video):
 def test_remux_accepts_episode_boundary_roundoff(video):
     payload, mapping = remux_video_interval(str(video), 0.70000000000002, 2.30000000000002)
     assert set(Fraction(i, 10) for i in range(7, 23)).issubset(t for t, unused in mapping)
+
+
+@pytest.mark.parametrize("failure", ["keyframe", "missing_sample", "decode"])
+def test_task_remux_copies_original_when_clip_is_unsafe(video, monkeypatch, failure):
+    import pyarrow as pa
+    from pypaimon.common.uri_reader import UriReaderFactory
+    from pypaimon.multimodal import video_remux
+    from pypaimon.multimodal.lerobot.loader import _video_frame_descriptors
+    from pypaimon.table.row.blob import VideoFrameDescriptor
+
+    def unsafe_remux(source, start, end, output, *args, **kwargs):
+        output.write(b"partial")
+        if failure == "missing_sample":
+            return [(Fraction(0), 0)]
+        if failure == "decode":
+            raise av.EOFError(0, "Unexpected end of clip")
+        raise ValueError("Cannot find a preceding keyframe.")
+
+    remux = Mock(side_effect=unsafe_remux)
+    monkeypatch.setattr(video_remux, "_remux_to", remux)
+    key = ("camera", 0, 0)
+    uri = video.as_uri()
+    dataset = SimpleNamespace(
+        video_source=lambda name, episode: (uri, video.stat().st_size),
+        video_sample_timestamps=lambda unused: [i / 10 for i in range(4)],
+    )
+    episode = {
+        "dataset_from_index": 0, "dataset_to_index": 4,
+        "videos/camera/chunk_index": 0, "videos/camera/file_index": 0,
+        "videos/camera/from_timestamp": 0.0, "videos/camera/to_timestamp": 0.4,
+    }
+    factory = UriReaderFactory({})
+    cache = video_remux._EpisodeVideoSources(factory, {key}, {key: (0.0, 0.4, 0)})
+    try:
+        for frame in range(4):
+            descriptors = _video_frame_descriptors(
+                dataset, {"fps": 10}, episode, [(frame, frame / 10)], "camera", {},
+                frame, frame + 1, cache, pa.float32())
+            descriptor = VideoFrameDescriptor.deserialize(descriptors[0])
+            assert descriptor.uri == uri
+            assert descriptor.length == video.stat().st_size
+            assert descriptor.frame_index == frame
+        assert remux.call_count == 1
+        assert not list(Path(cache._temporary.name).iterdir())
+    finally:
+        cache.close()
+        factory.close()
 
 
 @pytest.mark.parametrize("version", ["12.0.0", "13.1.0", "14.1.0"])

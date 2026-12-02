@@ -17,6 +17,7 @@
 """Copy video packets into MP4 clips without re-encoding."""
 
 import io
+import logging
 from bisect import bisect_left
 from fractions import Fraction
 from itertools import chain
@@ -30,6 +31,7 @@ from pypaimon.filesystem.caching_file_io import CachingInputStream, LocalMemoryC
 
 _REMUX_INPUT_BUFFER_BYTES = 1024 * 1024
 _REMUX_SOURCE_CACHE_BYTES = 64 * 1024 * 1024
+_LOGGER = logging.getLogger(__name__)
 
 
 class _BoundedBuffer(io.BytesIO):
@@ -74,7 +76,8 @@ def remux_video_interval(source, start, end, max_bytes=64 * 1024 * 1024, *,
     return output.getvalue(), mapping
 
 
-def _remux_to(source, start, end, output, required_timestamps, av, *, max_packets=None):
+def _remux_to(source, start, end, output, required_timestamps, av, *,
+              max_packets=None, start_at_sample=False):
     selected = []
     seen_pts = set()
     required = set(required_timestamps)
@@ -86,6 +89,10 @@ def _remux_to(source, start, end, output, required_timestamps, av, *, max_packet
         stream = container.streams.video[0]
         if stream.time_base is None:
             raise ValueError("Video has no time base.")
+        if start_at_sample:
+            # The matched PTS came from a float index. Recover the exact tick
+            # so rounding cannot put the seek just before its own keyframe.
+            start = round(start / stream.time_base) * stream.time_base
         seek_time = start
         backoff = Fraction(1)
         while True:
@@ -175,6 +182,7 @@ class _EpisodeVideoSources(dict):
         self._task_intervals = task_intervals or {}
         self._temporary = None
         self._task_clips = {}
+        self._whole_copies = set()
         self._staged_files = {}
         self._source_cache = LocalMemoryCacheManager(_REMUX_SOURCE_CACHE_BYTES, _REMUX_INPUT_BUFFER_BYTES)
         self.payloads = {}
@@ -202,7 +210,8 @@ class _EpisodeVideoSources(dict):
             self._temporary.cleanup()
 
     def remuxes(self, source_key):
-        return self._remux_file_keys is None or source_key in self._remux_file_keys
+        return self._remux_file_keys is None or (
+            source_key in self._remux_file_keys and source_key not in self._whole_copies)
 
     def _open_source(self, uri, source_length):
         reader = self.delegate.create(uri)
@@ -219,28 +228,45 @@ class _EpisodeVideoSources(dict):
                 [ordinal for unused, ordinal in mapping])
 
     def _stage_task_clip(self, source_key, uri, source_length, required_timestamps):
+        start, end, _ = self._task_intervals[source_key]
+        samples = required_timestamps(start, end)
+        if not samples:
+            return None
         if self._temporary is None:
             self._temporary = TemporaryDirectory(prefix="paimon-lerobot-")
         name = "paimon-remux:task-%d" % self.sequence
         self.sequence += 1
         path = Path(self._temporary.name) / ("%d.mp4" % self.sequence)
-        start, end, _ = self._task_intervals[source_key]
+        av = _require_remux_av()
         with path.open("w+b") as output, self._open_source(uri, source_length) as source:
-            mapping = _remux_to(source, Fraction(str(start)), Fraction(str(end)), output,
-                                required_timestamps(start, end), _require_remux_av())
+            try:
+                mapping = _remux_to(source, Fraction(samples[0]), Fraction(str(end)), output,
+                                    samples, av, start_at_sample=True)
+            except (ValueError, av.FFmpegError) as error:
+                if isinstance(error, (OSError, MemoryError)):
+                    raise
+                _LOGGER.debug("Cannot remux shared video %s: %s", source_key, error)
+                mapping = []
         clip = self._clip(name, path.stat().st_size, mapping)
+        if not set(samples).issubset(clip[2]):
+            path.unlink()
+            return None
         self._staged_files[name] = path
         self._task_clips[source_key] = clip
         return clip
 
     def descriptors(self, uri, start, end, timestamps, *, source_length=None,
                     required_timestamps=(), task_key=None, task_timestamps=None):
+        """Return clip descriptors, or None when a task should copy the source."""
         from pypaimon.table.row.blob import VideoFrameDescriptor
 
         if self._remux_file_keys is not None:
             clip = self._task_clips.get(task_key)
             if clip is None:
                 clip = self._stage_task_clip(task_key, uri, source_length, task_timestamps)
+                if clip is None:
+                    self._whole_copies.add(task_key)
+                    return None
         else:
             key = (uri, start, end)
             clip = self.clips.get(key)

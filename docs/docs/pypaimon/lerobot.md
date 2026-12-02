@@ -413,13 +413,15 @@ The `write.lerobot.remux-episodes` option controls video writes:
 - `false` (default) copies MP4s owned by one task whole. For an MP4 shared
   across Ray tasks, each task remuxes the range from its first requested video
   timestamp to its last into one temporary MP4. The task's Episodes share that
-  clip through their frame indexes. Ray removes the temporary file after use.
+  clip through their frame indexes. If the clip cannot safely preserve the
+  requested frames, the task copies the source MP4 whole. Ray removes temporary
+  clips after use.
 - `true` remuxes each Episode into its own MP4, with a 64 MiB and 65,536 packet
   limit per clip.
 
 Remux requires PyAV 14.2+ and copies encoded packets. It retains decoding
 dependencies and stops at the first following keyframe when all requested
-frames are available. Unsupported timestamps fail the import. Remux uses
+frames are available. Frame timestamps must match the source video. Remux uses
 a 1 MiB input buffer and retains up to 64 MiB of remote source blocks per writer
 for reuse across adjacent Episodes.
 
