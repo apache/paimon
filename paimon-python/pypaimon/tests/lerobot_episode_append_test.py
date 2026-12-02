@@ -306,10 +306,76 @@ def test_episode_append_preserves_unlabelled_subtasks(tmp_path, global_stats):
             (Path(uri[7:]) / "meta/stats.json").unlink()
     conn.load_from_lerobot("robot", sources[0])
     target = _rows(conn, "datasets")["id"][0].as_py()
-    conn.append_to_lerobot("robot", sources[1], dataset_id=target)
+    batches = episode_append._batches
+    frame_id = conn.get_table("robot_frames").raw_table.identifier
+
+    def reject_subtask_scan(table, dataset_id, columns):
+        if table.identifier == frame_id:
+            assert "subtask_index" not in columns
+        return batches(table, dataset_id, columns)
+
+    with patch.object(episode_append, "_batches", reject_subtask_scan):
+        conn.append_to_lerobot("robot", sources[1], dataset_id=target)
     assert _rows(conn, "frames")["subtask_index"].null_count == 10
     stats = _rows(conn, "datasets")["stats"][0].as_py()
     assert stats is None if not global_stats else "subtask_index" not in json.loads(stats)
+
+
+@pytest.mark.parametrize("missing_summary", [False, True])
+def test_episode_append_skips_empty_vocabularies_in_heterogeneous_group(tmp_path, missing_summary):
+    from pypaimon.multimodal.lerobot.aggregate import _READ_CONTROL_STATS_COLUMN
+    from pypaimon.multimodal.table import _target_schema
+
+    sources = [source(tmp_path / name) for name in ("labelled", "unlabelled")]
+    root = Path(sources[1][7:])
+    (root / "meta/subtasks.parquet").unlink()
+    path = root / "meta/info.json"
+    info = json.loads(path.read_text())
+    del info["features"]["subtask_index"]
+    path.write_text(json.dumps(info))
+    path = root / "meta/stats.json"
+    stats = json.loads(path.read_text())
+    del stats["subtask_index"]
+    path.write_text(json.dumps(stats))
+    path = root / "data/chunk-000/file-000.parquet"
+    pq.write_table(pq.read_table(path).drop(["subtask_index"]), path)
+    path = root / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(path)
+    pq.write_table(episodes.drop([name for name in episodes.column_names
+                                 if name.startswith("stats/subtask_index/")]), path)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", sources)
+    rows = _rows(conn, "datasets").to_pylist()
+    assert rows[1]["subtasks"] is None
+    if missing_summary:
+        rows[1][_READ_CONTROL_STATS_COLUMN] = None
+        table = conn.get_table("robot_datasets").raw_table
+        metadata._overwrite_arrow(table, pa.Table.from_pylist(rows, schema=_target_schema(table)))
+    batches = episode_append._batches
+    frame_id = conn.get_table("robot_frames").raw_table.identifier
+    scans = []
+
+    def reject_subtask_scan(table, dataset_id, columns):
+        if table.identifier == frame_id:
+            assert "subtask_index" not in columns
+            scans.append((dataset_id, tuple(columns)))
+        return batches(table, dataset_id, columns)
+
+    for ordinal in range(2):
+        scans.clear()
+        with patch.object(episode_append, "_batches", reject_subtask_scan):
+            conn.append_to_lerobot("robot", sources[0], dataset_id=rows[0]["id"])
+        assert scans == ([(rows[1]["id"], ("index", "episode_index", "task_index"))]
+                         if missing_summary and ordinal == 0 else [])
+        frames = _rows(conn, "frames")
+        assert frames["subtask_index"].null_count == 5
+        labelled = frames.filter(pa.compute.equal(frames["dataset_id"], rows[0]["id"]))
+        assert labelled["subtask_index"].to_pylist() == [0, 1, 0, 1, 0] * (ordinal + 2)
+        datasets = _rows(conn, "datasets").to_pylist()
+        assert "subtask_index" not in json.loads(datasets[1][_READ_CONTROL_STATS_COLUMN])
+        summary = json.loads(datasets[0][_READ_CONTROL_STATS_COLUMN])["subtask_index"]
+        np.testing.assert_allclose(summary["mean"], [0.4])
+        assert summary["count"] == [5 * (ordinal + 2)]
 
 
 def test_episode_append_rebuilds_missing_control_summaries(tmp_path):

@@ -58,13 +58,15 @@ def _remap_controls(table, source, old_range, old_maps, new_range, new_maps, con
     for name in controls:
         if name not in names:
             continue
+        if name == "subtask_index" and original and name not in original:
+            continue
         if name in ("index", "episode_index"):
             position = 3 if name == "index" else 1
             offset = new_range[position] - old_range[position]
             mapping = None
         else:
             before, after = old_maps.get(name), new_maps.get(name)
-            if before is None or after is None:
+            if not before or after is None:
                 continue
             deltas = {right - left for left, right in zip(before, after)}
             offset = next(iter(deltas)) if len(deltas) == 1 else None
