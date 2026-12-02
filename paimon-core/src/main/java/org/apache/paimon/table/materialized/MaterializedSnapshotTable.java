@@ -19,10 +19,10 @@
 package org.apache.paimon.table.materialized;
 
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.globalindex.DataEvolutionBatchScan;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.DelegatedFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
-import org.apache.paimon.table.source.AppendBatchTableScan;
 import org.apache.paimon.table.source.DataTableScan;
 
 import java.util.Map;
@@ -44,16 +44,7 @@ final class MaterializedSnapshotTable extends DelegatedFileStoreTable {
 
     @Override
     public DataTableScan newScan(SnapshotReaderFactory factory) {
-        // Refresh reads all selected rows, without consulting a potentially newer global index.
-        AppendBatchTableScan scan =
-                new AppendBatchTableScan(
-                        schema(),
-                        schemaManager(),
-                        coreOptions(),
-                        factory.create(wrapped),
-                        catalogEnvironment().tableQueryAuth(coreOptions()));
-        scan.withStartingSnapshot(snapshot);
-        return scan;
+        return ((DataEvolutionBatchScan) wrapped.newScan(factory)).withStartingSnapshot(snapshot);
     }
 
     @Override

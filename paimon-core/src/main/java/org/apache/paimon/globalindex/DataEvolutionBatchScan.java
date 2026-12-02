@@ -294,6 +294,11 @@ public class DataEvolutionBatchScan implements DataTableScan {
     public DataEvolutionBatchScan withGlobalIndexResult(
             GlobalIndexResult globalIndexResult, Snapshot snapshot) {
         withGlobalIndexResult(globalIndexResult);
+        return withStartingSnapshot(snapshot);
+    }
+
+    /** Uses an already resolved snapshot for both index selection and split planning. */
+    public DataEvolutionBatchScan withStartingSnapshot(Snapshot snapshot) {
         batchScan.withStartingSnapshot(snapshot);
         return this;
     }
