@@ -246,13 +246,15 @@ public abstract class SynchronizationActionBase extends ActionBase {
 
         try {
             catalog.alterTable(identifier, optionChanges, false);
+            // Reload rather than copy the old table with the altered options: such a copy checks
+            // them as dynamic options against the old schema, which rejects options that can only
+            // be changed by ALTER TABLE.
+            return (FileStoreTable) catalog.getTable(identifier);
         } catch (Catalog.TableNotExistException
                 | Catalog.ColumnAlreadyExistException
                 | Catalog.ColumnNotExistException e) {
             throw new RuntimeException("This is unexpected.", e);
         }
-
-        return table.copy(dynamicOptions);
     }
 
     @Override

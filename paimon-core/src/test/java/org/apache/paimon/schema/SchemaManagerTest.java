@@ -82,6 +82,7 @@ import static org.apache.paimon.CoreOptions.DELETION_VECTORS_ENABLED;
 import static org.apache.paimon.CoreOptions.DELETION_VECTORS_MODIFIABLE;
 import static org.apache.paimon.CoreOptions.IGNORE_DELETE;
 import static org.apache.paimon.CoreOptions.IGNORE_UPDATE_BEFORE;
+import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE;
 import static org.apache.paimon.utils.FailingFileIO.retryArtificialException;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -2212,10 +2213,14 @@ public class SchemaManagerTest {
 
     @Test
     public void testResetCannotWeakenAnOptionThatSetCannotWeaken() {
-        // Resetting an option puts it back to its default. For these three the default is the
+        // Resetting an option puts it back to its default. For these options the default is the
         // weaker value, so a reset is the same change that setting it explicitly already rejects.
         for (ConfigOption<Boolean> option :
-                Arrays.asList(DELETION_VECTORS_ENABLED, IGNORE_DELETE, IGNORE_UPDATE_BEFORE)) {
+                Arrays.asList(
+                        DELETION_VECTORS_ENABLED,
+                        IGNORE_DELETE,
+                        IGNORE_UPDATE_BEFORE,
+                        PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE)) {
             Map<String, String> enabled = new HashMap<>();
             enabled.put(option.key(), "true");
             assertThatThrownBy(
@@ -2230,5 +2235,22 @@ public class SchemaManagerTest {
                     .as("%s", option.key())
                     .doesNotThrowAnyException();
         }
+    }
+
+    @Test
+    public void testRemoveRecordOnDeleteCanOnlyBeEnabled() {
+        String key = PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key();
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.MERGE_ENGINE.key(), "partial-update");
+
+        assertThatCode(() -> SchemaManager.checkAlterTableOption(options, key, null, "true"))
+                .doesNotThrowAnyException();
+        assertThatCode(() -> SchemaManager.checkAlterTableOption(options, key, "false", "TRUE"))
+                .doesNotThrowAnyException();
+        assertThatCode(() -> SchemaManager.checkAlterTableOption(options, key, null, "false"))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(() -> SchemaManager.checkAlterTableOption(options, key, "true", "false"))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Cannot change %s from true to false.", key);
     }
 }

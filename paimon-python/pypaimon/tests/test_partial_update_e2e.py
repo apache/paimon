@@ -371,8 +371,9 @@ class PartialUpdateMergeEngineE2ETest(unittest.TestCase):
     def test_partial_update_with_remove_record_on_sequence_group_raises(self):
         self._assert_partial_update_unsupported(
             'pu_rrosg',
-            {'partial-update.remove-record-on-sequence-group': 'true'},
-            ['partial-update.remove-record-on-sequence-group'],
+            # Like Java, the option must name the ordering field of a sequence group.
+            {'fields.b.sequence-group': 'a', 'partial-update.remove-record-on-sequence-group': 'b'},
+            ['fields.b.sequence-group'],
         )
 
     @pytest.mark.python_read
