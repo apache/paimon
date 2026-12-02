@@ -22,14 +22,16 @@ import org.apache.paimon.CoreOptions.{BUCKET, DATA_EVOLUTION_ENABLED, DELETION_V
 import org.apache.paimon.TableType
 import org.apache.paimon.catalog.Identifier.DEFAULT_MAIN_BRANCH
 import org.apache.paimon.spark.utils.CatalogUtils.toIdentifier
-import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.table.{FileStoreTable, SpecialFields}
+import org.apache.paimon.table.materialized.DataEvolutionMaterializedQueryRefresh
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, AttributeSet, Expression, Literal, NamedExpression, RowNumber, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, AttributeSet, Cast, Expression, Literal, NamedExpression, RowNumber, WindowExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count}
+import org.apache.spark.sql.catalyst.optimizer.{ColumnPruning, InferFiltersFromConstraints, PushDownPredicates}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Join, LogicalPlan, Project, Window}
-import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, TableCatalog}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, GlobalLimit, Join, LocalRelation, LogicalPlan, Project, Window}
+import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, Table, TableCatalog, TableChange}
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{StructField, StructType}
@@ -38,6 +40,8 @@ import scala.collection.JavaConverters._
 
 /** Persists query results that a downstream query can refresh from committed snapshots. */
 private[spark] object SparkMaterializedIntermediateRefresh {
+
+  import SparkMaterializedQueryRefresh.{optimizerRuleEnabled, pushDownFilters}
 
   private val GroupsSuffix = "__mv_groups"
   private val LatestSuffix = "__mv_latest"
@@ -50,52 +54,75 @@ private[spark] object SparkMaterializedIntermediateRefresh {
       query: LogicalPlan,
       catalog: StagingTableCatalog,
       identifier: Identifier,
-      creating: Boolean,
-      directRefresh: => FileStoreTable => Unit): FileStoreTable => Unit = {
-    if (query.subqueriesAll.nonEmpty) return directRefresh
-    val stages = rankedStages(query)
-      .orElse(distinctCount(query))
-      .orElse(latestAggregate(query))
-      .orElse(nestedAggregate(query))
-      .orElse(windowStages(query))
-      .orElse(joinedStages(query))
-    stages match {
-      case Some(Stages(producer, suffix, consumer)) =>
+      creating: Boolean): FileStoreTable => Unit = {
+    if (query.subqueriesAll.nonEmpty) return SparkMaterializedQueryRefresh.bind(spark, query)
+    val stages = planStages(query)
+    // Keep ordered operators from the original query for direct refresh, even if storage is rejected.
+    def directRefresh: FileStoreTable => Unit = SparkMaterializedQueryRefresh.bind(
+      spark,
+      query,
+      nestedOrderedLimit = stages.toSeq.flatMap(_.orderedLimit))
+    val guarded =
+      if (stages.nonEmpty && optimizerRuleEnabled(spark, PushDownPredicates.ruleName)) {
+        // Preserve the filters Spark moves across the boundary when executing the whole query.
+        val passes = spark.sessionState.conf.optimizerMaxIterations
+        val pushed = pushDownFilters(query, passes)
+        val filtered =
+          if (optimizerRuleEnabled(spark, InferFiltersFromConstraints.ruleName)) {
+            pushDownFilters(InferFiltersFromConstraints(pushed), passes)
+          } else pushed
+        if (filtered.fastEquals(query)) stages else planStages(filtered)
+      } else {
+        stages
+      }
+    val prepared =
+      if (optimizerRuleEnabled(spark, ColumnPruning.ruleName)) guarded.map(pruneStage) else guarded
+    prepared.filter(canSeparate) match {
+      case Some(Stages(producer, suffix, consumer, _, _)) =>
         val output = producer.output.map(_.asInstanceOf[AttributeReference])
         val schema = StructType(
           output.map(field => StructField(field.name, field.dataType, field.nullable)))
         val refreshIntermediate =
           SparkMaterializedQueryRefresh.bind(spark, producer, preserveIntermediateRows = true)
+        val producerSources = sources(producer).map(sourceIdentity)
+        val view = toIdentifier(identifier, catalog.name())
+        val stage = Identifier.of(Array(view.getDatabaseName), view.getTableName + suffix)
+        val stageName = stage.name()
         target => {
-          if (target.snapshotManager().branch() != DEFAULT_MAIN_BRANCH) {
+          val committedSources =
+            if (creating) Set.empty[String]
+            else {
+              Option(target.snapshotManager().latestSnapshot())
+                .flatMap(snapshot => Option(snapshot.refreshState()))
+                .fold(Set.empty[String])(_.sourceSnapshots().keySet().asScala.toSet)
+            }
+          // Schema changes can make a previously direct plan eligible for an intermediate.
+          val wasDirect = !committedSources.contains(stageName) && producerSources.exists {
+            source => committedSources.exists(key => key == source || key.startsWith(source + ":"))
+          }
+          if (target.snapshotManager().branch() != DEFAULT_MAIN_BRANCH || wasDirect) {
             directRefresh(target)
           } else {
-            val view = toIdentifier(identifier, catalog.name())
-            val stage = Identifier.of(Array(view.getDatabaseName), view.getTableName + suffix)
-
             def refresh(): Unit = {
               catalog.invalidateTable(stage)
-              val intermediate = catalog.loadTable(stage) match {
-                case SparkTable(table: FileStoreTable) => table
-                case _ => throw new IllegalArgumentException(s"$stage must be a Paimon table.")
-              }
-              val existing = SparkTypeUtils.fromPaimonRowType(intermediate.rowType())
-              require(
-                PaimonUtils.equalsIgnoreCompatibleNullability(schema, existing),
-                s"Intermediate table $stage schema must match its query output.")
+              val loaded = stageTable(stage, catalog.loadTable(stage))
               if (!creating) {
-                val source = s"${intermediate.uuid()}@${intermediate.snapshotManager().branch()}"
-                val previous = Option(target.snapshotManager().latestSnapshot())
-                  .flatMap(snapshot => Option(snapshot.refreshState()))
+                val stageSnapshot = Option(loaded.snapshotManager().latestSnapshot())
                 require(
-                  previous.exists(_.sourceSnapshots().containsKey(source)),
-                  s"Intermediate table $stage does not match the view's source snapshot.")
+                  committedSources.contains(stageName) && stageSnapshot.exists(
+                    _.refreshState() != null),
+                  s"Intermediate table $stage does not match the view's source snapshot."
+                )
               }
+              val intermediate = withOutputSchema(catalog, stage, loaded, schema, creating)
               // Keep the resolved IDs used by the downstream query.
               val relation = DataSourceV2Relation
                 .create(SparkTable(intermediate), None, None)
                 .copy(output = output)
-              val refreshConsumer = SparkMaterializedQueryRefresh.bind(spark, consumer(relation))
+              val refreshConsumer = SparkMaterializedQueryRefresh.bind(
+                spark,
+                consumer(relation),
+                intermediateSource = Some(relation -> stageName))
               refreshIntermediate(intermediate)
               refreshConsumer(target)
             }
@@ -128,7 +155,122 @@ private[spark] object SparkMaterializedIntermediateRefresh {
   private case class Stages(
       producer: LogicalPlan,
       suffix: String,
-      consumer: DataSourceV2Relation => LogicalPlan)
+      consumer: LogicalPlan => LogicalPlan,
+      keepProducerOutput: Boolean = false,
+      orderedLimit: Seq[LogicalPlan] = Nil)
+
+  private def planStages(query: LogicalPlan): Option[Stages] =
+    rankedStages(query)
+      .orElse(distinctCount(query))
+      .orElse(latestAggregate(query))
+      .orElse(nestedAggregate(query))
+      .orElse(windowStages(query))
+      .orElse(joinedStages(query))
+
+  private def stageTable(stage: Identifier, table: Table): FileStoreTable = table match {
+    case SparkTable(fileStore: FileStoreTable) => fileStore
+    case _ => throw new IllegalArgumentException(s"$stage must be a Paimon table.")
+  }
+
+  private def withOutputSchema(
+      catalog: StagingTableCatalog,
+      stage: Identifier,
+      table: FileStoreTable,
+      output: StructType,
+      creating: Boolean): FileStoreTable = {
+    val existing = SparkTypeUtils.fromPaimonRowType(table.rowType())
+    if (PaimonUtils.equalsIgnoreCompatibleNullability(output, existing)) return table
+
+    val fields = existing.fields.zip(output.fields)
+    require(
+      !creating && existing.length == output.length && fields.forall {
+        case (before, after) =>
+          before.name == after.name && Cast.canUpCast(before.dataType, after.dataType)
+      },
+      s"Intermediate table $stage schema must match its query output."
+    )
+    val changes = fields.flatMap {
+      case (before, after) =>
+        val column = Array(before.name)
+        val widenType =
+          if (before.dataType != after.dataType) {
+            Some(TableChange.updateColumnType(column, after.dataType))
+          } else None
+        val relaxNullability =
+          if (!before.nullable && after.nullable) {
+            Some(TableChange.updateColumnNullability(column, true))
+          } else None
+        widenType.toSeq ++ relaxNullability.toSeq
+    }
+    // Keep the table identity and field IDs. The snapshot schema change requests a recompute.
+    stageTable(stage, catalog.alterTable(stage, changes: _*))
+  }
+
+  private def pruneStage(stages: Stages): Stages = {
+    val input = stages.producer
+    if (stages.keepProducerOutput) return stages.copy(producer = ColumnPruning(input))
+
+    val placeholder = LocalRelation(input.output)
+    val consumer = ColumnPruning(stages.consumer(placeholder))
+    val required = consumer.outputSet ++ AttributeSet(consumer.flatMap {
+      case node if node ne placeholder => node.references.toSeq
+      case _ => Nil
+    })
+    val producer = input match {
+      case aggregate: Aggregate =>
+        val maintained =
+          required ++ SparkGroupedAggregateRefresh.maintenanceOutputs(aggregate, required)
+        // Keep the group keys and measures used to update the persisted groups.
+        val expressions = aggregate.aggregateExpressions.filter {
+          expression =>
+            val value = expression match {
+              case alias: Alias => alias.child
+              case _ => expression
+            }
+            maintained.contains(expression.toAttribute) ||
+            aggregate.groupingExpressions.exists(_.semanticEquals(value))
+        }
+        aggregate.copy(aggregateExpressions = expressions)
+      case _ =>
+        // Keep visible window keys so the intermediate identifies the rows it retains.
+        val windowKeys = input match {
+          case PhysicalOperation(_, _, window: Window) =>
+            AttributeSet((window.partitionSpec ++ window.orderSpec).flatMap(_.references))
+          case _ => AttributeSet.empty
+        }
+        val columns = input.output.filter((required ++ windowKeys).contains)
+        if (columns == input.output) input else Project(columns, input)
+    }
+    // Spark can prune inside the prefix at execution time. Binding needs the adjacent limits.
+    val pruned = if (stages.orderedLimit.nonEmpty) producer else ColumnPruning(producer)
+    stages.copy(
+      producer = pruned,
+      consumer =
+        relation => consumer.transformDown { case node if node eq placeholder => relation })
+  }
+
+  private def canSeparate(stages: Stages): Boolean = {
+    val producer = stages.producer
+    if (!hasStorableOutput(producer)) return false
+    producer match {
+      // An outer predicate may prevent Spark from evaluating these measures at all.
+      case aggregate: Aggregate if !SparkMaterializedQueryRefresh.canStageAggregate(aggregate) =>
+        return false
+      case _ =>
+    }
+    val inputs = sources(producer)
+    !sources(stages.consumer(LocalRelation(producer.output))).exists {
+      peer => inputs.exists(DataEvolutionMaterializedQueryRefresh.sameSource(_, peer))
+    }
+  }
+
+  private def sources(plan: LogicalPlan): Seq[FileStoreTable] =
+    plan.collect { case relation: DataSourceV2Relation => relation.table }.collect {
+      case SparkTable(table: FileStoreTable) => table
+    }
+
+  private def sourceIdentity(table: FileStoreTable): String =
+    s"${table.uuid()}@${table.snapshotManager().branch()}"
 
   private def rankedStages(query: LogicalPlan): Option[Stages] =
     SparkMaterializedTopKRefresh
@@ -147,7 +289,8 @@ private[spark] object SparkMaterializedIntermediateRefresh {
     Stages(
       input,
       suffix,
-      relation => query.transformDown { case node if node eq input => relation })
+      relation => query.transformDown { case node if node eq input => relation },
+      orderedLimit = SparkMaterializedTopKRefresh.orderedLimitOperators(input))
 
   private def distinctCount(query: LogicalPlan): Option[Stages] = query match {
     case aggregate: Aggregate if aggregate.groupingExpressions.nonEmpty =>
@@ -183,7 +326,8 @@ private[spark] object SparkMaterializedIntermediateRefresh {
               Stages(
                 groups,
                 GroupsSuffix,
-                relation => aggregate.copy(aggregateExpressions = outputs, child = relation)))
+                relation => aggregate.copy(aggregateExpressions = outputs, child = relation),
+                keepProducerOutput = true))
           }
         case _ => None
       }
@@ -202,7 +346,8 @@ private[spark] object SparkMaterializedIntermediateRefresh {
       } yield Stages(
         Project(columns, latest),
         LatestSuffix,
-        relation => aggregate.copy(child = relation))
+        relation => aggregate.copy(child = relation),
+        keepProducerOutput = true)
     case _ => None
   }
 
@@ -256,9 +401,7 @@ private[spark] object SparkMaterializedIntermediateRefresh {
     groupedInput(input)
       .map(groups => groupStages(query, groups))
       .orElse {
-        if (!hasStorableOutput(input)) {
-          None
-        } else if (latestKeys(input).nonEmpty) {
+        if (latestKeys(input).nonEmpty) {
           Some(through(query, input, LatestSuffix))
         } else if (
           SparkMaterializedTopKRefresh
@@ -270,13 +413,18 @@ private[spark] object SparkMaterializedIntermediateRefresh {
         } else if (filteredWindow(input)) {
           Some(through(query, input, "__mv_window"))
         } else {
+          // Filters and projections above an ordered limit belong to its consumer.
+          val prefixInput = input match {
+            case PhysicalOperation(_, _, limit: GlobalLimit) => limit
+            case _ => input
+          }
           SparkMaterializedTopKRefresh
-            .bind(input)
+            .bind(prefixInput)
             .filter(
               prefix =>
                 hasSingleTableInput(prefix.input) &&
                   SparkMaterializedQueryRefresh.canProbeKeys(prefix.input))
-            .map(_ => through(query, input, "__mv_topk"))
+            .map(_ => through(query, prefixInput, "__mv_topk"))
         }
       }
 
@@ -316,14 +464,17 @@ private[spark] object SparkMaterializedIntermediateRefresh {
   }
 
   private def eligiblePreaggregation(groups: Aggregate): Boolean =
-    hasSingleTableInput(groups.child) && hasStorableOutput(groups) &&
+    hasSingleTableInput(groups.child) &&
       SparkGroupedAggregateRefresh.projectsAllGroupKeys(groups, groups.output) &&
       SparkMaterializedQueryRefresh.canReplayAggregate(groups) &&
       SparkMaterializedQueryRefresh.canProbeKeys(groups.child)
 
-  private def hasStorableOutput(plan: LogicalPlan): Boolean =
-    plan.output.nonEmpty && plan.output.forall(SparkMaterializedQueryRefresh.supportedKey) &&
-      plan.output.map(_.name).distinct.size == plan.output.size
+  private def hasStorableOutput(plan: LogicalPlan): Boolean = {
+    val names = plan.output.map(_.name)
+    names.nonEmpty && names.distinct.size == names.size &&
+    names.forall(name => !SpecialFields.isSystemField(name)) &&
+    plan.output.forall(SparkMaterializedQueryRefresh.supportedKey)
+  }
 
   private def eligible(groups: Aggregate): Boolean =
     hasGroupedTableInput(groups) &&

@@ -19,8 +19,10 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.Snapshot
+import org.apache.paimon.utils.ExceptionUtils
 
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.types.LongType
 
 class DataEvolutionMaterializedIntermediateComposeTest
   extends DataEvolutionMaterializedQueryTestBase {
@@ -29,7 +31,7 @@ class DataEvolutionMaterializedIntermediateComposeTest
 
   private def checkPositions(stage: String, otherSources: String*): Unit = {
     checkSourcePositions(snapshot(stage), Seq("events"))
-    checkSourcePositions(targetSnapshot, stage +: otherSources)
+    checkSourcePositions(targetSnapshot, otherSources, Some(stage))
   }
 
   test("refill a global Top-K from each shard's committed candidates") {
@@ -76,6 +78,53 @@ class DataEvolutionMaterializedIntermediateComposeTest
     }
   }
 
+  test("widen an intermediate sort column and resume after the consumer fails") {
+    val stage = "pose_mv__mv_candidates"
+    withTable("events", "pose_mv", stage) {
+      sql(s"""CREATE TABLE events (id INT, shard INT, score INT NOT NULL)
+             |TBLPROPERTIES ($dataEvolutionOptions)""".stripMargin)
+      insertEvents("(1, 1, 20), (2, 1, 10), (3, 2, 1)")
+      val definition =
+        """WITH ranked AS (
+          |  SELECT id, shard, score,
+          |    ROW_NUMBER() OVER (PARTITION BY shard ORDER BY score DESC NULLS FIRST, id) AS rn
+          |  FROM events
+          |)
+          |SELECT id FROM ranked WHERE rn <= 2 ORDER BY score DESC NULLS FIRST, id LIMIT 2""".stripMargin
+      createView(definition)
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1), Row(2)))
+      val initialStage = snapshot(stage)
+      val initialView = targetSnapshot
+      val stageId = table(stage).uuid()
+
+      sql("ALTER TABLE events ALTER COLUMN score TYPE BIGINT")
+      insertEvents("(4, 2, 3000000000L)")
+      sql(
+        "ALTER TABLE pose_mv SET TBLPROPERTIES ('commit.callbacks'='example.AbsentCommitCallback')")
+      val error = intercept[Exception](sql("REFRESH MATERIALIZED VIEW pose_mv"))
+      assert(ExceptionUtils.findThrowable(error, classOf[ClassNotFoundException]).isPresent)
+      val published = snapshot(stage)
+      assert(table(stage).uuid() == stageId)
+      assert(sql(s"SELECT score FROM $stage").schema("score").dataType == LongType)
+      assert(published.nextRowId() == initialStage.nextRowId().longValue() + 1L)
+      assert(targetSnapshot.id() == initialView.id())
+
+      sql("ALTER TABLE pose_mv UNSET TBLPROPERTIES ('commit.callbacks')")
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
+      checkPositions(stage)
+      assert(snapshot(stage).id() == published.id())
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(4), Row(1)))
+
+      sql("ALTER TABLE events ALTER COLUMN score DROP NOT NULL")
+      insertEvents("(5, 2, NULL)")
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
+      assert(table(stage).uuid() == stageId)
+      assert(sql(s"SELECT score FROM $stage").schema("score").nullable)
+      checkPositions(stage)
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(5), Row(4)))
+    }
+  }
+
   test("roll up groups that cross a threshold into grouped and scalar counts") {
     val stage = "pose_mv__mv_groups"
     val scalarStage = "engaged_mv__mv_groups"
@@ -99,7 +148,7 @@ class DataEvolutionMaterializedIntermediateComposeTest
         sql("REFRESH MATERIALIZED VIEW engaged_mv")
         checkPositions(stage)
         checkSourcePositions(snapshot(scalarStage), Seq("events"))
-        checkSourcePositions(snapshot("engaged_mv"), Seq(scalarStage))
+        checkSourcePositions(snapshot("engaged_mv"), Nil, Some(scalarStage))
       }
 
       insertEvents("(6, 1, 20)")
@@ -113,6 +162,148 @@ class DataEvolutionMaterializedIntermediateComposeTest
       checkAnswer(sql("SELECT * FROM pose_mv"), sql(definition))
       checkAnswer(sql("SELECT * FROM engaged_mv"), Row(2L))
       checkAnswer(targetSql("SELECT _ROW_ID FROM pose_mv WHERE g = 2"), stable)
+    }
+  }
+
+  test("prune an unused ANSI aggregate before writing the intermediate") {
+    val stage = "pose_mv__mv_groups"
+    withTable("events", "pose_mv", stage) {
+      withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
+        sql(s"CREATE TABLE events (g INT, raw STRING) TBLPROPERTIES ($dataEvolutionOptions)")
+        insertEvents("(1, 'bad')")
+        val definition =
+          """WITH totals AS (
+            |  SELECT g, COUNT(*) AS n, MAX(CAST(raw AS INT)) AS unused FROM events GROUP BY g
+            |)
+            |SELECT g, COUNT(n) AS total FROM totals GROUP BY g""".stripMargin
+        createView(definition)
+        checkPositions(stage)
+        checkAnswer(sql(s"SELECT * FROM $stage"), Row(1, 1L))
+
+        insertEvents("(2, 'still_bad')")
+        sql("REFRESH MATERIALIZED VIEW pose_mv")
+        checkPositions(stage)
+        checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 1L), Row(2, 1L)))
+      }
+    }
+  }
+
+  test("keep the grouped counts required to retract a sum after pruning") {
+    val stage = "pose_mv__mv_groups"
+    withTable("events", "pose_mv", stage) {
+      sql(s"CREATE TABLE events (id INT, g INT, v INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, 1, 10)")
+      val source = table("events")
+      val untouchedFile = deltaFiles(source, snapshot("events")).head.fileName()
+      insertEvents("(2, 1, 20), (3, 2, 7)")
+      val definition =
+        """WITH totals AS (
+          |  SELECT g, COUNT(*) AS n, COUNT(v) AS present, SUM(v) AS total,
+          |         COUNT(v) FILTER (WHERE id > 0) AS unused FROM events GROUP BY g
+          |)
+          |SELECT g, MAX(total) AS max_total FROM totals GROUP BY g""".stripMargin
+      createView(definition)
+      checkPositions(stage)
+      val fields = Seq("g", "n", "present", "total")
+      assert(sql(s"SELECT * FROM $stage").schema.fieldNames.toSeq == fields)
+
+      deleteWithDv(2)
+      withUnavailableDataFile(source, untouchedFile) {
+        sql("REFRESH MATERIALIZED VIEW pose_mv")
+      }
+      checkPositions(stage)
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 10L), Row(2, 7L)))
+
+      sql("ALTER TABLE events ALTER COLUMN v TYPE BIGINT")
+      insertEvents("(4, 1, 3000000000L)")
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
+      checkPositions(stage)
+      assert(sql(s"SELECT * FROM $stage").schema.fieldNames.toSeq == fields)
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 3000000010L), Row(2, 7L)))
+    }
+  }
+
+  test("keep the grouped output stable when a cast in a pruned count becomes unnecessary") {
+    val stage = "pose_mv__mv_groups"
+    withTable("events", "pose_mv", stage) {
+      sql(s"CREATE TABLE events (g INT, v INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, 10)")
+      val definition =
+        """WITH totals AS (
+          |  SELECT g, COUNT(v) AS n, COUNT(v > 0L) AS unused FROM events GROUP BY g
+          |)
+          |SELECT g, MAX(n) AS max_count FROM totals GROUP BY g""".stripMargin
+      createView(definition)
+      checkPositions(stage)
+      assert(sql(s"SELECT * FROM $stage").schema.fieldNames.toSeq == Seq("g", "n"))
+
+      sql("ALTER TABLE events ALTER COLUMN v TYPE BIGINT")
+      insertEvents("(1, 3000000000L)")
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
+      checkPositions(stage)
+      assert(sql(s"SELECT * FROM $stage").schema.fieldNames.toSeq == Seq("g", "n"))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(1, 2L))
+    }
+  }
+
+  test("keep a grouping-key filter that protects a used ANSI aggregate") {
+    val stage = "pose_mv__mv_groups"
+    withTable("events", "pose_mv", stage) {
+      withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
+        sql(s"CREATE TABLE events (g INT, raw STRING) TBLPROPERTIES ($dataEvolutionOptions)")
+        insertEvents("(1, '10')")
+        val definition =
+          """WITH totals AS (SELECT g, MAX(CAST(raw AS INT)) AS n FROM events GROUP BY g)
+            |SELECT g, MAX(n) AS total FROM totals WHERE g = 1 GROUP BY g""".stripMargin
+        createView(definition)
+        checkSourcePositions(targetSnapshot, Seq("events"))
+
+        insertEvents("(2, 'bad')")
+        checkQueryRefresh("*", definition, Seq("events"))
+        checkAnswer(sql("SELECT * FROM pose_mv"), Row(1, 10))
+      }
+    }
+  }
+
+  test("apply a grouping-key filter before summing rows in the intermediate") {
+    val stage = "pose_mv__mv_groups"
+    withTable("events", "pose_mv", stage) {
+      withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
+        sql(s"CREATE TABLE events (g INT, value BIGINT) TBLPROPERTIES ($dataEvolutionOptions)")
+        insertEvents("(1, 2L)")
+        val definition =
+          """WITH totals AS (SELECT g, SUM(value) AS n FROM events GROUP BY g)
+            |SELECT g, MAX(n) AS total FROM totals WHERE g = 1 GROUP BY g""".stripMargin
+        createView(definition)
+        checkPositions(stage)
+
+        insertEvents(s"(2, ${Long.MaxValue}L), (2, 1L), (1, 3L)")
+        sql("REFRESH MATERIALIZED VIEW pose_mv")
+        checkPositions(stage)
+        checkAnswer(sql(s"SELECT * FROM $stage"), Row(1, 5L))
+        checkAnswer(sql("SELECT * FROM pose_mv"), Row(1, 5L))
+      }
+    }
+  }
+
+  test("keep a direct refresh after widening makes the intermediate eligible") {
+    val stage = "pose_mv__mv_groups"
+    withTable("events", "pose_mv", stage) {
+      sql(s"CREATE TABLE events (g INT, score INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, 1)")
+      val definition =
+        """WITH totals AS (
+          |  SELECT g, COUNT(*) FILTER (WHERE score > 0L) AS n FROM events GROUP BY g
+          |)
+          |SELECT g, MAX(n) AS total FROM totals GROUP BY g""".stripMargin
+      createView(definition)
+      checkSourcePositions(targetSnapshot, Seq("events"))
+
+      sql("ALTER TABLE events ALTER COLUMN score TYPE BIGINT")
+      insertEvents("(1, 3000000000L)")
+      checkQueryRefresh("*", definition, Seq("events"))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(1, 2L))
+      assert(!paimonCatalog.listTables(dbName0).contains(stage))
     }
   }
 
@@ -142,7 +333,7 @@ class DataEvolutionMaterializedIntermediateComposeTest
         sql("REFRESH MATERIALIZED VIEW pivot_mv")
         checkPositions(stage)
         checkSourcePositions(snapshot(pivotStage), Seq("events"))
-        checkSourcePositions(snapshot("pivot_mv"), Seq(pivotStage))
+        checkSourcePositions(snapshot("pivot_mv"), Nil, Some(pivotStage))
         checkAnswer(sql("SELECT * FROM pose_mv"), sql(rollup))
         checkAnswer(sql("SELECT * FROM pivot_mv"), sql(pivot))
       }
@@ -250,9 +441,9 @@ class DataEvolutionMaterializedIntermediateComposeTest
       sql("INSERT INTO dimensions VALUES (10, 'a'), (20, 'b')")
       val definition =
         """WITH ranked AS (
-          |  SELECT member, score, ROW_NUMBER() OVER (PARTITION BY member ORDER BY id DESC) AS rn
+          |  SELECT *, ROW_NUMBER() OVER (PARTITION BY member ORDER BY id DESC) AS rn
           |  FROM events
-          |), latest AS (SELECT member, score FROM ranked WHERE rn = 1)
+          |), latest AS (SELECT * FROM ranked WHERE rn = 1)
           |SELECT p.member, p.score, d.label FROM latest p JOIN dimensions d ON p.member = d.member""".stripMargin
       createView(definition)
       checkPositions(stage, "dimensions")
@@ -274,6 +465,31 @@ class DataEvolutionMaterializedIntermediateComposeTest
       assert(snapshot(stage).nextRowId() == initial.nextRowId())
       assert(targetSnapshot.nextRowId() == previous.nextRowId())
       checkAnswer(sql("SELECT * FROM pose_mv"), sql(definition))
+    }
+  }
+
+  test("keep a partition filter with a guarded latest-row projection") {
+    val stage = "pose_mv__mv_latest"
+    withTable("events", "dimensions", "pose_mv", stage) {
+      withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
+        sql(
+          s"CREATE TABLE events (id INT, g INT, raw STRING) TBLPROPERTIES ($dataEvolutionOptions)")
+        sql(s"CREATE TABLE dimensions (g INT) TBLPROPERTIES ($dataEvolutionOptions)")
+        insertEvents("(1, 1, '10')")
+        sql("INSERT INTO dimensions VALUES (1), (2)")
+        val definition =
+          """WITH ranked AS (
+            |  SELECT *, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id DESC) AS rn FROM events
+            |), latest AS (SELECT g, CAST(raw AS INT) AS v FROM ranked WHERE rn = 1)
+            |SELECT p.g, p.v FROM latest p JOIN dimensions d ON p.g = d.g WHERE p.g = 1""".stripMargin
+        createView(definition)
+        checkPositions(stage, "dimensions")
+
+        insertEvents("(2, 2, 'bad')")
+        sql("REFRESH MATERIALIZED VIEW pose_mv")
+        checkPositions(stage, "dimensions")
+        checkAnswer(sql("SELECT * FROM pose_mv"), Row(1, 10))
+      }
     }
   }
 
@@ -352,18 +568,69 @@ class DataEvolutionMaterializedIntermediateComposeTest
       insertEvents("(1, 1, 30), (2, 2, 25), (3, 1, 20), (4, 2, 10)")
       sql("INSERT INTO dimensions VALUES (1, 'a'), (2, 'b')")
       val definition =
-        """WITH leaders AS (SELECT id, g, score FROM events ORDER BY score DESC, id LIMIT 2)
-          |SELECT p.id, p.score, d.label FROM leaders p JOIN dimensions d ON p.g = d.g""".stripMargin
+        """WITH leaders AS (SELECT * FROM events ORDER BY score DESC, id LIMIT 2)
+          |SELECT p.id, d.label FROM leaders p JOIN dimensions d ON p.g = d.g""".stripMargin
       createView(definition)
       checkPositions(stage, "dimensions")
+      val stageId = table(stage).uuid()
+      assert(sql(s"SELECT * FROM $stage").schema.fieldNames.toSeq == Seq("id", "g"))
       checkAnswer(sql("SELECT * FROM pose_mv"), sql(definition))
 
       deleteWithDv(1)
       sql("UPDATE dimensions SET label = 'changed' WHERE g = 1")
       sql("REFRESH MATERIALIZED VIEW pose_mv")
       checkPositions(stage, "dimensions")
-      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(2, 25, "b"), Row(3, 20, "changed")))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(2, "b"), Row(3, "changed")))
       checkAnswer(sql("SELECT * FROM pose_mv"), sql(definition))
+
+      sql("ALTER TABLE events ADD COLUMNS (unused ARRAY<INT>)")
+      insertEvents("(5, 1, 40, array(42))")
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
+      checkPositions(stage, "dimensions")
+      assert(table(stage).uuid() == stageId)
+      assert(sql(s"SELECT * FROM $stage").schema.fieldNames.toSeq == Seq("id", "g"))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(5, "changed"), Row(2, "b")))
+      checkAnswer(sql("SELECT * FROM pose_mv"), sql(definition))
+    }
+  }
+
+  test("refresh an ordered prefix directly when it must output an array") {
+    val stage = "pose_mv__mv_topk"
+    withTable("events", "dimensions", "pose_mv", stage) {
+      sql(s"""CREATE TABLE events (id INT, g INT, payload ARRAY<INT>)
+             |TBLPROPERTIES ($dataEvolutionOptions)""".stripMargin)
+      sql(s"CREATE TABLE dimensions (g INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, 1, array(10)), (2, 1, array(20))")
+      sql("INSERT INTO dimensions VALUES (1)")
+      val definition =
+        """WITH leaders AS (SELECT * FROM events ORDER BY id DESC LIMIT 1)
+          |SELECT p.id, p.payload FROM leaders p JOIN dimensions d ON p.g = d.g""".stripMargin
+      createView(definition)
+      checkSourcePositions(targetSnapshot, Seq("events", "dimensions"))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(2, Seq(20)))
+
+      insertEvents("(3, 1, array(30))")
+      checkQueryRefresh("*", definition, Seq("events", "dimensions"))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(3, Seq(30)))
+      assert(!paimonCatalog.listTables(dbName0).contains(stage))
+    }
+  }
+
+  test("refresh a self join over an ordered prefix from one source") {
+    val stage = "pose_mv__mv_topk"
+    withTable("events", "pose_mv", stage) {
+      sql(s"CREATE TABLE events (id INT, g INT, score INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, 1, 20), (2, 1, 10), (3, 2, 40)")
+      val definition =
+        """WITH leaders AS (SELECT id, g FROM events ORDER BY score DESC, id LIMIT 2)
+          |SELECT p.id AS leader, e.id FROM leaders p JOIN events e ON p.g = e.g""".stripMargin
+      createView(definition)
+      checkSourcePositions(targetSnapshot, Seq("events"))
+
+      insertEvents("(4, 2, 50)")
+      checkQueryRefresh("*", definition, Seq("events"))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(3, 3), Row(3, 4), Row(4, 3), Row(4, 4)))
+      assert(!paimonCatalog.listTables(dbName0).contains(stage))
     }
   }
 }

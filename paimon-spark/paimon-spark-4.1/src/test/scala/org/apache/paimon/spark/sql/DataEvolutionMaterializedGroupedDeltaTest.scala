@@ -40,7 +40,7 @@ class DataEvolutionMaterializedGroupedDeltaTest extends DataEvolutionMaterialize
       def refresh(): Unit = {
         sql("REFRESH MATERIALIZED VIEW pose_mv")
         checkSourcePositions(stageSnapshot, Seq("events"))
-        checkSourcePositions(targetSnapshot, Seq(stageName))
+        checkSourcePositions(targetSnapshot, Nil, Some(stageName))
       }
 
       insertEvents(
@@ -102,11 +102,11 @@ class DataEvolutionMaterializedGroupedDeltaTest extends DataEvolutionMaterialize
       sql(s"CREATE TABLE events (g INT, user_id INT) TBLPROPERTIES ($dataEvolutionOptions)")
       insertEvents("(1, 7), (1, 7), (1, NULL), (2, NULL)")
       createView("SELECT g, COUNT(DISTINCT user_id) AS n FROM events GROUP BY g")
-      checkSourcePositions(targetSnapshot, Seq(stageName))
+      checkSourcePositions(targetSnapshot, Nil, Some(stageName))
       checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 1L), Row(2, 0L)))
       insertEvents("(1, 8)")
       sql("REFRESH MATERIALIZED VIEW pose_mv")
-      checkSourcePositions(targetSnapshot, Seq(stageName))
+      checkSourcePositions(targetSnapshot, Nil, Some(stageName))
       checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 2L), Row(2, 0L)))
     }
   }

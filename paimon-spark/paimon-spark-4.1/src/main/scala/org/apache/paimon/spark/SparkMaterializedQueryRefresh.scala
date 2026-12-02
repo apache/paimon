@@ -77,6 +77,27 @@ private[spark] object SparkMaterializedQueryRefresh {
       call => call.aggregateFunction.children ++ call.filter.toSeq
     })
 
+  private[spark] def canStageAggregate(aggregate: Aggregate): Boolean =
+    aggregateFunctions(aggregate).nonEmpty && canMeasureGroups(aggregate) &&
+      aggregate.aggregateExpressions.forall {
+        case Alias(_: AggregateExpression, _) => true
+        case expression => canProbeExpressions(Seq(expression))
+      }
+
+  private[spark] def optimizerRuleEnabled(spark: SparkSession, rule: String): Boolean =
+    !spark.sessionState.conf.optimizerExcludedRules.exists {
+      rules => rules.split(",").exists(_.trim == rule)
+    }
+
+  @tailrec
+  private[spark] def pushDownFilters(plan: LogicalPlan, passes: Int): LogicalPlan =
+    if (passes <= 0) plan
+    else {
+      val rewritten = PushDownPredicates(plan)
+      if (rewritten.fastEquals(plan)) rewritten
+      else pushDownFilters(rewritten, passes - 1)
+    }
+
   private[spark] def canApplyGroupedChanges(aggregate: Aggregate): Boolean =
     canReplayGroupKeys(aggregate) && canMeasureGroups(aggregate) &&
       SparkGroupedAggregateRefresh.bind(aggregate).nonEmpty
@@ -154,8 +175,11 @@ private[spark] object SparkMaterializedQueryRefresh {
   def bind(
       spark: SparkSession,
       query: LogicalPlan,
-      preserveIntermediateRows: Boolean = false): FileStoreTable => Unit = {
-    val orderedLimit = SparkMaterializedTopKRefresh.orderedLimitOperators(query)
+      preserveIntermediateRows: Boolean = false,
+      nestedOrderedLimit: Seq[LogicalPlan] = Nil,
+      intermediateSource: Option[(DataSourceV2Relation, String)] = None): FileStoreTable => Unit = {
+    val orderedLimit =
+      SparkMaterializedTopKRefresh.orderedLimitOperators(query) ++ nestedOrderedLimit
     query.foreachWithSubqueries {
       case _: Project | _: Filter | _: Distinct | _: Expand | _: SetOperation | _: Union |
           _: DataSourceV2Relation | _: Window =>
@@ -248,10 +272,12 @@ private[spark] object SparkMaterializedQueryRefresh {
           relation -> (sourceTables.size - 1)
         }
     }.toMap
+    val namedSource = intermediateSource.map { case (relation, name) => indexes(relation) -> name }
     val sources = sourceTables.zipWithIndex.map {
       case (table, index) =>
         val columns = relations.filter(indexes(_) == index).flatMap(referencedColumns).distinct
-        new Source(table, columns.asJava)
+        val intermediateName = namedSource.collect { case (`index`, name) => name }.orNull
+        new Source(table, columns.asJava, intermediateName)
     }.toList
     val renderer = new QueryPlans(spark, indexes, tables)
     val strategy = renderer.strategy(lowered)
@@ -622,13 +648,8 @@ private[spark] object SparkMaterializedQueryRefresh {
       if (affected) inside else Not(Coalesce(Seq(inside, Literal(false))))
     }
 
-    private def optimizerRuleEnabled(rule: String): Boolean =
-      !spark.sessionState.conf.optimizerExcludedRules.exists {
-        rules => rules.split(",").exists(_.trim == rule)
-      }
-
     private def pruneWindowOutputs(plan: LogicalPlan): LogicalPlan =
-      if (plan.containsPattern(WINDOW) && optimizerRuleEnabled(ColumnPruning.ruleName)) {
+      if (plan.containsPattern(WINDOW) && optimizerRuleEnabled(spark, ColumnPruning.ruleName)) {
         ColumnPruning(plan)
       } else plan
 
@@ -636,7 +657,9 @@ private[spark] object SparkMaterializedQueryRefresh {
       if (query.subqueriesAll.nonEmpty) return FullQuery
       val pruned = pruneWindowOutputs(query)
       val plan =
-        if (needsSetInputFilter(pruned) && optimizerRuleEnabled(PushDownPredicates.ruleName)) {
+        if (
+          needsSetInputFilter(pruned) && optimizerRuleEnabled(spark, PushDownPredicates.ruleName)
+        ) {
           PushDownPredicates(pruned)
         } else pruned
       // Key collection must see the same guards as the original query, including under ANSI mode.
@@ -1716,7 +1739,7 @@ private[spark] object SparkMaterializedQueryRefresh {
         case project: Project => !canProbeExpressions(project.projectList)
         case _ => false
       }
-      if (unsafeProjection || !optimizerRuleEnabled(PushDownPredicates.ruleName)) {
+      if (unsafeProjection || !optimizerRuleEnabled(spark, PushDownPredicates.ruleName)) {
         return verifyWindowOrder(pinned)
       }
 
@@ -1739,21 +1762,12 @@ private[spark] object SparkMaterializedQueryRefresh {
       val scoped = filter
         .map(
           condition =>
-            pushDownSurvivorFilters(
+            pushDownFilters(
               Filter(condition, pinned),
               spark.sessionState.conf.optimizerMaxIterations))
         .getOrElse(pinned)
       verifyWindowOrder(scoped)
     }
-
-    @tailrec
-    private def pushDownSurvivorFilters(plan: LogicalPlan, passes: Int): LogicalPlan =
-      if (passes <= 0) plan
-      else {
-        val rewritten = PushDownPredicates(plan)
-        if (rewritten.fastEquals(plan)) rewritten
-        else pushDownSurvivorFilters(rewritten, passes - 1)
-      }
 
     private def hasNullKey(plan: LogicalPlan, key: AttributeReference): Boolean =
       key.nullable && hasRows(Filter(IsNull(key), plan))

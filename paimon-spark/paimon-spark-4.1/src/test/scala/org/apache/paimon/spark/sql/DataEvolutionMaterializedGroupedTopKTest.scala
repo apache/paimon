@@ -198,6 +198,29 @@ class DataEvolutionMaterializedGroupedTopKTest extends DataEvolutionMaterialized
     }
   }
 
+  test("refresh a partitioned top-K with a reserved intermediate alias directly") {
+    withTable("events", "pose_mv", stageName) {
+      sql(s"CREATE TABLE events (g INT, h INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, 10), (1, 20), (1, 20), (2, 30)")
+      val definition =
+        """WITH counts AS (
+          |  SELECT g AS rowkind, h, COUNT(*) AS n FROM events GROUP BY g,h
+          |), ranked AS (
+          |  SELECT h, n, ROW_NUMBER() OVER (PARTITION BY rowkind ORDER BY n DESC, h) AS rn
+          |  FROM counts
+          |)
+          |SELECT h, n FROM ranked WHERE rn <= 1""".stripMargin
+      createView(definition)
+      checkSourcePositions(targetSnapshot, Seq("events"))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(20, 2L), Row(30, 1L)))
+
+      insertEvents("(1, 10), (1, 10)")
+      checkQueryRefresh("*", definition, Seq("events"))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(10, 3L), Row(30, 1L)))
+      assert(!paimonCatalog.listTables(dbName0).contains(stageName))
+    }
+  }
+
   test("remove the catalog intermediate when initial MV population fails") {
     withTable("events", "pose_mv", stageName) {
       sql(s"CREATE TABLE events (g INT) TBLPROPERTIES ($dataEvolutionOptions)")
@@ -256,7 +279,7 @@ class DataEvolutionMaterializedGroupedTopKTest extends DataEvolutionMaterialized
   private def checkIntermediatePosition(stage: FileStoreTable): Unit =
     assert(
       targetSnapshot.refreshState().sourceSnapshots().asScala.toMap ==
-        Map(sourceIdentity(stage) -> Long.box(snapshot(stage).id())))
+        Map(stageName -> Long.box(snapshot(stage).id())))
 }
 
 class DataEvolutionMaterializedGroupedTopKRestTest extends PaimonSparkTestWithRestCatalogBase {

@@ -104,16 +104,14 @@ public final class DataEvolutionMaterializedQueryRefresh {
         Snapshot base = target.snapshotManager().latestSnapshot();
         RefreshState previous = base == null ? null : base.refreshState();
         List<String> identities =
-                sources.stream()
-                        .map(source -> MaterializedSource.sourceIdentity(source.table))
-                        .collect(Collectors.toList());
+                sources.stream().map(Source::snapshotKey).collect(Collectors.toList());
         Map<String, Long> identityCounts =
                 identities.stream().collect(Collectors.groupingBy(id -> id, Collectors.counting()));
         for (int i = 0; i < sources.size(); i++) {
             String identity = identities.get(i);
-            if (identityCounts.get(identity) > 1) {
-                identities.set(
-                        i, MaterializedSource.qualifyIdentity(identity, sources.get(i).table));
+            Source source = sources.get(i);
+            if (identityCounts.get(identity) > 1 && source.intermediateName == null) {
+                identities.set(i, MaterializedSource.qualifyIdentity(identity, source.table));
             }
         }
         if (previous != null
@@ -234,10 +232,23 @@ public final class DataEvolutionMaterializedQueryRefresh {
     public static final class Source {
         private final FileStoreTable table;
         private final List<String> columns;
+        @Nullable private final String intermediateName;
 
         public Source(FileStoreTable table, List<String> columns) {
+            this(table, columns, null);
+        }
+
+        public Source(
+                FileStoreTable table, List<String> columns, @Nullable String intermediateName) {
             this.table = table;
             this.columns = new ArrayList<>(columns);
+            this.intermediateName = intermediateName;
+        }
+
+        private String snapshotKey() {
+            return intermediateName == null
+                    ? MaterializedSource.sourceIdentity(table)
+                    : intermediateName;
         }
     }
 

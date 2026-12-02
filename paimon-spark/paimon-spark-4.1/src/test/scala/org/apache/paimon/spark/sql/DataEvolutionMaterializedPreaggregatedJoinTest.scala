@@ -60,7 +60,7 @@ class DataEvolutionMaterializedPreaggregatedJoinTest
 
       def checkPositions(): Unit = {
         checkSourcePositions(stageSnapshot, Seq("events"))
-        checkSourcePositions(targetSnapshot, Seq(stageName, "customers"))
+        checkSourcePositions(targetSnapshot, Seq("customers"), Some(stageName))
       }
 
       checkPositions()
@@ -134,6 +134,23 @@ class DataEvolutionMaterializedPreaggregatedJoinTest
                    |GROUP BY c.segment""".stripMargin)
       checkSourcePositions(targetSnapshot, Seq("events", "customers"))
       checkAnswer(sql("SELECT * FROM pose_mv"), Row("north", new BigDecimal("6.50")))
+    }
+  }
+
+  test("refresh a preaggregated self join from a single source snapshot") {
+    withTable("events", "pose_mv", stageName) {
+      sql(s"CREATE TABLE events (id INT, g INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, 10)")
+      val query =
+        """WITH totals AS (SELECT g, COUNT(*) AS n FROM events GROUP BY g)
+          |SELECT e.id, t.n FROM events e JOIN totals t ON e.g = t.g""".stripMargin
+      createView(query)
+      checkSourcePositions(targetSnapshot, Seq("events"))
+
+      insertEvents("(2, 10)")
+      checkQueryRefresh("*", query, Seq("events"))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 2L), Row(2, 2L)))
+      assert(!paimonCatalog.listTables(dbName0).contains(stageName))
     }
   }
 }
