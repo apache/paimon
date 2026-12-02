@@ -410,10 +410,11 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
         private void open() throws IOException {
             if (input == null) {
                 input = fileReader.getInputStream(files.get(file));
-                byte[] header = new byte[RTreeIndexFile.HEADER_SIZE];
-                new DataInputStream(input).readFully(header);
-                if (!Arrays.equals(header, metadata.get(file).bytes)) {
-                    throw new IOException("R-tree file header disagrees with container metadata.");
+                byte[] footer = new byte[RTreeIndexFile.FOOTER_SIZE];
+                input.seek(files.get(file).fileSize() - footer.length);
+                new DataInputStream(input).readFully(footer);
+                if (!Arrays.equals(footer, metadata.get(file).bytes)) {
+                    throw new IOException("R-tree file footer disagrees with container metadata.");
                 }
             }
         }
@@ -460,8 +461,7 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
                     }
                     ranges.add(
                             FileRange.createFileRange(
-                                    RTreeIndexFile.HEADER_SIZE
-                                            + (long) missing.get(first) * pageBytes,
+                                    (long) missing.get(first) * pageBytes,
                                     (end - first) * pageBytes));
                     first = end;
                 }
@@ -473,8 +473,7 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
                     }
                 }
                 for (FileRange range : ranges) {
-                    int first =
-                            (int) ((range.getOffset() - RTreeIndexFile.HEADER_SIZE) / pageBytes);
+                    int first = (int) (range.getOffset() / pageBytes);
                     byte[] bytes = range.getData().join();
                     PageBlock block = new PageBlock(first, pageBytes, bytes);
                     for (int offset = 0; offset < bytes.length; offset += pageBytes) {

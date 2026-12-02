@@ -41,6 +41,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
@@ -116,6 +117,7 @@ public class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Closeabl
     private final boolean presorted;
     private final @Nullable SpillBudget spillBudget;
     private final BufferedRows rows;
+    private final PageWriter pages;
     private boolean finished;
 
     RTreeIndexWriter(GlobalIndexFileWriter files, int pageSize) {
@@ -152,6 +154,7 @@ public class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Closeabl
         this.presorted = presorted;
         this.spillBudget = spillBudget;
         this.rows = new BufferedRows();
+        this.pages = new PageWriter();
     }
 
     @Override
@@ -174,14 +177,21 @@ public class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Closeabl
                 rows.rowCount() < RTreeIndexFile.MAX_ROWS_PER_FILE,
                 "R-tree file exceeds the maximum source row count.");
         try {
-            rows.add(box, relativeRowId);
+            Entry entry = rows.add(box, relativeRowId);
+            if (entry != null) {
+                if (presorted) {
+                    pages.addLeaf(entry);
+                } else {
+                    rows.entries.add(entry);
+                }
+            }
         } catch (IOException e) {
             try {
                 close();
             } catch (UncheckedIOException closeFailure) {
                 e.addSuppressed(closeFailure);
             }
-            throw new UncheckedIOException("Failed to buffer R-tree build records.", e);
+            throw new UncheckedIOException("Failed to write R-tree build records.", e);
         }
     }
 
@@ -192,44 +202,35 @@ public class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Closeabl
         if (rows.rowCount() == 0) {
             return Collections.emptyList();
         }
-        try (BufferedRows current = rows) {
-            RTreeIndexFile.Metadata meta = current.metadata();
-            if (presorted) {
-                try (Cursor<Entry> input = current.entries.open()) {
-                    return Collections.singletonList(writeFile(current, meta, input));
-                }
-            } else {
-                current.verifyUniqueIds();
-                try (RTreeSpillSorter<SortedEntry> sorter =
-                        new RTreeSpillSorter<>(bufferRows, SORTED_CODEC, HILBERT_ORDER)) {
-                    prepareSort(current, sorter);
-                    try (Cursor<SortedEntry> sorted = sorter.open()) {
-                        return Collections.singletonList(
-                                writeFile(
-                                        current,
-                                        meta,
-                                        () -> Objects.requireNonNull(sorted.next()).entry));
-                    }
-                }
+        try (BufferedRows current = rows;
+                PageWriter writer = pages) {
+            if (!presorted) {
+                writeSortedLeaves(current, writer);
             }
+            writer.finishTree();
+            RTreeIndexFile.Metadata meta = current.metadata();
+            PositionOutputStream output = writer.output();
+            writeRowBlock(output, current.nulls);
+            writeRowBlock(output, current.nonNulls);
+            output.write(meta.bytes);
+            return Collections.singletonList(
+                    new ResultEntry(writer.filePath, meta.rowCount(), meta.bytes));
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to write R-tree index.", e);
         }
     }
 
-    private ResultEntry writeFile(
-            BufferedRows current, RTreeIndexFile.Metadata meta, Cursor<Entry> sorted)
-            throws IOException {
-        String filePath = files.newFilePath("rtree");
-        try (PositionOutputStream output = files.newOutputStream(filePath)) {
-            output.write(meta.bytes);
-            if (meta.items > 0) {
-                writeLevels(output, sorted, meta.items);
+    private void writeSortedLeaves(BufferedRows current, PageWriter writer) throws IOException {
+        current.verifyUniqueIds();
+        try (RTreeSpillSorter<SortedEntry> sorter =
+                new RTreeSpillSorter<>(bufferRows, SORTED_CODEC, HILBERT_ORDER)) {
+            prepareSort(current, sorter);
+            try (Cursor<SortedEntry> sorted = sorter.open()) {
+                for (SortedEntry entry = sorted.next(); entry != null; entry = sorted.next()) {
+                    writer.addLeaf(entry.entry);
+                }
             }
-            writeRowBlock(output, current.nulls);
-            writeRowBlock(output, current.nonNulls);
         }
-        return new ResultEntry(filePath, meta.rowCount(), meta.bytes);
     }
 
     private void prepareSort(BufferedRows data, RTreeSpillSorter<SortedEntry> sorter)
@@ -256,26 +257,6 @@ public class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Closeabl
         return HILBERT_CURVE.index(
                 normalize(x, bounds.minX(), bounds.maxX()),
                 normalize(y, bounds.minY(), bounds.maxY()));
-    }
-
-    private void writeLevels(PositionOutputStream output, Cursor<Entry> leaves, int items)
-            throws IOException {
-        RTreeSpillBuffer<Entry> parents = newEntryBuffer();
-        try {
-            long nextPage = writeLevel(output, leaves, items, 0, 0, parents);
-            int depth = 1;
-            while (parents.size() > 1) {
-                RTreeSpillBuffer<Entry> level = parents;
-                parents = newEntryBuffer();
-                try (RTreeSpillBuffer<Entry> previous = level;
-                        Cursor<Entry> input = previous.open()) {
-                    nextPage =
-                            writeLevel(output, input, previous.size(), depth++, nextPage, parents);
-                }
-            }
-        } finally {
-            parents.close();
-        }
     }
 
     private RTreeSpillBuffer<Entry> newEntryBuffer() {
@@ -344,9 +325,79 @@ public class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Closeabl
     public void close() {
         finished = true;
         try {
-            rows.close();
+            closeAll(Arrays.asList(pages, rows));
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to clean up R-tree build records.", e);
+        }
+    }
+
+    private final class PageWriter implements Closeable {
+        private final List<Entry> leafPage = new ArrayList<>(pageSize);
+        private final RTreeSpillBuffer<Entry> leafSummaries = newEntryBuffer();
+        private @Nullable PositionOutputStream output;
+        private String filePath;
+
+        private PositionOutputStream output() throws IOException {
+            if (output == null) {
+                filePath = files.newFilePath("rtree");
+                output = files.newOutputStream(filePath);
+            }
+            return output;
+        }
+
+        private void addLeaf(Entry entry) throws IOException {
+            leafPage.add(entry);
+            if (leafPage.size() == pageSize) {
+                flushLeafPage();
+            }
+        }
+
+        private void flushLeafPage() throws IOException {
+            if (!leafPage.isEmpty()) {
+                writeLevel(
+                        output(),
+                        RTreeSpillBuffer.inMemory(leafPage),
+                        leafPage.size(),
+                        0,
+                        leafSummaries.size(),
+                        leafSummaries);
+                leafPage.clear();
+            }
+        }
+
+        private void finishTree() throws IOException {
+            flushLeafPage();
+            long nextPage = leafSummaries.size();
+            RTreeSpillBuffer<Entry> parents = leafSummaries;
+            try {
+                int depth = 1;
+                while (parents.size() > 1) {
+                    RTreeSpillBuffer<Entry> level = parents;
+                    parents = newEntryBuffer();
+                    try (RTreeSpillBuffer<Entry> previous = level;
+                            Cursor<Entry> input = previous.open()) {
+                        nextPage =
+                                writeLevel(
+                                        output(),
+                                        input,
+                                        previous.size(),
+                                        depth++,
+                                        nextPage,
+                                        parents);
+                    }
+                }
+            } finally {
+                parents.close();
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            leafPage.clear();
+            try (PositionOutputStream stream = output) {
+                output = null;
+                leafSummaries.close();
+            }
         }
     }
 
@@ -357,6 +408,7 @@ public class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Closeabl
         private final RTreeSpillBuffer<Long> nonNulls =
                 new RTreeSpillBuffer<>(bufferRows, ROW_CODEC, spillBudget, Long.BYTES);
         private BoundingBox bounds = BoundingBox.empty();
+        private int items;
         private long firstRow = Long.MAX_VALUE;
         private long lastRow = -1;
         private boolean unorderedIds;
@@ -365,7 +417,8 @@ public class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Closeabl
             return nulls.size() + nonNulls.size();
         }
 
-        private void add(@Nullable BoundingBox box, long rowId) throws IOException {
+        @Nullable
+        private Entry add(@Nullable BoundingBox box, long rowId) throws IOException {
             unorderedIds |= rowId <= lastRow;
             firstRow = Math.min(firstRow, rowId);
             lastRow = Math.max(lastRow, rowId);
@@ -375,20 +428,16 @@ public class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Closeabl
                 nonNulls.add(rowId);
                 if (!box.isEmpty()) {
                     bounds = bounds.union(box);
-                    entries.add(new Entry(box, rowId));
+                    items++;
+                    return new Entry(box, rowId);
                 }
             }
+            return null;
         }
 
         private RTreeIndexFile.Metadata metadata() {
             return new RTreeIndexFile.Metadata(
-                    pageSize,
-                    entries.size(),
-                    nulls.size(),
-                    nonNulls.size(),
-                    firstRow,
-                    lastRow,
-                    bounds);
+                    pageSize, items, nulls.size(), nonNulls.size(), firstRow, lastRow, bounds);
         }
 
         private void verifyUniqueIds() throws IOException {

@@ -169,7 +169,7 @@ Global settings use the `rtree-index.` prefix. Field overrides in
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `rtree-index.page-size` | `256` | Entries per page, from 2 to 4096. |
+| `rtree-index.page-size` | `4096` | Maximum entries per page, from 2 to 4096. |
 | `rtree-index.partition-row-count` | `65536` | Maximum source rows per file, including null and empty geometries, from 1 to 10000000. Large builds spill sorting records to local disk. |
 | `rtree-index.read-cache-size` | `8 MiB` | Maximum cached page bytes across all readers from one indexer. Zero disables caching. Cache keys and other Java object overhead are additional. |
 | `rtree-index.read-batch-size` | `1 MiB` | Maximum page bytes per read batch, from 4 KiB to 16 MiB; at least one page is read. Temporary merge buffers can add another batch of bytes. |
@@ -193,11 +193,14 @@ answered from metadata counts without reading the row-ID block.
 
 ## File Format, Version 1
 
-All integers and IEEE 754 doubles use big-endian byte order. The 80-byte header
-is also stored verbatim in `GlobalIndexIOMeta.metadata`. A manifest entry records the number of
-source rows in that physical file, including null and empty geometries.
+All integers and IEEE 754 doubles use big-endian byte order. The file starts with
+tree pages and ends with an 80-byte footer after both row-ID blocks. The writer
+streams each completed leaf page and keeps its summary for the parent level.
+It also stores the footer bytes in `GlobalIndexIOMeta.metadata` for file pruning.
+A manifest entry records the number of source rows in that physical file,
+including null and empty geometries.
 
-| Offset | Type | Meaning |
+| Footer offset | Type | Meaning |
 | --- | --- | --- |
 | 0 | int32 | Magic `0x50525431` (`PRT1`). |
 | 4 | int32 | Layout version, `1`. The magic identifies the file family. |
@@ -209,7 +212,7 @@ source rows in that physical file, including null and empty geometries.
 | 28 | int64 | Minimum relative source row ID. |
 | 36 | int64 | Maximum relative source row ID. |
 | 44 | 4 x float64 | Global bbox: minX, minY, maxX, maxY. |
-| 76 | uint32 | CRC32 of header bytes 0 through 75. |
+| 76 | uint32 | CRC32 of footer bytes 0 through 75. |
 
 An empty tree has zero pages and bbox
 `(+Infinity, +Infinity, -Infinity, -Infinity)`.
@@ -220,7 +223,7 @@ int64 ID, and a trailing CRC32 over all preceding page bytes. Unused slots are
 zero-filled. Level zero contains relative row IDs; higher levels contain page
 IDs whose level is one lower. The root is the final page.
 
-After the pages, V1 stores the following two blocks in order.
+After the pages, V1 stores the following two blocks and then the footer.
 
 ```text
 [null IDs as int64][CRC32 of null IDs][non-null IDs as int64][CRC32 of non-null IDs]

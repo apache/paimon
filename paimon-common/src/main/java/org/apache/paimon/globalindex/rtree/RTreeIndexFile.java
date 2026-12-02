@@ -37,7 +37,7 @@ final class RTreeIndexFile {
 
     static final int MAGIC = 0x50525431;
     static final int VERSION = 1;
-    static final int HEADER_SIZE = 80;
+    static final int FOOTER_SIZE = 80;
     static final int MAX_ROWS_PER_FILE = 10_000_000;
     static final int ROW_BLOCK_BUFFER_BYTES = 64 * 1024;
 
@@ -137,7 +137,7 @@ final class RTreeIndexFile {
             this.firstRow = firstRow;
             this.lastRow = lastRow;
             this.bounds = bounds;
-            bytes = new byte[HEADER_SIZE];
+            bytes = new byte[FOOTER_SIZE];
             ByteBuffer buffer = ByteBuffer.wrap(bytes);
             buffer.putInt(MAGIC)
                     .putInt(VERSION)
@@ -153,8 +153,8 @@ final class RTreeIndexFile {
         }
 
         private Metadata(byte[] bytes) throws IOException {
-            if (bytes == null || bytes.length != HEADER_SIZE) {
-                throw new IOException("Missing or invalid R-tree header.");
+            if (bytes == null || bytes.length != FOOTER_SIZE) {
+                throw new IOException("Missing or invalid R-tree footer.");
             }
             verify(bytes);
             ByteBuffer buffer = ByteBuffer.wrap(bytes);
@@ -183,7 +183,7 @@ final class RTreeIndexFile {
                     || (long) nulls + nonNulls - 1 > lastRow - firstRow
                     || (nulls + nonNulls == 1 && firstRow != lastRow)
                     || pages != pageCount(items, pageSize)) {
-                throw new IOException("Invalid R-tree header counts or row range.");
+                throw new IOException("Invalid R-tree footer counts or row range.");
             }
             levelStarts = levelStarts(items, pageSize);
             if (items == 0) {
@@ -224,11 +224,11 @@ final class RTreeIndexFile {
         }
 
         long rowsOffset() {
-            return HEADER_SIZE + (long) pages * pageBytes(pageSize);
+            return (long) pages * pageBytes(pageSize);
         }
 
         long fileSize() {
-            return rowsOffset() + (long) rowCount() * Long.BYTES + 8;
+            return rowsOffset() + (long) rowCount() * Long.BYTES + 2 * Integer.BYTES + FOOTER_SIZE;
         }
     }
 

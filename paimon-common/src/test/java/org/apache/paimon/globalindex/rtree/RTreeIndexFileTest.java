@@ -63,7 +63,7 @@ class RTreeIndexFileTest {
                                             Collections.singletonList(new Range(0, 1)),
                                             executor))
                     .isInstanceOf(IllegalArgumentException.class)
-                    .hasRootCauseMessage("Invalid R-tree header counts or row range.");
+                    .hasRootCauseMessage("Invalid R-tree footer counts or row range.");
         } finally {
             executor.shutdownNow();
         }

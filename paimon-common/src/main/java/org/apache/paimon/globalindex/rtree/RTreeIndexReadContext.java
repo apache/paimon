@@ -199,14 +199,14 @@ final class RTreeIndexReadContext {
     static final class FileKey {
         private final Path path;
         private final long size;
-        private final byte[] header;
+        private final byte[] footer;
         private final int hash;
 
-        FileKey(GlobalIndexIOMeta file, byte[] header) {
+        FileKey(GlobalIndexIOMeta file, byte[] footer) {
             path = file.filePath();
             size = file.fileSize();
-            this.header = Arrays.copyOf(header, header.length);
-            hash = 31 * Objects.hash(path, size) + Arrays.hashCode(header);
+            this.footer = Arrays.copyOf(footer, footer.length);
+            hash = 31 * Objects.hash(path, size) + Arrays.hashCode(footer);
         }
 
         @Override
@@ -222,7 +222,7 @@ final class RTreeIndexReadContext {
             FileKey that = (FileKey) other;
             return size == that.size
                     && path.equals(that.path)
-                    && Arrays.equals(header, that.header);
+                    && Arrays.equals(footer, that.footer);
         }
     }
 

@@ -28,7 +28,7 @@ public class RTreeIndexOptions {
     public static final ConfigOption<Integer> PAGE_SIZE =
             ConfigOptions.key("rtree-index.page-size")
                     .intType()
-                    .defaultValue(256)
+                    .defaultValue(4096)
                     .withDescription("Maximum entries in an R-tree page, from 2 to 4096.");
 
     public static final ConfigOption<Integer> PARTITION_ROW_COUNT =
