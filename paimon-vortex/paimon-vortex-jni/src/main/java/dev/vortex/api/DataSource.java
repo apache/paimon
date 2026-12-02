@@ -83,8 +83,8 @@ public final class DataSource implements AutoCloseable {
                         : 0;
         long filterPtr =
                 options.filter().isPresent() ? options.filter().get().nativePointer() : 0;
-        long rangeBegin = optionalLongOrZero(options.rowRangeBegin());
-        long rangeEnd = optionalLongOrZero(options.rowRangeEnd());
+        OptionalLong rangeBegin = options.rowRangeBegin();
+        OptionalLong rangeEnd = options.rowRangeEnd();
         long[] selectionIndices =
                 options.selectionIndices().isPresent()
                         ? options.selectionIndices().get()
@@ -94,7 +94,7 @@ public final class DataSource implements AutoCloseable {
                         ? options.selectionRoaringBitmap().get()
                         : null;
         byte selectionMode = options.selectionMode().code();
-        long limit = optionalLongOrZero(options.limit());
+        OptionalLong limit = options.limit();
         boolean ordered = options.ordered();
 
         long scanPtr =
@@ -102,13 +102,17 @@ public final class DataSource implements AutoCloseable {
                         pointer,
                         projectionPtr,
                         filterPtr,
-                        rangeBegin,
-                        rangeEnd,
+                        rangeBegin.isPresent(),
+                        rangeBegin.orElse(0),
+                        rangeEnd.isPresent(),
+                        rangeEnd.orElse(0),
                         selectionIndices,
                         selectionRoaringBitmap,
                         selectionMode,
-                        limit,
-                        ordered);
+                        limit.isPresent(),
+                        limit.orElse(0),
+                        ordered,
+                        0);
         return Scan.fromPointer(session, scanPtr);
     }
 
@@ -118,9 +122,5 @@ public final class DataSource implements AutoCloseable {
             NativeDataSource.free(pointer);
             pointer = 0;
         }
-    }
-
-    private static long optionalLongOrZero(OptionalLong opt) {
-        return opt.isPresent() ? opt.getAsLong() : 0;
     }
 }
