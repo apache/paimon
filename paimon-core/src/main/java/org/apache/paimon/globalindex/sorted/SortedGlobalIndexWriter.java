@@ -29,6 +29,8 @@ import org.apache.paimon.globalindex.GlobalIndexWriter;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.SortedGlobalIndexer;
+import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
+import org.apache.paimon.globalindex.rtree.RTreeIndexOptions;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
@@ -42,14 +44,16 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.io.Serializable;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.createGlobalIndexFileReadWrite;
-import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.createIndexWriter;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.toIndexFileMetas;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -63,6 +67,7 @@ public class SortedGlobalIndexWriter implements Serializable {
     private final FileStoreTable table;
     private final RowType rowType;
     private final Options options;
+    @Nullable private transient Path spillDirectory;
     private Options indexOptions;
 
     private List<DataField> indexFields;
@@ -108,8 +113,20 @@ public class SortedGlobalIndexWriter implements Serializable {
     }
 
     public long recordsPerRange() {
-        return (long)
-                (indexOptions.get(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE) * FLOATING);
+        long target = targetRecordsPerFile();
+        return RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType)
+                ? target
+                : (long) (target * FLOATING);
+    }
+
+    public long targetRecordsPerFile() {
+        return RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType)
+                ? indexOptions.get(RTreeIndexOptions.PARTITION_ROW_COUNT)
+                : indexOptions.get(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE);
+    }
+
+    public void withSpillDirectory(Path spillDirectory) {
+        this.spillDirectory = spillDirectory;
     }
 
     public Options indexOptions() {
@@ -137,7 +154,7 @@ public class SortedGlobalIndexWriter implements Serializable {
 
     /** Creates a task writer which owns file rotation and source-row coverage semantics. */
     public SortedSingleColumnIndexWriter createTaskWriter(Range rowRange) throws IOException {
-        if (keyExtractor.isIdentity()) {
+        if (keyExtractor.oneKeyPerRow()) {
             return new SortedSingleColumnIndexWriter(recordsPerRange(), this::createWriter);
         }
         return SortedSingleColumnIndexWriter.forSourceRowCount(rowRange.count(), createWriter());
@@ -147,8 +164,13 @@ public class SortedGlobalIndexWriter implements Serializable {
         if (fileReadWrite == null) {
             fileReadWrite = createGlobalIndexFileReadWrite(table);
         }
+        SortedGlobalIndexer indexer =
+                (SortedGlobalIndexer) GlobalIndexer.create(indexType, indexFields, indexOptions);
         GlobalIndexWriter indexWriter =
-                createIndexWriter(fileReadWrite, indexType, indexFields, indexOptions);
+                indexer.createSortedWriter(
+                        fileReadWrite,
+                        spillDirectory,
+                        new CoreOptions(options).writeBufferSpillDiskSize().getBytes());
         if (!(indexWriter instanceof GlobalIndexSingleColumnWriter)) {
             throw new RuntimeException(
                     "Unexpected implementation, the index writer of "

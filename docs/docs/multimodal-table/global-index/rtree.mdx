@@ -50,9 +50,10 @@ CALL sys.create_global_index(
 );
 ```
 
-Flink computes a Hilbert key from each envelope center, range-shuffles and
-sorts the keys within each table partition, then rolls the sorted stream into
-files. Subsequent builds rescan and replace the indexes of affected partitions.
+Flink uses the sorted index topology. It groups source rows into contiguous
+row-ID ranges within each partition, computes Hilbert keys from envelope centers,
+and range-shuffles and sorts each group before rolling index files. Subsequent
+builds index new or changed row-ID ranges.
 Queries can prune files using their XY bounds in the index metadata before
 opening them. Geometry data can be queried through Paimon's Java API or the
 [Spatial predicates in Spark SQL](#spark-sql) described below.
@@ -175,8 +176,8 @@ Global settings use the `rtree-index.` prefix. Field overrides in
 | `rtree-index.read-file-concurrency` | `4` | Maximum physical index files traversed concurrently across all shards sharing an indexer, including null predicates. A value of 1 serializes file reads within that indexer. |
 | `rtree-index.read-cache-pages` | unset | Legacy shared cache budget in pages of the configured page size. Used only if explicitly set and `read-cache-size` is absent. |
 
-For a larger tree, increase `rtree-index.partition-row-count`. Flink sorts a
-whole table partition before rolling index files.
+For a larger tree, increase `rtree-index.partition-row-count`. Flink sorts
+each contiguous row-ID range before rolling index files.
 
 Readers sharing one indexer queue excess file traversals before submitting work to the
 global-index executor. The executor can further limit effective concurrency. Each active

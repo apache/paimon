@@ -18,6 +18,7 @@
 
 package org.apache.paimon.globalindex.rtree;
 
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
@@ -159,7 +160,9 @@ public class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Closeabl
         BoundingBox bounds =
                 key == null
                         ? null
-                        : presorted ? (BoundingBox) key : BoundingBox.fromWkb((byte[]) key);
+                        : presorted
+                                ? RTreeIndexKeyExtractor.bounds((InternalRow) key)
+                                : BoundingBox.fromWkb((byte[]) key);
         append(bounds, relativeRowId);
     }
 

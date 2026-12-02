@@ -699,18 +699,17 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             checkState(globalIndex != null, "Global index meta must not be null.");
             RowRangeIndex rowRangeIndex =
                     rowRangeIndexes.get(Pair.of(indexEntry.partition(), indexEntry.bucket()));
-            for (Range indexRange : globalIndex.coveredRowRanges()) {
-                if (rowRangeIndex == null || !rowRangeIndex.contains(indexRange)) {
-                    return Optional.of(
-                            new RuntimeException(
-                                    String.format(
-                                            "Global index row ID existence conflict: index file '%s' "
-                                                    + "references row range %s, but this range "
-                                                    + "is not fully covered by current data "
-                                                    + "files. The referenced row IDs may have been "
-                                                    + "reassigned or removed by a concurrent commit.",
-                                            indexEntry.indexFile().fileName(), indexRange)));
-                }
+            Range indexRange = globalIndex.rowRange();
+            if (rowRangeIndex == null || !rowRangeIndex.contains(indexRange)) {
+                return Optional.of(
+                        new RuntimeException(
+                                String.format(
+                                        "Global index row ID existence conflict: index file '%s' "
+                                                + "references row range %s, but this range "
+                                                + "is not fully covered by current data "
+                                                + "files. The referenced row IDs may have been "
+                                                + "reassigned or removed by a concurrent commit.",
+                                        indexEntry.indexFile().fileName(), indexRange)));
             }
         }
         return Optional.empty();

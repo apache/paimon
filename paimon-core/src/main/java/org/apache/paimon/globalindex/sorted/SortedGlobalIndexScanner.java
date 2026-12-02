@@ -20,7 +20,6 @@ package org.apache.paimon.globalindex.sorted;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
-import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexRefreshPlanner;
 import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.manifest.IndexManifestEntry;
@@ -44,7 +43,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.currentIndexEntries;
@@ -127,15 +125,6 @@ public class SortedGlobalIndexScanner implements Serializable {
     }
 
     public Optional<ScanResult<DataSplit>> incrementalScan() {
-        return incrementalScan(false);
-    }
-
-    /** Rebuilds all the rows of each changed partition in one key order. */
-    public Optional<ScanResult<DataSplit>> scanPartitionsToRebuild() {
-        return incrementalScan(true);
-    }
-
-    private Optional<ScanResult<DataSplit>> incrementalScan(boolean rebuildPartitions) {
         SnapshotReader snapshotReader = table.newSnapshotReader();
         if (partitionPredicate != null) {
             snapshotReader = snapshotReader.withPartitionFilter(partitionPredicate);
@@ -144,7 +133,7 @@ public class SortedGlobalIndexScanner implements Serializable {
                 this.snapshot != null
                         ? this.snapshot
                         : snapshotReader.snapshotManager().latestSnapshot();
-        if (snapshot == null || snapshot.nextRowId() == null || snapshot.nextRowId() <= 0) {
+        if (snapshot == null) {
             return Optional.empty();
         }
         snapshotReader = withManifestEntryFilter(snapshotReader.withSnapshot(snapshot));
@@ -165,33 +154,12 @@ public class SortedGlobalIndexScanner implements Serializable {
         if (rangesToBuild.isEmpty()) {
             return Optional.empty();
         }
-        List<DataSplit> splits = snapshotReader.withRowRanges(rangesToBuild).read().dataSplits();
-        if (rebuildPartitions && !currentIndexes.isEmpty()) {
-            Set<BinaryRow> partitions =
-                    splits.stream().map(DataSplit::partition).collect(Collectors.toSet());
-            deletedIndexEntries.forEach(entry -> partitions.add(entry.partition()));
-            if (partitions.isEmpty()) {
-                return Optional.empty();
-            }
-            currentIndexes.stream()
-                    .filter(entry -> partitions.contains(entry.partition()))
-                    .forEach(deletedIndexEntries::add);
-            splits =
-                    withManifestEntryFilter(
-                                    table.newSnapshotReader()
-                                            .withSnapshot(snapshot)
-                                            .withPartitionFilter(
-                                                    PartitionPredicate.fromMultiple(
-                                                            table.schema().logicalPartitionType(),
-                                                            partitions)))
-                            .read()
-                            .dataSplits();
-        }
+        snapshotReader = snapshotReader.withRowRanges(rangesToBuild);
         return Optional.of(
                 new ScanResult<>(
                         snapshot.id(),
                         RowRangeIndex.create(rangesToBuild),
-                        splits,
+                        snapshotReader.read().dataSplits(),
                         new ArrayList<>(deletedIndexEntries)));
     }
 

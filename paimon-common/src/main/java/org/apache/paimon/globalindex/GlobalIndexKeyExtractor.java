@@ -39,6 +39,11 @@ public interface GlobalIndexKeyExtractor extends Serializable {
         return false;
     }
 
+    /** Whether every source row contributes exactly one key, which may be null. */
+    default boolean oneKeyPerRow() {
+        return isIdentity();
+    }
+
     /** Creates an extractor which emits exactly one key for every source value, including null. */
     static GlobalIndexKeyExtractor identity(DataType keyType) {
         return new IdentityKeyExtractor(keyType);

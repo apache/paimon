@@ -61,6 +61,7 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 
 /** Exercises Flink's range sort and metadata pruning on a GEOMETRY column. */
 public class RTreeIndexITCase extends CatalogITCaseBase {
@@ -74,7 +75,25 @@ public class RTreeIndexITCase extends CatalogITCaseBase {
         append(table, GenericRow.of(1, point(5, 5), BinaryString.fromString("p2")));
         append(table, GenericRow.of(2, point(1, 1), BinaryString.fromString("p1")));
 
-        buildIndex(name, null, 1);
+        buildIndex(name, null, 64);
+        sql(
+                "CALL sys.create_global_index(`table` => 'default.partitioned_shapes', "
+                        + "index_column => 'id', index_type => 'btree')");
+        assertThat(indexEntries(table))
+                .extracting(
+                        IndexManifestEntry::partition,
+                        entry -> entry.indexFile().globalIndexMeta().rowRange())
+                .containsExactlyInAnyOrderElementsOf(
+                        table.store().newIndexFileHandler()
+                                .scan(table.snapshotManager().latestSnapshot(), "btree").stream()
+                                .map(
+                                        entry ->
+                                                tuple(
+                                                        entry.partition(),
+                                                        entry.indexFile()
+                                                                .globalIndexMeta()
+                                                                .rowRange()))
+                                .collect(Collectors.toList()));
         Predicate all = new PredicateBuilder(table.rowType()).bboxIntersects(1, 0, 0, 10, 10);
         assertThat(query(table, all)).containsExactlyInAnyOrder(0, 1, 2);
 
@@ -83,28 +102,23 @@ public class RTreeIndexITCase extends CatalogITCaseBase {
                         + "index_column => 'geom', index_type => 'rtree', partitions => 'pt=p2')");
         List<IndexManifestEntry> retained = indexEntries(table);
         assertThat(retained)
-                .hasSize(2)
-                .allSatisfy(
-                        entry ->
-                                assertThat(entry.indexFile().globalIndexMeta().rowRange())
-                                        .isEqualTo(new Range(0, 2)));
-        assertThat(retained)
-                .flatExtracting(entry -> entry.indexFile().globalIndexMeta().coveredRowRanges())
-                .containsExactly(new Range(0, 0), new Range(2, 2));
+                .extracting(entry -> entry.indexFile().globalIndexMeta().rowRange())
+                .containsExactlyInAnyOrder(new Range(0, 0), new Range(2, 2));
         assertThat(query(table, all)).containsExactlyInAnyOrder(0, 1, 2);
         Predicate otherPartition =
                 new PredicateBuilder(table.rowType()).bboxIntersects(1, 4, 4, 6, 6);
         assertThat(query(table, otherPartition)).containsExactly(1);
 
-        buildIndex(name, "pt=p2", 1);
-        assertThat(indexEntries(table)).hasSize(3).containsAll(retained);
+        buildIndex(name, "pt=p2", 64);
+        List<IndexManifestEntry> previous = indexEntries(table);
+        assertThat(previous).hasSize(3).containsAll(retained);
 
         append(table, GenericRow.of(3, point(7, 7), BinaryString.fromString("p2")));
-        buildIndex(name, null, 1);
-        assertThat(indexEntries(table)).hasSize(4).containsAll(retained);
+        buildIndex(name, null, 64);
+        assertThat(indexEntries(table)).hasSize(4).containsAll(previous);
         assertThat(query(table, all)).containsExactlyInAnyOrder(0, 1, 2, 3);
         long snapshotId = table.snapshotManager().latestSnapshot().id();
-        buildIndex(name, null, 1);
+        buildIndex(name, null, 64);
         assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(snapshotId);
     }
 

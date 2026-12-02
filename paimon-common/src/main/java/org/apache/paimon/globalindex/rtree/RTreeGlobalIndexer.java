@@ -19,10 +19,11 @@
 package org.apache.paimon.globalindex.rtree;
 
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
+import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
-import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.ResultEntry;
+import org.apache.paimon.globalindex.SortedGlobalIndexer;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.globalindex.sorted.SortedSingleColumnIndexWriter;
@@ -44,7 +45,7 @@ import java.util.stream.Collectors;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Immutable R-tree with bounded-memory builds and demand-loaded pages. */
-public class RTreeGlobalIndexer implements GlobalIndexer {
+public class RTreeGlobalIndexer implements SortedGlobalIndexer {
 
     private final DataField field;
     private final int pageSize;
@@ -92,7 +93,13 @@ public class RTreeGlobalIndexer implements GlobalIndexer {
                         rowsPerFile, () -> new RTreeIndexWriter(fileWriter, pageSize)));
     }
 
-    public RTreeIndexWriter createPresortedWriter(
+    @Override
+    public GlobalIndexKeyExtractor keyExtractor() {
+        return new RTreeIndexKeyExtractor();
+    }
+
+    @Override
+    public RTreeIndexWriter createSortedWriter(
             GlobalIndexFileWriter fileWriter, @Nullable Path spillDirectory, long spillLimit) {
         return RTreeIndexWriter.presorted(fileWriter, pageSize, spillDirectory, spillLimit);
     }

@@ -1155,8 +1155,8 @@ class RTreeGlobalIndexTest {
     void testPresortedBuildHonorsSpillBudgetAndCleansUp() throws Exception {
         java.nio.file.Path scratch = Files.createDirectory(directory.resolve("spill"));
         RTreeGlobalIndexer indexer = indexer(256, 100000, 0);
-        BoundingBox point = BoundingBox.of(1, 1, 1, 1);
-        try (RTreeIndexWriter writer = indexer.createPresortedWriter(output, scratch, 64)) {
+        Object point = new RTreeIndexKeyExtractor().key(BoundingBox.of(1, 1, 1, 1));
+        try (RTreeIndexWriter writer = indexer.createSortedWriter(output, scratch, 64)) {
             for (int i = 0; i < 65536; i++) {
                 writer.write(point, i);
             }

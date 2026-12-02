@@ -230,7 +230,8 @@ class GlobalIndexQuery {
     }
 
     boolean hasRTree() {
-        return groups.stream().anyMatch(IndexGroup::isRTree)
+        return groups.stream()
+                        .anyMatch(group -> RTreeGlobalIndexerFactory.IDENTIFIER.equals(group.type))
                 || children.stream().anyMatch(GlobalIndexQuery::hasRTree);
     }
 
@@ -395,10 +396,7 @@ class GlobalIndexQuery {
     List<Range> coveredRanges() {
         if (predicate != null) {
             return Range.sortAndMergeOverlap(
-                    groups.stream()
-                            .flatMap(group -> group.coverage.stream())
-                            .collect(Collectors.toList()),
-                    true);
+                    groups.stream().map(group -> group.range).collect(Collectors.toList()), true);
         }
         List<Range> coverage = null;
         for (GlobalIndexQuery child : children) {
@@ -622,7 +620,7 @@ class GlobalIndexQuery {
             if (group.files.isEmpty()) {
                 supported = true;
                 fields.addAll(collectFieldIds(new RowType(group.indexFields()), predicate));
-                coverage.addAll(group.coverage);
+                coverage.add(group.range);
                 continue;
             }
             Function<GlobalIndexReader, CompletableFuture<Optional<GlobalIndexResult>>> query =
@@ -650,7 +648,7 @@ class GlobalIndexQuery {
                 }
                 supported = true;
                 fields.addAll(collectFieldIds(new RowType(group.indexFields()), predicate));
-                coverage.addAll(group.coverage);
+                coverage.add(group.range);
                 // Clip in index-local coordinates before offset() iterates the retained rows.
                 result = result.or(splitRows.and(matches.get()).offset(group.range.from));
             } catch (InterruptedException e) {
@@ -702,8 +700,7 @@ class GlobalIndexQuery {
     }
 
     void serialize(DataOutputView out) throws IOException {
-        boolean hasExplicitCoverage = groups.stream().anyMatch(IndexGroup::hasExplicitCoverage);
-        out.writeByte(predicate != null ? (hasExplicitCoverage ? 3 : 0) : union ? 2 : 1);
+        out.writeByte(predicate != null ? 0 : union ? 2 : 1);
         if (predicate != null) {
             serializeBytes(out, InstantiationUtil.serializeObject(predicate));
             out.writeInt(groups.size());
@@ -716,13 +713,6 @@ class GlobalIndexQuery {
                 }
                 out.writeLong(group.range.from);
                 out.writeLong(group.range.to);
-                if (hasExplicitCoverage) {
-                    out.writeInt(group.coverage.size());
-                    for (Range range : group.coverage) {
-                        out.writeLong(range.from);
-                        out.writeLong(range.to);
-                    }
-                }
                 out.writeInt(group.files.size());
                 for (GlobalIndexIOMeta file : group.files) {
                     writeString(out, file.filePath().toString());
@@ -744,7 +734,7 @@ class GlobalIndexQuery {
 
     static GlobalIndexQuery deserialize(DataInputView in) throws IOException {
         int type = in.readByte();
-        if (type == 0 || type == 3) {
+        if (type == 0) {
             Predicate predicate;
             try {
                 predicate =
@@ -768,14 +758,6 @@ class GlobalIndexQuery {
                     extraFields.add(JsonSerdeUtil.fromJson(readString(in), DataField.class));
                 }
                 Range range = new Range(in.readLong(), in.readLong());
-                List<Range> coverage = Collections.singletonList(range);
-                if (type == 3) {
-                    int rangeCount = in.readInt();
-                    coverage = new ArrayList<>(rangeCount);
-                    for (int j = 0; j < rangeCount; j++) {
-                        coverage.add(new Range(in.readLong(), in.readLong()));
-                    }
-                }
                 List<GlobalIndexIOMeta> files = new ArrayList<>();
                 int fileCount = in.readInt();
                 for (int j = 0; j < fileCount; j++) {
@@ -785,7 +767,7 @@ class GlobalIndexQuery {
                     byte[] metadata = in.readBoolean() ? deserializedBytes(in) : null;
                     files.add(new GlobalIndexIOMeta(path, fileSize, rowCount, metadata));
                 }
-                groups.add(new IndexGroup(indexType, field, extraFields, range, coverage, files));
+                groups.add(new IndexGroup(indexType, field, extraFields, range, files));
             }
             return new GlobalIndexQuery(predicate, false, Collections.emptyList(), groups);
         }
@@ -843,9 +825,6 @@ class GlobalIndexQuery {
         /** Original global row-ID range; its start is the offset for index-relative row IDs. */
         private final Range range;
 
-        /** Rows covered by the group. The row-ID offset can span gaps between these ranges. */
-        private final List<Range> coverage;
-
         /** File paths and metadata; contains no query results or open readers. */
         private final List<GlobalIndexIOMeta> files;
 
@@ -854,18 +833,12 @@ class GlobalIndexQuery {
                 DataField field,
                 List<DataField> extraFields,
                 Range range,
-                List<Range> coverage,
                 List<GlobalIndexIOMeta> files) {
             this.type = type;
             this.field = field;
             this.extraFields = new ArrayList<>(extraFields);
             this.range = range;
-            this.coverage = coverage;
             this.files = new ArrayList<>(files);
-        }
-
-        private boolean hasExplicitCoverage() {
-            return coverage.size() != 1 || !coverage.get(0).equals(range);
         }
 
         private List<DataField> indexFields() {
@@ -885,33 +858,7 @@ class GlobalIndexQuery {
                             (type, ranges) ->
                                     ranges.forEach(
                                             (range, metas) -> {
-                                                List<Range> coverage =
-                                                        Collections.singletonList(range);
-                                                if (RTreeGlobalIndexerFactory.IDENTIFIER.equals(
-                                                        type)) {
-                                                    // Disjoint coverage is stored once for the
-                                                    // group. Resolve it
-                                                    // from the manifest before pruning any spatial
-                                                    // files.
-                                                    coverage =
-                                                            metas.stream()
-                                                                    .map(
-                                                                            meta ->
-                                                                                    meta.globalIndexMeta()
-                                                                                            .coveredRowRanges())
-                                                                    .filter(
-                                                                            covered ->
-                                                                                    !covered
-                                                                                            .isEmpty())
-                                                                    .findFirst()
-                                                                    .orElseGet(
-                                                                            Collections::emptyList);
-                                                    if (coverage.isEmpty()) {
-                                                        return;
-                                                    }
-                                                }
-                                                List<GlobalIndexIOMeta> files =
-                                                        new ArrayList<>(metas.size());
+                                                List<GlobalIndexIOMeta> files = new ArrayList<>();
                                                 for (IndexFileMeta meta : metas) {
                                                     files.add(
                                                             DataEvolutionGlobalIndexScanner
@@ -924,7 +871,6 @@ class GlobalIndexQuery {
                                                                 field,
                                                                 extraFields,
                                                                 range,
-                                                                coverage,
                                                                 files));
                                             }));
             return result;
@@ -932,10 +878,6 @@ class GlobalIndexQuery {
 
         private boolean isCompositeBTree() {
             return "btree".equals(type) && !extraFields.isEmpty();
-        }
-
-        private boolean isRTree() {
-            return RTreeGlobalIndexerFactory.IDENTIFIER.equals(type);
         }
 
         private boolean routed() {
@@ -968,7 +910,7 @@ class GlobalIndexQuery {
             // Retain the row range even when metadata proves there are no matching files.
             return selected == files
                     ? this
-                    : new IndexGroup(type, field, extraFields, range, coverage, selected);
+                    : new IndexGroup(type, field, extraFields, range, selected);
         }
 
         @Override
@@ -981,13 +923,12 @@ class GlobalIndexQuery {
                     && field.equals(that.field)
                     && extraFields.equals(that.extraFields)
                     && range.equals(that.range)
-                    && coverage.equals(that.coverage)
                     && files.equals(that.files);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(type, field, extraFields, range, coverage, files);
+            return Objects.hash(type, field, extraFields, range, files);
         }
     }
 }

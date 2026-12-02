@@ -140,7 +140,7 @@ public class GlobalIndexBuilderUtils {
         for (IndexManifestEntry entry : currentIndexes) {
             GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
             if (meta != null) {
-                indexedRanges.addAll(meta.coveredRowRanges());
+                indexedRanges.add(meta.rowRange());
             }
         }
         indexedRanges = Range.sortAndMergeOverlap(indexedRanges, true);

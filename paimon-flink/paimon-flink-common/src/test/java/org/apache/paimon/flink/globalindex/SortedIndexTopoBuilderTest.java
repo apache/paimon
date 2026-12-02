@@ -358,6 +358,7 @@ public class SortedIndexTopoBuilderTest {
         assertThat(SortedIndexTopoBuilder.supports("bitmap")).isTrue();
         assertThat(SortedIndexTopoBuilder.supports("btree")).isTrue();
         assertThat(SortedIndexTopoBuilder.supports("multivalue")).isTrue();
+        assertThat(SortedIndexTopoBuilder.supports("rtree")).isTrue();
         assertThat(SortedIndexTopoBuilder.supports("fm")).isFalse();
         assertThat(SortedIndexTopoBuilder.supports("inverted")).isFalse();
     }
