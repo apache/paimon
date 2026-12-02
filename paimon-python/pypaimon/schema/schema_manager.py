@@ -48,6 +48,10 @@ from pypaimon.schema.schema_change import (AddColumn, DropColumn, RemoveOption,
 from pypaimon.schema.table_schema import TableSchema
 
 
+# Python strips these control characters at field boundaries; the native reader keeps them.
+_PYTHON_ONLY_SEQUENCE_PADDING = re.compile(r"^\s*[\x1c-\x1f]|[\x1c-\x1f]\s*$")
+
+
 def _find_field_index(fields: List[DataField], field_name: str) -> Optional[int]:
     for i, field in enumerate(fields):
         if field.name == field_name:
@@ -1189,6 +1193,7 @@ class SchemaManager:
             ))
         highest_field_id = AtomicInteger(old_table_schema.highest_field_id)
         new_comment = old_table_schema.comment
+        sequence_option_fields = old_table_schema.fields
 
         # Get add_column_before_partition option
         add_column_before_partition = CoreOptions(Options(old_table_schema.options)).add_column_before_partition()
@@ -1233,6 +1238,9 @@ class SchemaManager:
                     _check_alter_table_option(
                         old_options, change.key, old_options.get(change.key), change.value)
                 new_options[change.key] = change.value
+                if change.key == CoreOptions.SEQUENCE_FIELD.key():
+                    # Bind the new value to the columns at this point in the batch.
+                    sequence_option_fields = list(new_fields)
             elif isinstance(change, RemoveOption):
                 if change.key == "type":
                     raise NotImplementedError(f"Change '{change.key}' is not supported yet.")
@@ -1285,7 +1293,9 @@ class SchemaManager:
         new_primary_keys = SchemaManager._apply_not_nested_column_rename(
             old_table_schema.primary_keys, rename_mappings
         )
-        new_options = SchemaManager._apply_rename_columns_to_options(new_options, rename_mappings)
+        new_options = SchemaManager._apply_rename_columns_to_options(
+            new_options, rename_mappings, sequence_option_fields, new_fields
+        )
 
         new_schema = Schema(
             fields=new_fields,
@@ -1317,7 +1327,8 @@ class SchemaManager:
 
     @staticmethod
     def _apply_rename_columns_to_options(
-        options: dict, rename_mappings: dict
+        options: dict, rename_mappings: dict,
+        sequence_option_fields: List[DataField], new_fields: List[DataField]
     ) -> dict:
         if not rename_mappings:
             return options
@@ -1332,12 +1343,33 @@ class SchemaManager:
             )
             new_options[bucket_key] = ",".join(new_bucket_columns)
 
-        sequence_field = "sequence.field"
+        sequence_field = CoreOptions.SEQUENCE_FIELD.key()
         if sequence_field in new_options:
             sequence_fields = new_options[sequence_field].split(",")
-            new_sequence_fields = SchemaManager._apply_not_nested_column_rename(
-                sequence_fields, rename_mappings
-            )
-            new_options[sequence_field] = ",".join(new_sequence_fields)
+            parsed_names = CoreOptions.from_dict(new_options).sequence_field()
+            final_names = {field.id: field.name for field in new_fields}
+            sequence_names = {
+                field.name: final_names[field.id] for field in sequence_option_fields
+                if field.id in final_names
+            }
+            # SQLContext can bind a single trailing empty entry to a real column.
+            if (len(sequence_fields) == len(parsed_names) + 1
+                    and "" not in parsed_names and sequence_names.get("")):
+                parsed_names.append("")
+
+            for i, old_name in enumerate(parsed_names):
+                entry = sequence_fields[i]
+                new_name = sequence_names.get(old_name)
+                if new_name is None or (old_name != entry and (
+                    _PYTHON_ONLY_SEQUENCE_PADDING.search(entry)
+                    or _PYTHON_ONLY_SEQUENCE_PADDING.search(new_name)
+                )):
+                    sequence_fields[i] = rename_mappings.get(entry, entry)
+                elif new_name != old_name and (
+                    old_name == entry or ("," not in new_name and new_name == new_name.strip())
+                ):
+                    # A space keeps an empty field name even at the end of the list.
+                    sequence_fields[i] = new_name or " "
+            new_options[sequence_field] = ",".join(sequence_fields)
 
         return new_options
