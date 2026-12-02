@@ -272,6 +272,12 @@ public class CdcRecordStoreWriteOperatorTest {
                 options("merge-engine", "aggregation"),
                 "aggregation.remove-record-on-delete",
                 false);
+        // partial-update with no sequence group and no remove-record-on-delete must be rejected;
+        // the merge engine would throw at compaction time if the delete reached it.
+        assertRejected(
+                options("merge-engine", "partial-update"),
+                "partial-update.remove-record-on-delete",
+                true);
         assertRejected(
                 options("merge-engine", "partial-update", "fields.ts.sequence-group", "v"),
                 "sequence group",

@@ -234,11 +234,18 @@ public class CdcRecordUtils {
                             + "table created with '%s' = 'true' removes the row instead",
                     CoreOptions.AGGREGATION_REMOVE_RECORD_ON_DELETE.key());
         }
+        boolean hasSequenceGroup =
+                table.options().keySet().stream()
+                        .anyMatch(PartialUpdateMergeFunction::isSequenceGroupOption);
         if (options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
-                && table.options().keySet().stream()
-                        .anyMatch(PartialUpdateMergeFunction::isSequenceGroupOption)) {
-            return "the partial-update merge engine retracts each sequence group by the values "
-                    + "of its sequence fields";
+                && (hasSequenceGroup || !options.partialUpdateRemoveRecordOnDelete())) {
+            return hasSequenceGroup
+                    ? "the partial-update merge engine retracts each sequence group by the values "
+                            + "of its sequence fields"
+                    : String.format(
+                            "the partial-update merge engine accepts delete records only with "
+                                    + "'%s' = 'true' or a sequence group",
+                            CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key());
         }
         return null;
     }
