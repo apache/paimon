@@ -87,6 +87,45 @@ class RTreeIndexFileTest {
         }
     }
 
+    @Test
+    void testPageCountsAtMaximumEncodableRowCount() {
+        int rows = Integer.MAX_VALUE;
+        RTreeIndexFile.Metadata footer =
+                new RTreeIndexFile.Metadata(
+                        2, rows, 0, rows, 0, rows - 1L, BoundingBox.of(0, 0, 1, 1), 0, 32);
+        GlobalIndexIOMeta file =
+                new GlobalIndexIOMeta(
+                        new Path("rtree.index"), footer.fileSize(), rows, footer.bytes);
+
+        RTreeIndexFile.Metadata actual = RTreeIndexFile.Metadata.read(file, rows);
+        assertThat(actual.rowCount()).isEqualTo(rows);
+        assertThat(actual.pages).isEqualTo(Integer.MAX_VALUE);
+        assertThat(actual.levelCounts[0]).isEqualTo(1 << 30);
+        assertThat(actual.rowsOffset()).isEqualTo(92L * rows);
+    }
+
+    @Test
+    void testRejectsRowCountOverflow() {
+        RTreeIndexFile.Metadata footer =
+                new RTreeIndexFile.Metadata(
+                        2,
+                        0,
+                        Integer.MAX_VALUE,
+                        1,
+                        0,
+                        Integer.MAX_VALUE,
+                        BoundingBox.empty(),
+                        32,
+                        32);
+        long rows = (long) Integer.MAX_VALUE + 1;
+        GlobalIndexIOMeta file =
+                new GlobalIndexIOMeta(
+                        new Path("rtree.index"), footer.fileSize(), rows, footer.bytes);
+
+        assertThatThrownBy(() -> RTreeIndexFile.Metadata.read(file, rows))
+                .hasRootCauseMessage("Invalid R-tree footer counts or row range.");
+    }
+
     private static GlobalIndexIOMeta file(int rows, long firstRow, long lastRow) {
         RTreeIndexFile.Metadata meta =
                 new RTreeIndexFile.Metadata(

@@ -171,7 +171,7 @@ Global settings use the `rtree-index.` prefix. Field overrides in
 | Option | Default | Description |
 | --- | --- | --- |
 | `rtree-index.page-size` | `4096` | Maximum entries per page, from 2 to 4096. |
-| `rtree-index.partition-row-count` | `65536` | Maximum source rows per file in a sorted build, including null and empty geometries, from 1 to 10000000. |
+| `rtree-index.partition-row-count` | `65536` | Maximum source rows per file in a sorted build, including null and empty geometries. |
 | `rtree-index.read-cache-size` | `8 MiB` | Maximum cached page bytes across all readers from one indexer. Zero disables caching. Cache keys and other Java object overhead are additional. |
 | `rtree-index.read-batch-size` | `1 MiB` | Maximum page bytes per read batch, from 4 KiB to 16 MiB; at least one page is read. Temporary merge buffers can add another batch of bytes. |
 | `rtree-index.read-file-concurrency` | `4` | Maximum physical index files traversed concurrently across all shards sharing an indexer, including null predicates. A value of 1 serializes file reads within that indexer. |
@@ -237,8 +237,8 @@ The two row-ID blocks follow the pages.
 Each nonempty block contains a portable 64-bit Roaring bitmap and trailing
 CRC32/IEEE. A zero-length block represents an empty bitmap. For `P` pages,
 the file length is `P * (12 + 40 * B) + nullBlockBytes + nonNullBlockBytes + 88`.
-Each file supports up to 10,000,000 source rows. Page capacity ranges from 2
-through 4096.
+The footer stores row counts as signed 32-bit integers. Page capacity ranges
+from 2 through 4096.
 
 Relative row IDs may be sparse. They use the logical shard's base and satisfy
 `0 <= id < logicalRowDomainSize <= Long.MAX_VALUE`. The two bitmaps are

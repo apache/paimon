@@ -120,10 +120,7 @@ public class SortedGlobalIndexWriter implements Serializable {
             return indexOptions.get(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE);
         }
         int target = indexOptions.get(RTreeIndexOptions.PARTITION_ROW_COUNT);
-        checkArgument(
-                target >= 1 && target <= RTreeIndexOptions.MAX_ROWS_PER_FILE,
-                "R-tree partition row count per file must be in [1, %s].",
-                RTreeIndexOptions.MAX_ROWS_PER_FILE);
+        checkArgument(target > 0, "R-tree partition row count per file must be positive.");
         return target;
     }
 

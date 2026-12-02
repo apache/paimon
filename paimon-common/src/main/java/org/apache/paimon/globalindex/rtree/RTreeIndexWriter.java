@@ -135,8 +135,8 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
                 relativeRowId >= 0 && relativeRowId < Long.MAX_VALUE,
                 "R-tree relative row ID must be non-negative and less than Long.MAX_VALUE.");
         checkState(
-                rowCount < RTreeIndexOptions.MAX_ROWS_PER_FILE,
-                "R-tree file exceeds the maximum source row count.");
+                rowCount < Integer.MAX_VALUE,
+                "R-tree source row count exceeds the footer's 32-bit range.");
         BoundingBox envelope =
                 key == null
                         ? null
@@ -263,12 +263,13 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
             return 0;
         }
         byte[] encoded = bitmap.serialize();
+        int blockSize = Math.addExact(encoded.length, Integer.BYTES);
         CRC32 crc = new CRC32();
         crc.update(encoded, 0, encoded.length);
         PositionOutputStream stream = output();
         stream.write(encoded);
         stream.write(ByteBuffer.allocate(Integer.BYTES).putInt((int) crc.getValue()).array());
-        return encoded.length + Integer.BYTES;
+        return blockSize;
     }
 
     private PositionOutputStream output() throws IOException {

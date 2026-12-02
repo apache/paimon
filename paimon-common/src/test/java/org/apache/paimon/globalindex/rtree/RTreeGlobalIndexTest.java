@@ -1052,7 +1052,7 @@ class RTreeGlobalIndexTest {
     }
 
     @Test
-    void testEmptyGeometryOnlyAndPhysicalRowLimit() throws Exception {
+    void testEmptyGeometryOnly() throws Exception {
         RTreeGlobalIndexer indexer = indexer(2, 0);
         GlobalIndexIOMeta file = write(indexer, Collections.singletonList(line())).get(0);
         assertThat(RTreeIndexFile.Metadata.read(file, 1).pages).isZero();
@@ -1060,20 +1060,27 @@ class RTreeGlobalIndexTest {
             assertRows(reader.visitBBoxIntersects(ref, 0, 0, 1, 1), Collections.emptyList());
             assertRows(reader.visitIsNotNull(ref), Collections.singletonList(0L));
         }
-        int maxRows = RTreeIndexOptions.MAX_ROWS_PER_FILE;
-        for (int count : new int[] {maxRows, maxRows + 1}) {
-            byte[] footer = file.metadata().clone();
-            ByteBuffer.wrap(footer).putInt(24, count).putLong(36, count - 1);
-            RTreeIndexFile.checksum(footer);
-            GlobalIndexIOMeta manifest =
-                    new GlobalIndexIOMeta(file.filePath(), file.fileSize(), count, footer);
-            if (count == maxRows) {
-                assertThat(RTreeIndexFile.Metadata.read(manifest, count).rowCount())
-                        .isEqualTo(count);
-            } else {
-                assertThatThrownBy(() -> RTreeIndexFile.Metadata.read(manifest, count))
-                        .hasRootCauseMessage("Invalid R-tree footer counts or row range.");
+    }
+
+    @Test
+    void testSingleFileWithMoreThanTenMillionRows() throws Exception {
+        int nullRows = 10_000_000;
+        RTreeGlobalIndexer indexer = indexer(4096, 0);
+        List<GlobalIndexIOMeta> files;
+        try (RTreeIndexWriter writer = indexer.createSortedWriter(output)) {
+            for (int rowId = 0; rowId < nullRows; rowId++) {
+                writer.write(null, rowId);
             }
+            writer.write(new RTreeIndexKeyExtractor().key(BoundingBox.of(1, 1, 1, 1)), nullRows);
+            files = metas(writer.finish());
+        }
+        assertThat(files).extracting(GlobalIndexIOMeta::rowCount).containsExactly(nullRows + 1L);
+        try (GlobalIndexReader reader = reader(indexer, files, nullRows + 1L)) {
+            assertThat(reader.visitIsNull(ref).join().get().results().getLongCardinality())
+                    .isEqualTo(nullRows);
+            assertRows(
+                    reader.visitBBoxIntersects(ref, 1, 1, 1, 1),
+                    Collections.singletonList((long) nullRows));
         }
     }
 

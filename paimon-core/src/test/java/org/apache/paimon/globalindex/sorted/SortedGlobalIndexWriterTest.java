@@ -147,7 +147,13 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
                     .containsExactly(2L, 1L);
         }
 
-        options.set(RTreeIndexOptions.PARTITION_ROW_COUNT, RTreeIndexOptions.MAX_ROWS_PER_FILE + 1);
+        options.set(RTreeIndexOptions.PARTITION_ROW_COUNT, 10_000_001);
+        SortedGlobalIndexWriter largeWriter =
+                new SortedGlobalIndexWriter(getTableDefault(), "rtree", options)
+                        .withIndexFields(Collections.singletonList("geom"));
+        assertThat(largeWriter.recordsPerRange()).isEqualTo(10_000_001L);
+
+        options.set(RTreeIndexOptions.PARTITION_ROW_COUNT, 0);
         SortedGlobalIndexWriter invalidWriter =
                 new SortedGlobalIndexWriter(getTableDefault(), "rtree", options)
                         .withIndexFields(Collections.singletonList("geom"));

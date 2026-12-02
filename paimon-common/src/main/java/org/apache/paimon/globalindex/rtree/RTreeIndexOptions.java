@@ -25,8 +25,6 @@ import org.apache.paimon.options.MemorySize;
 /** Options for immutable, partitioned XY R-tree indexes. */
 public class RTreeIndexOptions {
 
-    public static final int MAX_ROWS_PER_FILE = 10_000_000;
-
     public static final ConfigOption<Integer> PAGE_SIZE =
             ConfigOptions.key("rtree-index.page-size")
                     .intType()
@@ -37,7 +35,7 @@ public class RTreeIndexOptions {
             ConfigOptions.key("rtree-index.partition-row-count")
                     .intType()
                     .defaultValue(65536)
-                    .withDescription("Maximum source rows per R-tree file, from 1 to 10000000.");
+                    .withDescription("Maximum source rows per R-tree file in a sorted build.");
 
     public static final ConfigOption<Integer> READ_CACHE_PAGES =
             ConfigOptions.key("rtree-index.read-cache-pages")

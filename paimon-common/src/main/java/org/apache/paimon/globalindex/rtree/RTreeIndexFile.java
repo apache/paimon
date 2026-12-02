@@ -45,7 +45,7 @@ final class RTreeIndexFile {
     static int pageCount(int items, int pageSize) {
         int pages = 0;
         while (items > 0) {
-            items = (items + pageSize - 1) / pageSize;
+            items = 1 + (items - 1) / pageSize;
             pages += items;
             if (items == 1) {
                 break;
@@ -58,7 +58,7 @@ final class RTreeIndexFile {
         int[] counts = new int[Integer.SIZE];
         int levels = 0;
         while (items > 0) {
-            items = (items + pageSize - 1) / pageSize;
+            items = 1 + (items - 1) / pageSize;
             counts[levels++] = items;
             if (items == 1) {
                 break;
@@ -174,7 +174,7 @@ final class RTreeIndexFile {
                     || pageSize > 4096
                     || nulls < 0
                     || nonNulls < 0
-                    || (long) nulls + nonNulls > RTreeIndexOptions.MAX_ROWS_PER_FILE
+                    || (long) nulls + nonNulls > Integer.MAX_VALUE
                     || nulls + nonNulls == 0
                     || items < 0
                     || items > nonNulls
