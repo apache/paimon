@@ -70,7 +70,7 @@ private[commands] object MergeRuntimePartitions extends PredicateHelper {
   }
 
   private def isIndependentSource(table: FileStoreTable, source: LogicalPlan): Boolean = {
-    !source.exists {
+    source.find {
       case relation: DataSourceV2Relation =>
         relation.table match {
           case SparkTable(input: FileStoreTable) => input.location() == table.location()
@@ -78,9 +78,11 @@ private[commands] object MergeRuntimePartitions extends PredicateHelper {
         }
       case _: SubqueryAlias | _: Project | _: Filter | _: LocalRelation => false
       case _ => true
-    } && !source.exists(
-      _.expressions.exists(
-        expression => !expression.deterministic || SubqueryExpression.hasSubquery(expression)))
+    }.isEmpty && source
+      .find(
+        _.expressions.exists(
+          expression => !expression.deterministic || SubqueryExpression.hasSubquery(expression)))
+      .isEmpty
   }
 
   private def partitionKeys(
