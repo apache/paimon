@@ -53,6 +53,7 @@ def load_from_lerobot(
         extra_dataset_fields: Optional[Mapping[str, str]] = None,
         schema_evolution: bool = True,
         append: bool = False,
+        dataset_id=None,
         max_parallelism: Optional[int] = None,
 ) -> None:
     """Import one or more LeRobot v3 sources into a new Paimon table group.
@@ -88,6 +89,11 @@ def load_from_lerobot(
             raise ValueError('max_parallelism requires parallelism="auto".')
     if not isinstance(schema_evolution, bool):
         raise ValueError("schema_evolution must be a boolean.")
+    if dataset_id is not None:
+        if not append or not isinstance(dataset_id, str) or not dataset_id.strip():
+            raise ValueError("dataset_id requires append=True and an existing Dataset UUID.")
+        if dataset_name is not None:
+            raise ValueError("Appending Episodes keeps the existing dataset_name.")
     if dataset_name is not None:
         if isinstance(dataset_name, str):
             dataset_name = [dataset_name]
@@ -110,7 +116,8 @@ def load_from_lerobot(
     return _import_sources(
         connection, table_name, source, batch_size, options,
         _validated_source_options(source_options), tag_name, parallelism,
-        dataset_name, extra_dataset_fields, schema_evolution, append, max_parallelism)
+        dataset_name, extra_dataset_fields, schema_evolution, append,
+        dataset_id=dataset_id, max_parallelism=max_parallelism)
 
 
 def _validated_counts(info, source):

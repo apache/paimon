@@ -306,10 +306,31 @@ conn.load_from_lerobot("robot_merged", ["/data/source_a", "/data/source_b"])
 conn.append_to_lerobot("robot_merged", "/data/source_c", tag_name="after-append")
 ```
 
-The target must be a complete LeRobot table group. Table options are set during
-creation. Serialize imports to the same table group because its three component
-tables commit separately. Pass a source list to prepare multiple sources in a
-single call with Ray.
+To add Episodes to an existing Dataset, pass its `_datasets.id`:
+
+```python
+conn.append_to_lerobot("robot_merged", "/data/new_episodes", dataset_id=dataset_id)
+```
+
+The UUID and name stay unchanged. Frame/Episode indices continue within that
+Dataset; task labels and statistics are updated. FPS, robot type, and feature
+contracts must match. Without `dataset_id`, each source creates a new Dataset.
+Use full train splits. Repeating a successful call appends the Episodes again.
+
+One driver submits and commits the entire append; Ray workers can prepare its
+sources concurrently. Do not run separate `append_to_lerobot` calls against the
+same table group at the same time. The three component tables do not share a
+transaction, so interleaved appends can leave the group inconsistent. Queue
+additional appends through the same driver. To append multiple sources with
+Ray-parallel preparation:
+
+```python
+import ray
+
+ray.init(address="auto")
+conn.append_to_lerobot("robot_merged", ["/data/source_d", "/data/source_e"],
+                       parallelism=2)
+```
 
 If source C adds `humidity`, the append adds that column to `_frames`, keeps A
 and B, and reads their humidity values as null. New `extra_dataset_fields` columns

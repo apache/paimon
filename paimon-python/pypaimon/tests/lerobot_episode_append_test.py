@@ -1,0 +1,333 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+import json
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+import pypaimon.multimodal as pm
+from pypaimon.data.generic_variant import GenericVariant
+from pypaimon.multimodal.lerobot import aggregate, metadata
+from pypaimon.multimodal.lerobot.aggregate import _CONTROLS
+from pypaimon.tests import lerobot_aggregate_test as import_tests
+from pypaimon.tests.lerobot_aggregate_test import source
+
+
+import_parallelism = import_tests.import_parallelism
+ray_cluster = import_tests.ray_cluster
+pytestmark = pytest.mark.skipif(sys.version_info < (3, 10), reason="LeRobot import requires Python 3.10+")
+
+
+def _rows(conn, suffix):
+    table = conn.get_table("robot_" + suffix)
+    if suffix == "frames":
+        table = table.raw_table.copy({"blob-as-descriptor": "true"})
+        builder = table.new_read_builder()
+        data = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+        return data.sort_by([("dataset_id", "ascending"), ("index", "ascending")])
+    return table.scan().to_arrow().sort_by("id" if suffix == "datasets" else "episode_index")
+
+
+def _group(tmp_path, video=False):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    sources = [source(tmp_path / "a", video=video),
+               source(tmp_path / "b", tasks=("place", "stack"),
+                      subtasks=("grasp", "release"), frames=7, value=30, video=video)]
+    if video:
+        for uri in sources:
+            path = Path(uri[7:]) / "meta/info.json"
+            info = json.loads(path.read_text())
+            info.update(total_videos=1, total_chunks=1)
+            path.write_text(json.dumps(info))
+    conn.load_from_lerobot("robot", sources, dataset_name=["a", "b"], tag_name="before")
+    return conn, sources
+
+
+@pytest.mark.parametrize("ordinal", [0, 1])
+def test_append_episodes_keeps_dataset_and_source_local_keys(tmp_path, ordinal):
+    conn, sources = _group(tmp_path)
+    before = _rows(conn, "datasets").to_pylist()
+    target_id = before[ordinal]["id"]
+    incoming = source(tmp_path / "incoming", tasks=("stack", "new"),
+                      subtasks=("release", "new"), frames=9, value=60)
+    old_frames = _rows(conn, "frames").to_pylist()
+    old_info = json.loads(before[ordinal]["info"])
+    conn.append_to_lerobot("robot", incoming, dataset_id=target_id,
+                           batch_size=2, tag_name="after")
+    datasets = _rows(conn, "datasets").to_pylist()
+    assert [row["id"] for row in datasets] == [row["id"] for row in before]
+    assert [row["name"] for row in datasets] == ["a", "b"]
+    info = json.loads(datasets[ordinal]["info"])
+    assert info["total_frames"] == old_info["total_frames"] + 9
+    assert info["total_episodes"] == 4
+    frames = _rows(conn, "frames").to_pylist()
+    target = [row for row in frames if row["dataset_id"] == target_id]
+    assert [row["index"] for row in target] == list(range(info["total_frames"]))
+    assert [row["episode_index"] for row in target][-9:] == [2] * 4 + [3] * 5
+    assert [row["frame_index"] for row in target][-9:] == list(range(4)) + list(range(5))
+    assert [row for row in frames if row["dataset_id"] != target_id] == [
+        row for row in old_frames if row["dataset_id"] != target_id]
+    tasks = {row["task_index"]: row["task"] for row in datasets[ordinal]["tasks"]}
+    assert [tasks[row["task_index"]] for row in target][-9:] == ["stack"] * 4 + ["new"] * 5
+    local_stats = json.loads(datasets[ordinal]["stats"])
+    for name in (*_CONTROLS, "action", "observation.state"):
+        values = np.asarray([row[name] for row in target])
+        np.testing.assert_allclose(local_stats[name]["mean"], np.atleast_1d(values.mean(0)))
+        np.testing.assert_allclose(local_stats[name]["std"], np.atleast_1d(values.std(0)))
+    episodes = [row for row in _rows(conn, "episodes").to_pylist() if row["dataset_id"] == target_id]
+    assert [row["dataset_to_index"] for row in episodes] == [
+        old_info["total_frames"] // 2, old_info["total_frames"], old_info["total_frames"] + 4,
+        info["total_frames"]]
+    for episode in episodes[-2:]:
+        stats = GenericVariant.from_arrow_struct(episode["stats"]).to_python()
+        assert stats["index"]["min"] == [episode["dataset_from_index"]]
+        assert stats["episode_index"]["mean"] == [episode["episode_index"]]
+
+
+@pytest.mark.parametrize("ordinal", [0, 1])
+def test_append_episode_training_stats_and_tags(tmp_path, ordinal):
+    pytest.importorskip("torch")
+    pytest.importorskip("datasets")
+    conn, _ = _group(tmp_path)
+    target = _rows(conn, "datasets")["id"][ordinal].as_py()
+    incoming = source(tmp_path / "incoming", tasks=("new", "pick"),
+                      subtasks=("new", "reach"), frames=9)
+    conn.append_to_lerobot("robot", incoming, dataset_id=target, tag_name="after", batch_size=2)
+    for tag, length in (("before", 12), ("after", 21)):
+        dataset = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"), tag_name=tag)
+        try:
+            assert len(dataset) == length
+            samples = dataset.reader.get_items(list(range(length)))
+            for name in _CONTROLS:
+                values = np.asarray([sample[name].item() for sample in samples])
+                stats = dataset.reader.meta.stats[name]
+                for stat, expected in (("min", values.min()), ("max", values.max()),
+                                       ("mean", values.mean()), ("std", values.std()), ("count", len(values))):
+                    np.testing.assert_allclose(stats[stat], [expected], atol=1e-7)
+        finally:
+            dataset.close()
+
+
+@pytest.mark.parametrize("import_parallelism", [1, 2], indirect=True)
+def test_append_multiple_video_sources_and_episode_extensions(tmp_path, import_parallelism):
+    conn, _ = _group(tmp_path, video=True)
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    sources = [source(tmp_path / ("incoming%d" % index), video=True, value=70 + index * 30)
+               for index in range(2)]
+    for index, uri in enumerate(sources):
+        path = Path(uri[7:]) / "meta/episodes/chunk-000/file-000.parquet"
+        episodes = pq.read_table(path).append_column("vendor_note", pa.array([None, "source%d" % index]))
+        episodes = episodes.append_column("vendor/detail", pa.array([None, str(index)]))
+        pq.write_table(episodes, path)
+    original = _rows(conn, "frames").to_pylist()
+    conn.append_to_lerobot("robot", sources, dataset_id=target, batch_size=2, parallelism=import_parallelism)
+    assert _rows(conn, "datasets").num_rows == 2
+    frames = _rows(conn, "frames").to_pylist()
+    assert all(row in frames for row in original)
+    episodes = [row for row in _rows(conn, "episodes").to_pylist() if row["dataset_id"] == target]
+    assert [row["vendor_note"] for row in episodes] == [None, None, None, "source0", None, "source1"]
+    coordinates = [GenericVariant.from_arrow_struct(row["videos"]).to_python() for row in episodes]
+    pairs = [(row["camera/chunk_index"], row["camera/file_index"]) for row in coordinates]
+    assert pairs[0] == pairs[1]
+    assert pairs[2] == pairs[3]
+    assert pairs[4] == pairs[5]
+    assert len(set(pairs)) == 3
+    info = json.loads(_rows(conn, "datasets")["info"][0].as_py())
+    assert info["total_videos"] == 3
+    assert info["total_chunks"] == 2
+
+
+def test_appended_videos_remain_readable_without_original_sources(tmp_path):
+    pytest.importorskip("torch")
+    pytest.importorskip("datasets")
+    import shutil
+
+    conn, sources = _group(tmp_path, video=True)
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    incoming = source(tmp_path / "incoming", video=True, value=90)
+    conn.append_to_lerobot("robot", incoming, dataset_id=target)
+    for uri in sources + [incoming]:
+        shutil.rmtree(Path(uri[7:]))
+    dataset = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"))
+    try:
+        samples = dataset.reader.get_items([0, 5, 10])
+        assert all(sample["camera"].shape == (3, 16, 16) for sample in samples)
+        assert samples[1]["camera"].float().mean() > samples[2]["camera"].float().mean()
+        assert samples[2]["camera"].float().mean() > samples[0]["camera"].float().mean()
+    finally:
+        dataset.close()
+
+
+@pytest.mark.parametrize("failure", ["episodes", "dataset", "response"])
+def test_append_episodes_recovers_using_published_dataset_counts(tmp_path, failure):
+    conn, sources = _group(tmp_path)
+    before = _rows(conn, "datasets").to_pylist()
+    target = before[0]["id"]
+    commit, overwrite = aggregate._commit_messages, metadata._overwrite_arrow
+    calls = 0
+
+    def fail_commit(owner, messages):
+        nonlocal calls
+        calls += 1
+        if failure == "episodes" and calls == 2:
+            raise RuntimeError("injected failure")
+        return commit(owner, messages)
+
+    def fail_overwrite(table, data):
+        if failure == "response":
+            overwrite(table, data)
+        raise RuntimeError("injected failure")
+
+    with patch.object(aggregate, "_commit_messages", side_effect=fail_commit), \
+            patch.object(metadata, "_overwrite_arrow", side_effect=fail_overwrite):
+        with pytest.raises(RuntimeError, match="injected failure"):
+            conn.append_to_lerobot("robot", sources[1], dataset_id=target)
+    expected = 19 if failure == "response" else 12
+    assert _rows(conn, "frames").num_rows == expected
+    assert _rows(conn, "episodes").num_rows == (6 if failure == "response" else 4)
+    assert _rows(conn, "datasets").num_rows == 2
+    assert conn.recover_lerobot_append("robot") == []
+    if failure != "response":
+        assert _rows(conn, "datasets").to_pylist() == before
+        conn.append_to_lerobot("robot", sources[1], dataset_id=target)
+        assert _rows(conn, "frames").num_rows == 19
+
+
+@pytest.mark.parametrize("change", ["id", "fps", "feature", "name", "split"])
+def test_append_episode_rejects_invalid_target_without_writing(tmp_path, change):
+    conn, sources = _group(tmp_path)
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    before = {name: _rows(conn, name).to_pylist() for name in ("frames", "episodes", "datasets")}
+    options = {"dataset_id": target}
+    if change == "id":
+        options["dataset_id"] = "unknown"
+    elif change == "name":
+        options["dataset_name"] = "renamed"
+    else:
+        path = Path(sources[1][7:]) / "meta/info.json"
+        info = json.loads(path.read_text())
+        if change == "fps":
+            info["fps"] = 20
+        elif change == "split":
+            info["splits"] = {"train": "0:1", "test": "1:2"}
+        else:
+            info["features"]["action"]["names"] = ["other", "labels"]
+        path.write_text(json.dumps(info))
+    with pytest.raises(ValueError):
+        conn.append_to_lerobot("robot", sources[1], **options)
+    for name, rows in before.items():
+        assert _rows(conn, name).to_pylist() == rows
+
+
+def test_repeated_episode_append_then_new_dataset_append(tmp_path):
+    conn, sources = _group(tmp_path)
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    for _ in range(2):
+        conn.append_to_lerobot("robot", sources[1], dataset_id=target)
+    conn.append_to_lerobot("robot", sources[0])
+    datasets = _rows(conn, "datasets").to_pylist()
+    assert len(datasets) == 3
+    assert json.loads(datasets[0]["info"])["total_frames"] == 19
+    frames = _rows(conn, "frames").to_pylist()
+    assert [row["index"] for row in frames if row["dataset_id"] == target] == list(range(19))
+    assert _rows(conn, "episodes").num_rows == 10
+
+
+def test_episode_append_preserves_and_extends_dataset_text(tmp_path):
+    sources = [source(tmp_path / name) for name in ("a", "b", "incoming")]
+    for index, uri in enumerate(sources):
+        (Path(uri[7:]) / ("note%d.json" % index)).write_text('{"source": %d}\n' % index)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", sources[:2], extra_dataset_fields={"notes": "note*.json"})
+    before = _rows(conn, "datasets").to_pylist()
+    target = before[0]["id"]
+    conn.append_to_lerobot("robot", sources[2], dataset_id=target,
+                           extra_dataset_fields={"notes": "note*.json"})
+    after = _rows(conn, "datasets").to_pylist()
+    assert dict(after[0]["notes"]) == {"note0": '{"source": 0}\n', "note2": '{"source": 2}\n'}
+    assert after[1]["notes"] == before[1]["notes"]
+
+
+@pytest.mark.parametrize("global_stats", [True, False])
+def test_episode_append_preserves_unlabelled_subtasks(tmp_path, global_stats):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    sources = [source(tmp_path / name) for name in ("a", "incoming")]
+    for uri in sources:
+        path = Path(uri[7:]) / "data/chunk-000/file-000.parquet"
+        table = pq.read_table(path)
+        table = table.set_column(table.schema.get_field_index("subtask_index"), "subtask_index",
+                                 pa.nulls(table.num_rows, type=pa.int64()))
+        pq.write_table(table, path)
+        if not global_stats:
+            (Path(uri[7:]) / "meta/stats.json").unlink()
+    conn.load_from_lerobot("robot", sources[0])
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    conn.append_to_lerobot("robot", sources[1], dataset_id=target)
+    assert _rows(conn, "frames")["subtask_index"].null_count == 10
+    stats = _rows(conn, "datasets")["stats"][0].as_py()
+    assert stats is None if not global_stats else "subtask_index" not in json.loads(stats)
+
+
+def test_episode_append_rebuilds_missing_control_summaries(tmp_path):
+    from pypaimon.multimodal.lerobot.aggregate import _READ_CONTROL_STATS_COLUMN
+    from pypaimon.multimodal.table import _target_schema
+
+    conn, sources = _group(tmp_path)
+    rows = _rows(conn, "datasets").to_pylist()
+    for row in rows:
+        row[_READ_CONTROL_STATS_COLUMN] = None
+    table = conn.get_table("robot_datasets").raw_table
+    metadata._overwrite_arrow(table, pa.Table.from_pylist(rows, schema=_target_schema(table)))
+    conn.append_to_lerobot("robot", sources[1], dataset_id=rows[0]["id"])
+    for row in _rows(conn, "datasets").to_pylist():
+        assert set(json.loads(row[_READ_CONTROL_STATS_COLUMN])) == set(_CONTROLS)
+
+
+def test_episode_append_keeps_quantiles_when_task_ids_are_reordered(tmp_path):
+    conn, _ = _group(tmp_path)
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    incoming = source(tmp_path / "incoming", tasks=("place", "pick"), frames=9)
+    root = Path(incoming[7:])
+    frame_path = root / "data/chunk-000/file-000.parquet"
+    frames = pq.read_table(frame_path)
+    labels = np.asarray([0, 0, 0, 1, 1, 1, 0, 0, 0])
+    frames = frames.set_column(frames.schema.get_field_index("task_index"), "task_index", pa.array(labels))
+    pq.write_table(frames, frame_path)
+    episode_path = root / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(episode_path).to_pylist()
+    for row in episodes:
+        row["tasks"] = ["place", "pick", "place"]
+        values = labels[row["dataset_from_index"]:row["dataset_to_index"]]
+        for key in ("q01", "q10", "q50", "q90", "q99"):
+            row["stats/task_index/" + key] = [float(np.quantile(values, int(key[1:]) / 100))]
+    pq.write_table(pa.Table.from_pylist(episodes), episode_path)
+    conn.append_to_lerobot("robot", incoming, dataset_id=target, batch_size=2)
+    for row in _rows(conn, "episodes").to_pylist():
+        if row["dataset_id"] != target or row["episode_index"] < 2:
+            continue
+        assert row["tasks"] == ["place", "pick", "place"]
+        original = episodes[row["episode_index"] - 2]
+        values = 1 - labels[original["dataset_from_index"]:original["dataset_to_index"]]
+        stats = GenericVariant.from_arrow_struct(row["stats"]).to_python()["task_index"]
+        for key in ("q01", "q10", "q50", "q90", "q99"):
+            np.testing.assert_allclose(stats[key], [np.quantile(values, int(key[1:]) / 100)])

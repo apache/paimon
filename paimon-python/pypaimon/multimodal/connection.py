@@ -179,6 +179,7 @@ class MultimodalConnection:
             source_options=None,
             tag_name=None,
             parallelism=1,
+            dataset_id=None,
             dataset_name=None,
             extra_dataset_fields=None,
             schema_evolution=True) -> None:
@@ -186,13 +187,14 @@ class MultimodalConnection:
 
         Pass multiple sources in one call for Ray-parallel preparation. Only
         one append call may commit to a given group at a time; its three tables
-        do not share a transaction.
+        do not share a transaction. Pass dataset_id to extend an existing Dataset.
         """
         from pypaimon.multimodal.lerobot import load_from_lerobot
         load_from_lerobot(
             self, table_name, source, batch_size=batch_size,
             source_options=source_options, tag_name=tag_name,
             parallelism=parallelism, dataset_name=dataset_name,
+            dataset_id=dataset_id,
             extra_dataset_fields=extra_dataset_fields,
             schema_evolution=schema_evolution,
             append=True,
