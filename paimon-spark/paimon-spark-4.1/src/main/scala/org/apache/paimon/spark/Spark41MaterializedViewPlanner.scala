@@ -21,7 +21,7 @@ package org.apache.paimon.spark
 import org.apache.paimon.table.FileStoreTable
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
-import org.apache.spark.sql.catalyst.analysis.{FunctionRegistry, Resolver, UnresolvedFunction, UnresolvedGenerator, UnresolvedHaving, UnresolvedRelation, UnresolvedSubqueryColumnAliases, UnresolvedTableValuedFunction, UnresolvedTVFAliases}
+import org.apache.spark.sql.catalyst.analysis.{FunctionRegistry, RelationTimeTravel, Resolver, UnresolvedFunction, UnresolvedGenerator, UnresolvedHaving, UnresolvedRelation, UnresolvedSubqueryColumnAliases, UnresolvedTableValuedFunction, UnresolvedTVFAliases}
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, AttributeReference, BaseGroupingSets, Exists, Expression, Generator, InSubquery, LateralSubquery, ListQuery, Not, OuterReference, SubqueryExpression, UnresolvedWindowExpression, WindowExpression}
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, ReplaceExpressions}
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner}
@@ -67,9 +67,9 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
       namespace: Seq[String],
       parsed: LogicalPlan): (LogicalPlan, Seq[Seq[String]]) = {
     val compound = parsed.exists {
-      case _: Union | _: SetOperation | _: Generate | _: Join | _: LateralJoin | _: Unpivot |
-          _: UnresolvedTVFAliases | _: UnresolvedTableValuedFunction | _: UnresolvedWith |
-          _: WithWindowDefinition | _: GlobalLimit | _: Pivot =>
+      case _: RelationTimeTravel | _: Union | _: SetOperation | _: Generate | _: Join |
+          _: LateralJoin | _: Unpivot | _: UnresolvedTVFAliases | _: UnresolvedTableValuedFunction |
+          _: UnresolvedWith | _: WithWindowDefinition | _: GlobalLimit | _: Pivot =>
         true
       case node if node.expressions.exists(_.exists {
             case _: WindowExpression | _: UnresolvedWindowExpression => true
@@ -279,6 +279,8 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
         qualifyChildren(function)
       case reshaped @ (_: Unpivot | _: UnresolvedTVFAliases) =>
         qualifyChildren(reshaped)
+      case travel: RelationTimeTravel if travel.version.isDefined && travel.timestamp.isEmpty =>
+        travel.copy(relation = qualify(travel.relation))
       case relation: UnresolvedRelation if !relation.isStreaming && relation.options.isEmpty =>
         val parts = relation.multipartIdentifier
         if (parts.size == 1 && cteNames.exists(resolver(_, parts.head))) {

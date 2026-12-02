@@ -34,7 +34,8 @@ projections and filters from multiple Data Evolution tables with set operations,
 rows with built-in generators, and use Spark window functions.
 Nonrecursive `WITH` clauses can compose these queries. A `WHERE` clause can use
 supported predicate subqueries.
-Use the current branch head of each source table or materialized view. Unqualified source names
+Use the current branch head of each source table or materialized view, or select a source tag
+with `VERSION AS OF 'tag_name'`. Unqualified source names
 resolve in the view's database. Qualify a source name when it is in another database or catalog.
 
 ## Create a materialized view
@@ -77,6 +78,21 @@ WHERE enabled;
 
 SELECT * FROM paimon.default.pose_mv ORDER BY id;
 ```
+
+## Read a source tag
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.frozen_pose AS
+SELECT id, try_variant_get(payload, '$.pose', 'array<float>') AS pose
+FROM paimon.default.events VERSION AS OF 'published_training';
+```
+
+Each refresh resolves the tag again and pins its snapshot and historical schema for that execution.
+A tag retained after snapshot expiration remains readable. An unchanged tag does not follow new
+branch commits; moving the tag forwards or backwards rebuilds the result. Keep the tag and its
+files available throughout refresh. A missing tag fails the refresh without replacing the result.
+Repeated references to the same source must use the same tag or all read its branch head.
+Numeric snapshot IDs and timestamp selectors are not supported in materialized-view definitions.
 
 ## Refresh a materialized view
 

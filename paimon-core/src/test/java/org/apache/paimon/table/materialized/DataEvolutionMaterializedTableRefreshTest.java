@@ -68,6 +68,7 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.InstantiationUtil;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -136,6 +137,29 @@ public class DataEvolutionMaterializedTableRefreshTest {
     void tearDown() throws Exception {
         LostCommitResponse.FAIL_NEXT.set(false);
         catalog.close();
+    }
+
+    @Test
+    void testPinnedTagSurvivesRetargetingAndSerialization() throws Exception {
+        Snapshot first = append(source, event(10, 100, true));
+        source.createTag("published", first.id());
+        FileStoreTable tagged = source.copy(Collections.singletonMap("scan.tag-name", "published"));
+        MaterializedSource pinned = new MaterializedSource(tagged, INPUT_COLUMNS, null);
+        Snapshot next = append(source, event(11, 110, true));
+        source.replaceTag("published", next.id(), null);
+        source.snapshotManager().deleteSnapshot(first.id());
+        FileStoreTable restored =
+                InstantiationUtil.deserializeObject(
+                        InstantiationUtil.serializeObject(pinned.input),
+                        getClass().getClassLoader());
+        ReadBuilder read = restored.newReadBuilder().withReadType(restored.rowType().project("id"));
+        try (RecordReaderIterator<InternalRow> rows =
+                new RecordReaderIterator<>(read.newRead().createReader(read.newScan().plan()))) {
+            assertThat(rows.hasNext()).isTrue();
+            assertThat(rows.next().getInt(0)).isEqualTo(10);
+            assertThat(rows.hasNext()).isFalse();
+        }
+        assertThat(pinned.head.id()).isEqualTo(first.id());
     }
 
     @Test

@@ -653,7 +653,7 @@ public final class DataEvolutionMaterializedTableRefresh {
                 role);
     }
 
-    private static void validateReadOptions(CoreOptions options, String role) {
+    static void validateReadOptions(CoreOptions options, String role) {
         Options configuration = options.toConfiguration();
         checkArgument(
                 !options.isChainTable()
@@ -663,11 +663,14 @@ public final class DataEvolutionMaterializedTableRefresh {
                                 configuration.get(CoreOptions.SCAN_PRIMARY_BRANCH)),
                 "The materialized table %s must read a single branch.",
                 role);
+        boolean tagSource = "source".equals(role) && options.scanTagName() != null;
         checkArgument(
-                !TimeTravelUtil.hasTimeTravelOptions(configuration)
-                        && (options.startupMode() == CoreOptions.StartupMode.LATEST_FULL
-                                || options.startupMode() == CoreOptions.StartupMode.LATEST),
-                "The materialized table %s must read the current branch head.",
+                tagSource
+                        ? options.startupMode() == CoreOptions.StartupMode.FROM_SNAPSHOT
+                        : !TimeTravelUtil.hasTimeTravelOptions(configuration)
+                                && (options.startupMode() == CoreOptions.StartupMode.LATEST_FULL
+                                        || options.startupMode() == CoreOptions.StartupMode.LATEST),
+                "The materialized table %s must read the current branch head or, for sources, a tag.",
                 role);
         checkArgument(
                 !options.queryAuthEnabled(),

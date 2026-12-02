@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.materialized;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
@@ -27,6 +28,7 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.TableScan;
+import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
@@ -67,11 +69,38 @@ final class MaterializedSource {
 
     MaterializedSource(
             FileStoreTable table, List<String> columns, @Nullable RefreshState previous) {
-        checkCurrentSchema(table, "source");
+        boolean tagged = table.coreOptions().scanTagName() != null;
+        if (!tagged) {
+            checkCurrentSchema(table, "source");
+        } else {
+            DataEvolutionMaterializedTableRefresh.validateReadOptions(
+                    CoreOptions.fromMap(
+                            table.schemaManager()
+                                    .latestOrThrow("The source schema is missing.")
+                                    .options()),
+                    "source");
+        }
         this.table = table;
         SnapshotManager snapshots = table.snapshotManager();
-        this.head = snapshots.latestSnapshot();
-        this.input = head == null ? table : atSnapshot(table, head);
+        this.head =
+                tagged
+                        ? TimeTravelUtil.tryTravelToSnapshot(table).get()
+                        : snapshots.latestSnapshot();
+        if (tagged
+                && (head.schemaId() != table.schema().id()
+                        || !table.schemaManager()
+                                .schema(head.schemaId())
+                                .fields()
+                                .equals(table.schema().fields()))) {
+            throw new java.util.ConcurrentModificationException(
+                    "The source tag schema changed. Reload the table before refreshing.");
+        }
+        this.input =
+                head == null
+                        ? table
+                        : tagged
+                                ? new MaterializedSnapshotTable(table, head)
+                                : atSnapshot(table, head);
         validateBlobFields(input, columns, "source");
         this.inputType = input.rowType().project(columns);
         Long previousId = previous == null ? null : previous.sourceSnapshots().get(table.name());
@@ -82,7 +111,8 @@ final class MaterializedSource {
         if (unchanged) {
             this.start = head;
         } else {
-            this.start = sameSchema ? startSnapshot(snapshots, previousId) : null;
+            // A moved tag may point backwards or across an expired history. Rebuild safely.
+            this.start = sameSchema && !tagged ? startSnapshot(snapshots, previousId) : null;
         }
     }
 
