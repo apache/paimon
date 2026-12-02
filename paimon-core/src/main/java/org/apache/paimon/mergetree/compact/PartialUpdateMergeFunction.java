@@ -41,6 +41,7 @@ import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -51,6 +52,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.apache.paimon.CoreOptions.FIELDS_PREFIX;
 import static org.apache.paimon.CoreOptions.FIELDS_SEPARATOR;
@@ -143,6 +145,9 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     private final boolean fieldSequenceEnabled;
     private final List<WrapperWithFieldIndex<FieldAggregator>> fieldAggregators;
     private final Map<Integer, Object> emptyAccumulators;
+    /** Fields whose nullness, with the row kind, decides {@link #validateRetract}. */
+    private final int[] retractValidationFields;
+
     private final boolean removeRecordOnDelete;
     private final Set<Integer> sequenceGroupPartialDelete;
     private final boolean[] nullables;
@@ -174,14 +179,27 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         this.ignoreDelete = ignoreDelete;
         this.fieldSeqComparators = getKeySortedListFromMap(fieldSeqComparators);
         this.fieldAggregators = getKeySortedListFromMap(fieldAggregators);
+        // Aggregators that define an empty accumulator start from it, or from null for a nullable
+        // field, instead of from a leading retraction. Other fields are seeded as before.
         this.emptyAccumulators = new HashMap<>();
         fieldAggregators.forEach(
                 (i, aggregator) -> {
                     Object emptyAccumulator = aggregator.emptyAccumulator();
-                    if (!nullables[i] && emptyAccumulator != null) {
-                        emptyAccumulators.put(i, emptyAccumulator);
+                    if (emptyAccumulator != null) {
+                        emptyAccumulators.put(i, nullables[i] ? null : emptyAccumulator);
                     }
                 });
+        boolean[] sequenceFields = new boolean[getters.length];
+        fieldSeqComparators
+                .values()
+                .forEach(
+                        c ->
+                                Arrays.stream(c.compareFields())
+                                        .forEach(f -> sequenceFields[f] = true));
+        this.retractValidationFields =
+                IntStream.range(0, getters.length)
+                        .filter(i -> !nullables[i] || sequenceFields[i])
+                        .toArray();
         this.fieldSequenceEnabled = fieldSequenceEnabled;
         this.removeRecordOnDelete = removeRecordOnDelete;
         this.sequenceGroupPartialDelete = sequenceGroupPartialDelete;
@@ -240,9 +258,9 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         }
 
         if (ignoreDelete && fieldSequenceEnabled && notNullColumnFilled && !meetInsert) {
-            // The first ignored retract supplied the payload for a possible DELETE result.
-            // Start the first positive record with an empty accumulator.
-            row = new GenericRow(getters.length);
+            // The first ignored retract seeded the row, which is kept for a possible DELETE
+            // result. Its values must not be aggregated, so empty those aggregators.
+            emptyAccumulators.forEach(row::setField);
         }
         latestSequenceNumber = kv.sequenceNumber();
         if (fieldSeqComparators.isEmpty()) {
@@ -434,16 +452,10 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     }
 
     private void initRetractRow(GenericRow row, InternalRow value) {
-        // A required aggregate starts empty even if its sequence group skips every record.
-        for (int i = 0; i < getters.length; i++) {
-            if (!nullables[i]) {
-                Object field = getters[i].getFieldOrNull(value);
-                if (field == null) {
-                    throw new IllegalArgumentException("Field " + i + " can not be null");
-                }
-                row.setField(i, emptyAccumulators.getOrDefault(i, field));
-            }
-        }
+        // Seed the row as initRow does, but a retraction must not seed an aggregator with its own
+        // contribution, so those start empty, even if their sequence group skips every record.
+        initRow(row, value);
+        emptyAccumulators.forEach(row::setField);
     }
 
     private GenericRow copyRow(GenericRow row) {
@@ -461,6 +473,14 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                 throw new IllegalArgumentException("Field " + i + " can not be null");
             }
             row.setField(i, field);
+        }
+    }
+
+    private void checkNotNullFields(InternalRow value) {
+        for (int i = 0; i < getters.length; i++) {
+            if (!nullables[i] && getters[i].getFieldOrNull(value) == null) {
+                throw new IllegalArgumentException("Field " + i + " can not be null");
+            }
         }
     }
 
@@ -491,18 +511,60 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     }
 
     @Override
-    public void validateRetract(RowKind kind) {
-        // Mirrors the retract branches of add(), in the same order, from the configuration only
+    public void validateRetract(KeyValue kv) {
+        // Mirrors the retract branches of add() for a single retraction, without computing a
+        // merged result. Like initRow, reject null values of non-nullable fields first.
+        checkNotNullFields(kv.value());
         if (ignoreDelete) {
             return;
         }
         if (fieldSequenceEnabled) {
-            // retractWithSequenceGroup retracts the aggregators of sequence-group fields
-            Set<Integer> groupFields = new HashSet<>();
-            fieldSeqComparators.forEach(w -> groupFields.add(w.fieldIndex));
-            for (WrapperWithFieldIndex<FieldAggregator> field : fieldAggregators) {
-                if (groupFields.contains(field.fieldIndex)) {
-                    field.getValue().validateRetract();
+            // Visit the fields as retractWithSequenceGroup does: it retracts the aggregators of
+            // the sequence groups that the record sets, and skips groups whose sequence fields
+            // are all null.
+            Iterator<WrapperWithFieldIndex<FieldsComparator>> comparatorIter =
+                    fieldSeqComparators.iterator();
+            WrapperWithFieldIndex<FieldsComparator> curComparator =
+                    comparatorIter.hasNext() ? comparatorIter.next() : null;
+            Iterator<WrapperWithFieldIndex<FieldAggregator>> aggIter = fieldAggregators.iterator();
+            WrapperWithFieldIndex<FieldAggregator> curAgg =
+                    aggIter.hasNext() ? aggIter.next() : null;
+            boolean[] isProcessedSequenceField = new boolean[getters.length];
+            for (int i = 0; i < getters.length; i++) {
+                FieldsComparator seqComparator = null;
+                if (curComparator != null && curComparator.fieldIndex == i) {
+                    seqComparator = curComparator.getValue();
+                    curComparator = comparatorIter.hasNext() ? comparatorIter.next() : null;
+                }
+                FieldAggregator aggregator = null;
+                if (curAgg != null && curAgg.fieldIndex == i) {
+                    aggregator = curAgg.getValue();
+                    curAgg = aggIter.hasNext() ? aggIter.next() : null;
+                }
+                if (seqComparator == null
+                        || isProcessedSequenceField[i]
+                        || isEmptySequenceGroup(kv, seqComparator, isProcessedSequenceField)) {
+                    continue;
+                }
+                int index = i;
+                int[] groupFields = seqComparator.compareFields();
+                if (Arrays.stream(groupFields).anyMatch(f -> f == index)) {
+                    // A DELETE of a removing sequence group re-initializes the row and stops the
+                    // retraction, so later aggregators are not retracted.
+                    if (kv.valueKind() == RowKind.DELETE
+                            && Arrays.stream(groupFields)
+                                    .anyMatch(sequenceGroupPartialDelete::contains)) {
+                        return;
+                    }
+                    for (int field : groupFields) {
+                        isProcessedSequenceField[field] = true;
+                    }
+                } else if (aggregator != null) {
+                    // retractWithSequenceGroup retracts from the row that the retraction seeded
+                    Object field = getters[i].getFieldOrNull(kv.value());
+                    Object accumulator =
+                            emptyAccumulators.containsKey(i) ? emptyAccumulators.get(i) : field;
+                    aggregator.validateRetract(accumulator, field);
                 }
             }
             return;
@@ -510,6 +572,27 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         if (!removeRecordOnDelete) {
             throw new IllegalArgumentException(RETRACT_NOT_SUPPORTED);
         }
+    }
+
+    @Override
+    public Object retractValidationKey(KeyValue kv) {
+        // validateRetract depends on the row kind, on the sequence groups that the retraction sets
+        // and on null values of non-nullable fields, that is, on which of those fields are null
+        if (retractValidationFields.length < Long.SIZE) {
+            long key = kv.valueKind() == RowKind.DELETE ? 1 : 0;
+            for (int j = 0; j < retractValidationFields.length; j++) {
+                if (kv.value().isNullAt(retractValidationFields[j])) {
+                    key |= 1L << (j + 1);
+                }
+            }
+            return key;
+        }
+        BitSet key = new BitSet();
+        key.set(0, kv.valueKind() == RowKind.DELETE);
+        for (int j = 0; j < retractValidationFields.length; j++) {
+            key.set(j + 1, kv.value().isNullAt(retractValidationFields[j]));
+        }
+        return key;
     }
 
     @Override

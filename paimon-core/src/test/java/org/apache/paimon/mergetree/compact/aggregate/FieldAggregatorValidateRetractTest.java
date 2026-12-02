@@ -84,17 +84,20 @@ class FieldAggregatorValidateRetractTest {
                 }
                 UnsupportedOperationException unsupported = retractUnsupported(aggregator);
                 if (unsupported == null) {
-                    assertThatCode(aggregator::validateRetract)
+                    assertThatCode(() -> aggregator.validateRetract(null, null))
                             .as(factory.identifier())
                             .doesNotThrowAnyException();
                 } else {
-                    assertThatThrownBy(aggregator::validateRetract)
+                    assertThatThrownBy(() -> aggregator.validateRetract(null, null))
                             .as(factory.identifier())
                             .isInstanceOf(UnsupportedOperationException.class)
                             .hasMessage(unsupported.getMessage());
                 }
                 // the ignore-retract wrapper always supports retraction
-                assertThatCode(new FieldIgnoreRetractAgg(aggregator)::validateRetract)
+                assertThatCode(
+                                () ->
+                                        new FieldIgnoreRetractAgg(aggregator)
+                                                .validateRetract(null, null))
                         .doesNotThrowAnyException();
                 checked.add(factory.identifier());
                 break;
@@ -112,8 +115,33 @@ class FieldAggregatorValidateRetractTest {
                         "primary-key",
                         "max",
                         "first_value",
-                        "nested_partial_update")
+                        "nested_partial_update",
+                        TestLegacyRetractAggFactory.NAME)
                 .doesNotHaveDuplicates();
+    }
+
+    @Test
+    void testBuiltInChecksDoNotCompute() {
+        // a checked sum would overflow when retracting MIN from an empty accumulator
+        FieldAggregator sum =
+                FieldAggregatorFactory.create(
+                        DataTypes.BIGINT(),
+                        "f",
+                        "sum",
+                        CoreOptions.fromMap(
+                                Collections.singletonMap("fields.f.sum.fail-on-overflow", "true")));
+        assertThatThrownBy(() -> sum.retract(null, Long.MIN_VALUE))
+                .isInstanceOf(ArithmeticException.class);
+        assertThatCode(() -> sum.validateRetract(null, Long.MIN_VALUE)).doesNotThrowAnyException();
+    }
+
+    @Test
+    void testLegacyAggregatorKeepsItsRetraction() {
+        // an aggregator written against the API before validateRetract existed
+        FieldAggregator legacy =
+                FieldAggregatorFactory.create(
+                        DataTypes.INT(), "f", TestLegacyRetractAggFactory.NAME, OPTIONS);
+        assertThatCode(() -> legacy.validateRetract(1, 1)).doesNotThrowAnyException();
     }
 
     private static UnsupportedOperationException retractUnsupported(FieldAggregator aggregator) {

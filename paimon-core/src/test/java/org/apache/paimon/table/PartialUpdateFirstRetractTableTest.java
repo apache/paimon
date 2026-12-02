@@ -25,6 +25,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.mergetree.compact.aggregate.TestLegacyRetractAggFactory;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
@@ -172,6 +173,67 @@ class PartialUpdateFirstRetractTableTest {
                                 + " 'fields.${field_name}.ignore-retract'='true'.");
     }
 
+    @Test
+    void testPostponeWriterOnlyChecksSetSequenceGroups() throws Exception {
+        // amount is summed and ordered by seq, peak is a max ordered by peak_seq
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.BIGINT().notNull(),
+                            DataTypes.BIGINT(),
+                            DataTypes.BIGINT(),
+                            DataTypes.BIGINT(),
+                            DataTypes.BIGINT(),
+                            DataTypes.STRING()
+                        },
+                        new String[] {"id", "amount", "seq", "peak", "peak_seq", "op"});
+        Options options = new Options();
+        options.set("bucket", "-2");
+        options.set("merge-engine", "partial-update");
+        options.set("fields.seq.sequence-group", "amount");
+        options.set("fields.amount.aggregate-function", "sum");
+        options.set("fields.peak_seq.sequence-group", "peak");
+        options.set("fields.peak.aggregate-function", "max");
+        options.set("rowkind.field", "op");
+        FileStoreTable table = createTable(rowType, options);
+        writeStream(table, 0, GenericRow.of(1L, 5L, 1L, 7L, 1L, BinaryString.fromString("+I")));
+
+        // a retraction of only the sum group is accepted, as a merge skips the max group
+        writeStream(table, 1, GenericRow.of(1L, 5L, 2L, null, null, BinaryString.fromString("-U")));
+        // a retraction of the max group is still rejected by the same writer
+        StreamWriteBuilder builder = table.newStreamWriteBuilder();
+        try (StreamTableWrite write = builder.newWrite()) {
+            write.write(GenericRow.of(1L, 5L, 3L, null, null, BinaryString.fromString("-U")));
+            assertThatThrownBy(
+                            () ->
+                                    write.write(
+                                            GenericRow.of(
+                                                    1L,
+                                                    null,
+                                                    null,
+                                                    7L,
+                                                    2L,
+                                                    BinaryString.fromString("-U"))))
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessageContaining("Aggregate function 'max' does not support retraction");
+        }
+    }
+
+    @Test
+    void testPostponeWriterAcceptsRetractionOfLegacyAggregator() throws Exception {
+        Options options = new Options();
+        options.set("bucket", "-2");
+        FileStoreTable table =
+                createTable(
+                        "none",
+                        TestLegacyRetractAggFactory.NAME,
+                        DataTypes.BIGINT().notNull(),
+                        options);
+        writeStream(table, 0, minRow(1L, "+I"));
+        writeStream(table, 1, minRow(2L, "-U"));
+        assertThat(table.newSnapshotReader().read().dataSplits()).isNotEmpty();
+    }
+
     private void writeStream(FileStoreTable table, long commitId, InternalRow row)
             throws Exception {
         StreamWriteBuilder builder = table.newStreamWriteBuilder();
@@ -215,6 +277,10 @@ class PartialUpdateFirstRetractTableTest {
         options.set("rowkind.field", "op");
         options.set("changelog-producer", producer);
         options.set("write-only", String.valueOf(!"lookup".equals(producer)));
+        return createTable(rowType, options);
+    }
+
+    private FileStoreTable createTable(RowType rowType, Options options) throws Exception {
         Path path = new Path(tempDir.toUri());
         LocalFileIO fileIO = LocalFileIO.create();
         new FileSystemSchemaManager(fileIO, path)

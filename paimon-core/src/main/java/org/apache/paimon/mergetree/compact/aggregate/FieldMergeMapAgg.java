@@ -80,7 +80,7 @@ public class FieldMergeMapAgg extends FieldAggregator {
     }
 
     @Override
-    public void validateRetract() {}
+    public void validateRetract(Object accumulator, Object retractField) {}
 
     @Override
     public Object retract(Object accumulator, Object retractField) {

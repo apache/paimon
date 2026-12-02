@@ -40,13 +40,22 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Checks that {@link MergeFunction#validateRetract} accepts exactly the retractions that merging a
- * single retraction accepts, for every merge engine and configuration.
+ * Checks that {@link MergeFunction#validateRetract} accepts exactly the retractions that merging
+ * the retraction alone accepts, for every merge engine, configuration and retraction shape.
+ *
+ * <p>The table has two value groups. They are f1 ordered by f2 and f3 ordered by f4, or, with the
+ * sequence fields first, f2 ordered by f1 and f4 ordered by f3. A retraction can set either group,
+ * both or none, so a check that ignores which groups a retraction sets fails here.
  */
 class ValidateRetractTest {
 
     private static final RowType TYPE =
-            RowType.of(DataTypes.INT().notNull(), DataTypes.INT(), DataTypes.INT());
+            RowType.of(
+                    DataTypes.INT().notNull(),
+                    DataTypes.INT(),
+                    DataTypes.INT(),
+                    DataTypes.INT(),
+                    DataTypes.INT());
 
     private static final String[] AGGREGATES = {
         "sum",
@@ -64,36 +73,85 @@ class ValidateRetractTest {
         "merge_map"
     };
 
-    static Stream<Arguments> configurations() {
-        List<Arguments> result = new ArrayList<>();
-        for (RowKind kind : new RowKind[] {RowKind.UPDATE_BEFORE, RowKind.DELETE}) {
-            result.add(Arguments.of("deduplicate", new Options(), kind));
-            for (boolean ignoreDelete : new boolean[] {false, true}) {
-                Options options = new Options();
-                options.set("ignore-delete", String.valueOf(ignoreDelete));
-                result.add(Arguments.of("first-row", options, kind));
-                result.add(Arguments.of("partial-update", options, kind));
-            }
-            Options removeOnDelete = new Options();
-            removeOnDelete.set("partial-update.remove-record-on-delete", "true");
-            result.add(Arguments.of("partial-update", removeOnDelete, kind));
-            for (String aggregate : AGGREGATES) {
-                for (boolean ignoreRetract : new boolean[] {false, true}) {
-                    Options group = new Options();
-                    group.set("fields.f2.sequence-group", "f1");
-                    group.set("fields.f1.aggregate-function", aggregate);
-                    group.set("fields.f1.ignore-retract", String.valueOf(ignoreRetract));
-                    result.add(Arguments.of("partial-update", group, kind));
+    /**
+     * Values of f1, f2, f3, f4: each group set or absent, a set group with a null value, a zero
+     * that a product can not divide by, and the minimum that a checked sum can not negate.
+     */
+    private static final Integer[][] RETRACTIONS = {
+        {1, 1, 1, 1},
+        {1, 1, null, null},
+        {null, null, 1, 1},
+        {null, null, null, null},
+        {null, 1, null, null},
+        {null, 1, 1, 1},
+        {0, 1, 0, 1},
+        {Integer.MIN_VALUE, 1, Integer.MIN_VALUE, 1}
+    };
 
-                    Options agg = new Options();
-                    agg.set("fields.f1.aggregate-function", aggregate);
-                    agg.set("fields.f2.aggregate-function", "sum");
+    static Stream<Arguments> configurations() {
+        List<Options> partialUpdate = new ArrayList<>();
+        List<Options> aggregation = new ArrayList<>();
+        for (boolean ignoreDelete : new boolean[] {false, true}) {
+            partialUpdate.add(options("ignore-delete", String.valueOf(ignoreDelete)));
+        }
+        partialUpdate.add(options("partial-update.remove-record-on-delete", "true"));
+        for (String first : AGGREGATES) {
+            for (String second : new String[] {"sum", "max"}) {
+                for (boolean ignoreRetract : new boolean[] {false, true}) {
+                    for (boolean sequenceFirst : new boolean[] {false, true}) {
+                        // value fields a, b ordered by sequence fields sa, sb
+                        String a = sequenceFirst ? "f2" : "f1";
+                        String sa = sequenceFirst ? "f1" : "f2";
+                        String b = sequenceFirst ? "f4" : "f3";
+                        String sb = sequenceFirst ? "f3" : "f4";
+                        Options groups = options("fields." + sa + ".sequence-group", a);
+                        groups.set("fields." + sb + ".sequence-group", b);
+                        groups.set("fields." + a + ".aggregate-function", first);
+                        groups.set("fields." + b + ".aggregate-function", second);
+                        groups.set(
+                                "fields." + a + ".ignore-retract", String.valueOf(ignoreRetract));
+                        partialUpdate.add(groups);
+
+                        Options checked = new Options(groups.toMap());
+                        checked.set("fields." + a + ".sum.fail-on-overflow", "true");
+                        checked.set("fields." + b + ".sum.fail-on-overflow", "true");
+                        checked.set("fields." + a + ".product.fail-on-overflow", "true");
+                        partialUpdate.add(checked);
+
+                        Options removing = new Options(groups.toMap());
+                        removing.set("partial-update.remove-record-on-sequence-group", sa);
+                        partialUpdate.add(removing);
+                    }
+
+                    Options agg = options("fields.f1.aggregate-function", first);
+                    agg.set("fields.f3.aggregate-function", second);
                     agg.set("fields.f1.ignore-retract", String.valueOf(ignoreRetract));
-                    result.add(Arguments.of("aggregation", agg, kind));
+                    aggregation.add(agg);
 
                     Options aggRemove = new Options(agg.toMap());
                     aggRemove.set("aggregation.remove-record-on-delete", "true");
-                    result.add(Arguments.of("aggregation", aggRemove, kind));
+                    aggregation.add(aggRemove);
+                }
+            }
+        }
+
+        List<Arguments> result = new ArrayList<>();
+        for (RowKind kind : new RowKind[] {RowKind.UPDATE_BEFORE, RowKind.DELETE}) {
+            for (Integer[] retraction : RETRACTIONS) {
+                result.add(Arguments.of("deduplicate", new Options(), kind, retraction));
+                for (boolean ignoreDelete : new boolean[] {false, true}) {
+                    result.add(
+                            Arguments.of(
+                                    "first-row",
+                                    options("ignore-delete", String.valueOf(ignoreDelete)),
+                                    kind,
+                                    retraction));
+                }
+                for (Options options : partialUpdate) {
+                    result.add(Arguments.of("partial-update", options, kind, retraction));
+                }
+                for (Options options : aggregation) {
+                    result.add(Arguments.of("aggregation", options, kind, retraction));
                 }
             }
         }
@@ -102,7 +160,7 @@ class ValidateRetractTest {
 
     @ParameterizedTest(name = "{0} {1} {2}")
     @MethodSource("configurations")
-    void testCapabilityMatchesMerge(String engine, Options options, RowKind kind) {
+    void testCheckMatchesMerge(String engine, Options options, RowKind kind, Integer[] values) {
         MergeFunction<KeyValue> function;
         try {
             function = factory(engine, options).create();
@@ -110,29 +168,53 @@ class ValidateRetractTest {
             // invalid configuration, e.g. an aggregate that does not support the type
             return;
         }
-        Throwable merge = mergeOne(function, kind);
+        KeyValue retraction = retraction(kind, values);
+        Throwable merge = mergeAlone(function, retraction);
         MergeFunction<KeyValue> checked = factory(engine, options).create();
         if (merge == null) {
-            assertThatCode(() -> checked.validateRetract(kind)).doesNotThrowAnyException();
+            assertThatCode(() -> checked.validateRetract(retraction)).doesNotThrowAnyException();
+        } else if (merge instanceof ArithmeticException) {
+            // The check does not compute, so it does not fail on an overflow or a division by
+            // zero. The merge stopped there, so the check may still reject a later field.
+            try {
+                checked.validateRetract(retraction);
+            } catch (UnsupportedOperationException | IllegalArgumentException e) {
+                // rejected by a later field, as master rejects it
+            }
         } else {
-            assertThatThrownBy(() -> checked.validateRetract(kind))
+            assertThatThrownBy(() -> checked.validateRetract(retraction))
                     .isInstanceOf(merge.getClass())
                     .hasMessage(merge.getMessage());
         }
-        // the check does not leave state behind
-        assertThat(mergeOne(checked, kind) == null).isEqualTo(merge == null);
+        // the check leaves no state behind
+        assertThat(mergeAlone(checked, retraction) == null).isEqualTo(merge == null);
     }
 
-    private static Throwable mergeOne(MergeFunction<KeyValue> function, RowKind kind) {
+    private static KeyValue retraction(RowKind kind, Integer[] values) {
+        return new KeyValue()
+                .replace(
+                        GenericRow.of(1),
+                        1,
+                        kind,
+                        GenericRow.of(1, values[0], values[1], values[2], values[3]));
+    }
+
+    /** Merges the retraction alone, as the postpone writer did before the check existed. */
+    private static Throwable mergeAlone(MergeFunction<KeyValue> function, KeyValue retraction) {
         try {
             function.reset();
-            function.add(
-                    new KeyValue().replace(GenericRow.of(1), 1, kind, GenericRow.of(1, null, 1)));
+            function.add(retraction);
             function.getResult();
             return null;
         } catch (RuntimeException e) {
             return e;
         }
+    }
+
+    private static Options options(String key, String value) {
+        Options options = new Options();
+        options.set(key, value);
+        return options;
     }
 
     private static MergeFunctionFactory<KeyValue> factory(String engine, Options options) {

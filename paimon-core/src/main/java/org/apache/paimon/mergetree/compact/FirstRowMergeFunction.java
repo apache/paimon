@@ -21,7 +21,6 @@ package org.apache.paimon.mergetree.compact;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.KeyValue;
 import org.apache.paimon.options.Options;
-import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 
 import javax.annotation.Nullable;
@@ -51,8 +50,13 @@ public class FirstRowMergeFunction implements MergeFunction<KeyValue> {
         if (kv.valueKind().isRetract()) {
             // In 0.7- versions, the delete records might be written into data file even when
             // ignore-delete configured, so ignoreDelete still needs to be checked
-            validateRetract(kv.valueKind());
-            return;
+            if (ignoreDelete) {
+                return;
+            } else {
+                throw new IllegalArgumentException(
+                        "By default, First row merge engine can not accept DELETE/UPDATE_BEFORE records.\n"
+                                + "You can config 'ignore-delete' to ignore the DELETE/UPDATE_BEFORE records.");
+            }
         }
 
         if (first == null) {
@@ -66,15 +70,6 @@ public class FirstRowMergeFunction implements MergeFunction<KeyValue> {
     @Override
     public KeyValue getResult() {
         return first;
-    }
-
-    @Override
-    public void validateRetract(RowKind kind) {
-        if (!ignoreDelete) {
-            throw new IllegalArgumentException(
-                    "By default, First row merge engine can not accept DELETE/UPDATE_BEFORE records.\n"
-                            + "You can config 'ignore-delete' to ignore the DELETE/UPDATE_BEFORE records.");
-        }
     }
 
     @Override

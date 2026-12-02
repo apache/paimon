@@ -112,12 +112,15 @@ public class AggregateMergeFunction implements MergeFunction<KeyValue> {
     }
 
     @Override
-    public void validateRetract(RowKind kind) {
-        if (removeRecordOnDelete && kind == RowKind.DELETE) {
+    public void validateRetract(KeyValue kv) {
+        // Mirrors add() without computing a merged result
+        if (removeRecordOnDelete && kv.valueKind() == RowKind.DELETE) {
+            initRow(new GenericRow(getters.length), kv.value());
             return;
         }
-        for (FieldAggregator aggregator : aggregators) {
-            aggregator.validateRetract();
+        for (int i = 0; i < getters.length; i++) {
+            // add() retracts from the empty row of a fresh merge
+            aggregators[i].validateRetract(null, getters[i].getFieldOrNull(kv.value()));
         }
     }
 

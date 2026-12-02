@@ -70,12 +70,13 @@ public abstract class FieldAggregator implements Serializable {
     }
 
     /**
-     * Checks that this aggregator supports {@link #retract}, without computing anything. Throws as
-     * {@link #retract} does if it is not supported. An aggregator that overrides {@link #retract}
-     * must override this method too.
+     * Checks that this aggregator supports retracting the given input from the given accumulator,
+     * and throws as {@link #retract} does if it does not. The default implementation calls {@link
+     * #retract}. Aggregators that support every retraction override it to skip the computation, so
+     * that a check never fails on, for example, an overflow.
      */
-    public void validateRetract() {
-        throw retractNotSupported();
+    public void validateRetract(@Nullable Object accumulator, @Nullable Object retractField) {
+        retract(accumulator, retractField);
     }
 
     private UnsupportedOperationException retractNotSupported() {
