@@ -2675,8 +2675,7 @@ public class SparkChainTableITCase {
 
         // A mixed IN query keeps only the existing partitions and does not fall back.
         long existing0812 =
-                spark.sql(
-                                "SELECT * FROM `my_db1`.`chain_fallback_last_test` where dt = '20250812'")
+                spark.sql("SELECT * FROM `my_db1`.`chain_fallback_last_test` where dt = '20250812'")
                         .count();
         assertThat(
                         spark.sql(
