@@ -457,9 +457,7 @@ public class SparkCatalog extends SparkBaseCatalog
     @Override
     public boolean dropTable(Identifier ident) {
         try {
-            org.apache.paimon.catalog.Identifier table = toIdentifier(ident, catalogName);
-            SparkMaterializedViewIntermediateTable.dropOwnedTable(catalog, table);
-            catalog.dropTable(table, false);
+            catalog.dropTable(toIdentifier(ident, catalogName), false);
             return true;
         } catch (Catalog.TableNotExistException e) {
             return false;
@@ -688,7 +686,6 @@ public class SparkCatalog extends SparkBaseCatalog
 
     private Schema toInitialSchema(
             StructType schema, Transform[] partitions, Map<String, String> properties) {
-        properties.keySet().forEach(this::validateOwnershipProperty);
         Map<String, String> normalizedProperties = new HashMap<>(properties);
         List<String> blobFields = CoreOptions.blobField(properties);
         Set<String> blobDescriptorFields = new CoreOptions(properties).blobDescriptorField();
@@ -901,20 +898,12 @@ public class SparkCatalog extends SparkBaseCatalog
     }
 
     private void validateAlterProperty(String alterKey) {
-        validateOwnershipProperty(alterKey);
         if (PRIMARY_KEY_IDENTIFIER.equals(alterKey)) {
             throw new UnsupportedOperationException("Alter primary key is not supported");
         }
         if (MATERIALIZED_TABLE_DEFINITION_QUERY.key().equals(alterKey)) {
             throw new UnsupportedOperationException(
                     "Recreate the materialized view to change its query definition.");
-        }
-    }
-
-    private void validateOwnershipProperty(String key) {
-        if (SparkMaterializedViewIntermediateTable.isOwnershipProperty(key)) {
-            throw new UnsupportedOperationException(
-                    "Intermediate table ownership is managed by the materialized view.");
         }
     }
 

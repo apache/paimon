@@ -109,7 +109,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
 
   def refresh(
       spark: SparkSession,
-      catalog: TableCatalog,
+      catalog: StagingTableCatalog,
       identifier: Identifier,
       target: SparkMaterializedViewTable): Unit = {
     val targetTable = target.table
@@ -127,21 +127,20 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     refreshCache()
   }
 
-  private[spark] def viewExists(catalog: TableCatalog, identifier: Identifier): Boolean =
-    catalog match {
-      case views: SupportView =>
-        try {
-          views.loadView(identifier)
-          true
-        } catch {
-          case _: ViewNotExistException => false
-        }
-      case _ => false
-    }
+  private def viewExists(catalog: TableCatalog, identifier: Identifier): Boolean = catalog match {
+    case views: SupportView =>
+      try {
+        views.loadView(identifier)
+        true
+      } catch {
+        case _: ViewNotExistException => false
+      }
+    case _ => false
+  }
 
   private def bind(
       spark: SparkSession,
-      catalog: TableCatalog,
+      catalog: StagingTableCatalog,
       identifier: Identifier,
       definition: String,
       creating: Boolean): BoundDefinition = {

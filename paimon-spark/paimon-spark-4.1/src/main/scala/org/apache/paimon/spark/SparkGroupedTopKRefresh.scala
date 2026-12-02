@@ -20,24 +20,18 @@ package org.apache.paimon.spark
 
 import org.apache.paimon.CoreOptions.{BUCKET, DATA_EVOLUTION_ENABLED, DELETION_VECTORS_ENABLED, FILE_FORMAT, ROW_TRACKING_ENABLED, TYPE}
 import org.apache.paimon.TableType
-import org.apache.paimon.catalog.Catalog
 import org.apache.paimon.catalog.Identifier.DEFAULT_MAIN_BRANCH
-import org.apache.paimon.schema.{Schema, SchemaChange}
-import org.apache.paimon.spark.SparkMaterializedViewIntermediateTable._
-import org.apache.paimon.spark.catalog.WithPaimonCatalog
 import org.apache.paimon.spark.utils.CatalogUtils.toIdentifier
 import org.apache.paimon.table.FileStoreTable
-import org.apache.paimon.utils.JsonSerdeUtil
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan}
-import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
+import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, TableCatalog}
+import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{StructField, StructType}
-
-import java.util.{Collections, UUID}
 
 import scala.collection.JavaConverters._
 
@@ -47,7 +41,7 @@ private[spark] object SparkGroupedTopKRefresh {
   def bind(
       spark: SparkSession,
       query: LogicalPlan,
-      catalog: TableCatalog,
+      catalog: StagingTableCatalog,
       identifier: Identifier,
       creating: Boolean,
       directRefresh: FileStoreTable => Unit): FileStoreTable => Unit = {
@@ -62,25 +56,59 @@ private[spark] object SparkGroupedTopKRefresh {
           output.map(field => StructField(field.name, field.dataType, field.nullable)))
         val refreshGroups = SparkMaterializedQueryRefresh.bind(spark, groups)
         target => {
-          if (
-            target.snapshotManager().branch() != DEFAULT_MAIN_BRANCH ||
-            (!creating && !target.schema().options().containsKey(INTERMEDIATE_TABLE))
-          ) {
+          if (target.snapshotManager().branch() != DEFAULT_MAIN_BRANCH) {
             directRefresh(target)
           } else {
-            val (view, intermediate) = loadOrCreate(catalog, identifier, target, schema, creating)
-            val existing = SparkTypeUtils.fromPaimonRowType(intermediate.rowType())
-            require(
-              PaimonUtils.equalsIgnoreCompatibleNullability(schema, existing),
-              s"Intermediate table ${intermediate.fullName()} schema must match the grouped output."
-            )
-            refreshGroups(intermediate)
-            // Keep the resolved IDs used by the sort and any projections above the grouped input.
-            val relation = DataSourceV2Relation
-              .create(SparkTable(intermediate), None, None)
-              .copy(output = output)
-            val consumer = query.transformDown { case node if node eq groups => relation }
-            SparkMaterializedQueryRefresh.bind(spark, consumer)(view)
+            val view = toIdentifier(identifier, catalog.name())
+            val stage =
+              Identifier.of(Array(view.getDatabaseName), view.getTableName + "__mv_groups")
+
+            def refresh(): Unit = {
+              catalog.invalidateTable(stage)
+              val intermediate = catalog.loadTable(stage) match {
+                case SparkTable(table: FileStoreTable) => table
+                case _ => throw new IllegalArgumentException(s"$stage must be a Paimon table.")
+              }
+              val existing = SparkTypeUtils.fromPaimonRowType(intermediate.rowType())
+              require(
+                PaimonUtils.equalsIgnoreCompatibleNullability(schema, existing),
+                s"Intermediate table $stage schema must match the grouped output.")
+              if (!creating) {
+                val source = s"${intermediate.uuid()}@${intermediate.snapshotManager().branch()}"
+                val previous = Option(target.snapshotManager().latestSnapshot())
+                  .flatMap(snapshot => Option(snapshot.refreshState()))
+                require(
+                  previous.exists(_.sourceSnapshots().containsKey(source)),
+                  s"Intermediate table $stage does not match the view's source snapshot.")
+              }
+              refreshGroups(intermediate)
+              // Keep the resolved IDs used by the sort and projections above the grouped input.
+              val relation = DataSourceV2Relation
+                .create(SparkTable(intermediate), None, None)
+                .copy(output = output)
+              val consumer = query.transformDown { case node if node eq groups => relation }
+              SparkMaterializedQueryRefresh.bind(spark, consumer)(target)
+            }
+
+            if (creating) {
+              val options = Map(
+                TableCatalog.PROP_PROVIDER -> SparkSource.NAME,
+                TYPE.key() -> TableType.TABLE.toString,
+                BUCKET.key() -> "-1",
+                ROW_TRACKING_ENABLED.key() -> "true",
+                DATA_EVOLUTION_ENABLED.key() -> "true",
+                DELETION_VECTORS_ENABLED.key() -> "true",
+                FILE_FORMAT.key() -> target.coreOptions().fileFormatString()
+              )
+              val staged =
+                catalog.stageCreate(stage, schema, Array.empty[Transform], options.asJava)
+              PaimonUtils.withFailureCleanup {
+                refresh()
+                staged.commitStagedChanges()
+              }(staged.abortStagedChanges())
+            } else {
+              refresh()
+            }
           }
         }
       case _ => directRefresh
@@ -96,67 +124,4 @@ private[spark] object SparkGroupedTopKRefresh {
     case _ => false
   }
 
-  private def loadOrCreate(
-      catalog: TableCatalog,
-      identifier: Identifier,
-      target: FileStoreTable,
-      fields: StructType,
-      creating: Boolean): (FileStoreTable, FileStoreTable) = {
-    val paimon = catalog.asInstanceOf[WithPaimonCatalog].paimonCatalog()
-    val ownerIdentifier = toIdentifier(identifier, catalog.name())
-    val stage = if (creating) nameFor(ownerIdentifier) else linkedTable(target).get()
-    val current = load(paimon, stage)
-    val collision = s"Intermediate table name ${stage.getFullName} is already in use."
-    if (!current.isPresent) {
-      val stageIdentifier = Identifier.of(Array(stage.getDatabaseName), stage.getObjectName)
-      require(!SparkMaterializedView.viewExists(catalog, stageIdentifier), collision)
-    }
-    val (view, owner) = if (creating) {
-      require(!current.isPresent, collision)
-      val token = UUID.randomUUID().toString
-      // Persist the link first so a failed CREATE rolls back both catalog tables.
-      paimon.alterTable(
-        ownerIdentifier,
-        Seq(
-          SchemaChange.setOption(INTERMEDIATE_TABLE, JsonSerdeUtil.toFlatJson(stage)),
-          SchemaChange.setOption(INTERMEDIATE_OWNER, token)).asJava,
-        false
-      )
-      catalog.invalidateTable(identifier)
-      (catalog.loadTable(identifier).asInstanceOf[SparkMaterializedViewTable].table, token)
-    } else {
-      val token = target.schema().options().get(INTERMEDIATE_OWNER)
-      require(token != null, s"The intermediate table for ${target.fullName()} needs an owner.")
-      (target, token)
-    }
-    val table = current.orElseGet {
-      () =>
-        val options = Map(
-          TYPE.key() -> TableType.TABLE.toString,
-          BUCKET.key() -> "-1",
-          ROW_TRACKING_ENABLED.key() -> "true",
-          DATA_EVOLUTION_ENABLED.key() -> "true",
-          DELETION_VECTORS_ENABLED.key() -> "true",
-          FILE_FORMAT.key() -> view.coreOptions().fileFormatString(),
-          INTERMEDIATE_OWNER -> owner
-        )
-        try {
-          paimon.createTable(
-            stage,
-            new Schema(
-              SparkTypeUtils.toPaimonRowType(fields).getFields,
-              Collections.emptyList[String](),
-              Collections.emptyList[String](),
-              options.asJava,
-              null),
-            false
-          )
-        } catch {
-          case _: Catalog.TableAlreadyExistException =>
-        }
-        load(paimon, stage).orElseThrow(() => new Catalog.TableNotExistException(stage))
-    }
-    require(isOwnedBy(table, owner), collision)
-    (view, table.asInstanceOf[FileStoreTable])
-  }
 }

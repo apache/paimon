@@ -355,12 +355,8 @@ the final view's position without rewriting its rows. If the final refresh fails
 grouped results commit, the next refresh resumes from the positions committed by each table.
 
 Paimon creates the intermediate table when it creates an eligible view on the main branch.
-Its name uses the view name at creation time followed by `__mv_groups`.
-If the generated name is occupied by an unrelated table or view, the operation reports a name
-conflict. Both tables use the catalog's normal storage locations and permissions.
-
-Spark SQL `DROP TABLE` on the materialized view also drops its owned intermediate table.
-Renaming the materialized view keeps the saved link to the same intermediate table.
+Creation and refresh use the view name followed by `__mv_groups`. Both tables use the
+catalog's normal storage locations and permissions.
 
 ## Aggregate a Data Evolution table
 
