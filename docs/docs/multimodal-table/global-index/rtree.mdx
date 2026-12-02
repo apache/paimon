@@ -30,11 +30,9 @@ and `bucket=-1`. Geometry values use 2D OGC WKB; data files use Parquet.
 
 Each source row contributes its XY bounding box and relative row ID. Index files
 contain packed trees built from Hilbert-ordered envelopes. Each output file has one root.
-Readers prune non-intersecting subtrees and load checksummed pages on demand.
-A byte-bounded page cache is shared by all readers created by the same indexer.
-Reads merge adjacent pages; streams supporting positioned reads also fetch
-disjoint ranges with bounded parallelism. Temporary page batches are bounded
-independently of the cache.
+A spatial lookup traverses each tree depth-first and skips non-intersecting
+subtrees. It reads uncached pages one at a time and verifies each page's checksum
+when loading it. Readers created by the same indexer share a byte-bounded page cache.
 
 ## Build and Query
 
@@ -50,8 +48,8 @@ CALL sys.create_global_index(
 ```
 
 Flink and Spark use their sorted index topologies. They group source rows into contiguous
-row-ID ranges within each partition, computes Hilbert keys from envelope centers,
-and range-shuffles and sorts each group before rolling index files. Subsequent
+row-ID ranges within each partition, compute Hilbert keys from envelope centers,
+and range-shuffle and sort each group before rolling index files. Subsequent
 builds index new or changed row-ID ranges.
 Queries can prune files using their XY bounds in the index metadata before
 opening them. Geometry data can be queried through Paimon's Java API or the
