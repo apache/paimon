@@ -32,6 +32,7 @@ from pypaimon.multimodal.lerobot.aggregate import (
     _vocabulary_rows,
 )
 from pypaimon.multimodal.lerobot.dataset import _source_dataset_ranges, _source_vocabulary
+from pypaimon.multimodal.lerobot.metadata import _positive_integer
 from pypaimon.multimodal.table import _target_schema
 
 
@@ -111,6 +112,7 @@ def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
     rows = copy.deepcopy(sources)
     target = rows[ordinal]
     info = json.loads(target["info"])
+    chunk_size = _positive_integer(info.get("chunks_size", 1000), "chunks_size")
     frame_offset, episode_offset = info["total_frames"], info["total_episodes"]
     vocabularies = {}
     for singular in ("task", "subtask"):
@@ -215,11 +217,11 @@ def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
                     values = groups[column]
                     if prefix + "chunk_index" in values and prefix + "file_index" in values:
                         coordinates.add((values[prefix + "chunk_index"], values[prefix + "file_index"]))
-    next_chunks = {group: (max((chunk for chunk, _ in coords), default=-1) + 1) * 1000
+    next_chunks = {group: (max((chunk for chunk, _ in coords), default=-1) + 1) * chunk_size
                    for group, coords in files.items()}
     for plan in plans:
         plan.update(frame_offset=new_ranges[ordinal][3], episode_offset=new_ranges[ordinal][1],
-                    file_coordinates={}, file_groups=files, next_chunks=next_chunks)
+                    file_coordinates={}, file_groups=files, next_chunks=next_chunks, chunk_size=chunk_size)
         for name in ("task_index", "subtask_index"):
             plan[name] = dict(enumerate(new_maps[ordinal][name]))
     return {"rows": rows, "ordinal": ordinal, "local_stats": local_stats}
@@ -277,7 +279,7 @@ def _append_episode_row(plan, row, original_index):
             source = (values[keys[0]], values[keys[1]])
             mapping = plan["file_coordinates"].setdefault(group, {})
             if source not in mapping:
-                coordinate = divmod(plan["next_chunks"][group], 1000)
+                coordinate = divmod(plan["next_chunks"][group], plan["chunk_size"])
                 plan["next_chunks"][group] += 1
                 mapping[source] = coordinate
                 coordinates.add(coordinate)

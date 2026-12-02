@@ -129,17 +129,28 @@ def test_append_episode_training_stats_and_tags(tmp_path, ordinal):
 
 
 @pytest.mark.parametrize("parallelism", [1, 2, "auto"])
-def test_append_multiple_video_sources_and_episode_extensions(tmp_path, parallelism, request):
+@pytest.mark.parametrize("chunks_size", [1, 1000])
+def test_append_multiple_video_sources_and_episode_extensions(tmp_path, parallelism, chunks_size, request):
+    from pypaimon.multimodal.table import _target_schema
+
     if parallelism != 1:
         request.getfixturevalue("ray_cluster")
     conn, _ = _group(tmp_path, video=True)
-    target = _rows(conn, "datasets")["id"][0].as_py()
+    datasets = _rows(conn, "datasets").to_pylist()
+    target = datasets[0]["id"]
+    info = json.loads(datasets[0]["info"])
+    info["chunks_size"] = chunks_size
+    datasets[0]["info"] = json.dumps(info)
+    table = conn.get_table("robot_datasets").raw_table
+    metadata._overwrite_arrow(table, pa.Table.from_pylist(datasets, schema=_target_schema(table)))
     sources = [source(tmp_path / ("incoming%d" % index), video=True, value=70 + index * 30)
                for index in range(2)]
     for index, uri in enumerate(sources):
         path = Path(uri[7:]) / "meta/episodes/chunk-000/file-000.parquet"
         episodes = pq.read_table(path).append_column("vendor_note", pa.array([None, "source%d" % index]))
         episodes = episodes.append_column("vendor/detail", pa.array([None, str(index)]))
+        episodes = episodes.append_column("meta/episodes/chunk_index", pa.array([0, 0]))
+        episodes = episodes.append_column("meta/episodes/file_index", pa.array([0, 0]))
         pq.write_table(episodes, path)
     original = _rows(conn, "frames").to_pylist()
     conn.append_to_lerobot("robot", sources, dataset_id=target, batch_size=2, parallelism=parallelism,
@@ -155,9 +166,16 @@ def test_append_multiple_video_sources_and_episode_extensions(tmp_path, parallel
     assert pairs[2] == pairs[3]
     assert pairs[4] == pairs[5]
     assert len(set(pairs)) == 3
+    assert pairs[::2] == ([(0, 0), (1, 0), (2, 0)] if chunks_size == 1 else
+                          [(0, 0), (1, 0), (1, 1)])
+    for group in ("meta", "data", "videos"):
+        prefix = "episodes/" if group == "meta" else "" if group == "data" else "camera/"
+        values = [GenericVariant.from_arrow_struct(row[group]).to_python() for row in episodes]
+        assert all(value[prefix + "file_index"] < chunks_size for value in values
+                   if prefix + "file_index" in value)
     info = json.loads(_rows(conn, "datasets")["info"][0].as_py())
     assert info["total_videos"] == 3
-    assert info["total_chunks"] == 2
+    assert info["total_chunks"] == (3 if chunks_size == 1 else 2)
 
 
 def test_appended_videos_remain_readable_without_original_sources(tmp_path):
