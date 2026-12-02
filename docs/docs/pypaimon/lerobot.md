@@ -312,9 +312,11 @@ and name, continue local indices, and update labels and statistics. FPS, robot
 type, and feature contracts must match; only full train splits are supported.
 Repeating a successful call adds the Episodes again.
 
-Serialize writes per group: the three tables commit separately. After an
-interrupted append, call `conn.recover_lerobot_append("robot_merged")` before
-retrying. Recovery retains added nullable columns and does not repair concurrent writes.
+Serialize writes per group: the three tables commit separately. After an error,
+check the target Dataset's `info.total_episodes` and `info.total_frames` before
+retrying: a lost response can follow a successful commit. For an unpublished
+append, run `conn.recover_lerobot_append("robot_merged")` before retrying.
+Recovery retains added columns; it does not undo published appends or repair concurrent writes.
 
 For FileIO URIs, pass credentials through `source_options`:
 

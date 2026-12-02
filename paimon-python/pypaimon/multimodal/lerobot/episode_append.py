@@ -27,7 +27,7 @@ import pyarrow.compute as pc
 
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.multimodal.lerobot.aggregate import (
-    _CONTROLS, _READ_CONTROL_STATS_COLUMN, _REBUILT_INFO,
+    _CONTROLS, _READ_CONTROL_STATS_COLUMN, _REBUILT_INFO, _STATS,
     _batch_stats, _feature_contract, _json_table, _merge_stats, _variant_value,
     _vocabulary_rows,
 )
@@ -50,11 +50,11 @@ def _shift_stats(stats, offset):
     return result
 
 
-def _remap_controls(table, source, old_range, old_maps, new_range, new_maps):
+def _remap_controls(table, source, old_range, old_maps, new_range, new_maps, controls=_CONTROLS):
     original = json.loads(source.get(_READ_CONTROL_STATS_COLUMN) or "{}")
     result, scan = {}, {}
     names = _target_schema(table).names
-    for name in _CONTROLS:
+    for name in controls:
         if name not in names:
             continue
         if name in ("index", "episode_index"):
@@ -182,8 +182,21 @@ def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
     old_ranges, new_ranges = _source_dataset_ranges(sources), _source_dataset_ranges(rows)
     old_maps, new_maps = _maps(sources), _maps(rows)
     local_maps = {name: list(range(len(mapping))) for name, mapping in old_maps[ordinal].items()}
-    local_stats = _remap_controls(frames, sources[ordinal], old_ranges[ordinal], old_maps[ordinal],
-                                  (None, 0, 0, 0, 0), local_maps)
+    local_stats = {}
+    if target["stats"] is not None:
+        stored_stats = json.loads(target["stats"])
+        read_stats = json.loads(sources[ordinal].get(_READ_CONTROL_STATS_COLUMN) or "{}")
+        controls = [name for name in _CONTROLS if name in _target_schema(frames).names
+                    and (name != "subtask_index" or not read_stats or name in read_stats)]
+        local_stats = {name: stored_stats[name] for name in controls
+                       if isinstance(stored_stats.get(name), dict)
+                       and all(stored_stats[name].get(key) is not None for key in _STATS)
+                       and stored_stats[name]["count"] == read_stats.get(name, {}).get("count")}
+        missing = [name for name in controls if name not in local_stats]
+        if missing:
+            local_stats.update(_remap_controls(
+                frames, sources[ordinal], old_ranges[ordinal], old_maps[ordinal],
+                (None, 0, 0, 0, 0), local_maps, controls=missing))
     for index, row in enumerate(rows):
         row[_READ_CONTROL_STATS_COLUMN] = _remap_controls(
             frames, sources[index], old_ranges[index], old_maps[index], new_ranges[index], new_maps[index])

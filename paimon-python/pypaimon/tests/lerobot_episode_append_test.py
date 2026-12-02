@@ -17,6 +17,7 @@
 
 import json
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,7 +28,7 @@ import pytest
 
 import pypaimon.multimodal as pm
 from pypaimon.data.generic_variant import GenericVariant
-from pypaimon.multimodal.lerobot import aggregate, metadata
+from pypaimon.multimodal.lerobot import aggregate, episode_append, metadata
 from pypaimon.multimodal.lerobot.aggregate import _CONTROLS
 from pypaimon.tests import lerobot_aggregate_test as import_tests
 from pypaimon.tests.lerobot_aggregate_test import source
@@ -207,6 +208,9 @@ def test_append_episodes_recovers_using_published_dataset_counts(tmp_path, failu
     assert _rows(conn, "episodes").num_rows == (6 if failure == "response" else 4)
     assert _rows(conn, "datasets").num_rows == 2
     assert conn.recover_lerobot_append("robot") == []
+    info = json.loads(_rows(conn, "datasets")["info"][0].as_py())
+    assert (info["total_frames"], info["total_episodes"]) == (
+        (12, 4) if failure == "response" else (5, 2))
     if failure != "response":
         assert _rows(conn, "datasets").to_pylist() == before
         conn.append_to_lerobot("robot", sources[1], dataset_id=target)
@@ -371,3 +375,57 @@ def test_append_rejects_invalid_identity_before_creating_tables(tmp_path, via_fu
         else:
             conn.append_to_lerobot("robot", "unused", dataset_id=dataset_id)
     assert conn.catalog.list_databases() == []
+
+
+@pytest.mark.parametrize("cached", ["complete", "missing", "no_stats"])
+def test_small_appends_reuse_dataset_local_control_stats(tmp_path, cached):
+    from pypaimon.multimodal.lerobot.aggregate import _READ_CONTROL_STATS_COLUMN
+    from pypaimon.multimodal.table import _target_schema
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    sources = [source(tmp_path / "a"), source(tmp_path / "b", frames=300, tasks=("place", "pick")),
+               source(tmp_path / "incoming", tasks=("place", "pick"))]
+    if cached == "no_stats":
+        for uri in sources:
+            (Path(uri[7:]) / "meta/stats.json").unlink()
+    conn.load_from_lerobot("robot", sources[:2])
+    rows = _rows(conn, "datasets").to_pylist()
+    target = rows[1]["id"]
+    if cached == "missing":
+        stats = json.loads(rows[1]["stats"])
+        del stats["task_index"]
+        rows[1]["stats"] = json.dumps(stats)
+        table = conn.get_table("robot_datasets").raw_table
+        metadata._overwrite_arrow(table, pa.Table.from_pylist(rows, schema=_target_schema(table)))
+    original = episode_append._batches
+    scanned = []
+
+    @contextmanager
+    def observed(table, dataset_id, columns):
+        with original(table, dataset_id, columns) as batches:
+            def counted():
+                for batch in batches:
+                    if table.identifier == conn.get_table("robot_frames").raw_table.identifier:
+                        scanned.append((batch.num_rows, tuple(columns)))
+                    yield batch
+            yield counted()
+
+    for ordinal in range(3):
+        scanned.clear()
+        with patch.object(episode_append, "_batches", observed):
+            conn.append_to_lerobot("robot", sources[2], dataset_id=target, batch_size=2)
+        expected = 300 if cached == "missing" and ordinal == 0 else 0
+        assert sum(count for count, _ in scanned) == expected
+        if expected:
+            assert all(columns == ("task_index",) for _, columns in scanned)
+        row = _rows(conn, "datasets").to_pylist()[1]
+        info = json.loads(row["info"])
+        assert info["total_frames"] == 305 + ordinal * 5
+        frames = [frame for frame in _rows(conn, "frames").to_pylist() if frame["dataset_id"] == target]
+        values = np.asarray([frame["task_index"] for frame in frames])
+        if row["stats"] is not None:
+            local = json.loads(row["stats"])["task_index"]
+            np.testing.assert_allclose(local["mean"], [values.mean()])
+            np.testing.assert_allclose(local["std"], [values.std()])
+        training = json.loads(row[_READ_CONTROL_STATS_COLUMN])["task_index"]
+        np.testing.assert_allclose(training["mean"], [(1 - values).mean()])
