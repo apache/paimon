@@ -47,6 +47,7 @@ import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.ExecutionOptions;
 import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.table.api.TableConfig;
+import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.catalog.CatalogTable;
 import org.apache.flink.table.catalog.ObjectIdentifier;
 import org.apache.flink.table.connector.sink.DynamicTableSink;
@@ -72,6 +73,7 @@ import java.util.regex.Pattern;
 import static java.lang.Boolean.parseBoolean;
 import static org.apache.paimon.flink.FlinkConnectorOptions.FILESYSTEM_JOB_LEVEL_SETTINGS_ENABLED;
 import static org.apache.paimon.flink.FlinkConnectorOptions.SCAN_BOUNDED;
+import static org.apache.paimon.flink.FlinkConnectorOptions.SINK_CHANGELOG_AS_APPEND;
 import static org.apache.paimon.flink.LogicalTypeConversion.toLogicalType;
 
 /** Abstract paimon factory to create table source and table sink. */
@@ -107,6 +109,14 @@ public abstract class AbstractFlinkTableFactory
     @Override
     public DynamicTableSink createDynamicTableSink(Context context) {
         if (LakeStreamTableFactory.isLakeStreamWrite(flinkCatalog, context)) {
+            Options options =
+                    new Options(
+                            context.getCatalogTable().getOptions(),
+                            getDynamicConfigOptions(context));
+            if (options.get(SINK_CHANGELOG_AS_APPEND)) {
+                throw new ValidationException(
+                        "sink.changelog-as-append is not supported for lake-stream writes.");
+            }
             return createLakeStreamSink(context);
         }
         return createPaimonTableSink(context, buildPaimonTable(context));

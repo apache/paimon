@@ -45,8 +45,9 @@ public class FlinkConnectorOptions {
                     .withDescription(
                             "Materialize each received INSERT, UPDATE_BEFORE, UPDATE_AFTER and DELETE "
                                     + "payload as an independent INSERT event in a non-keyed file-store table. "
-                                    + "Duplicate payloads are retained. Requires explicit kind and time fields; "
-                                    + "does not support overwrite, ignore-delete, rowkind.field or key-only deletes. "
+                                    + "Duplicate payloads are retained. Requires explicit kind and time fields "
+                                    + "and payload columns without defaults. Does not support lake-stream writes, "
+                                    + "overwrite, ignore-delete, ignore-update-before, rowkind.field or key-only deletes. "
                                     + "Only applies to the Flink SQL table sink. Disabled by default.");
 
     public static final ConfigOption<String> SINK_CHANGELOG_KIND_FIELD =

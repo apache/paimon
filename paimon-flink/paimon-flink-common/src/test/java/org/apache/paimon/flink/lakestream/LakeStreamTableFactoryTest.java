@@ -487,6 +487,33 @@ public class LakeStreamTableFactoryTest {
     }
 
     @Test
+    public void testChangelogAsAppendRejectsLakeStreamWrites() throws Exception {
+        FlinkCatalog catalog = newCatalog(null);
+        try {
+            createTable(catalog, T1, true);
+            CatalogTable paimonTable = (CatalogTable) catalog.getTable(T1);
+            FlinkTableFactory factory = (FlinkTableFactory) catalog.getFactory().get();
+            Map<String, String> options = new HashMap<>(paimonTable.getOptions());
+            options.put("sink.changelog-as-append", "true");
+            Configuration jobConfig = new Configuration();
+            jobConfig.setString("paimon.test-catalog.db1.t1.sink.changelog-as-append", "true");
+
+            for (DynamicTableFactory.Context write :
+                    Arrays.asList(
+                            context(id("t1"), resolved(paimonTable.copy(options), idSchema())),
+                            context(id("t1"), resolved(paimonTable, idSchema()), jobConfig))) {
+                assertThatThrownBy(() -> factory.createDynamicTableSink(write))
+                        .isInstanceOf(ValidationException.class)
+                        .hasMessageContaining("sink.changelog-as-append")
+                        .hasMessageContaining("lake-stream");
+            }
+            assertThat(FakeStoreTableFactory.sinkContexts()).isEmpty();
+        } finally {
+            catalog.close();
+        }
+    }
+
+    @Test
     public void testStatementLocalProviderOptionsReachTheStoreSinkFactory() throws Exception {
         FlinkCatalog catalog = newCatalog(null);
         createTable(catalog, T1, true);

@@ -188,18 +188,14 @@ class GeneratedColumnITCase extends CatalogITCaseBase {
                 .containsExactly(Row.ofKind(RowKind.UPDATE_AFTER, 1, "changed", "HELLO"));
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testChangelogMetadataFeedsGeneratedColumns(boolean generatedKindField) throws Exception {
-        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT());
-        if (generatedKindField) {
-            schema.generatedColumn("original_kind", DataTypes.STRING(), "CAST(id AS STRING)");
-        } else {
-            schema.column("original_kind", DataTypes.STRING());
-        }
+    @Test
+    void testChangelogMetadataFeedsGeneratedColumns() throws Exception {
         createTable(
                 "event_log",
-                schema.column("emitted_ms", DataTypes.BIGINT())
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("original_kind", DataTypes.STRING())
+                        .column("emitted_ms", DataTypes.BIGINT())
                         .generatedColumn("kind_lower", DataTypes.STRING(), "LOWER(original_kind)")
                         .generatedColumn(
                                 "emitted_text", DataTypes.STRING(), "CAST(emitted_ms AS STRING)")
@@ -221,11 +217,8 @@ class GeneratedColumnITCase extends CatalogITCaseBase {
                         + dataId
                         + "')");
         sEnv.executeSql(
-                        generatedKindField
-                                ? "INSERT INTO event_log (id, emitted_ms) "
-                                        + "SELECT id, CAST(NULL AS BIGINT) FROM changes"
-                                : "INSERT INTO event_log (id, original_kind, emitted_ms) "
-                                        + "SELECT id, CAST(NULL AS STRING), CAST(NULL AS BIGINT) FROM changes")
+                        "INSERT INTO event_log (id, original_kind, emitted_ms) "
+                                + "SELECT id, CAST(NULL AS STRING), CAST(NULL AS BIGINT) FROM changes")
                 .await();
 
         assertThat(
@@ -236,6 +229,26 @@ class GeneratedColumnITCase extends CatalogITCaseBase {
         assertThat(sql("SELECT `partition` FROM event_log$partitions"))
                 .containsExactlyInAnyOrder(
                         Row.of("kind_lower=insert"), Row.of("kind_lower=delete"));
+    }
+
+    @Test
+    void testChangelogMaterializationSuppliesOmittedGeneratedMetadata() throws Exception {
+        createTable(
+                "event_log",
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .generatedColumn("original_kind", DataTypes.STRING(), "CAST(id AS STRING)")
+                        .column("emitted_ms", DataTypes.BIGINT())
+                        .option("bucket", "-1")
+                        .option("sink.changelog-as-append", "true")
+                        .option("sink.changelog-as-append.kind-field", "original_kind")
+                        .option("sink.changelog-as-append.time-field", "emitted_ms")
+                        .build());
+
+        sEnv.executeSql("INSERT INTO event_log (id, emitted_ms) VALUES (1, CAST(NULL AS BIGINT))")
+                .await();
+        assertThat(sql("SELECT id, original_kind FROM event_log"))
+                .containsExactly(Row.of(1, "INSERT"));
     }
 
     @Test

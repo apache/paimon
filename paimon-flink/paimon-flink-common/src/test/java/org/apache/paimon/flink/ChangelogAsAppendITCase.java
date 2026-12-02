@@ -18,25 +18,61 @@
 
 package org.apache.paimon.flink;
 
+import org.apache.paimon.flink.sink.FlinkTableSink;
+import org.apache.paimon.flink.source.AbstractNonCoordinatedSource;
+import org.apache.paimon.flink.source.AbstractNonCoordinatedSourceReader;
+import org.apache.paimon.flink.source.SimpleSourceSplit;
+import org.apache.paimon.table.FileStoreTable;
+
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.JsonNode;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.ObjectMapper;
 
+import org.apache.flink.api.common.JobID;
+import org.apache.flink.api.common.eventtime.WatermarkStrategy;
+import org.apache.flink.api.connector.source.Boundedness;
+import org.apache.flink.api.connector.source.ReaderOutput;
+import org.apache.flink.api.connector.source.SourceReader;
+import org.apache.flink.api.connector.source.SourceReaderContext;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.configuration.RestartStrategyOptions;
+import org.apache.flink.core.io.InputStatus;
+import org.apache.flink.runtime.execution.ExecutionState;
+import org.apache.flink.runtime.jobgraph.JobGraph;
+import org.apache.flink.runtime.minicluster.MiniCluster;
+import org.apache.flink.streaming.api.datastream.DataStream;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.ExplainDetail;
+import org.apache.flink.table.catalog.ObjectIdentifier;
+import org.apache.flink.table.data.GenericRowData;
+import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.planner.factories.TestValuesTableFactory;
+import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
+import org.apache.flink.test.junit5.InjectMiniCluster;
 import org.apache.flink.types.Row;
 import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.time.Duration;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import java.util.stream.StreamSupport;
 
+import static org.apache.paimon.flink.LogicalTypeConversion.toLogicalType;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** SQL planner and committed append-table coverage for changelog payload materialization. */
 @Timeout(120)
 public class ChangelogAsAppendITCase extends CatalogITCaseBase {
+    private static final Map<String, ReplayControl> REPLAY_CONTROLS = new ConcurrentHashMap<>();
+
     @Override
     protected int defaultParallelism() {
         return 1;
@@ -70,6 +106,73 @@ public class ChangelogAsAppendITCase extends CatalogITCaseBase {
                         Row.of(1, 10, "UPDATE_BEFORE"), Row.of(1, 20, "UPDATE_AFTER"),
                         Row.of(1, 20, "DELETE"), Row.of(1, 10, "DELETE"));
         assertEmissionTimes(stored, started, finished);
+    }
+
+    @Test
+    public void testCheckpointRecoveryRetainsEachEvent(@InjectMiniCluster MiniCluster miniCluster)
+            throws Exception {
+        createLog();
+        FileStoreTable table = paimonTable("event_log");
+        Configuration configuration = new Configuration();
+        configuration.set(RestartStrategyOptions.RESTART_STRATEGY, "fixed-delay");
+        configuration.set(RestartStrategyOptions.RESTART_STRATEGY_FIXED_DELAY_ATTEMPTS, 1);
+        configuration.set(RestartStrategyOptions.RESTART_STRATEGY_FIXED_DELAY_DELAY, Duration.ZERO);
+        StreamExecutionEnvironment env =
+                StreamExecutionEnvironment.getExecutionEnvironment(configuration);
+        env.setParallelism(1);
+        // Only the explicitly triggered checkpoints can commit the inputs.
+        env.enableCheckpointing(TimeUnit.HOURS.toMillis(1));
+        String sourceId = UUID.randomUUID().toString();
+        ReplayControl control = new ReplayControl();
+        DataStream<RowData> source =
+                env.fromSource(
+                        new ReplayingChangelogSource(sourceId),
+                        WatermarkStrategy.noWatermarks(),
+                        "replaying-changelog",
+                        InternalTypeInfo.of(toLogicalType(table.rowType())));
+        ObjectIdentifier sinkId =
+                ObjectIdentifier.of(
+                        tEnv.getCurrentCatalog(), tEnv.getCurrentDatabase(), "event_log");
+        FlinkTableSink sink = new FlinkTableSink(sinkId, table, null);
+        ((PaimonDataStreamSinkProvider) sink.getSinkRuntimeProvider(null))
+                .consumeDataStream(null, source);
+        JobGraph jobGraph = env.getStreamGraph().getJobGraph();
+
+        REPLAY_CONTROLS.put(sourceId, control);
+        boolean submitted = false;
+        long started = System.currentTimeMillis();
+        try {
+            miniCluster.submitJob(jobGraph).get(30, TimeUnit.SECONDS);
+            submitted = true;
+            control.initialEvent.get(30, TimeUnit.SECONDS);
+            triggerCheckpointWhenRunning(miniCluster, jobGraph.getJobID());
+            awaitSnapshot(table, 1);
+
+            control.emitChangelog.complete(null);
+            assertThat(control.restoredPosition.get(30, TimeUnit.SECONDS)).isOne();
+            control.replayedEvents.get(30, TimeUnit.SECONDS);
+            triggerCheckpointWhenRunning(miniCluster, jobGraph.getJobID());
+            awaitSnapshot(table, 2);
+
+            List<Row> stored = batchSql("SELECT * FROM event_log");
+            assertThat(payloads(stored))
+                    .containsExactlyInAnyOrder(
+                            Row.of(0, 7, "INSERT"),
+                            Row.of(1, 10, "INSERT"),
+                            Row.of(1, 10, "INSERT"),
+                            Row.of(1, 10, "UPDATE_BEFORE"),
+                            Row.of(1, 20, "UPDATE_AFTER"),
+                            Row.of(1, 20, "DELETE"));
+            assertEmissionTimes(stored, started, System.currentTimeMillis());
+        } finally {
+            try {
+                if (submitted) {
+                    miniCluster.cancelJob(jobGraph.getJobID()).get(30, TimeUnit.SECONDS);
+                }
+            } finally {
+                REPLAY_CONTROLS.remove(sourceId);
+            }
+        }
     }
 
     @Test
@@ -135,6 +238,124 @@ public class ChangelogAsAppendITCase extends CatalogITCaseBase {
                                                                             .asText())
                                                             .isEqualTo("FORWARD"));
                         });
+    }
+
+    private static void triggerCheckpointWhenRunning(MiniCluster miniCluster, JobID jobId)
+            throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (System.nanoTime() < deadline) {
+            boolean running =
+                    StreamSupport.stream(
+                                    miniCluster
+                                            .getExecutionGraph(jobId)
+                                            .get(5, TimeUnit.SECONDS)
+                                            .getAllExecutionVertices()
+                                            .spliterator(),
+                                    false)
+                            .allMatch(
+                                    vertex -> vertex.getExecutionState() == ExecutionState.RUNNING);
+            if (running) {
+                miniCluster.triggerCheckpoint(jobId).get(30, TimeUnit.SECONDS);
+                return;
+            }
+            Thread.sleep(10);
+        }
+        throw new AssertionError("Tasks did not start before checkpointing job " + jobId);
+    }
+
+    private static void awaitSnapshot(FileStoreTable table, long snapshotId) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (System.nanoTime() < deadline) {
+            Long latest = table.snapshotManager().latestSnapshotId();
+            if (latest != null && latest >= snapshotId) {
+                return;
+            }
+            Thread.sleep(10);
+        }
+        throw new AssertionError("Snapshot " + snapshotId + " was not committed");
+    }
+
+    private static class ReplayControl {
+        private final CompletableFuture<Void> initialEvent = new CompletableFuture<>();
+        private final CompletableFuture<Void> emitChangelog = new CompletableFuture<>();
+        private final CompletableFuture<Integer> restoredPosition = new CompletableFuture<>();
+        private final CompletableFuture<Void> replayedEvents = new CompletableFuture<>();
+    }
+
+    private static class ReplayingChangelogSource extends AbstractNonCoordinatedSource<RowData> {
+        private static final long serialVersionUID = 1L;
+
+        private final String sourceId;
+
+        private ReplayingChangelogSource(String sourceId) {
+            this.sourceId = sourceId;
+        }
+
+        @Override
+        public Boundedness getBoundedness() {
+            return Boundedness.CONTINUOUS_UNBOUNDED;
+        }
+
+        @Override
+        public SourceReader<RowData, SimpleSourceSplit> createReader(SourceReaderContext context) {
+            return new ReplayingChangelogReader(REPLAY_CONTROLS.get(sourceId));
+        }
+    }
+
+    private static class ReplayingChangelogReader
+            extends AbstractNonCoordinatedSourceReader<RowData> {
+        private final ReplayControl control;
+        private final CompletableFuture<Void> idle = new CompletableFuture<>();
+        private int position;
+        private boolean restored;
+
+        private ReplayingChangelogReader(ReplayControl control) {
+            this.control = control;
+        }
+
+        @Override
+        public InputStatus pollNext(ReaderOutput<RowData> output) {
+            if (position == 0) {
+                output.collect(GenericRowData.of(0, 7, null, null));
+                position = 1;
+                control.initialEvent.complete(null);
+            } else if (position == 1 && control.emitChangelog.isDone()) {
+                output.collect(GenericRowData.of(1, 10, null, null));
+                output.collect(GenericRowData.of(1, 10, null, null));
+                output.collect(GenericRowData.ofKind(RowKind.UPDATE_BEFORE, 1, 10, null, null));
+                output.collect(GenericRowData.ofKind(RowKind.UPDATE_AFTER, 1, 20, null, null));
+                output.collect(GenericRowData.ofKind(RowKind.DELETE, 1, 20, null, null));
+                position = 6;
+                if (!restored) {
+                    throw new IllegalStateException(
+                            "Injected source failure after uncheckpointed changes");
+                }
+                control.replayedEvents.complete(null);
+            }
+            return InputStatus.NOTHING_AVAILABLE;
+        }
+
+        @Override
+        public CompletableFuture<Void> isAvailable() {
+            if (position == 0) {
+                return CompletableFuture.completedFuture(null);
+            }
+            return position == 1 ? control.emitChangelog : idle;
+        }
+
+        @Override
+        public List<SimpleSourceSplit> snapshotState(long checkpointId) {
+            return Collections.singletonList(
+                    new SimpleSourceSplit("position", String.valueOf(position)));
+        }
+
+        @Override
+        public void addSplits(List<SimpleSourceSplit> splits) {
+            assertThat(splits).hasSize(1);
+            position = Integer.parseInt(splits.get(0).value());
+            restored = true;
+            control.restoredPosition.complete(position);
+        }
     }
 
     private void createSource(List<Row> input) {

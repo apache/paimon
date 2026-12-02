@@ -23,6 +23,7 @@ import org.apache.paimon.flink.utils.StreamExecutionEnvironmentUtils;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FormatTable;
 import org.apache.paimon.types.BigIntType;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.RowType;
@@ -40,8 +41,10 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.apache.paimon.flink.LogicalTypeConversion.toLogicalType;
@@ -96,6 +99,30 @@ class ChangelogAsAppendSinkTest {
         sink.applyOverwrite(true);
         assertThatThrownBy(() -> sink.getChangelogMode(ChangelogMode.all()))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void rejectsIgnoringUpdateBefore() {
+        FlinkTableSink sink =
+                sink(true, Collections.singletonMap("ignore-update-before", "true"), false);
+        assertThatThrownBy(() -> sink.getChangelogMode(ChangelogMode.all()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("ignore-update-before");
+    }
+
+    @Test
+    void rejectsPayloadDefaults() {
+        FileStoreTable table = table(true, Collections.emptyMap(), false);
+        List<DataField> fields = new ArrayList<>(table.rowType().getFields());
+        fields.set(0, fields.get(0).newDefaultValue("5"));
+        when(table.rowType()).thenReturn(new RowType(fields));
+        FlinkTableSink sink =
+                new FlinkTableSink(ObjectIdentifier.of("catalog", "db", "log"), table, null);
+
+        assertThatThrownBy(() -> sink.getChangelogMode(ChangelogMode.all()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("default")
+                .hasMessageContaining("played");
     }
 
     @Test

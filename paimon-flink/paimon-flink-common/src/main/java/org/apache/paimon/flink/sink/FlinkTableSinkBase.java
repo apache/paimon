@@ -28,6 +28,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FormatTable;
 import org.apache.paimon.table.Table;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.GeneratedColumnRow;
 
 import org.apache.flink.streaming.api.datastream.DataStream;
@@ -281,18 +282,29 @@ public abstract class FlinkTableSinkBase
                 || !table.primaryKeys().isEmpty()
                 || overwrite
                 || options.get(CoreOptions.IGNORE_DELETE)
+                || options.get(CoreOptions.IGNORE_UPDATE_BEFORE)
                 || options.get(SINK_KEY_ONLY_DELETES_ENABLED)
                 || table.options().containsKey(CoreOptions.ROWKIND_FIELD.key())) {
             throw new IllegalArgumentException(
                     "sink.changelog-as-append requires a non-keyed FileStoreTable without "
-                            + "overwrite, ignore-delete, rowkind.field or key-only deletes.");
+                            + "overwrite, ignore-delete, ignore-update-before, rowkind.field or key-only deletes.");
         }
         String kind = options.get(SINK_CHANGELOG_KIND_FIELD);
         String time = options.get(SINK_CHANGELOG_TIME_FIELD);
         if (table.partitionKeys().contains(kind) || table.partitionKeys().contains(time)) {
             throw new IllegalArgumentException("Changelog metadata cannot be partition fields.");
         }
-        new ChangelogAsAppend((RowType) toLogicalType(table.rowType()), kind, time);
+        org.apache.paimon.types.RowType rowType = table.rowType();
+        new ChangelogAsAppend(toLogicalType(rowType), kind, time);
+        for (DataField field : rowType.getFields()) {
+            if (field.defaultValue() != null
+                    && !field.name().equals(kind)
+                    && !field.name().equals(time)) {
+                throw new IllegalArgumentException(
+                        "sink.changelog-as-append requires payload columns without defaults: "
+                                + field.name());
+            }
+        }
     }
 
     protected FlinkSinkBuilder createSinkBuilder() {

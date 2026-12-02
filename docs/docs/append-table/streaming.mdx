@@ -85,9 +85,10 @@ records actually delivered to the sink, not necessarily every original source ev
 changes, and missing payloads or history cannot be reconstructed. Retaining before-images and equal duplicates can
 increase storage volume compared with keyed state.
 
-The mode rejects primary-key tables, format tables, `INSERT OVERWRITE`, `ignore-delete=true`, `rowkind.field`, and
-`sink.key-only-deletes.enabled=true`. The generated fields cannot be partition fields. Normal append and keyed-table
-behavior is unchanged when the option is disabled.
+The mode rejects primary-key tables, format tables, delegated lake-stream writes, `INSERT OVERWRITE`,
+`ignore-delete=true`, `ignore-update-before=true`, `rowkind.field`, and `sink.key-only-deletes.enabled=true`. Payload
+fields must have no defaults so that received NULL values are preserved. The configured kind and time fields cannot
+be partition fields. Generated partition expressions can derive their values from the materialized kind or time.
 
 :::note Conversion time and replay
 
