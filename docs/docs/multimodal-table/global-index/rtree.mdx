@@ -163,8 +163,9 @@ coordinate transformation. Primary-key index maintenance is outside this version
 
 ## Options
 
-Global settings use the `rtree-index.` prefix. Field overrides in
-`fields.<column>.index-options` may omit this prefix.
+R-tree page and cache options use the `rtree-index.` prefix. Field overrides in
+`fields.<column>.index-options` may omit that prefix. Use the full `sorted-index.`
+keys for [build overrides](./manage-indexes#shared-options).
 
 | Option | Default | Description |
 | --- | --- | --- |

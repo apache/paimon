@@ -133,10 +133,17 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
                         .build(),
                 false);
         Options options = new Options();
-        options.set(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE, 5L);
+        options.set(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE, 100L);
+        options.set(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM, 8);
+        options.setString(
+                "fields.geom.index-options",
+                "{\"sorted-index.records-per-file\":5,\"sorted-index.build.max-parallelism\":2}");
         SortedGlobalIndexWriter writer =
                 new SortedGlobalIndexWriter(getTableDefault(), "rtree", options)
                         .withIndexFields(Collections.singletonList("geom"));
+        assertThat(writer.targetRecordsPerFile()).isEqualTo(5);
+        assertThat(writer.indexOptions().get(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM))
+                .isEqualTo(2);
 
         try (SortedSingleColumnIndexWriter task = writer.createTaskWriter(new Range(0, 6))) {
             for (long rowId = 0; rowId < 7; rowId++) {
@@ -159,9 +166,10 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
                 .isEqualTo(defaultBTreeWriter.recordsPerRange())
                 .isEqualTo(30_000_000L);
 
-        options.set(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE, 0L);
+        Options invalidOptions = new Options();
+        invalidOptions.set(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE, 0L);
         SortedGlobalIndexWriter invalidWriter =
-                new SortedGlobalIndexWriter(getTableDefault(), "rtree", options)
+                new SortedGlobalIndexWriter(getTableDefault(), "rtree", invalidOptions)
                         .withIndexFields(Collections.singletonList("geom"));
         assertThatThrownBy(() -> invalidWriter.createTaskWriter(new Range(0, 2)))
                 .isInstanceOf(IllegalArgumentException.class)
