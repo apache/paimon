@@ -418,6 +418,8 @@ conn.export_to_lerobot(
 Supported versions: `v2.0`, `v2.1`, `v3.0`. Video export requires PyAV in every
 version. V3 copies encoded MP4s; v2 re-encodes per-Episode MP4s without depth or audio.
 Task and subtask IDs must be contiguous from zero; sparse vocabularies are rejected.
+V3 preserves null `subtask_index` values. LeRobot 0.4.4 cannot read those frames
+when a subtask dictionary is present.
 The exporter writes to `<Object Table>/<dataset_id>/` and rejects an existing
 directory. Run only one exporter per Dataset ID at a time; use a different Object
 Table for another export of the same Dataset.
