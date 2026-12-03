@@ -67,7 +67,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import static org.apache.paimon.predicate.VectorRangeThreshold.maxDistance;
+import static org.apache.paimon.predicate.VectorDistanceRange.atLeast;
+import static org.apache.paimon.predicate.VectorDistanceRange.atMost;
+import static org.apache.paimon.predicate.VectorDistanceRange.closed;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -146,10 +148,7 @@ public class NativeVectorGlobalIndexTest {
             assertThat(
                             reader.visitBatchVectorRangeSearch(
                                     new BatchVectorRangeSearch(
-                                            queries,
-                                            maxDistance(0.25),
-                                            Collections.emptyMap(),
-                                            allow),
+                                            queries, atMost(0.25), Collections.emptyMap(), allow),
                                     collect))
                     .isTrue();
             assertThat(hits)
@@ -161,13 +160,57 @@ public class NativeVectorGlobalIndexTest {
                             reader.visitBatchVectorRangeSearch(
                                     new BatchVectorRangeSearch(
                                             queries,
-                                            maxDistance(Math.nextDown(0.25)),
+                                            atMost(Math.nextDown(0.25)),
                                             Collections.emptyMap(),
                                             allow),
                                     collect))
                     .isTrue();
             assertThat(hits).containsOnlyKeys(10L);
+            hits.clear();
+            assertThat(
+                            reader.visitBatchVectorRangeSearch(
+                                    new BatchVectorRangeSearch(
+                                            queries,
+                                            closed(0.25, 0.25),
+                                            Collections.emptyMap(),
+                                            allow),
+                                    collect))
+                    .isTrue();
+            assertThat(hits).containsOnlyKeys(11L);
+            hits.clear();
+            assertThat(
+                            reader.visitBatchVectorRangeSearch(
+                                    new BatchVectorRangeSearch(
+                                            queries,
+                                            atLeast(Math.nextUp(0.25)),
+                                            Collections.emptyMap(),
+                                            allow),
+                                    collect))
+                    .isTrue();
+            assertThat(hits).containsOnlyKeys(12L);
         }
+    }
+
+    @Test
+    public void testRawDistanceBandKeepsClampedEndpointsAndNegativeInnerProduct() {
+        assertThat(NativeVectorGlobalIndexReader.rawDistanceBand("l2", closed(0, 0)).rawLower())
+                .isNull();
+        assertThat(NativeVectorGlobalIndexReader.rawDistanceBand("l2", closed(0, 0)).rawUpper())
+                .isEqualTo(Float.MIN_VALUE);
+        assertThat(NativeVectorGlobalIndexReader.rawDistanceBand("cosine", closed(2, 2)).rawLower())
+                .isEqualTo(2F);
+        assertThat(NativeVectorGlobalIndexReader.rawDistanceBand("cosine", closed(2, 2)).rawUpper())
+                .isNull();
+        assertThat(
+                        NativeVectorGlobalIndexReader.rawDistanceBand(
+                                        "inner_product", atLeast(-0.25))
+                                .rawLower())
+                .isEqualTo(-0.25F);
+        assertThat(
+                        NativeVectorGlobalIndexReader.rawDistanceBand(
+                                "inner_product",
+                                closed(Math.nextDown(-0.25), Math.nextDown(-0.25))))
+                .isNull();
     }
 
     @BeforeEach
@@ -943,10 +986,7 @@ public class NativeVectorGlobalIndexTest {
         List<ResultEntry> results = writer.finish();
         assertThat(results)
                 .singleElement()
-                .satisfies(
-                        entry ->
-                                assertThat(VectorIndexMeta.read(entry.meta()).metric())
-                                        .isEqualTo("l2"));
+                .satisfies(entry -> assertThat(entry.meta()).containsExactly('{', '}'));
         List<GlobalIndexIOMeta> metas = toIOMetas(results);
 
         GlobalIndexFileReader fileReader = createFileReader();
@@ -956,11 +996,6 @@ public class NativeVectorGlobalIndexTest {
                         Collections.singletonMap("metric", "cosine"),
                         IVF_PQ_IDENTIFIER);
         assertThat(changedMetric.forRead(fileReader, metas).metric()).isEqualTo("l2");
-        GlobalIndexIOMeta meta = metas.get(0);
-        GlobalIndexIOMeta legacy =
-                new GlobalIndexIOMeta(meta.filePath(), meta.fileSize(), new byte[] {'{', '}'});
-        assertThat(changedMetric.forRead(fileReader, Collections.singletonList(legacy)).metric())
-                .isEqualTo("l2");
         try (NativeVectorGlobalIndexReader reader =
                 (NativeVectorGlobalIndexReader)
                         indexer.createReader(fileReader, metas, vectors.length, null, executor)) {

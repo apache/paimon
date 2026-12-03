@@ -812,16 +812,27 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             @Nullable RoaringNavigableMap64 candidates,
             boolean includeFilter,
             RawVectorConsumer consumer) {
+        readRawVectorRows(rawRowRanges, candidates, includeFilter, null, consumer);
+    }
+
+    void readRawVectorRows(
+            List<Range> rawRowRanges,
+            @Nullable RoaringNavigableMap64 candidates,
+            boolean includeFilter,
+            @Nullable Snapshot snapshot,
+            RawVectorConsumer consumer) {
         if (rawRowRanges.isEmpty()) {
             return;
         }
+        FileStoreTable readTable = snapshot == null ? rawReadTable() : table;
         RowType readType = rawSearchReadType(includeFilter);
-        TableScan scan = newRawReadBuilder(readType, false).withRowRanges(rawRowRanges).newScan();
-        if (planSnapshot != null) {
-            ((DataEvolutionBatchScan) scan).withSnapshot(planSnapshot);
+        TableScan scan =
+                newRawReadBuilder(readTable, readType, false).withRowRanges(rawRowRanges).newScan();
+        if (snapshot != null) {
+            ((DataEvolutionBatchScan) scan).withSnapshot(snapshot);
         }
         TableScan.Plan plan = scan.plan();
-        ReadBuilder readBuilder = newRawReadBuilder(readType, includeFilter);
+        ReadBuilder readBuilder = newRawReadBuilder(readTable, readType, includeFilter);
         int vectorIndex = readType.getFieldIndex(vectorColumn.name());
         int rowIdIndex = readType.getFieldIndex(SpecialFields.ROW_ID.name());
 
@@ -929,8 +940,9 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         return SpecialFields.rowTypeWithRowId(tableRowType.project(readFields));
     }
 
-    private ReadBuilder newRawReadBuilder(RowType readType, boolean includeFilter) {
-        ReadBuilder readBuilder = table.newReadBuilder().withReadType(readType);
+    private ReadBuilder newRawReadBuilder(
+            FileStoreTable readTable, RowType readType, boolean includeFilter) {
+        ReadBuilder readBuilder = readTable.newReadBuilder().withReadType(readType);
         if (partitionFilter != null) {
             readBuilder.withPartitionFilter(partitionFilter);
         }
@@ -938,6 +950,23 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             readBuilder.withFilter(filter);
         }
         return readBuilder;
+    }
+
+    private FileStoreTable rawReadTable() {
+        if (planSnapshot == null) {
+            return table;
+        }
+
+        Map<String, String> pinOptions = new HashMap<>();
+        pinOptions.put(
+                CoreOptions.SCAN_MODE.key(), CoreOptions.StartupMode.FROM_SNAPSHOT.toString());
+        pinOptions.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), String.valueOf(planSnapshot.id()));
+        pinOptions.put(CoreOptions.SCAN_VERSION.key(), null);
+        pinOptions.put(CoreOptions.SCAN_TAG_NAME.key(), null);
+        pinOptions.put(CoreOptions.SCAN_WATERMARK.key(), null);
+        pinOptions.put(CoreOptions.SCAN_TIMESTAMP.key(), null);
+        pinOptions.put(CoreOptions.SCAN_TIMESTAMP_MILLIS.key(), null);
+        return table.copyWithoutTimeTravel(pinOptions);
     }
 
     private static void splitSearchSplits(

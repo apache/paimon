@@ -21,7 +21,6 @@ package org.apache.paimon.table.source;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.InternalRow;
-import org.apache.paimon.globalindex.DataEvolutionBatchScan;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
 import org.apache.paimon.index.IndexFileMeta;
@@ -49,7 +48,9 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -171,17 +172,19 @@ class FilteredRowIdReader {
         }
         RowType readType = readType();
         int rowIdIndex = readType.getFieldIndex(SpecialFields.ROW_ID.name());
+        FileStoreTable readTable = candidateSplits == null ? readTable() : table;
 
         if (candidateSplits == null) {
             List<Range> rowRanges = Range.sortAndMergeOverlap(rows.toRangeList(), true);
-            TableScan scan = readBuilder(readType, false).withRowRanges(rowRanges).newScan();
-            if (planSnapshot != null) {
-                ((DataEvolutionBatchScan) scan).withSnapshot(planSnapshot);
-            }
-            candidateSplits = scan.plan().splits();
+            candidateSplits =
+                    readBuilder(readTable, readType, false)
+                            .withRowRanges(rowRanges)
+                            .newScan()
+                            .plan()
+                            .splits();
         }
         try (RecordReader<InternalRow> reader =
-                readBuilder(readType, true)
+                readBuilder(readTable, readType, true)
                         .newRead()
                         .executeFilter()
                         .createReader(candidateSplits)) {
@@ -210,8 +213,9 @@ class FilteredRowIdReader {
         return SpecialFields.rowTypeWithRowId(tableRowType.project(readFields));
     }
 
-    private ReadBuilder readBuilder(RowType readType, boolean withFilter) {
-        ReadBuilder readBuilder = table.newReadBuilder().withReadType(readType);
+    private ReadBuilder readBuilder(
+            FileStoreTable readTable, RowType readType, boolean withFilter) {
+        ReadBuilder readBuilder = readTable.newReadBuilder().withReadType(readType);
         if (partitionFilter != null) {
             readBuilder.withPartitionFilter(partitionFilter);
         }
@@ -219,5 +223,21 @@ class FilteredRowIdReader {
             readBuilder.withFilter(filter);
         }
         return readBuilder;
+    }
+
+    private FileStoreTable readTable() {
+        if (planSnapshot == null) {
+            return table;
+        }
+        Map<String, String> pinOptions = new HashMap<>();
+        pinOptions.put(
+                CoreOptions.SCAN_MODE.key(), CoreOptions.StartupMode.FROM_SNAPSHOT.toString());
+        pinOptions.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), String.valueOf(planSnapshot.id()));
+        pinOptions.put(CoreOptions.SCAN_VERSION.key(), null);
+        pinOptions.put(CoreOptions.SCAN_TAG_NAME.key(), null);
+        pinOptions.put(CoreOptions.SCAN_WATERMARK.key(), null);
+        pinOptions.put(CoreOptions.SCAN_TIMESTAMP.key(), null);
+        pinOptions.put(CoreOptions.SCAN_TIMESTAMP_MILLIS.key(), null);
+        return table.copyWithoutTimeTravel(pinOptions);
     }
 }

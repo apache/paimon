@@ -397,8 +397,7 @@ public class NativeVectorGlobalIndexWriter implements GlobalIndexSingleColumnWri
                     identifier,
                     System.currentTimeMillis() - buildStart);
 
-            byte[] descriptor =
-                    centroidShard ? null : new VectorIndexMeta(null, metric).serialize();
+            byte[] descriptor = centroidShard ? null : new VectorIndexMeta().serialize();
             if (header != null) {
                 try (VectorIndexReader reader =
                         new VectorIndexReader(

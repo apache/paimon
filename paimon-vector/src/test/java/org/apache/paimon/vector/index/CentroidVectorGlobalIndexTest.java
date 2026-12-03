@@ -89,7 +89,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import static org.apache.paimon.predicate.VectorRangeThreshold.maxDistance;
+import static org.apache.paimon.predicate.VectorDistanceRange.atMost;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -516,7 +516,7 @@ class CentroidVectorGlobalIndexTest {
                             reader.visitBatchVectorRangeSearch(
                                     new BatchVectorRangeSearch(
                                             queries,
-                                            maxDistance(Float.MAX_VALUE),
+                                            atMost(Float.MAX_VALUE),
                                             Collections.singletonMap("centroid.nprobe", "1"),
                                             allowed),
                                     (queryIndex, ids, scores) -> {
@@ -563,7 +563,7 @@ class CentroidVectorGlobalIndexTest {
                                     full.visitBatchVectorRangeSearch(
                                             new BatchVectorRangeSearch(
                                                     queries,
-                                                    maxDistance(Float.MAX_VALUE),
+                                                    atMost(Float.MAX_VALUE),
                                                     Collections.emptyMap(),
                                                     null),
                                             (queryIndex, ids, scores) -> {

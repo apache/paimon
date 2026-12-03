@@ -37,6 +37,7 @@ import org.apache.paimon.index.vector.VectorSearchParams;
 import org.apache.paimon.index.vector.VectorSearchResult;
 import org.apache.paimon.predicate.BatchVectorRangeSearch;
 import org.apache.paimon.predicate.BatchVectorSearch;
+import org.apache.paimon.predicate.VectorDistanceRange;
 import org.apache.paimon.predicate.VectorSearch;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataType;
@@ -155,19 +156,13 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
         if (!vectorReader.supportsRangeSearch()) {
             return false;
         }
-        float[] packed = queries.pack(this);
         String metric = nativeMeta.metric();
-        double maxDistance = search.threshold().maxDistance();
-        if (maxDistance < -Float.MAX_VALUE || ("l2".equals(metric) && maxDistance < 0)) {
+        VectorDistanceRange distanceRange = search.distanceRange();
+        VectorDistanceBand band = rawDistanceBand(metric, distanceRange);
+        if (band == null) {
             return true;
         }
-        // The native band has an exclusive upper cut. Round up to the first excluded float.
-        Float upper = null;
-        if (maxDistance < Float.MAX_VALUE) {
-            float cut = (float) maxDistance;
-            upper = cut > maxDistance ? cut : Math.nextUp(cut);
-        }
-        VectorDistanceBand band = VectorDistanceBand.fromRaw(metric, null, upper);
+        float[] packed = queries.pack(this);
         Integer nprobe = intParameter(search.options(), NPROBE_PARAMETER);
         Integer lSearch = intParameter(search.options(), L_SEARCH_PARAMETER);
         VectorRangeSearchParams params;
@@ -195,9 +190,8 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
                             long id = labels[i];
                             checkArgument(id >= 0, "Negative vector range result row ID: %s.", id);
                             float rawDistance = distances[i];
-                            float distance =
-                                    "l2".equals(metric) ? Math.max(0F, rawDistance) : rawDistance;
-                            if (Float.isFinite(rawDistance) && distance <= maxDistance) {
+                            if (Float.isFinite(rawDistance)
+                                    && distanceRange.contains(rangeDistance(metric, rawDistance))) {
                                 float score = convertDistanceToScore(rawDistance, metric);
                                 labels[size] = id;
                                 distances[size++] = score;
@@ -222,6 +216,43 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
             throw e.getCause();
         }
         return true;
+    }
+
+    /** Converts the range to Native's half-open float band, or returns null for an empty band. */
+    @Nullable
+    static VectorDistanceBand rawDistanceBand(String metric, VectorDistanceRange distanceRange) {
+        float domainMin = rangeDistance(metric, -Float.MAX_VALUE);
+        float domainMax = rangeDistance(metric, Float.MAX_VALUE);
+        Double min = distanceRange.minDistance();
+        Double max = distanceRange.maxDistance();
+        if ((min != null && min > domainMax) || (max != null && max < domainMin)) {
+            return null;
+        }
+        // Omit a cut at a clamped endpoint to keep raw estimates that map to that endpoint.
+        Float lower = null;
+        if (min != null && min > domainMin) {
+            float cut = min.floatValue();
+            lower = cut >= min ? cut : Math.nextUp(cut);
+        }
+        Float upper = null;
+        if (max != null && max < domainMax) {
+            float cut = max.floatValue();
+            upper = cut > max ? cut : Math.nextUp(cut);
+        }
+        if (lower != null && upper != null && lower >= upper) {
+            return null;
+        }
+        return VectorDistanceBand.fromRaw(metric, lower, upper);
+    }
+
+    private static float rangeDistance(String metric, float rawDistance) {
+        if ("l2".equals(metric)) {
+            return Math.max(0F, rawDistance);
+        }
+        if ("cosine".equals(metric)) {
+            return Math.max(0F, Math.min(2F, rawDistance));
+        }
+        return rawDistance;
     }
 
     @Override
