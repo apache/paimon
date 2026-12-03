@@ -50,11 +50,11 @@ def _rows(start=0, count=8):
              'label': 'keep' if i % 2 else 'drop', 'pt': i // 4} for i in range(start, start + count)]
 
 
-def _table(catalog, options=None, indexed=True, partial=False):
+def _table(catalog, options=None, indexed=True, partial=False, partitioned=True):
     settings = {'read.native.enabled': 'true', 'vector-index.search-mode': 'full',
                 'full-text-index.search-mode': 'full', 'scalar-index.search-mode': 'full'}
     settings.update(options or {})
-    table = indexes._create(catalog, schema=SCHEMA, partitioned=True, options=settings)
+    table = indexes._create(catalog, schema=SCHEMA, partitioned=partitioned, options=settings)
     indexes._append(table, _rows(), schema=SCHEMA)
     if indexed:
         table.create_global_index('content', index_type='full-text')
@@ -99,6 +99,69 @@ def _compare(table, **kwargs):
     assert set(actual) == set(expected)
     assert actual == pytest.approx(expected, abs=1e-6, rel=1e-6)
     return actual
+
+
+@pytest.mark.parametrize('kind', ['vector', 'batch', 'full-text', 'hybrid'])
+@pytest.mark.parametrize('partitioned,method,index_type', [
+    (True, 'with_filter', None), (True, 'with_partition_filter', None),
+    (False, 'with_filter', 'btree'), (False, 'with_filter', 'bitmap'),
+    (True, 'with_filter', 'btree'), (True, 'with_filter', 'bitmap'),
+])
+@pytest.mark.python_plan
+@pytest.mark.python_read
+def test_python_constant_search_filters(rest_catalog, kind, partitioned, method, index_type):
+    from copy import deepcopy
+
+    options = {'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}
+    if index_type is not None:
+        options['scalar-index.prefilter.search-mode'] = 'fast'
+    table = _table(rest_catalog[0], options, partitioned=partitioned)
+    if index_type is not None:
+        for column in ('id', 'pt'):
+            table.create_global_index(column, index_type=index_type)
+    pb = table.new_read_builder().new_predicate_builder()
+    cases = [
+        (pb.always_true(), {0, 1, 2, 4, 5, 6, 7}), (pb.always_false(), set()),
+        (pb.and_predicates([pb.always_true(), pb.equal('pt', 1)]), {4, 5, 6, 7}),
+        (pb.or_predicates([pb.always_false(), pb.equal('pt', 1)]), {4, 5, 6, 7}),
+        (pb.and_predicates([pb.equal('pt', 1), pb.always_false()]), set()),
+        (pb.or_predicates([pb.equal('pt', 1), pb.always_true()]), {0, 1, 2, 4, 5, 6, 7}),
+    ]
+    if method == 'with_filter':
+        cases.extend([
+            (pb.and_predicates([pb.always_true(), pb.equal('id', 5)]), {5}),
+            (pb.or_predicates([pb.always_false(), pb.equal('id', 5)]), {5}),
+            (pb.or_predicates([pb.always_true(), pb.equal('id', 5)]), {0, 1, 2, 4, 5, 6, 7}),
+            (pb.and_predicates([pb.always_false(), pb.equal('id', 5)]), set()),
+            (pb.and_predicates([pb.always_true(), pb.or_predicates([
+                pb.always_false(), pb.equal('id', 5)])]), {5}),
+            (pb.and_predicates([pb.or_predicates([
+                pb.equal('id', 0), pb.always_false(), pb.equal('id', 5)]),
+                pb.always_true(), pb.equal('pt', 1)]), {5}),
+            (pb.or_predicates([pb.always_false(), pb.and_predicates([
+                pb.always_true(), pb.always_false()])]), set()),
+            (pb.and_predicates([pb.always_true(), pb.or_predicates([
+                pb.always_false(), pb.always_true()])]), {0, 1, 2, 4, 5, 6, 7}),
+        ])
+    for predicate, expected in cases:
+        if kind in ('vector', 'batch'):
+            builder = (table.new_vector_search_builder() if kind == 'vector' else
+                       table.new_batch_vector_search_builder())
+            builder.with_vector_column('embedding').with_limit(16).with_option('ivf.nprobe', '1')
+            if kind == 'vector':
+                builder.with_query_vector([0., 0.])
+            else:
+                builder.with_query_vectors([[0., 0.], [1., 0.]])
+        elif kind == 'full-text':
+            builder = table.new_full_text_search_builder().with_query('content', match_query('paimon')).with_limit(16)
+        else:
+            builder = _builder(table)
+        original = deepcopy(predicate)
+        getattr(builder, method)(predicate)
+        results = builder.execute_batch_local() if kind == 'batch' else [builder.execute_local()]
+        for result in results:
+            assert set(_scores(result)) == expected
+        assert predicate == original
 
 
 @pytest.mark.parametrize('routes', ['vector', 'text', 'mixed', 'many'])

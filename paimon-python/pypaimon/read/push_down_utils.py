@@ -105,6 +105,8 @@ def rewrite_predicate_indices(
 
 
 def _rewrite_by_name(p: Predicate, name_to_pos: Dict[str, int]) -> Predicate:
+    if p.constant_value() is not None:
+        return p
     if p.method == 'and' or p.method == 'or':
         return p.new_literals(
             [_rewrite_by_name(c, name_to_pos) for c in (p.literals or [])]
@@ -119,8 +121,8 @@ def _rewrite_by_name(p: Predicate, name_to_pos: Dict[str, int]) -> Predicate:
 
 
 def _change_index(input_predicate: Predicate, mapping: Dict[int, int]):
-    if not input_predicate:
-        return None
+    if input_predicate is None or input_predicate.constant_value() is not None:
+        return input_predicate
 
     if input_predicate.method == 'and' or input_predicate.method == 'or':
         predicates: list[Predicate] = input_predicate.literals

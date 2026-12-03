@@ -218,6 +218,8 @@ class AbstractVectorSearchBuilderImpl:
         rather than ``Predicate.index`` so positional convention doesn't
         matter.
         """
+        if predicate.constant_value() is not None:
+            return predicate
         if predicate.method in ('and', 'or'):
             new_children = [cls._rebuild_leaf_indices_by_name(c, pk_to_idx)
                             for c in (predicate.literals or [])]
