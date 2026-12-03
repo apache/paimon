@@ -18,7 +18,7 @@
 from typing import Any, List, Optional
 
 from pypaimon.common.like_optimization import try_optimize_like
-from pypaimon.common.predicate import Predicate
+from pypaimon.common.predicate import ARRAY_METHODS, ArrayLiterals, Predicate
 from pypaimon.schema.data_types import AtomicType, DataField
 
 
@@ -39,6 +39,8 @@ class PredicateBuilder:
     def _build_predicate(self, method: str, field: str, literals: Optional[List[Any]] = None) -> Predicate:
         """Build a predicate with the given method, field, and literals."""
         index = self._get_field_index(field)
+        if method in ARRAY_METHODS:
+            literals = ArrayLiterals(field, self._field_types[index], literals)
         return Predicate(
             method=method,
             index=index,
@@ -93,6 +95,18 @@ class PredicateBuilder:
     def contains(self, field: str, pattern_literal: Any) -> Predicate:
         """Create a contains predicate."""
         return self._build_predicate('contains', field, [pattern_literal])
+
+    def array_contains(self, field: str, element_literal: Any) -> Predicate:
+        """Test whether an array contains the given non-null element."""
+        return self._build_predicate('arrayContains', field, [element_literal])
+
+    def arrays_overlap(self, field: str, element_literals: List[Any]) -> Predicate:
+        """Test whether an array contains any non-null candidate."""
+        return self._build_predicate('arraysOverlap', field, element_literals)
+
+    def array_contains_all(self, field: str, element_literals: List[Any]) -> Predicate:
+        """Test whether a non-null array contains every candidate."""
+        return self._build_predicate('arrayContainsAll', field, element_literals)
 
     def is_in(self, field: str, literals: List[Any]) -> Predicate:
         """Create an in predicate."""
