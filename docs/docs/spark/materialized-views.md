@@ -26,7 +26,8 @@ under the License.
 A materialized view stores the results of a query in a Paimon table. Use it to persist
 a frequently queried projection, such as values extracted from a VARIANT column.
 
-Use Spark 4.1 with a [Paimon catalog](./catalogs) and the Paimon Spark SQL extensions.
+Use Spark 4.1, 4.2, or 4.3 with the matching [Paimon Spark connector](./installation),
+a [Paimon catalog](./catalogs), and the Paimon Spark SQL extensions.
 The query can project or deduplicate columns and deterministic Spark built-in expressions from one
 [Data Evolution table](../multimodal-table/data-evolution), join Data Evolution inputs on
 equal keys, or aggregate their results with an optional `GROUP BY`. It can also combine
@@ -94,10 +95,14 @@ and evaluates changes on the Spark driver. A query without `WHERE` rebuilds affe
 row-ID ranges. A filtered query evaluates the affected rows in the previous and current source
 snapshots, then applies the change in the count of each projected result. Both paths handle
 partial-column updates and deletion-vector changes. Paimon commits the refreshed data and source
-progress in the same target snapshot. An unchanged source snapshot keeps the current target
-snapshot when it uses the current read schema.
-Paimon can rebuild the view when the source read schema changes, the required source history
-is unavailable, or filtered changes exceed the in-memory budget.
+progress in the same target snapshot.
+
+A refresh can reuse the current target snapshot when every source snapshot ID matches the
+recorded progress, including after a schema-only change. Keep source schema changes compatible
+with the view definition and its existing results.
+
+Paimon can rebuild the view when the required source history is unavailable, a source's snapshot
+history crosses schema versions, or filtered changes exceed the in-memory budget.
 
 Run refreshes for a given view one at a time and use the same SQL session settings, such as
 the session time zone, for creation and refresh. Use `DROP TABLE` to remove the
@@ -127,10 +132,10 @@ dependent view's results. Keep the upstream snapshot history between refreshes f
 evaluation. If that history expires, Paimon can rebuild the dependent view from the current pinned
 upstream snapshot.
 
-When a source schema change or missing snapshot prevents incremental planning for an eligible
-grouped view, Paimon reevaluates the query and can publish just the changed result rows. The view
-must project all grouping keys and use supported scalar output types. Eligible views can use
-`HAVING` and rename keys through outer projections. Unchanged groups retain their row IDs.
+When incremental planning requires reevaluating an eligible grouped view, Paimon can publish
+just the changed result rows. The view must project all grouping keys and use supported scalar
+output types. Eligible views can use `HAVING` and rename keys through outer projections.
+Unchanged groups retain their row IDs.
 Paimon can fall back to an overwrite if the previous result is unavailable or the row changes
 exceed the refresh budget.
 
@@ -148,9 +153,9 @@ REFRESH MATERIALIZED VIEW paimon.default.all_events;
 Both inputs are Data Evolution tables. Paimon evaluates the affected row-ID ranges in each
 source at its previous and current snapshots. Spark applies the difference in result
 multiplicity across the branches, so identical copies that move between sources can retain
-their existing target rows. Paimon commits every source position with the refreshed data
-in one snapshot. It can rebuild if history is unavailable, the read schema changes, or the set
-of source tables changes.
+their existing target rows. Paimon commits every source position with the refreshed data in one
+snapshot. It can rebuild if history is unavailable, a source's snapshot history crosses schema
+versions, or the set of source tables changes.
 
 ## Distinct projections
 
@@ -223,9 +228,9 @@ Paimon can prune source files by affected keys when file comparisons match Spark
 semantics. A mixed key can use a bounded sample of its fixed-width columns for file
 pruning. Spark compares the full key and can keep larger key sets distributed. Refresh
 applies the change in multiplicity of each projected row and commits every source position with the refreshed
-data in one target snapshot. A source without a snapshot is treated as empty. Refresh
-can rebuild the view if history is missing, the read schema changes, or the result
-changes exceed the refresh budget. The driver budget also respects
+data in one target snapshot. A source without a snapshot is treated as empty. Refresh can rebuild
+the view if history is missing, a source's snapshot history crosses schema versions, or the
+result changes exceed the refresh budget. The driver budget also respects
 `spark.driver.maxResultSize`.
 
 ## Use common table expressions and predicate subqueries
@@ -332,10 +337,10 @@ keys.
 
 ### Refresh top-K groups through a catalog intermediate table
 
-For eligible `GROUP BY` queries over one source with a top-level `ORDER BY` and `LIMIT`,
-Paimon can maintain the grouped results in a separate Data Evolution table in the same catalog
-and database. Project the grouping keys and use supported scalar grouping and order columns.
-The following view keeps the ten event IDs with the highest counts.
+For eligible top-K queries over a single-source `GROUP BY`, Paimon maintains the grouped
+results in a separate Data Evolution table in the same catalog and database. Project the
+grouping keys and use supported scalar grouping and order columns.
+The following global top-K view keeps the ten event IDs with the highest counts.
 
 ```sql
 CREATE MATERIALIZED VIEW paimon.default.top_event_counts AS
@@ -349,14 +354,95 @@ REFRESH MATERIALIZED VIEW paimon.default.top_event_counts;
 SELECT * FROM paimon.default.top_event_counts__mv_groups;
 ```
 
+A partitioned top-K can also use a catalog intermediate table. Rank the grouped rows with
+one `ROW_NUMBER()` window and use a fixed positive bound on its rank. For an `events` table
+with integer `region_id` and `item_id` columns, the following view keeps up to ten items in
+each region.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.top_items_by_region AS
+WITH item_counts AS (
+  SELECT region_id, item_id, COUNT(*) AS n FROM events GROUP BY region_id, item_id
+), ranked AS (
+  SELECT region_id, item_id, n,
+         ROW_NUMBER() OVER (PARTITION BY region_id ORDER BY n DESC, item_id) AS rn
+  FROM item_counts
+)
+SELECT region_id, item_id, n FROM ranked WHERE rn <= 10;
+
+REFRESH MATERIALIZED VIEW paimon.default.top_items_by_region;
+```
+
 Every refresh first maintains the grouped rows, then evaluates top-K changes from the
-intermediate table's committed snapshots. Changes that stay outside the cutoff can advance
-the final view's position without rewriting its rows. If the final refresh fails after the
-grouped results commit, the next refresh resumes from the positions committed by each table.
+intermediate table's committed snapshots. For eligible partitioned rankings, the second refresh
+replays the ranking partitions touched by changed grouped rows. A change outside a global cutoff
+can advance the final view's position without rewriting its rows. If the final refresh fails
+after the grouped results commit, the next refresh resumes from the positions committed
+by each table.
 
 Paimon creates the intermediate table when it creates an eligible view on the main branch.
 Creation and refresh use the view name followed by `__mv_groups`. Both tables use the
 catalog's normal storage locations and permissions.
+
+### Merge partitioned top-K candidates
+
+An ordered limit can refresh from a separate table of partitioned top-K candidates.
+For example, keep the three best scores from each shard and use those candidates for
+the global top three.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.top_scores AS
+WITH ranked AS (
+  SELECT id, shard, score,
+         ROW_NUMBER() OVER (PARTITION BY shard ORDER BY score DESC, id) AS rn
+  FROM scored_events
+)
+SELECT id, score FROM ranked WHERE rn <= 3
+ORDER BY score DESC, id LIMIT 3;
+```
+
+Use the same total order for both rankings and retain at least the global limit in
+each shard when the result must equal the global top-K over all source rows.
+`top_scores__mv_candidates` stores the rows selected by the partitioned ranks.
+Refresh reevaluates affected ranking partitions before applying the global limit
+to the committed candidate snapshots. Deleting a winner can promote another row
+from its shard into the candidate table. An eligible join or aggregate can also
+consume bounded partitioned ranks from the candidate table.
+
+### Aggregate the latest records in a CDC history
+
+On the main branch, an eligible grouped aggregate over the latest rows of a single
+Data Evolution history can use a catalog intermediate table. Use `ROW_NUMBER()` over
+each business key, order by version and a unique tie breaker, and retain rank one.
+Put the deletion marker filter on the ranked rows so a tombstone removes the key
+from the latest result.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.orders_by_status AS
+WITH ranked AS (
+  SELECT order_id, status, deleted,
+         ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY revision DESC, event_id DESC) AS rn
+  FROM order_changes
+)
+SELECT status, COUNT(*) AS orders
+FROM ranked WHERE rn = 1 AND NOT deleted
+GROUP BY status;
+
+REFRESH MATERIALIZED VIEW paimon.default.orders_by_status;
+```
+
+Refresh first updates the latest rows for affected keys in
+`orders_by_status__mv_latest`, an ordinary Data Evolution table in the same catalog and
+database. The aggregate then consumes the intermediate table's committed snapshots.
+An older version can advance the source position without changing the selected row.
+Physically deleting the selected source record allows the preceding record to become
+the latest if it still exists.
+
+Eligible equality joins can also use the selected latest rows as an intermediate input.
+When only the other side of the join changes, refresh can read the committed latest rows
+and the new snapshot from that side. If a source schema change requires a planned recompute
+of an intermediate with supported scalar columns, refresh compares the results with the
+previous intermediate snapshot and can preserve the row IDs of unchanged rows.
 
 ## Aggregate a Data Evolution table
 
@@ -425,10 +511,111 @@ including all rows that share a NULL key. Eligible key and WHERE predicates prun
 source files. Paimon applies the change in multiplicity of each projected row and commits it
 with the source position in the same target snapshot.
 
-Refresh can rebuild the view when the required history is unavailable, the read schema changes,
-or the affected keys or projected changes exceed the incremental budget. It also rebuilds when
-the previous aggregate values cannot be reproduced exactly. Examples include floating-point
-`SUM` and `AVG`, and sums whose accumulator can overflow given the source size and value type.
+Refresh can rebuild the view when the required history is unavailable, a source's snapshot
+history crosses schema versions, or the affected keys or projected changes exceed the incremental
+budget. It also rebuilds when the previous aggregate values cannot be reproduced exactly.
+Examples include floating-point `SUM` and `AVG`, and sums whose accumulator can overflow given
+the source size and value type.
+
+### Count distinct members through a catalog intermediate table
+
+On the main branch, eligible single-source `GROUP BY` queries that select every grouping key
+and one unfiltered `COUNT(DISTINCT column)` use a separate Data Evolution table in the same
+catalog and database. Its name is the view name followed by `__mv_groups`. The table stores one
+row per group and member, with the number of source rows for that member.
+
+For an `events` table with integer `week_id`, `channel`, and `user_id` columns, the following
+view counts distinct active users per week and channel.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.weekly_active_users AS
+SELECT week_id, channel, COUNT(DISTINCT user_id) AS active_users
+FROM events GROUP BY week_id, channel;
+
+REFRESH MATERIALIZED VIEW paimon.default.weekly_active_users;
+```
+
+Refresh first updates member counts from the source snapshots. The view then consumes the
+intermediate table's committed snapshots. Adding a copy of an existing member or deleting a
+copy that still has survivors preserves the distinct count. A NULL member keeps a group with
+only NULL input rows in the result with a count of zero.
+
+### Reuse grouped results in a further aggregate or window
+
+An eligible aggregate or window can consume a single-source grouped result from
+`<view>__mv_groups`. For example, maintain a visit count per member, then count the
+members who meet a threshold.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.active_members AS
+WITH visits AS (
+  SELECT region_id, member_id, COUNT(*) AS n
+  FROM events GROUP BY region_id, member_id
+)
+SELECT region_id, COUNT(*) AS active
+FROM visits WHERE n >= 3 GROUP BY region_id;
+```
+
+A window over daily groups can use the same boundary to refresh rolling values from
+changed daily rows. Eligible partitioned windows refresh affected ranking or aggregation
+partitions. Supported finite global frames can use the existing neighbor scan on the
+intermediate table.
+
+Grouping sets, rollups, and eligible pivots can also reuse preaggregated rows. This
+allows a final report to summarize qualifying members across several levels or
+present those counts as columns.
+
+An eligible window followed by a filter on its output can store the qualifying rows
+in `<view>__mv_window`. For example, use `LAG` to compare each measurement with its
+predecessor, retain large changes, and count the resulting alerts. An update can add
+or retract an alert from a neighboring row before the downstream aggregate refreshes.
+
+### Summarize preaggregated facts through an equijoin
+
+On the main branch, an eligible grouped query can materialize an explicit single-source
+preaggregation before an equijoin. For example, summarize the amount by customer
+and week before calculating revenue by each customer's current segment. Use an exact
+numeric type, such as `DECIMAL(10, 2)`, for the amount.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.revenue_by_segment AS
+WITH customer_totals AS (
+  SELECT week_id, customer_id, SUM(amount) AS total
+  FROM orders GROUP BY week_id, customer_id
+)
+SELECT c.segment, SUM(t.total) AS revenue
+FROM customer_totals t JOIN customers c ON t.customer_id = c.customer_id
+GROUP BY c.segment;
+
+REFRESH MATERIALIZED VIEW paimon.default.revenue_by_segment;
+```
+
+The ordinary Data Evolution table `revenue_by_segment__mv_groups` stores the
+customer-week totals in the same catalog and database. Refresh maintains those totals
+from the order snapshots, then consumes the committed intermediate and customer
+snapshots for the join and final aggregate. When a customer's segment changes, the
+stored totals can be joined with the new segment without reading the order details.
+
+An equality semi or anti join can consume a grouped result filtered by a threshold.
+For example, join a list of customers to grouped event counts filtered to customers
+with at least three qualifying events.
+
+### Consume an ordered prefix
+
+An eligible equality join, aggregate, window, or second ranking can consume a
+single-source `ORDER BY` with a fixed positive `LIMIT` or a bounded global
+`ROW_NUMBER()`. Paimon keeps the prefix in `<view>__mv_topk` and refreshes the
+downstream result from its committed snapshots. For example, select the highest
+scoring events before attaching category labels.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.scored_event_labels AS
+WITH leaders AS (
+  SELECT id, category_id, score FROM scored_events ORDER BY score DESC, id LIMIT 10
+)
+SELECT leaders.id, leaders.score, categories.label
+FROM leaders JOIN categories ON leaders.category_id = categories.id;
+```
 
 ## Pivot grouped results
 
@@ -471,7 +658,7 @@ An eligible `COUNT(*)` over an inner equijoin multiplies per-key row counts so t
 refresh can avoid enumerating matching pairs.
 
 When numerical bounds, SQL evaluation, or missing projected aggregate values
-require complete evaluation, Spark runs the original query at the pinned source
-snapshots. Schema changes and missing history can also trigger a rebuild.
+require complete evaluation, Spark runs the original query at the pinned source snapshots.
+Missing history and snapshot history that crosses schema versions can also trigger a rebuild.
 Paimon commits the result and all source positions together. If a check proves
 that the scalar result is unchanged, refresh advances only the source positions.

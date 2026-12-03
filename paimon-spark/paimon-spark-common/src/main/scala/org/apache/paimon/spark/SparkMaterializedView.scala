@@ -566,6 +566,10 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       rightKey,
       pruneWhere = joinType == Inner || joinType == RightOuter,
       preservesUnmatchedRows = joinType == RightOuter || joinType == FullOuter)
+    val sourceNames = Seq(left.table, right.table).collect {
+      case SparkTable(table: FileStoreTable) => table.name()
+    }
+    DataEvolutionMaterializedQueryRefresh.validateSourceNames(sourceNames.asJava)
     val output = outputSchema(projects)
     val query = new SparkMaterializedJoin(
       spark,

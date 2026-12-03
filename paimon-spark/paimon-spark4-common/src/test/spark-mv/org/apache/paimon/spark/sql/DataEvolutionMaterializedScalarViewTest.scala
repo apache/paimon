@@ -666,7 +666,7 @@ class DataEvolutionMaterializedScalarViewTest extends PaimonSparkTestBase {
     val source = table("events")
     val manager = source.snapshotManager()
     val latest = Option(manager.latestSnapshot())
-    val identity = s"${source.uuid()}@${manager.branch()}"
+    val identity = source.name()
     val snapshot = table(name).snapshotManager().latestSnapshot()
     val state = snapshot.refreshState()
     assert(

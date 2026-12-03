@@ -33,8 +33,8 @@ import java.util.Locale
 
 import scala.collection.mutable
 
-/** Analyzes Spark 4.1 compound queries and binds their incremental refresh plans. */
-final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner {
+/** Analyzes compound queries and binds their incremental refresh plans for Spark 4.1 and later. */
+final class Spark4MaterializedViewPlanner extends SparkMaterializedViewPlanner {
 
   private val SelectRequirement =
     "The materialized table definition must be a SELECT over one or more Paimon Data Evolution tables."
@@ -79,9 +79,10 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
       case filter: Filter => filter.condition.exists(_.isInstanceOf[SubqueryExpression])
       case aggregate: Aggregate =>
         aggregate.groupingExpressions.size > 1 ||
-        aggregate.groupingExpressions.exists(_.isInstanceOf[BaseGroupingSets])
+        aggregate.groupingExpressions.exists(_.isInstanceOf[BaseGroupingSets]) ||
+        aggregate.child.exists(_.isInstanceOf[Aggregate])
       case project: Project =>
-        project.projectList.exists(_.exists {
+        project.child.exists(_.isInstanceOf[Aggregate]) || project.projectList.exists(_.exists {
           case function: UnresolvedFunction =>
             RowGenerators.contains(function.nameParts.last.toLowerCase(Locale.ROOT)) &&
             SparkMaterializedView.isBuiltin(function.nameParts)
@@ -166,7 +167,8 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
   }
 
   override def preferIncrementalQuery(plan: LogicalPlan): Boolean =
-    SparkMaterializedQueryRefresh.preferIncrementalQuery(plan)
+    SparkMaterializedQueryRefresh.preferIncrementalQuery(plan) ||
+      SparkMaterializedIntermediateRefresh.supportsDistinctCount(plan)
 
   override def bind(
       spark: SparkSession,
@@ -174,13 +176,7 @@ final class Spark41MaterializedViewPlanner extends SparkMaterializedViewPlanner 
       catalog: StagingTableCatalog,
       identifier: Identifier,
       creating: Boolean): FileStoreTable => Unit =
-    SparkGroupedTopKRefresh.bind(
-      spark,
-      plan,
-      catalog,
-      identifier,
-      creating,
-      SparkMaterializedQueryRefresh.bind(spark, plan))
+    SparkMaterializedIntermediateRefresh.bind(spark, plan, catalog, identifier, creating)
 
   private def lowerLateralGenerators(plan: LogicalPlan): LogicalPlan =
     plan.transformUpWithSubqueries {

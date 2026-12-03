@@ -191,8 +191,8 @@ class DataEvolutionMaterializedCascadeTest extends DataEvolutionMaterializedQuer
       createView("SELECT g, COUNT(*) AS n FROM events GROUP BY g HAVING COUNT(*) < 10")
       checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(1, 1L), Row(2, 2L)))
 
-      deleteWithDv(1)
       sql("ALTER TABLE events ADD COLUMNS (extra INT)")
+      deleteWithDv(1)
       sql("REFRESH MATERIALIZED VIEW pose_mv")
 
       checkAnswer(sql("SELECT * FROM pose_mv"), Row(2, 2L))

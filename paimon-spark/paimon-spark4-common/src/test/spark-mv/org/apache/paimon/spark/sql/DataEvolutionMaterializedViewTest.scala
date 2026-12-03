@@ -387,7 +387,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
     }
   }
 
-  test("bootstrap and refresh with the latest source schema after DDL alone") {
+  test("bootstrap with the latest source schema after DDL alone") {
     withTable("events", "pose_mv") {
       sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
       sql("INSERT INTO events VALUES (1)")
@@ -403,19 +403,17 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       checkProgress(bootstrap, head)
       sql("REFRESH MATERIALIZED VIEW pose_mv")
       checkAnswer(sql("SELECT * FROM pose_mv"), Row(1, null))
-      val refreshed = table("pose_mv").snapshotManager().latestSnapshot()
-      assert(refreshed.id() == bootstrap.id() + 1L)
-      assert(refreshed.commitKind() == Snapshot.CommitKind.OVERWRITE)
-      checkProgress(refreshed, head)
+      assert(table("pose_mv").snapshotManager().latestSnapshot() == bootstrap)
     }
   }
 
-  test("refresh the projection after a schema-only source change") {
+  test("skip projection refresh after a schema-only source change") {
     withTable("events", "pose_mv") {
       sql(s"CREATE TABLE events (a INT, b INT) TBLPROPERTIES ($dataEvolutionOptions)")
       sql("INSERT INTO events VALUES (10, 20)")
       val head = table("events").snapshotManager().latestSnapshot()
       createMaterializedView("a AS id", "true")
+      val initial = table("pose_mv").snapshotManager().latestSnapshot()
       checkAnswer(sql("SELECT id FROM pose_mv"), Row(10))
 
       sql("ALTER TABLE events RENAME COLUMN a TO old_a")
@@ -423,10 +421,8 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       assert(table("events").snapshotManager().latestSnapshot() == head)
 
       sql("REFRESH MATERIALIZED VIEW pose_mv")
-      checkAnswer(sql("SELECT id FROM pose_mv"), Row(20))
-      val refreshed = table("pose_mv").snapshotManager().latestSnapshot()
-      assert(refreshed.commitKind() == Snapshot.CommitKind.OVERWRITE)
-      checkProgress(refreshed, head)
+      checkAnswer(sql("SELECT id FROM pose_mv"), Row(10))
+      assert(table("pose_mv").snapshotManager().latestSnapshot() == initial)
     }
   }
 
@@ -880,7 +876,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
 
   private def checkProgress(target: Snapshot, source: Snapshot): Unit = {
     val sourceTable = table("events")
-    val sourceId = s"${sourceTable.uuid()}@${sourceTable.snapshotManager().branch()}"
+    val sourceId = sourceTable.name()
     val progress = target.refreshState()
     assert(progress.sourceSnapshots().asScala.toMap == Map(sourceId -> Long.box(source.id())))
   }

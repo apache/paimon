@@ -99,6 +99,53 @@ private[spark] object SparkGroupedAggregateRefresh {
     else rowCount.map(new Plan(aggregate, keys, counts, sums, averages, _))
   }
 
+  // Keep the layout independent of changes to the types and nullability of the input columns.
+  def maintenanceOutputs(aggregate: Aggregate, required: AttributeSet): AttributeSet = {
+    val measures = values(aggregate).zip(aggregate.output).collect {
+      case (call: AggregateExpression, output)
+          if !call.isDistinct && SparkMaterializedQueryRefresh.canProbeExpressions(
+            call.aggregateFunction.children ++ call.filter.toSeq) =>
+        call -> output
+    }
+    val selected = measures.filter {
+      case (call, output) =>
+        required.contains(output) && (call.aggregateFunction match {
+          case _: Count | _: Sum | _: Average => true
+          case _ => false
+        })
+    }
+    if (selected.isEmpty) return AttributeSet.empty
+
+    val counts = measures.filter(_._1.aggregateFunction.isInstanceOf[Count])
+    val sums = measures.filter(_._1.aggregateFunction.isInstanceOf[Sum])
+    val averageSums = selected.flatMap {
+      case (AggregateExpression(avg: Average, _, _, filter, _), _) =>
+        sums.find { case (sum, _) => sameInput(sum, avg.child, filter) }
+      case _ => None
+    }
+    val sumCounts = (selected ++ averageSums).flatMap {
+      case (AggregateExpression(sum: Sum, _, _, filter, _), _) =>
+        counts.find { case (count, _) => sameInput(count, sum.child, filter) }
+      case _ => None
+    }
+    val unfilteredCounts = counts.filter {
+      case (count, _) =>
+        // A comparison over a column can acquire or lose a cast as the column type changes.
+        count.filter.isEmpty && count.aggregateFunction.children.forall {
+          case _: Attribute => true
+          case child => child.foldable
+        }
+    }
+    // Prefer COUNT(*) or an equivalent constant count. Other counts can become nullable.
+    val presence = unfilteredCounts
+      .find {
+        case (count, _) => count.aggregateFunction.children.forall(c => c.foldable && !c.nullable)
+      }
+      .map(Seq(_))
+      .getOrElse(unfilteredCounts)
+    AttributeSet((presence ++ averageSums ++ sumCounts).map(_._2))
+  }
+
   private def values(aggregate: Aggregate): Seq[Expression] =
     aggregate.aggregateExpressions.map {
       case alias: Alias => alias.child

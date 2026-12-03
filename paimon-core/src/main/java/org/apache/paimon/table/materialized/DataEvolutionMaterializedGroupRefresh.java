@@ -89,9 +89,7 @@ public final class DataEvolutionMaterializedGroupRefresh {
         checkCurrentSchema(target, "target");
         Snapshot base = target.snapshotManager().latestSnapshot();
         RefreshState previous = base == null ? null : base.refreshState();
-        MaterializedSource version =
-                new MaterializedSource(
-                        source, columns, MaterializedSource.sourceIdentity(source), previous);
+        MaterializedSource version = new MaterializedSource(source, columns, previous);
         if (version.unchanged) {
             return;
         }
