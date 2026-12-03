@@ -64,7 +64,9 @@ public class DataFileMetaSerializer extends ObjectSerializer<DataFileMeta> {
         RowType schema = DataFileMeta.SCHEMA;
         List<DataField> fields = new ArrayList<>(schema.getFields());
         int valueStatsPosition = schema.getFieldIndex(DataFileMeta.VALUE_STATS);
-        fields.set(valueStatsPosition, fields.get(valueStatsPosition).newType(SimpleStats.SCHEMA));
+        fields.set(
+                valueStatsPosition,
+                fields.get(valueStatsPosition).newType(SimpleStats.SCALAR_SCHEMA));
         return schema.copy(fields);
     }
 
@@ -77,8 +79,8 @@ public class DataFileMetaSerializer extends ObjectSerializer<DataFileMeta> {
                 meta.rowCount(),
                 serializeBinaryRow(meta.minKey()),
                 serializeBinaryRow(meta.maxKey()),
-                meta.keyStats().toRow(),
-                geometryBounds ? meta.valueStats().toValueStatsRow() : meta.valueStats().toRow(),
+                meta.keyStats().toScalarRow(),
+                geometryBounds ? meta.valueStats().toRow() : meta.valueStats().toScalarRow(),
                 meta.minSequenceNumber(),
                 meta.maxSequenceNumber(),
                 meta.schemaId(),
@@ -108,8 +110,8 @@ public class DataFileMetaSerializer extends ObjectSerializer<DataFileMeta> {
                         row.getRow(
                                 6,
                                 geometryBounds
-                                        ? SimpleStats.VALUE_STATS_SCHEMA.getFieldCount()
-                                        : SimpleStats.SCHEMA.getFieldCount())),
+                                        ? SimpleStats.SCHEMA.getFieldCount()
+                                        : SimpleStats.SCALAR_SCHEMA.getFieldCount())),
                 row.getLong(7),
                 row.getLong(8),
                 row.getLong(9),

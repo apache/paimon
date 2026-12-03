@@ -28,12 +28,10 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BigIntType;
-import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -64,30 +62,25 @@ import static org.apache.paimon.utils.SerializationUtils.serializeBinaryRow;
 public class SimpleStats {
 
     public static final RowType SCHEMA =
-            new RowType(
-                    false,
-                    Arrays.asList(
-                            new DataField(0, "_MIN_VALUES", newBytesType(false)),
-                            new DataField(1, "_MAX_VALUES", newBytesType(false)),
-                            new DataField(2, "_NULL_COUNTS", new ArrayType(new BigIntType(true)))));
+            RowType.builder()
+                    .field("_MIN_VALUES", newBytesType(false))
+                    .field("_MAX_VALUES", newBytesType(false))
+                    .field("_NULL_COUNTS", new ArrayType(new BigIntType(true)))
+                    .field(
+                            "_GEOMETRY_BOUNDS",
+                            new ArrayType(
+                                    RowType.builder()
+                                            .field("_FIELD_ID", DataTypes.INT().notNull())
+                                            .field("_MIN_X", DataTypes.DOUBLE().notNull())
+                                            .field("_MIN_Y", DataTypes.DOUBLE().notNull())
+                                            .field("_MAX_X", DataTypes.DOUBLE().notNull())
+                                            .field("_MAX_Y", DataTypes.DOUBLE().notNull())
+                                            .build()))
+                    .build()
+                    .copy(false);
 
-    private static final RowType GEOMETRY_BOUNDS_TYPE =
-            RowType.of(
-                    new DataField(0, "_FIELD_ID", DataTypes.INT().notNull()),
-                    new DataField(1, "_MIN_X", DataTypes.DOUBLE().notNull()),
-                    new DataField(2, "_MIN_Y", DataTypes.DOUBLE().notNull()),
-                    new DataField(3, "_MAX_X", DataTypes.DOUBLE().notNull()),
-                    new DataField(4, "_MAX_Y", DataTypes.DOUBLE().notNull()));
-
-    public static final RowType VALUE_STATS_SCHEMA =
-            new RowType(
-                    false,
-                    Arrays.asList(
-                            SCHEMA.getFields().get(0),
-                            SCHEMA.getFields().get(1),
-                            SCHEMA.getFields().get(2),
-                            new DataField(
-                                    3, "_GEOMETRY_BOUNDS", new ArrayType(GEOMETRY_BOUNDS_TYPE))));
+    /** The three-field layout used for key, partition and legacy file statistics. */
+    public static final RowType SCALAR_SCHEMA = SCHEMA.project(new int[] {0, 1, 2});
 
     /** Empty stats for 0 column number. */
     public static final SimpleStats EMPTY_STATS =
@@ -133,13 +126,12 @@ public class SimpleStats {
         return geometryBounds;
     }
 
-    /** Serializes the scalar statistics used for partition and key metadata. */
-    public InternalRow toRow() {
+    public InternalRow toScalarRow() {
         return GenericRow.of(
                 serializeBinaryRow(minValues), serializeBinaryRow(maxValues), nullCounts);
     }
 
-    public InternalRow toValueStatsRow() {
+    public InternalRow toRow() {
         GenericArray bounds = null;
         if (!geometryBounds.isEmpty()) {
             List<InternalRow> rows = new ArrayList<>(geometryBounds.size());
@@ -167,7 +159,7 @@ public class SimpleStats {
             bounds = new LinkedHashMap<>();
             InternalArray entries = row.getArray(3);
             for (int i = 0; i < entries.size(); i++) {
-                InternalRow entry = entries.getRow(i, GEOMETRY_BOUNDS_TYPE.getFieldCount());
+                InternalRow entry = entries.getRow(i, 5);
                 bounds.put(
                         entry.getInt(0),
                         BoundingBox.of(
