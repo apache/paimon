@@ -415,12 +415,13 @@ conn.export_to_lerobot(
 )
 ```
 
-Supported versions: `v2.0`, `v2.1`, `v3.0`. V3 copies encoded MP4s; v2
-re-encodes per-Episode MP4s (requires PyAV; depth video and audio are unsupported).
+Supported versions: `v2.0`, `v2.1`, `v3.0`. Video export requires PyAV in every
+version. V3 copies encoded MP4s; v2 re-encodes per-Episode MP4s without depth or audio.
+Task and subtask IDs must be contiguous from zero; sparse vocabularies are rejected.
 The exporter writes to `<Object Table>/<dataset_id>/` and rejects an existing
 directory. Run only one exporter per Dataset ID at a time; use a different Object
 Table for another export of the same Dataset.
-Retry only after cleanup is confirmed. If an upload result is uncertain, resolve
+Retry only after cleanup is confirmed. If an upload or rename result is uncertain, resolve
 outstanding requests before checking `meta/info.json` and removing an unpublished
 Dataset prefix; otherwise use another Object Table.
 

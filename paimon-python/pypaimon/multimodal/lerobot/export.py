@@ -34,6 +34,7 @@ import pyarrow.fs as pafs
 import numpy as np
 
 from pypaimon.catalog.catalog_exception import TableNotExistException
+from pypaimon.common.file_io import create_temp_path
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.filesystem.caching_file_io import CachingFileIO
 from pypaimon.filesystem.local_file_io import FuseLocalFileIO
@@ -63,8 +64,9 @@ def export_to_lerobot(connection, table_name, *, output_table,
     """Export one original Dataset; the destination must not already exist.
 
     The v3 exporter copies each encoded video payload once. The v2 exporter
-    writes one exact-frame MP4 per Episode and camera; this requires PyAV.
+    writes one exact-frame MP4 per Episode and camera. All video exports require PyAV.
     Both formats preserve source-local frame, Episode, and task indices.
+    Task and subtask dictionaries must use IDs contiguous from zero.
     """
     if version not in ("v2.0", "v2.1", "v3.0"):
         raise ValueError("LeRobot export version must be v2.0, v2.1, or v3.0.")
@@ -127,6 +129,18 @@ def export_to_lerobot(connection, table_name, *, output_table,
         raise FileExistsError(target_uri)
     info = json.loads(source["info"])
     info["fps"] = _dataset_fps(info.get("fps"))
+    for kind in ("task", "subtask"):
+        vocabulary = source.get(kind + "s")
+        if vocabulary is not None and sorted(row[kind + "_index"] for row in vocabulary) != \
+                list(range(len(vocabulary))):
+            raise ValueError(
+                "LeRobot export requires %s IDs contiguous from zero; "
+                "sparse IDs are not supported." % kind)
+    if any(feature.get("dtype") == "video" for feature in info["features"].values()):
+        try:
+            __import__("av")
+        except ImportError as error:
+            raise ImportError("LeRobot video export requires PyAV; install av before exporting.") from error
     source_episodes = _read_source_episodes(episodes, source["id"])
     episode_schema = _target_schema(episodes)
     if len(source_episodes) != info["total_episodes"]:
@@ -191,9 +205,20 @@ def _upload_to_object_table(stage, prefix, file_io):
                 ) from error
         raise
     info_uri = prefix + "/meta/info.json"
+    temporary_info = None
+    publication_started = False
     try:
-        published = file_io.try_to_write_atomic(
-            info_uri, info.read_text(encoding="utf-8"))
+        if is_fuse:
+            # A FUSE rename may finish after cancellation; track whether it was issued.
+            temporary_info = create_temp_path(info_uri)
+            with file_io.new_output_stream(temporary_info) as stream:
+                stream.write(info.read_bytes())
+            publication_started = True
+            published = file_io.rename(temporary_info, info_uri)
+        else:
+            publication_started = True
+            published = file_io.try_to_write_atomic(
+                info_uri, info.read_text(encoding="utf-8"))
     except BaseException as error:
         # The final response may be lost after a complete object was published.
         try:
@@ -210,12 +235,11 @@ def _upload_to_object_table(stage, prefix, file_io):
             raise RuntimeError(
                 "LeRobot export info.json status is uncertain: %s"
                 % info_uri) from read_error
-        if is_fuse and (isinstance(error, OSError)
-                        or not isinstance(error, Exception)):
-            # LocalFileIO.rename converts OSError to False. An OSError from
-            # try_to_write_atomic itself therefore happened before rename.
-            # A cancelled local preparation with no marker is safe to clean up.
-            _clean_failed_upload(prefix, uploaded, file_io, error)
+        if is_fuse and not publication_started:
+            _clean_failed_upload(prefix, uploaded + ([temporary_info] if temporary_info else []),
+                                 file_io, error)
+            raise
+        if not isinstance(error, Exception):
             raise
         # OSS may complete a timed-out PUT after the existence check. Deleting
         # the payload now could leave a published info.json without its data.
@@ -223,8 +247,7 @@ def _upload_to_object_table(stage, prefix, file_io):
             "LeRobot export info.json status is uncertain; uploaded files "
             "were retained: %s" % info_uri) from error
     if not published:
-        # A false result is definite for the attempted write, but a marker
-        # from another response may already have been published.
+        # Read back a marker that may have been published despite the response.
         try:
             if file_io.exists(info_uri):
                 with file_io.new_input_stream(info_uri) as stream:
@@ -238,11 +261,8 @@ def _upload_to_object_table(stage, prefix, file_io):
                 "LeRobot export info.json status is uncertain: %s"
                 % info_uri) from read_error
         error = OSError("LeRobot export could not publish info.json: %s" % info_uri)
-        if is_fuse:
-            _clean_failed_upload(prefix, uploaded, file_io, error)
-            raise error
-        # OSS's rename fallback can report False for a copy that completes
-        # later, so False does not prove the payload can be deleted.
+        # An OSS/FUSE rename can complete after a false response. Retain both
+        # its source marker and the payload until the outcome is resolved.
         raise RuntimeError(
             "LeRobot export info.json status is uncertain; uploaded files "
             "were retained: %s" % info_uri) from error

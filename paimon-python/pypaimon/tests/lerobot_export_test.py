@@ -166,6 +166,43 @@ def test_export_v3_keeps_shared_mp4_and_reimports(tmp_path):
     assert conn.get_table("roundtrip_frames").scan().to_arrow().num_rows == 5
 
 
+@pytest.mark.parametrize("version", ["v2.0", "v2.1", "v3.0"])
+def test_video_export_checks_pyav_before_staging(tmp_path, version):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "input", video=True))
+    target = MemoryOss()
+    with _target_object_table(conn, target), mock.patch.dict("sys.modules", {"av": None}), \
+            mock.patch.object(export_module.tempfile, "mkdtemp", side_effect=AssertionError("staged")):
+        with pytest.raises(ImportError, match="video export requires PyAV"):
+            conn.export_to_lerobot("robot", output_table="exports", version=version)
+    assert not target.writes
+
+
+@pytest.mark.parametrize("version", ["v2.0", "v2.1", "v3.0"])
+@pytest.mark.parametrize("kind", ["task", "subtask"])
+def test_export_rejects_sparse_vocabulary_before_staging(tmp_path, version, kind):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "input"))
+    datasets = conn.get_table("robot_datasets")
+    original = datasets.scan().to_arrow()
+    rows = original.to_pylist()
+    for entry in rows[0][kind + "s"]:
+        entry[kind + "_index"] += 9
+    datasets.overwrite(pa.Table.from_pylist(rows, schema=original.schema))
+    frames = conn.get_table("robot_frames")
+    data = frames.scan().to_arrow()
+    name = kind + "_index"
+    data = data.set_column(data.schema.get_field_index(name), data.schema.field(name),
+                           pa.compute.add(data[name], 9))
+    frames.overwrite(data)
+    target = MemoryOss()
+    with _target_object_table(conn, target), \
+            mock.patch.object(export_module.tempfile, "mkdtemp", side_effect=AssertionError("staged")):
+        with pytest.raises(ValueError, match="requires %s IDs contiguous from zero" % kind):
+            conn.export_to_lerobot("robot", output_table="exports", version=version)
+    assert not target.writes
+
+
 @pytest.mark.parametrize("version", ["v2.0", "v2.1"])
 def test_export_v2_decodes_shared_mp4_once(tmp_path, version):
     av = pytest.importorskip("av")
@@ -1101,7 +1138,7 @@ def test_export_to_fuse_retries_after_interrupted_upload(tmp_path, error_type):
 
 
 @pytest.mark.parametrize("cached", [False, True])
-def test_export_to_fuse_retries_after_info_rename_error(tmp_path, cached):
+def test_export_to_fuse_retains_data_after_info_rename_error(tmp_path, cached):
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("robot", source(tmp_path / "input"))
     fuse_root = tmp_path / "fuse"
@@ -1119,10 +1156,14 @@ def test_export_to_fuse_retries_after_info_rename_error(tmp_path, cached):
 
     with _target_object_table(conn, fuse):
         with mock.patch.object(Path, "rename", fail_info_rename):
-            with pytest.raises(OSError, match="could not publish info.json"):
+            with pytest.raises(RuntimeError, match="status is uncertain"):
                 conn.export_to_lerobot("robot", output_table="exports")
         assert failed[0]
-        assert not (fuse_root / dataset_id).exists()
+        assert pq.read_table(fuse_root / dataset_id / "data").num_rows == 5
+        assert not (fuse_root / dataset_id / "meta/info.json").exists()
+        # This injected failure sent no remote request. Only after resolving
+        # that outcome may the caller discard the unpublished prefix.
+        shutil.rmtree(fuse_root / dataset_id)
         conn.export_to_lerobot("robot", output_table="exports")
     assert (fuse_root / dataset_id / "meta/info.json").exists()
 
@@ -1135,14 +1176,15 @@ def test_export_to_fuse_retries_after_empty_directory_cleanup_error(tmp_path, ca
     fuse_root.mkdir()
     fuse = _fuse_target(fuse_root, cached)
     dataset_id = conn.get_table("robot_datasets").scan().to_arrow()["id"][0].as_py()
-    original_rename = Path.rename
+    backend = fuse._delegate if cached else fuse
+    original_output = backend.new_output_stream
     original_rmdir = Path.rmdir
     failed = [False]
 
-    def fail_info_rename(path, target):
-        if str(target).endswith("/meta/info.json"):
-            raise OSError("injected rename EIO")
-        return original_rename(path, target)
+    def fail_info_preparation(path):
+        if "/.info.json." in path:
+            raise OSError("injected marker preparation EIO")
+        return original_output(path)
 
     def fail_root_rmdir(path):
         if path == fuse_root / dataset_id and not failed[0]:
@@ -1151,9 +1193,9 @@ def test_export_to_fuse_retries_after_empty_directory_cleanup_error(tmp_path, ca
         return original_rmdir(path)
 
     with _target_object_table(conn, fuse):
-        with mock.patch.object(Path, "rename", fail_info_rename), \
+        with mock.patch.object(backend, "new_output_stream", side_effect=fail_info_preparation), \
                 mock.patch.object(Path, "rmdir", fail_root_rmdir):
-            with pytest.raises(OSError, match="could not publish info.json"):
+            with pytest.raises(OSError, match="marker preparation EIO"):
                 conn.export_to_lerobot("robot", output_table="exports")
         assert failed[0]
         assert (fuse_root / dataset_id).is_dir()
@@ -1170,14 +1212,15 @@ def test_export_to_fuse_retries_after_empty_nested_directory(tmp_path, cached):
     fuse_root.mkdir()
     fuse = _fuse_target(fuse_root, cached)
     dataset_id = conn.get_table("robot_datasets").scan().to_arrow()["id"][0].as_py()
-    original_rename = Path.rename
+    backend = fuse._delegate if cached else fuse
+    original_output = backend.new_output_stream
     original_rmdir = Path.rmdir
     failed = [False]
 
-    def fail_info_rename(path, target):
-        if str(target).endswith("/meta/info.json"):
-            raise OSError("injected rename EIO")
-        return original_rename(path, target)
+    def fail_info_preparation(path):
+        if "/.info.json." in path:
+            raise OSError("injected marker preparation EIO")
+        return original_output(path)
 
     def fail_meta_rmdir(path):
         if path == fuse_root / dataset_id / "meta" and not failed[0]:
@@ -1186,9 +1229,9 @@ def test_export_to_fuse_retries_after_empty_nested_directory(tmp_path, cached):
         return original_rmdir(path)
 
     with _target_object_table(conn, fuse):
-        with mock.patch.object(Path, "rename", fail_info_rename), \
+        with mock.patch.object(backend, "new_output_stream", side_effect=fail_info_preparation), \
                 mock.patch.object(Path, "rmdir", fail_meta_rmdir):
-            with pytest.raises(OSError, match="could not publish info.json"):
+            with pytest.raises(OSError, match="marker preparation EIO"):
                 conn.export_to_lerobot("robot", output_table="exports")
         assert failed[0]
         assert (fuse_root / dataset_id / "meta").is_dir()
@@ -1249,6 +1292,39 @@ def test_cancelled_fuse_export_keeps_published_dataset(tmp_path, cached):
     dataset_id = conn.get_table("robot_datasets").scan().to_arrow()["id"][0].as_py()
     assert (fuse_root / dataset_id / "meta/info.json").exists()
     assert pq.read_table(fuse_root / dataset_id / "data").num_rows == 5
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("outcome", [KeyboardInterrupt, OSError, False])
+def test_fuse_export_keeps_payload_until_delayed_rename_completes(tmp_path, cached, outcome):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "input"))
+    fuse_root = tmp_path / "fuse"
+    fuse_root.mkdir()
+    fuse = _fuse_target(fuse_root, cached)
+    backend = fuse._delegate if cached else fuse
+    pending = []
+
+    def delayed_rename(src, dst):
+        # The backing object store has accepted the copy; it becomes visible
+        # only after the exporter handles the failed/cancelled response.
+        pending.append((backend._to_file(dst), backend._to_file(src).read_bytes()))
+        if outcome is False:
+            return False
+        raise outcome("copy accepted before response loss")
+
+    error = KeyboardInterrupt if outcome is KeyboardInterrupt else RuntimeError
+    with _target_object_table(conn, fuse), \
+            mock.patch.object(backend, "rename", side_effect=delayed_rename):
+        with pytest.raises(error):
+            conn.export_to_lerobot("robot", output_table="exports")
+    assert len(pending) == 1
+    marker, content = pending[0]
+    assert not marker.exists()
+    data = marker.parent.parent / "data"
+    assert pq.read_table(data).num_rows == 5
+    marker.write_bytes(content)
+    assert json.loads(marker.read_text())["total_frames"] == pq.read_table(data).num_rows
 
 
 def test_export_to_fuse_accepts_published_info_after_false_rename(tmp_path):
