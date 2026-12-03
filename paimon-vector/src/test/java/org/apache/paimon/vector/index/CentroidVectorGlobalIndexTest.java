@@ -96,6 +96,102 @@ class CentroidVectorGlobalIndexTest {
     @TempDir java.nio.file.Path temp;
     private static final long BASE = 1L << 35;
 
+    @ParameterizedTest
+    @ValueSource(strings = {"ivf-flat", "ivf-pq"})
+    void searchesAllBatchesOfOneCentroidUsingEachFilesRowRange(String type) throws Exception {
+        FileIO io = LocalFileIO.create();
+        Path directory = new Path(temp.toString());
+        GlobalIndexFileWriter output = fileWriter(io, directory);
+        Map<String, String> options = new HashMap<>();
+        options.put("index.type", type.replace('-', '_'));
+        options.put("dimension", "2");
+        options.put("metric", "l2");
+        options.put("centroid.nlist", "1");
+        options.put("nlist", "1");
+        if ("ivf-pq".equals(type)) {
+            options.put("pq.m", "1");
+        }
+        NativeCentroidVectorGlobalIndexer indexer =
+                new NativeCentroidVectorGlobalIndexer(
+                        new ArrayType(new FloatType()), options, type, 1);
+        List<GlobalIndexIOMeta> entries = new ArrayList<>();
+        try (VectorTrainingModel model =
+                indexer.trainGlobalModel(
+                        2,
+                        Collections.singletonList(new TrainingBatch(new float[] {0, 0, 10, 0}, 2))
+                                .iterator())) {
+            ResultEntry router =
+                    indexer.writeRoutingModel(
+                            output, output.newFilePath("router"), model.serialize());
+            String reference = new Path(router.filePath()).getName();
+            entries.add(
+                    toIOMeta(io, directory, CentroidIndexMeta.sharedRouter(router, model.nlist())));
+            for (int batch = 0; batch < 2; batch++) {
+                GlobalIndexSingleColumnWriter writer = indexer.createCentroidWriter(output);
+                try {
+                    writer.write(new float[] {batch * 10, 0}, 0);
+                    writer.write(new float[] {batch * 10 + 1, 0}, 2);
+                    CentroidIndexFile file =
+                            (CentroidIndexFile)
+                                    toIOMeta(
+                                            io,
+                                            directory,
+                                            CentroidIndexMeta.shard(
+                                                    writer.finish().get(0), 0, reference));
+                    entries.add(
+                            new CentroidIndexFile(
+                                    file.filePath(),
+                                    file.fileSize(),
+                                    file.rowCount(),
+                                    file.metadata(),
+                                    false,
+                                    false,
+                                    0,
+                                    false,
+                                    reference,
+                                    new Range(BASE + batch * 100, BASE + batch * 100 + 2)));
+                } finally {
+                    ((Closeable) writer).close();
+                }
+            }
+        }
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        AtomicInteger routerOpens = new AtomicInteger();
+        try (GlobalIndexReader reader =
+                indexer.createReader(
+                        file -> {
+                            if (((CentroidIndexFile) file).routingModel()) {
+                                routerOpens.incrementAndGet();
+                            }
+                            return io.newInputStream(file.filePath());
+                        },
+                        entries,
+                        103,
+                        null,
+                        executor)) {
+            BatchVectorSearch query =
+                    new BatchVectorSearch(new float[][] {{0, 0}, {10, 0}}, 4, "v");
+            List<Optional<ScoredGlobalIndexResult>> results =
+                    reader.visitBatchVectorSearch(query).get(30, TimeUnit.SECONDS);
+            for (Optional<ScoredGlobalIndexResult> result : results) {
+                assertThat(result.get().results().toArray(4))
+                        .containsExactly(BASE, BASE + 2, BASE + 100, BASE + 102);
+            }
+            RoaringNavigableMap64 included = new RoaringNavigableMap64();
+            included.add(BASE + 102);
+            ScoredGlobalIndexResult filtered =
+                    reader.visitVectorSearch(
+                                    new VectorSearch(new float[] {0, 0}, 1, "v")
+                                            .withIncludeRowIds(included))
+                            .get(30, TimeUnit.SECONDS)
+                            .get();
+            assertThat(filtered.results().toArray(1)).containsExactly(BASE + 102);
+            assertThat(routerOpens).hasValue(1);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
     @Test
     void testBoundedTopKAcrossShards() throws Exception {
         int limit = 7;

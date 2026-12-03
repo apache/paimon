@@ -1792,9 +1792,24 @@ class ConflictDetectionTest {
         assertThat(exception).isNotPresent();
     }
 
-    @Test
-    void testCentroidIndexChecksContiguousSourceRange() {
-        byte[] meta = CentroidIndexMeta.router(new ResultEntry("model", 0, null), 2).meta();
+    @ParameterizedTest
+    @ValueSource(strings = {"legacy", "coverage", "shard", "bitmap"})
+    void testCentroidIndexChecksContiguousSourceRange(String role) {
+        ResultEntry file = new ResultEntry("model", 0, null);
+        byte[] meta;
+        switch (role) {
+            case "coverage":
+                meta = CentroidIndexMeta.coverage(file, "router").meta();
+                break;
+            case "shard":
+                meta = CentroidIndexMeta.shard(file, 0, "router").meta();
+                break;
+            case "bitmap":
+                meta = CentroidIndexMeta.scalarIndex(file, 0, "router").meta();
+                break;
+            default:
+                meta = CentroidIndexMeta.router(file, 2).meta();
+        }
         IndexManifestEntry index = centroidRouter("first", 10, 19, 1, meta);
         List<SimpleFileEntry> data =
                 Arrays.asList(

@@ -19,10 +19,25 @@
 package org.apache.paimon.globalindex;
 
 import org.apache.paimon.utils.IOFunction;
+import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
+
+import java.io.IOException;
 
 /** Reader that can apply an exact, range-relative row-ID filter before opening each shard. */
 public interface CentroidShardFilterReader extends GlobalIndexReader {
 
     void withShardFilter(IOFunction<Integer, RoaringNavigableMap64> filter);
+
+    /** A shared-router filter that returns absolute row IDs within a particular shard's scope. */
+    interface FileFilter extends IOFunction<Integer, RoaringNavigableMap64> {
+
+        RoaringNavigableMap64 apply(Integer centroid, Range range) throws IOException;
+
+        @Override
+        default RoaringNavigableMap64 apply(Integer centroid) throws IOException {
+            throw new UnsupportedOperationException(
+                    "Shared centroid filters require a file row range.");
+        }
+    }
 }

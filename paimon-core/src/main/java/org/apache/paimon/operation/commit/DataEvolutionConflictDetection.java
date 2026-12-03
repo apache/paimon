@@ -324,7 +324,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             if (partitionUpdates == null
                     || meta == null
                     || !CentroidIndexMeta.hasBitmapFields(meta)
-                    || !CentroidIndexMeta.isRoutingModel(meta.indexMeta())
+                    || !CentroidIndexMeta.isSourceRange(file)
                     || deletedIndexes.contains(file.fileName())) {
                 continue;
             }
@@ -697,6 +697,10 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
         for (IndexManifestEntry indexEntry : indexesToCheck) {
             GlobalIndexMeta globalIndex = indexEntry.indexFile().globalIndexMeta();
             checkState(globalIndex != null, "Global index meta must not be null.");
+            if (CentroidIndexMeta.isShared(globalIndex.indexMeta())
+                    && CentroidIndexMeta.isRoutingModel(globalIndex.indexMeta())) {
+                continue;
+            }
             RowRangeIndex rowRangeIndex =
                     rowRangeIndexes.get(Pair.of(indexEntry.partition(), indexEntry.bucket()));
             Range indexRange = globalIndex.rowRange();
@@ -723,7 +727,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             IndexFileMeta file = index.indexFile();
             if (index.kind() == FileKind.ADD
                     && file.globalIndexMeta() != null
-                    && CentroidIndexMeta.isRoutingModel(file.globalIndexMeta().indexMeta())) {
+                    && CentroidIndexMeta.isSourceRange(file)) {
                 long baseline =
                         DataEvolutionIndexSourceMeta.fromIndexFile(index.indexFile())
                                 .scanSnapshotId();

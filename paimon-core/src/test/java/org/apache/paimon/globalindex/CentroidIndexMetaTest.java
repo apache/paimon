@@ -18,8 +18,12 @@
 
 package org.apache.paimon.globalindex;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.index.GlobalIndexMeta;
+import org.apache.paimon.index.IndexFileMeta;
+import org.apache.paimon.utils.Range;
 
 import org.apache.paimon.shade.guava30.com.google.common.io.BaseEncoding;
 
@@ -34,6 +38,55 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Tests the core-owned layout marker and opaque index metadata. */
 class CentroidIndexMetaTest {
     private final Path path = new Path("file:///index");
+
+    @Test
+    void readsSharedRouterReferenceWithoutChangingNativePayload() {
+        byte[] descriptor =
+                BaseEncoding.base16()
+                        .lowerCase()
+                        .decode("5041494d43454e5402530000000400000006726f757465722a");
+        CentroidIndexFile shard =
+                (CentroidIndexFile) CentroidIndexMeta.file(path, 100, 7, descriptor);
+        assertThat(shard.centroid()).isEqualTo(4);
+        assertThat(shard.routerFileName()).isEqualTo("router");
+        assertThat(shard.metadata()).containsExactly(42);
+    }
+
+    @Test
+    void sharedCoverageNeedsNoNativeFileAndPreservesEmptyRanges() throws Exception {
+        ResultEntry marker =
+                CentroidIndexMeta.coverage(
+                        new ResultEntry("missing-coverage-marker", 0, null), null);
+        IndexFileMeta file =
+                GlobalIndexBuilderUtils.toIndexFileMetas(
+                                LocalFileIO.create(),
+                                CoreOptions.fromMap(Collections.emptyMap()),
+                                new Range(100, 199),
+                                1,
+                                "ivf-pq",
+                                Collections.singletonList(marker))
+                        .get(0);
+        assertThat(file.fileSize()).isZero();
+        assertThat(file.globalIndexMeta().rowRange()).isEqualTo(new Range(100, 199));
+        assertThat(CentroidIndexMeta.isCoverage(file)).isTrue();
+        assertThat(CentroidIndexMeta.suppliesCoverage(file)).isTrue();
+        assertThat(CentroidIndexMeta.isRoutingModel(file)).isFalse();
+        assertThat(CentroidIndexMeta.routerFileName(marker.meta())).isNull();
+    }
+
+    @Test
+    void rejectsMalformedSharedReferences() {
+        byte[] meta = CentroidIndexMeta.shard(new ResultEntry("f", 1, null), 0, "router").meta();
+        assertThatThrownBy(() -> CentroidIndexMeta.file(path, 1, 1, Arrays.copyOf(meta, 16)))
+                .hasMessageContaining("Truncated shared router reference");
+        byte[] missing = Arrays.copyOf(meta, 18);
+        java.nio.ByteBuffer.wrap(missing).putInt(14, 0);
+        assertThatThrownBy(() -> CentroidIndexMeta.file(path, 1, 1, missing))
+                .hasMessageContaining("Missing shared router reference");
+        java.nio.ByteBuffer.wrap(missing).putInt(14, Integer.MAX_VALUE);
+        assertThatThrownBy(() -> CentroidIndexMeta.file(path, 1, 1, missing))
+                .hasMessageContaining("reference length");
+    }
 
     @Test
     void rangeFilesPreserveTheirMetadata() {
@@ -86,7 +139,7 @@ class CentroidIndexMetaTest {
         byte[] meta = CentroidIndexMeta.shard(new ResultEntry("f", 1, new byte[] {42}), 3).meta();
         assertThatThrownBy(() -> CentroidIndexMeta.file(path, 10, 1, Arrays.copyOf(meta, 13)))
                 .hasMessageContaining("Truncated");
-        meta[8] = 2;
+        meta[8] = 3;
         assertThatThrownBy(() -> CentroidIndexMeta.file(path, 10, 1, meta))
                 .hasMessageContaining("version");
         meta[8] = 1;

@@ -19,6 +19,7 @@
 package org.apache.paimon.globalindex;
 
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.utils.Range;
 
 import javax.annotation.Nullable;
 
@@ -30,6 +31,9 @@ public final class CentroidIndexFile extends GlobalIndexIOMeta {
     private final boolean routingModel;
     private final boolean scalarIndex;
     private final int countOrId;
+    private final boolean coverage;
+    @Nullable private final String routerFileName;
+    @Nullable private final Range rowRange;
 
     public CentroidIndexFile(
             Path path,
@@ -39,10 +43,43 @@ public final class CentroidIndexFile extends GlobalIndexIOMeta {
             boolean routingModel,
             boolean scalarIndex,
             int countOrId) {
+        this(path, size, rows, payload, routingModel, scalarIndex, countOrId, false, null, null);
+    }
+
+    public CentroidIndexFile(
+            Path path,
+            long size,
+            long rows,
+            @Nullable byte[] payload,
+            boolean routingModel,
+            boolean scalarIndex,
+            int countOrId,
+            boolean coverage,
+            @Nullable String routerFileName,
+            @Nullable Range rowRange) {
         super(path, size, rows, payload);
         this.routingModel = routingModel;
         this.scalarIndex = scalarIndex;
         this.countOrId = countOrId;
+        this.coverage = coverage;
+        this.routerFileName = routerFileName;
+        this.rowRange = rowRange;
+    }
+
+    public boolean coverage() {
+        return coverage;
+    }
+
+    /** Immutable router file shared by this index generation; null for legacy files. */
+    @Nullable
+    public String routerFileName() {
+        return routerFileName;
+    }
+
+    /** Absolute range whose start is the origin of this file's local row IDs. */
+    @Nullable
+    public Range rowRange() {
+        return rowRange;
     }
 
     public boolean routingModel() {
@@ -63,7 +100,7 @@ public final class CentroidIndexFile extends GlobalIndexIOMeta {
 
     /** Centroid to which this shard belongs. */
     public int centroid() {
-        if (routingModel || scalarIndex) {
+        if (routingModel || scalarIndex || coverage) {
             throw new IllegalStateException("Expected a centroid shard.");
         }
         return countOrId;
@@ -85,11 +122,21 @@ public final class CentroidIndexFile extends GlobalIndexIOMeta {
         CentroidIndexFile file = (CentroidIndexFile) other;
         return routingModel == file.routingModel
                 && scalarIndex == file.scalarIndex
-                && countOrId == file.countOrId;
+                && countOrId == file.countOrId
+                && coverage == file.coverage
+                && Objects.equals(routerFileName, file.routerFileName)
+                && Objects.equals(rowRange, file.rowRange);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), routingModel, scalarIndex, countOrId);
+        return Objects.hash(
+                super.hashCode(),
+                routingModel,
+                scalarIndex,
+                countOrId,
+                coverage,
+                routerFileName,
+                rowRange);
     }
 }

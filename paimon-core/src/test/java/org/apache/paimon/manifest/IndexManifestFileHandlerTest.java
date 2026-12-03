@@ -25,6 +25,8 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.format.FileFormat;
 import org.apache.paimon.format.FormatReaderFactory;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.CentroidIndexMeta;
+import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
@@ -55,6 +57,287 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class IndexManifestFileHandlerTest {
 
     @TempDir java.nio.file.Path tempDir;
+
+    @Test
+    void replacesOneSharedCentroidFileWhileKeepingRouterAndCoverage() {
+        IndexManifestEntry router =
+                sharedEntry(
+                        CentroidIndexMeta.sharedRouter(new ResultEntry("router", 0, null), 2),
+                        0,
+                        0);
+        IndexManifestEntry coverage =
+                sharedEntry(
+                        CentroidIndexMeta.coverage(new ResultEntry("coverage", 10, null), "router"),
+                        100,
+                        109);
+        IndexManifestEntry shard =
+                sharedEntry(
+                        CentroidIndexMeta.shard(new ResultEntry("shard", 10, null), 1, "router"),
+                        100,
+                        109);
+        IndexManifestEntry replacement =
+                sharedEntry(
+                        CentroidIndexMeta.shard(
+                                new ResultEntry("replacement", 10, null), 1, "router"),
+                        100,
+                        109);
+        IndexManifestFileHandler.GlobalIndexCombiner combiner =
+                new IndexManifestFileHandler.GlobalIndexCombiner();
+        List<IndexManifestEntry> previous =
+                combiner.combine(Collections.emptyList(), Arrays.asList(router, coverage, shard));
+        assertThat(combiner.combine(previous, Arrays.asList(shard.toDeleteEntry(), replacement)))
+                .containsExactlyInAnyOrder(router, coverage, replacement);
+    }
+
+    private static IndexManifestEntry sharedEntry(ResultEntry file, long from, long to) {
+        return new IndexManifestEntry(
+                FileKind.ADD,
+                BinaryRow.EMPTY_ROW,
+                0,
+                new IndexFileMeta(
+                        "ivf-pq",
+                        file.filePath(),
+                        0,
+                        file.rowCount(),
+                        new GlobalIndexMeta(from, to, 1, null, file.meta()),
+                        null));
+    }
+
+    @Test
+    void sharedCoverageCannotBeMovedToAnotherBatch() {
+        IndexManifestEntry router =
+                sharedEntry(
+                        CentroidIndexMeta.sharedRouter(new ResultEntry("router", 0, null), 2),
+                        0,
+                        0);
+        IndexManifestEntry a =
+                sharedEntry(
+                        CentroidIndexMeta.coverage(new ResultEntry("a", 2, null), "router"), 1, 2);
+        IndexManifestEntry b =
+                sharedEntry(
+                        CentroidIndexMeta.coverage(new ResultEntry("b", 2, null), "router"), 4, 5);
+        IndexManifestEntry sa =
+                sharedEntry(
+                        CentroidIndexMeta.shard(new ResultEntry("sa", 2, null), 0, "router"), 1, 2);
+        IndexManifestEntry sb =
+                sharedEntry(
+                        CentroidIndexMeta.shard(new ResultEntry("sb", 2, null), 0, "router"), 4, 5);
+        IndexManifestEntry duplicate =
+                sharedEntry(
+                        CentroidIndexMeta.shard(new ResultEntry("duplicate", 2, null), 0, "router"),
+                        4,
+                        5);
+        IndexManifestFileHandler.GlobalIndexCombiner combiner =
+                new IndexManifestFileHandler.GlobalIndexCombiner();
+        assertThatThrownBy(
+                        () ->
+                                combiner.combine(
+                                        Collections.emptyList(),
+                                        Arrays.asList(router, a, b, sb, duplicate)))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(
+                        () ->
+                                combiner.combine(
+                                        Arrays.asList(router, a, b, sa, sb),
+                                        Arrays.asList(sa.toDeleteEntry(), duplicate)))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void compactsSelectedSharedCentroidFilesWithoutReplacingOtherCentroids() {
+        IndexManifestEntry router =
+                sharedEntry(
+                        CentroidIndexMeta.sharedRouter(new ResultEntry("router", 0, null), 2),
+                        0,
+                        0);
+        IndexManifestEntry a =
+                sharedEntry(
+                        CentroidIndexMeta.coverage(new ResultEntry("a", 10, null), "router"),
+                        100,
+                        109);
+        IndexManifestEntry b =
+                sharedEntry(
+                        CentroidIndexMeta.coverage(new ResultEntry("b", 10, null), "router"),
+                        110,
+                        119);
+        IndexManifestEntry a0 =
+                sharedEntry(
+                        CentroidIndexMeta.shard(new ResultEntry("a0", 5, null), 0, "router"),
+                        100,
+                        109);
+        IndexManifestEntry a1 =
+                sharedEntry(
+                        CentroidIndexMeta.shard(new ResultEntry("a1", 5, null), 1, "router"),
+                        100,
+                        109);
+        IndexManifestEntry b0 =
+                sharedEntry(
+                        CentroidIndexMeta.shard(new ResultEntry("b0", 5, null), 0, "router"),
+                        110,
+                        119);
+        IndexManifestEntry b1 =
+                sharedEntry(
+                        CentroidIndexMeta.shard(new ResultEntry("b1", 5, null), 1, "router"),
+                        110,
+                        119);
+        IndexManifestEntry compacted =
+                sharedEntry(
+                        CentroidIndexMeta.shard(
+                                new ResultEntry("compacted", 10, null), 0, "router"),
+                        100,
+                        119);
+        IndexManifestFileHandler.GlobalIndexCombiner combiner =
+                new IndexManifestFileHandler.GlobalIndexCombiner();
+        List<IndexManifestEntry> previous =
+                combiner.combine(
+                        Collections.emptyList(), Arrays.asList(router, a, b, a0, a1, b0, b1));
+        List<IndexManifestEntry> next =
+                combiner.combine(
+                        previous, Arrays.asList(a0.toDeleteEntry(), b0.toDeleteEntry(), compacted));
+        assertThat(next).containsExactlyInAnyOrder(router, a, b, a1, b1, compacted);
+        // The spanning shard must not mask a lost batch in another centroid.
+        IndexManifestEntry moved =
+                sharedEntry(
+                        CentroidIndexMeta.shard(new ResultEntry("moved", 5, null), 1, "router"),
+                        110,
+                        119);
+        assertThatThrownBy(() -> combiner.combine(next, Arrays.asList(a1.toDeleteEntry(), moved)))
+                .hasMessageContaining("changes its row ranges");
+    }
+
+    @Test
+    void rejectsSharedRouterAndCoverageConflicts() {
+        IndexManifestEntry router =
+                sharedEntry(
+                        CentroidIndexMeta.sharedRouter(new ResultEntry("router", 0, null), 2),
+                        0,
+                        0);
+        IndexManifestEntry coverage =
+                sharedEntry(
+                        CentroidIndexMeta.coverage(new ResultEntry("coverage", 2, null), "router"),
+                        1,
+                        2);
+        IndexManifestEntry shard =
+                sharedEntry(
+                        CentroidIndexMeta.shard(new ResultEntry("shard", 2, null), 0, "router"),
+                        1,
+                        2);
+        IndexManifestFileHandler.GlobalIndexCombiner combiner =
+                new IndexManifestFileHandler.GlobalIndexCombiner();
+        List<IndexManifestEntry> previous =
+                combiner.combine(Collections.emptyList(), Arrays.asList(router, coverage, shard));
+        for (IndexManifestEntry file : previous) {
+            assertThatThrownBy(
+                            () ->
+                                    combiner.combine(
+                                            previous,
+                                            Collections.singletonList(file.toDeleteEntry())))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+        assertThatThrownBy(() -> combiner.combine(previous, Collections.singletonList(shard)))
+                .hasMessageContaining("already exists");
+        IndexManifestEntry secondRouter =
+                sharedEntry(
+                        CentroidIndexMeta.sharedRouter(
+                                new ResultEntry("second-router", 0, null), 2),
+                        0,
+                        0);
+        assertThatThrownBy(
+                        () -> combiner.combine(previous, Collections.singletonList(secondRouter)))
+                .hasMessageContaining("Multiple shared centroid");
+        IndexManifestEntry overlap =
+                sharedEntry(
+                        CentroidIndexMeta.coverage(new ResultEntry("overlap", 0, null), "router"),
+                        2,
+                        3);
+        assertThatThrownBy(() -> combiner.combine(previous, Collections.singletonList(overlap)))
+                .hasMessageContaining("overlapping row range");
+        IndexManifestEntry foreign =
+                sharedEntry(
+                        CentroidIndexMeta.shard(
+                                new ResultEntry("foreign", 2, null), 0, "other-router"),
+                        1,
+                        2);
+        assertThatThrownBy(
+                        () ->
+                                combiner.combine(
+                                        previous, Arrays.asList(shard.toDeleteEntry(), foreign)))
+                .hasMessageContaining("mismatched shared centroid");
+
+        IndexManifestEntry legacy =
+                sharedEntry(
+                        CentroidIndexMeta.shard(new ResultEntry("legacy-shard", 2, null), 0), 1, 2);
+        assertThatThrownBy(
+                        () ->
+                                combiner.combine(
+                                        Collections.emptyList(),
+                                        Arrays.asList(router, coverage, shard, legacy)))
+                .hasMessageContaining("overlapping legacy centroid coverage");
+        IndexManifestEntry disjointLegacy =
+                sharedEntry(
+                        CentroidIndexMeta.shard(new ResultEntry("legacy-shard", 2, null), 0), 3, 4);
+        assertThat(
+                        combiner.combine(
+                                Collections.emptyList(),
+                                Arrays.asList(router, coverage, shard, disjointLegacy)))
+                .containsExactlyInAnyOrder(router, coverage, shard, disjointLegacy);
+    }
+
+    @Test
+    void sharedBitmapCannotBeDroppedIndependentlyOfItsDeclaration() {
+        IndexManifestEntry router =
+                sharedEntry(
+                        CentroidIndexMeta.sharedRouter(new ResultEntry("router", 0, null), 2),
+                        0,
+                        0);
+        IndexManifestEntry coverage =
+                sharedEntry(
+                        CentroidIndexMeta.coverage(new ResultEntry("coverage", 2, null), "router"),
+                        1,
+                        2);
+        IndexManifestEntry shard =
+                sharedEntry(
+                        CentroidIndexMeta.shard(new ResultEntry("shard", 2, null), 0, "router"),
+                        1,
+                        2);
+        IndexManifestEntry bitmap =
+                sharedEntry(
+                        CentroidIndexMeta.scalarIndex(
+                                new ResultEntry("bitmap", 2, null), 0, "router"),
+                        1,
+                        2);
+        List<IndexManifestEntry> previous = new ArrayList<>();
+        for (IndexManifestEntry entry : Arrays.asList(router, coverage, shard, bitmap)) {
+            IndexFileMeta file = entry.indexFile();
+            GlobalIndexMeta meta = file.globalIndexMeta();
+            previous.add(
+                    new IndexManifestEntry(
+                            FileKind.ADD,
+                            entry.partition(),
+                            entry.bucket(),
+                            new IndexFileMeta(
+                                    file.indexType(),
+                                    file.fileName(),
+                                    file.fileSize(),
+                                    file.rowCount(),
+                                    new GlobalIndexMeta(
+                                            meta.rowRangeStart(),
+                                            meta.rowRangeEnd(),
+                                            1,
+                                            new int[] {0},
+                                            meta.indexMeta()),
+                                    null)));
+        }
+        IndexManifestFileHandler.GlobalIndexCombiner combiner =
+                new IndexManifestFileHandler.GlobalIndexCombiner();
+        List<IndexManifestEntry> valid = combiner.combine(Collections.emptyList(), previous);
+        assertThatThrownBy(
+                        () ->
+                                combiner.combine(
+                                        valid,
+                                        Collections.singletonList(previous.get(3).toDeleteEntry())))
+                .isInstanceOf(IllegalStateException.class);
+    }
 
     @Test
     public void testUnawareMode() throws Exception {

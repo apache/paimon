@@ -20,6 +20,7 @@ package org.apache.paimon.table.source;
 
 import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
+import org.apache.paimon.globalindex.CentroidShardFilterReader.FileFilter;
 import org.apache.paimon.globalindex.bitmap.CentroidBitmapIndex;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
@@ -43,6 +44,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.IOFunction;
+import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import javax.annotation.Nullable;
@@ -53,6 +55,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
 
 import static org.apache.paimon.utils.Preconditions.checkState;
 
@@ -70,6 +73,81 @@ final class CentroidBitmapFilter {
         if (filter == null || files.isEmpty()) {
             return null;
         }
+        if (CentroidIndexMeta.isShared(files.get(0).globalIndexMeta().indexMeta())) {
+            return createShared(table, filter, files, buildSchemas);
+        }
+        return createRange(table, filter, files, buildSchemas);
+    }
+
+    @Nullable
+    private static IOFunction<Integer, RoaringNavigableMap64> createShared(
+            FileStoreTable table,
+            Predicate filter,
+            List<IndexFileMeta> files,
+            Map<Long, RowType> buildSchemas) {
+        IndexFileMeta router = null;
+        Map<Range, List<IndexFileMeta>> ranges = new HashMap<>();
+        for (IndexFileMeta file : files) {
+            if (CentroidIndexMeta.isRoutingModel(file)) {
+                router = file;
+            } else if (CentroidIndexMeta.isCoverage(file)
+                    || CentroidIndexMeta.isScalarIndex(file)) {
+                ranges.computeIfAbsent(
+                                file.globalIndexMeta().rowRange(), ignored -> new ArrayList<>())
+                        .add(file);
+            }
+        }
+        Map<Range, IOFunction<Integer, RoaringNavigableMap64>> filters = new HashMap<>();
+        for (Map.Entry<Range, List<IndexFileMeta>> entry : ranges.entrySet()) {
+            List<IndexFileMeta> batch = entry.getValue();
+            IndexFileMeta coverage =
+                    batch.stream().filter(CentroidIndexMeta::isCoverage).findFirst().orElse(null);
+            checkState(coverage != null, "Missing shared centroid bitmap coverage.");
+            if (coverage.rowCount() == 0) {
+                continue;
+            }
+            checkState(router != null, "Missing shared centroid routing model.");
+            batch.remove(coverage);
+            batch.add(0, coverage);
+            batch.add(router);
+            IOFunction<Integer, RoaringNavigableMap64> bound =
+                    createRange(table, filter, batch, buildSchemas);
+            if (bound == null) {
+                return null;
+            }
+            filters.put(entry.getKey(), bound);
+        }
+        TreeMap<Long, Range> starts = new TreeMap<>();
+        filters.keySet().forEach(range -> starts.put(range.from, range));
+        return (FileFilter)
+                (centroid, scope) -> {
+                    RoaringNavigableMap64 result = new RoaringNavigableMap64();
+                    Map.Entry<Long, Range> entry = starts.floorEntry(scope.from);
+                    if (entry == null) {
+                        entry = starts.ceilingEntry(scope.from);
+                    }
+                    while (entry != null && entry.getValue().from <= scope.to) {
+                        Range range = entry.getValue();
+                        if (range.to >= scope.from) {
+                            for (Range local : filters.get(range).apply(centroid).toRangeList()) {
+                                result.addRange(
+                                        new Range(
+                                                Math.addExact(range.from, local.from),
+                                                Math.addExact(range.from, local.to)));
+                            }
+                        }
+                        entry = starts.higherEntry(entry.getKey());
+                    }
+                    return result;
+                };
+    }
+
+    @Nullable
+    private static IOFunction<Integer, RoaringNavigableMap64> createRange(
+            FileStoreTable table,
+            Predicate filter,
+            List<IndexFileMeta> files,
+            Map<Long, RowType> buildSchemas) {
         GlobalIndexMeta meta = files.get(0).globalIndexMeta();
         if (!CentroidIndexMeta.hasBitmapFields(meta)) {
             return null;
@@ -107,7 +185,9 @@ final class CentroidBitmapFilter {
                         schemaId == -1 || schemaId == bitmapSchemaId,
                         "Mixed centroid bitmap schemas.");
                 schemaId = bitmapSchemaId;
-            } else {
+            } else if (entry.coverage()) {
+                vectorCount = Math.addExact(vectorCount, entry.rowCount());
+            } else if (!CentroidIndexMeta.isShared(meta.indexMeta())) {
                 vectorCount = Math.addExact(vectorCount, entry.rowCount());
             }
         }

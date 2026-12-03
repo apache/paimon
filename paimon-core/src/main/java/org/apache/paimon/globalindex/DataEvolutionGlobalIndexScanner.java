@@ -127,6 +127,10 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
         Map<List<Integer>, IndexMetaFileGroup> primaryGroups = new LinkedHashMap<>();
         for (IndexFileMeta indexFile : indexFiles) {
             GlobalIndexMeta meta = checkNotNull(indexFile.globalIndexMeta());
+            // Shared vector files have per-file row origins and cannot serve scalar predicates.
+            if (CentroidIndexMeta.isShared(meta.indexMeta())) {
+                continue;
+            }
             int indexFieldId = meta.indexFieldId();
             List<Integer> fieldIds = meta.getIndexedFieldIds();
             IndexMetaFileGroup group = primaryGroups.get(fieldIds);
@@ -253,7 +257,13 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             GlobalIndexSearchMode searchMode,
             DataEvolutionIndexSchema schema) {
         List<IndexFileMeta> globalIndexFiles =
-                indexFiles.stream().filter(schema::isCompatible).collect(Collectors.toList());
+                indexFiles.stream()
+                        .filter(schema::isCompatible)
+                        .filter(
+                                file ->
+                                        !CentroidIndexMeta.isShared(
+                                                file.globalIndexMeta().indexMeta()))
+                        .collect(Collectors.toList());
         if (globalIndexFiles.isEmpty()) {
             return Optional.empty();
         }

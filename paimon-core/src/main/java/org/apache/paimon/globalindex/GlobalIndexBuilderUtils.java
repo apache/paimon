@@ -139,7 +139,7 @@ public class GlobalIndexBuilderUtils {
         List<Range> indexedRanges = new ArrayList<>(currentIndexes.size());
         for (IndexManifestEntry entry : currentIndexes) {
             GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
-            if (meta != null) {
+            if (meta != null && CentroidIndexMeta.suppliesCoverage(entry.indexFile())) {
                 indexedRanges.add(meta.rowRange());
             }
         }
@@ -619,7 +619,8 @@ public class GlobalIndexBuilderUtils {
         for (ResultEntry entry : entries) {
             Path filePath = new Path(entry.filePath());
             String fileName = filePath.getName();
-            long fileSize = fileIO.getFileSize(filePath);
+            long fileSize =
+                    CentroidIndexMeta.isCoverage(entry.meta()) ? 0 : fileIO.getFileSize(filePath);
             GlobalIndexMeta globalIndexMeta =
                     new GlobalIndexMeta(
                             range.from,
