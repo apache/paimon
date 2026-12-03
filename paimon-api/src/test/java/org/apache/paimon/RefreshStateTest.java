@@ -23,6 +23,8 @@ import org.apache.paimon.utils.JsonSerdeUtil;
 import org.junit.jupiter.api.Test;
 
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -36,5 +38,20 @@ class RefreshStateTest {
         assertThat(state).isEqualTo(new RefreshState(Collections.singletonMap("source", 2L)));
         assertThat(JsonSerdeUtil.toFlatJson(state))
                 .isEqualTo("{\"sourceSnapshots\":{\"source\":2}}");
+        assertThat(state.sourceSnapshotTimes()).isEmpty();
+    }
+
+    @Test
+    void roundTripsSourceSnapshotTimes() {
+        String json = "{\"sourceSnapshots\":{\"a\":2,\"b\":0},\"sourceSnapshotTimes\":{\"a\":100}}";
+        RefreshState state = JsonSerdeUtil.fromJson(json, RefreshState.class);
+
+        Map<String, Long> snapshots = new HashMap<>();
+        snapshots.put("a", 2L);
+        snapshots.put("b", 0L);
+        RefreshState expected = new RefreshState(snapshots, Collections.singletonMap("a", 100L));
+        assertThat(state).isEqualTo(expected).hasSameHashCodeAs(expected);
+        assertThat(state).isNotEqualTo(new RefreshState(snapshots));
+        assertThat(JsonSerdeUtil.toFlatJson(state)).isEqualTo(json);
     }
 }

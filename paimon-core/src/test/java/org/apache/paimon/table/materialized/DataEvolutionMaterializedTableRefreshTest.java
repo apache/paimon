@@ -356,6 +356,81 @@ public class DataEvolutionMaterializedTableRefreshTest {
     }
 
     @Test
+    void testRebuildsWhenRecreatedSourceReachesRecordedSnapshotId() throws Exception {
+        // The recreated source reaches the recorded snapshot ID, so the IDs alone look unchanged.
+        assertRebuildsAfterSourceRecreated(GenericRow.of(99), GenericRow.of(98));
+    }
+
+    @Test
+    void testRebuildsWhenRecreatedSourcePassesRecordedSnapshotId() throws Exception {
+        // An incremental refresh would start from the recreated source's second snapshot.
+        assertRebuildsAfterSourceRecreated(GenericRow.of(99), GenericRow.of(98), GenericRow.of(97));
+    }
+
+    private void assertRebuildsAfterSourceRecreated(InternalRow... recreatedRows) throws Exception {
+        source =
+                createTable("recreated_source", dataEvolutionSchema().column("a", DataTypes.INT()));
+        target = createIntTarget("recreated_target");
+        List<String> columns = Collections.singletonList("a");
+        DataEvolutionMaterializedTableRefresh.Projection project =
+                row -> GenericRow.of(row.getInt(0));
+        append(source, GenericRow.of(10));
+        Snapshot old = append(source, GenericRow.of(11));
+        new DataEvolutionMaterializedTableRefresh(source, target, columns, project).refresh();
+        assertThat(readIntValues(target)).containsExactlyInAnyOrder(10, 11);
+        assertProgress(old);
+
+        catalog.dropTable(new Identifier("db", "recreated_source"), false);
+        source =
+                createTable("recreated_source", dataEvolutionSchema().column("a", DataTypes.INT()));
+        Snapshot head = null;
+        for (InternalRow row : recreatedRows) {
+            head = append(source, row);
+        }
+        assertThat(head.id()).isGreaterThanOrEqualTo(old.id());
+
+        assertThat(
+                        new DataEvolutionMaterializedTableRefresh(source, target, columns, project)
+                                .refresh())
+                .isEqualTo(head.id());
+        assertThat(latest(target).commitKind()).isEqualTo(Snapshot.CommitKind.OVERWRITE);
+        assertThat(readIntValues(target))
+                .containsExactlyInAnyOrderElementsOf(
+                        Arrays.stream(recreatedRows)
+                                .map(row -> row.getInt(0))
+                                .collect(Collectors.toList()));
+        assertProgress(head);
+    }
+
+    @Test
+    void testRefreshesIncrementallyFromStateWithoutSnapshotTimes() throws Exception {
+        source = createTable("legacy_source", dataEvolutionSchema().column("a", DataTypes.INT()));
+        target = createIntTarget("legacy_target");
+        List<String> columns = Collections.singletonList("a");
+        DataEvolutionMaterializedTableRefresh.Projection project =
+                row -> GenericRow.of(row.getInt(0));
+        Snapshot first = append(source, GenericRow.of(10));
+        DataEvolutionMaterializedTableRefresh refresh =
+                new DataEvolutionMaterializedTableRefresh(source, target, columns, project);
+        refresh.refresh();
+
+        // Rewrite the progress in the format written before snapshot times were recorded.
+        RefreshState legacy = new RefreshState(Collections.singletonMap(sourceId(), first.id()));
+        try (TableCommitImpl commit = (TableCommitImpl) target.newBatchWriteBuilder().newCommit()) {
+            commit.commitRefresh(Collections.emptyList(), legacy);
+        }
+        assertThat(latest(target).refreshState()).isEqualTo(legacy);
+        assertThat(refresh.refresh()).isEqualTo(first.id());
+        assertThat(latest(target).refreshState()).isEqualTo(legacy);
+
+        Snapshot head = append(source, GenericRow.of(11));
+        assertThat(refresh.refresh()).isEqualTo(head.id());
+        assertThat(latest(target).commitKind()).isNotEqualTo(Snapshot.CommitKind.OVERWRITE);
+        assertThat(readIntValues(target)).containsExactlyInAnyOrder(10, 11);
+        assertProgress(head);
+    }
+
+    @Test
     void testRebuildsWhenTargetRowsExceedLookupBudget() throws Exception {
         source =
                 createTable(
@@ -837,6 +912,17 @@ public class DataEvolutionMaterializedTableRefreshTest {
         String sourceId = sourceId();
         assertThat(progress.sourceSnapshots())
                 .containsExactlyEntriesOf(Collections.singletonMap(sourceId, head.id()));
+        assertThat(progress.sourceSnapshotTimes())
+                .containsExactlyEntriesOf(Collections.singletonMap(sourceId, head.timeMillis()));
+    }
+
+    private FileStoreTable createIntTarget(String name) throws Exception {
+        return createTable(
+                name,
+                dataEvolutionSchema()
+                        .column(SOURCE_ROW_ID, DataTypes.BIGINT().notNull())
+                        .column("value", DataTypes.INT())
+                        .option(CoreOptions.FILE_FORMAT.key(), "row"));
     }
 
     private String sourceId() {

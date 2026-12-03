@@ -75,10 +75,20 @@ final class MaterializedSource {
         this.input = head == null ? table : atSnapshot(table, head);
         validateBlobFields(input, columns, "source");
         this.inputType = input.rowType().project(columns);
-        Long previousId = previous == null ? null : previous.sourceSnapshots().get(table.name());
+        String name = table.name();
+        Long previousId = previous == null ? null : previous.sourceSnapshots().get(name);
+        Long previousTime = previous == null ? null : previous.sourceSnapshotTimes().get(name);
+        Snapshot start =
+                Objects.equals(headId(), previousId) ? head : startSnapshot(snapshots, previousId);
+        if (start != null && previousTime != null && start.timeMillis() != previousTime) {
+            // The recorded snapshot was replaced, e.g. the source was dropped and recreated with
+            // the same name or rolled back and committed again. Refresh from scratch.
+            previousId = null;
+            start = null;
+        }
         this.previouslyEmpty = Objects.equals(previousId, 0L);
         this.unchanged = Objects.equals(headId(), previousId);
-        this.start = unchanged ? head : startSnapshot(snapshots, previousId);
+        this.start = start;
     }
 
     long headId() {
@@ -209,10 +219,15 @@ final class MaterializedSource {
 
     static RefreshState progress(MaterializedSource... sources) {
         Map<String, Long> heads = new LinkedHashMap<>();
+        Map<String, Long> times = new LinkedHashMap<>();
         for (MaterializedSource source : sources) {
-            heads.put(source.table.name(), source.headId());
+            String name = source.table.name();
+            heads.put(name, source.headId());
+            if (source.head != null) {
+                times.put(name, source.head.timeMillis());
+            }
         }
-        return new RefreshState(heads);
+        return new RefreshState(heads, times);
     }
 
     @Nullable
