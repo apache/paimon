@@ -165,14 +165,14 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
                 .thenApply(
                         ignored -> {
-                            GlobalIndexResult result = GlobalIndexResult.createEmpty();
+                            RoaringNavigableMap64 result = new RoaringNavigableMap64();
                             for (CompletableFuture<Optional<GlobalIndexResult>> future : futures) {
                                 Optional<GlobalIndexResult> current = future.join();
                                 if (current.isPresent()) {
-                                    result = result.or(current.get());
+                                    result.or(current.get().results());
                                 }
                             }
-                            return Optional.of(result);
+                            return Optional.of(GlobalIndexResult.create(result));
                         });
     }
 
