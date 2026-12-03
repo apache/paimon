@@ -48,7 +48,7 @@ import static org.apache.paimon.utils.Preconditions.checkState;
  * Physical blocks and when they are read (EOF at the top)
  *
  *    EOF +--------------------------+
- *        | Footer (88 bytes)        |----> Checked on file open
+ *        | Footer (104 bytes)       |----> Checked on file open
  *        +--------------------------+
  *        | Non-NULL row-ID bitmap   |----> IS NOT NULL lookup
  *        +--------------------------+
@@ -70,7 +70,7 @@ import static org.apache.paimon.utils.Preconditions.checkState;
  * File order, from byte 0 to EOF
  *
  * [P0][P1][P2][P3][P4][P5][P6] [NULL row IDs][non-NULL row IDs] [footer]
- *  |------ tree pages -------| |------ Roaring bitmaps -------| 88 bytes
+ *  |------ tree pages -------| |------ Roaring bitmaps -------| 104 bytes
  *
  * Page     [entry count | level | (bbox, ID) slots | zero padding | CRC32]
  * Bitmap   [portable Roaring64 | CRC32]  (an empty bitmap takes zero bytes)
@@ -108,9 +108,9 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
 
     @Nullable private PositionOutputStream output;
     private String filePath;
-    private int items;
-    private int rowCount;
-    private int nextPageId;
+    private long items;
+    private long rowCount;
+    private long nextPageId;
     private long firstRow = Long.MAX_VALUE;
     private long lastRow = -1;
     private BoundingBox bounds = BoundingBox.empty();
@@ -128,9 +128,6 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
         checkArgument(
                 relativeRowId >= 0 && relativeRowId < Long.MAX_VALUE,
                 "R-tree relative row ID must be non-negative and less than Long.MAX_VALUE.");
-        checkState(
-                rowCount < Integer.MAX_VALUE,
-                "R-tree source row count exceeds the footer's 32-bit range.");
         BoundingBox envelope = (BoundingBox) key;
         duplicateIds |= nulls.contains(relativeRowId) || nonNulls.contains(relativeRowId);
         rowCount++;
@@ -175,8 +172,8 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
                     new RTreeIndexFile.Metadata(
                             pageSize,
                             items,
-                            nulls.getIntCardinality(),
-                            nonNulls.getIntCardinality(),
+                            nulls.getLongCardinality(),
+                            nonNulls.getLongCardinality(),
                             firstRow,
                             lastRow,
                             bounds,
@@ -184,8 +181,7 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
                             nonNullBytes);
             checkState(nextPageId == footer.pages, "Unexpected number of R-tree pages.");
             writer.output().write(footer.bytes);
-            return Collections.singletonList(
-                    new ResultEntry(filePath, footer.rowCount(), footer.bytes));
+            return Collections.singletonList(new ResultEntry(filePath, rowCount, footer.bytes));
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to write R-tree index.", e);
         }

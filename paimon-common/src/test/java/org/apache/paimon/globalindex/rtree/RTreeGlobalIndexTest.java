@@ -49,6 +49,7 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import org.apache.paimon.shade.guava30.com.google.common.io.Resources;
 
@@ -568,8 +569,7 @@ class RTreeGlobalIndexTest {
                             kind == 0
                                     ? file.fileSize() - RTreeIndexFile.FOOTER_SIZE
                                     : kind == 1
-                                            ? (long) (meta.pages - 1) * RTreeIndexFile.pageBytes(2)
-                                                    + 8
+                                            ? (meta.pages - 1) * RTreeIndexFile.pageBytes(2) + 8
                                             : meta.rowsOffset();
                     bytes.seek(offset);
                     int original = bytes.read();
@@ -738,7 +738,33 @@ class RTreeGlobalIndexTest {
         }
     }
 
-    private GlobalIndexIOMeta fixtureFile(byte[] bytes, int rows) throws IOException {
+    @Test
+    void testReadsNullBitmapWithMoreThanIntegerMaxRows() throws Exception {
+        long rowCount = 1L << 31;
+        RoaringNavigableMap64 nulls = new RoaringNavigableMap64();
+        nulls.addRange(new Range(0, rowCount - 1));
+        byte[] encoded = nulls.serialize();
+        byte[] block = Arrays.copyOf(encoded, encoded.length + Integer.BYTES);
+        RTreeIndexFile.checksum(block);
+        RTreeIndexFile.Metadata footer =
+                new RTreeIndexFile.Metadata(
+                        2, 0, rowCount, 0, 0, rowCount - 1, BoundingBox.empty(), block.length, 0);
+        byte[] fileBytes =
+                ByteBuffer.allocate(block.length + RTreeIndexFile.FOOTER_SIZE)
+                        .put(block)
+                        .put(footer.bytes)
+                        .array();
+        GlobalIndexIOMeta file = fixtureFile(fileBytes, rowCount);
+
+        try (GlobalIndexReader reader =
+                reader(indexer(2, 0), Collections.singletonList(file), rowCount)) {
+            RoaringNavigableMap64 matches = reader.visitIsNull(ref).join().get().results();
+            assertThat(matches.getLongCardinality()).isEqualTo(rowCount);
+            assertThat(matches.last()).isEqualTo(rowCount - 1);
+        }
+    }
+
+    private GlobalIndexIOMeta fixtureFile(byte[] bytes, long rows) throws IOException {
         java.nio.file.Path path = Files.createTempFile(directory, "fixture-", ".index");
         Files.write(path, bytes);
         return new GlobalIndexIOMeta(

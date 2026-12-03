@@ -34,7 +34,7 @@ final class RTreeIndexFile {
 
     static final int MAGIC = 0x50525431;
     static final int VERSION = 1;
-    static final int FOOTER_SIZE = 88;
+    static final int FOOTER_SIZE = 104;
     static final int PAGE_OVERHEAD_BYTES = 12;
     static final int ENTRY_BYTES = 40;
 
@@ -44,8 +44,8 @@ final class RTreeIndexFile {
         return PAGE_OVERHEAD_BYTES + ENTRY_BYTES * pageSize;
     }
 
-    static int pageCount(int items, int pageSize) {
-        int pages = 0;
+    private static long pageCount(long items, int pageSize) {
+        long pages = 0;
         while (items > 0) {
             items = 1 + (items - 1) / pageSize;
             pages += items;
@@ -56,8 +56,8 @@ final class RTreeIndexFile {
         return pages;
     }
 
-    private static int[] levelCounts(int items, int pageSize) {
-        int[] counts = new int[Integer.SIZE];
+    private static long[] levelCounts(long items, int pageSize) {
+        long[] counts = new long[Long.SIZE];
         int levels = 0;
         while (items > 0) {
             items = 1 + (items - 1) / pageSize;
@@ -105,11 +105,11 @@ final class RTreeIndexFile {
 
     static final class Metadata {
         final int pageSize;
-        final int items;
-        final int pages;
-        final int[] levelCounts;
-        final int nulls;
-        final int nonNulls;
+        final long items;
+        final long pages;
+        final long[] levelCounts;
+        final long nulls;
+        final long nonNulls;
         final long firstRow;
         final long lastRow;
         final BoundingBox bounds;
@@ -119,9 +119,9 @@ final class RTreeIndexFile {
 
         Metadata(
                 int pageSize,
-                int items,
-                int nulls,
-                int nonNulls,
+                long items,
+                long nulls,
+                long nonNulls,
                 long firstRow,
                 long lastRow,
                 BoundingBox bounds,
@@ -143,10 +143,10 @@ final class RTreeIndexFile {
             buffer.putInt(MAGIC)
                     .putInt(VERSION)
                     .putInt(pageSize)
-                    .putInt(items)
-                    .putInt(pages)
-                    .putInt(nulls)
-                    .putInt(nonNulls)
+                    .putLong(items)
+                    .putLong(pages)
+                    .putLong(nulls)
+                    .putLong(nonNulls)
                     .putLong(firstRow)
                     .putLong(lastRow);
             putBox(buffer, bounds);
@@ -166,23 +166,23 @@ final class RTreeIndexFile {
                 throw new IOException("Unsupported R-tree file format.");
             }
             pageSize = buffer.getInt();
-            items = buffer.getInt();
-            pages = buffer.getInt();
-            nulls = buffer.getInt();
-            nonNulls = buffer.getInt();
+            items = buffer.getLong();
+            pages = buffer.getLong();
+            nulls = buffer.getLong();
+            nonNulls = buffer.getLong();
             firstRow = buffer.getLong();
             lastRow = buffer.getLong();
             if (pageSize < 2
                     || pageSize > (Integer.MAX_VALUE - PAGE_OVERHEAD_BYTES) / ENTRY_BYTES
                     || nulls < 0
                     || nonNulls < 0
-                    || (long) nulls + nonNulls > Integer.MAX_VALUE
+                    || nulls > Long.MAX_VALUE - nonNulls
                     || nulls + nonNulls == 0
                     || items < 0
                     || items > nonNulls
                     || firstRow < 0
                     || lastRow < firstRow
-                    || (long) nulls + nonNulls - 1 > lastRow - firstRow
+                    || rowCount() - 1 > lastRow - firstRow
                     || (nulls + nonNulls == 1 && firstRow != lastRow)
                     || pages != pageCount(items, pageSize)) {
                 throw new IOException("Invalid R-tree footer counts or row range.");
@@ -208,10 +208,15 @@ final class RTreeIndexFile {
             if (!validBitmapSize(nulls, nullsSize) || !validBitmapSize(nonNulls, nonNullsSize)) {
                 throw new IOException("Invalid R-tree bitmap block size.");
             }
+            if (pages
+                    > (Long.MAX_VALUE - nullsSize - nonNullsSize - FOOTER_SIZE)
+                            / pageBytes(pageSize)) {
+                throw new IOException("R-tree file size exceeds the signed 64-bit range.");
+            }
             this.bytes = Arrays.copyOf(bytes, bytes.length);
         }
 
-        private static boolean validBitmapSize(int rows, int bytes) {
+        private static boolean validBitmapSize(long rows, int bytes) {
             return rows == 0 ? bytes == 0 : bytes > Integer.BYTES;
         }
 
@@ -230,12 +235,12 @@ final class RTreeIndexFile {
             }
         }
 
-        int rowCount() {
+        long rowCount() {
             return nulls + nonNulls;
         }
 
         long rowsOffset() {
-            return (long) pages * pageBytes(pageSize);
+            return pages * pageBytes(pageSize);
         }
 
         long fileSize() {

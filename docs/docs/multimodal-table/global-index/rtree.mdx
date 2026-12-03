@@ -188,7 +188,7 @@ from the manifest counts.
 ## File Format, Version 1
 
 All integers and IEEE 754 doubles use big-endian byte order. The file starts with
-tree pages and ends with an 88-byte footer after the row-ID bitmap blocks. The
+tree pages and ends with a 104-byte footer after the row-ID bitmap blocks. The
 writer appends full pages as they form and keeps one pending page per level.
 It also stores the footer bytes in `GlobalIndexIOMeta.metadata` for file pruning.
 A manifest entry records the number of source rows in that physical file,
@@ -199,16 +199,16 @@ including null and empty geometries.
 | 0 | int32 | Magic `0x50525431` (`PRT1`). |
 | 4 | int32 | Layout version, `1`. The magic identifies the file family. |
 | 8 | int32 | Page capacity `B`. |
-| 12 | int32 | Number of non-empty geometry entries. |
-| 16 | int32 | Total page count. |
-| 20 | int32 | Null source row count. |
-| 24 | int32 | Non-null source row count, including empty geometries. |
-| 28 | int64 | Minimum relative source row ID. |
-| 36 | int64 | Maximum relative source row ID. |
-| 44 | 4 x float64 | Global bbox: minX, minY, maxX, maxY. |
-| 76 | int32 | Byte length of the NULL row-ID bitmap block, including its CRC. |
-| 80 | int32 | Byte length of the non-NULL row-ID bitmap block, including its CRC. |
-| 84 | uint32 | CRC32 of footer bytes 0 through 83. |
+| 12 | int64 | Number of non-empty geometry entries. |
+| 20 | int64 | Total page count. |
+| 28 | int64 | Null source row count. |
+| 36 | int64 | Non-null source row count, including empty geometries. |
+| 44 | int64 | Minimum relative source row ID. |
+| 52 | int64 | Maximum relative source row ID. |
+| 60 | 4 x float64 | Global bbox: minX, minY, maxX, maxY. |
+| 92 | int32 | Byte length of the NULL row-ID bitmap block, including its CRC. |
+| 96 | int32 | Byte length of the non-NULL row-ID bitmap block, including its CRC. |
+| 100 | uint32 | CRC32 of footer bytes 0 through 99. |
 
 An empty tree has zero pages and bbox
 `(+Infinity, +Infinity, -Infinity, -Infinity)`.
@@ -229,8 +229,8 @@ The two row-ID blocks follow the pages.
 
 Each nonempty block contains a portable 64-bit Roaring bitmap and trailing
 CRC32/IEEE. A zero-length block represents an empty bitmap. For `P` pages,
-the file length is `P * (12 + 40 * B) + nullBlockBytes + nonNullBlockBytes + 88`.
-The footer stores row counts as signed 32-bit integers. The writer takes the
+the file length is `P * (12 + 40 * B) + nullBlockBytes + nonNullBlockBytes + 104`.
+The footer stores row and page counts as signed 64-bit integers. The writer takes the
 largest capacity `B` for which `12 + 40 * B` fits inside
 `rtree-index.block-size`. A 64 KiB block holds 1,638 entries and occupies
 65,532 bytes on disk.

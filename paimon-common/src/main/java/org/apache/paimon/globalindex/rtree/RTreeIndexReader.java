@@ -37,7 +37,6 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
-import java.util.BitSet;
 import java.util.Optional;
 
 /** Reads the tree pages and row-ID bitmaps in one R-tree index file. */
@@ -120,24 +119,22 @@ final class RTreeIndexReader implements Closeable {
         if (metadata.pages == 0) {
             return result;
         }
-        ArrayDeque<Long> pending = new ArrayDeque<>();
-        BitSet children = new BitSet();
+        ArrayDeque<PageRef> pending = new ArrayDeque<>();
+        RoaringNavigableMap64 children = new RoaringNavigableMap64();
         int pageBytes = RTreeIndexFile.pageBytes(metadata.pageSize);
-        pending.push(((long) (metadata.levelCounts.length - 1) << 32) | (metadata.pages - 1L));
+        pending.push(new PageRef(metadata.pages - 1, metadata.levelCounts.length - 1));
         while (!pending.isEmpty()) {
-            long node = pending.pop();
-            int pageId = (int) node;
-            int expectedLevel = (int) (node >>> 32);
+            PageRef node = pending.pop();
             MemorySlice block =
                     blockCache.getBlockSlice(
-                            (long) pageId * pageBytes,
+                            node.id * pageBytes,
                             pageBytes,
                             RTreeIndexReader::verifiedBlock,
-                            expectedLevel > 0);
+                            node.level > 0);
             ByteBuffer page = block.segment().wrap(block.offset(), block.length());
             int count = page.getInt();
             int level = page.getInt();
-            if (count < 1 || count > metadata.pageSize || level != expectedLevel) {
+            if (count < 1 || count > metadata.pageSize || level != node.level) {
                 throw new IOException("Invalid R-tree page header.");
             }
             int entriesStart = page.position();
@@ -155,12 +152,12 @@ final class RTreeIndexReader implements Closeable {
                         result.add(id);
                     }
                 } else {
-                    if (id < 0 || id >= pageId || children.get((int) id)) {
+                    if (id < 0 || id >= node.id || children.contains(id)) {
                         throw new IOException("Invalid R-tree child page.");
                     }
-                    children.set((int) id);
+                    children.add(id);
                     if (query.intersects(box)) {
-                        pending.push(((long) (level - 1) << 32) | id);
+                        pending.push(new PageRef(id, level - 1));
                     }
                 }
             }
@@ -168,7 +165,7 @@ final class RTreeIndexReader implements Closeable {
         return result;
     }
 
-    private RoaringNavigableMap64 readBitmap(long offset, int length, int count) {
+    private RoaringNavigableMap64 readBitmap(long offset, int length, long count) {
         RoaringNavigableMap64 rows = new RoaringNavigableMap64();
         if (length == 0) {
             return rows;
@@ -211,6 +208,16 @@ final class RTreeIndexReader implements Closeable {
             throw e;
         } catch (Exception e) {
             throw new IOException(e);
+        }
+    }
+
+    private static final class PageRef {
+        private final long id;
+        private final int level;
+
+        private PageRef(long id, int level) {
+            this.id = id;
+            this.level = level;
         }
     }
 }
