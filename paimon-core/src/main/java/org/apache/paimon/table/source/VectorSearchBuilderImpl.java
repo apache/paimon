@@ -26,6 +26,7 @@ import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.VectorDistanceRange;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.InnerTable;
 import org.apache.paimon.types.DataField;
@@ -196,6 +197,9 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
         checkArgument(
                 table.coreOptions().dataEvolutionEnabled(),
                 "Vector range search requires a Data Evolution table.");
+        checkArgument(
+                !(table instanceof FallbackReadFileStoreTable),
+                "Vector range search does not support branch fallback reads.");
         return new VectorRangeRead(
                 table,
                 vectorColumn,

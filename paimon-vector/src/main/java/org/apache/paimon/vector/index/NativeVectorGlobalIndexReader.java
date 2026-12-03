@@ -536,11 +536,17 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
     /** Batch input shared by all shards that use the same queries. */
     static final class RangeQueries {
         private final float[][] vectors;
+        private final boolean cosineNormalized;
         private float[] packed;
         private int dimension;
 
         RangeQueries(float[][] vectors) {
+            this(vectors, false);
+        }
+
+        RangeQueries(float[][] vectors, boolean cosineNormalized) {
             this.vectors = vectors;
+            this.cosineNormalized = cosineNormalized;
         }
 
         float[][] vectors() {
@@ -551,9 +557,16 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
             int shardDimension = reader.nativeMeta.dimension();
             if (packed == null) {
                 float[] buffer = new float[Math.multiplyExact(vectors.length, shardDimension)];
+                boolean normalizeCosine =
+                        !cosineNormalized && "cosine".equals(reader.nativeMeta.metric());
                 for (int i = 0; i < vectors.length; i++) {
                     reader.validateSearchVector(vectors[i]);
-                    System.arraycopy(vectors[i], 0, buffer, i * shardDimension, shardDimension);
+                    int offset = i * shardDimension;
+                    if (normalizeCosine) {
+                        NativeVectorGlobalIndexer.normalizeCosine(vectors[i], buffer, offset);
+                    } else {
+                        System.arraycopy(vectors[i], 0, buffer, offset, shardDimension);
+                    }
                 }
                 dimension = shardDimension;
                 packed = buffer;

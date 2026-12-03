@@ -411,7 +411,8 @@ single-vector column. The bounds are finite and inclusive.
 | `VectorDistanceRange.closed(min, max)` | `min <= distance <= max` |
 
 Results are uncapped and their order is unspecified. Calling `withLimit(k)` before either
-range read method is an error.
+range read method is an error. Range search requires a single branch and rejects branch
+fallback reads.
 
 Use the distance units of the index metric.
 

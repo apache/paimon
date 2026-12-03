@@ -52,6 +52,8 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -211,6 +213,47 @@ public class NativeVectorGlobalIndexTest {
                                 "inner_product",
                                 closed(Math.nextDown(-0.25), Math.nextDown(-0.25))))
                 .isNull();
+    }
+
+    @ParameterizedTest
+    @ValueSource(floats = {1e-25F, 1e20F})
+    public void testCosineRangeIsInvariantToQueryScale(float scale) throws IOException {
+        Assumptions.assumeTrue(isNativeAvailable());
+        Options options = new Options();
+        options.setInteger("ivf-flat.dimension", 2);
+        options.setInteger("ivf-flat.nlist", 1);
+        options.setString("ivf-flat.metric", "cosine");
+        Map<String, String> nativeOptions =
+                NativeVectorGlobalIndexerFactory.nativeOptions(
+                        vectorType, options, "ivf-flat", fieldName);
+        List<ResultEntry> files;
+        try (NativeVectorGlobalIndexWriter writer =
+                new NativeVectorGlobalIndexWriter(
+                        createFileWriter(indexPath), vectorType, nativeOptions, "ivf-flat")) {
+            writeVectors(writer, new float[][] {{1, 0}, {0, 1}});
+            files = writer.finish();
+        }
+        float[] scaledQuery = {scale, 0};
+        Map<Integer, Long> hits = new HashMap<>();
+        try (GlobalIndexReader reader =
+                new NativeVectorGlobalIndexReader(
+                        createFileReader(), toIOMetas(files), vectorType, executor)) {
+            assertThat(
+                            reader.visitBatchVectorRangeSearch(
+                                    new BatchVectorRangeSearch(
+                                            new float[][] {scaledQuery, {1, 0}, {0, 0}},
+                                            atMost(0.1),
+                                            Collections.emptyMap(),
+                                            null),
+                                    (query, rowIds, scores) -> {
+                                        assertThat(rowIds).containsExactly(0L);
+                                        assertThat(scores).containsExactly(1.0F);
+                                        assertThat(hits.put(query, rowIds[0])).isNull();
+                                    }))
+                    .isTrue();
+        }
+        assertThat(hits).containsOnlyKeys(0, 1);
+        assertThat(scaledQuery).containsExactly(scale, 0F);
     }
 
     @BeforeEach

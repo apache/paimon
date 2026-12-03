@@ -78,14 +78,27 @@ public class NativeVectorGlobalIndexer implements VectorGlobalIndexer {
 
     /** Normalize nonzero vectors before native cosine computes their squared norm in float. */
     static void normalizeCosine(float[] source, float[] target) {
+        normalizeCosine(source, target, 0);
+    }
+
+    static void normalizeCosine(float[] source, float[] target, int offset) {
         double squared = 0;
         for (float coordinate : source) {
             squared += (double) coordinate * coordinate;
         }
         double scale = squared == 0 ? 1 : 1 / Math.sqrt(squared);
         for (int i = 0; i < source.length; i++) {
-            target[i] = (float) (source[i] * scale);
+            target[offset + i] = (float) (source[i] * scale);
         }
+    }
+
+    static float[][] normalizedCosineQueries(float[][] vectors) {
+        float[][] normalized = new float[vectors.length][];
+        for (int i = 0; i < vectors.length; i++) {
+            normalized[i] = new float[vectors[i].length];
+            normalizeCosine(vectors[i], normalized[i]);
+        }
+        return normalized;
     }
 
     @Override

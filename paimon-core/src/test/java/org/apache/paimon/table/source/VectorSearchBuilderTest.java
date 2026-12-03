@@ -58,7 +58,10 @@ import org.apache.paimon.predicate.Transform;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.reader.ScoreRecordIterator;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.table.CatalogEnvironment;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -146,6 +149,38 @@ public class VectorSearchBuilderTest extends TableTestBase {
         assertThatThrownBy(() -> builder.newBatchVectorRangeRead(atLeast(0.25)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("withLimit");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"scan.fallback-branch", "scan.primary-branch"})
+    public void testRangeRejectsBranchFallback(String option) throws Exception {
+        catalog.createTable(identifier(), schemaDefault(), false);
+        FileStoreTable table = getTableDefault();
+        writeVectors(table, new float[][] {{1, 0}});
+        table.createTag("fork_point");
+        table.createBranch("alternate", "fork_point");
+        FileStoreTable branchRead =
+                FileStoreTableFactory.create(
+                        table.fileIO(),
+                        table.location(),
+                        table.schema(),
+                        Options.fromMap(Collections.singletonMap(option, "alternate")),
+                        CatalogEnvironment.empty());
+        assertThat(branchRead).isInstanceOf(FallbackReadFileStoreTable.class);
+
+        VectorSearchBuilder builder =
+                branchRead
+                        .newVectorSearchBuilder()
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .withVector(new float[] {1, 0})
+                        .withOption(CoreOptions.VECTOR_INDEX_SEARCH_MODE.key(), "detail");
+        assertThatThrownBy(() -> builder.newVectorRangeRead(atMost(0.1)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("branch fallback");
+        assertThatThrownBy(() -> builder.newBatchVectorRangeRead(atMost(0.1)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("branch fallback");
+        assertThat(builder.withLimit(1).executeLocal().results().getLongCardinality()).isOne();
     }
 
     @Test
