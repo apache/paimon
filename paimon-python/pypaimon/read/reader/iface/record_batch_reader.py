@@ -16,6 +16,7 @@
 # under the License.
 
 from abc import abstractmethod
+from itertools import repeat
 from typing import Iterator, Optional, TypeVar
 
 import polars
@@ -115,19 +116,25 @@ class RecordBatchReader(RecordReader):
         return polars.from_arrow(_polars_arrow_table(arrow_batch))
 
     def tuple_iterator(self) -> Optional[Iterator[tuple]]:
-        df = self.read_next_df()
-        if df is None:
+        batch = self.read_arrow_batch()
+        if batch is None:
             return None
-        return self._iter_df_rows(df)
+        return self._iter_arrow_rows(batch)
 
     def read_batch(self) -> Optional[RecordIterator[InternalRow]]:
-        df = self.read_next_df()
-        if df is None:
+        batch = self.read_arrow_batch()
+        if batch is None:
             return None
         return InternalRowWrapperIterator(
-            self._iter_df_rows(df), df.width, self.file_io,
+            self._iter_arrow_rows(batch), batch.num_columns, self.file_io,
             self.blob_field_indices, self.vector_field_indices,
             self.descriptor_field_indices, self.blob_view_lookup)
+
+    def _iter_arrow_rows(self, batch: RecordBatch) -> Iterator[tuple]:
+        # Older Polars drops the row count when converting a zero-column table.
+        if batch.num_columns == 0:
+            return repeat((), batch.num_rows)
+        return self._iter_df_rows(polars.from_arrow(_polars_arrow_table(batch)))
 
     @staticmethod
     def _iter_df_rows(df) -> Iterator[tuple]:
