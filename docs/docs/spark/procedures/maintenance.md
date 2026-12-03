@@ -46,6 +46,29 @@ Compact files.
 - `buckets` (`STRING`, optional): fixed-bucket IDs, comma-separated IDs, or inclusive ranges, for example `'0-3,7'`. Omit to include all buckets. Valid only for fixed-bucket tables without sort compaction.
 - `options_map` (`MAP<STRING, STRING>`, optional): additional dynamic table options, including values containing commas. Options are applied in the order `options`, then `options_map`, so map entries override matching keys in `options`. Both apply only to this invocation and do not modify stored table properties. This argument is appended after `buckets` for positional calls.
 
+For ordinary bucket-unaware append tables without sorting or incremental clustering,
+`compaction.file-num-limit` caps the number of candidate files scanned per batch at 100,000 by
+default. Candidates can accumulate across scan batches, so a commit can compact more input files
+than this limit. `compaction.multi-batch.enabled` defaults to `false`, so a call scans one batch.
+Set it to `true` to continue scanning the starting snapshot through all batches. Each batch that
+produces compaction tasks is committed separately.
+
+Multi-batch compaction is supported only for tables with filesystem-managed snapshots. For a
+version-managed catalog, a multi-batch call logs a warning and falls back to single-batch
+compaction, which keeps the same behavior as before this option existed.
+
+Appends committed after the starting snapshot are left for a later call. If another operation
+replaces a candidate file, or changes its deletion vector after a task reads it, commit conflict
+detection rejects the stale result. Rerun the call to plan from the latest snapshot.
+
+Multi-batch compaction defers its automatic snapshot, partition, consumer, and tag time expiration
+until scanning and rewriting end. The call runs deferred expiration after at least one batch
+publishes a snapshot, even if a later batch or a post-commit callback fails. Snapshot expiration
+uses the latest snapshot and the table's retention settings. If a batch or final cleanup fails,
+the call reports the error and keeps previously committed batches. Automatic tag creation runs
+after each commit. Other writers or separate expiration jobs may still clean up input files or
+manifests and cause the call to fail.
+
 ```sql
 SET spark.sql.shuffle.partitions=10; --set the compact parallelism
 
@@ -64,6 +87,12 @@ CALL sys.compact(
 CALL sys.compact(table => 'T', partition_idle_time => '60s');
 
 CALL sys.compact(table => 'T', compact_strategy => 'minor');
+
+-- Process multiple batches for an ordinary bucket-unaware append table.
+CALL sys.compact(
+  table => 'T',
+  options => 'compaction.multi-batch.enabled=true,compaction.file-num-limit=10000'
+);
 
 -- Limit full compaction to these buckets of a fixed-bucket table with at least 8 buckets.
 CALL sys.compact(table => 'T', compact_strategy => 'full', buckets => '0-3,7');

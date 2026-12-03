@@ -98,6 +98,7 @@ public class TableCommitImpl implements InnerTableCommit {
     @Nullable private List<BinaryRow> overwriteStaticPartitions = null;
     private boolean batchCommitted = false;
     private boolean expireForEmptyCommit = true;
+    private boolean expireOnCommit = true;
 
     public TableCommitImpl(
             FileStoreCommit commit,
@@ -174,6 +175,15 @@ public class TableCommitImpl implements InnerTableCommit {
         return this;
     }
 
+    /**
+     * Controls automatic expiration after commits, without affecting explicit expiration or
+     * automatic tag creation.
+     */
+    public TableCommitImpl expireOnCommit(boolean expireOnCommit) {
+        this.expireOnCommit = expireOnCommit;
+        return this;
+    }
+
     @Override
     public TableCommitImpl appendCommitCheckConflict(boolean appendCommitCheckConflict) {
         commit.appendCommitCheckConflict(appendCommitCheckConflict);
@@ -216,8 +226,18 @@ public class TableCommitImpl implements InnerTableCommit {
 
     @Override
     public void commit(List<CommitMessage> commitMessages) {
+        commitBatch(COMMIT_IDENTIFIER, commitMessages);
+    }
+
+    /** Commits once with a custom identifier and runs maintenance synchronously. */
+    public void commitBatch(long identifier, List<CommitMessage> commitMessages) {
         checkCommitted();
-        commit(COMMIT_IDENTIFIER, commitMessages);
+        commit(identifier, commitMessages);
+    }
+
+    /** Returns the last snapshot published by this committer, or {@code -1} if none is known. */
+    public long lastCommittedSnapshotId() {
+        return commit.lastCommittedSnapshotId();
     }
 
     /** Publishes refreshed target data and its progress in the same snapshot. */
@@ -486,26 +506,33 @@ public class TableCommitImpl implements InnerTableCommit {
             if (tagAutoCreation != null) {
                 tagAutoCreation.run();
             }
+        }
 
+        if (doExpire && expireOnCommit) {
+            expire(identifier);
+        }
+    }
+
+    /** Runs configured tag, partition, consumer and snapshot expiration. */
+    public void expire(long identifier) {
+        if (tagAutoManager != null) {
             TagTimeExpire tagTimeExpire = tagAutoManager.getTagTimeExpire();
-            if (doExpire && tagTimeExpire != null) {
+            if (tagTimeExpire != null) {
                 tagTimeExpire.expire();
             }
         }
 
-        if (doExpire && partitionExpire != null) {
+        if (partitionExpire != null) {
             partitionExpire.expire(identifier);
         }
 
         // expire consumer first to avoid preventing snapshot expiration
-        if (doExpire && consumerExpireTime != null) {
+        if (consumerExpireTime != null) {
             consumerManager.expire(Instant.now().minus(consumerExpireTime).toEpochMilli());
         }
 
         // snapshot expiration usually take the most time, so put it at the end
-        if (doExpire && expireSnapshots != null) {
-            expireSnapshots.run();
-        }
+        expireSnapshots();
     }
 
     public void expireSnapshots() {

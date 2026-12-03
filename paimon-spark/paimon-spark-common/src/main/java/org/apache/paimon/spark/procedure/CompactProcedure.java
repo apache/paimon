@@ -110,7 +110,9 @@ import scala.collection.Seq;
 import static org.apache.paimon.CoreOptions.createCommitUser;
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.spark.utils.SparkProcedureUtils.readParallelism;
+import static org.apache.paimon.table.sink.BatchWriteBuilder.COMMIT_IDENTIFIER;
 import static org.apache.paimon.types.VectorType.isVectorStoreFile;
+import static org.apache.paimon.utils.ExceptionUtils.rethrow;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.spark.sql.types.DataTypes.StringType;
 
@@ -500,32 +502,39 @@ public class CompactProcedure extends BaseProcedure {
             @Nullable PartitionPredicate partitionPredicate,
             @Nullable Duration partitionIdleTime,
             JavaSparkContext javaSparkContext) {
+        CoreOptions options = table.coreOptions();
+        if (options.compactionMultiBatchEnabled()) {
+            if (table.catalogEnvironment().supportsVersionManagement()) {
+                // A version-managed catalog may publish a batch's snapshot file after later
+                // snapshots, so the deferred expiration cannot assume a contiguous snapshot
+                // range. Keep the single-batch behavior instead of failing the whole call.
+                LOG.warn(
+                        "Multi-batch compaction requires filesystem-managed snapshots. Falling "
+                                + "back to single-batch compaction for table {}.",
+                        table.fullName());
+            } else {
+                compactUnAwareBucketTableInBatches(
+                        table, partitionPredicate, partitionIdleTime, javaSparkContext);
+                return;
+            }
+        }
+
         List<AppendCompactTask> compactionTasks;
         try {
             compactionTasks = new AppendCompactCoordinator(table, false, partitionPredicate).run();
         } catch (EndOfScanException e) {
-            compactionTasks = new ArrayList<>();
+            compactionTasks = Collections.emptyList();
         }
         if (partitionIdleTime != null) {
             SnapshotReader snapshotReader = table.newSnapshotReader();
             if (partitionPredicate != null) {
                 snapshotReader.withPartitionFilter(partitionPredicate);
             }
-            Map<BinaryRow, Long> partitionInfo =
-                    snapshotReader.partitionEntries().stream()
-                            .collect(
-                                    Collectors.toMap(
-                                            PartitionEntry::partition,
-                                            PartitionEntry::lastFileCreationTime));
-            long historyMilli =
-                    LocalDateTime.now()
-                            .minus(partitionIdleTime)
-                            .atZone(ZoneId.systemDefault())
-                            .toInstant()
-                            .toEpochMilli();
+            Set<BinaryRow> partitionsToCompact =
+                    getPartitionsToCompact(snapshotReader, partitionIdleTime);
             compactionTasks =
                     compactionTasks.stream()
-                            .filter(task -> partitionInfo.get(task.partition()) <= historyMilli)
+                            .filter(task -> partitionsToCompact.contains(task.partition()))
                             .collect(Collectors.toList());
         }
         if (compactionTasks.isEmpty()) {
@@ -534,7 +543,80 @@ public class CompactProcedure extends BaseProcedure {
                     table.fullName());
             return;
         }
+        executeAppendCompactTasks(table, compactionTasks, javaSparkContext, null);
+    }
 
+    private void compactUnAwareBucketTableInBatches(
+            FileStoreTable table,
+            @Nullable PartitionPredicate partitionPredicate,
+            @Nullable Duration partitionIdleTime,
+            JavaSparkContext javaSparkContext) {
+        Snapshot snapshot = table.snapshotManager().latestSnapshot();
+        if (snapshot == null) {
+            return;
+        }
+
+        SnapshotReader snapshotReader = table.newSnapshotReader().withSnapshot(snapshot);
+        if (partitionPredicate != null) {
+            snapshotReader.withPartitionFilter(partitionPredicate);
+        }
+        Set<BinaryRow> partitionsToCompact =
+                getPartitionsToCompact(snapshotReader, partitionIdleTime);
+        AppendCompactCoordinator coordinator =
+                new AppendCompactCoordinator(table, snapshot, partitionPredicate);
+        AppendCompactCommitState commitState =
+                new AppendCompactCommitState(
+                        createCommitUser(table.coreOptions().toConfiguration()));
+        Throwable failure = null;
+        try {
+            do {
+                List<AppendCompactTask> compactionTasks;
+                try {
+                    compactionTasks = coordinator.run();
+                } catch (EndOfScanException e) {
+                    break;
+                }
+                if (partitionIdleTime != null) {
+                    compactionTasks =
+                            compactionTasks.stream()
+                                    .filter(task -> partitionsToCompact.contains(task.partition()))
+                                    .collect(Collectors.toList());
+                }
+                if (!compactionTasks.isEmpty()) {
+                    executeAppendCompactTasks(
+                            table, compactionTasks, javaSparkContext, commitState);
+                }
+            } while (coordinator.batchRemainFiles());
+
+            if (!commitState.snapshotPublished) {
+                LOG.info(
+                        "No append compaction snapshot was published for table {}, skip deferred expiration.",
+                        table.fullName());
+            }
+        } catch (RuntimeException | Error e) {
+            failure = e;
+            throw e;
+        } finally {
+            // Defer expiration until all scanning and rewriting in this invocation has ended.
+            if (commitState.snapshotPublished) {
+                try (TableCommitImpl commit = table.newCommit(commitState.commitUser)) {
+                    commit.expire(COMMIT_IDENTIFIER);
+                } catch (Throwable cleanupFailure) {
+                    if (failure == null) {
+                        rethrow(cleanupFailure);
+                    } else if (failure != cleanupFailure) {
+                        failure.addSuppressed(cleanupFailure);
+                    }
+                }
+            }
+        }
+    }
+
+    private void executeAppendCompactTasks(
+            FileStoreTable table,
+            List<AppendCompactTask> compactionTasks,
+            JavaSparkContext javaSparkContext,
+            @Nullable AppendCompactCommitState commitState) {
         AppendCompactTaskSerializer serializer = new AppendCompactTaskSerializer();
         List<byte[]> serializedTasks = new ArrayList<>();
         try {
@@ -551,7 +633,13 @@ public class CompactProcedure extends BaseProcedure {
                 serializedTasks.size(),
                 table.fullName(),
                 readParallelism);
-        String commitUser = createCommitUser(table.coreOptions().toConfiguration());
+        String commitUser =
+                commitState == null
+                        ? createCommitUser(table.coreOptions().toConfiguration())
+                        : commitState.commitUser;
+        // Allocate once per batch; retries inside the committer must reuse this identifier.
+        long commitIdentifier =
+                commitState == null ? COMMIT_IDENTIFIER : commitState.nextCommitIdentifier++;
         JavaRDD<byte[]> commitMessageJavaRDD =
                 javaSparkContext
                         .parallelize(serializedTasks, readParallelism)
@@ -588,15 +676,37 @@ public class CompactProcedure extends BaseProcedure {
                                             }
                                         });
 
-        try (TableCommitImpl commit = table.newCommit(commitUser)) {
+        try (TableCommitImpl commit =
+                table.newCommit(commitUser).expireOnCommit(commitState == null)) {
             CommitMessageSerializer messageSerializerser = new CommitMessageSerializer();
             List<byte[]> serializedMessages = new ArrayList<>(commitMessageJavaRDD.collect());
             List<CommitMessage> messages =
                     deserializeCommitMessagesAndReleaseSerializedBytes(
                             messageSerializerser, serializedMessages);
-            commit.commit(messages);
+            if (commitState == null) {
+                commit.commit(messages);
+            } else {
+                try {
+                    commit.commitBatch(commitIdentifier, messages);
+                } finally {
+                    // The committer records publication before running post-commit callbacks.
+                    commitState.snapshotPublished |=
+                            commit.lastCommittedSnapshotId() >= Snapshot.FIRST_SNAPSHOT_ID;
+                }
+            }
         } catch (Exception e) {
             throw new RuntimeException(e);
+        }
+    }
+
+    private static class AppendCompactCommitState {
+
+        private final String commitUser;
+        private long nextCommitIdentifier;
+        private boolean snapshotPublished;
+
+        private AppendCompactCommitState(String commitUser) {
+            this.commitUser = commitUser;
         }
     }
 
