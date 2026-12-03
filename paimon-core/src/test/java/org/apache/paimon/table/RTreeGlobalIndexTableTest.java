@@ -32,6 +32,7 @@ import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexWriter;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.generic.GenericGlobalIndexScanner;
+import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexWriter;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.IndexFileMeta;
@@ -58,6 +59,7 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CloseableIterator;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.Test;
@@ -70,6 +72,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
+import static org.apache.paimon.globalindex.rtree.RTreeTestUtils.writeSorted;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** End-to-end tests of R-tree row IDs, coverage and Data Evolution column reconstruction. */
@@ -392,6 +395,9 @@ class RTreeGlobalIndexTableTest extends DataEvolutionTestBase {
                         table.coreOptions().toConfiguration());
         List<Split> splits = read.newScan().plan().splits();
         try {
+            List<Pair<byte[], Long>> geometries =
+                    RTreeGlobalIndexerFactory.IDENTIFIER.equals(type) ? new ArrayList<>() : null;
+            GlobalIndexSingleColumnWriter writer = (GlobalIndexSingleColumnWriter) indexWriter;
             try (RecordReader<InternalRow> reader = read.newRead().createReader(splits);
                     CloseableIterator<InternalRow> rows = reader.toCloseableIterator()) {
                 InternalRow.FieldGetter getter =
@@ -401,10 +407,17 @@ class RTreeGlobalIndexTableTest extends DataEvolutionTestBase {
                     InternalRow row = rows.next();
                     long id = row.getLong(idIndex);
                     if (id >= range.from && id <= range.to) {
-                        ((GlobalIndexSingleColumnWriter) indexWriter)
-                                .write(getter.getFieldOrNull(row), id - range.from);
+                        Object value = getter.getFieldOrNull(row);
+                        if (geometries == null) {
+                            writer.write(value, id - range.from);
+                        } else {
+                            geometries.add(Pair.of((byte[]) value, id - range.from));
+                        }
                     }
                 }
+            }
+            if (geometries != null) {
+                writeSorted(writer, geometries);
             }
             List<ResultEntry> results = indexWriter.finish();
             List<IndexFileMeta> metas =

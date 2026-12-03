@@ -44,6 +44,7 @@ import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 
 import org.apache.paimon.shade.guava30.com.google.common.io.Resources;
@@ -77,6 +78,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.paimon.geo.WkbTestUtils.line;
 import static org.apache.paimon.geo.WkbTestUtils.point;
+import static org.apache.paimon.globalindex.rtree.RTreeIndexKeyExtractor.key;
+import static org.apache.paimon.globalindex.rtree.RTreeTestUtils.writeSorted;
 import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -198,9 +201,9 @@ class RTreeGlobalIndexTest {
         long largeId = 1L << 33;
         List<GlobalIndexIOMeta> files;
         try (RTreeIndexWriter writer = indexer.createWriter(output)) {
-            writer.write(point(0, 0), largeId);
+            writer.write(key(BoundingBox.of(0, 0, 0, 0)), largeId);
             writer.write(null, 8);
-            writer.write(point(1, 1), 3);
+            writer.write(key(BoundingBox.of(1, 1, 1, 1)), 3);
             files = metas(writer.finish());
         }
         try (GlobalIndexReader reader = reader(indexer, files, largeId + 1)) {
@@ -608,15 +611,17 @@ class RTreeGlobalIndexTest {
                                                 new Options()))
                 .hasMessageContaining("one GEOMETRY column");
         assertThat(CoreOptions.isVectorIndexType("rtree")).isFalse();
-        try (RTreeIndexWriter writer = ((RTreeGlobalIndexer) resolved).createWriter(output)) {
-            assertThatThrownBy(() -> writer.write(point(1, 2), -1))
+        RTreeGlobalIndexer indexer = (RTreeGlobalIndexer) resolved;
+        assertThatThrownBy(() -> indexer.keyExtractor().extract(new byte[] {1}, ignored -> {}))
+                .hasMessageContaining("Truncated");
+        Object envelope = key(BoundingBox.of(1, 2, 1, 2));
+        try (RTreeIndexWriter writer = indexer.createWriter(output)) {
+            assertThatThrownBy(() -> writer.write(envelope, -1))
                     .hasMessageContaining("non-negative");
-            assertThatThrownBy(() -> writer.write(new byte[] {1}, 0))
-                    .hasMessageContaining("Truncated");
-            writer.write(point(1, 2), 0);
+            writer.write(envelope, 0);
             List<GlobalIndexIOMeta> files = metas(writer.finish());
             assertThat(RTreeIndexFile.Metadata.read(files.get(0), 1).pageSize).isEqualTo(2);
-            assertThatThrownBy(() -> writer.write(point(1, 2), 1)).hasMessageContaining("finished");
+            assertThatThrownBy(() -> writer.write(envelope, 1)).hasMessageContaining("finished");
             assertThatThrownBy(writer::finish).hasMessageContaining("finished");
         }
         for (org.apache.paimon.types.DataType type :
@@ -666,7 +671,7 @@ class RTreeGlobalIndexTest {
                     }
                 };
         try (RTreeIndexWriter writer = indexer.createWriter(failing)) {
-            writer.write(point(1, 2), 0);
+            writer.write(key(BoundingBox.of(1, 2, 1, 2)), 0);
             assertThatThrownBy(writer::finish).hasRootCauseMessage("injected write failure");
         }
     }
@@ -675,9 +680,9 @@ class RTreeGlobalIndexTest {
     void testUnorderedSourceIds() throws Exception {
         RTreeGlobalIndexer indexer = indexer(2, 0);
         for (long last : new long[] {3, 5}) {
-            try (RTreeIndexWriter writer = new RTreeIndexWriter(output, 2, false)) {
+            try (RTreeIndexWriter writer = indexer.createWriter(output)) {
                 writer.write(null, 5);
-                writer.write(point(0, 0), last);
+                writer.write(key(BoundingBox.of(0, 0, 0, 0)), last);
                 if (last == 5) {
                     assertThatThrownBy(writer::finish).hasMessageContaining("Duplicate");
                 } else {
@@ -718,11 +723,11 @@ class RTreeGlobalIndexTest {
         int nullRows = 10_000_000;
         RTreeGlobalIndexer indexer = indexer(4096, 0);
         List<GlobalIndexIOMeta> files;
-        try (RTreeIndexWriter writer = indexer.createSortedWriter(output)) {
+        try (RTreeIndexWriter writer = indexer.createWriter(output)) {
             for (int rowId = 0; rowId < nullRows; rowId++) {
                 writer.write(null, rowId);
             }
-            writer.write(RTreeIndexKeyExtractor.key(BoundingBox.of(1, 1, 1, 1)), nullRows);
+            writer.write(key(BoundingBox.of(1, 1, 1, 1)), nullRows);
             files = metas(writer.finish());
         }
         assertThat(files).extracting(GlobalIndexIOMeta::rowCount).containsExactly(nullRows + 1L);
@@ -758,22 +763,25 @@ class RTreeGlobalIndexTest {
         List<Long> nonNulls = new ArrayList<>();
         byte[] golden = fixture("mixed-v1");
         GlobalIndexIOMeta written;
-        try (RTreeIndexWriter writer = new RTreeIndexWriter(output, 3, false)) {
+        try (RTreeIndexWriter writer = indexer.createWriter(output)) {
+            List<Pair<byte[], Long>> geometries = new ArrayList<>();
             for (int i = 0; i < 64; i++) {
                 long id = (1L << 33) + i * 13;
+                byte[] geometry = null;
                 if (i % 7 == 0) {
-                    writer.write(null, id);
                     nulls.add(id);
                 } else {
                     nonNulls.add(id);
                     if (i % 11 == 0) {
-                        writer.write(point(Double.NaN, Double.NaN), id);
+                        geometry = point(Double.NaN, Double.NaN);
                     } else {
-                        writer.write(point(i % 9 - 4, i * i % 13 - 6), id);
+                        geometry = point(i % 9 - 4, i * i % 13 - 6);
                         spatial.add(id);
                     }
                 }
+                geometries.add(Pair.of(geometry, id));
             }
+            writeSorted(writer, geometries);
             written = metas(writer.finish()).get(0);
             assertThat(written.metadata())
                     .isEqualTo(
@@ -794,7 +802,7 @@ class RTreeGlobalIndexTest {
     }
 
     @Test
-    void testPresortedWriterStreamsDefaultSizeLeafPages() throws Exception {
+    void testWriterStreamsDefaultSizeLeafPages() throws Exception {
         RTreeGlobalIndexer indexer = new RTreeGlobalIndexer(field, new Options());
         java.nio.file.Path path = directory.resolve("streamed.index");
         GlobalIndexFileWriter streamed =
@@ -811,9 +819,9 @@ class RTreeGlobalIndexTest {
                     }
                 };
         int pageCapacity = 1638;
-        Object point = RTreeIndexKeyExtractor.key(BoundingBox.of(1, 1, 1, 1));
+        Object point = key(BoundingBox.of(1, 1, 1, 1));
         List<GlobalIndexIOMeta> files;
-        try (RTreeIndexWriter writer = indexer.createSortedWriter(streamed)) {
+        try (RTreeIndexWriter writer = indexer.createWriter(streamed)) {
             for (int i = 0; i < pageCapacity; i++) {
                 writer.write(point, i);
             }
@@ -843,11 +851,11 @@ class RTreeGlobalIndexTest {
         RTreeGlobalIndexer indexer = indexer(256, 0);
         List<GlobalIndexIOMeta> files;
         try (RTreeIndexWriter writer = indexer.createWriter(output)) {
-            writer.write(point(1, 1), 0);
+            writer.write(key(BoundingBox.of(1, 1, 1, 1)), 0);
             for (int row = 1; row < rowCount - 1; row++) {
                 writer.write(null, row);
             }
-            writer.write(point(2, 2), rowCount - 1);
+            writer.write(key(BoundingBox.of(2, 2, 2, 2)), rowCount - 1);
             files = metas(writer.finish());
         }
         assertThat(files).hasSize(1);
@@ -1005,9 +1013,11 @@ class RTreeGlobalIndexTest {
         for (int from = 0; from < values.size(); ) {
             int to = from + Math.min(rowsPerFile, values.size() - from);
             try (RTreeIndexWriter writer = indexer.createWriter(output)) {
+                List<Pair<byte[], Long>> rows = new ArrayList<>(to - from);
                 for (int i = from; i < to; i++) {
-                    writer.write(values.get(i), i);
+                    rows.add(Pair.of(values.get(i), (long) i));
                 }
+                writeSorted(writer, rows);
                 entries.addAll(writer.finish());
             }
             from = to;

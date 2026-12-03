@@ -98,17 +98,12 @@ public class RTreeGlobalIndexer implements SortedGlobalIndexer {
 
     @Override
     public RTreeIndexWriter createWriter(GlobalIndexFileWriter fileWriter) {
-        return new RTreeIndexWriter(fileWriter, pageSize, false);
+        return new RTreeIndexWriter(fileWriter, pageSize);
     }
 
     @Override
     public GlobalIndexKeyExtractor keyExtractor() {
         return new RTreeIndexKeyExtractor();
-    }
-
-    @Override
-    public RTreeIndexWriter createSortedWriter(GlobalIndexFileWriter fileWriter) {
-        return new RTreeIndexWriter(fileWriter, pageSize, true);
     }
 
     @Override

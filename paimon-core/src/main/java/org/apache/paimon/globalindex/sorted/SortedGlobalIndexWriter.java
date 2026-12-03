@@ -49,6 +49,7 @@ import java.util.Iterator;
 import java.util.List;
 
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.createGlobalIndexFileReadWrite;
+import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.createIndexWriter;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.toIndexFileMetas;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -151,9 +152,8 @@ public class SortedGlobalIndexWriter implements Serializable {
         if (fileReadWrite == null) {
             fileReadWrite = createGlobalIndexFileReadWrite(table);
         }
-        SortedGlobalIndexer indexer =
-                (SortedGlobalIndexer) GlobalIndexer.create(indexType, indexFields, indexOptions);
-        GlobalIndexWriter indexWriter = indexer.createSortedWriter(fileReadWrite);
+        GlobalIndexWriter indexWriter =
+                createIndexWriter(fileReadWrite, indexType, indexFields, indexOptions);
         if (!(indexWriter instanceof GlobalIndexSingleColumnWriter)) {
             throw new RuntimeException(
                     "Unexpected implementation, the index writer of "

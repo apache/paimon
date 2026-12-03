@@ -35,7 +35,6 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
 import java.util.zip.CRC32;
 
@@ -88,11 +87,11 @@ import static org.apache.paimon.utils.Preconditions.checkState;
  *                P0      P1    P3      P4        entry = (geometry bbox, relative row ID)
  * </pre>
  *
- * <p><b>Write.</b> Engines supply entries in Hilbert order. Direct WKB input is sorted per file.
- * Once P0 and P1 have been written, their bounding boxes and page IDs fill P2, so P2 is appended
- * before P3. Only one unfinished page per level is needed during packing. {@link #finish()} flushes
- * partial pages, then writes the two row-ID bitmaps and the footer. A NULL geometry contributes
- * only to the NULL bitmap, and an empty geometry contributes only to the non-NULL bitmap.
+ * <p><b>Write.</b> The caller supplies envelopes in Hilbert order. Once P0 and P1 have been
+ * written, their bounding boxes and page IDs fill P2, so P2 is appended before P3. Only one
+ * unfinished page per level is needed during packing. {@link #finish()} flushes partial pages, then
+ * writes the two row-ID bitmaps and the footer. A NULL geometry contributes only to the NULL
+ * bitmap, and an empty geometry contributes only to the non-NULL bitmap.
  *
  * <p><b>Read.</b> The manifest holds a copy of the footer so the reader can prune files by bounding
  * box. On opening a file it checks the footer at EOF. The last page of a non-empty tree is its
@@ -104,7 +103,6 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
 
     private final GlobalIndexFileWriter files;
     private final int pageSize;
-    @Nullable private final List<UnsortedLeaf> unsorted;
     private final List<List<Entry>> pending = new ArrayList<>();
     private final RoaringNavigableMap64 nulls = new RoaringNavigableMap64();
     private final RoaringNavigableMap64 nonNulls = new RoaringNavigableMap64();
@@ -120,10 +118,9 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
     private boolean duplicateIds;
     private boolean finished;
 
-    RTreeIndexWriter(GlobalIndexFileWriter files, int pageSize, boolean presorted) {
+    RTreeIndexWriter(GlobalIndexFileWriter files, int pageSize) {
         this.files = files;
         this.pageSize = pageSize;
-        this.unsorted = presorted ? null : new ArrayList<>();
     }
 
     @Override
@@ -136,11 +133,7 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
                 rowCount < Integer.MAX_VALUE,
                 "R-tree source row count exceeds the footer's 32-bit range.");
         BoundingBox envelope =
-                key == null
-                        ? null
-                        : unsorted == null
-                                ? RTreeIndexKeyExtractor.bounds((InternalRow) key)
-                                : BoundingBox.fromWkb((byte[]) key);
+                key == null ? null : RTreeIndexKeyExtractor.bounds((InternalRow) key);
         duplicateIds |= nulls.contains(relativeRowId) || nonNulls.contains(relativeRowId);
         rowCount++;
         firstRow = Math.min(firstRow, relativeRowId);
@@ -156,13 +149,8 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
 
         items++;
         bounds = bounds.union(envelope);
-        Entry leaf = new Entry(envelope, relativeRowId);
-        if (unsorted != null) {
-            unsorted.add(new UnsortedLeaf(leaf));
-            return;
-        }
         try {
-            addEntry(0, leaf);
+            addEntry(0, new Entry(envelope, relativeRowId));
         } catch (IOException e) {
             try {
                 close();
@@ -182,28 +170,6 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
         }
         try (RTreeIndexWriter writer = this) {
             checkArgument(!duplicateIds, "Duplicate R-tree source row ID.");
-            if (unsorted != null) {
-                for (UnsortedLeaf entry : unsorted) {
-                    BoundingBox box = entry.leaf.box;
-                    entry.key =
-                            RTreeIndexKeyExtractor.hilbertKey(
-                                    box.minX(),
-                                    box.minY(),
-                                    box.maxX(),
-                                    box.maxY(),
-                                    bounds.minX(),
-                                    bounds.minY(),
-                                    bounds.maxX(),
-                                    bounds.maxY());
-                }
-                unsorted.sort(
-                        Comparator.comparingInt((UnsortedLeaf entry) -> entry.key)
-                                .thenComparingLong(entry -> entry.leaf.id));
-                for (UnsortedLeaf entry : unsorted) {
-                    addEntry(0, entry.leaf);
-                }
-                unsorted.clear();
-            }
             finishPages();
             int nullBytes = writeBitmap(nulls);
             int nonNullBytes = writeBitmap(nonNulls);
@@ -294,24 +260,12 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
     public void close() throws IOException {
         finished = true;
         pending.clear();
-        if (unsorted != null) {
-            unsorted.clear();
-        }
         nulls.clear();
         nonNulls.clear();
         PositionOutputStream stream = output;
         output = null;
         if (stream != null) {
             stream.close();
-        }
-    }
-
-    private static final class UnsortedLeaf {
-        private final Entry leaf;
-        private int key;
-
-        private UnsortedLeaf(Entry leaf) {
-            this.leaf = leaf;
         }
     }
 }

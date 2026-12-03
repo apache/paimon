@@ -57,17 +57,19 @@ opening them. Geometry data can be queried through Paimon's Java API or the
 [Spatial predicates in Spark SQL](#spark-sql) described below.
 
 
-Use implementation identifier `rtree` with the existing global-index build
-machinery. The Java SPI writer sorts envelopes in memory and writes a single index
-file. Flink and Spark use their external sort and rotate files through the shared
-sorted index writer.
+The Java SPI writer packs one index file from envelopes supplied in Hilbert order.
+Use `RTreeIndexKeyExtractor.hilbertKey` with the combined bounds of the build range
+to compute the sort keys before writing. A nonempty geometry uses a row of
+`(hilbertKey, minX, minY, maxX, maxY)`. Pass a null key for a null geometry
+and use a null Hilbert key inside the row for an empty geometry.
 
 ```java
 GlobalIndexer indexer = GlobalIndexer.create(
         "rtree", Collections.singletonList(geometryField), options);
 GlobalIndexSingleColumnWriter writer =
         (GlobalIndexSingleColumnWriter) indexer.createWriter(fileWriter);
-writer.write(wkbGeometry, relativeRowId);
+// Submit one entry for each source row, in Hilbert order.
+writer.write(GenericRow.of(hilbertKey, minX, minY, maxX, maxY), relativeRowId);
 List<ResultEntry> files = writer.finish();
 ```
 
