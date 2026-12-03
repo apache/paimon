@@ -23,7 +23,10 @@ import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataInputDeserializer;
+import org.apache.paimon.io.DataOutputSerializer;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.table.source.DataSplit;
@@ -99,6 +102,16 @@ public class GeospatialTypeTableTest extends TableTestBase {
         assertThat(stats.minValues().isNullAt(2)).isTrue();
         assertThat(stats.maxValues().isNullAt(2)).isTrue();
         assertThat(stats.nullCounts().getLong(2)).isEqualTo(1L);
+        int geomFieldId = table.rowType().getField("geom").id();
+        assertThat(stats.geometryBounds())
+                .containsOnlyKeys(geomFieldId)
+                .containsEntry(geomFieldId, BoundingBox.of(1, 2, 3, 4));
+
+        DataOutputSerializer out = new DataOutputSerializer(256);
+        split.serialize(out);
+        DataSplit restored =
+                DataSplit.deserialize(new DataInputDeserializer(out.getCopyOfBuffer()));
+        assertThat(restored.dataFiles().get(0).valueStats()).isEqualTo(stats);
     }
 
     @Override

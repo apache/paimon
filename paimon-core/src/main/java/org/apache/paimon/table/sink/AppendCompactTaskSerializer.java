@@ -39,9 +39,12 @@ import static org.apache.paimon.utils.SerializationUtils.serializeBinaryRow;
 /** Serializer for {@link AppendCompactTask}. */
 public class AppendCompactTaskSerializer implements VersionedSerializer<AppendCompactTask> {
 
-    private static final int CURRENT_VERSION = 3;
+    private static final int LEGACY_STATS_VERSION = 3;
+    private static final int CURRENT_VERSION = 4;
 
     private final DataFileMetaSerializer dataFileSerializer;
+    private final DataFileMetaSerializer legacyDataFileSerializer =
+            DataFileMetaSerializer.legacyStatsSerializer();
 
     public AppendCompactTaskSerializer() {
         this.dataFileSerializer = new DataFileMetaSerializer();
@@ -77,7 +80,7 @@ public class AppendCompactTaskSerializer implements VersionedSerializer<AppendCo
     public AppendCompactTask deserialize(int version, byte[] serialized) throws IOException {
         checkVersion(version);
         DataInputDeserializer view = new DataInputDeserializer(serialized);
-        return deserialize(view);
+        return deserialize(version, view);
     }
 
     public List<AppendCompactTask> deserializeList(int version, DataInputView view)
@@ -86,13 +89,13 @@ public class AppendCompactTaskSerializer implements VersionedSerializer<AppendCo
         int length = readCount(view, getClass().getSimpleName());
         List<AppendCompactTask> list = new ArrayList<>(presizedCapacity(length));
         for (int i = 0; i < length; i++) {
-            list.add(deserialize(view));
+            list.add(deserialize(version, view));
         }
         return list;
     }
 
     private void checkVersion(int version) {
-        if (version != CURRENT_VERSION) {
+        if (version != CURRENT_VERSION && version != LEGACY_STATS_VERSION) {
             throw new UnsupportedOperationException(
                     "Expecting CompactionTask version to be "
                             + CURRENT_VERSION
@@ -103,8 +106,9 @@ public class AppendCompactTaskSerializer implements VersionedSerializer<AppendCo
         }
     }
 
-    private AppendCompactTask deserialize(DataInputView view) throws IOException {
-        return new AppendCompactTask(
-                deserializeBinaryRow(view), dataFileSerializer.deserializeList(view));
+    private AppendCompactTask deserialize(int version, DataInputView view) throws IOException {
+        DataFileMetaSerializer serializer =
+                version == LEGACY_STATS_VERSION ? legacyDataFileSerializer : dataFileSerializer;
+        return new AppendCompactTask(deserializeBinaryRow(view), serializer.deserializeList(view));
     }
 }

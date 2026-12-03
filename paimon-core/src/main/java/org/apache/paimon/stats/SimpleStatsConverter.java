@@ -22,11 +22,14 @@ import org.apache.paimon.data.BinaryArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.format.SimpleColStats;
+import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Pair;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -85,7 +88,8 @@ public class SimpleStatsConverter {
                 new SimpleStats(
                         serializer.toBinaryRow(GenericRow.of(minValues.toArray())).copy(),
                         serializer.toBinaryRow(GenericRow.of(maxValues.toArray())).copy(),
-                        BinaryArray.fromLongArray(nullCounts.toArray(new Long[0])));
+                        BinaryArray.fromLongArray(nullCounts.toArray(new Long[0])),
+                        geometryBounds(stats));
         return Pair.of(fields.size() == rowType.getFieldCount() ? null : fields, simpleStats);
     }
 
@@ -102,6 +106,21 @@ public class SimpleStatsConverter {
         return new SimpleStats(
                 serializer.toBinaryRow(minValues).copy(),
                 serializer.toBinaryRow(maxValues).copy(),
-                BinaryArray.fromLongArray(nullCounts));
+                BinaryArray.fromLongArray(nullCounts),
+                geometryBounds(stats));
+    }
+
+    private Map<Integer, BoundingBox> geometryBounds(SimpleColStats[] stats) {
+        Map<Integer, BoundingBox> bounds = null;
+        for (int i = 0; i < stats.length; i++) {
+            BoundingBox bbox = stats[i].geometryBounds();
+            if (bbox != null) {
+                if (bounds == null) {
+                    bounds = new LinkedHashMap<>();
+                }
+                bounds.put(rowType.getFields().get(i).id(), bbox);
+            }
+        }
+        return bounds == null ? Collections.emptyMap() : bounds;
     }
 }

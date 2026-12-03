@@ -19,6 +19,7 @@
 package org.apache.paimon.table.sink;
 
 import org.apache.paimon.io.CompactIncrement;
+import org.apache.paimon.io.DataFileMetaSerializer;
 import org.apache.paimon.io.DataIncrement;
 
 import org.junit.jupiter.api.Test;
@@ -88,7 +89,9 @@ public class CommitMessageSerializerTest {
         assertThat(checkedRoundTrip).isEqualTo(checked);
         assertThat(checkedRoundTrip.checkFromSnapshot()).isEqualTo(42L);
 
-        byte[] serializedWithoutSnapshot = serializer.serialize(committable);
+        CommitMessageSerializer legacy =
+                new CommitMessageSerializer(DataFileMetaSerializer.legacyStatsSerializer());
+        byte[] serializedWithoutSnapshot = legacy.serialize(committable);
         CommitMessageImpl oldVersion =
                 (CommitMessageImpl)
                         serializer.deserialize(
@@ -98,6 +101,7 @@ public class CommitMessageSerializerTest {
                                         serializedWithoutSnapshot.length - 1));
         assertThat(oldVersion.checkFromSnapshot()).isNull();
         assertThat(oldVersion.newFilesIncrement()).isEqualTo(committable.newFilesIncrement());
+        assertThat(serializer.deserialize(14, legacy.serialize(checked))).isEqualTo(checked);
     }
 
     @Test

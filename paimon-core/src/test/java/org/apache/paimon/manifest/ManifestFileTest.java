@@ -573,7 +573,7 @@ public class ManifestFileTest {
                         generated.totalBuckets(),
                         sourceFile);
         RowType legacyFileType =
-                DataFileMeta.SCHEMA.project(
+                DataFileMetaWriteColsLegacySerializer.SCHEMA.project(
                         new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17});
         List<DataField> legacyManifestFields =
                 ManifestEntry.MANIFEST_ROW_TYPE.getFields().stream()
@@ -606,6 +606,7 @@ public class ManifestFileTest {
         assertThat(actual.fileName()).isEqualTo(source.fileName());
         assertThat(actual.file().firstRowId()).isNull();
         assertThat(actual.file().writeCols()).isNull();
+        assertThat(actual.file().valueStats().geometryBounds()).isEmpty();
 
         ProjectedManifestEntry.Projection projection = ProjectedManifestEntry.ROW_RANGE_PROJECTION;
         ProjectedManifestEntry binaryEntry = projection.createEntry();

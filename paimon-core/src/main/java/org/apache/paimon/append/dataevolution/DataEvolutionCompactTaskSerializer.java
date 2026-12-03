@@ -43,9 +43,12 @@ import static org.apache.paimon.utils.SerializationUtils.serializeBinaryRow;
 public class DataEvolutionCompactTaskSerializer
         implements VersionedSerializer<DataEvolutionCompactTask> {
 
-    private static final int CURRENT_VERSION = 5;
+    private static final int LEGACY_STATS_VERSION = 5;
+    private static final int CURRENT_VERSION = 6;
 
     private final DataFileMetaSerializer dataFileSerializer;
+    private final DataFileMetaSerializer legacyDataFileSerializer =
+            DataFileMetaSerializer.legacyStatsSerializer();
 
     public DataEvolutionCompactTaskSerializer() {
         this.dataFileSerializer = new DataFileMetaSerializer();
@@ -109,7 +112,7 @@ public class DataEvolutionCompactTaskSerializer
     }
 
     private void checkVersion(int version) {
-        if (version != CURRENT_VERSION) {
+        if (version != CURRENT_VERSION && version != LEGACY_STATS_VERSION) {
             throw new UnsupportedOperationException(
                     "Expecting DataEvolutionCompactTask version to be "
                             + CURRENT_VERSION
@@ -123,7 +126,9 @@ public class DataEvolutionCompactTaskSerializer
     private DataEvolutionCompactTask deserialize(int version, DataInputView view)
             throws IOException {
         BinaryRow partition = deserializeBinaryRow(view);
-        List<DataFileMeta> files = dataFileSerializer.deserializeList(view);
+        DataFileMetaSerializer serializer =
+                version == LEGACY_STATS_VERSION ? legacyDataFileSerializer : dataFileSerializer;
+        List<DataFileMeta> files = serializer.deserializeList(view);
         DataEvolutionCompactTask.TaskType type =
                 DataEvolutionCompactTask.TaskType.fromCode(view.readInt());
         switch (type) {

@@ -92,7 +92,7 @@ public interface DataFileMeta {
                             new DataField(3, MIN_KEY, newBytesType(false)),
                             new DataField(4, MAX_KEY, newBytesType(false)),
                             new DataField(5, KEY_STATS, SimpleStats.SCHEMA),
-                            new DataField(6, VALUE_STATS, SimpleStats.SCHEMA),
+                            new DataField(6, VALUE_STATS, SimpleStats.VALUE_STATS_SCHEMA),
                             new DataField(7, MIN_SEQUENCE_NUMBER, new BigIntType(false)),
                             new DataField(8, MAX_SEQUENCE_NUMBER, new BigIntType(false)),
                             new DataField(9, SCHEMA_ID, new BigIntType(false)),
