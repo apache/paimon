@@ -16,6 +16,7 @@
 # under the License.
 
 from abc import abstractmethod
+from itertools import repeat
 from typing import Iterator, Optional, Tuple, TypeVar
 
 import polars
@@ -135,6 +136,9 @@ class RecordBatchReader(RecordReader):
 
     @classmethod
     def _batch_rows(cls, batch: RecordBatch) -> Tuple[Iterator[tuple], int]:
+        # Older Polars drops the row count when converting a zero-column table.
+        if batch.num_columns == 0:
+            return repeat((), batch.num_rows), 0
         table = _polars_arrow_table(batch)
         # Older Polars cannot materialize nested ROW, DECIMAL or binary arrays.
         # Polars 0.18 has iter_rows, but still loses null ROW values.
