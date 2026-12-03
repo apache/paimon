@@ -27,12 +27,15 @@ import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.VectorIndexUtils;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
+import org.apache.paimon.index.vector.VectorDistanceBand;
 import org.apache.paimon.index.vector.VectorIndexInput;
 import org.apache.paimon.index.vector.VectorIndexMetadata;
 import org.apache.paimon.index.vector.VectorIndexReader;
+import org.apache.paimon.index.vector.VectorRangeSearchParams;
 import org.apache.paimon.index.vector.VectorSearchBatchResult;
 import org.apache.paimon.index.vector.VectorSearchParams;
 import org.apache.paimon.index.vector.VectorSearchResult;
+import org.apache.paimon.predicate.BatchVectorRangeSearch;
 import org.apache.paimon.predicate.BatchVectorSearch;
 import org.apache.paimon.predicate.VectorSearch;
 import org.apache.paimon.types.ArrayType;
@@ -48,6 +51,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -124,6 +128,100 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
         this.expectedIndexType = expectedIndexType;
         this.multiVector = VectorIndexUtils.isMultiVector(fieldType);
         this.totalRowCount = totalRowCount;
+    }
+
+    @Override
+    public boolean visitBatchVectorRangeSearch(
+            BatchVectorRangeSearch search, BatchVectorRangeSearch.Consumer consumer)
+            throws IOException {
+        return visitBatchVectorRangeSearch(
+                search, new RangeQueries(search.vectors()), null, consumer);
+    }
+
+    boolean visitBatchVectorRangeSearch(
+            BatchVectorRangeSearch search,
+            RangeQueries queries,
+            @Nullable byte[] filterBytes,
+            BatchVectorRangeSearch.Consumer consumer)
+            throws IOException {
+        if (multiVector) {
+            return false;
+        }
+        RoaringNavigableMap64 filter = search.includeRowIds();
+        if (ioMeta.rowCount() == 0 || (filter != null && filter.isEmpty())) {
+            return true;
+        }
+        ensureLoaded();
+        if (!vectorReader.supportsRangeSearch()) {
+            return false;
+        }
+        float[] packed = queries.pack(this);
+        String metric = nativeMeta.metric();
+        double maxDistance = search.maxDistance();
+        if (maxDistance < -Float.MAX_VALUE || ("l2".equals(metric) && maxDistance < 0)) {
+            return true;
+        }
+        // The native band has an exclusive upper cut. Round up to the first excluded float.
+        Float upper = null;
+        if (maxDistance < Float.MAX_VALUE) {
+            float cut = (float) maxDistance;
+            upper = cut > maxDistance ? cut : Math.nextUp(cut);
+        }
+        VectorDistanceBand band = VectorDistanceBand.fromRaw(metric, null, upper);
+        Integer nprobe = intParameter(search.options(), NPROBE_PARAMETER);
+        Integer lSearch = intParameter(search.options(), L_SEARCH_PARAMETER);
+        VectorRangeSearchParams params;
+        if ("diskann".equals(nativeMeta.indexType())) {
+            checkArgument(nprobe == null, "ivf.nprobe cannot be used for DiskANN range search.");
+            params =
+                    lSearch == null
+                            ? VectorRangeSearchParams.diskAnn(band, 1).withExhaustive(true)
+                            : VectorRangeSearchParams.diskAnn(band, lSearch);
+        } else {
+            checkArgument(lSearch == null, "diskann.l_search cannot be used for IVF range search.");
+            params =
+                    VectorRangeSearchParams.ivf(band, nprobe == null ? nativeMeta.nlist() : nprobe);
+        }
+        try {
+            vectorReader.rangeSearchBatchConsume(
+                    packed,
+                    queries.vectors.length,
+                    params,
+                    BatchVectorRangeSearch.CHUNK_SIZE,
+                    filterBytes != null ? filterBytes : filter == null ? null : filter.serialize(),
+                    (query, labels, distances) -> {
+                        int size = 0;
+                        for (int i = 0; i < labels.length; i++) {
+                            long id = labels[i];
+                            checkArgument(id >= 0, "Negative vector range result row ID: %s.", id);
+                            float rawDistance = distances[i];
+                            float distance =
+                                    "l2".equals(metric) ? Math.max(0F, rawDistance) : rawDistance;
+                            if (Float.isFinite(rawDistance) && distance <= maxDistance) {
+                                float score = convertDistanceToScore(rawDistance, metric);
+                                labels[size] = id;
+                                distances[size++] = score;
+                            }
+                        }
+                        if (size > 0) {
+                            try {
+                                consumer.accept(
+                                        query,
+                                        size == labels.length
+                                                ? labels
+                                                : Arrays.copyOf(labels, size),
+                                        size == distances.length
+                                                ? distances
+                                                : Arrays.copyOf(distances, size));
+                            } catch (IOException e) {
+                                throw new UncheckedIOException(e);
+                            }
+                        }
+                    });
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        }
+        return true;
     }
 
     @Override
@@ -402,6 +500,41 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
             results.add(Optional.empty());
         }
         return results;
+    }
+
+    /** Batch input shared by all shards that use the same queries. */
+    static final class RangeQueries {
+        private final float[][] vectors;
+        private float[] packed;
+        private int dimension;
+
+        RangeQueries(float[][] vectors) {
+            this.vectors = vectors;
+        }
+
+        float[][] vectors() {
+            return vectors;
+        }
+
+        private synchronized float[] pack(NativeVectorGlobalIndexReader reader) {
+            int shardDimension = reader.nativeMeta.dimension();
+            if (packed == null) {
+                float[] buffer = new float[Math.multiplyExact(vectors.length, shardDimension)];
+                for (int i = 0; i < vectors.length; i++) {
+                    reader.validateSearchVector(vectors[i]);
+                    System.arraycopy(vectors[i], 0, buffer, i * shardDimension, shardDimension);
+                }
+                dimension = shardDimension;
+                packed = buffer;
+            } else {
+                checkArgument(
+                        dimension == shardDimension,
+                        "Query dimension %s differs from shard dimension %s.",
+                        dimension,
+                        shardDimension);
+            }
+            return packed;
+        }
     }
 
     /** The serialized filter and effective top-K for one search, shared by its shard reads. */

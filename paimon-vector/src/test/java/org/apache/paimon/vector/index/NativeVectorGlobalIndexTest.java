@@ -27,6 +27,7 @@ import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
+import org.apache.paimon.globalindex.OffsetGlobalIndexReader;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
@@ -36,6 +37,7 @@ import org.apache.paimon.index.vector.VectorIndexReader;
 import org.apache.paimon.index.vector.VectorSearchParams;
 import org.apache.paimon.index.vector.VectorSearchResult;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.BatchVectorRangeSearch;
 import org.apache.paimon.predicate.BatchVectorSearch;
 import org.apache.paimon.predicate.VectorSearch;
 import org.apache.paimon.types.ArrayType;
@@ -99,6 +101,68 @@ public class NativeVectorGlobalIndexTest {
             return true;
         } catch (Throwable t) {
             return false;
+        }
+    }
+
+    @Test
+    public void testDistanceRangeUsesInclusiveBoundaryOffsetsAndAllowList() throws IOException {
+        Assumptions.assumeTrue(isNativeAvailable());
+        Options options = new Options();
+        options.setInteger("ivf-flat.dimension", 2);
+        options.setInteger("ivf-flat.nlist", 1);
+        options.setString("ivf-flat.metric", "l2");
+        Map<String, String> nativeOptions =
+                NativeVectorGlobalIndexerFactory.nativeOptions(
+                        vectorType, options, "ivf-flat", fieldName);
+        List<ResultEntry> files;
+        try (NativeVectorGlobalIndexWriter writer =
+                new NativeVectorGlobalIndexWriter(
+                        createFileWriter(indexPath), vectorType, nativeOptions, "ivf-flat")) {
+            writeVectors(writer, new float[][] {{0, 0}, {0.5f, 0}, {1, 0}, {0, 0}});
+            files = writer.finish();
+        }
+        try (GlobalIndexReader reader =
+                new OffsetGlobalIndexReader(
+                        new NativeVectorGlobalIndexReader(
+                                createFileReader(), toIOMetas(files), vectorType, executor),
+                        10,
+                        13)) {
+            RoaringNavigableMap64 allow = new RoaringNavigableMap64();
+            allow.add(9);
+            allow.add(10);
+            allow.add(11);
+            allow.add(12);
+            allow.add(14);
+            float[][] queries = {{0, 0}};
+            Map<Long, Float> hits = new HashMap<>();
+            BatchVectorRangeSearch.Consumer collect =
+                    (query, labels, scores) -> {
+                        assertThat(query).isZero();
+                        for (int i = 0; i < labels.length; i++) {
+                            assertThat(hits.put(labels[i], scores[i])).isNull();
+                        }
+                    };
+            assertThat(
+                            reader.visitBatchVectorRangeSearch(
+                                    new BatchVectorRangeSearch(
+                                            queries, 0.25, Collections.emptyMap(), allow),
+                                    collect))
+                    .isTrue();
+            assertThat(hits)
+                    .containsOnlyKeys(10L, 11L)
+                    .containsEntry(10L, 1F)
+                    .containsEntry(11L, 0.8F);
+            hits.clear();
+            assertThat(
+                            reader.visitBatchVectorRangeSearch(
+                                    new BatchVectorRangeSearch(
+                                            queries,
+                                            Math.nextDown(0.25),
+                                            Collections.emptyMap(),
+                                            allow),
+                                    collect))
+                    .isTrue();
+            assertThat(hits).containsOnlyKeys(10L);
         }
     }
 
@@ -875,10 +939,24 @@ public class NativeVectorGlobalIndexTest {
         List<ResultEntry> results = writer.finish();
         assertThat(results)
                 .singleElement()
-                .satisfies(entry -> assertThat(entry.meta()).containsExactly('{', '}'));
+                .satisfies(
+                        entry ->
+                                assertThat(VectorIndexMeta.read(entry.meta()).metric())
+                                        .isEqualTo("l2"));
         List<GlobalIndexIOMeta> metas = toIOMetas(results);
 
         GlobalIndexFileReader fileReader = createFileReader();
+        NativeVectorGlobalIndexer changedMetric =
+                new NativeVectorGlobalIndexer(
+                        vectorType,
+                        Collections.singletonMap("metric", "cosine"),
+                        IVF_PQ_IDENTIFIER);
+        assertThat(changedMetric.forRead(fileReader, metas).metric()).isEqualTo("l2");
+        GlobalIndexIOMeta meta = metas.get(0);
+        GlobalIndexIOMeta legacy =
+                new GlobalIndexIOMeta(meta.filePath(), meta.fileSize(), new byte[] {'{', '}'});
+        assertThat(changedMetric.forRead(fileReader, Collections.singletonList(legacy)).metric())
+                .isEqualTo("l2");
         try (NativeVectorGlobalIndexReader reader =
                 (NativeVectorGlobalIndexReader)
                         indexer.createReader(fileReader, metas, vectors.length, null, executor)) {

@@ -100,6 +100,10 @@ public class DataEvolutionVectorScan implements VectorScan {
 
     @Override
     public Plan scan() {
+        return scanWithIndexFiles();
+    }
+
+    ScanPlan scanWithIndexFiles() {
         checkArgument(
                 table.coreOptions().startupMode() != CoreOptions.StartupMode.LATEST_DELTA,
                 "Data Evolution vector search does not support scan.mode 'latest-delta'.");
@@ -169,7 +173,7 @@ public class DataEvolutionVectorScan implements VectorScan {
             if (!hasExtraFields(meta) || CentroidIndexMeta.hasBitmapFields(meta)) {
                 vectorCoverage.add(meta.rowRange());
             }
-            // An all-null range still supplies coverage, but has no vectors to search or score.
+            // An all-null range contributes coverage and metric metadata without a search split.
             if (files.size() == 1 && CentroidIndexMeta.isEmptyRouter(files.get(0))) {
                 continue;
             }
@@ -247,18 +251,37 @@ public class DataEvolutionVectorScan implements VectorScan {
                                     : scoringIndexType));
         }
 
-        @Nullable Snapshot planSnapshot = snapshot;
-        return new Plan() {
-            @Override
-            public List<VectorSearchSplit> splits() {
-                return splits;
-            }
+        return new ScanPlan(splits, snapshot, new ArrayList<>(rangeGroups.values()));
+    }
 
-            @Override
-            public Snapshot snapshot() {
-                return planSnapshot;
-            }
-        };
+    static final class ScanPlan implements Plan {
+        private final List<VectorSearchSplit> splits;
+        @Nullable private final Snapshot snapshot;
+        private final List<List<IndexFileMeta>> vectorIndexFileGroups;
+
+        private ScanPlan(
+                List<VectorSearchSplit> splits,
+                @Nullable Snapshot snapshot,
+                List<List<IndexFileMeta>> vectorIndexFileGroups) {
+            this.splits = splits;
+            this.snapshot = snapshot;
+            this.vectorIndexFileGroups = vectorIndexFileGroups;
+        }
+
+        @Override
+        public List<VectorSearchSplit> splits() {
+            return splits;
+        }
+
+        @Override
+        @Nullable
+        public Snapshot snapshot() {
+            return snapshot;
+        }
+
+        List<List<IndexFileMeta>> vectorIndexFileGroups() {
+            return vectorIndexFileGroups;
+        }
     }
 
     private List<Range> scalarUnindexedRanges(

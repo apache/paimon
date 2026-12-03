@@ -59,6 +59,12 @@ public class BatchReadTagCreator {
             return null;
         }
 
+        return createReadTag(snapshot);
+    }
+
+    @Nullable
+    public String createReadTag(Snapshot snapshot) {
+        long snapshotId = snapshot.id();
         String tagName = generateTagName(snapshotId);
         try {
             tagManager.createTag(snapshot, tagName, timeRetained, Collections.emptyList(), true);

@@ -39,6 +39,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.apache.paimon.partition.PartitionPredicate.splitPartitionPredicatesAndDataPredicates;
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
 /** Implementation for {@link VectorSearchBuilder}. */
@@ -165,6 +166,40 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
                 && vectorColumn != null
                 && VectorIndexOptions.columns(table.coreOptions().toConfiguration())
                         .contains(vectorColumn.name());
+    }
+
+    @Override
+    public VectorRangeRead newVectorRangeRead(double maxDistance) {
+        checkNotNull(vector, "Vector must be set via withVector()");
+        VectorRangeRead read = createVectorRangeRead(vector, maxDistance);
+        read.validateQuery(vector);
+        return read;
+    }
+
+    @Override
+    public VectorRangeRead newBatchVectorRangeRead(double maxDistance) {
+        return createVectorRangeRead(null, maxDistance);
+    }
+
+    private VectorRangeRead createVectorRangeRead(@Nullable float[] query, double maxDistance) {
+        validateSearch();
+        checkArgument(Double.isFinite(maxDistance), "Maximum vector distance must be finite.");
+        checkNotNull(vectorColumn, "Vector column must be set via withVectorColumn()");
+        checkArgument(
+                multiVector == null && !VectorIndexUtils.isMultiVector(vectorColumn.type()),
+                "Vector range search requires a single-vector column and query.");
+        checkArgument(
+                table.coreOptions().dataEvolutionEnabled(),
+                "Vector range search requires a Data Evolution table.");
+        return new VectorRangeRead(
+                table,
+                vectorColumn,
+                query,
+                maxDistance,
+                options,
+                partitionFilter,
+                filter,
+                pinnedSnapshot);
     }
 
     public VectorSearchBuilderImpl withSnapshot(Snapshot snapshot) {

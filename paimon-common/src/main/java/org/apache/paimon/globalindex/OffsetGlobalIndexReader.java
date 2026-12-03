@@ -18,6 +18,7 @@
 
 package org.apache.paimon.globalindex;
 
+import org.apache.paimon.predicate.BatchVectorRangeSearch;
 import org.apache.paimon.predicate.BatchVectorSearch;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.FullTextSearch;
@@ -208,6 +209,24 @@ public class OffsetGlobalIndexReader implements ContainsRefiningGlobalIndexReade
             VectorSearch vectorSearch) {
         return wrapped.visitVectorSearch(vectorSearch.offsetRange(this.offset, this.to))
                 .thenApply(opt -> opt.map(r -> r.offset(offset)));
+    }
+
+    @Override
+    public boolean visitBatchVectorRangeSearch(
+            BatchVectorRangeSearch search, BatchVectorRangeSearch.Consumer consumer)
+            throws IOException {
+        return wrapped.visitBatchVectorRangeSearch(
+                search.offsetRange(offset, to),
+                (query, ids, scores) -> {
+                    for (int i = 0; i < ids.length; i++) {
+                        ids[i] = Math.addExact(ids[i], offset);
+                        if (ids[i] < offset || ids[i] > to) {
+                            throw new IOException(
+                                    "Vector range result row ID is outside the split.");
+                        }
+                    }
+                    consumer.accept(query, ids, scores);
+                });
     }
 
     @Override

@@ -67,6 +67,25 @@ public interface VectorSearchBuilder extends Serializable {
     /** Create vector read to read index files. */
     VectorRead newVectorRead();
 
+    /**
+     * Creates an uncapped Data Evolution read for rows with distance at most {@code maxDistance}.
+     * Supported distances are squared L2, one minus cosine similarity, and negative inner product,
+     * according to the index metric. Quantized indexes use estimated distances. Search options can
+     * restrict how much of an index is probed.
+     */
+    default VectorRangeRead newVectorRangeRead(double maxDistance) {
+        throw new UnsupportedOperationException("This table does not support vector range search.");
+    }
+
+    /**
+     * Plans range searches for batches supplied by a query engine on its workers. Uses the same
+     * distance threshold as {@link #newVectorRangeRead(double)}.
+     */
+    default VectorRangeRead newBatchVectorRangeRead(double maxDistance) {
+        throw new UnsupportedOperationException(
+                "This table does not support batch vector range search.");
+    }
+
     /** Execute vector index search in local. */
     default GlobalIndexResult executeLocal() {
         return newVectorRead().read(newVectorScan().scan());
