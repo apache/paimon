@@ -149,7 +149,7 @@ if hasattr(os, 'register_at_fork'):
                         after_in_child=_after_fork_in_child)
 
 
-def open_vortex_file(file_io: FileIO, file_path: str) -> Any:
+def _open_vortex_file(file_io: FileIO, file_path: str) -> Any:
     """Open a Vortex data file of a Paimon table for reading.
 
     A local file is memory-mapped: the page cache serves its segments, with no read threads and
@@ -172,6 +172,12 @@ def open_vortex_file(file_io: FileIO, file_path: str) -> Any:
     if footer is None:
         _cache_footer(file_path_for_vortex, vortex_file.footer)
     return vortex_file
+
+
+def open_vortex_file(file_io: FileIO, file_path: str) -> Any:
+    """Open a Vortex file through the FileIO's operation-level fallback policy."""
+    return file_io.execute_with_fallback(
+        file_path, "read", lambda delegate: _open_vortex_file(delegate, file_path))
 
 
 def write_vortex_file(file_io: FileIO, path: str, data: Any, compact: bool = False,

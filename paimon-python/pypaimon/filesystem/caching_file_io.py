@@ -520,6 +520,9 @@ class CachingFileIO(FileIO):
     def for_path(self, path: str, operation: str):
         return self._delegate.for_path(path, operation)
 
+    def execute_with_fallback(self, path: str, operation: str, action):
+        return self._delegate.execute_with_fallback(path, operation, action)
+
     def _is_cacheable(self, path: str):
         file_type = FileType.classify(path)
         return (self._cache is not None

@@ -548,6 +548,9 @@ class CachePolicyFileIO(FileIO):
     def for_path(self, path: str, operation: str):
         return self._file_io_for(path, operation).for_path(path, operation)
 
+    def execute_with_fallback(self, path: str, operation: str, action):
+        return self._execute(path, operation, action)
+
     def try_to_write_atomic(self, path: str, content: str) -> bool:
         return self._origin_file_io_for(
             path, "atomic-write").try_to_write_atomic(path, content)

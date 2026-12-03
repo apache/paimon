@@ -333,6 +333,70 @@ class CachePolicyFileIOTest(unittest.TestCase):
         self.assertFalse(any(call[0] == "write" for call in origin.calls))
         file_io.close()
 
+    def test_vortex_open_failure_retries_origin_and_disables_cache(self):
+        from collections import OrderedDict
+
+        from pypaimon.filesystem import vortex_utils
+
+        path = TABLE_ROOT + "/bucket-0/data-a.vortex"
+        factory = _RecordingFactory()
+        io = CachePolicyFileIO.create(TABLE_ROOT, _options(), factory)
+        opened = []
+
+        def open_vortex(key, store=None, **kwargs):
+            opened.append(store)
+            if "cache-endpoint" in store:
+                raise ConnectionResetError("cache connection reset")
+            return types.SimpleNamespace(footer="origin-footer")
+
+        fake_vortex = types.ModuleType("vortex")
+        fake_vortex.open = open_vortex
+        fake_vortex.store = types.SimpleNamespace(
+            from_url=lambda root, **kwargs: kwargs["endpoint"])
+        with patch.dict("sys.modules", {"vortex": fake_vortex}), \
+                patch.object(vortex_utils, "_store_cache", {}), \
+                patch.object(vortex_utils, "_footer_cache", OrderedDict()), \
+                self.assertLogs("pypaimon.filesystem.cache_policy_file_io", level="WARNING"):
+            first = vortex_utils.open_vortex_file(io, path)
+            second = vortex_utils.open_vortex_file(io, path)
+
+        self.assertEqual("origin-footer", first.footer)
+        self.assertEqual("origin-footer", second.footer)
+        self.assertEqual(
+            ["https://test-bucket.cache-endpoint",
+             "https://test-bucket.origin-endpoint",
+             "https://test-bucket.origin-endpoint"],
+            opened)
+        self.assertTrue(io._cache_unavailable)
+        io.close()
+
+    def test_vortex_logical_open_failure_does_not_disable_cache(self):
+        from collections import OrderedDict
+
+        from pypaimon.filesystem import vortex_utils
+
+        path = TABLE_ROOT + "/bucket-0/data-missing.vortex"
+        factory = _RecordingFactory()
+        io = CachePolicyFileIO.create(TABLE_ROOT, _options(), factory)
+
+        def open_vortex(key, store=None, **kwargs):
+            raise FileNotFoundError("missing Vortex file")
+
+        fake_vortex = types.ModuleType("vortex")
+        fake_vortex.open = open_vortex
+        fake_vortex.store = types.SimpleNamespace(
+            from_url=lambda root, **kwargs: kwargs["endpoint"])
+        with patch.dict("sys.modules", {"vortex": fake_vortex}), \
+                patch.object(vortex_utils, "_store_cache", {}), \
+                patch.object(vortex_utils, "_footer_cache", OrderedDict()):
+            with self.assertRaises(FileNotFoundError):
+                vortex_utils.open_vortex_file(io, path)
+
+        self.assertFalse(io._cache_unavailable)
+        self.assertEqual("cache-endpoint", factory.calls[1][2].properties.get(
+            OssOptions.OSS_ENDPOINT))
+        io.close()
+
     def test_vortex_writer_selects_write_options(self):
         from unittest.mock import MagicMock
         from pypaimon.execution.python.write.format_file_writer import write_vortex_file

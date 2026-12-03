@@ -604,6 +604,10 @@ class FileIO(ABC):
         """Select the concrete backend for native format readers and writers."""
         return self
 
+    def execute_with_fallback(self, path: str, operation: str, action):
+        """Run a native format operation on the backend selected for a path."""
+        return action(self.for_path(path, operation))
+
     def parse_location(self, location: str):
         import os
         from urllib.parse import urlparse
