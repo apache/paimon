@@ -18,6 +18,7 @@
 
 package org.apache.paimon.spark
 
+import org.apache.paimon.CoreOptions.MATERIALIZED_TABLE_MAINTENANCE_COLUMNS
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.SOURCE_ROW_ID
 
@@ -38,9 +39,12 @@ final case class SparkMaterializedViewTable(table: FileStoreTable) extends Table
 
   override def name: String = table.fullName()
 
-  override lazy val schema: StructType =
-    StructType(
-      SparkTypeUtils.fromPaimonRowType(table.rowType()).fields.filterNot(_.name == SOURCE_ROW_ID))
+  override lazy val schema: StructType = {
+    val hidden = SparkMaterializedViewTable.maintenanceColumns(table) + SOURCE_ROW_ID
+    StructType(SparkTypeUtils.fromPaimonRowType(table.rowType()).fields.filterNot {
+      field => hidden.contains(field.name)
+    })
+  }
 
   override def partitioning: Array[Transform] =
     table.partitionKeys().asScala.map(PaimonUtils.identityTransform).toArray
@@ -82,6 +86,11 @@ final case class SparkMaterializedViewTable(table: FileStoreTable) extends Table
 }
 
 object SparkMaterializedViewTable {
+  private[spark] def maintenanceColumns(table: FileStoreTable): Set[String] =
+    Option(table.options().get(MATERIALIZED_TABLE_MAINTENANCE_COLUMNS.key()))
+      .filter(_.nonEmpty)
+      .fold(Set.empty[String])(_.split(",").toSet)
+
   private val PrunablePredicates =
     Set("=", "<=>", "<>", ">", ">=", "<", "<=", "IN", "IS_NULL", "IS_NOT_NULL", "AND", "OR", "NOT")
 }

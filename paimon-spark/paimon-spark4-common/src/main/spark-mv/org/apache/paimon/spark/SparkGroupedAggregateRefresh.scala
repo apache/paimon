@@ -18,7 +18,7 @@
 
 package org.apache.paimon.spark
 
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, AttributeSet, Cast, Coalesce, Divide, EqualNullSafe, EqualTo, EvalMode, Expression, GreaterThan, Greatest, If, IsNotNull, Least, Literal, Multiply, NamedExpression, Not, Or}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, AttributeSet, Cast, Coalesce, Divide, EqualNullSafe, EqualTo, EvalMode, Expression, GreaterThan, Greatest, If, IsNotNull, Least, Literal, Multiply, NamedExpression, Not, NumericEvalContext, Or}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Count, Max, Min, Sum}
 import org.apache.spark.sql.catalyst.plans.LeftOuter
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LogicalPlan, Project, Union}
@@ -48,6 +48,52 @@ private[spark] object SparkGroupedAggregateRefresh {
         })
       case _ => false
     }
+
+  def withAverageState(aggregate: Aggregate, creating: Boolean): Aggregate = {
+    val outputs = values(aggregate)
+    val keys = groupingPositions(aggregate, outputs)
+    val averages = outputs.collect {
+      case call @ AggregateExpression(average: Average, _, false, _, _) => call -> average.child
+    }
+    if (
+      averages.isEmpty || keys.contains(-1) || keys.distinct.size != keys.size ||
+      keys.size + averages.size != outputs.size
+    ) return aggregate
+
+    if (creating) {
+      val exactInputs = averages.forall {
+        case (call, value) =>
+          maxMagnitude(value).isDefined &&
+          SparkMaterializedQueryRefresh.canProbeExpressions(value +: call.filter.toSeq)
+      }
+      if (!exactInputs || !SparkMaterializedQueryRefresh.canProbeKeys(aggregate.child)) {
+        return aggregate
+      }
+    }
+
+    val sumsAndCounts = averages.flatMap {
+      case (call, value) =>
+        // A source column can widen without changing AVG's output type. Keep the backing
+        // schema and let the refresh replay the original AVG if its exact delta is unsupported.
+        val sum = if (maxMagnitude(value).isDefined) {
+          call.copy(
+            aggregateFunction = Sum(value, NumericEvalContext(EvalMode.TRY)),
+            resultId = NamedExpression.newExprId)
+        } else Literal.create(null, LongType)
+        val count =
+          call.copy(aggregateFunction = Count(Seq(value)), resultId = NamedExpression.newExprId)
+        Seq(sum, count)
+    }
+    val state =
+      if (keys.isEmpty) sumsAndCounts
+      else Count(Seq(Literal(1))).toAggregateExpression() +: sumsAndCounts
+    val names = Iterator
+      .from(0)
+      .map(index => s"_paimon_mv_state_$index")
+      .filterNot(name => aggregate.output.exists(_.name.equalsIgnoreCase(name)))
+    val hidden = state.map(expression => Alias(expression, names.next())())
+    aggregate.copy(aggregateExpressions = aggregate.aggregateExpressions ++ hidden)
+  }
 
   def bind(aggregate: Aggregate): Option[Plan] = {
     val outputs = values(aggregate)
