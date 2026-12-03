@@ -31,19 +31,56 @@ import scala.util.Try
 private[spark] object SparkMaterializedTopKRefresh {
 
   def bind(query: LogicalPlan): Option[Prefix] =
-    rowNumber(query).orElse {
-      orderedLimit(query).filter(limit => supportedOrder(limit.sort.order)).flatMap {
-        limit =>
-          Try(limit.global.limitExpr.eval()).toOption.collect {
-            case size: Int if size > 0 =>
-              val keys = limit.sort.order.map(sort => outputIndex(query.output, sort.child))
-              new Prefix(query, limit.sort, limit.sort.order, size, keys, -1)
-          }
-      }
+    rowNumber(query).orElse(orderedPrefix(query))
+
+  private def orderedPrefix(query: LogicalPlan): Option[Prefix] =
+    orderedLimit(query).filter(limit => supportedOrder(limit.sort.order)).flatMap {
+      limit =>
+        Try(limit.global.limitExpr.eval()).toOption.collect {
+          case size: Int if size > 0 =>
+            val keys = limit.sort.order.map(sort => outputIndex(query.output, sort.child))
+            new Prefix(query, limit.sort, limit.sort.order, size, keys, -1)
+        }
     }
 
   def orderedLimitOperators(query: LogicalPlan): Seq[LogicalPlan] =
     orderedLimit(query).map(limit => Seq(limit.global, limit.local, limit.sort)).getOrElse(Nil)
+
+  def partitionedRowNumberWindow(query: LogicalPlan): Option[Window] = query match {
+    case PhysicalOperation(_, filters, window: Window)
+        if window.partitionSpec.nonEmpty && supportedOrder(window.orderSpec) &&
+          window.partitionSpec.forall {
+            case key: AttributeReference => SparkMaterializedQueryRefresh.canPushKeyFilter(key)
+            case _ => false
+          } =>
+      rowNumberAlias(window)
+        .filter(
+          alias => filters.exists(filter => rankLimit(filter).exists(_._1.exprId == alias.exprId)))
+        .map(_ => window)
+    case _ => None
+  }
+
+  def firstRowWindow(query: LogicalPlan): Option[Window] = query match {
+    case PhysicalOperation(_, filters, window: Window)
+        if window.partitionSpec.nonEmpty && window.orderSpec.nonEmpty &&
+          window.orderSpec.forall(_.child.isInstanceOf[AttributeReference]) =>
+      rowNumberAlias(window)
+        .filter {
+          alias =>
+            val rank = alias.toAttribute
+            filters.exists {
+              case EqualTo(left, right) =>
+                (left.semanticEquals(rank) && right == Literal(1)) ||
+                (right.semanticEquals(rank) && left == Literal(1))
+              case filter =>
+                rankLimit(filter).exists {
+                  case (key, limit) => key.exprId == rank.exprId && limit == 1
+                }
+            }
+        }
+        .map(_ => window)
+    case _ => None
+  }
 
   private case class OrderedLimit(global: GlobalLimit, local: LocalLimit, sort: Sort)
 
@@ -66,39 +103,42 @@ private[spark] object SparkMaterializedTopKRefresh {
     }
   }
 
-  private def rowNumber(query: LogicalPlan): Option[Prefix] = query match {
-    case PhysicalOperation(projects, filters, window: Window)
-        if window.partitionSpec.isEmpty && supportedOrder(window.orderSpec) =>
-      rankLimit(filters).flatMap {
-        case (rank, limit) =>
-          window.windowExpressions match {
-            case Seq(expression @ Alias(WindowExpression(_: RowNumber, _), _))
-                if expression.exprId == rank.exprId =>
-              val keys =
-                window.orderSpec.map(sort => outputIndex(projects, sort.child))
-              Some(
-                new Prefix(
-                  query,
-                  window,
-                  window.orderSpec,
-                  limit,
-                  keys,
-                  outputIndex(projects, rank)))
-            case _ => None
-          }
-      }
+  private def rowNumber(query: LogicalPlan): Option[Prefix] =
+    rowNumberLimit(query).collect {
+      case RowNumberLimit(window, projects, rank, limit) if window.partitionSpec.isEmpty =>
+        val keys = window.orderSpec.map(sort => outputIndex(projects, sort.child))
+        new Prefix(query, window, window.orderSpec, limit, keys, outputIndex(projects, rank))
+    }
+
+  private case class RowNumberLimit(
+      window: Window,
+      projects: Seq[NamedExpression],
+      rank: AttributeReference,
+      limit: Int)
+
+  private def rowNumberLimit(query: LogicalPlan): Option[RowNumberLimit] = query match {
+    case PhysicalOperation(projects, Seq(filter), window: Window)
+        if supportedOrder(window.orderSpec) =>
+      for {
+        alias <- rowNumberAlias(window)
+        (rank, limit) <- rankLimit(filter)
+        if rank.exprId == alias.exprId
+      } yield RowNumberLimit(window, projects, rank, limit)
     case _ => None
   }
 
-  private def rankLimit(filters: Seq[Expression]): Option[(AttributeReference, Int)] =
-    filters match {
-      case Seq(LessThanOrEqual(rank: AttributeReference, Literal(limit: Int, IntegerType)))
-          if limit > 0 =>
-        Some(rank -> limit)
-      case Seq(LessThan(rank: AttributeReference, Literal(limit: Int, IntegerType))) if limit > 1 =>
-        Some(rank -> (limit - 1))
-      case _ => None
-    }
+  private def rowNumberAlias(window: Window): Option[Alias] = window.windowExpressions match {
+    case Seq(alias @ Alias(WindowExpression(_: RowNumber, _), _)) => Some(alias)
+    case _ => None
+  }
+
+  private def rankLimit(filter: Expression): Option[(AttributeReference, Int)] = filter match {
+    case LessThanOrEqual(rank: AttributeReference, Literal(limit: Int, IntegerType)) if limit > 0 =>
+      Some(rank -> limit)
+    case LessThan(rank: AttributeReference, Literal(limit: Int, IntegerType)) if limit > 1 =>
+      Some(rank -> (limit - 1))
+    case _ => None
+  }
 
   private def supportedOrder(order: Seq[SortOrder]): Boolean = order.nonEmpty && order.forall {
     sort =>

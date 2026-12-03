@@ -33,13 +33,10 @@ import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SnapshotManager;
 
-import org.apache.paimon.shade.guava30.com.google.common.hash.Hashing;
-
 import javax.annotation.Nullable;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -52,6 +49,7 @@ import java.util.stream.Collectors;
 
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.atSnapshot;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.checkCurrentSchema;
+import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.newSourceScan;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.validateBlobFields;
 
 /** The pinned source head, read schema, and previous position of a materialized refresh. */
@@ -63,17 +61,13 @@ final class MaterializedSource {
     final FileStoreTable table;
     final FileStoreTable input;
     final RowType inputType;
-    final String identity;
     final boolean unchanged;
     final boolean previouslyEmpty;
     @Nullable final Snapshot head;
     @Nullable final Snapshot start;
 
     MaterializedSource(
-            FileStoreTable table,
-            List<String> columns,
-            String identity,
-            @Nullable RefreshState previous) {
+            FileStoreTable table, List<String> columns, @Nullable RefreshState previous) {
         checkCurrentSchema(table, "source");
         this.table = table;
         SnapshotManager snapshots = table.snapshotManager();
@@ -81,27 +75,10 @@ final class MaterializedSource {
         this.input = head == null ? table : atSnapshot(table, head);
         validateBlobFields(input, columns, "source");
         this.inputType = input.rowType().project(columns);
-        this.identity = identity;
-        Long previousId = previous == null ? null : previous.sourceSnapshots().get(identity);
-        // The current read schema can be newer than the latest data snapshot.
-        boolean sameSchema = head == null || head.schemaId() == input.schema().id();
-        this.previouslyEmpty = sameSchema && Objects.equals(previousId, 0L);
-        this.unchanged = sameSchema && Objects.equals(headId(), previousId);
-        if (unchanged) {
-            this.start = head;
-        } else {
-            this.start = sameSchema ? startSnapshot(snapshots, previousId) : null;
-        }
-    }
-
-    static String sourceIdentity(FileStoreTable table) {
-        return table.uuid() + "@" + table.snapshotManager().branch();
-    }
-
-    static String qualifyIdentity(String identity, FileStoreTable table) {
-        return identity
-                + ":"
-                + Hashing.sha256().hashString(table.location().toString(), StandardCharsets.UTF_8);
+        Long previousId = previous == null ? null : previous.sourceSnapshots().get(table.name());
+        this.previouslyEmpty = Objects.equals(previousId, 0L);
+        this.unchanged = Objects.equals(headId(), previousId);
+        this.start = unchanged ? head : startSnapshot(snapshots, previousId);
     }
 
     long headId() {
@@ -156,10 +133,7 @@ final class MaterializedSource {
             }
             // Apply the one-sided WHERE to split planning. Only the key is needed in the reader.
             TableScan scan =
-                    table.newScan()
-                            .withReadType(keyType)
-                            .withRowRangeIndex(changedRows)
-                            .withFilter(scanPredicate);
+                    newSourceScan(table, keyType, scanPredicate).withRowRangeIndex(changedRows);
             try (RecordReaderIterator<InternalRow> rows =
                     new RecordReaderIterator<>(
                             table.newRead().withReadType(keyType).createReader(scan.plan()))) {
@@ -226,9 +200,8 @@ final class MaterializedSource {
     private static boolean hasChangedSplits(
             @Nullable FileStoreTable input, Predicate predicate, RowRangeIndex changedRows) {
         return input != null
-                && !input.newScan()
+                && !newSourceScan(input, null, predicate)
                         .withRowRangeIndex(changedRows)
-                        .withFilter(predicate)
                         .plan()
                         .splits()
                         .isEmpty();
@@ -237,7 +210,7 @@ final class MaterializedSource {
     static RefreshState progress(MaterializedSource... sources) {
         Map<String, Long> heads = new LinkedHashMap<>();
         for (MaterializedSource source : sources) {
-            heads.put(source.identity, source.headId());
+            heads.put(source.table.name(), source.headId());
         }
         return new RefreshState(heads);
     }

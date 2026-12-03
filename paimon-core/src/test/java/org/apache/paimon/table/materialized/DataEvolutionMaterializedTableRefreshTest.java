@@ -311,7 +311,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
     }
 
     @Test
-    void testRebuildsAfterSchemaOnlyChange() throws Exception {
+    void testSkipsSchemaOnlyChangeUntilSourceSnapshotAdvances() throws Exception {
         source =
                 createTable(
                         "rename_source",
@@ -334,6 +334,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
                                 .refresh())
                 .isEqualTo(head.id());
         assertThat(readIntValues(target)).containsExactly(10);
+        Snapshot initial = latest(target);
 
         Identifier identifier = new Identifier("db", "rename_source");
         catalog.alterTable(identifier, SchemaChange.renameColumn("a", "old_a"), false);
@@ -341,12 +342,17 @@ public class DataEvolutionMaterializedTableRefreshTest {
         source = (FileStoreTable) catalog.getTable(identifier);
         assertThat(latest(source)).isEqualTo(head);
 
-        assertThat(
-                        new DataEvolutionMaterializedTableRefresh(source, target, columns, project)
-                                .refresh())
-                .isEqualTo(head.id());
-        assertThat(readIntValues(target)).containsExactly(20);
-        assertProgress(head);
+        DataEvolutionMaterializedTableRefresh refresh =
+                new DataEvolutionMaterializedTableRefresh(source, target, columns, project);
+        assertThat(refresh.refresh()).isEqualTo(head.id());
+        assertThat(latest(target)).isEqualTo(initial);
+        assertThat(readIntValues(target)).containsExactly(10);
+
+        Snapshot next = append(source, GenericRow.of(30, 40));
+        assertThat(refresh.refresh()).isEqualTo(next.id());
+        assertThat(latest(target).commitKind()).isEqualTo(Snapshot.CommitKind.OVERWRITE);
+        assertThat(readIntValues(target)).containsExactlyInAnyOrder(20, 40);
+        assertProgress(next);
     }
 
     @Test
@@ -834,7 +840,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
     }
 
     private String sourceId() {
-        return source.uuid() + "@" + source.snapshotManager().branch();
+        return source.name();
     }
 
     private static List<Integer> readIntValues(FileStoreTable table) throws Exception {

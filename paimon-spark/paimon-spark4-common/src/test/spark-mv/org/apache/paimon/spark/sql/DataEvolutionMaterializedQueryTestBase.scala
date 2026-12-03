@@ -63,7 +63,7 @@ abstract class DataEvolutionMaterializedQueryTestBase extends PaimonSparkTestBas
     val positions = sources.map {
       name =>
         val source = table(name)
-        sourceIdentity(source) -> Option(source.snapshotManager().latestSnapshot()).fold(0L)(_.id())
+        source.name() -> Option(source.snapshotManager().latestSnapshot()).fold(0L)(_.id())
     }
     assert(snapshot.refreshState().sourceSnapshots().asScala.toMap == positions.toMap)
   }
@@ -139,9 +139,6 @@ abstract class DataEvolutionMaterializedQueryTestBase extends PaimonSparkTestBas
     assert(deltaFiles(source, after).isEmpty)
     assert(after.indexManifest() != before.indexManifest())
   }
-
-  protected def sourceIdentity(source: FileStoreTable): String =
-    s"${source.uuid()}@${source.snapshotManager().branch()}"
 
   protected val dataEvolutionOptions = """
                                          |'bucket' = '-1',

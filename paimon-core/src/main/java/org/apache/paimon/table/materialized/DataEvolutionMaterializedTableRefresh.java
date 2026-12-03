@@ -44,6 +44,7 @@ import org.apache.paimon.operation.FileStoreCommit.CommitLockAcquisitionExceptio
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.predicate.PredicateVisitor;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
@@ -54,6 +55,7 @@ import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.InnerTableScan;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableRead;
@@ -139,23 +141,25 @@ public final class DataEvolutionMaterializedTableRefresh {
 
     /** Applies one pinned source snapshot and returns its ID, or zero for an empty source. */
     public long refresh() throws Exception {
-        return refresh(true);
+        return refresh(true, null);
     }
 
     /** Refreshes a filtered projection by matching changed result values and their counts. */
     public long refreshFiltered() throws Exception {
-        return refresh(false);
+        return refreshFiltered(null);
     }
 
-    private long refresh(boolean alignRowIds) throws Exception {
+    /** Uses the predicate for source split pruning before evaluating the original projection. */
+    public long refreshFiltered(@Nullable Predicate scanPredicate) throws Exception {
+        return refresh(false, scanPredicate);
+    }
+
+    private long refresh(boolean alignRowIds, @Nullable Predicate scanPredicate) throws Exception {
         checkCurrentSchema(target, "target");
         Snapshot base = target.snapshotManager().latestSnapshot();
         MaterializedSource version =
                 new MaterializedSource(
-                        source,
-                        inputColumns,
-                        MaterializedSource.sourceIdentity(source),
-                        base == null ? null : base.refreshState());
+                        source, inputColumns, base == null ? null : base.refreshState());
         Snapshot head = version.head;
         FileStoreTable input = version.input;
         RowType outputType = target.rowType();
@@ -177,7 +181,15 @@ public final class DataEvolutionMaterializedTableRefresh {
         RefreshState state = MaterializedSource.progress(version);
         if (sourceIdIndex < 0 && !alignRowIds) {
             refreshProjected(
-                    input, inputType, head, start, base, changes.orElse(null), commitUser, state);
+                    input,
+                    inputType,
+                    head,
+                    start,
+                    base,
+                    changes.orElse(null),
+                    scanPredicate,
+                    commitUser,
+                    state);
             return headId;
         }
         if (sourceIdIndex < 0) {
@@ -262,6 +274,7 @@ public final class DataEvolutionMaterializedTableRefresh {
             @Nullable Snapshot start,
             @Nullable Snapshot base,
             @Nullable List<Range> ranges,
+            @Nullable Predicate scanPredicate,
             String user,
             RefreshState state)
             throws Exception {
@@ -277,6 +290,7 @@ public final class DataEvolutionMaterializedTableRefresh {
                                 inputType,
                                 target.rowType(),
                                 ranges,
+                                scanPredicate,
                                 projection,
                                 MAX_TARGET_LOOKUP_BYTES);
             } catch (Exception e) {
@@ -303,14 +317,15 @@ public final class DataEvolutionMaterializedTableRefresh {
                     if (head == null || (!overwrite && ranges.isEmpty())) {
                         return;
                     }
-                    ReadBuilder reader = input.newReadBuilder().withReadType(inputType);
+                    InnerTableScan scan = newSourceScan(input, inputType, scanPredicate);
                     if (!overwrite) {
-                        reader.withRowRanges(ranges);
+                        scan.withRowRanges(ranges);
                     }
                     try (RecordReaderIterator<InternalRow> rows =
                             new RecordReaderIterator<>(
-                                    reader.newRead()
-                                            .createReader(reader.newScan().plan().splits()))) {
+                                    input.newRead()
+                                            .withReadType(inputType)
+                                            .createReader(scan.plan()))) {
                         while (rows.hasNext()) {
                             InternalRow result = projection.project(rows.next());
                             if (result != null) {
@@ -319,6 +334,42 @@ public final class DataEvolutionMaterializedTableRefresh {
                         }
                     }
                 });
+    }
+
+    static InnerTableScan newSourceScan(
+            FileStoreTable input, @Nullable RowType readType, @Nullable Predicate scanPredicate) {
+        return newSourceScan(input, readType, scanPredicate, false);
+    }
+
+    static InnerTableScan newSourceScan(
+            FileStoreTable input,
+            @Nullable RowType readType,
+            @Nullable Predicate scanPredicate,
+            boolean useGlobalIndexes) {
+        List<String> partitionKeys = input.partitionKeys();
+        if (scanPredicate != null && !partitionKeys.isEmpty()) {
+            // Mixed disjunctions cannot be split into partition and data filters. A physical
+            // data file may omit partition columns, whose values come from the split instead.
+            List<Predicate> safePredicates = new ArrayList<>();
+            for (Predicate condition : PredicateBuilder.splitAnd(scanPredicate)) {
+                Set<String> columns = PredicateVisitor.collectFieldNames(condition);
+                if (partitionKeys.containsAll(columns)
+                        || Collections.disjoint(partitionKeys, columns)) {
+                    safePredicates.add(condition);
+                }
+            }
+            scanPredicate = PredicateBuilder.andNullable(safePredicates);
+        }
+        FileStoreTable scanTable = input;
+        if (!useGlobalIndexes
+                && scanPredicate != null
+                && input.coreOptions().globalIndexEnabled()) {
+            scanTable =
+                    input.copyWithoutTimeTravel(
+                            Collections.singletonMap(
+                                    CoreOptions.GLOBAL_INDEX_ENABLED.key(), "false"));
+        }
+        return scanTable.newScan().withReadType(readType).withFilter(scanPredicate);
     }
 
     static boolean commitProjectedDelta(
