@@ -136,6 +136,18 @@ def test_python_append_full_text_row_filters_remain_unsupported(rest_catalog, fa
         _builder(table, family, row_filter=True).execute_local()
 
 
+@pytest.mark.parametrize('family,operation', [
+    ('full-text', 'new_full_text_read'), ('full-text', 'execute_local'),
+    ('hybrid-text', 'execute_local'), ('hybrid-mixed', 'execute_local'),
+])
+def test_native_full_text_rejects_row_filter_with_false_partition(rest_catalog, family, operation):
+    table = _table(rest_catalog[0], True).copy({'read.native.enabled': 'true'})
+    predicate = table.new_read_builder().new_predicate_builder()
+    search = _builder(table, family, row_filter=True).with_partition_filter(predicate.always_false())
+    with pytest.raises(NotImplementedError, match='Full-text row filters require a data-evolution table'):
+        getattr(search, operation)()
+
+
 @pytest.mark.parametrize('family', ['full-text', 'hybrid-text', 'hybrid-mixed'])
 @pytest.mark.parametrize('partition', [False, True])
 def test_native_append_full_text_routes_apply_scalar_filters(rest_catalog, family, partition):

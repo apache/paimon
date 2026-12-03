@@ -23,19 +23,30 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.api.api_response import AuthTableQueryResponse
+from pypaimon.common.predicate import Predicate
 from pypaimon.data.generic_variant import GenericVariant
-from pypaimon.execution.native.read.table_read import native_read
+from pypaimon.execution.native.read.table_read import NativeTableRead, native_read
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.table.row.row_kind import RowKind
+from pypaimon.tests import native_query_auth_test
 
 
 pytestmark = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
+rest_catalog = native_query_auth_test.rest_catalog
+
+
+@pytest.fixture
+def catalog(tmp_path, request):
+    if getattr(request, 'param', None) == 'rest':
+        return request.getfixturevalue('rest_catalog')[0]
+    return CatalogFactory.create({'warehouse': str(tmp_path)})
 
 
 @pytest.fixture(params=['append', 'pk', 'de'])
-def variant_table(tmp_path, request):
+def variant_table(catalog, request):
     mode = request.param
     payload = GenericVariant.to_arrow_array([
         GenericVariant.from_python({'score': 1.25, 'good': 2.5}),
@@ -62,7 +73,6 @@ def variant_table(tmp_path, request):
             [], None, [('other', 'value')], [('source', 'app')],
         ], type=pa.map_(pa.string(), pa.string())),
     ], names=['id', 'payload', 'profile', 'attributes'])
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('db', True)
     catalog.create_table('db.t', Schema.from_pyarrow_schema(
         data.schema, primary_keys=['id'] if mode == 'pk' else None, options=options), False)
@@ -126,6 +136,48 @@ def test_variant_iterator_matches_arrow(variant_builder, limit):
         assert [tuple(row.values()) for batch in batches for row in batch.to_pylist()] == expected
     assert _rows(read.to_iterator([])) == []
     assert read.include_row_kind is False
+
+
+@pytest.mark.parametrize('method,value,expected', [
+    ('and', True, [1.25]), ('or', False, [1.25]),
+    ('and', False, []), ('or', True, [1.25] + [None] * 5),
+])
+def test_variant_read_with_mixed_constant_predicate(variant_table, method, value, expected):
+    builder = variant_table.new_read_builder().with_projection({
+        'score': "try_variant_get(payload, '$.score', 'float')"})
+    existing = builder.new_scan().plan().splits()
+    assert existing
+    pb = variant_table.new_read_builder().new_predicate_builder()
+    constant = pb.always_true() if value else pb.always_false()
+    builder.with_filter(Predicate(method, None, None, [pb.equal('id', 1), constant]))
+    read = builder.new_read()
+    for splits in (existing, builder.new_scan().plan().splits()):
+        assert read.to_arrow(splits, parallelism=1)['score'].to_pylist() == expected
+
+
+@pytest.mark.parametrize('catalog', ['rest'], indirect=True)
+def test_native_constant_folding_keeps_authorization_columns(variant_table, rest_catalog):
+    table = variant_table.copy({'query-auth.enabled': 'true'})
+    _, server = rest_catalog
+    server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
+        filter=[native_query_auth_test._filter('id', 'LESS_THAN', [3], 'BIGINT')])
+    # Capture populated, authorized splits before the false predicate can prune them.
+    splits = table.new_read_builder().with_projection(['profile', 'id']).new_scan().plan().splits()
+    assert splits
+    pb = table.new_read_builder().new_predicate_builder()
+    for method, constant, limit, cities in [
+        ('or', pb.always_true(), None, ['Beijing', 'Hangzhou']),
+        ('and', pb.always_false(), 0, []),
+    ]:
+        predicate = Predicate(method, None, None, [pb.equal('id', 1), constant])
+        read = table.new_read_builder().with_projection(['profile.city']).with_filter(predicate).new_read()
+        request = NativeTableRead(read)._read_kwargs()
+        assert request['predicate'] is None
+        assert request['limit'] == limit
+        assert [field.name for field in request['read_type']] == ['profile', 'id']
+        result = read.to_arrow(splits, parallelism=1)
+        assert result.column_names == ['profile_city']
+        assert sorted(result['profile_city'].to_pylist()) == cities
 
 
 def test_variant_iterator_propagates_strict_cast_errors(variant_builder):

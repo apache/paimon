@@ -65,8 +65,7 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
     def read_batch_plan(self, plan, executor=None):
         if executor is not None:
             return self._with_executor(executor).read_batch_plan(plan)
-        if not isinstance(plan, PrimaryKeyVectorScanPlan):
-            raise ValueError("Primary-key vector read requires a PrimaryKeyVectorScanPlan.")
+        plan = self._filtered_plan(plan)
         self._scoring_queries = {}
         self._index_metric = None
         index_type = VectorIndexOptions.resolve(

@@ -34,6 +34,7 @@ from pypaimon.execution.native.write.native_update import create_native_predicat
 pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
 _ENGINES = [False, pytest.param(True, marks=pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust is not installed'))]
+_ROWS = [dict(id=1, pt='a', value=10), dict(id=2, pt='b', value=20)]
 
 
 def _table(catalog, native=False, guarded=False):
@@ -48,9 +49,7 @@ def _table(catalog, native=False, guarded=False):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        writer.write_arrow(pa.Table.from_pylist([
-            dict(id=1, pt='a', value=10), dict(id=2, pt='b', value=20),
-        ], schema=schema))
+        writer.write_arrow(pa.Table.from_pylist(_ROWS, schema=schema))
         messages = writer.prepare_commit()
         assert sum(len(message.changelog_files) for message in messages) == 2
         commit.commit(messages)
@@ -84,23 +83,29 @@ def test_only_partition_delete_qualifies_a_native_changelog_table(native_rest_ca
 
 @pytest.mark.parametrize('native', _ENGINES)
 @pytest.mark.parametrize('guarded', [False, True])
-def test_input_changelog_partition_delete_keeps_other_partitions(native_rest_catalog, native, guarded):
+@pytest.mark.parametrize('selection,deleted', [('equal', ['a']), ('true', ['a', 'b']), ('false', [])])
+def test_input_changelog_partition_delete_keeps_other_partitions(
+        native_rest_catalog, native, guarded, selection, deleted):
     table = _table(native_rest_catalog, native, guarded)
-    predicate = table.new_read_builder().new_predicate_builder().equal('pt', 'a')
+    pb = table.new_read_builder().new_predicate_builder()
+    predicate = {'equal': pb.equal('pt', 'a'), 'true': pb.always_true(), 'false': pb.always_false()}[selection]
+    before = table.snapshot_manager().get_latest_snapshot().id
     builder = table.new_batch_write_builder()
     with ExitStack() as stack:
         if native:
             stack.enter_context(patch.object(
                 PythonTableUpdate, '_delete_by_partition_filter', side_effect=AssertionError('Python delete fallback')))
         messages = builder.new_update().delete_by_predicate(predicate)
-    assert [tuple(message.partition) for message in messages] == [('a',)]
-    assert sum(len(message.deleted_files) for message in messages) == 1
+    assert sorted(message.partition[0] for message in messages) == deleted
+    assert sum(len(message.deleted_files) for message in messages) == len(deleted)
     assert all(not message.new_files and not message.changelog_files for message in messages)
     commit = builder.new_commit()
     try:
         commit.commit(messages)
     finally:
         commit.close()
+    if not deleted:
+        assert table.snapshot_manager().get_latest_snapshot().id == before
     read = table.new_read_builder()
-    assert read.new_read().to_arrow(read.new_scan().plan().splits()).to_pylist() == [
-        dict(id=2, pt='b', value=20)]
+    rows = read.new_read().to_arrow(read.new_scan().plan().splits()).to_pylist()
+    assert sorted(rows, key=lambda row: row['id']) == [row for row in _ROWS if row['pt'] not in deleted]

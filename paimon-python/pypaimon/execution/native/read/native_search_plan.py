@@ -23,6 +23,7 @@ import json
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
+from pypaimon.read.push_down_utils import simplify_filter
 from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.execution.native.table import _options_to_native, _partition_fields
 from pypaimon.snapshot.snapshot import Snapshot
@@ -35,6 +36,16 @@ from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResu
 from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit, RawVectorSearchSplit
 from pypaimon.utils.range import Range
 from pypaimon.write.commit_message_serializer import _index_from_row, _index_row
+
+
+def _native_search_filters(builder):
+    """Return simplified row and partition filters, or None if either is always false."""
+    row_filter = simplify_filter(builder._filter)
+    partition_filter = simplify_filter(builder._partition_filter)
+    # The native binding requires a field name for every leaf.
+    if any(p is not None and p.constant_value() is False for p in (row_filter, partition_filter)):
+        return None
+    return row_filter, partition_filter
 
 
 def _native_prefilter_options(table, options):
@@ -219,6 +230,13 @@ class NativeSearchScan:
         return self._scan is not None or self._builder is not None
 
     def scan(self):
+        if self._builder is not None and _native_search_filters(self._builder) is None:
+            from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+            snapshot = TimeTravelUtil.resolve_snapshot(self._table)
+            if self._primary_key:
+                cls = PrimaryKeyFullTextScanPlan if self._full_text else PrimaryKeyVectorScanPlan
+                return cls(0 if snapshot is None else snapshot.id, [], snapshot)
+            return (FullTextScanPlan if self._full_text else VectorSearchScanPlan)([], snapshot)
         if self._scan is None:
             native = _builder_to_native(self._builder, self._full_text, self._batch, scan=True)
             self._scan = native.new_full_text_scan() if self._full_text else native.new_vector_search_scan()
@@ -250,6 +268,16 @@ class NativeSearchRead:
         return self._native
 
     def _plan(self, plan):
+        if self._builder is not None and _native_search_filters(self._builder) is None:
+            # A transported plan can contain candidates selected without this reader's filter.
+            if self._primary_key:
+                expected = PrimaryKeyFullTextScanPlan if self._full_text else PrimaryKeyVectorScanPlan
+            else:
+                expected = FullTextScanPlan if self._full_text else VectorSearchScanPlan
+            if not isinstance(plan, expected):
+                raise ValueError('Search reader requires a %s.' % expected.__name__)
+            plan = copy(plan)
+            plan._splits = []
         if (self._primary_key and isinstance(plan, (PrimaryKeyVectorScanPlan, PrimaryKeyFullTextScanPlan))
                 and plan.snapshot() is None and plan.snapshot_id):
             snapshot = self._table.snapshot_manager().get_snapshot_by_id(plan.snapshot_id)

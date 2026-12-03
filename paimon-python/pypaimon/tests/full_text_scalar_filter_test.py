@@ -149,6 +149,21 @@ def test_empty_matches_skip_native_search(docs):
         assert docs.search("paimon", column="text", pre_filter="id < 0").limit(1).to_list() == []
 
 
+def test_distributed_false_filter_skips_tasks_for_existing_plan(docs):
+    from pypaimon.tests.distributed_reader_selection_test import RecordingExecutor
+
+    append_rows(docs)
+    search = builder(docs)
+    plan = search.new_full_text_scan().scan()
+    assert plan.splits()
+
+    predicate = docs.raw_table.new_read_builder().new_predicate_builder()
+    reader = search.with_filter(predicate.always_false()).new_full_text_read()
+    executor = RecordingExecutor()
+    assert reader.read_plan(plan, executor=executor).is_empty()
+    assert executor.calls["map"] == 0
+
+
 @pytest.mark.parametrize("selector", ["snapshot", "tag"])
 def test_filters_use_historical_snapshot_and_deletions(docs, selector):
     saved = docs.raw_table.snapshot_manager().get_latest_snapshot()
@@ -195,7 +210,34 @@ def test_data_filter_does_not_project_vectors_or_text(docs):
     assert all("embedding" not in fields and "text" not in fields for fields in projections)
 
 
-def test_primary_key_row_filter_is_explicitly_unsupported(docs):
+@pytest.mark.parametrize("false_partition", [False, True])
+def test_primary_key_row_filter_is_explicitly_unsupported(docs, false_partition):
     docs.raw_table = docs.raw_table.copy({"data-evolution.enabled": "false"})
+    search = builder(docs, "id = 2")
+    if false_partition:
+        search.with_partition_filter(docs.raw_table.new_read_builder().new_predicate_builder().always_false())
     with pytest.raises(NotImplementedError, match="data-evolution"):
-        builder(docs, "id = 2").new_full_text_read()
+        search.new_full_text_read()
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_append_table_constant_filter(native_rest_catalog, value):
+    pytest.importorskip("paimon_ftindex")
+    from pypaimon.tests import native_sorted_index_build_test as indexes
+
+    schema = pa.schema([("text", pa.string())])
+    table = indexes._create(native_rest_catalog, schema=schema, options={
+        "data-evolution.enabled": "false", "scan.native-plan.enabled": "false",
+        "read.native.enabled": "false", "write.native.enabled": "false"})
+    indexes._append(table, [{"text": text} for text in ("paimon lake", "paimon", "lake", "paimon")], schema)
+    table.create_global_index("text", "full-text")
+    search = table.new_full_text_search_builder().with_query("text", '{"match":{"query":"paimon"}}').with_limit(4)
+    plan = search.new_full_text_scan().scan()
+    unfiltered = scores(search.new_full_text_read().read_plan(plan))
+    assert sorted(unfiltered) == [0, 1, 3]
+
+    predicate = table.new_read_builder().new_predicate_builder()
+    search.with_filter(predicate.always_true() if value else predicate.always_false())
+    expected = unfiltered if value else {}
+    assert scores(search.execute_local()) == expected
+    assert scores(search.new_full_text_read().read_plan(plan)) == expected

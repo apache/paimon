@@ -84,6 +84,8 @@ class DataEvolutionFullTextRead(FullTextRead):
         index_splits, raw_splits = _split_search_splits(splits)
         if not index_splits and not raw_splits:
             return GlobalIndexResult.create_empty()
+        if self._filter is not None and self._filter.constant_value() is False:
+            return ScoredGlobalIndexResult.create_empty()
 
         splits_by_column: Dict[str, List[IndexFullTextSearchSplit]] = {}
         for split in index_splits:

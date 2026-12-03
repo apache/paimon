@@ -199,6 +199,22 @@ def test_reader_filter_applies_to_explicit_sources_without_replanning(table, fam
 
 
 @pytest.mark.parametrize('family', ['vector', 'batch', 'full-text'])
+def test_python_reader_applies_false_filter_to_existing_plan(table, family):
+    builder = _builder(table, family)
+    plan = _scan(builder, family).scan()
+    sources = list(plan.splits())
+    assert all(not result.is_empty() for result in _read(_reader(builder, family), family, plan))
+
+    pb = table.new_read_builder().new_predicate_builder()
+    builder.with_filter(pb.and_predicates([pb.equal('label', 'absent'), pb.always_false()]))
+    with patch.dict('sys.modules', {'paimon_vindex': None}):
+        results = _read(_reader(builder, family), family, plan)
+    assert len(results) == (2 if family == 'batch' else 1)
+    assert all(result.is_empty() for result in results)
+    assert plan.splits() == sources
+
+
+@pytest.mark.parametrize('family', ['vector', 'batch', 'full-text'])
 def test_reader_modes_do_not_expand_the_captured_plan(table, family):
     fast = table.copy({'vector-index.search-mode': 'fast', 'full-text-index.search-mode': 'fast'})
     native = _builder(fast, family, native=True, limit=20)

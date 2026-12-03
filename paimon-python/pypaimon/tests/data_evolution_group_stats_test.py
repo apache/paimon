@@ -21,6 +21,7 @@ import unittest
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
@@ -423,24 +424,40 @@ class DataEvolutionGroupStatsPlanningTest(unittest.TestCase):
                     self.table_path, [], '__DEFAULT_PARTITION__', 'parquet',
                     'data-', 'changelog-', False, False, 'zstd')
 
-        predicate = PredicateBuilder(fields).equal('id', 5)
-        group_filter = DataEvolutionGroupStatsFilter(
-            predicate,
-            fields,
-            lambda schema_id: fields,
-        )
+        builder = PredicateBuilder(fields)
+        matching = builder.equal('id', 5)
+        missing = builder.equal('id', 50)
         without_pruning = DataEvolutionSplitGenerator(
             _Table(), 1024 * 1024, 0).create_splits(entries)
-        with_pruning = DataEvolutionSplitGenerator(
-            _Table(), 1024 * 1024, 0,
-            group_stats_filter=group_filter).create_splits(entries)
-
         self.assertEqual(3, sum(len(split.files) for split in without_pruning))
-        self.assertEqual(1, sum(len(split.files) for split in with_pruning))
-        self.assertEqual(
-            ['match.parquet'],
-            [file.file_name for split in with_pruning for file in split.files],
-        )
+
+        all_files = [file.file_name for file in files]
+        # Keep compound predicates unsimplified to exercise the stats filter.
+        cases = [
+            (matching, ['match.parquet']),
+            (builder.always_true(), all_files),
+            (builder.always_false(), []),
+            (Predicate('and', None, None, [matching, builder.always_true()]), ['match.parquet']),
+            (Predicate('and', None, None, [matching, builder.always_false()]), []),
+            (Predicate('or', None, None, [missing, builder.always_false()]), []),
+            (Predicate('or', None, None, [missing, builder.always_true()]), all_files),
+        ]
+        for predicate, expected in cases:
+            with self.subTest(predicate=predicate):
+                group_filter = DataEvolutionGroupStatsFilter(
+                    predicate,
+                    fields,
+                    lambda schema_id: fields,
+                )
+                with_pruning = DataEvolutionSplitGenerator(
+                    _Table(), 1024 * 1024, 0,
+                    group_stats_filter=group_filter).create_splits(entries)
+                self.assertEqual(
+                    expected,
+                    [file.file_name for split in with_pruning for file in split.files],
+                )
+                if not expected:
+                    self.assertEqual([], with_pruning)
 
 
 if __name__ == '__main__':

@@ -136,6 +136,8 @@ class FullTextSearchBuilderImpl(FullTextSearchBuilder):
 
     @classmethod
     def _rebuild_leaf_indices_by_name(cls, predicate, name_to_idx):
+        if predicate.constant_value() is not None:
+            return predicate
         if predicate.method in ('and', 'or'):
             return predicate.new_literals(
                 [cls._rebuild_leaf_indices_by_name(c, name_to_idx)
@@ -153,8 +155,6 @@ class FullTextSearchBuilderImpl(FullTextSearchBuilder):
         reject_search_under_query_auth(self._table)
         if self._limit <= 0:
             raise ValueError("Limit must be positive, set via with_limit()")
-        if self._filter is not None and not self._table.options.data_evolution_enabled():
-            raise NotImplementedError("Full-text row filters require a data-evolution table.")
         definition = self._primary_key_full_text_definition()
         if definition is not None:
             from pypaimon.common.options.core_options import GlobalIndexSearchMode

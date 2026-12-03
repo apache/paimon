@@ -164,6 +164,43 @@ class WhereParserParseTest(unittest.TestCase):
         result = parse_where_clause('   ', self.fields)
         self.assertIsNone(result)
 
+    def test_boolean_constants_and_comparisons(self):
+        for clause, expected in (('TrUe', True), ('(FaLsE)', False),
+                                 ('TRUE OR FALSE AND FALSE', True),
+                                 ('(TRUE OR FALSE) AND FALSE', False)):
+            with self.subTest(clause=clause):
+                predicate = parse_where_clause(clause, [])
+                self.assertIs(predicate.constant_value(), expected)
+                self.assertIs(predicate.test(None), expected)
+
+        fields = self.fields + [DataField(6, 'TRUE', AtomicType('INT'))]
+        for clause, field, literal in (
+                ('TRUE = 1', 'TRUE', 1), ('active = FALSE', 'active', False), ("name = 'TRUE'", 'name', 'TRUE')):
+            with self.subTest(clause=clause):
+                predicate = parse_where_clause(clause, fields)
+                self.assertEqual((field, [literal]), (predicate.field, predicate.literals))
+
+    def test_combined_constants_are_simplified(self):
+        for clause in ('id = 2 AND TRUE', 'FALSE OR id = 2',
+                       "(id = 2 AND TRUE) OR (name = 'x' AND FALSE)",
+                       "(id = 2 OR FALSE) AND (name = 'x' OR TRUE)"):
+            with self.subTest(clause=clause):
+                self.assertEqual(parse_where_clause(clause, self.fields), Predicate('equal', 0, 'id', [2]))
+        for clause, expected in (('id = 2 AND FALSE', False), ('TRUE OR id = 2', True),
+                                 ("(id = 2 AND FALSE) OR (name = 'x' AND FALSE)", False),
+                                 ("(id = 2 OR TRUE) AND (name = 'x' OR TRUE)", True)):
+            with self.subTest(clause=clause):
+                self.assertIs(parse_where_clause(clause, self.fields).constant_value(), expected)
+
+    def test_invalid_expressions_with_constants(self):
+        with self.assertRaisesRegex(ValueError, "Unknown field 'missing'"):
+            parse_where_clause('FALSE AND missing = 1', self.fields)
+        with self.assertRaisesRegex(ValueError, 'Expected a literal'):
+            parse_where_clause('TRUE OR age >', self.fields)
+        for clause in ("'TRUE'", 'TRUE FALSE', 'FALSE OR', 'FALSE AND name = !', "TRUE OR name = '"):
+            with self.subTest(clause=clause), self.assertRaises(ValueError):
+                parse_where_clause(clause, self.fields)
+
     def test_equal_int(self):
         predicate = parse_where_clause("id = 1", self.fields)
         self.assertIsNotNone(predicate)
