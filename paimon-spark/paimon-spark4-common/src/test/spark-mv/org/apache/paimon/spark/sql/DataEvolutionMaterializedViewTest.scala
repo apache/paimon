@@ -27,7 +27,7 @@ import org.apache.paimon.format.blob.BlobFileFormat.isBlobFile
 import org.apache.paimon.fs.Path
 import org.apache.paimon.io.{BundleRecords, DataFileMeta}
 import org.apache.paimon.reader.RecordReaderIterator
-import org.apache.paimon.spark.{PaimonSparkTestBase, SparkCatalog}
+import org.apache.paimon.spark.{PaimonSparkTestBase, SparkCatalog, SparkGenericCatalog}
 import org.apache.paimon.spark.catalog.WithPaimonCatalog
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.SpecialFields.{rowTypeWithRowId, ROW_ID}
@@ -36,6 +36,7 @@ import org.apache.paimon.table.source.{DataSplit, EndOfScanException}
 import org.apache.paimon.types.VectorType.isVectorStoreFile
 import org.apache.paimon.utils.DataEvolutionUtils
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.{AnalysisException, Row}
 
 import scala.collection.JavaConverters._
@@ -146,6 +147,77 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       } finally {
         sql("UNCACHE TABLE pose_mv")
       }
+    }
+  }
+
+  test("reject global temp materialized view targets with a Paimon session catalog") {
+    withDatabase("paimon.global_temp") {
+      sql("CREATE DATABASE paimon.global_temp")
+      withTable("events") {
+        sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+        insertEvents("(1)")
+        val definition = s"SELECT id FROM paimon.$dbName0.events"
+        val target = "paimon.global_temp.pose_mv"
+        val session = spark.newSession()
+        session.conf.set("spark.sql.catalog.spark_catalog", classOf[SparkGenericCatalog].getName)
+        session.conf.set("spark.sql.catalog.spark_catalog.warehouse", tempDBDir.getCanonicalPath)
+        session.sql(s"USE paimon.$dbName0")
+        val reservedNames = Seq("global_temp.pose_mv", "GLOBAL_TEMP.default.pose_mv")
+
+        def assertRejected(command: String): Unit = {
+          val error = intercept[IllegalArgumentException](session.sql(command))
+          assert(error.getMessage.contains("global temporary namespace"))
+        }
+
+        reservedNames.foreach(
+          name => assertRejected(s"CREATE MATERIALIZED VIEW $name AS $definition"))
+        assert(!spark.catalog.tableExists(target))
+
+        session.sql(s"CREATE MATERIALIZED VIEW $target AS $definition")
+        insertEvents("(2)")
+        reservedNames.foreach(name => assertRejected(s"REFRESH MATERIALIZED VIEW $name"))
+        checkAnswer(session.sql(s"SELECT id FROM $target"), Row(1))
+        session.sql(s"REFRESH MATERIALIZED VIEW $target")
+        checkAnswer(session.sql(s"SELECT id FROM $target"), Seq(Row(1), Row(2)))
+      }
+    }
+  }
+
+  test("propagate catalog loading failures when resolving materialized view targets") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1)")
+      val view = s"$dbName0.pose_mv"
+      val target = s"paimon.$view"
+      val definition = s"SELECT id FROM paimon.$dbName0.events"
+      val plugin = "missing.catalog.Plugin"
+      withSparkSQLConf(s"spark.sql.catalog.$dbName0" -> plugin) {
+        val expected = intercept[SparkException](spark.sessionState.catalogManager.catalog(dbName0))
+        val createError = intercept[SparkException] {
+          sql(s"CREATE MATERIALIZED VIEW $view AS $definition")
+        }
+        assert(createError.getMessage == expected.getMessage)
+        assert(!spark.catalog.tableExists(target))
+
+        sql(s"CREATE MATERIALIZED VIEW $target AS $definition")
+        insertEvents("(2)")
+        val refreshError = intercept[SparkException](sql(s"REFRESH MATERIALIZED VIEW $view"))
+        assert(refreshError.getMessage == expected.getMessage)
+        checkAnswer(sql(s"SELECT id FROM $target"), Row(1))
+      }
+    }
+  }
+
+  test("resolve database-qualified materialized view targets in the current catalog") {
+    val view = "default.pose_mv"
+    withTable("events", s"paimon.$view") {
+      sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1)")
+      sql(s"CREATE MATERIALIZED VIEW $view AS SELECT id FROM paimon.$dbName0.events")
+      checkAnswer(sql(s"SELECT id FROM paimon.$view"), Row(1))
+      insertEvents("(2)")
+      sql(s"REFRESH MATERIALIZED VIEW $view")
+      checkAnswer(sql(s"SELECT id FROM paimon.$view"), Seq(Row(1), Row(2)))
     }
   }
 
