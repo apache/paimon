@@ -132,6 +132,15 @@ public class VectorSearchBuilderTest extends TableTestBase {
                 .hasMessageContaining("must not exceed");
     }
 
+    @Test
+    public void testVectorDistanceRangeValueSemantics() throws Exception {
+        assertThat(atMost(1)).isEqualTo(atMost(1)).hasSameHashCodeAs(atMost(1));
+        assertThat(atLeast(1)).isNotEqualTo(atMost(1));
+        assertThat(closed(-0.0, 1)).isEqualTo(closed(0.0, 1)).hasSameHashCodeAs(closed(0.0, 1));
+        assertThat(InstantiationUtil.clone(closed(1, 2))).isEqualTo(closed(1, 2));
+        assertThat(closed(1, 2).toString()).contains("1.0", "2.0");
+    }
+
     @ParameterizedTest
     @ValueSource(ints = {0, 2})
     public void testRangeRejectsExplicitLimit(int limit) throws Exception {
