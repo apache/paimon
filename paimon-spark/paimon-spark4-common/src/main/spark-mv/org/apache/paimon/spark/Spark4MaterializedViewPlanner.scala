@@ -175,8 +175,13 @@ final class Spark4MaterializedViewPlanner extends SparkMaterializedViewPlanner {
       plan: LogicalPlan,
       catalog: StagingTableCatalog,
       identifier: Identifier,
-      creating: Boolean): FileStoreTable => Unit =
-    SparkMaterializedIntermediateRefresh.bind(spark, plan, catalog, identifier, creating)
+      creating: Boolean): FileStoreTable => Unit = {
+    if (SparkMaterializedView.hasOrdinaryAppendSource(plan)) {
+      SparkMaterializedQueryRefresh.bind(spark, plan)
+    } else {
+      SparkMaterializedIntermediateRefresh.bind(spark, plan, catalog, identifier, creating)
+    }
+  }
 
   private def lowerLateralGenerators(plan: LogicalPlan): LogicalPlan =
     plan.transformUpWithSubqueries {

@@ -42,6 +42,7 @@ import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.operation.FileStoreCommit.CommitLockAcquisitionException;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.PredicateVisitor;
@@ -451,6 +452,17 @@ public final class DataEvolutionMaterializedTableRefresh {
         if (filter != null) {
             builder.withFilter(filter);
         }
+        RowType partitionType = target.schema().logicalPartitionType();
+        if (partitionType.getFieldCount() > 0) {
+            ProjectedRow partition = ProjectedRow.from(partitionType, type);
+            InternalRowSerializer serializer = new InternalRowSerializer(partitionType);
+            Set<BinaryRow> affectedPartitions =
+                    remaining.keySet().stream()
+                            .map(row -> serializer.toBinaryRow(partition.replaceRow(row)).copy())
+                            .collect(Collectors.toSet());
+            builder.withPartitionFilter(
+                    PartitionPredicate.fromMultiple(partitionType, affectedPartitions));
+        }
         ProjectedRow values = ProjectedRow.from(type, readType);
         InternalRowSerializer serializer = new InternalRowSerializer(type);
         TableRead reader = builder.newRead();
@@ -672,6 +684,10 @@ public final class DataEvolutionMaterializedTableRefresh {
     static void validateSource(FileStoreTable source, FileStoreTable target) {
         checkArgument(
                 source.coreOptions().dataEvolutionEnabled(), "Expected a Data Evolution source.");
+        validateAppendSource(source, target);
+    }
+
+    static void validateAppendSource(FileStoreTable source, FileStoreTable target) {
         checkArgument(
                 !source.location().equals(target.location())
                         && !source.uuid().equals(target.uuid()),

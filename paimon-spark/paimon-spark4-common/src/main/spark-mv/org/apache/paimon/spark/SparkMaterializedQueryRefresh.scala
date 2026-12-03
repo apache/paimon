@@ -18,8 +18,9 @@
 
 package org.apache.paimon.spark
 
+import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.schema.TableSchema
-import org.apache.paimon.table.{DelegatedFileStoreTable, FileStoreTable}
+import org.apache.paimon.table.{AppendOnlyFileStoreTable, DelegatedFileStoreTable, FileStoreTable}
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedQueryRefresh
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedQueryRefresh.{FullRefreshDiff, Input, Source, Target}
 import org.apache.paimon.table.source.{InnerTableScan, ReadBuilder, ReadBuilderImpl}
@@ -32,7 +33,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.optimizer.{ColumnPruning, PullupCorrelatedPredicates, PushDownPredicates, RewritePredicateSubquery}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Expand, Filter, Generate, GlobalLimit, HintInfo, Join, JoinHint, Limit, LocalLimit, LocalRelation, LogicalPlan, Project, SetOperation, SHUFFLE_MERGE, Sort, Union, Window}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Expand, Filter, Generate, GlobalLimit, HintInfo, Join, JoinHint, LeafNode, Limit, LocalLimit, LocalRelation, LogicalPlan, Project, SetOperation, SHUFFLE_MERGE, Sort, Union, Window}
 import org.apache.spark.sql.catalyst.trees.TreePattern.WINDOW
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
@@ -172,11 +173,39 @@ private[spark] object SparkMaterializedQueryRefresh {
     case _ => false
   }
 
+  private def rowPreservingSource(plan: LogicalPlan): Option[DataSourceV2Relation] = plan match {
+    case PhysicalOperation(_, _, relation: DataSourceV2Relation) => Some(relation)
+    case _ => None
+  }
+
+  private def appendQuery(plan: LogicalPlan): Boolean = plan match {
+    case PhysicalOperation(_, _, _: DataSourceV2Relation) => true
+    case PhysicalOperation(_, _, join: Join) =>
+      join.joinType == Inner && join.children.forall(rowPreservingSource(_).isDefined)
+    case _ => false
+  }
+
+  private def appendGroupedQuery(plan: LogicalPlan): Boolean = plan match {
+    case PhysicalOperation(_, _, aggregate: Aggregate) =>
+      aggregate.groupingExpressions.nonEmpty && rowPreservingSource(aggregate.child).isDefined
+    case _ => false
+  }
+
   def bind(
       spark: SparkSession,
       query: LogicalPlan,
       preserveIntermediateRows: Boolean = false,
       nestedOrderedLimit: Seq[LogicalPlan] = Nil): FileStoreTable => Unit = {
+    val appendSource = query
+      .collectWithSubqueries { case relation: DataSourceV2Relation => relation }
+      .exists(r => SparkMaterializedView.isOrdinaryAppendSource(r.table))
+    val appendRowsDirectly = appendSource && appendQuery(query)
+    require(
+      !appendSource || (query.subqueriesAll.isEmpty &&
+        (appendRowsDirectly || appendGroupedQuery(query))),
+      "A materialized view over an ordinary Append table requires a single-table projection, " +
+        "single-table GROUP BY, or two-table inner equijoin."
+    )
     val orderedLimit =
       SparkMaterializedTopKRefresh.orderedLimitOperators(query) ++ nestedOrderedLimit
     query.foreachWithSubqueries {
@@ -229,8 +258,12 @@ private[spark] object SparkMaterializedQueryRefresh {
     val tables = relations.map {
       relation =>
         val table = relation.table match {
-          case SparkTable(table: FileStoreTable) => table
-          case _ => throw new IllegalArgumentException("Expected a Data Evolution source.")
+          case SparkTable(table: AppendOnlyFileStoreTable) => table
+          case _ =>
+            val expected =
+              if (appendSource) "Expected a Paimon append source."
+              else "Expected a Data Evolution source."
+            throw new IllegalArgumentException(expected)
         }
         relation -> table
     }.toMap
@@ -262,7 +295,6 @@ private[spark] object SparkMaterializedQueryRefresh {
     val indexes = relations.map {
       relation =>
         val table = tables(relation)
-        require(table.coreOptions().dataEvolutionEnabled(), "Expected a Data Evolution source.")
         val index =
           sourceTables.indexWhere(DataEvolutionMaterializedQueryRefresh.sameSource(_, table))
         if (index >= 0) relation -> index
@@ -277,7 +309,7 @@ private[spark] object SparkMaterializedQueryRefresh {
         val columns = relations.filter(indexes(_) == index).flatMap(referencedColumns).distinct
         new Source(table, columns.asJava)
     }.toList
-    val renderer = new QueryPlans(spark, indexes, tables)
+    val renderer = new QueryPlans(spark, indexes, tables, appendRowsDirectly)
     val strategy = renderer.strategy(lowered)
     val canDiffResult = query match {
       case PhysicalOperation(projects, _, aggregate: Aggregate) =>
@@ -543,6 +575,11 @@ private[spark] object SparkMaterializedQueryRefresh {
 
   private case class KeyLookup(plan: LogicalPlan, localRows: Option[Seq[CatalystRow]])
 
+  // A logical marker replaced by the selected snapshot scan before Spark executes the plan.
+  private case class AppendRows(source: DataSourceV2Relation, affected: Boolean) extends LeafNode {
+    override def output: Seq[Attribute] = source.output
+  }
+
   final private case class RowRangeTable(input: FileStoreTable, ranges: JList[Range])
     extends DelegatedFileStoreTable(input) {
 
@@ -583,7 +620,8 @@ private[spark] object SparkMaterializedQueryRefresh {
   private class QueryPlans(
       spark: SparkSession,
       indexes: Map[DataSourceV2Relation, Int],
-      tables: Map[DataSourceV2Relation, FileStoreTable]) {
+      tables: Map[DataSourceV2Relation, FileStoreTable],
+      appendRowsDirectly: Boolean) {
 
     private val cachedPlanReleases = mutable.ArrayBuffer.empty[() => Unit]
     private val notInReplacements = mutable.Map.empty[Join, (LogicalPlan, LogicalPlan)]
@@ -609,6 +647,25 @@ private[spark] object SparkMaterializedQueryRefresh {
         case join: Join if notInReplacements.contains(join) =>
           val (previous, current) = notInReplacements(join)
           if (before) previous else current
+        case AppendRows(source, affected) =>
+          val version = inputs(indexes(source))
+          val partitionFilter = Option(version.appendPartitionFilter(affected))
+          if (partitionFilter.isDefined) {
+            pinSource(
+              source,
+              if (before) version.before() else version.after(),
+              partitionFilter = partitionFilter)
+          } else if (!affected) {
+            // Previous rows are the unchanged part of both snapshots even after compaction.
+            pinSource(source, version.before())
+          } else if (before) {
+            LocalRelation(source.output)
+          } else {
+            SparkMaterializedQuery.splitRelation(
+              source,
+              version.after(),
+              version.appendSplits().asScala.toArray)
+          }
         case relation: DataSourceV2Relation =>
           val (source, ranges) = relation.table match {
             case SparkTable(RowRangeTable(table, ranges)) =>
@@ -616,16 +673,24 @@ private[spark] object SparkMaterializedQueryRefresh {
             case _ => (relation, None)
           }
           val version = inputs(indexes(source))
-          val table = if (before) version.before() else version.after()
-          if (table == null) {
-            LocalRelation(relation.output)
-          } else {
-            SparkMaterializedQuery.pinnedRelation(
-              source,
-              ranges.map(RowRangeTable(table, _)).getOrElse(table),
-              allowAggregation = ranges.isEmpty)
-          }
+          pinSource(source, if (before) version.before() else version.after(), ranges)
       }
+
+    private def pinSource(
+        source: DataSourceV2Relation,
+        table: FileStoreTable,
+        ranges: Option[JList[Range]] = None,
+        partitionFilter: Option[PartitionPredicate] = None): LogicalPlan = {
+      if (table == null) {
+        LocalRelation(source.output)
+      } else {
+        SparkMaterializedQuery.pinnedRelation(
+          source,
+          ranges.map(RowRangeTable(table, _)).getOrElse(table),
+          allowAggregation = ranges.isEmpty,
+          partitionFilter = partitionFilter)
+      }
+    }
 
     def stage(plan: LogicalPlan, sink: Target): Unit = {
       val output = SparkTypeUtils.fromPaimonRowType(sink.writeTable().rowType())
@@ -747,7 +812,10 @@ private[spark] object SparkMaterializedQueryRefresh {
             affectedPlan(original, inputs).foreach {
               affected =>
                 if (emptyNotIn(original, before = false)) sink.clear()
-                else if (emptyNotIn(original, before = true)) {
+                else if (
+                  (appendRowsDirectly && inputs.forall(_.onlyNewRows())) ||
+                  emptyNotIn(original, before = true)
+                ) {
                   stage(replay(affected, inputs, before = false), sink)
                 } else stageDifference(affected, inputs, sink)
             }
@@ -768,11 +836,6 @@ private[spark] object SparkMaterializedQueryRefresh {
       case wrapper @ (_: Project | _: Filter) if canProbeExpressions(wrapper.expressions) =>
         emptyNotIn(wrapper.children.head, before)
       case _ => false
-    }
-
-    private def rowPreservingSource(plan: LogicalPlan): Option[DataSourceV2Relation] = plan match {
-      case PhysicalOperation(_, _, relation: DataSourceV2Relation) => Some(relation)
-      case _ => None
     }
 
     private def joinCountStrategy(plan: LogicalPlan): Option[Strategy] = plan match {
@@ -1210,13 +1273,17 @@ private[spark] object SparkMaterializedQueryRefresh {
       plan match {
         case relation: DataSourceV2Relation =>
           val version = inputs(indexes(relation))
-          val ranges = version.ranges()
-          if (ranges.isEmpty) {
+          if (!version.hasChanges()) {
             None
+          } else if (version.isOrdinaryAppend()) {
+            Some(
+              new AffectedRows(
+                AppendRows(relation, affected = true),
+                AppendRows(relation, affected = false)))
           } else {
             Some(
               new AffectedRows(
-                selectRows(relation, ranges),
+                selectRows(relation, version.ranges()),
                 selectRows(relation, version.unchangedRanges())))
           }
         case unary @ (_: Project | _: Filter | _: Expand | _: Generate) =>
@@ -1384,7 +1451,7 @@ private[spark] object SparkMaterializedQueryRefresh {
     }
 
     private def hasChangedInput(plan: LogicalPlan, inputs: Seq[Input]): Boolean = plan.exists {
-      case relation: DataSourceV2Relation => !inputs(indexes(relation)).ranges().isEmpty
+      case relation: DataSourceV2Relation => inputs(indexes(relation)).hasChanges()
       case _ => false
     }
 

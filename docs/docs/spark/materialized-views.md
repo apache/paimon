@@ -35,25 +35,32 @@ projections and filters from multiple Data Evolution tables with set operations,
 rows with built-in generators, and use Spark window functions.
 Nonrecursive `WITH` clauses can compose these queries. A `WHERE` clause can use
 supported predicate subqueries.
+An [ordinary append table](../append-table/) can also source a single-table projection
+with an optional filter, a single-table `GROUP BY`, or a two-table inner equality join.
+The other input of the join can be an ordinary append or a Data Evolution table.
 Use the current branch head of each source table or materialized view. Unqualified source names
 resolve in the view's database. Qualify a source name when it is in another database or catalog.
 
 ## Create a materialized view
 
 ```sql
-CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name AS query;
+CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name
+  [PARTITIONED BY (column_name [, ...])]
+AS query;
 ```
 
-The statement creates an unpartitioned Data Evolution backing table with
-`type=materialized-table` and deletion vectors, then populates it synchronously.
+The statement creates a Data Evolution backing table with `type=materialized-table` and
+deletion vectors, then populates it synchronously. Use `PARTITIONED BY` with columns from
+the query output, including aliases, to partition the backing table. The default is unpartitioned.
 The backing table inherits the catalog's file format. It supports Parquet, ROW, ORC,
 and Avro. Paimon uses Parquet by default.
 In Spark, the view exposes the columns of the `SELECT`.
 Paimon stores the query in the backing table's `materialized-table.definition-query`
-property. For a plain `SELECT` over one source table with no `WHERE` or `DISTINCT`, the backing
-files preserve source row IDs through their `firstRowId` and row count. Deletion vectors hide
-positions of deleted source rows. Filtered projections, distinct projections, joins,
-aggregates, and windows allocate target row IDs.
+property. An unpartitioned view defined as a plain `SELECT` over one Data Evolution table
+without `WHERE` or `DISTINCT` preserves source row IDs through the backing files'
+`firstRowId` and row count. Deletion vectors hide positions of deleted source rows.
+Partitioned views, ordinary append projections, filtered projections, distinct projections,
+joins, aggregates, and windows allocate target row IDs.
 
 ```sql
 CREATE TABLE paimon.default.events (
@@ -90,12 +97,12 @@ REFRESH MATERIALIZED VIEW paimon.default.pose_mv;
 SELECT * FROM paimon.default.pose_mv ORDER BY id;
 ```
 
-For a single-source projection without `DISTINCT`, the refresh pins the latest source snapshot
-and evaluates changes on the Spark driver. A query without `WHERE` rebuilds affected target
-row-ID ranges. A filtered query evaluates the affected rows in the previous and current source
-snapshots, then applies the change in the count of each projected result. Both paths handle
-partial-column updates and deletion-vector changes. Paimon commits the refreshed data and source
-progress in the same target snapshot.
+For a single-source Data Evolution projection without `DISTINCT`, the refresh pins the latest
+source snapshot and evaluates changes on the Spark driver. An unpartitioned view without `WHERE`
+rebuilds affected target row-ID ranges. A filtered or partitioned view evaluates the affected rows
+in the previous and current source snapshots, then applies the change in the count of each projected
+result. Both paths handle partial-column updates and deletion-vector changes. Paimon commits the
+refreshed data and source progress in the same target snapshot.
 Eligible source predicates prune files in each snapshot before Spark evaluates the filter
 and projection.
 
@@ -111,6 +118,28 @@ the session time zone, for creation and refresh. Use `DROP TABLE` to remove the
 materialization. Recreate the view to change its query definition.
 Recreate the view after a source rollback that reuses snapshot IDs or a rename that makes the
 definition resolve to different tables.
+
+## Refresh from ordinary append tables
+
+For an ordinary append source, refresh reads the rows from append commits between the recorded
+source position and the pinned head. Compaction that preserves the visible rows can advance the
+source position without adding rows to the view. This path works with or without Row Tracking.
+
+Projections append their qualifying results. Grouped queries can merge eligible aggregate values
+with the previous results or recompute the affected groups. Supported aggregates include
+`COUNT`, `COUNT(DISTINCT ...)`, `SUM`, `AVG`, `MIN`, and `MAX`. Inner equality joins
+use the newly appended rows and their matching peers in the pinned snapshots. When both sides
+append, each pair of new rows is counted once.
+
+For a partitioned ordinary append source, refresh uses the file and deletion-vector manifests to
+identify affected partitions across the full refresh interval. It compares those partitions at the
+previous and current snapshots after a partition overwrite, a partition drop, or a deletion-vector
+change. An affected group or join key can still use rows from other partitions. For a partitioned
+view, the query output determines which target partitions receive added rows or deletion vectors.
+
+Refresh can evaluate the full query at the pinned snapshots when it cannot determine the affected
+partitions safely, including after an unpartitioned overwrite, a change of schema version, or
+expiration of required history.
 
 ## Refresh a dependent materialized view
 

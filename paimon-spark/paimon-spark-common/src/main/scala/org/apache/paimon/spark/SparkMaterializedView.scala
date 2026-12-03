@@ -26,7 +26,7 @@ import org.apache.paimon.predicate.{Predicate => PaimonPredicate}
 import org.apache.paimon.spark.catalog.SupportView
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.data.SparkInternalRow
-import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.table.{AppendOnlyFileStoreTable, FileStoreTable}
 import org.apache.paimon.table.materialized.{DataEvolutionMaterializedDistinctRefresh, DataEvolutionMaterializedGroupRefresh, DataEvolutionMaterializedJoinRefresh, DataEvolutionMaterializedQueryRefresh, DataEvolutionMaterializedScalarRefresh, DataEvolutionMaterializedTableRefresh}
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.{Projection, SOURCE_ROW_ID}
 import org.apache.paimon.types.{DataType, DataTypeChecks, DataTypeRoot, RowType}
@@ -42,8 +42,7 @@ import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, JoinType, LeftAnti
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Expand, Filter, Generate, GlobalLimit, Join, LocalRelation, LogicalPlan, Project, SetOperation, SubqueryAlias, Union, Window}
 import org.apache.spark.sql.catalyst.trees.TreePattern
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
-import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, TableCatalog}
-import org.apache.spark.sql.connector.expressions.Transform
+import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, Table, TableCatalog}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
 import org.apache.spark.sql.types.{BooleanType, ByteType, DataType => SparkDataType, DateType, DecimalType, IntegerType, LongType, ShortType, StringType, StructField, StructType}
@@ -74,6 +73,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       catalog: StagingTableCatalog,
       identifier: Identifier,
       definition: String,
+      partitionColumns: Seq[String],
       ifNotExists: Boolean): Unit = {
     if (catalog.tableExists(identifier) || viewExists(catalog, identifier)) {
       if (ifNotExists) return
@@ -85,6 +85,17 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       !query.output.fieldNames.exists(_.equalsIgnoreCase(SOURCE_ROW_ID)),
       s"$SOURCE_ROW_ID is reserved for materialized view refreshes."
     )
+    val resolver = spark.sessionState.conf.resolver
+    val partitionNames = partitionColumns.map {
+      name =>
+        val matches = query.output.fieldNames.filter(resolver(_, name))
+        require(
+          matches.length == 1,
+          s"Partition column '$name' must resolve to one SELECT output column.")
+        matches.head
+    }
+    require(partitionNames.distinct.size == partitionNames.size, "Duplicate partition columns.")
+    val partitions = partitionNames.map(PaimonUtils.identityTransform).toArray
     val properties = Map(
       TableCatalog.PROP_PROVIDER -> SparkSource.NAME,
       TYPE.key() -> TableType.MATERIALIZED_TABLE.toString,
@@ -96,7 +107,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     )
     val staged =
       try {
-        catalog.stageCreate(identifier, query.output, Array.empty[Transform], properties.asJava)
+        catalog.stageCreate(identifier, query.output, partitions, properties.asJava)
       } catch {
         case _: TableAlreadyExistsException if ifNotExists => return
       }
@@ -155,8 +166,9 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       case Some(planner) => planner.analyze(spark, catalog.name(), namespace, parsed)
       case None => analyzeSimple(spark, catalog.name(), namespace, parsed)
     }
+    val appendSource = hasOrdinaryAppendSource(plan)
     def compound(): BoundDefinition = compoundPlanner match {
-      case Some(planner) if plan.subqueriesAll.nonEmpty || plan.exists {
+      case Some(planner) if appendSource || plan.subqueriesAll.nonEmpty || plan.exists {
             case _: Union | _: SetOperation | _: Generate | _: Expand | _: Join | _: Aggregate |
                 _: Window | _: GlobalLimit =>
               true
@@ -166,6 +178,15 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
           outputSchema(plan.output),
           planner.bind(spark, plan, catalog, identifier, creating))
       case _ => throw new IllegalArgumentException(SelectRequirement)
+    }
+    if (appendSource && compoundPlanner.isDefined) {
+      require(
+        plan.collect { case relation: DataSourceV2Relation => relation }.forall {
+          relation => sourceNames.exists(matchesSource(relation, _, session.conf.resolver))
+        },
+        SelectRequirement
+      )
+      return compound()
     }
     if (plan.subqueriesAll.nonEmpty) return compound()
 
@@ -222,6 +243,17 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
         } else bindJoin(spark, plan, projects, filters, joinType, left, right, a, b)
       case _ => compound()
     }
+  }
+
+  def hasOrdinaryAppendSource(plan: LogicalPlan): Boolean = plan.exists {
+    case relation: DataSourceV2Relation => isOrdinaryAppendSource(relation.table)
+    case _ => false
+  }
+
+  def isOrdinaryAppendSource(table: Table): Boolean = table match {
+    case SparkTable(source: AppendOnlyFileStoreTable) =>
+      !source.coreOptions().dataEvolutionEnabled()
+    case _ => false
   }
 
   def analyzeSimple(
@@ -523,8 +555,9 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       target => {
         val refresher =
           new DataEvolutionMaterializedTableRefresh(source, target, columns, boundProjection)
-        if (filter.isDefined) refresher.refreshFiltered(scanPredicate.orNull)
-        else refresher.refresh()
+        if (filter.isDefined || !target.partitionKeys().isEmpty) {
+          refresher.refreshFiltered(scanPredicate.orNull)
+        } else refresher.refresh()
       }
     )
   }
