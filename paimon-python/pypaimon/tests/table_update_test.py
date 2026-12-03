@@ -26,6 +26,7 @@ from unittest import mock
 import pyarrow as pa
 import pytest
 
+from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -483,6 +484,23 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
             [101, 102, 103, 104, 105],
             self._read_all(table)['age'].to_pylist(),
         )
+
+    def test_constant_predicate_update_and_delete(self):
+        table = self._create_seeded_deletion_vector_table()
+        pb = table.new_read_builder().new_predicate_builder()
+
+        def unexpected_assignment(rows):
+            self.fail('A FALSE predicate must not evaluate assignments.')
+
+        msgs = self._do_update_by_predicate(
+            table, pb.always_false(), {'age': unexpected_assignment}, read_columns=['age'])
+        self.assertEqual([], msgs)
+        self.assertEqual([], self._do_delete_by_predicate(table, pb.always_false()))
+
+        self._do_update_by_predicate(table, pb.always_true(), {'age': 7})
+        self.assertEqual([7] * 5, self._read_all(table)['age'].to_pylist())
+        self._do_delete_by_predicate(table, pb.always_true())
+        self.assertEqual(0, self._read_all(table).num_rows)
 
     def test_update_by_predicate_no_match_is_noop(self):
         table = self._create_seeded_table()
@@ -1064,6 +1082,22 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
 
         result = self._read_all(table).sort_by('id')
         self.assertEqual([1, 3, 4, 5, 6], result['id'].to_pylist())
+
+    def test_constant_partition_delete_without_dv(self):
+        table = self._create_seeded_table(partition_keys=['city'])
+        pb = table.new_read_builder().new_predicate_builder()
+        self.assertEqual([], self._do_delete_by_predicate(table, pb.always_false()))
+
+        predicate = Predicate('and', None, None, [
+            pb.always_true(),
+            Predicate('or', None, None, [pb.always_false(), pb.equal('city', 'LA')]),
+        ])
+        self._do_delete_by_predicate(table, predicate)
+        self.assertEqual([1, 3, 4, 5], self._read_all(table).sort_by('id')['id'].to_pylist())
+
+        msgs = self._do_delete_by_predicate(table, pb.always_true())
+        self.assertGreater(sum(len(m.deleted_files) for m in msgs), 0)
+        self.assertEqual(0, self._read_all(table).num_rows)
 
     def test_delete_by_partition_predicate_drops_partition_without_dv(self):
         table = self._create_seeded_table(partition_keys=['city'])

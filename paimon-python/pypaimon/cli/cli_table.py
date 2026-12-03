@@ -118,28 +118,25 @@ def cmd_table_read(args):
             print(f"Error: Column(s) {invalid_columns} do not exist in table '{table_identifier}'.", file=sys.stderr)
             sys.exit(1)
 
-    # When both select and where are specified, ensure where-referenced fields
-    # are included in the projection so the filter can work correctly.
-    if user_columns and where_clause:
-        from pypaimon.common.where_parser import extract_fields_from_where
-        where_fields = extract_fields_from_where(where_clause, available_fields)
-        user_column_set = set(user_columns)
-        extra_where_columns = [f for f in where_fields if f not in user_column_set]
-        projection_columns = user_columns + extra_where_columns
-        read_builder = read_builder.with_projection(projection_columns)
-    elif user_columns:
-        read_builder = read_builder.with_projection(user_columns)
-
     # Apply where filter if specified
+    predicate = None
     if where_clause:
         from pypaimon.common.where_parser import parse_where_clause
         try:
             predicate = parse_where_clause(where_clause, table.table_schema.fields)
-            if predicate:
+            if predicate is not None:
                 read_builder = read_builder.with_filter(predicate)
         except ValueError as e:
             print(f"Error: Invalid WHERE clause: {e}", file=sys.stderr)
             sys.exit(1)
+
+    # When both select and where are specified, ensure where-referenced fields
+    # are included in the projection so the filter can work correctly.
+    if user_columns:
+        if predicate is not None:
+            from pypaimon.read.push_down_utils import predicate_field_names
+            extra_where_columns = sorted(predicate_field_names(predicate).difference(user_columns))
+        read_builder = read_builder.with_projection(user_columns + extra_where_columns)
 
     # Apply limit: only push down when there is no where clause,
     # because limit push-down may stop reading before enough rows

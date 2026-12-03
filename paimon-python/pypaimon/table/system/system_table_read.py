@@ -166,6 +166,9 @@ class SystemTableRead:
     def _filter_rows(
         self, arrow_table: pyarrow.Table, predicate: Predicate, fields: List[DataField]
     ) -> pyarrow.Table:
+        # Predicates without field references have the same result for every row.
+        if not fields:
+            return arrow_table if self._test_row(predicate, (), {}) else arrow_table.slice(0, 0)
         # Keep timestamps as scalars until their comparison is reached.
         columns = []
         for field in fields:
@@ -194,6 +197,10 @@ class SystemTableRead:
         return matched
 
     def _test_leaf(self, predicate: Predicate, row: tuple, literal_cache: dict) -> bool:
+        constant = predicate.constant_value()
+        if constant is not None:
+            return constant
+
         value = row[predicate.index]
         if predicate.method == "like":
             # SQL '_' matches a newline too, as in Java's Like predicate.

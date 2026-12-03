@@ -2479,6 +2479,25 @@ class CliTableTest(unittest.TestCase):
                 self.assertIn('Eve', output)
                 self.assertNotIn('Alice', output)
 
+    def test_cli_table_read_with_constant_and_column_names(self):
+        from pypaimon.table.row.blob import BlobDescriptor
+
+        identifier = 'test_db.constant_names'
+        schema = Schema.from_pyarrow_schema(
+            pa.schema([('id', pa.int64()), ('TRUE', pa.large_binary()), ('FALSE', pa.int64())]),
+            options={'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'blob-descriptor-field': 'TRUE'})
+        self.catalog.create_table(identifier, schema, False)
+        # Reading the TRUE column instead of the constant would open a missing file.
+        blob = BlobDescriptor(Path(self.tempdir, 'missing.bin').as_uri(), 0, 4)
+        self._append_table_row(identifier, id=7, TRUE=pa.scalar(blob.serialize(), type=pa.large_binary()), FALSE=1)
+
+        for where, expected in [('TRUE', [{'id': 7}]), ('FALSE', []), ('TRUE AND FALSE = 1', [{'id': 7}]),
+                                ('FALSE = 2', [])]:
+            with self.subTest(where=where):
+                output = self._run_table_command_success('read', identifier, '--select', 'id', '--where', where,
+                                                         '--format', 'json')
+                self.assertEqual(expected, json.loads(output))
+
     def test_cli_table_read_where_field_not_in_select(self):
         """Test that where filter works even when the filtered field is not in select."""
         with patch('sys.argv',
@@ -2576,6 +2595,10 @@ class CliTableTest(unittest.TestCase):
 
                 error_output = mock_stderr.getvalue()
                 self.assertIn('Error', error_output)
+
+        out, err, code = self._run_table_command('read', 'test_db.users', '--select', 'id', '--where', 'id = !')
+        self.assertEqual(('', 1), (out, code))
+        self.assertIn("Error: Invalid WHERE clause: Unexpected character '!'", err)
 
     def test_cli_table_rename_basic(self):
         """Test basic table rename via CLI."""
