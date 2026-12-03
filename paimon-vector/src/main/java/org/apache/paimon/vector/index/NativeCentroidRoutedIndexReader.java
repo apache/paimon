@@ -57,7 +57,6 @@ import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.function.BiConsumer;
 
@@ -405,88 +404,62 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
         byte[] sharedFilter = shardFilter == null && include != null ? include.serialize() : null;
         int probes = rangeProbes(search.options());
         float[][] vectors = search.vectors();
-        List<CompletableFuture<Void>> pending = new ArrayList<>();
-        try {
-            if (probes == routing.nlist()) {
-                RangeQueries queries = new RangeQueries(vectors);
-                for (Map.Entry<Integer, GlobalIndexIOMeta> shard : shards.entrySet()) {
-                    pending.add(
-                            submitRangeShard(
-                                    shard.getKey(),
-                                    shard.getValue(),
-                                    search,
-                                    queries,
-                                    sharedFilter,
-                                    delivery,
-                                    delivery));
+        // Deliver callbacks on the caller so a slow consumer cannot occupy the shared index pool.
+        if (probes == routing.nlist()) {
+            RangeQueries queries = new RangeQueries(vectors);
+            for (Map.Entry<Integer, GlobalIndexIOMeta> shard : shards.entrySet()) {
+                visitRangeShard(
+                        shard.getKey(),
+                        shard.getValue(),
+                        search,
+                        queries,
+                        sharedFilter,
+                        delivery,
+                        delivery);
+                if (delivery.stopped) {
+                    break;
                 }
-            } else {
-                boolean cosine = "cosine".equals(metric);
-                float[][] routedVectors =
-                        cosine ? NativeVectorGlobalIndexer.prescaleCosineQueries(vectors) : vectors;
-                Map<Integer, List<Integer>> queriesByCenter = new LinkedHashMap<>();
-                for (int i = 0; i < routedVectors.length; i++) {
-                    for (int center : model().findNearestCentroids(routedVectors[i], probes)) {
-                        if (shards.containsKey(center)) {
-                            queriesByCenter
-                                    .computeIfAbsent(center, ignored -> new ArrayList<>())
-                                    .add(i);
-                        }
+            }
+        } else {
+            boolean cosine = "cosine".equals(metric);
+            float[][] routedVectors =
+                    cosine ? NativeVectorGlobalIndexer.prescaleCosineQueries(vectors) : vectors;
+            Map<Integer, List<Integer>> queriesByCenter = new LinkedHashMap<>();
+            for (int i = 0; i < routedVectors.length; i++) {
+                checkRangeInterrupted();
+                for (int center : model().findNearestCentroids(routedVectors[i], probes)) {
+                    if (shards.containsKey(center)) {
+                        queriesByCenter
+                                .computeIfAbsent(center, ignored -> new ArrayList<>())
+                                .add(i);
                     }
                 }
-                for (Map.Entry<Integer, List<Integer>> group : queriesByCenter.entrySet()) {
-                    int center = group.getKey();
-                    List<Integer> queryIndices = group.getValue();
-                    float[][] batch = new float[queryIndices.size()][];
-                    for (int i = 0; i < batch.length; i++) {
-                        batch[i] = routedVectors[queryIndices.get(i)];
-                    }
-                    pending.add(
-                            submitRangeShard(
-                                    center,
-                                    shards.get(center),
-                                    search,
-                                    new RangeQueries(batch, cosine),
-                                    sharedFilter,
-                                    delivery,
-                                    (i, rows, scores) ->
-                                            delivery.accept(queryIndices.get(i), rows, scores)));
+            }
+            for (Map.Entry<Integer, List<Integer>> group : queriesByCenter.entrySet()) {
+                int center = group.getKey();
+                List<Integer> queryIndices = group.getValue();
+                float[][] batch = new float[queryIndices.size()][];
+                for (int i = 0; i < batch.length; i++) {
+                    batch[i] = routedVectors[queryIndices.get(i)];
+                }
+                visitRangeShard(
+                        center,
+                        shards.get(center),
+                        search,
+                        new RangeQueries(batch, cosine),
+                        sharedFilter,
+                        delivery,
+                        (i, rows, scores) -> delivery.accept(queryIndices.get(i), rows, scores));
+                if (delivery.stopped) {
+                    break;
                 }
             }
-        } catch (IOException | RuntimeException | Error e) {
-            delivery.stop();
-            // Previously submitted shards must finish before the caller can close the reader.
-            CompletableFuture.allOf(pending.toArray(new CompletableFuture[0]))
-                    .handle((ignored, failure) -> null)
-                    .join();
-            throw e;
         }
-        CompletableFuture<Void> finished =
-                CompletableFuture.allOf(pending.toArray(new CompletableFuture[0]));
-        try {
-            finished.get();
-        } catch (InterruptedException e) {
-            delivery.stop();
-            finished.handle((ignored, failure) -> null).join();
-            Thread.currentThread().interrupt();
-            throw new IOException("Centroid range search interrupted.", e);
-        } catch (ExecutionException e) {
-            Throwable cause = e.getCause();
-            if (cause instanceof UncheckedIOException) {
-                throw ((UncheckedIOException) cause).getCause();
-            }
-            if (cause instanceof RuntimeException) {
-                throw (RuntimeException) cause;
-            }
-            if (cause instanceof Error) {
-                throw (Error) cause;
-            }
-            throw new IOException("Centroid range search failed.", cause);
-        }
+        checkRangeInterrupted();
         return delivery.supported();
     }
 
-    private CompletableFuture<Void> submitRangeShard(
+    private void visitRangeShard(
             int center,
             GlobalIndexIOMeta shard,
             BatchVectorRangeSearch search,
@@ -495,43 +468,24 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
             RangeDelivery delivery,
             BatchVectorRangeSearch.Consumer consumer)
             throws IOException {
+        checkRangeInterrupted();
+        RoaringNavigableMap64 rows = rangeFilter(center, search.includeRowIds());
+        try (NativeVectorGlobalIndexReader reader = openShard(shard)) {
+            if (!reader.visitBatchVectorRangeSearch(
+                    new BatchVectorRangeSearch(
+                            queries.vectors(), search.distanceRange(), search.options(), rows),
+                    queries,
+                    sharedFilter,
+                    consumer)) {
+                delivery.unsupported();
+            }
+        }
+    }
+
+    private static void checkRangeInterrupted() throws InterruptedIOException {
         if (Thread.currentThread().isInterrupted()) {
             throw new InterruptedIOException("Centroid range search interrupted.");
         }
-        if (delivery.stopped) {
-            return CompletableFuture.completedFuture(null);
-        }
-        return CompletableFuture.runAsync(
-                () -> {
-                    if (delivery.stopped) {
-                        return;
-                    }
-                    try {
-                        RoaringNavigableMap64 rows = rangeFilter(center, search.includeRowIds());
-                        try (NativeVectorGlobalIndexReader reader = openShard(shard)) {
-                            if (!reader.visitBatchVectorRangeSearch(
-                                    new BatchVectorRangeSearch(
-                                            queries.vectors(),
-                                            search.distanceRange(),
-                                            search.options(),
-                                            rows),
-                                    queries,
-                                    sharedFilter,
-                                    consumer)) {
-                                delivery.unsupported();
-                            }
-                        }
-                    } catch (RangeSearchStopped ignored) {
-                        // Another shard ended result delivery.
-                    } catch (IOException e) {
-                        delivery.stop();
-                        throw new UncheckedIOException(e);
-                    } catch (RuntimeException | Error e) {
-                        delivery.stop();
-                        throw e;
-                    }
-                },
-                executor);
     }
 
     private static final class RangeSearchStopped extends IOException {
@@ -550,6 +504,7 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
 
         @Override
         public synchronized void accept(int query, long[] rows, float[] scores) throws IOException {
+            checkRangeInterrupted();
             if (stopped) {
                 throw new RangeSearchStopped();
             }
@@ -557,17 +512,17 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
             try {
                 consumer.accept(query, rows, scores);
             } catch (IOException | RuntimeException | Error e) {
-                stopped = true;
+                stop();
                 throw e;
             }
         }
 
         synchronized void unsupported() {
             unsupported = true;
-            stopped = true;
+            stop();
         }
 
-        synchronized void stop() {
+        void stop() {
             stopped = true;
         }
 

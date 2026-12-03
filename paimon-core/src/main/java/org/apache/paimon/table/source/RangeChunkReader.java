@@ -29,24 +29,44 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.ThreadPoolExecutor;
+
+import static org.apache.paimon.utils.ThreadPoolUtils.createCachedThreadPool;
 
 /** Bridges a range visitor to a pull reader without accumulating an entire range result. */
 final class RangeChunkReader<T> implements ScoreRecordReader<InternalRow> {
 
     private static final int MAX_QUEUED_CHUNKS = 2;
+    private static final int MAX_PRODUCERS = Runtime.getRuntime().availableProcessors();
+    private static final ThreadPoolExecutor PRODUCERS =
+            createCachedThreadPool(
+                    MAX_PRODUCERS, "paimon-vector-range", new ArrayBlockingQueue<>(MAX_PRODUCERS));
 
     private final Deque<T> pending = new ArrayDeque<>(MAX_QUEUED_CHUNKS);
     private final FutureTask<Void> search;
+    private final Runnable runSearch;
+    private final CompletableFuture<Void> producerExited = new CompletableFuture<>();
+    private final ThreadPoolExecutor executor;
     private final IOFunction<T, RecordReader<InternalRow>> openChunk;
     private boolean started;
     private boolean closed;
     @Nullable private RecordReader<InternalRow> current;
 
     RangeChunkReader(Producer<T> producer, IOFunction<T, RecordReader<InternalRow>> openChunk) {
+        this(producer, openChunk, PRODUCERS);
+    }
+
+    RangeChunkReader(
+            Producer<T> producer,
+            IOFunction<T, RecordReader<InternalRow>> openChunk,
+            ThreadPoolExecutor executor) {
         this.openChunk = openChunk;
+        this.executor = executor;
         this.search =
                 new FutureTask<Void>(
                         () -> {
@@ -58,6 +78,14 @@ final class RangeChunkReader<T> implements ScoreRecordReader<InternalRow> {
                         synchronized (pending) {
                             pending.notifyAll();
                         }
+                    }
+                };
+        this.runSearch =
+                () -> {
+                    try {
+                        search.run();
+                    } finally {
+                        producerExited.complete(null);
                     }
                 };
     }
@@ -72,10 +100,8 @@ final class RangeChunkReader<T> implements ScoreRecordReader<InternalRow> {
                     return null;
                 }
                 if (!started) {
+                    executor.execute(runSearch);
                     started = true;
-                    Thread worker = new Thread(search, "paimon-vector-range");
-                    worker.setDaemon(true);
-                    worker.start();
                 }
                 reader = current;
             }
@@ -145,6 +171,12 @@ final class RangeChunkReader<T> implements ScoreRecordReader<InternalRow> {
             if (cause instanceof IOException) {
                 throw (IOException) cause;
             }
+            if (cause instanceof RuntimeException) {
+                throw (RuntimeException) cause;
+            }
+            if (cause instanceof Error) {
+                throw (Error) cause;
+            }
             throw new IOException("Vector range search failed.", cause);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -163,7 +195,14 @@ final class RangeChunkReader<T> implements ScoreRecordReader<InternalRow> {
             pending.notifyAll();
         }
         search.cancel(true);
-        closeCurrent();
+        try {
+            closeCurrent();
+        } finally {
+            // FutureTask cancellation can complete before the producer releases its resources.
+            if (started && !executor.remove(runSearch)) {
+                producerExited.join();
+            }
+        }
     }
 
     private void closeCurrent() throws IOException {

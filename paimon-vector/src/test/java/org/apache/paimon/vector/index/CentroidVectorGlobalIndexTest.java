@@ -68,6 +68,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -84,9 +85,12 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.paimon.predicate.VectorDistanceRange.atMost;
@@ -532,28 +536,21 @@ class CentroidVectorGlobalIndexTest {
             assertThat(opened.values()).allSatisfy(count -> assertThat(count.get()).isOne());
 
             if ("ivf-flat".equals(type)) {
-                ExecutorService parallel = Executors.newFixedThreadPool(2);
-                CountDownLatch openedShards = new CountDownLatch(2);
+                ExecutorService shared = Executors.newSingleThreadExecutor();
+                Thread caller = Thread.currentThread();
+                AtomicInteger openedShards = new AtomicInteger();
+                AtomicBoolean probedExecutor = new AtomicBoolean();
                 try (GlobalIndexReader full =
                         indexer.createReader(
                                 file -> {
                                     assertThat(file.filePath()).isNotEqualTo(router.filePath());
-                                    openedShards.countDown();
-                                    try {
-                                        if (!openedShards.await(5, TimeUnit.SECONDS)) {
-                                            throw new IOException(
-                                                    "Range shards were opened serially.");
-                                        }
-                                    } catch (InterruptedException e) {
-                                        Thread.currentThread().interrupt();
-                                        throw new IOException(e);
-                                    }
+                                    openedShards.incrementAndGet();
                                     return io.newInputStream(file.filePath());
                                 },
                                 metas,
                                 rowCount,
                                 null,
-                                parallel)) {
+                                shared)) {
                     List<RoaringNavigableMap64> fullRows =
                             Arrays.asList(
                                     new RoaringNavigableMap64(),
@@ -567,6 +564,19 @@ class CentroidVectorGlobalIndexTest {
                                                     Collections.emptyMap(),
                                                     null),
                                             (queryIndex, ids, scores) -> {
+                                                assertThat(Thread.currentThread()).isSameAs(caller);
+                                                if (probedExecutor.compareAndSet(false, true)) {
+                                                    try {
+                                                        shared.submit(() -> {})
+                                                                .get(5, TimeUnit.SECONDS);
+                                                    } catch (InterruptedException e) {
+                                                        Thread.currentThread().interrupt();
+                                                        throw new IOException(e);
+                                                    } catch (ExecutionException
+                                                            | TimeoutException e) {
+                                                        throw new IOException(e);
+                                                    }
+                                                }
                                                 for (long id : ids) {
                                                     fullRows.get(queryIndex).add(id);
                                                 }
@@ -574,8 +584,27 @@ class CentroidVectorGlobalIndexTest {
                             .isTrue();
                     assertThat(fullRows)
                             .allSatisfy(rows -> assertThat(rows).hasSize(vectors.length));
+                    assertThat(probedExecutor).isTrue();
+                    openedShards.set(0);
+                    try {
+                        assertThatThrownBy(
+                                        () ->
+                                                full.visitBatchVectorRangeSearch(
+                                                        new BatchVectorRangeSearch(
+                                                                new float[][] {vectors[0]},
+                                                                atMost(Float.MAX_VALUE),
+                                                                Collections.emptyMap(),
+                                                                null),
+                                                        (queryIndex, ids, scores) ->
+                                                                caller.interrupt()))
+                                .isInstanceOf(InterruptedIOException.class);
+                        assertThat(caller.isInterrupted()).isTrue();
+                        assertThat(openedShards.get()).isOne();
+                    } finally {
+                        Thread.interrupted();
+                    }
                 } finally {
-                    parallel.shutdownNow();
+                    shared.shutdownNow();
                 }
             }
 

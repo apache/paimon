@@ -26,8 +26,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -91,6 +96,120 @@ class RangeChunkReaderTest {
                             throw new AssertionError("Failed search opened a chunk.");
                         })) {
             assertThatThrownBy(failed::readBatch).isSameAs(failure);
+        }
+
+        for (Throwable cause :
+                new Throwable[] {
+                    new IllegalArgumentException("Invalid query"), new AssertionError("Failed")
+                }) {
+            try (RangeChunkReader<Integer> failed =
+                    new RangeChunkReader<>(
+                            consumer -> {
+                                if (cause instanceof RuntimeException) {
+                                    throw (RuntimeException) cause;
+                                }
+                                throw (Error) cause;
+                            },
+                            chunk -> {
+                                throw new AssertionError("Failed search opened a chunk.");
+                            })) {
+                assertThatThrownBy(failed::readBatch).isSameAs(cause);
+            }
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    @SuppressWarnings("unchecked")
+    void closeWaitsForProducerCleanup() throws Exception {
+        ScoreRecordReader<InternalRow> chunkReader = mock(ScoreRecordReader.class);
+        ScoreRecordIterator<InternalRow> batch = mock(ScoreRecordIterator.class);
+        when(chunkReader.readBatch()).thenReturn(batch);
+        CountDownLatch cleanupStarted = new CountDownLatch(1);
+        CountDownLatch releaseCleanup = new CountDownLatch(1);
+        RangeChunkReader<Integer> reader =
+                new RangeChunkReader<>(
+                        consumer -> {
+                            consumer.accept(1);
+                            try {
+                                new CountDownLatch(1).await();
+                            } catch (InterruptedException expected) {
+                                cleanupStarted.countDown();
+                                try {
+                                    releaseCleanup.await();
+                                } catch (InterruptedException interrupted) {
+                                    Thread.currentThread().interrupt();
+                                    throw new IOException(interrupted);
+                                }
+                            }
+                        },
+                        chunk -> chunkReader);
+        assertThat(reader.readBatch()).isSameAs(batch);
+        CompletableFuture<Void> closed =
+                CompletableFuture.runAsync(
+                        () -> {
+                            try {
+                                reader.close();
+                            } catch (IOException e) {
+                                throw new UncheckedIOException(e);
+                            }
+                        });
+        try {
+            assertThat(cleanupStarted.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThatThrownBy(() -> closed.get(100, TimeUnit.MILLISECONDS))
+                    .isInstanceOf(TimeoutException.class);
+        } finally {
+            releaseCleanup.countDown();
+            closed.get(5, TimeUnit.SECONDS);
+        }
+        verify(chunkReader).close();
+    }
+
+    @Test
+    @Timeout(10)
+    void closeRemovesProducerThatIsStillQueued() throws Exception {
+        CountDownLatch producerQueued = new CountDownLatch(1);
+        LinkedBlockingQueue<Runnable> queue =
+                new LinkedBlockingQueue<Runnable>() {
+                    @Override
+                    public boolean offer(Runnable task) {
+                        boolean accepted = super.offer(task);
+                        producerQueued.countDown();
+                        return accepted;
+                    }
+                };
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, queue);
+        CountDownLatch releaseWorker = new CountDownLatch(1);
+        try (RangeChunkReader<Integer> reader =
+                new RangeChunkReader<>(
+                        consumer -> {
+                            throw new AssertionError("Cancelled producer ran.");
+                        },
+                        chunk -> {
+                            throw new AssertionError("Cancelled producer produced a chunk.");
+                        },
+                        executor)) {
+            executor.submit(
+                    () -> {
+                        releaseWorker.await();
+                        return null;
+                    });
+            CompletableFuture<?> read =
+                    CompletableFuture.supplyAsync(
+                            () -> {
+                                try {
+                                    return reader.readBatch();
+                                } catch (IOException e) {
+                                    throw new UncheckedIOException(e);
+                                }
+                            });
+            assertThat(producerQueued.await(5, TimeUnit.SECONDS)).isTrue();
+            reader.close();
+            assertThat(read.get(5, TimeUnit.SECONDS)).isNull();
+            assertThat(queue).isEmpty();
+        } finally {
+            releaseWorker.countDown();
+            executor.shutdownNow();
         }
     }
 }
