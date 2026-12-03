@@ -399,6 +399,49 @@ Search applies the deletion vectors from its query snapshot before selecting
 top-K results, so logical deletes do not require rebuilding the index. Logical
 deletion does not physically remove vectors from existing index files.
 
+## Vector Range Search
+
+Use the Java API to retrieve rows within a distance threshold on a Data Evolution table with a
+single-vector column. A finite `maxDistance` includes rows with `distance <= maxDistance`.
+Results have no Top-K limit, and their order is unspecified.
+
+Use the distance units of the index metric.
+
+| Metric | Distance used for the threshold |
+|---|---|
+| L2 | Squared Euclidean distance. Finite negative distance estimates are treated as zero. |
+| Cosine | `1 - cosine similarity` |
+| Inner product | Negative dot product |
+
+The following example uses the cosine index on `embedding` built above.
+
+```java
+Table table = catalog.getTable(identifier);
+VectorRangeRead rangeRead = table.newVectorSearchBuilder()
+        .withVectorColumn("embedding")
+        .withVector(new float[] {1.0f, 2.0f, 3.0f})
+        .newVectorRangeRead(0.2);
+
+RowType projection = table.rowType().project(Collections.singletonList("id"));
+for (VectorRangeRead.Task task : rangeRead.plan()) {
+    try (RecordReader<InternalRow> reader = rangeRead.createReader(task, projection)) {
+        reader.forEachRemaining(row -> System.out.println(row.getInt(0)));
+    }
+}
+```
+
+Each task reads from the snapshot selected during planning. For batch queries, use
+`newBatchVectorRangeRead(maxDistance)` and call `searchBatch` on each task with the query
+vectors. The callback receives the query index and a chunk of row IDs and scores. Pass the
+chunk to `createBatchReader` to read the matching rows.
+
+Without a table or query search-mode setting, `detail` also searches uncovered rows using their
+original vectors. Set `vector-index.search-mode` to `fast` to restrict the search to index coverage.
+Range search probes all centroid shards and IVF lists and uses exhaustive DiskANN search by default.
+You can set `centroid.nprobe`, `ivf.nprobe`, or `diskann.l_search` to reduce search work. Narrower
+probing can miss matching rows. Quantized indexes use estimated distances and can miss rows whose
+original vectors satisfy the threshold even with full probing.
+
 ## Choose an Index Type
 
 | Index type | Layout | When to use it |
@@ -584,7 +627,8 @@ while one on `image_embedding` uses `nlist=512` and trains with half of its non-
 
 ## Search Options
 
-Search-time options are passed with each vector search request:
+The following options and defaults apply to Top-K vector search. See
+[Vector Range Search](#vector-range-search) for range search defaults.
 
 | Option | Default | Description |
 |---|---|---|
@@ -619,7 +663,7 @@ and Python can open and search concurrently for single and batch queries. The
 setting must be a positive integer and defaults to `32`. The number of splits
 also bounds concurrency. Set the option to `1` for serial shard searches.
 
-The setting applies to paimon-vindex and Lumina indexes. Parallel searches
+The setting applies to paimon-vindex and Lumina indexes. Parallel Top-K searches
 preserve score and row-ID tie ordering. Each shard can also use native search
 and I/O threads, so account for those threads and available memory when choosing
 the value. Python raw-vector fallback uses table read parallelism.
