@@ -25,6 +25,7 @@ import org.apache.paimon.options.VectorIndexOptions;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.predicate.VectorRangeThreshold;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.InnerTable;
 import org.apache.paimon.types.DataField;
@@ -169,21 +170,22 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
     }
 
     @Override
-    public VectorRangeRead newVectorRangeRead(double maxDistance) {
+    public VectorRangeRead newVectorRangeRead(VectorRangeThreshold threshold) {
         checkNotNull(vector, "Vector must be set via withVector()");
-        VectorRangeRead read = createVectorRangeRead(vector, maxDistance);
+        VectorRangeRead read = createVectorRangeRead(vector, threshold);
         read.validateQuery(vector);
         return read;
     }
 
     @Override
-    public VectorRangeRead newBatchVectorRangeRead(double maxDistance) {
-        return createVectorRangeRead(null, maxDistance);
+    public VectorRangeRead newBatchVectorRangeRead(VectorRangeThreshold threshold) {
+        return createVectorRangeRead(null, threshold);
     }
 
-    private VectorRangeRead createVectorRangeRead(@Nullable float[] query, double maxDistance) {
+    private VectorRangeRead createVectorRangeRead(
+            @Nullable float[] query, VectorRangeThreshold threshold) {
         validateSearch();
-        checkArgument(Double.isFinite(maxDistance), "Maximum vector distance must be finite.");
+        checkNotNull(threshold, "Vector range threshold must be set.");
         checkNotNull(vectorColumn, "Vector column must be set via withVectorColumn()");
         checkArgument(
                 multiVector == null && !VectorIndexUtils.isMultiVector(vectorColumn.type()),
@@ -195,7 +197,7 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
                 table,
                 vectorColumn,
                 query,
-                maxDistance,
+                threshold,
                 options,
                 partitionFilter,
                 filter,

@@ -71,6 +71,7 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
@@ -96,6 +97,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
+import static org.apache.paimon.predicate.VectorRangeThreshold.maxDistance;
 import static org.apache.paimon.table.source.DeletionVectorTestUtils.commitDeletionVectors;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -106,6 +108,14 @@ public class VectorSearchBuilderTest extends TableTestBase {
     private static final String VECTOR_FIELD_NAME = "vec";
     private static final int DIMENSION = 2;
 
+    @ParameterizedTest
+    @ValueSource(doubles = {Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY})
+    public void testRangeThresholdRequiresFiniteMaximumDistance(double value) {
+        assertThatThrownBy(() -> maxDistance(value))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Maximum vector distance must be finite");
+    }
+
     @Test
     public void testBatchVectorRangeReadStreamsRawMatchesInChunks() throws Exception {
         catalog.createTable(identifier(), schemaDefault(), false);
@@ -115,11 +125,12 @@ public class VectorSearchBuilderTest extends TableTestBase {
         VectorRangeRead read =
                 table.newVectorSearchBuilder()
                         .withVectorColumn(VECTOR_FIELD_NAME)
-                        .newBatchVectorRangeRead(0.5);
+                        .newBatchVectorRangeRead(maxDistance(0.5));
+        VectorRangeRead workerRead = InstantiationUtil.clone(read);
         RoaringNavigableMap64 matched = new RoaringNavigableMap64();
         AtomicInteger chunks = new AtomicInteger();
         for (VectorRangeRead.Task task : read.plan()) {
-            read.searchBatch(
+            workerRead.searchBatch(
                     task,
                     new float[][] {{0, 0}, {1, 0}},
                     (query, ids, scores) -> {
@@ -140,7 +151,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                         table.newVectorSearchBuilder()
                                 .withVectorColumn(VECTOR_FIELD_NAME)
                                 .withOption(CoreOptions.VECTOR_INDEX_SEARCH_MODE.key(), "fast")
-                                .newBatchVectorRangeRead(0.5)
+                                .newBatchVectorRangeRead(maxDistance(0.5))
                                 .plan())
                 .isEmpty();
     }
@@ -159,7 +170,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                 protectedTable
                         .newVectorSearchBuilder()
                         .withVectorColumn(VECTOR_FIELD_NAME)
-                        .newBatchVectorRangeRead(0.5);
+                        .newBatchVectorRangeRead(maxDistance(0.5));
         List<VectorRangeRead.Task> tasks = read.plan();
         long originalTagCount = table.tagManager().tagCount();
         String readTag = read.createReadProtectionTag(tasks);
@@ -202,7 +213,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                         .newVectorSearchBuilder()
                         .withVectorColumn(VECTOR_FIELD_NAME)
                         .withVector(new float[] {0, 0})
-                        .newVectorRangeRead(0.25);
+                        .newVectorRangeRead(maxDistance(0.25));
         List<VectorRangeRead.Task> tasks = read.plan();
         assertThat(tasks).hasSize(1);
         long tagsBefore = table.tagManager().tagCount();
@@ -239,7 +250,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                 tagged.newVectorSearchBuilder()
                         .withVectorColumn(VECTOR_FIELD_NAME)
                         .withFilter(new PredicateBuilder(table.rowType()).greaterThan(0, 0))
-                        .newBatchVectorRangeRead(0.5);
+                        .newBatchVectorRangeRead(maxDistance(0.5));
         List<Integer> ids = new ArrayList<>();
         for (VectorRangeRead.Task task : read.plan()) {
             read.searchBatch(
@@ -276,7 +287,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                         .withVectorColumn(VECTOR_FIELD_NAME)
                         .withVector(new float[] {0, 0})
                         .withFilter(new PredicateBuilder(table.rowType()).greaterThan(0, 0))
-                        .newVectorRangeRead(0.25);
+                        .newVectorRangeRead(maxDistance(0.25));
         List<VectorRangeRead.Task> tasks = range.plan();
         assertThat(tasks).hasSize(2);
         write(table, GenericRow.of(5, new GenericArray(new float[] {0, 0})));

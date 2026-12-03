@@ -402,7 +402,8 @@ deletion does not physically remove vectors from existing index files.
 ## Vector Range Search
 
 Use the Java API to retrieve rows within a distance threshold on a Data Evolution table with a
-single-vector column. A finite `maxDistance` includes rows with `distance <= maxDistance`.
+single-vector column. Pass `VectorRangeThreshold.maxDistance(...)` with a finite upper bound.
+Rows match when their distance is less than or equal to this bound.
 Results have no Top-K limit, and their order is unspecified.
 
 Use the distance units of the index metric.
@@ -420,7 +421,7 @@ Table table = catalog.getTable(identifier);
 VectorRangeRead rangeRead = table.newVectorSearchBuilder()
         .withVectorColumn("embedding")
         .withVector(new float[] {1.0f, 2.0f, 3.0f})
-        .newVectorRangeRead(0.2);
+        .newVectorRangeRead(VectorRangeThreshold.maxDistance(0.2));
 
 RowType projection = table.rowType().project(Collections.singletonList("id"));
 for (VectorRangeRead.Task task : rangeRead.plan()) {
@@ -431,9 +432,9 @@ for (VectorRangeRead.Task task : rangeRead.plan()) {
 ```
 
 Each task reads from the snapshot selected during planning. For batch queries, use
-`newBatchVectorRangeRead(maxDistance)` and call `searchBatch` on each task with the query
-vectors. The callback receives the query index and a chunk of row IDs and scores. Pass the
-chunk to `createBatchReader` to read the matching rows.
+`newBatchVectorRangeRead(VectorRangeThreshold.maxDistance(0.2))` and call `searchBatch` on
+each task with the query vectors. The callback receives the query index and a chunk of row IDs
+and scores. Pass the chunk to `createBatchReader` to read the matching rows.
 
 Without a table or query search-mode setting, `detail` also searches uncovered rows using their
 original vectors. Set `vector-index.search-mode` to `fast` to restrict the search to index coverage.

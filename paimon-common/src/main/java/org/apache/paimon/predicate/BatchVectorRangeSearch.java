@@ -26,6 +26,7 @@ import java.io.IOException;
 import java.util.Map;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
+import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
 /** A batch of single-vector queries sharing a threshold, index options and row filter. */
 public final class BatchVectorRangeSearch {
@@ -33,19 +34,18 @@ public final class BatchVectorRangeSearch {
     public static final int CHUNK_SIZE = 4096;
 
     private final float[][] vectors;
-    private final double maxDistance;
+    private final VectorRangeThreshold threshold;
     private final Map<String, String> options;
     @Nullable private final RoaringNavigableMap64 includeRowIds;
 
     public BatchVectorRangeSearch(
             float[][] vectors,
-            double maxDistance,
+            VectorRangeThreshold threshold,
             Map<String, String> options,
             @Nullable RoaringNavigableMap64 includeRowIds) {
         checkArgument(vectors.length > 0, "Vector query batch must not be empty.");
-        checkArgument(Double.isFinite(maxDistance), "Maximum vector distance must be finite.");
         this.vectors = vectors;
-        this.maxDistance = maxDistance;
+        this.threshold = checkNotNull(threshold, "Vector range threshold must be set.");
         this.options = options;
         this.includeRowIds = includeRowIds;
     }
@@ -54,8 +54,8 @@ public final class BatchVectorRangeSearch {
         return vectors;
     }
 
-    public double maxDistance() {
-        return maxDistance;
+    public VectorRangeThreshold threshold() {
+        return threshold;
     }
 
     public Map<String, String> options() {
@@ -72,7 +72,7 @@ public final class BatchVectorRangeSearch {
                 ? this
                 : new BatchVectorRangeSearch(
                         vectors,
-                        maxDistance,
+                        threshold,
                         options,
                         VectorSearchUtils.offsetRowIds(includeRowIds, from, to));
     }

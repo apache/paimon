@@ -21,6 +21,7 @@ package org.apache.paimon.table.source;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.VectorRangeThreshold;
 
 import java.io.Serializable;
 import java.util.Map;
@@ -68,20 +69,19 @@ public interface VectorSearchBuilder extends Serializable {
     VectorRead newVectorRead();
 
     /**
-     * Creates an uncapped Data Evolution read for rows with distance at most {@code maxDistance}.
-     * Supported distances are squared L2, one minus cosine similarity, and negative inner product,
-     * according to the index metric. Quantized indexes use estimated distances. Search options can
-     * restrict how much of an index is probed.
+     * Creates an uncapped Data Evolution read for rows that match the threshold. Distances are
+     * squared L2, one minus cosine similarity, or negative inner product, depending on the index
+     * metric. Quantized indexes use estimated distances. Search options can restrict probing.
      */
-    default VectorRangeRead newVectorRangeRead(double maxDistance) {
+    default VectorRangeRead newVectorRangeRead(VectorRangeThreshold threshold) {
         throw new UnsupportedOperationException("This table does not support vector range search.");
     }
 
     /**
      * Plans range searches for batches supplied by a query engine on its workers. Uses the same
-     * distance threshold as {@link #newVectorRangeRead(double)}.
+     * threshold semantics as {@link #newVectorRangeRead(VectorRangeThreshold)}.
      */
-    default VectorRangeRead newBatchVectorRangeRead(double maxDistance) {
+    default VectorRangeRead newBatchVectorRangeRead(VectorRangeThreshold threshold) {
         throw new UnsupportedOperationException(
                 "This table does not support batch vector range search.");
     }

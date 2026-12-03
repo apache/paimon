@@ -67,6 +67,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.apache.paimon.predicate.VectorRangeThreshold.maxDistance;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -145,7 +146,10 @@ public class NativeVectorGlobalIndexTest {
             assertThat(
                             reader.visitBatchVectorRangeSearch(
                                     new BatchVectorRangeSearch(
-                                            queries, 0.25, Collections.emptyMap(), allow),
+                                            queries,
+                                            maxDistance(0.25),
+                                            Collections.emptyMap(),
+                                            allow),
                                     collect))
                     .isTrue();
             assertThat(hits)
@@ -157,7 +161,7 @@ public class NativeVectorGlobalIndexTest {
                             reader.visitBatchVectorRangeSearch(
                                     new BatchVectorRangeSearch(
                                             queries,
-                                            Math.nextDown(0.25),
+                                            maxDistance(Math.nextDown(0.25)),
                                             Collections.emptyMap(),
                                             allow),
                                     collect))

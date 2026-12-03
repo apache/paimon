@@ -35,6 +35,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.BatchVectorRangeSearch;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.VectorRangeThreshold;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.reader.ScoreRecordIterator;
 import org.apache.paimon.table.FileStoreTable;
@@ -82,7 +83,7 @@ public final class VectorRangeRead implements Serializable {
     private final FileStoreTable table;
     private final DataField vectorColumn;
     @Nullable private final float[] vector;
-    private final double maxDistance;
+    private final VectorRangeThreshold threshold;
     private final Map<String, String> options;
     @Nullable private final PartitionPredicate partitionFilter;
     @Nullable private final Predicate filter;
@@ -92,7 +93,7 @@ public final class VectorRangeRead implements Serializable {
             FileStoreTable table,
             DataField vectorColumn,
             @Nullable float[] vector,
-            double maxDistance,
+            VectorRangeThreshold threshold,
             Map<String, String> options,
             @Nullable PartitionPredicate partitionFilter,
             @Nullable Predicate filter,
@@ -100,7 +101,7 @@ public final class VectorRangeRead implements Serializable {
         this.table = table;
         this.vectorColumn = vectorColumn;
         this.vector = vector == null ? null : vector.clone();
-        this.maxDistance = maxDistance;
+        this.threshold = threshold;
         this.options = new HashMap<>(options);
         Map<String, String> effective = new HashMap<>(table.options());
         effective.putAll(options);
@@ -472,7 +473,7 @@ public final class VectorRangeRead implements Serializable {
                         openReader(index, range, indexer, candidates.shardFilter)) {
                     if (reader.visitBatchVectorRangeSearch(
                             new BatchVectorRangeSearch(
-                                    queries, maxDistance, options, candidates.rows),
+                                    queries, threshold, options, candidates.rows),
                             consumer)) {
                         return;
                     }
@@ -554,6 +555,7 @@ public final class VectorRangeRead implements Serializable {
                 throws IOException {
             long[] hitIds = new long[vectors.size()];
             float[] scores = new float[vectors.size()];
+            double maxDistance = threshold.maxDistance();
             for (int query = 0; query < queries.length; query++) {
                 int size = 0;
                 for (int i = 0; i < vectors.size(); i++) {

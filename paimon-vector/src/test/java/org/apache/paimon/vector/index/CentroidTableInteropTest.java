@@ -62,6 +62,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
+import static org.apache.paimon.predicate.VectorRangeThreshold.maxDistance;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -233,7 +234,7 @@ class CentroidTableInteropTest {
                 table.newVectorSearchBuilder()
                         .withVectorColumn("v")
                         .withFilter(filter)
-                        .newBatchVectorRangeRead(Float.MAX_VALUE);
+                        .newBatchVectorRangeRead(maxDistance(Float.MAX_VALUE));
         List<Long> first = new ArrayList<>();
         List<Long> second = new ArrayList<>();
         int initialOpens = fileIO.dataFileOpens.get();

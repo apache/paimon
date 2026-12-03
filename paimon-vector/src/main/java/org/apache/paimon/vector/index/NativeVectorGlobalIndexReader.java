@@ -157,7 +157,7 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
         }
         float[] packed = queries.pack(this);
         String metric = nativeMeta.metric();
-        double maxDistance = search.maxDistance();
+        double maxDistance = search.threshold().maxDistance();
         if (maxDistance < -Float.MAX_VALUE || ("l2".equals(metric) && maxDistance < 0)) {
             return true;
         }
