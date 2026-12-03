@@ -27,9 +27,9 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Pair;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -68,12 +68,20 @@ public class SimpleStatsConverter {
         List<Object> minValues = new ArrayList<>();
         List<Object> maxValues = new ArrayList<>();
         List<Long> nullCounts = new ArrayList<>();
+        BoundingBox[] geometryBounds = null;
         for (int i = 0; i < stats.length; i++) {
             SimpleColStats colStats = stats[i];
             if (colStats.isNone()) {
                 continue;
             }
 
+            BoundingBox bbox = colStats.geometryBounds();
+            if (bbox != null) {
+                if (geometryBounds == null) {
+                    geometryBounds = new BoundingBox[stats.length];
+                }
+                geometryBounds[fields.size()] = bbox;
+            }
             fields.add(rowType.getFields().get(i).name());
             minValues.add(colStats.min());
             maxValues.add(colStats.max());
@@ -89,7 +97,9 @@ public class SimpleStatsConverter {
                         serializer.toBinaryRow(GenericRow.of(minValues.toArray())).copy(),
                         serializer.toBinaryRow(GenericRow.of(maxValues.toArray())).copy(),
                         BinaryArray.fromLongArray(nullCounts.toArray(new Long[0])),
-                        geometryBounds(stats));
+                        geometryBounds == null
+                                ? Collections.emptyList()
+                                : Arrays.asList(geometryBounds).subList(0, fields.size()));
         return Pair.of(fields.size() == rowType.getFieldCount() ? null : fields, simpleStats);
     }
 
@@ -98,29 +108,24 @@ public class SimpleStatsConverter {
         GenericRow minValues = new GenericRow(rowFieldCount);
         GenericRow maxValues = new GenericRow(rowFieldCount);
         Long[] nullCounts = new Long[rowFieldCount];
+        BoundingBox[] geometryBounds = null;
         for (int i = 0; i < rowFieldCount; i++) {
-            minValues.setField(i, stats[i].min());
-            maxValues.setField(i, stats[i].max());
-            nullCounts[i] = stats[i].nullCount();
+            SimpleColStats colStats = stats[i];
+            minValues.setField(i, colStats.min());
+            maxValues.setField(i, colStats.max());
+            nullCounts[i] = colStats.nullCount();
+            BoundingBox bbox = colStats.geometryBounds();
+            if (bbox != null) {
+                if (geometryBounds == null) {
+                    geometryBounds = new BoundingBox[rowFieldCount];
+                }
+                geometryBounds[i] = bbox;
+            }
         }
         return new SimpleStats(
                 serializer.toBinaryRow(minValues).copy(),
                 serializer.toBinaryRow(maxValues).copy(),
                 BinaryArray.fromLongArray(nullCounts),
-                geometryBounds(stats));
-    }
-
-    private Map<Integer, BoundingBox> geometryBounds(SimpleColStats[] stats) {
-        Map<Integer, BoundingBox> bounds = null;
-        for (int i = 0; i < stats.length; i++) {
-            BoundingBox bbox = stats[i].geometryBounds();
-            if (bbox != null) {
-                if (bounds == null) {
-                    bounds = new LinkedHashMap<>();
-                }
-                bounds.put(rowType.getFields().get(i).id(), bbox);
-            }
-        }
-        return bounds == null ? Collections.emptyMap() : bounds;
+                geometryBounds == null ? Collections.emptyList() : Arrays.asList(geometryBounds));
     }
 }

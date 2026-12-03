@@ -33,10 +33,13 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.EdgeAlgorithm;
 
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -51,10 +54,16 @@ public class GeospatialTypeTableTest extends TableTestBase {
     private static final byte[] POINT_3_4_WKB =
             new byte[] {1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x08, 0x40, 0, 0, 0, 0, 0, 0, 0x10, 0x40};
 
-    @Test
-    public void testReadWriteAndStats() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testReadWriteAndStats(boolean denseStats) throws Exception {
         createTableDefault();
-        FileStoreTable table = getTableDefault();
+        FileStoreTable table =
+                getTableDefault()
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.METADATA_STATS_DENSE_STORE.key(),
+                                        Boolean.toString(denseStats)));
 
         assertThat(table.schema().fields().get(1).type())
                 .isEqualTo(DataTypes.GEOMETRY("EPSG:3857"));
@@ -96,16 +105,24 @@ public class GeospatialTypeTableTest extends TableTestBase {
         assertThat(file.fileFormat()).isEqualTo(CoreOptions.FILE_FORMAT_PARQUET);
 
         SimpleStats stats = file.valueStats();
-        assertThat(stats.minValues().isNullAt(1)).isTrue();
-        assertThat(stats.maxValues().isNullAt(1)).isTrue();
-        assertThat(stats.nullCounts().getLong(1)).isEqualTo(1L);
-        assertThat(stats.minValues().isNullAt(2)).isTrue();
-        assertThat(stats.maxValues().isNullAt(2)).isTrue();
-        assertThat(stats.nullCounts().getLong(2)).isEqualTo(1L);
-        int geomFieldId = table.rowType().getField("geom").id();
+        List<String> statsColumns =
+                denseStats ? file.valueStatsCols() : table.rowType().getFieldNames();
+        int geomPosition = statsColumns.indexOf("geom");
+        int geogPosition = statsColumns.indexOf("geog");
+        assertThat(geomPosition).isEqualTo(denseStats ? 0 : 1);
+        assertThat(stats.minValues().isNullAt(geomPosition)).isTrue();
+        assertThat(stats.maxValues().isNullAt(geomPosition)).isTrue();
+        assertThat(stats.nullCounts().getLong(geomPosition)).isEqualTo(1L);
+        assertThat(stats.minValues().isNullAt(geogPosition)).isTrue();
+        assertThat(stats.maxValues().isNullAt(geogPosition)).isTrue();
+        assertThat(stats.nullCounts().getLong(geogPosition)).isEqualTo(1L);
+
+        BoundingBox expectedBounds = BoundingBox.of(1, 2, 3, 4);
         assertThat(stats.geometryBounds())
-                .containsOnlyKeys(geomFieldId)
-                .containsEntry(geomFieldId, BoundingBox.of(1, 2, 3, 4));
+                .hasSize(stats.nullCounts().size())
+                .filteredOn(Objects::nonNull)
+                .containsExactly(expectedBounds);
+        assertThat(stats.geometryBounds().get(geomPosition)).isEqualTo(expectedBounds);
 
         DataOutputSerializer out = new DataOutputSerializer(256);
         split.serialize(out);
@@ -122,6 +139,7 @@ public class GeospatialTypeTableTest extends TableTestBase {
                 .column("geog", DataTypes.GEOGRAPHY("OGC:CRS84", EdgeAlgorithm.KARNEY))
                 .column("geometries", DataTypes.ARRAY(DataTypes.GEOMETRY()))
                 .option(CoreOptions.FILE_FORMAT.key(), CoreOptions.FILE_FORMAT_PARQUET)
+                .option("fields.id.stats-mode", "none")
                 .build();
     }
 }

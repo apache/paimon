@@ -33,9 +33,7 @@ import org.apache.paimon.types.RowType;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 
 import static org.apache.paimon.data.BinaryRow.EMPTY_ROW;
@@ -50,11 +48,11 @@ import static org.apache.paimon.utils.SerializationUtils.serializeBinaryRow;
  *   <li>minValues: the minimum values of the columns
  *   <li>maxValues: the maximum values of the columns
  *   <li>nullCounts: the number of nulls of the columns
- *   <li>geometryBounds: optional XY envelopes for geometry value columns by field ID
+ *   <li>geometryBounds: optional XY envelopes in the same column order as nullCounts
  * </ul>
  *
- * <p>All statistics are stored in the form of a Binary, which can significantly reduce its memory
- * consumption, but the cost is that the column type needs to be known when getting.
+ * <p>Scalar statistics are kept in binary form to reduce memory use. Reading min and max values
+ * requires the column types.
  *
  * @since 0.9.0
  */
@@ -70,7 +68,6 @@ public class SimpleStats {
                             "_GEOMETRY_BOUNDS",
                             new ArrayType(
                                     RowType.builder()
-                                            .field("_FIELD_ID", DataTypes.INT().notNull())
                                             .field("_MIN_X", DataTypes.DOUBLE().notNull())
                                             .field("_MIN_Y", DataTypes.DOUBLE().notNull())
                                             .field("_MAX_X", DataTypes.DOUBLE().notNull())
@@ -89,24 +86,24 @@ public class SimpleStats {
     private final BinaryRow minValues;
     private final BinaryRow maxValues;
     private final BinaryArray nullCounts;
-    private final Map<Integer, BoundingBox> geometryBounds;
+    private final List<BoundingBox> geometryBounds;
 
     public SimpleStats(BinaryRow minValues, BinaryRow maxValues, BinaryArray nullCounts) {
-        this(minValues, maxValues, nullCounts, Collections.emptyMap());
+        this(minValues, maxValues, nullCounts, Collections.emptyList());
     }
 
     public SimpleStats(
             BinaryRow minValues,
             BinaryRow maxValues,
             BinaryArray nullCounts,
-            Map<Integer, BoundingBox> geometryBounds) {
+            List<BoundingBox> geometryBounds) {
         this.minValues = minValues;
         this.maxValues = maxValues;
         this.nullCounts = nullCounts;
         this.geometryBounds =
                 geometryBounds.isEmpty()
-                        ? Collections.emptyMap()
-                        : Collections.unmodifiableMap(new LinkedHashMap<>(geometryBounds));
+                        ? Collections.emptyList()
+                        : Collections.unmodifiableList(new ArrayList<>(geometryBounds));
     }
 
     public BinaryRow minValues() {
@@ -121,8 +118,11 @@ public class SimpleStats {
         return nullCounts;
     }
 
-    /** Optional geometry bounds keyed by the source schema's field IDs. */
-    public Map<Integer, BoundingBox> geometryBounds() {
+    /**
+     * Bounds in the same column order as {@link #nullCounts()}, with nulls for missing entries.
+     * Returns an empty list if the file has no geometry bounds.
+     */
+    public List<BoundingBox> geometryBounds() {
         return geometryBounds;
     }
 
@@ -134,17 +134,14 @@ public class SimpleStats {
     public InternalRow toRow() {
         GenericArray bounds = null;
         if (!geometryBounds.isEmpty()) {
-            List<InternalRow> rows = new ArrayList<>(geometryBounds.size());
-            geometryBounds.forEach(
-                    (id, bbox) ->
-                            rows.add(
-                                    GenericRow.of(
-                                            id,
-                                            bbox.minX(),
-                                            bbox.minY(),
-                                            bbox.maxX(),
-                                            bbox.maxY())));
-            bounds = new GenericArray(rows.toArray());
+            InternalRow[] rows = new InternalRow[geometryBounds.size()];
+            for (int i = 0; i < rows.length; i++) {
+                BoundingBox bbox = geometryBounds.get(i);
+                if (bbox != null) {
+                    rows[i] = GenericRow.of(bbox.minX(), bbox.minY(), bbox.maxX(), bbox.maxY());
+                }
+            }
+            bounds = new GenericArray(rows);
         }
         return GenericRow.of(
                 serializeBinaryRow(minValues), serializeBinaryRow(maxValues), nullCounts, bounds);
@@ -154,17 +151,20 @@ public class SimpleStats {
         BinaryRow minValues = deserializeBinaryRow(row.getBinary(0));
         BinaryRow maxValues = deserializeBinaryRow(row.getBinary(1));
         InternalArray nullCounts = row.getArray(2);
-        Map<Integer, BoundingBox> bounds = Collections.emptyMap();
+        List<BoundingBox> bounds = Collections.emptyList();
         if (row.getFieldCount() > 3 && !row.isNullAt(3)) {
-            bounds = new LinkedHashMap<>();
             InternalArray entries = row.getArray(3);
+            bounds = new ArrayList<>(entries.size());
             for (int i = 0; i < entries.size(); i++) {
-                InternalRow entry = entries.getRow(i, 5);
-                bounds.put(
-                        entry.getInt(0),
-                        BoundingBox.of(
-                                entry.getDouble(1), entry.getDouble(2),
-                                entry.getDouble(3), entry.getDouble(4)));
+                if (entries.isNullAt(i)) {
+                    bounds.add(null);
+                } else {
+                    InternalRow entry = entries.getRow(i, 4);
+                    bounds.add(
+                            BoundingBox.of(
+                                    entry.getDouble(0), entry.getDouble(1),
+                                    entry.getDouble(2), entry.getDouble(3)));
+                }
             }
         }
         if (minValues.getFieldCount() == 0
