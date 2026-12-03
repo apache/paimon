@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import io
 import os
 import pickle
 import signal
@@ -99,15 +100,24 @@ class _RecordingFileIO(FileIO):
         self.properties = options
         self.filesystem = _RecordingFileSystem(name)
         self.calls = []
+        self.input_stream_factory = None
+        self.output_stream_factory = None
+        self.output_stream_failure = None
 
     def _record(self, operation, *paths):
         self.calls.append((operation,) + paths)
         return (self.name, operation) + paths
 
     def new_input_stream(self, path: str):
+        if self.input_stream_factory is not None:
+            return self.input_stream_factory()
         return self._record("read", path)
 
     def new_output_stream(self, path: str):
+        if self.output_stream_failure is not None:
+            raise self.output_stream_failure
+        if self.output_stream_factory is not None:
+            return self.output_stream_factory()
         return self._record("write", path)
 
     def get_file_status(self, path: str):
@@ -171,6 +181,38 @@ class _RecordingFactory:
         file_io = _RecordingFileIO(name, options)
         self.calls.append((path, options, file_io))
         return file_io
+
+
+class _FailingInputStream:
+    def __init__(self):
+        self.closed = False
+        self._failed = False
+
+    def read(self, size=-1):
+        if not self._failed:
+            self._failed = True
+            raise ConnectionResetError("cache connection reset")
+        return b"cache"
+
+    def seek(self, offset, whence=0):
+        return offset
+
+    def tell(self):
+        return 0
+
+    def close(self):
+        self.closed = True
+
+
+class _FailingOutputStream:
+    def write(self, data):
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        raise ConnectionResetError("cache connection reset")
 
 
 class _LocalArrowFileIO(_RecordingFileIO):
@@ -244,6 +286,52 @@ class CachePolicyFileIOTest(unittest.TestCase):
             io.new_input_stream(path)
         for operation in ("read", "write"):
             self.assertIn("origin-endpoint", to_vortex_specified(io, path, operation)[1]["endpoint"])
+
+    def test_input_stream_failure_reopens_origin_and_disables_cache(self):
+        factory = _RecordingFactory()
+        file_io = CachePolicyFileIO.create(TABLE_ROOT, _options(), factory)
+        file_io._get_cache_file_io(DATA_PATH, "read")
+        cache = factory.calls[1][2]
+        origin = file_io._origin_file_io
+        cache_stream = _FailingInputStream()
+        cache.input_stream_factory = lambda: cache_stream
+        origin.input_stream_factory = lambda: io.BytesIO(b"origin")
+
+        stream = file_io.new_input_stream(DATA_PATH)
+        self.assertEqual(b"origin", stream.read())
+        stream.close()
+        self.assertTrue(file_io._cache_unavailable)
+        self.assertTrue(cache_stream.closed)
+        self.assertEqual(b"origin", file_io.new_input_stream(DATA_PATH).read())
+        file_io.close()
+
+    def test_output_stream_create_failure_falls_back_but_stream_failure_does_not_retry(self):
+        factory = _RecordingFactory()
+        file_io = CachePolicyFileIO.create(TABLE_ROOT, _options(), factory)
+        file_io._get_cache_file_io(DATA_PATH, "write")
+        cache = factory.calls[1][2]
+        origin = file_io._origin_file_io
+        origin.output_stream_factory = lambda: io.BytesIO()
+        cache.output_stream_failure = ConnectionRefusedError("cache unavailable")
+
+        output = file_io.new_output_stream(DATA_PATH)
+        output.write(b"origin")
+        output.close()
+        self.assertTrue(file_io._cache_unavailable)
+        file_io.close()
+
+        factory = _RecordingFactory()
+        file_io = CachePolicyFileIO.create(TABLE_ROOT, _options(), factory)
+        file_io._get_cache_file_io(DATA_PATH, "write")
+        cache = factory.calls[1][2]
+        origin = file_io._origin_file_io
+        cache.output_stream_factory = _FailingOutputStream
+        output = file_io.new_output_stream(DATA_PATH)
+        with self.assertRaises(ConnectionResetError):
+            output.close()
+        self.assertTrue(file_io._cache_unavailable)
+        self.assertFalse(any(call[0] == "write" for call in origin.calls))
+        file_io.close()
 
     def test_vortex_writer_selects_write_options(self):
         from unittest.mock import MagicMock

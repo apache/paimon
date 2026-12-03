@@ -228,12 +228,48 @@ public class CachePolicyFileIO implements FileIO, HadoopOptionsProvider {
 
     @Override
     public SeekableInputStream newInputStream(Path path) throws IOException {
-        return execute(path, "read", io -> io.newInputStream(path));
+        FileIO delegate = fileIO(path, "read");
+        try {
+            SeekableInputStream stream = delegate.newInputStream(path);
+            return delegate == origin
+                    ? stream
+                    : new CachePolicyInputStream(path, stream, origin, this);
+        } catch (IOException | RuntimeException failure) {
+            if (delegate == origin || !CacheConnectionFailure.isConnectionFailure(failure)) {
+                throw failure;
+            }
+            disableCache(path, "read", failure);
+            try {
+                return origin.newInputStream(path);
+            } catch (IOException | RuntimeException originFailure) {
+                if (originFailure != failure) {
+                    originFailure.addSuppressed(failure);
+                }
+                throw originFailure;
+            }
+        }
     }
 
     @Override
     public PositionOutputStream newOutputStream(Path path, boolean overwrite) throws IOException {
-        return execute(path, "write", io -> io.newOutputStream(path, overwrite));
+        FileIO delegate = fileIO(path, "write");
+        try {
+            PositionOutputStream stream = delegate.newOutputStream(path, overwrite);
+            return delegate == origin ? stream : new CachePolicyOutputStream(path, stream, this);
+        } catch (IOException | RuntimeException failure) {
+            if (delegate == origin || !CacheConnectionFailure.isConnectionFailure(failure)) {
+                throw failure;
+            }
+            disableCache(path, "write", failure);
+            try {
+                return origin.newOutputStream(path, overwrite);
+            } catch (IOException | RuntimeException originFailure) {
+                if (originFailure != failure) {
+                    originFailure.addSuppressed(failure);
+                }
+                throw originFailure;
+            }
+        }
     }
 
     @Override
@@ -377,5 +413,252 @@ public class CachePolicyFileIO implements FileIO, HadoopOptionsProvider {
         try (FileIO cacheToClose = current) {
             origin.close();
         }
+    }
+
+    private static final class CachePolicyInputStream extends SeekableInputStream {
+
+        private final Path path;
+        private final FileIO origin;
+        private final CachePolicyFileIO owner;
+        private SeekableInputStream delegate;
+        private long position;
+        private boolean closed;
+
+        private CachePolicyInputStream(
+                Path path, SeekableInputStream delegate, FileIO origin, CachePolicyFileIO owner) {
+            this.path = path;
+            this.delegate = delegate;
+            this.origin = origin;
+            this.owner = owner;
+        }
+
+        @Override
+        public int read() throws IOException {
+            try {
+                int result = delegate.read();
+                if (result >= 0) {
+                    position++;
+                }
+                return result;
+            } catch (IOException | RuntimeException failure) {
+                int result = retryOnOrigin(failure, stream -> stream.read());
+                if (result >= 0) {
+                    position++;
+                }
+                return result;
+            }
+        }
+
+        @Override
+        public int read(byte[] bytes, int offset, int length) throws IOException {
+            try {
+                int result = delegate.read(bytes, offset, length);
+                if (result > 0) {
+                    position += result;
+                }
+                return result;
+            } catch (IOException | RuntimeException failure) {
+                int result = retryOnOrigin(failure, stream -> stream.read(bytes, offset, length));
+                if (result > 0) {
+                    position += result;
+                }
+                return result;
+            }
+        }
+
+        @Override
+        public long skip(long count) throws IOException {
+            try {
+                long skipped = delegate.skip(count);
+                if (skipped > 0) {
+                    position += skipped;
+                }
+                return skipped;
+            } catch (IOException | RuntimeException failure) {
+                long result = retryOnOrigin(failure, stream -> stream.skip(count));
+                if (result > 0) {
+                    position += result;
+                }
+                return result;
+            }
+        }
+
+        @Override
+        public int available() throws IOException {
+            try {
+                return delegate.available();
+            } catch (IOException | RuntimeException failure) {
+                return retryOnOrigin(failure, stream -> stream.available());
+            }
+        }
+
+        @Override
+        public void seek(long desired) throws IOException {
+            try {
+                delegate.seek(desired);
+                position = desired;
+            } catch (IOException | RuntimeException failure) {
+                retryOnOrigin(
+                        failure,
+                        stream -> {
+                            stream.seek(desired);
+                            return null;
+                        });
+                position = desired;
+            }
+        }
+
+        @Override
+        public long getPos() throws IOException {
+            try {
+                position = delegate.getPos();
+                return position;
+            } catch (IOException | RuntimeException failure) {
+                long result = retryOnOrigin(failure, stream -> stream.getPos());
+                position = result;
+                return result;
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (!closed) {
+                closed = true;
+                delegate.close();
+            }
+        }
+
+        private <T> T retryOnOrigin(Throwable failure, InputAction<T> retry) throws IOException {
+            if (!CacheConnectionFailure.isConnectionFailure(failure)) {
+                rethrow(failure);
+            }
+            owner.disableCache(path, "read", failure);
+            try {
+                delegate.close();
+            } catch (Exception closeFailure) {
+                failure.addSuppressed(closeFailure);
+            }
+            SeekableInputStream originStream;
+            try {
+                originStream = origin.newInputStream(path);
+                originStream.seek(position);
+            } catch (IOException | RuntimeException originFailure) {
+                if (originFailure != failure) {
+                    originFailure.addSuppressed(failure);
+                }
+                throw originFailure;
+            }
+            delegate = originStream;
+            try {
+                return retry.apply(delegate);
+            } catch (IOException | RuntimeException originFailure) {
+                if (originFailure != failure) {
+                    originFailure.addSuppressed(failure);
+                }
+                throw originFailure;
+            }
+        }
+
+        private static void rethrow(Throwable failure) throws IOException {
+            if (failure instanceof IOException) {
+                throw (IOException) failure;
+            }
+            if (failure instanceof RuntimeException) {
+                throw (RuntimeException) failure;
+            }
+            if (failure instanceof Error) {
+                throw (Error) failure;
+            }
+            throw new IOException(failure);
+        }
+    }
+
+    private static final class CachePolicyOutputStream extends PositionOutputStream {
+
+        private final Path path;
+        private final CachePolicyFileIO owner;
+        private final PositionOutputStream delegate;
+        private boolean closed;
+
+        private CachePolicyOutputStream(
+                Path path, PositionOutputStream delegate, CachePolicyFileIO owner) {
+            this.path = path;
+            this.delegate = delegate;
+            this.owner = owner;
+        }
+
+        @Override
+        public long getPos() throws IOException {
+            return run(() -> delegate.getPos());
+        }
+
+        @Override
+        public void write(int value) throws IOException {
+            run(
+                    () -> {
+                        delegate.write(value);
+                        return null;
+                    });
+        }
+
+        @Override
+        public void write(byte[] bytes) throws IOException {
+            run(
+                    () -> {
+                        delegate.write(bytes);
+                        return null;
+                    });
+        }
+
+        @Override
+        public void write(byte[] bytes, int offset, int length) throws IOException {
+            run(
+                    () -> {
+                        delegate.write(bytes, offset, length);
+                        return null;
+                    });
+        }
+
+        @Override
+        public void flush() throws IOException {
+            run(
+                    () -> {
+                        delegate.flush();
+                        return null;
+                    });
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (!closed) {
+                closed = true;
+                run(
+                        () -> {
+                            delegate.close();
+                            return null;
+                        });
+            }
+        }
+
+        private <T> T run(OutputAction<T> action) throws IOException {
+            try {
+                return action.apply();
+            } catch (IOException | RuntimeException failure) {
+                if (CacheConnectionFailure.isConnectionFailure(failure)) {
+                    owner.disableCache(path, "write", failure);
+                }
+                throw failure;
+            }
+        }
+    }
+
+    @FunctionalInterface
+    private interface InputAction<T> {
+        T apply(SeekableInputStream stream) throws IOException;
+    }
+
+    @FunctionalInterface
+    private interface OutputAction<T> {
+        T apply() throws IOException;
     }
 }

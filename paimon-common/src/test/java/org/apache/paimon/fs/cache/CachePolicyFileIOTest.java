@@ -37,6 +37,7 @@ import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.hadoop.conf.Configuration;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.net.ConnectException;
@@ -455,6 +456,68 @@ class CachePolicyFileIOTest {
         }
     }
 
+    @Test
+    void testInputStreamConnectionFailureClosesCacheRetriesOriginAndDisablesCache()
+            throws Exception {
+        RecordingLoader loader = new RecordingLoader();
+        try (FileIO fileIO = create(options(), loader)) {
+            ((HadoopOptionsProvider) fileIO).hadoopOptions(DATA, "read");
+            RecordingFileIO cache = loader.delegate("cache");
+            RecordingFileIO origin = loader.delegate("origin");
+            cache.inputStream = new TestSeekableInputStream(new byte[] {1}, true);
+            origin.inputStream = new TestSeekableInputStream(new byte[] {2}, false);
+
+            try (SeekableInputStream input = fileIO.newInputStream(DATA)) {
+                assertThat(input.read()).isEqualTo(2);
+            }
+            assertThat(cache.inputStream.closed).isTrue();
+            assertThat(origin.inputStream.closed).isTrue();
+            assertThat(
+                            ((HadoopOptionsProvider) fileIO)
+                                    .hadoopOptions(DATA, "read")
+                                    .get("fs.oss.endpoint"))
+                    .isEqualTo("origin");
+        }
+    }
+
+    @Test
+    void testOutputStreamConnectionFailureDisablesCacheWithoutRetryingOrigin() throws Exception {
+        RecordingLoader loader = new RecordingLoader();
+        try (FileIO fileIO = create(options(), loader)) {
+            ((HadoopOptionsProvider) fileIO).hadoopOptions(DATA, "write");
+            RecordingFileIO cache = loader.delegate("cache");
+            RecordingFileIO origin = loader.delegate("origin");
+            cache.outputStream = new TestPositionOutputStream(true);
+
+            PositionOutputStream output = fileIO.newOutputStream(DATA, false);
+            assertThatThrownBy(output::close).isInstanceOf(ConnectException.class);
+            assertThat(origin.calls).doesNotContain("write");
+            assertThat(
+                            ((HadoopOptionsProvider) fileIO)
+                                    .hadoopOptions(DATA, "write")
+                                    .get("fs.oss.endpoint"))
+                    .isEqualTo("origin");
+        }
+    }
+
+    @Test
+    void testOutputStreamCreateFailureFallsBackToOrigin() throws Exception {
+        RecordingLoader loader = new RecordingLoader();
+        try (FileIO fileIO = create(options(), loader)) {
+            ((HadoopOptionsProvider) fileIO).hadoopOptions(DATA, "write");
+            RecordingFileIO cache = loader.delegate("cache");
+            cache.outputFailure = new ConnectException("cache connection refused");
+            PositionOutputStream output = fileIO.newOutputStream(DATA, false);
+            assertThat(output).isNotNull();
+            assertThat(loader.delegate("origin").calls).contains("write");
+            assertThat(
+                            ((HadoopOptionsProvider) fileIO)
+                                    .hadoopOptions(DATA, "write")
+                                    .get("fs.oss.endpoint"))
+                    .isEqualTo("origin");
+        }
+    }
+
     private static Options options() {
         Options options = new Options();
         options.set(IO_CACHE_POLICY, "meta,read,write");
@@ -462,6 +525,99 @@ class CachePolicyFileIOTest {
         options.set("fs.oss.endpoint", "cache");
         options.set("fs.oss.securityToken", "test-token");
         return options;
+    }
+
+    private static class TestSeekableInputStream extends SeekableInputStream {
+
+        private final byte[] data;
+        private int position;
+        private boolean failNextRead;
+        private boolean closed;
+
+        private TestSeekableInputStream(byte[] data, boolean failNextRead) {
+            this.data = data;
+            this.failNextRead = failNextRead;
+        }
+
+        @Override
+        public void seek(long desired) {
+            position = (int) desired;
+        }
+
+        @Override
+        public long getPos() {
+            return position;
+        }
+
+        @Override
+        public int read(byte[] bytes, int offset, int length) throws IOException {
+            if (failNextRead) {
+                failNextRead = false;
+                throw new ConnectException("cache connection lost");
+            }
+            if (position >= data.length) {
+                return -1;
+            }
+            int count = Math.min(length, data.length - position);
+            System.arraycopy(data, position, bytes, offset, count);
+            position += count;
+            return count;
+        }
+
+        @Override
+        public int read() throws IOException {
+            byte[] bytes = new byte[1];
+            int count = read(bytes, 0, 1);
+            return count < 0 ? -1 : bytes[0] & 0xff;
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+        }
+    }
+
+    private static class TestPositionOutputStream extends PositionOutputStream {
+
+        private final ByteArrayOutputStream output = new ByteArrayOutputStream();
+        private final boolean failClose;
+
+        private TestPositionOutputStream(boolean failClose) {
+            this.failClose = failClose;
+        }
+
+        @Override
+        public long getPos() {
+            return output.size();
+        }
+
+        @Override
+        public void write(int value) {
+            output.write(value);
+        }
+
+        @Override
+        public void write(byte[] bytes) {
+            output.write(bytes, 0, bytes.length);
+        }
+
+        @Override
+        public void write(byte[] bytes, int offset, int length) {
+            output.write(bytes, offset, length);
+        }
+
+        @Override
+        public void flush() throws IOException {
+            output.flush();
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (failClose) {
+                throw new ConnectException("cache connection lost");
+            }
+            output.close();
+        }
     }
 
     private static FileIO create(Options options, RecordingLoader loader) throws IOException {
@@ -507,6 +663,9 @@ class CachePolicyFileIOTest {
         private boolean failRead;
         private IOException readFailure;
         private IOException probeFailure;
+        private TestSeekableInputStream inputStream;
+        private PositionOutputStream outputStream;
+        private IOException outputFailure;
 
         @Override
         public void configure(CatalogContext context) {
@@ -529,13 +688,17 @@ class CachePolicyFileIOTest {
             if (failRead) {
                 throw new IOException("cache read failed");
             }
-            return mock(SeekableInputStream.class);
+            return inputStream == null ? mock(SeekableInputStream.class) : inputStream;
         }
 
         @Override
-        public PositionOutputStream newOutputStream(Path path, boolean overwrite) {
+        public PositionOutputStream newOutputStream(Path path, boolean overwrite)
+                throws IOException {
             calls.add("write");
-            return mock(PositionOutputStream.class);
+            if (outputFailure != null) {
+                throw outputFailure;
+            }
+            return outputStream == null ? mock(PositionOutputStream.class) : outputStream;
         }
 
         @Override

@@ -67,6 +67,142 @@ def _is_connection_failure(error):
     return connected
 
 
+class _CachePolicyInputStream:
+    """Input stream that switches a failed cache stream to origin at its position."""
+
+    def __init__(self, owner, path, delegate):
+        self._owner = owner
+        self._path = path
+        self._delegate = delegate
+        self._position = 0
+        self._closed = False
+
+    def _retry_on_origin(self, error, method, *args, **kwargs):
+        if not _is_connection_failure(error):
+            raise error
+        self._owner._disable_cache(self._path, "read", error)
+        try:
+            self._delegate.close()
+        except Exception:
+            pass
+        try:
+            origin = self._owner._origin_file_io.new_input_stream(self._path)
+            origin.seek(self._position)
+            self._delegate = origin
+            return getattr(origin, method)(*args, **kwargs)
+        except Exception:
+            raise
+
+    @staticmethod
+    def _advance(result):
+        if isinstance(result, (bytes, bytearray, memoryview)):
+            return len(result)
+        return 0
+
+    def read(self, *args, **kwargs):
+        try:
+            result = self._delegate.read(*args, **kwargs)
+            self._position += self._advance(result)
+            return result
+        except Exception as error:
+            result = self._retry_on_origin(error, "read", *args, **kwargs)
+            self._position += self._advance(result)
+            return result
+
+    def readline(self, *args, **kwargs):
+        try:
+            result = self._delegate.readline(*args, **kwargs)
+            self._position += self._advance(result)
+            return result
+        except Exception as error:
+            result = self._retry_on_origin(error, "readline", *args, **kwargs)
+            self._position += self._advance(result)
+            return result
+
+    def readinto(self, buffer):
+        try:
+            result = self._delegate.readinto(buffer)
+            self._position += max(result, 0)
+            return result
+        except Exception as error:
+            result = self._retry_on_origin(error, "readinto", buffer)
+            self._position += max(result, 0)
+            return result
+
+    def seek(self, offset, whence=0):
+        try:
+            result = self._delegate.seek(offset, whence)
+            self._position = result if result is not None else self._position
+            return result
+        except Exception as error:
+            result = self._retry_on_origin(error, "seek", offset, whence)
+            self._position = result if result is not None else self._position
+            return result
+
+    def tell(self):
+        try:
+            self._position = self._delegate.tell()
+            return self._position
+        except Exception as error:
+            result = self._retry_on_origin(error, "tell")
+            self._position = result
+            return result
+
+    def read_at(self, offset, nbytes):
+        try:
+            return self._delegate.read_at(offset, nbytes)
+        except Exception as error:
+            return self._retry_on_origin(error, "read_at", offset, nbytes)
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            try:
+                self._delegate.close()
+            except Exception as error:
+                if _is_connection_failure(error):
+                    self._owner._disable_cache(self._path, "read", error)
+                raise
+
+    def __getattr__(self, name):
+        return getattr(self._delegate, name)
+
+
+class _CachePolicyOutputStream:
+    """Output stream that disables cache but never replays a failed write."""
+
+    def __init__(self, owner, path, delegate):
+        self._owner = owner
+        self._path = path
+        self._delegate = delegate
+        self._closed = False
+
+    def _call(self, name, *args, **kwargs):
+        try:
+            return getattr(self._delegate, name)(*args, **kwargs)
+        except Exception as error:
+            if _is_connection_failure(error):
+                self._owner._disable_cache(self._path, "write", error)
+            raise
+
+    def write(self, data):
+        return self._call("write", data)
+
+    def writelines(self, lines):
+        return self._call("writelines", lines)
+
+    def flush(self):
+        return self._call("flush")
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            return self._call("close")
+
+    def __getattr__(self, name):
+        return getattr(self._delegate, name)
+
+
 class CachePolicyFileIO(FileIO):
     """Routes OSS operations to origin or cache endpoints by REST cache policy.
 
@@ -338,10 +474,30 @@ class CachePolicyFileIO(FileIO):
         return self._origin_file_io
 
     def new_input_stream(self, path: str):
-        return self._execute(path, "read", lambda io: io.new_input_stream(path))
+        delegate = self._file_io_for(path, "read")
+        try:
+            stream = delegate.new_input_stream(path)
+        except Exception as error:
+            if delegate is self._origin_file_io or not _is_connection_failure(error):
+                raise
+            self._disable_cache(path, "read", error)
+            return self._origin_file_io.new_input_stream(path)
+        if delegate is self._origin_file_io or not hasattr(stream, "read"):
+            return stream
+        return _CachePolicyInputStream(self, path, stream)
 
     def new_output_stream(self, path: str):
-        return self._execute(path, "write", lambda io: io.new_output_stream(path))
+        delegate = self._file_io_for(path, "write")
+        try:
+            stream = delegate.new_output_stream(path)
+        except Exception as error:
+            if delegate is self._origin_file_io or not _is_connection_failure(error):
+                raise
+            self._disable_cache(path, "write", error)
+            return self._origin_file_io.new_output_stream(path)
+        if delegate is self._origin_file_io or not hasattr(stream, "write"):
+            return stream
+        return _CachePolicyOutputStream(self, path, stream)
 
     def get_file_status(self, path: str):
         return self._execute(path, "meta", lambda io: io.get_file_status(path))
