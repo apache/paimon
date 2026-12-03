@@ -23,6 +23,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
+import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexPathFactory;
@@ -272,24 +273,22 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             FileStoreTable table,
             @Nullable PartitionPredicate partitionFilter,
             @Nullable Predicate filter) {
-        return createForPredicate(table, tryTravelOrLatest(table), partitionFilter, filter);
+        return createForPredicate(table, tryTravelOrLatest(table), partitionFilter, filter, false);
     }
 
     static Optional<DataEvolutionGlobalIndexScanner> createForPredicate(
             FileStoreTable table,
             @Nullable Snapshot snapshot,
             @Nullable PartitionPredicate partitionFilter,
-            @Nullable Predicate filter) {
+            @Nullable Predicate filter,
+            boolean verifyFreshness) {
         if (snapshot == null) {
             return Optional.empty();
         }
         DataEvolutionIndexSchema schema = new DataEvolutionIndexSchema(table);
         List<IndexFileMeta> indexFiles =
-                table.store().newIndexFileHandler()
-                        .scan(snapshot, indexFileFilter(table, partitionFilter, filter, schema))
-                        .stream()
-                        .map(IndexManifestEntry::indexFile)
-                        .collect(Collectors.toList());
+                indexFilesForPredicate(
+                        table, snapshot, partitionFilter, filter, schema, verifyFreshness);
         if (indexFiles.isEmpty()) {
             return Optional.empty();
         }
@@ -298,10 +297,68 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                         table,
                         snapshot,
                         partitionFilter,
-                        table.coreOptions().scalarScanSearchMode(),
+                        verifyFreshness
+                                ? GlobalIndexSearchMode.FULL
+                                : table.coreOptions().scalarScanSearchMode(),
                         indexFiles,
                         indexFiles,
                         schema));
+    }
+
+    static List<IndexFileMeta> indexFilesForPredicate(
+            FileStoreTable table,
+            Snapshot snapshot,
+            @Nullable PartitionPredicate partitionFilter,
+            @Nullable Predicate filter,
+            DataEvolutionIndexSchema schema,
+            boolean verifyFreshness) {
+        try {
+            List<IndexManifestEntry> entries =
+                    table.store()
+                            .newIndexFileHandler()
+                            .scan(
+                                    snapshot,
+                                    indexFileFilter(table, partitionFilter, filter, schema));
+            if (verifyFreshness && !entries.isEmpty()) {
+                entries = freshIndexEntries(table, snapshot, partitionFilter, entries);
+            }
+            return entries.stream().map(IndexManifestEntry::indexFile).collect(Collectors.toList());
+        } catch (RuntimeException failure) {
+            if (!verifyFreshness) {
+                throw failure;
+            }
+            LOG.debug("Could not verify global indexes for {}.", table.name(), failure);
+            return Collections.emptyList();
+        }
+    }
+
+    private static List<IndexManifestEntry> freshIndexEntries(
+            FileStoreTable table,
+            Snapshot snapshot,
+            @Nullable PartitionPredicate partitionFilter,
+            List<IndexManifestEntry> entries) {
+        Map<List<DataField>, List<IndexManifestEntry>> byFields = new HashMap<>();
+        for (IndexManifestEntry entry : entries) {
+            GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
+            byte[] sourceMeta = meta.sourceMeta();
+            if (DataEvolutionIndexSourceMeta.isDataEvolutionMeta(sourceMeta)
+                    && DataEvolutionIndexSourceMeta.deserialize(sourceMeta).sourceSchemaId()
+                            != DataEvolutionIndexSourceMeta.UNKNOWN_SCHEMA_ID) {
+                byFields.computeIfAbsent(
+                                meta.getIndexedFields(table.rowType()), key -> new ArrayList<>())
+                        .add(entry);
+            }
+        }
+        List<IndexManifestEntry> fresh = new ArrayList<>();
+        byFields.forEach(
+                (fields, indexes) -> {
+                    List<IndexManifestEntry> stale =
+                            DataEvolutionGlobalIndexRefreshPlanner.findIndexesToRefresh(
+                                    table, snapshot, partitionFilter, indexes, fields);
+                    indexes.removeAll(new HashSet<>(stale));
+                    fresh.addAll(indexes);
+                });
+        return fresh;
     }
 
     /**

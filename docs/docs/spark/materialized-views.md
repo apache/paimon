@@ -96,6 +96,8 @@ row-ID ranges. A filtered query evaluates the affected rows in the previous and 
 snapshots, then applies the change in the count of each projected result. Both paths handle
 partial-column updates and deletion-vector changes. Paimon commits the refreshed data and source
 progress in the same target snapshot.
+Eligible source predicates prune files in each snapshot before Spark evaluates the filter
+and projection.
 
 A refresh can reuse the current target snapshot when every source snapshot ID matches the
 recorded progress, including after a schema-only change. Keep source schema changes compatible
@@ -493,7 +495,7 @@ examples.
 
 Use `GROUP BY` with one physical column of an integral, boolean, date, decimal, or
 `STRING` type with binary collation. Supported aggregate functions are `COUNT`, `SUM`, `AVG`,
-`MIN`, `MAX`, and `COUNT(DISTINCT ...)`. The query can use `WHERE`, `HAVING`, and
+`MIN`, `MAX`, `COUNT(DISTINCT ...)`, and `MEDIAN`. The query can use `WHERE`, `HAVING`, and
 aggregate `FILTER` clauses. It can also omit the grouping key from the SELECT list.
 
 ```sql
@@ -510,6 +512,12 @@ source snapshots. Spark evaluates the aggregates over the complete groups for th
 including all rows that share a NULL key. Eligible key and WHERE predicates prune unrelated
 source files. Paimon applies the change in multiplicity of each projected row and commits it
 with the source position in the same target snapshot.
+
+`MEDIAN` can replay affected groups for integral and decimal inputs. For other input types,
+Spark evaluates the full query when groups change.
+When many groups change, Paimon can choose a full refresh before evaluating the affected groups
+if their planned source scans are substantially larger than a full scan of the current snapshot.
+The refresh logs report the planned source bytes and the committed refresh path.
 
 Refresh can rebuild the view when the required history is unavailable, a source's snapshot
 history crosses schema versions, or the affected keys or projected changes exceed the incremental

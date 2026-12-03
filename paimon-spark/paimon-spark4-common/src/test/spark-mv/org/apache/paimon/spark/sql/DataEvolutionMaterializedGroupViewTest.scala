@@ -21,10 +21,13 @@ package org.apache.paimon.spark.sql
 import org.apache.paimon.Snapshot
 import org.apache.paimon.catalog.Identifier
 import org.apache.paimon.fs.Path
+import org.apache.paimon.globalindex.IndexQuerySplit
+import org.apache.paimon.predicate.PredicateBuilder
 import org.apache.paimon.reader.RecordReaderIterator
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.SpecialFields.{rowTypeWithRowId, ROW_ID}
+import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.newGroupedSourceScan
 import org.apache.paimon.utils.Range
 
 import org.apache.spark.sql.Row
@@ -262,6 +265,174 @@ class DataEvolutionMaterializedGroupViewTest extends PaimonSparkTestBase {
       checkResult(query)
       checkAnswer(sql("SELECT * FROM group_mv"), Row(9, 9.5))
       assert(checkProgress().id() == progressOnly.id() + 1)
+    }
+  }
+
+  test("replay exact median for affected groups and preserve other groups") {
+    withTable("events", "group_mv") {
+      createEvents("DECIMAL(12, 2)")
+      sql("""INSERT INTO events VALUES (1, 7, 10, true, 1, 0), (2, 7, 10, true, 1, 0),
+            |(3, 7, 30, true, 1, 0), (4, NULL, 40, true, 1, 0),
+            |(5, 7, NULL, true, 1, 0), (6, 8, NULL, true, 1, 0)""".stripMargin)
+      sql("INSERT INTO events VALUES (7, 9, 50, true, 1, 0)")
+      val query = "SELECT g, MEDIAN(v) AS p50 FROM events WHERE enabled GROUP BY g"
+      val initial = createAndCheck(query)
+      val originalIds = groupRowIds
+      val source = table("events")
+      val unrelated = source
+        .store()
+        .newScan()
+        .withRowRanges(Collections.singletonList(new Range(6, 6)))
+        .plan()
+        .files()
+        .get(0)
+        .file()
+        .fileName()
+
+      sql("UPDATE events SET g = NULL, v = 20 WHERE id = 3")
+      val moved = withUnreadableFile(source, unrelated, corrupt = true) {
+        sql("REFRESH MATERIALIZED VIEW group_mv")
+        checkProgress()
+      }
+      checkResult(query)
+      checkAnswer(sql("SELECT * FROM group_mv WHERE g IS NULL"), Row(null, 30.0))
+      assert(moved.nextRowId() == initial.nextRowId().longValue() + 1L)
+      assert(groupRowIds == originalIds)
+
+      sql("DELETE FROM events WHERE id = 2")
+      val deleted = refreshAndCheck(query, moved, 0)
+      assert(groupRowIds == originalIds)
+      sql("DELETE FROM events WHERE id = 1")
+      refreshAndCheck(query, deleted, 1)
+      checkAnswer(sql("SELECT * FROM group_mv WHERE g = 7"), Row(7, null))
+      assert(groupRowIds(9) == originalIds(9))
+    }
+  }
+
+  test("rebuild broad group changes when replay scans substantially more data") {
+    withTable("events", "group_mv") {
+      createEvents()
+      sql("ALTER TABLE events SET TBLPROPERTIES ('source.split.target-size' = '1 kb')")
+      sql("""INSERT INTO events
+            |SELECT /*+ COALESCE(1) */ CAST(id AS INT), CAST(id % 8 AS INT), CAST(id AS INT),
+            |       true, 1, 0 FROM range(4096)""".stripMargin)
+      val query =
+        """SELECT g, COUNT(DISTINCT v) AS n, MAX(v) FILTER (WHERE enabled) AS peak
+          |FROM events GROUP BY g""".stripMargin
+      val initial = createAndCheck(query)
+      val stableId = groupRowIds(1)
+
+      val narrow = (4096 until 4105).foldLeft(initial) {
+        (previous, id) =>
+          sql(s"INSERT INTO events VALUES ($id, 0, $id, true, 1, 0)")
+          refreshAndCheck(query, previous, 1)
+      }
+      assert(groupRowIds(1) == stableId)
+      assert(narrow.totalRecordCount() > 16)
+
+      sql("""INSERT INTO events
+            |SELECT /*+ COALESCE(1) */ CAST(id AS INT), CAST(id % 8 AS INT), CAST(id AS INT),
+            |       true, 1, 0 FROM range(4112, 4120)""".stripMargin)
+      sql("REFRESH MATERIALIZED VIEW group_mv")
+      checkResult(query)
+      val rebuilt = checkProgress()
+      assert(rebuilt.id() == narrow.id() + 1L)
+      assert(rebuilt.commitKind() == Snapshot.CommitKind.OVERWRITE)
+    }
+  }
+
+  test("replay median after retaining an index on a changed group key") {
+    withTable("events", "group_mv") {
+      createEvents()
+      sql("ALTER TABLE events SET TBLPROPERTIES ('global-index.column-update-action' = 'IGNORE')")
+      sql("INSERT INTO events VALUES (1, 1, 10, true, 1, 0), (2, 3, 30, true, 1, 0)")
+      sql(
+        s"CALL sys.create_global_index(table => '$dbName0.events', index_column => 'g', " +
+          "index_type => 'btree')")
+      sql("UPDATE events SET g = 2 WHERE id = 1")
+      assert(!table("events").store().newIndexFileHandler().scan("btree").isEmpty)
+      val query = "SELECT g, MEDIAN(v) AS p50 FROM events GROUP BY g"
+      val initial = createAndCheck(query)
+      val stableId = groupRowIds(3)
+
+      sql("UPDATE events SET v = 20 WHERE id = 1")
+      refreshAndCheck(query, initial, 1)
+      checkAnswer(sql("SELECT * FROM group_mv"), Seq(Row(2, 20.0), Row(3, 30.0)))
+      assert(groupRowIds(3) == stableId)
+    }
+  }
+
+  for (queryInReader <- Seq(false, true)) {
+    test(s"prune unrelated group data using a fresh index with query-in-reader=$queryInReader") {
+      withTable("events", "group_mv") {
+        createEvents()
+        sql(
+          s"ALTER TABLE events SET TBLPROPERTIES ('global-index.query-in-reader.enabled' = '$queryInReader')")
+        sql("INSERT INTO events VALUES (1, 10, 10, true, 1, 0)")
+        sql("""INSERT INTO events SELECT /*+ COALESCE(1) */ * FROM VALUES
+              |(2, 0, 20, true, 1, 0), (3, 100, 30, true, 1, 0)""".stripMargin)
+        sql(
+          s"CALL sys.create_global_index(table => '$dbName0.events', index_column => 'g', " +
+            "index_type => 'btree')")
+        val query = "SELECT g, MEDIAN(v) AS p50 FROM events GROUP BY g"
+        val initial = createAndCheck(query)
+        val source = table("events")
+        val predicate = new PredicateBuilder(source.rowType())
+          .equal(source.rowType().getFieldIndex("g"), Int.box(10))
+        val splits =
+          newGroupedSourceScan(source, source.rowType(), predicate).plan().splits().asScala
+        assert(splits.exists(_.isInstanceOf[IndexQuerySplit]) == queryInReader)
+        val unrelated = source
+          .store()
+          .newScan()
+          .withRowRanges(Collections.singletonList(new Range(1, 2)))
+          .plan()
+          .files()
+          .get(0)
+          .file()
+          .fileName()
+
+        sql("UPDATE events SET v = 15 WHERE id = 1")
+        withUnreadableFile(source, unrelated, corrupt = true) {
+          sql("REFRESH MATERIALIZED VIEW group_mv")
+        }
+        checkResult(query)
+        val latest = checkProgress()
+        assert(latest.nextRowId() == initial.nextRowId().longValue() + 1L)
+
+        if (!queryInReader) {
+          val index =
+            source.store().newIndexFileHandler().scan("btree").get(0).indexFile().fileName()
+          sql("UPDATE events SET v = 17 WHERE id = 1")
+          withUnreadableFile(source, index) {
+            sql("REFRESH MATERIALIZED VIEW group_mv")
+          }
+          checkResult(query)
+          assert(checkProgress().nextRowId() == latest.nextRowId().longValue() + 1L)
+        }
+      }
+    }
+  }
+
+  test("keep affected group replay when large source column files are unreferenced") {
+    withTable("events", "group_mv") {
+      sql(s"""CREATE TABLE events (id INT, v INT, padding STRING, g INT)
+             |PARTITIONED BY (g) $dataEvolutionProperties""".stripMargin)
+      sql("ALTER TABLE events SET TBLPROPERTIES ('source.split.target-size' = '1 kb')")
+      sql("INSERT INTO events VALUES (1, 10, NULL, 0), (2, 20, NULL, 1)")
+      sql("""INSERT INTO events
+            |SELECT CAST(id AS INT), CAST(id AS INT), CAST(NULL AS STRING), CAST(id % 2 AS INT) + 2
+            |FROM range(4096)""".stripMargin)
+      sql("""UPDATE events SET padding = concat_ws('', transform(
+            |  sequence(1, 2048), seed -> sha2(concat_ws(':', id, seed), 256)
+            |)) WHERE g IN (0, 1)""".stripMargin)
+      val query = "SELECT g, COUNT(DISTINCT v) AS n, MIN(v) AS low FROM events GROUP BY g"
+      val initial = createAndCheck(query)
+      val stableId = groupRowIds(2)
+
+      sql("INSERT INTO events VALUES (4097, 11, NULL, 0), (4098, 21, NULL, 1)")
+      refreshAndCheck(query, initial, 2)
+      assert(groupRowIds(2) == stableId)
     }
   }
 

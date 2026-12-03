@@ -25,7 +25,6 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.DataFileMeta;
-import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.options.Options;
@@ -93,6 +92,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
     private boolean rowIdFilterDeferred;
     private RowRangeIndex pushedRowRangeIndex;
     private GlobalIndexResult globalIndexResult;
+    private boolean verifyIndexFreshness;
 
     public DataEvolutionBatchScan(FileStoreTable wrapped, AppendBatchTableScan batchScan) {
         this.table = wrapped;
@@ -298,6 +298,12 @@ public class DataEvolutionBatchScan implements DataTableScan {
         return this;
     }
 
+    /** Keeps stale or unverifiable index ranges eligible for reading. */
+    public DataEvolutionBatchScan verifyIndexFreshness() {
+        verifyIndexFreshness = true;
+        return this;
+    }
+
     @Override
     public List<PartitionEntry> listPartitionEntries() {
         return batchScan.listPartitionEntries();
@@ -325,7 +331,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
         if (rowRangeIndex == null) {
             Optional<GlobalIndexResult> indexResult;
             int maxRanges = 0;
-            if (canPushDownGlobalIndexTopN()) {
+            if (!verifyIndexFreshness && canPushDownGlobalIndexTopN()) {
                 indexResult = evalGlobalIndexTopN();
                 globalIndexTopNCandidatesFound = indexResult.isPresent();
             } else {
@@ -488,7 +494,10 @@ public class DataEvolutionBatchScan implements DataTableScan {
         if (indexFilter == null) {
             return planEager();
         }
-        GlobalIndexSearchMode searchMode = table.coreOptions().scalarScanSearchMode();
+        GlobalIndexSearchMode searchMode =
+                verifyIndexFreshness
+                        ? GlobalIndexSearchMode.FULL
+                        : table.coreOptions().scalarScanSearchMode();
         if (searchMode == GlobalIndexSearchMode.FAST
                 && hasMixedSpatialDisjunction(indexFilter, false)) {
             return planEager();
@@ -517,14 +526,13 @@ public class DataEvolutionBatchScan implements DataTableScan {
         PartitionPredicate partitionFilter =
                 batchScan.snapshotReader().manifestsReader().partitionFilter();
         List<IndexFileMeta> indexFiles =
-                table.store().newIndexFileHandler()
-                        .scan(
-                                snapshot,
-                                DataEvolutionGlobalIndexScanner.indexFileFilter(
-                                        table, partitionFilter, indexFilter))
-                        .stream()
-                        .map(IndexManifestEntry::indexFile)
-                        .collect(Collectors.toList());
+                DataEvolutionGlobalIndexScanner.indexFilesForPredicate(
+                        table,
+                        snapshot,
+                        partitionFilter,
+                        indexFilter,
+                        new DataEvolutionIndexSchema(table),
+                        verifyIndexFreshness);
         if (indexFiles.isEmpty()) {
             return dataPlan;
         }
@@ -653,10 +661,34 @@ public class DataEvolutionBatchScan implements DataTableScan {
         }
         PartitionPredicate partitionFilter =
                 batchScan.snapshotReader().manifestsReader().partitionFilter();
+        try {
+            return lookupGlobalIndex(globalIndexFilter, partitionFilter);
+        } catch (IOException | RuntimeException failure) {
+            if (verifyIndexFreshness) {
+                LOG.debug(
+                        "Falling back to data files for {} after index lookup failed.",
+                        table.name(),
+                        failure);
+                return Optional.empty();
+            }
+            if (failure instanceof RuntimeException) {
+                throw (RuntimeException) failure;
+            }
+            throw new RuntimeException(failure);
+        }
+    }
+
+    private Optional<GlobalIndexResult> lookupGlobalIndex(
+            Predicate globalIndexFilter, @Nullable PartitionPredicate partitionFilter)
+            throws IOException {
         long totalStart = System.nanoTime();
         Optional<DataEvolutionGlobalIndexScanner> optionalScanner =
                 DataEvolutionGlobalIndexScanner.createForPredicate(
-                        table, batchScan.prepareSnapshot(), partitionFilter, globalIndexFilter);
+                        table,
+                        batchScan.prepareSnapshot(),
+                        partitionFilter,
+                        globalIndexFilter,
+                        verifyIndexFreshness);
         long metadataDuration = System.nanoTime() - totalStart;
         if (!optionalScanner.isPresent()) {
             return Optional.empty();
@@ -676,7 +708,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
                 LOG.info(
                         "Scan table '{}' with global index. searchMode='{}', total={} ms, metadata={} ms, lookup={} ms, coverage={} ms.",
                         table.name(),
-                        options.scalarScanSearchMode(),
+                        table.coreOptions().scalarScanSearchMode(),
                         totalDuration / 1_000_000,
                         metadataDuration / 1_000_000,
                         lookupDuration / 1_000_000,
@@ -684,8 +716,6 @@ public class DataEvolutionBatchScan implements DataTableScan {
                 return Optional.of(finalResult);
             }
             return Optional.empty();
-        } catch (IOException e) {
-            throw new RuntimeException(e);
         }
     }
 
