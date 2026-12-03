@@ -48,9 +48,9 @@ class DataEvolutionMaterializedQueryFailureTest extends DataEvolutionMaterialize
           .toSet
         val committed = dataFiles
         insertEvents("(0)")
-        sql("INSERT INTO annotations VALUES ('invalid')")
-        // A read-schema change requires a new full write of the two branches.
+        // A snapshot committed under a new schema forces a full write of both branches.
         sql("ALTER TABLE annotations ADD COLUMNS (extra INT)")
+        sql("INSERT INTO annotations VALUES ('invalid', NULL)")
 
         (1 to 2).foreach {
           _ =>

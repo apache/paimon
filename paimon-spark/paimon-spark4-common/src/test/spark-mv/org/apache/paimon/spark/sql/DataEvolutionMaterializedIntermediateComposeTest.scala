@@ -461,6 +461,11 @@ class DataEvolutionMaterializedIntermediateComposeTest
       val previous = targetSnapshot
       sql("ALTER TABLE events ADD COLUMNS (unused INT)")
       sql("REFRESH MATERIALIZED VIEW pose_mv")
+      assert(snapshot(stage).id() == initial.id())
+      assert(targetSnapshot.id() == previous.id())
+
+      sql("UPDATE events SET unused = 1 WHERE id = 1")
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
       checkPositions(stage, "dimensions")
       assert(snapshot(stage).id() == initial.id() + 1L)
       assert(snapshot(stage).nextRowId() == initial.nextRowId())

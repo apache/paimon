@@ -427,7 +427,7 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
     }
   }
 
-  test("rebuild a join with the current read schema after schema-only source changes") {
+  test("rebuild a join after a source snapshot commits the new schema") {
     withTable("events", "annotations", "pose_mv") {
       createSources("INT")
       sql("ALTER TABLE events ADD COLUMNS (replacement INT)")
@@ -439,9 +439,14 @@ class DataEvolutionMaterializedJoinViewTest extends PaimonSparkTestBase {
       sql("ALTER TABLE events RENAME COLUMN value TO old_value")
       sql("ALTER TABLE events RENAME COLUMN replacement TO value")
       assert(table("events").snapshotManager().latestSnapshot() == head)
+
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
+      assert(table("pose_mv").snapshotManager().latestSnapshot() == initial)
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(10))
+
+      sql("INSERT INTO events VALUES (2, 8, 30, 40)")
       val refreshed = refreshAndCheck(query)
       assert(refreshed.commitKind() == Snapshot.CommitKind.OVERWRITE)
-      assert(refreshed.refreshState().sourceSnapshots() == initial.refreshState().sourceSnapshots())
       checkAnswer(sql("SELECT * FROM pose_mv"), Row(20))
     }
   }
