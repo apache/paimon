@@ -37,9 +37,11 @@ from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType, Da
                                         is_blob_file_type, is_blob_type,
                                         is_map_blob_type, reassign_field_id)
 from pypaimon.schema.schema import Schema
+from pypaimon.schema.default_value import validate_default_value
 from pypaimon.schema.schema_change import (AddColumn, DropColumn, RemoveOption,
                                            RenameColumn, SchemaChange,
                                            SetOption, UpdateColumnComment,
+                                           UpdateColumnDefaultValue,
                                            UpdateColumnNullability,
                                            UpdateColumnPosition,
                                            UpdateColumnType, UpdateComment)
@@ -176,6 +178,18 @@ def _get_rename_mappings(changes: List[SchemaChange]) -> dict:
         if isinstance(change, RenameColumn) and len(change.field_names) == 1:
             rename_mappings[change.field_names[0]] = change.new_name
     return rename_mappings
+
+
+def _handle_update_column_default_value(
+    change: UpdateColumnDefaultValue, new_fields: List[DataField]
+):
+    def update_func(field: DataField, depth: int) -> DataField:
+        validate_default_value(field.type, change.new_default_value)
+        return DataField(
+            field.id, field.name, field.type, field.description,
+            change.new_default_value
+        )
+    _update_nested_column(new_fields, change.field_names, update_func)
 
 
 def _handle_update_column_comment(
@@ -775,7 +789,18 @@ def _validate_columns_and_keys(schema: Schema):
                 f"Table column {names} should include all {included} {keys}")
 
 
-def _validate_options(options: dict):
+def _validate_options(options: dict, previous_options: Optional[dict] = None):
+    from pypaimon.common.options.core_options import MergeEngine
+
+    key = CoreOptions.MERGE_ENGINE.key()
+    # Older schemas may contain an enum member name. Allow unrelated schema changes on those tables.
+    previous_engine = (previous_options or {}).get(key, CoreOptions.MERGE_ENGINE.default_value())
+    if key in options and options[key] != previous_engine:
+        value = options[key]
+        valid_values = [engine.value for engine in MergeEngine]
+        if not isinstance(value, str) or value.lower() not in valid_values:
+            raise ValueError(f"Invalid value {value!r} for '{key}'. Expected one of {', '.join(valid_values)}.")
+
     core_options = CoreOptions(Options(options))
     target_file_row_num = core_options.target_file_row_num()
     max_value = CoreOptions.TARGET_FILE_ROW_NUM.default_value()
@@ -788,6 +813,26 @@ def _validate_options(options: dict):
             f"{CoreOptions.TARGET_FILE_ROW_NUM.key()} "
             f"should be at most {max_value}"
         )
+
+
+def _validate_sequence_group_sort_order(schema: TableSchema):
+    from pypaimon.common.options.core_options import MergeEngine, SortOrder
+
+    prefix = CoreOptions.FIELDS_PREFIX + "."
+    suffix = ".sequence-group.sort-order"
+    options = CoreOptions.from_dict(schema.options)
+    for key, value in schema.options.items():
+        if not (key.startswith(prefix) and key.endswith(suffix)):
+            continue
+        if not schema.primary_keys or options.merge_engine() != MergeEngine.PARTIAL_UPDATE:
+            raise ValueError(f"Option '{key}' requires a primary-key table with the partial-update merge engine.")
+        if not key[len(prefix):-len(suffix)]:
+            raise ValueError(f"Missing ordering field in option '{key}'.")
+        group = key[:-len(".sort-order")]
+        if group not in schema.options:
+            raise ValueError(f"Cannot set '{key}' without defining corresponding sequence group '{group}'.")
+        if not isinstance(value, str) or value.lower() not in (SortOrder.ASCENDING, SortOrder.DESCENDING):
+            raise ValueError(f"Invalid value '{value}' for '{key}': expected ascending or descending.")
 
 
 def _validate_row_tracking(options: dict, primary_keys: List[str]):
@@ -1058,8 +1103,9 @@ class SchemaManager:
             if success:
                 return table_schema
 
-    def commit(self, new_schema: TableSchema) -> bool:
-        _validate_options(new_schema.options)
+    def commit(self, new_schema: TableSchema, previous_options: Optional[dict] = None) -> bool:
+        _validate_options(new_schema.options, previous_options)
+        _validate_sequence_group_sort_order(new_schema)
         _validate_blob_fields(
             new_schema.fields,
             new_schema.options,
@@ -1118,7 +1164,7 @@ class SchemaManager:
 
             new_table_schema = self._generate_table_schema(old_table_schema, changes)
             try:
-                success = self.commit(new_table_schema)
+                success = self.commit(new_table_schema, old_table_schema.options)
                 if success:
                     return new_table_schema
             except Exception as e:
@@ -1228,6 +1274,8 @@ class SchemaManager:
                     change, new_fields, disable_null_to_not_null)
             elif isinstance(change, UpdateColumnComment):
                 _handle_update_column_comment(change, new_fields)
+            elif isinstance(change, UpdateColumnDefaultValue):
+                _handle_update_column_default_value(change, new_fields)
             elif isinstance(change, UpdateColumnPosition):
                 _apply_move(new_fields, None, change.move)
             else:

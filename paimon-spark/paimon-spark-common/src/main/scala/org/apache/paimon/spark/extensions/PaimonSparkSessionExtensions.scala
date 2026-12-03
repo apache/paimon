@@ -41,7 +41,7 @@ class PaimonSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
     extensions.injectResolutionRule(spark => new PaimonAnalysis(spark))
     extensions.injectResolutionRule(spark => PaimonProcedureResolver(spark))
     extensions.injectResolutionRule(spark => PaimonViewResolver(spark))
-    if (org.apache.spark.SPARK_VERSION.startsWith("4.2.")) {
+    if (org.apache.spark.SPARK_VERSION >= "4.2") {
       val resolver = Class
         .forName("org.apache.spark.sql.paimon.PaimonSemanticViewResolver")
         .getConstructor(classOf[org.apache.spark.sql.SparkSession])
@@ -75,7 +75,7 @@ class PaimonSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
     // Three companion rules in `paimon-spark4-common` fix each case:
     //   - `Spark41UpdateTableRewrite`  — transcribes `RewriteUpdateTable` output (ReplaceData)
     //   - `Spark41MergeIntoRewrite`    — transcribes `RewriteMergeIntoTable` output (non-delta)
-    //   - `Spark41DeleteMetadataRestore` — reverses Spark's ReplaceData back to
+    //   - `Spark41DeleteMetadataRestore` — reverses Spark's ReplaceData / WriteDelta back to
     //     `DeleteFromPaimonTableCommand` for metadata-only deletes so truncate folding kicks in
     //
     // All three use `transformDown` + `AnalysisHelper.allowInvokingTransformsInAnalyzer` to

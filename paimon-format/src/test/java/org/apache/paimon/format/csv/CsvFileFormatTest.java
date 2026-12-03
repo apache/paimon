@@ -41,9 +41,6 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Pair;
 
-import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.dataformat.csv.CsvMapper;
-import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.dataformat.csv.CsvSchema;
-
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -77,35 +74,35 @@ public class CsvFileFormatTest extends FormatReadWriteTest {
     }
 
     @Test
-    public void testCsvParsingWithEmptyFields() throws IOException {
+    public void testCsvParsingWithEmptyFields() {
 
         // First row: ,25,"Software Engineer" (empty first field)
-        String csvLine = ",25,\"Software Engineer\"\n";
+        String csvLine = ",25,\"Software Engineer\"";
         String[] fields = parse(csvLine);
         assertThat(fields).isNotNull();
-        assertThat(fields[0] == null); // empty field becomes null
+        assertThat(fields[0]).isNull(); // empty field becomes null
         assertThat(fields[1]).isEqualTo("25");
         assertThat(fields[2]).isEqualTo("Software Engineer");
 
         // Second row: "John Doe",,"Developer" (empty middle field)
-        csvLine = "\"John Doe\",,\"Developer\"\n";
+        csvLine = "\"John Doe\",,\"Developer\"";
         fields = parse(csvLine);
         assertThat(fields).isNotNull();
         assertThat(fields[0]).isEqualTo("John Doe");
-        assertThat(fields[1] == null); // empty field becomes null
+        assertThat(fields[1]).isNull(); // empty field becomes null
         assertThat(fields[2]).isEqualTo("Developer");
 
         // Third row: "Jane Smith",30, (empty last field)
-        csvLine = "\"Jane Smith\",30,\n";
+        csvLine = "\"Jane Smith\",30,";
         fields = parse(csvLine);
         assertThat(fields).isNotNull();
         assertThat(fields[0]).isEqualTo("Jane Smith");
         assertThat(fields[1]).isEqualTo("30");
-        assertThat(fields[2] == null); // empty field becomes null
+        assertThat(fields[2]).isNull(); // empty field becomes null
     }
 
     @Test
-    public void testJsonArrayQuotePreservation() throws Exception {
+    public void testJsonArrayQuotePreservation() {
         // Test that JSON arrays preserve quotes
         String csvLine = "name,\"[1,2,3]\",age";
         String[] fields = parse(csvLine);
@@ -117,7 +114,7 @@ public class CsvFileFormatTest extends FormatReadWriteTest {
     }
 
     @Test
-    public void testJsonObjectQuotePreservation() throws Exception {
+    public void testJsonObjectQuotePreservation() {
         // Test that JSON objects preserve quotes
         String csvLine = "id,{\"key\":\"value\"},status";
         String[] fields = parse(csvLine);
@@ -129,7 +126,7 @@ public class CsvFileFormatTest extends FormatReadWriteTest {
     }
 
     @Test
-    public void testComplexJsonArrayQuotePreservation() throws Exception {
+    public void testComplexJsonArrayQuotePreservation() {
         // Test complex JSON array with nested objects
         String csvLine =
                 "field1,\"[{\"\"name\"\":\"\"John\"\"},{\"\"name\"\":\"\"Jane\"\"}]\",field3";
@@ -142,7 +139,7 @@ public class CsvFileFormatTest extends FormatReadWriteTest {
     }
 
     @Test
-    public void testRegularQuotedFieldsRemoveQuotes() throws Exception {
+    public void testRegularQuotedFieldsRemoveQuotes() {
         // Test that regular quoted fields (not JSON) still remove quotes
         String csvLine = "\"John,Doe\",\"25\",\"Engineer\"";
         String[] fields = parse(csvLine);
@@ -154,7 +151,7 @@ public class CsvFileFormatTest extends FormatReadWriteTest {
     }
 
     @Test
-    public void testJsonWithWhitespace() throws Exception {
+    public void testJsonWithWhitespace() {
         // Test JSON with leading whitespace after quote
         String csvLine = "field1,\" [1,2,3]\",field3";
         String[] fields = parse(csvLine);
@@ -920,14 +917,16 @@ public class CsvFileFormatTest extends FormatReadWriteTest {
         assertThat(result.get(2).getString(1).toString()).isEqualTo("Charlie");
     }
 
-    private String[] parse(String csvLine) throws IOException {
-        CsvSchema schema =
-                CsvSchema.emptySchema()
-                        .withQuoteChar('\"')
-                        .withColumnSeparator(',')
-                        .withoutHeader()
-                        .withNullValue("null");
-        return new CsvMapper().readerFor(String[].class).with(schema).readValue(csvLine);
+    private String[] parse(String csvLine) {
+        RowType rowType = DataTypes.ROW(DataTypes.STRING(), DataTypes.STRING(), DataTypes.STRING());
+        CsvParser parser =
+                new CsvParser(rowType, new int[] {0, 1, 2}, new CsvOptions(new Options()));
+        GenericRow row = parser.parse(csvLine);
+        String[] fields = new String[row.getFieldCount()];
+        for (int i = 0; i < fields.length; i++) {
+            fields[i] = row.isNullAt(i) ? null : row.getString(i).toString();
+        }
+        return fields;
     }
 
     /**

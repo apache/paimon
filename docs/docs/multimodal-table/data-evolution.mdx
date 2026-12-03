@@ -45,6 +45,9 @@ for every row in its file group. The saving comes from leaving the other
 columns, especially large payloads, untouched. Repeated updates add files and
 read work until compaction consolidates them.
 
+Use [Spark materialized views](../spark/materialized-views)
+to keep frequently queried projections available in ROW files.
+
 ## Create a Table
 
 Set both `row-tracking.enabled` and `data-evolution.enabled` when creating the

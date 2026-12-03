@@ -88,9 +88,10 @@ import static org.assertj.core.api.Assertions.tuple;
 /** IT cases for {@link CompactAction}. */
 public class CompactActionITCase extends CompactActionITCaseBase {
 
-    @Test
+    @ParameterizedTest(name = "useWhere = {0}")
+    @ValueSource(booleans = {true, false})
     @Timeout(60)
-    public void testBatchCompact() throws Exception {
+    public void testBatchCompact(boolean useWhere) throws Exception {
         FileStoreTable table =
                 prepareTable(
                         Arrays.asList("dt", "hh"),
@@ -110,7 +111,7 @@ public class CompactActionITCase extends CompactActionITCaseBase {
 
         checkLatestSnapshot(table, 2, Snapshot.CommitKind.APPEND);
 
-        runAction(false);
+        runAction(false, false, Collections.emptyList(), useWhere);
 
         checkLatestSnapshot(table, 3, Snapshot.CommitKind.COMPACT);
 
@@ -741,8 +742,7 @@ public class CompactActionITCase extends CompactActionITCaseBase {
             partitions.add("k=" + i);
         }
 
-        // repairing that the ut don't specify the real partition of table
-        runActionForUnawareTable(false, partitions);
+        runAction(false, true, partitions, false);
 
         // first compaction, snapshot will be 3.
         checkFileAndRowSize(table, 3L, 0L, 1, 6);
@@ -844,6 +844,38 @@ public class CompactActionITCase extends CompactActionITCaseBase {
 
         Assertions.assertThatThrownBy(() -> runAction(false))
                 .hasMessage("Only partition key can be specialized in compaction action.");
+    }
+
+    @ParameterizedTest(name = "sortCompact = {0}")
+    @ValueSource(booleans = {true, false})
+    public void testConflictingPartitionFilters(boolean sortCompact) throws Exception {
+        prepareTable(
+                Collections.singletonList("dt"),
+                Collections.emptyList(),
+                Collections.emptyList(),
+                Collections.singletonMap(CoreOptions.BUCKET.key(), "-1"));
+
+        List<String> args =
+                new ArrayList<>(
+                        Arrays.asList(
+                                "compact",
+                                "--warehouse",
+                                warehouse,
+                                "--database",
+                                database,
+                                "--table",
+                                tableName,
+                                "--partition",
+                                "dt=20221208",
+                                "--where",
+                                "dt='20221209'"));
+        if (sortCompact) {
+            args.addAll(Arrays.asList("--order_strategy", "zorder", "--order_by", "k"));
+        }
+
+        Assertions.assertThatThrownBy(() -> createAction(CompactAction.class, args))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("partitions and where cannot be used together.");
     }
 
     @Test
@@ -1291,16 +1323,17 @@ public class CompactActionITCase extends CompactActionITCaseBase {
         runAction(isStreaming, false, Collections.emptyList());
     }
 
-    private void runActionForUnawareTable(boolean isStreaming, List<String> extra)
-            throws Exception {
-        runAction(isStreaming, true, extra);
-    }
-
     private void runActionForUnawareTable(boolean isStreaming) throws Exception {
         runAction(isStreaming, true, Collections.emptyList());
     }
 
     private void runAction(boolean isStreaming, boolean unawareBucket, List<String> extra)
+            throws Exception {
+        runAction(isStreaming, unawareBucket, extra, ThreadLocalRandom.current().nextBoolean());
+    }
+
+    private void runAction(
+            boolean isStreaming, boolean unawareBucket, List<String> extra, boolean useWhere)
             throws Exception {
         StreamExecutionEnvironment env;
         if (isStreaming) {
@@ -1320,13 +1353,13 @@ public class CompactActionITCase extends CompactActionITCaseBase {
         }
 
         if (unawareBucket) {
-            if (random.nextBoolean()) {
+            if (useWhere) {
                 baseArgs.addAll(Lists.newArrayList("--where", "k=1"));
             } else {
                 baseArgs.addAll(Lists.newArrayList("--partition", "k=1"));
             }
         } else {
-            if (random.nextBoolean()) {
+            if (useWhere) {
                 baseArgs.addAll(
                         Lists.newArrayList(
                                 "--where", "(dt=20221208 and hh=15) or (dt=20221209 and hh=15)"));

@@ -105,6 +105,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
     @Nullable private final DVMetaCache dvMetaCache;
 
     private ScanMode scanMode = ScanMode.ALL;
+    @Nullable private Snapshot specifiedSnapshot;
     private boolean hasNonPartitionFilter;
     private RecordComparator lazyPartitionComparator;
     private CacheMetrics dvMetaCacheMetrics;
@@ -187,13 +188,19 @@ public class SnapshotReaderImpl implements SnapshotReader {
     }
 
     @Override
+    @Nullable
+    public Snapshot specifiedSnapshot() {
+        return specifiedSnapshot;
+    }
+
+    @Override
     public SnapshotReader withSnapshot(long snapshotId) {
-        scan.withSnapshot(snapshotId);
-        return this;
+        return withSnapshot(snapshotManager.snapshot(snapshotId));
     }
 
     @Override
     public SnapshotReader withSnapshot(Snapshot snapshot) {
+        specifiedSnapshot = snapshot;
         scan.withSnapshot(snapshot);
         return this;
     }
@@ -386,6 +393,11 @@ public class SnapshotReaderImpl implements SnapshotReader {
                     file ->
                             Math.abs(file.hashCode() % numberOfParallelSubtasks)
                                     == indexOfThisSubtask);
+        } else if (options.pkClusteringMergeOnRead()) {
+            // Keep the files of each bucket together, including the negative postpone bucket.
+            withBucketFilter(
+                    bucket ->
+                            Math.floorMod(bucket, numberOfParallelSubtasks) == indexOfThisSubtask);
         } else {
             withBucketFilter(bucket -> bucket % numberOfParallelSubtasks == indexOfThisSubtask);
         }
