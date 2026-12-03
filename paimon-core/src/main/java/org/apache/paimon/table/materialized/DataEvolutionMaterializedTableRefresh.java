@@ -31,7 +31,6 @@ import org.apache.paimon.deletionvectors.BitmapDeletionVector;
 import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer;
 import org.apache.paimon.format.row.RowFileFormatFactory;
-import org.apache.paimon.globalindex.DataEvolutionBatchScan;
 import org.apache.paimon.globalindex.IndexQuerySplit;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.index.IndexFileHandler;
@@ -337,22 +336,16 @@ public final class DataEvolutionMaterializedTableRefresh {
                 });
     }
 
-    /** Plans a grouped source scan with file statistics and verified global indexes. */
-    public static InnerTableScan newGroupedSourceScan(
-            FileStoreTable input, RowType readType, @Nullable Predicate scanPredicate) {
-        return newSourceScan(input, readType, scanPredicate, true);
-    }
-
     static InnerTableScan newSourceScan(
             FileStoreTable input, @Nullable RowType readType, @Nullable Predicate scanPredicate) {
         return newSourceScan(input, readType, scanPredicate, false);
     }
 
-    private static InnerTableScan newSourceScan(
+    static InnerTableScan newSourceScan(
             FileStoreTable input,
             @Nullable RowType readType,
             @Nullable Predicate scanPredicate,
-            boolean useVerifiedIndexes) {
+            boolean useGlobalIndexes) {
         List<String> partitionKeys = input.partitionKeys();
         if (scanPredicate != null && !partitionKeys.isEmpty()) {
             // Mixed disjunctions cannot be split into partition and data filters. A physical
@@ -368,7 +361,7 @@ public final class DataEvolutionMaterializedTableRefresh {
             scanPredicate = PredicateBuilder.andNullable(safePredicates);
         }
         FileStoreTable scanTable = input;
-        if (!useVerifiedIndexes
+        if (!useGlobalIndexes
                 && scanPredicate != null
                 && input.coreOptions().globalIndexEnabled()) {
             scanTable =
@@ -376,11 +369,7 @@ public final class DataEvolutionMaterializedTableRefresh {
                             Collections.singletonMap(
                                     CoreOptions.GLOBAL_INDEX_ENABLED.key(), "false"));
         }
-        InnerTableScan scan = scanTable.newScan();
-        if (useVerifiedIndexes && scan instanceof DataEvolutionBatchScan) {
-            ((DataEvolutionBatchScan) scan).verifyIndexFreshness();
-        }
-        return scan.withReadType(readType).withFilter(scanPredicate);
+        return scanTable.newScan().withReadType(readType).withFilter(scanPredicate);
     }
 
     static boolean commitProjectedDelta(

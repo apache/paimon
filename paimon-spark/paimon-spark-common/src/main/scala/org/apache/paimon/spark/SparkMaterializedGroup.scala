@@ -22,8 +22,7 @@ import org.apache.paimon.data.BinaryRow
 import org.apache.paimon.globalindex.IndexedSplit
 import org.apache.paimon.predicate.{Predicate, PredicateBuilder}
 import org.apache.paimon.table.FileStoreTable
-import org.apache.paimon.table.materialized.DataEvolutionMaterializedGroupRefresh.GroupQuery
-import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.newGroupedSourceScan
+import org.apache.paimon.table.materialized.DataEvolutionMaterializedGroupRefresh.{planSourceSplits, GroupQuery}
 import org.apache.paimon.table.sink.CommitMessage
 import org.apache.paimon.table.source.{DataSplit, Split}
 import org.apache.paimon.types.RowType
@@ -155,11 +154,8 @@ final private[spark] class SparkMaterializedGroup(
   private def planScan(input: FileStoreTable, values: Seq[BinaryRow]): GroupScan = {
     val filter = if (values.nonEmpty) Some(groupFilters(input, values)) else None
     val predicate = PredicateBuilder.andNullable((scanPredicate.toSeq ++ filter.map(_._1)).asJava)
-    val splits = newGroupedSourceScan(input, input.rowType().project(sourceColumns), predicate)
-      .plan()
-      .splits()
-      .asScala
-      .toArray
+    val splits =
+      planSourceSplits(input, input.rowType().project(sourceColumns), predicate).asScala.toArray
     GroupScan(input, splits, filter.map(_._2))
   }
 

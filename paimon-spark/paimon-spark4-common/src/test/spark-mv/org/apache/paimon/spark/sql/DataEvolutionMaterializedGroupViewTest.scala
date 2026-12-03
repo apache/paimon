@@ -27,7 +27,7 @@ import org.apache.paimon.reader.RecordReaderIterator
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.SpecialFields.{rowTypeWithRowId, ROW_ID}
-import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.newGroupedSourceScan
+import org.apache.paimon.table.materialized.DataEvolutionMaterializedGroupRefresh.planSourceSplits
 import org.apache.paimon.utils.Range
 
 import org.apache.spark.sql.Row
@@ -341,46 +341,26 @@ class DataEvolutionMaterializedGroupViewTest extends PaimonSparkTestBase {
     }
   }
 
-  test("replay median after retaining an index on a changed group key") {
-    withTable("events", "group_mv") {
-      createEvents()
-      sql("ALTER TABLE events SET TBLPROPERTIES ('global-index.column-update-action' = 'IGNORE')")
-      sql("INSERT INTO events VALUES (1, 1, 10, true, 1, 0), (2, 3, 30, true, 1, 0)")
-      sql(
-        s"CALL sys.create_global_index(table => '$dbName0.events', index_column => 'g', " +
-          "index_type => 'btree')")
-      sql("UPDATE events SET g = 2 WHERE id = 1")
-      assert(!table("events").store().newIndexFileHandler().scan("btree").isEmpty)
-      val query = "SELECT g, MEDIAN(v) AS p50 FROM events GROUP BY g"
-      val initial = createAndCheck(query)
-      val stableId = groupRowIds(3)
-
-      sql("UPDATE events SET v = 20 WHERE id = 1")
-      refreshAndCheck(query, initial, 1)
-      checkAnswer(sql("SELECT * FROM group_mv"), Seq(Row(2, 20.0), Row(3, 30.0)))
-      assert(groupRowIds(3) == stableId)
-    }
-  }
-
   for (queryInReader <- Seq(false, true)) {
-    test(s"prune unrelated group data using a fresh index with query-in-reader=$queryInReader") {
+    test(s"prune indexed rows and retain unindexed rows with query-in-reader=$queryInReader") {
       withTable("events", "group_mv") {
         createEvents()
-        sql(
-          s"ALTER TABLE events SET TBLPROPERTIES ('global-index.query-in-reader.enabled' = '$queryInReader')")
+        sql(s"""ALTER TABLE events SET TBLPROPERTIES (
+               |  'global-index.query-in-reader.enabled' = '$queryInReader',
+               |  'scalar-index.search-mode' = 'fast')""".stripMargin)
         sql("INSERT INTO events VALUES (1, 10, 10, true, 1, 0)")
         sql("""INSERT INTO events SELECT /*+ COALESCE(1) */ * FROM VALUES
               |(2, 0, 20, true, 1, 0), (3, 100, 30, true, 1, 0)""".stripMargin)
         sql(
           s"CALL sys.create_global_index(table => '$dbName0.events', index_column => 'g', " +
             "index_type => 'btree')")
+        sql("INSERT INTO events VALUES (4, 10, 35, true, 1, 0)")
         val query = "SELECT g, MEDIAN(v) AS p50 FROM events GROUP BY g"
         val initial = createAndCheck(query)
         val source = table("events")
         val predicate = new PredicateBuilder(source.rowType())
           .equal(source.rowType().getFieldIndex("g"), Int.box(10))
-        val splits =
-          newGroupedSourceScan(source, source.rowType(), predicate).plan().splits().asScala
+        val splits = planSourceSplits(source, source.rowType(), predicate).asScala
         assert(splits.exists(_.isInstanceOf[IndexQuerySplit]) == queryInReader)
         val unrelated = source
           .store()

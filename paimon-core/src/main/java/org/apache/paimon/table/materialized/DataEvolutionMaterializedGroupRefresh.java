@@ -35,6 +35,7 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -50,6 +51,7 @@ import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTabl
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.checkCurrentSchema;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.commitProjectedDelta;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.newCommit;
+import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.newSourceScan;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.publish;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.validateReadScope;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.validateSource;
@@ -138,6 +140,22 @@ public final class DataEvolutionMaterializedGroupRefresh {
                 target.name(),
                 version.headId(),
                 reason);
+    }
+
+    /** Plans the grouped read of a pinned source snapshot with optional global index pruning. */
+    public static List<Split> planSourceSplits(
+            FileStoreTable input, RowType readType, @Nullable Predicate predicate) {
+        try {
+            return newSourceScan(input, readType, predicate, true).plan().splits();
+        } catch (RuntimeException failure) {
+            if (predicate == null
+                    || !input.coreOptions().globalIndexEnabled()
+                    || !findThrowable(failure, IOException.class).isPresent()) {
+                throw failure;
+            }
+            LOG.debug("Retrying grouped scan of {} with file pruning.", input.name(), failure);
+            return newSourceScan(input, readType, predicate).plan().splits();
+        }
     }
 
     private Optional<Map<BinaryRow, Long>> planDelta(

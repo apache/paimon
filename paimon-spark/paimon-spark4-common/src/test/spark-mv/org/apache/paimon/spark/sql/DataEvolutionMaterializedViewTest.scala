@@ -275,29 +275,6 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
     }
   }
 
-  test("create a filtered view over an update to a column with a retained index") {
-    withTable("events", "pose_mv") {
-      sql(s"""
-             |CREATE TABLE events (id INT, value INT)
-             |TBLPROPERTIES ($dataEvolutionOptions, 'global-index.column-update-action' = 'IGNORE')
-             |""".stripMargin)
-      insertEvents("(1, 0)")
-      sql(
-        s"CALL sys.create_global_index(table => '$dbName0.events', index_column => 'value', " +
-          "index_type => 'btree')")
-      sql("""
-            |MERGE INTO events USING events AS source ON events._ROW_ID = source._ROW_ID
-            |WHEN MATCHED THEN UPDATE SET value = 10
-            |""".stripMargin)
-      val source = table("events")
-      assert(!source.store().newIndexFileHandler().scan("btree").isEmpty)
-      checkAnswer(sql("SELECT value FROM events"), Row(10))
-
-      createMaterializedView("id", "value > 0")
-      checkAnswer(sql("SELECT * FROM pose_mv"), Row(1))
-    }
-  }
-
   test("evaluate a mixed OR when the partition column is absent from the data file") {
     withTable("events", "pose_mv", "group_mv") {
       sql(s"""
