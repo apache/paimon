@@ -653,7 +653,7 @@ class RTreeGlobalIndexTest {
     }
 
     @Test
-    void testWriteFailurePreservesCause() throws IOException {
+    void testCreateWriterPropagatesOpenFailure() {
         RTreeGlobalIndexer indexer = indexer(2, 0);
         GlobalIndexFileWriter failing =
                 new GlobalIndexFileWriter() {
@@ -665,12 +665,20 @@ class RTreeGlobalIndexTest {
                     @Override
                     public PositionOutputStream newOutputStream(String filePath)
                             throws IOException {
-                        throw new IOException("injected write failure");
+                        throw new IOException("injected open failure");
                     }
                 };
-        try (RTreeIndexWriter writer = indexer.createWriter(failing)) {
-            writer.write(BoundingBox.of(1, 2, 1, 2), 0);
-            assertThatThrownBy(writer::finish).hasRootCauseMessage("injected write failure");
+        assertThatThrownBy(() -> indexer.createWriter(failing))
+                .isInstanceOf(IOException.class)
+                .hasMessage("injected open failure");
+    }
+
+    @Test
+    void testEmptyWriterCannotFinish() throws IOException {
+        try (RTreeIndexWriter writer = indexer(2, 0).createWriter(output)) {
+            assertThatThrownBy(writer::finish)
+                    .hasMessage("Should never write an empty R-tree index file.");
+            assertThatThrownBy(() -> writer.write(null, 0)).hasMessageContaining("closed");
         }
     }
 
@@ -846,6 +854,7 @@ class RTreeGlobalIndexTest {
         Object point = BoundingBox.of(1, 1, 1, 1);
         List<GlobalIndexIOMeta> files;
         try (RTreeIndexWriter writer = indexer.createWriter(streamed)) {
+            assertThat(Files.size(path)).isZero();
             for (int i = 0; i < pageCapacity; i++) {
                 writer.write(point, i);
             }

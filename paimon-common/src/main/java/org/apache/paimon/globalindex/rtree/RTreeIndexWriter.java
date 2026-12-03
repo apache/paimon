@@ -100,14 +100,13 @@ import static org.apache.paimon.utils.Preconditions.checkState;
  */
 public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Closeable {
 
-    private final GlobalIndexFileWriter files;
+    private final String filePath;
+    private final PositionOutputStream out;
     private final int pageSize;
     private final List<List<Entry>> pending = new ArrayList<>();
     private final RoaringNavigableMap64 nulls = new RoaringNavigableMap64();
     private final RoaringNavigableMap64 nonNulls = new RoaringNavigableMap64();
 
-    @Nullable private PositionOutputStream output;
-    private String filePath;
     private long items;
     private long rowCount;
     private long nextPageId;
@@ -115,16 +114,17 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
     private long lastRow = -1;
     private BoundingBox bounds = BoundingBox.empty();
     private boolean duplicateIds;
-    private boolean finished;
+    private boolean closed;
 
-    RTreeIndexWriter(GlobalIndexFileWriter files, int pageSize) {
-        this.files = files;
+    RTreeIndexWriter(GlobalIndexFileWriter indexFileWriter, int pageSize) throws IOException {
+        this.filePath = indexFileWriter.newFilePath(RTreeGlobalIndexerFactory.IDENTIFIER);
+        this.out = indexFileWriter.newOutputStream(filePath);
         this.pageSize = pageSize;
     }
 
     @Override
     public void write(@Nullable Object key, long relativeRowId) {
-        checkState(!finished, "R-tree writer is already finished or closed.");
+        checkState(!closed, "R-tree writer is already finished or closed.");
         checkArgument(
                 relativeRowId >= 0 && relativeRowId < Long.MAX_VALUE,
                 "R-tree relative row ID must be non-negative and less than Long.MAX_VALUE.");
@@ -158,12 +158,9 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
 
     @Override
     public List<ResultEntry> finish() {
-        checkState(!finished, "R-tree writer is already finished or closed.");
-        finished = true;
-        if (rowCount == 0) {
-            return Collections.emptyList();
-        }
+        checkState(!closed, "R-tree writer is already finished or closed.");
         try (RTreeIndexWriter writer = this) {
+            checkState(rowCount > 0, "Should never write an empty R-tree index file.");
             checkArgument(!duplicateIds, "Duplicate R-tree source row ID.");
             finishPages();
             int nullBytes = writeBitmap(nulls);
@@ -180,7 +177,7 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
                             nullBytes,
                             nonNullBytes);
             checkState(nextPageId == footer.pages, "Unexpected number of R-tree pages.");
-            writer.output().write(footer.bytes);
+            writer.out.write(footer.bytes);
             return Collections.singletonList(new ResultEntry(filePath, rowCount, footer.bytes));
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to write R-tree index.", e);
@@ -223,7 +220,7 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
             pageBounds = pageBounds.union(entry.box);
         }
         RTreeIndexFile.checksum(bytes);
-        output().write(bytes);
+        out.write(bytes);
         page.clear();
         addEntry(level + 1, new Entry(pageBounds, nextPageId++));
     }
@@ -236,30 +233,19 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
         int blockSize = Math.addExact(encoded.length, Integer.BYTES);
         CRC32 crc = new CRC32();
         crc.update(encoded, 0, encoded.length);
-        PositionOutputStream stream = output();
-        stream.write(encoded);
-        stream.write(ByteBuffer.allocate(Integer.BYTES).putInt((int) crc.getValue()).array());
+        out.write(encoded);
+        out.write(ByteBuffer.allocate(Integer.BYTES).putInt((int) crc.getValue()).array());
         return blockSize;
-    }
-
-    private PositionOutputStream output() throws IOException {
-        if (output == null) {
-            filePath = files.newFilePath("rtree");
-            output = files.newOutputStream(filePath);
-        }
-        return output;
     }
 
     @Override
     public void close() throws IOException {
-        finished = true;
-        pending.clear();
-        nulls.clear();
-        nonNulls.clear();
-        PositionOutputStream stream = output;
-        output = null;
-        if (stream != null) {
-            stream.close();
+        if (!closed) {
+            closed = true;
+            pending.clear();
+            nulls.clear();
+            nonNulls.clear();
+            out.close();
         }
     }
 }

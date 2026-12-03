@@ -33,6 +33,7 @@ import org.apache.paimon.utils.Range;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 
@@ -97,7 +98,7 @@ public class RTreeGlobalIndexer implements SortedGlobalIndexer {
     }
 
     @Override
-    public RTreeIndexWriter createWriter(GlobalIndexFileWriter fileWriter) {
+    public RTreeIndexWriter createWriter(GlobalIndexFileWriter fileWriter) throws IOException {
         return new RTreeIndexWriter(fileWriter, pageSize);
     }
 
