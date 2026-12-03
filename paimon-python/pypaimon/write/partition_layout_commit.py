@@ -27,7 +27,10 @@ def reject_stale_partition_layout_messages(table, messages: List[CommitMessage])
     """Raise when native or Python commits carry files from an older layout."""
     if not messages:
         return
-    latest_schema = table.schema_manager.latest()
+    schema_manager = getattr(table, 'schema_manager', None)
+    if schema_manager is None:
+        return
+    latest_schema = schema_manager.latest()
     if latest_schema is None:
         return
     latest = _partition_layout(latest_schema.options)
@@ -41,12 +44,12 @@ def reject_stale_partition_layout_messages(table, messages: List[CommitMessage])
                 continue
             file_schema = schemas.get(schema_id)
             if file_schema is None:
-                file_schema = table.schema_manager.get_schema(schema_id)
+                file_schema = schema_manager.get_schema(schema_id)
                 if file_schema is None:
                     from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH
                     branch = table.current_branch()
                     if branch != DEFAULT_MAIN_BRANCH:
-                        file_schema = table.schema_manager.copy_with_branch(
+                        file_schema = schema_manager.copy_with_branch(
                             DEFAULT_MAIN_BRANCH).get_schema(schema_id)
                 if file_schema is None:
                     continue
