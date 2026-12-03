@@ -18,30 +18,32 @@
 
 package org.apache.spark.sql.execution.shim
 
-import org.apache.paimon.spark.SparkCatalog
+import org.apache.paimon.spark.{PaimonScan, SparkCatalog}
 import org.apache.paimon.spark.catalog.SparkBaseCatalog
+import org.apache.paimon.table.InnerTable
 
 import org.apache.spark.sql.{SparkSession, Strategy}
 import org.apache.spark.sql.catalyst.analysis.ResolvedDBObjectName
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, ReplaceTableAsSelect, TableSpec}
-import org.apache.spark.sql.connector.catalog.CatalogV2Util
-import org.apache.spark.sql.execution.PaimonTableAsSelectHelper.supportsCatalog
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, TableCatalog}
+import org.apache.spark.sql.execution.PaimonTableAsSelectHelper.{canAtomicReplace, checkInPlaceReads, checkNonAtomicSelfReference, markReadsTable, readsTable, snapshotPin, supportsCatalog}
 import org.apache.spark.sql.execution.SparkPlan
-import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Strategy, PaimonTableAsSelectWriteExec}
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2ScanRelation, DataSourceV2Strategy, PaimonTableAsSelectWriteExec}
 
 import scala.collection.JavaConverters._
 
 case class PaimonReplaceTableAsSelectStrategy(spark: SparkSession) extends Strategy {
 
+  import PaimonReplaceTableAsSelectStrategy.pinScans
   import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 
   // Keep Spark's replacement planning and prepare the write after the target table is created.
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = {
     plan match {
-      case ReplaceTableAsSelect(
+      case rtas @ ReplaceTableAsSelect(
             ResolvedDBObjectName(catalog: SparkBaseCatalog, ident),
             parts,
-            _,
+            query,
             tableSpec: TableSpec,
             _,
             _) if supportsCatalog(catalog, tableSpec.provider.orNull) =>
@@ -55,13 +57,50 @@ case class PaimonReplaceTableAsSelectStrategy(spark: SparkSession) extends Strat
               properties.asJava)
           case _ =>
         }
+        val replace =
+          if (
+            !canAtomicReplace(catalog, ident.asIdentifier, tableSpec.provider, properties, parts)
+          ) {
+            // A replace that cannot happen in place drops the old table before the query reads it.
+            checkNonAtomicSelfReference(catalog, ident.asIdentifier, query)
+            rtas
+          } else if (readsTable(catalog, ident.asIdentifier, query)) {
+            checkInPlaceReads(catalog, ident.asIdentifier, query)
+            rtas.copy(
+              query = pinScans(catalog, ident.asIdentifier, query),
+              tableSpec = tableSpec.copy(properties = markReadsTable(tableSpec.properties)))
+          } else {
+            rtas
+          }
         return new DataSourceV2Strategy(spark)
-          .apply(plan)
+          .apply(replace)
           .map(exec => PaimonTableAsSelectWriteExec.prepare(exec))
       case _ =>
     }
     Nil
   }
+}
+
+object PaimonReplaceTableAsSelectStrategy {
+
+  /**
+   * Spark 3.2 and 3.3 plan the replace from the optimized query, so pin the scans of the target
+   * rather than its relations. A runtime filter plans the splits again when the query runs, which
+   * is after the in-place replace truncates the table.
+   */
+  def pinScans(catalog: TableCatalog, ident: Identifier, query: LogicalPlan): LogicalPlan =
+    snapshotPin(catalog, ident) match {
+      case Some(pin) =>
+        query.transformDownWithSubqueries {
+          case s: DataSourceV2ScanRelation =>
+            s.scan match {
+              case scan: PaimonScan if pin.matches(s.relation, scan.table.options()) =>
+                s.copy(scan = scan.copy(table = pin.pin(scan.table).asInstanceOf[InnerTable]))
+              case _ => s
+            }
+        }
+      case None => query
+    }
 }
 
 case class PaimonReplaceTableStrategy(spark: SparkSession) extends Strategy {

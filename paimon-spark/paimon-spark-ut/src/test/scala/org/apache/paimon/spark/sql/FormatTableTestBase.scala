@@ -55,6 +55,38 @@ abstract class FormatTableTestBase extends PaimonHiveTestBase with AdaptiveSpark
     sql(s"USE $hiveDbName")
   }
 
+  test("Format table: non-atomic RTAS reading the cached table keeps the table") {
+    for (implementation <- Seq("paimon", "engine")) {
+      withSparkSQLConf("spark.paimon.format-table.implementation" -> implementation) {
+        withTable("t") {
+          sql("CREATE TABLE t (id INT) USING csv")
+          sql("INSERT INTO t VALUES (1), (2)")
+          sql("CACHE TABLE t")
+          try {
+            // A format table is never replaced in place.
+            val e = intercept[Exception](sql("REPLACE TABLE t USING csv AS SELECT * FROM t"))
+            assert(
+              Iterator
+                .iterate[Throwable](e)(_.getCause)
+                .takeWhile(_ != null)
+                .exists {
+                  t =>
+                    val message = String.valueOf(t.getMessage)
+                    message.contains("Cannot replace table") &&
+                    message.contains("requires a non-atomic drop-and-create")
+                },
+              s"$implementation: $e"
+            )
+          } finally {
+            sql("UNCACHE TABLE IF EXISTS t")
+          }
+
+          checkAnswer(sql("SELECT * FROM t ORDER BY id"), Row(1) :: Row(2) :: Nil)
+        }
+      }
+    }
+  }
+
   test("Format table: LEGACY casts strings without changing the SQL or schema") {
     for (ansiEnabled <- Seq("true", "false")) {
       withSparkSQLConf(
