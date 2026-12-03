@@ -36,6 +36,17 @@ import scala.collection.JavaConverters._
 /** Tests for [[OptionUtils]]. */
 class OptionUtilsTest extends AnyFunSuite {
 
+  test("match table-scoped branch options with literal identifiers") {
+    val catalog = "cat+log"
+    val ident = Identifier.create("db[1]", "sales(v2)")
+    val sqlConf = new SQLConf
+    sqlConf.setConfString("spark.paimon.cat+log.db[1].sales(v2).branch", "dev")
+
+    SQLConf.withExistingConf(sqlConf) {
+      assert(OptionUtils.withBranchFromOptions(catalog, ident).getBranchNameOrDefault == "dev")
+    }
+  }
+
   test("reject engine implementation from SQL conf for catalog-managed partitions") {
     val exception = intercept[IllegalArgumentException] {
       SQLConf.withExistingConf(engineSQLConf) {
