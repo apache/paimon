@@ -205,13 +205,6 @@ public class SortedIndexTopoBuilder {
             long recordsPerRange = indexWriter.targetRecordsPerFile();
             int maxParallelism =
                     indexOptions.get(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM);
-            if (RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType)) {
-                maxParallelism =
-                        Math.min(
-                                maxParallelism,
-                                userOptions.get(CoreOptions.GLOBAL_INDEX_BUILD_MAX_PARALLELISM));
-                checkArgument(maxParallelism > 0, "R-tree max parallelism must be positive.");
-            }
 
             // 4. Build one topology for all contiguous row ranges
             CoreOptions coreOptions = table.coreOptions();

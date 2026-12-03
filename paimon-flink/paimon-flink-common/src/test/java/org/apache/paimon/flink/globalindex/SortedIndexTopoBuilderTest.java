@@ -42,6 +42,8 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableRead;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
@@ -71,7 +73,10 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 
+import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_BUILD_MAX_PARALLELISM;
+import static org.apache.paimon.globalindex.sorted.SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM;
 import static org.apache.paimon.globalindex.sorted.SortedIndexOptions.SORTED_INDEX_NULL_BITMAP_SHUFFLE_ENABLED;
+import static org.apache.paimon.globalindex.sorted.SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -87,15 +92,14 @@ public class SortedIndexTopoBuilderTest {
         String column = "_SORTED_INDEX_NULL_BITMAP";
         RowType source =
                 SpecialFields.rowTypeWithRowId(
-                        RowType.of(
-                                new org.apache.paimon.types.DataField(0, column, DataTypes.INT())));
+                        RowType.of(new DataField(0, column, DataTypes.INT())));
         Method normalize =
                 SortedIndexTopoBuilder.class.getDeclaredMethod(
                         "normalizedReadType",
                         RowType.class,
                         String.class,
                         String.class,
-                        org.apache.paimon.types.DataType.class);
+                        DataType.class);
         normalize.setAccessible(true);
         RowType type = (RowType) normalize.invoke(null, source, "task", column, DataTypes.INT());
         assertThat(type.getFieldNames())
@@ -220,9 +224,26 @@ public class SortedIndexTopoBuilderTest {
         assertThat(sortRow.getFixedLengthPartSize()).isEqualTo(56);
     }
 
+    @Test
+    public void testRTreeUsesTheSameParallelismLimitAsBTree() throws Exception {
+        Options options = new Options();
+        options.set(GLOBAL_INDEX_BUILD_MAX_PARALLELISM, 1);
+        options.set(SORTED_INDEX_BUILD_MAX_PARALLELISM, 3);
+        options.set(SORTED_INDEX_RECORDS_PER_FILE, 2L);
+
+        Transformation<?> btree = buildScalarTopology(options);
+        Transformation<?> rtree = buildSortedTopology(options, "rtree", DataTypes.GEOMETRY());
+        assertThat(findTransformation(btree, "write-sorted-index").getParallelism()).isEqualTo(3);
+        assertThat(findTransformation(rtree, "write-sorted-index").getParallelism()).isEqualTo(3);
+    }
+
     private Transformation<?> buildScalarTopology(Options options) throws Exception {
-        RowType rowType =
-                RowType.of(new org.apache.paimon.types.DataField(0, "id", DataTypes.INT()));
+        return buildSortedTopology(options, "btree", DataTypes.INT());
+    }
+
+    private Transformation<?> buildSortedTopology(Options options, String indexType, DataType type)
+            throws Exception {
+        RowType rowType = RowType.of(new DataField(0, "id", type));
         FileStoreTable table = mock(FileStoreTable.class, withSettings().serializable());
         ReadBuilder readBuilder = mock(ReadBuilder.class, withSettings().serializable());
         when(table.rowType()).thenReturn(rowType);
@@ -272,7 +293,7 @@ public class SortedIndexTopoBuilderTest {
                         () -> scanner,
                         table,
                         Collections.singletonList(Collections.singletonList("id")),
-                        "btree",
+                        indexType,
                         null,
                         options)
                 .get()
