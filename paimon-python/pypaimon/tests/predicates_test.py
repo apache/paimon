@@ -20,21 +20,110 @@ import random
 import shutil
 import tempfile
 import unittest
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 
 import pandas as pd
 import pyarrow as pa
 import pytest
 import pyarrow.dataset as ds
+from dateutil.tz import gettz
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.manifest.schema.simple_stats import SimpleStats
-from pypaimon.schema.data_types import AtomicType, DataField
+from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, PyarrowFieldParser
 from pypaimon.table.row.binary_row import BinaryRow
 from pypaimon.table.row.generic_row import GenericRow, GenericRowDeserializer, GenericRowSerializer
 from pypaimon.table.row.offset_row import OffsetRow
 from pypaimon.table.row.projected_row import ProjectedRow
+
+
+def _filter_array(predicate, column):
+    from pypaimon.execution.python.read.reader.filter_record_batch_reader import FilterRecordBatchReader
+    from pypaimon.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
+
+    batch = pa.RecordBatch.from_arrays([pa.array(range(len(column))), column], names=['id', predicate.field])
+    reader = FilterRecordBatchReader(EmptyRecordBatchReader(), predicate)
+    result = reader._filter_batch(batch)
+    return [] if result is None else result.column(0).to_pylist()
+
+
+@pytest.mark.parametrize('element,stored,candidate,expected', [
+    ('STRING', 'vip', 'vip', True), ('VARCHAR(9)', 'VIP', 'vip', False),
+    ('BOOLEAN', True, False, False), ('TINYINT', -1, -1, True),
+    ('SMALLINT', 1234, 1234, True), ('INT', 42, 42, True),
+    ('BIGINT', 2 ** 60 + 1, 2 ** 60, False),
+    ('VARBINARY(8)', b'vip', bytearray(b'vip'), True),
+    ('DECIMAL(6,2)', Decimal('2.40'), Decimal('2.400'), True),
+    ('DECIMAL(6,2)', Decimal('2.40'), Decimal('2.401'), False),
+    ('FLOAT', 0.1, 0.1, True), ('FLOAT', float('inf'), 1e40, True),
+    ('DOUBLE', float('nan'), float('nan'), True), ('DOUBLE', -0.0, 0, False),
+    ('DATE', date(2024, 2, 29), date(2024, 2, 29), True),
+    ('TIME(3)', time(10, 20, 30, 123000), time(10, 20, 30, 123001), False),
+    ('TIMESTAMP(6)', datetime(2024, 2, 29, 12, 30, 0, 123456), datetime(2024, 2, 29, 12, 30, 0, 123456), True),
+    ('TIMESTAMP(6)', datetime(2024, 2, 29, 12), datetime(2024, 2, 29, 13), False),
+    ('TIMESTAMP_LTZ(6)', datetime(2024, 2, 29, tzinfo=timezone.utc),
+     datetime(2024, 2, 29, tzinfo=timezone.utc), True),
+    ('TIMESTAMP_LTZ(6)', datetime(2024, 2, 29, tzinfo=timezone.utc),
+     datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=1))), False),
+    ('TIMESTAMP_LTZ(6)', datetime(2024, 2, 29, tzinfo=timezone.utc),
+     datetime(9999, 12, 31, 23, 59, tzinfo=timezone(timedelta(hours=-1))), False),
+])
+def test_array_element_equality(element, stored, candidate, expected):
+    field = DataField(0, 'a', ArrayType(True, AtomicType(element)))
+    pb = PredicateBuilder([field])
+    column = pa.array([[None], [stored, None], None, [], [stored]], type=PyarrowFieldParser.from_paimon_type(
+        field.type)).slice(1, 3)
+    for pred in (pb.array_contains('a', candidate), pb.arrays_overlap('a', [None, candidate]),
+                 pb.array_contains_all('a', [candidate, candidate])):
+        assert _filter_array(pred, column) == ([0] if expected else [])
+        assert pred.test(OffsetRow(([stored, None],), 0, 1)) == expected
+        assert pred.test_by_simple_stats(None, 3)
+
+
+@pytest.mark.parametrize('arrow_literal', [False, True])
+def test_array_timestamp_ltz_repeated_local_time(arrow_literal):
+    local = [datetime(2024, 11, 3, 1, 30, tzinfo=gettz('America/New_York'), fold=fold)
+             for fold in (0, 1)]
+    utc = [datetime(2024, 11, 3, hour, 30, tzinfo=timezone.utc) for hour in (5, 6)]
+    timestamp_type = pa.timestamp('us', 'UTC')
+    column = pa.array([[utc[0]], [utc[1]], utc, None, []], type=pa.list_(timestamp_type))
+    pb = PredicateBuilder([DataField(0, 'a', ArrayType(True, AtomicType('TIMESTAMP_LTZ(6)')))])
+    candidates = [pa.scalar(value, type=timestamp_type) if arrow_literal else value for value in local]
+    for fold, candidate in enumerate(candidates):
+        for pred in (pb.array_contains('a', candidate), pb.arrays_overlap('a', [candidate]),
+                     pb.array_contains_all('a', [candidate])):
+            assert _filter_array(pred, column) == [fold, 2]
+            assert pred.test(OffsetRow(([local[fold]],), 0, 1))
+            assert not pred.test(OffsetRow(([local[1 - fold]],), 0, 1))
+    assert _filter_array(pb.array_contains_all('a', candidates), column) == [2]
+
+
+def test_array_builder_validation_and_rebinding():
+    ints = ArrayType(True, AtomicType('INT'))
+    builder = PredicateBuilder([DataField(0, 'a', ints), DataField(1, 's', AtomicType('STRING')),
+                                DataField(2, 'nested', ArrayType(True, ints))])
+    for field, literal in [('missing', 1), ('s', 'v'), ('nested', [1]), ('a', True), ('a', '1')]:
+        with pytest.raises(ValueError, match=field):
+            builder.array_contains(field, literal)
+    with pytest.raises(TypeError):
+        builder.arrays_overlap('a', '123')
+    candidates = [1]
+    pred = builder.array_contains_all('a', candidates)
+    candidates.append(2)
+    row = OffsetRow((None, [1]), 0, 2)
+    assert pred.to_arrow() is None
+    assert builder.or_predicates([pred, builder.equal('s', 'x')]).to_arrow() is None
+    assert pred.new_index(1).test(row)
+    assert not pred.new_literals([2]).new_index(1).test(row)
+    floats = PredicateBuilder([DataField(0, 'a', ArrayType(True, AtomicType('FLOAT')))])
+    column = pa.array([[0.1], [0.2]], type=pa.list_(pa.float32()))
+    assert _filter_array(floats.array_contains('a', 0.2).new_literals([0.1]), column) == [0]
+    for pred in (builder.array_contains('a', None), builder.arrays_overlap('a', []),
+                 builder.array_contains_all('a', [None])):
+        assert not pred.new_index(1).test(row)
 
 
 def _check_filtered_result(read_builder, expected_df):
