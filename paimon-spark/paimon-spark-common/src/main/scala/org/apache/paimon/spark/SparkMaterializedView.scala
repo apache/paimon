@@ -35,7 +35,7 @@ import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, FunctionRegistry, Resolver, TableAlreadyExistsException, UnresolvedFunction, UnresolvedHaving, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, AttributeReference, BinaryComparison, EqualTo, Expression, In, IsNotNull, IsNull, Literal, NamedExpression, Not, Or, Predicate, SubqueryExpression, Unevaluable, UnsafeProjection, UserDefinedExpression}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, Average, Count, Max, Min, Sum}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, Average, Count, Max, Min, Percentile, Sum}
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.planning.{OperationHelper, PhysicalOperation}
 import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
@@ -352,17 +352,27 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
         )
         val maxReplayRows =
           aggregates.map(expression => groupReplayRows(expression.aggregateFunction)).min
-        val query = new SparkMaterializedGroup(spark, plan, relation, groupKey, scan, output)
         BoundDefinition(
           output,
-          target =>
+          target => {
+            val query = new SparkMaterializedGroup(
+              spark,
+              plan,
+              relation,
+              groupKey,
+              scan,
+              columns,
+              target.name(),
+              output)
             new DataEvolutionMaterializedGroupRefresh(
               table,
               target,
               columns,
               groupKey.name,
               scan.orNull,
-              maxReplayRows).refresh(query))
+              maxReplayRows).refresh(query)
+          }
+        )
       case None =>
         require(
           aggregates.nonEmpty && aggregates.forall {
@@ -449,9 +459,17 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
         case decimal: DecimalType => decimalReplayRows(decimal)
         case _ => 0L
       }
+    // Spark lowers MEDIAN to this exact percentile after ReplaceExpressions.
+    case percentile: Percentile
+        if percentile.percentageExpression == Literal(0.5d) &&
+          percentile.frequencyExpression == Literal(1L) =>
+      percentile.child.dataType match {
+        case ByteType | ShortType | IntegerType | LongType | _: DecimalType => Long.MaxValue
+        case _ => 0L
+      }
     case _ =>
       throw new IllegalArgumentException(
-        "A materialized GROUP BY supports COUNT, SUM, AVG, MIN, and MAX.")
+        "A materialized GROUP BY supports COUNT, SUM, AVG, MIN, MAX, and MEDIAN.")
   }
 
   private def decimalReplayRows(decimal: DecimalType): Long =
@@ -495,13 +513,18 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       val input = inputRow.replace(row)
       if (predicate.forall(_.eval(input))) outputRow.replace(projection.apply(input)) else null
     }
+    // Pruning a conjunction with a throwing expression can change which ANSI errors are seen.
+    val scanPredicate = filter
+      .filter(canPruneWith(_, source.partitionKeys().asScala.toSet))
+      .flatMap(_ => sourcePredicate(filters, relation, source))
 
     BoundDefinition(
       output,
       target => {
         val refresher =
           new DataEvolutionMaterializedTableRefresh(source, target, columns, boundProjection)
-        if (filter.isDefined) refresher.refreshFiltered() else refresher.refresh()
+        if (filter.isDefined) refresher.refreshFiltered(scanPredicate.orNull)
+        else refresher.refresh()
       }
     )
   }

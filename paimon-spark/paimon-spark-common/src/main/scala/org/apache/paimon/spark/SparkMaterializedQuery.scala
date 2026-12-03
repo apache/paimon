@@ -28,6 +28,7 @@ import org.apache.paimon.spark.read.PaimonSplitScanBuilder
 import org.apache.paimon.spark.write.{PaimonV2DataWriter, WriteTaskResult}
 import org.apache.paimon.table.{BlobDescriptorReaderFactory, FileStoreTable, KnownSplitsTable}
 import org.apache.paimon.table.sink.CommitMessage
+import org.apache.paimon.table.source.Split
 import org.apache.paimon.types.RowType
 import org.apache.paimon.utils.{InternalRowUtils, Range}
 
@@ -256,8 +257,15 @@ final private[spark] class SparkMaterializedQuery(spark: SparkSession, output: S
     val reader = table.newReadBuilder()
     predicates.foreach(reader.withFilter(_))
     ranges.foreach(reader.withRowRanges)
+    scan(relation, table, reader.newScan().plan().splits().asScala.toArray, rowFilter)
+  }
+
+  def scan(
+      relation: DataSourceV2Relation,
+      table: FileStoreTable,
+      splits: Array[Split],
+      rowFilter: Option[Expression]): LogicalPlan = {
     // Known splits keep the captured read schema, including after a schema-only change.
-    val splits = reader.newScan().plan().splits().asScala.toArray
     val input = KnownSplitsTable.create(table, splits)
     val sparkTable = new SparkTable(input) {
       override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =

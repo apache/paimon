@@ -21,8 +21,11 @@ package org.apache.paimon.spark.sql
 import org.apache.paimon.{CoreOptions, Snapshot, TableType}
 import org.apache.paimon.append.dataevolution.{DataEvolutionCompactCoordinator, DataEvolutionCompactionCommitPreparation}
 import org.apache.paimon.catalog.Identifier
+import org.apache.paimon.data.{BinaryString, GenericRow, InternalRow}
+import org.apache.paimon.data.serializer.InternalRowSerializer
 import org.apache.paimon.format.blob.BlobFileFormat.isBlobFile
-import org.apache.paimon.io.DataFileMeta
+import org.apache.paimon.fs.Path
+import org.apache.paimon.io.{BundleRecords, DataFileMeta}
 import org.apache.paimon.reader.RecordReaderIterator
 import org.apache.paimon.spark.{PaimonSparkTestBase, SparkCatalog}
 import org.apache.paimon.spark.catalog.WithPaimonCatalog
@@ -199,6 +202,125 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       val replaced = refreshAndCheck("value", "enabled")
       assert(replaced.nextRowId() == initial.nextRowId().longValue() + 1L)
       checkAnswer(sql("SELECT * FROM pose_mv"), Row(30))
+    }
+  }
+
+  test("prune excluded source files when appending rows or replaying filtered changes") {
+    withTable("events", "pose_mv") {
+      sql(s"""
+             |CREATE TABLE events (id INT, value INT, ds STRING)
+             |PARTITIONED BY (ds) TBLPROPERTIES ($dataEvolutionOptions)
+             |""".stripMargin)
+      insertEvents("(1, 10, 'kept'), (2, 20, 'ignored')")
+      val predicate = "ds = 'kept' AND value > 0"
+      createMaterializedView("id, value", predicate)
+      val initialIds = rowIds("pose_mv")
+      val source = table("events")
+
+      def refreshWithoutLatestFile(): Unit = {
+        val head = source.snapshotManager().latestSnapshot()
+        val name = deltaFiles(source, head).head.fileName()
+        val io = source.fileIO()
+        val path = io.listFiles(source.location(), true).find(_.getPath.getName == name).get.getPath
+        val backup = new Path(source.location(), "excluded-data-backup")
+        assert(io.rename(path, backup))
+        try {
+          sql("REFRESH MATERIALIZED VIEW pose_mv")
+          checkProgress(table("pose_mv").snapshotManager().latestSnapshot(), head)
+          assert(rowIds("pose_mv") == initialIds)
+        } finally {
+          assert(io.rename(backup, path))
+        }
+      }
+
+      insertEvents("(3, 30, 'ignored')")
+      refreshWithoutLatestFile()
+      sql("UPDATE events SET value = 40 WHERE id = 3")
+      refreshWithoutLatestFile()
+
+      sql("UPDATE events SET value = -1 WHERE id = 1")
+      refreshAndCheck("id, value", predicate)
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq.empty[Row])
+
+      sql("UPDATE events SET value = 7 WHERE id = 1")
+      refreshAndCheck("id, value", predicate)
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(1, 7))
+    }
+  }
+
+  test("preserve ANSI filter errors when a partition predicate could prune the input") {
+    withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
+      withTable("events", "pose_mv") {
+        sql(s"""
+               |CREATE TABLE events (id INT, value STRING, ds STRING)
+               |PARTITIONED BY (ds) TBLPROPERTIES ($dataEvolutionOptions)
+               |""".stripMargin)
+        insertEvents("(1, '10', 'kept')")
+        createMaterializedView("id", "CAST(value AS INT) > 0 AND ds = 'kept'")
+        val target = table("pose_mv")
+        val initial = target.snapshotManager().latestSnapshot()
+        insertEvents("(2, 'invalid', 'ignored')")
+
+        val failure = intercept[Exception] {
+          sql("REFRESH MATERIALIZED VIEW pose_mv")
+        }
+        assert(
+          Iterator
+            .iterate[Throwable](failure)(_.getCause)
+            .takeWhile(_ != null)
+            .exists(error => Option(error.getMessage).exists(_.contains("CAST_INVALID_INPUT"))))
+        assert(target.snapshotManager().latestSnapshot() == initial)
+        checkAnswer(sql("SELECT * FROM pose_mv"), Row(1))
+      }
+    }
+  }
+
+  test("evaluate a mixed OR when the partition column is absent from the data file") {
+    withTable("events", "pose_mv", "group_mv") {
+      sql(s"""
+             |CREATE TABLE events (value INT, ds STRING)
+             |PARTITIONED BY (ds)
+             |TBLPROPERTIES ($dataEvolutionOptions, 'data-evolution.row-sidecar.enabled' = 'true')
+             |""".stripMargin)
+      val source = table("events")
+      val partition = new InternalRowSerializer(source.schema().logicalPartitionType())
+        .toBinaryRow(GenericRow.of(BinaryString.fromString("kept")))
+
+      def appendWithoutPartitionColumn(value: Int): Unit = {
+        val builder = source.newBatchWriteBuilder()
+        val write = builder.newWrite().withWriteType(source.rowType().project("value"))
+        val commit = builder.newCommit()
+        try {
+          write.writeBundle(
+            partition,
+            0,
+            new BundleRecords {
+              override def rowCount(): Long = 1L
+              override def iterator(): java.util.Iterator[InternalRow] =
+                Iterator.single[InternalRow](GenericRow.of(Int.box(value))).asJava
+            }
+          )
+          commit.commit(write.prepareCommit())
+        } finally {
+          write.close()
+          commit.close()
+        }
+      }
+
+      appendWithoutPartitionColumn(-1)
+      val predicate = "ds = 'kept' OR value > 0"
+      createMaterializedView("value", predicate)
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(-1))
+      sql(
+        "CREATE MATERIALIZED VIEW group_mv AS " +
+          s"SELECT ds, MEDIAN(value) AS p50 FROM events WHERE $predicate GROUP BY ds")
+      checkAnswer(sql("SELECT * FROM group_mv"), Row("kept", -1.0))
+
+      appendWithoutPartitionColumn(-3)
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
+      sql("REFRESH MATERIALIZED VIEW group_mv")
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(-1), Row(-3)))
+      checkAnswer(sql("SELECT * FROM group_mv"), Row("kept", -2.0))
     }
   }
 
