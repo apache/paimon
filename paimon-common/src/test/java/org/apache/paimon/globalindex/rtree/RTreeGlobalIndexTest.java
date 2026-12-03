@@ -78,7 +78,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.paimon.geo.WkbTestUtils.line;
 import static org.apache.paimon.geo.WkbTestUtils.point;
-import static org.apache.paimon.globalindex.rtree.RTreeIndexKeyExtractor.key;
 import static org.apache.paimon.globalindex.rtree.RTreeTestUtils.writeSorted;
 import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
@@ -201,9 +200,9 @@ class RTreeGlobalIndexTest {
         long largeId = 1L << 33;
         List<GlobalIndexIOMeta> files;
         try (RTreeIndexWriter writer = indexer.createWriter(output)) {
-            writer.write(key(BoundingBox.of(0, 0, 0, 0)), largeId);
+            writer.write(BoundingBox.of(0, 0, 0, 0), largeId);
             writer.write(null, 8);
-            writer.write(key(BoundingBox.of(1, 1, 1, 1)), 3);
+            writer.write(BoundingBox.of(1, 1, 1, 1), 3);
             files = metas(writer.finish());
         }
         try (GlobalIndexReader reader = reader(indexer, files, largeId + 1)) {
@@ -614,7 +613,7 @@ class RTreeGlobalIndexTest {
         RTreeGlobalIndexer indexer = (RTreeGlobalIndexer) resolved;
         assertThatThrownBy(() -> indexer.keyExtractor().extract(new byte[] {1}, ignored -> {}))
                 .hasMessageContaining("Truncated");
-        Object envelope = key(BoundingBox.of(1, 2, 1, 2));
+        Object envelope = BoundingBox.of(1, 2, 1, 2);
         try (RTreeIndexWriter writer = indexer.createWriter(output)) {
             assertThatThrownBy(() -> writer.write(envelope, -1))
                     .hasMessageContaining("non-negative");
@@ -671,7 +670,7 @@ class RTreeGlobalIndexTest {
                     }
                 };
         try (RTreeIndexWriter writer = indexer.createWriter(failing)) {
-            writer.write(key(BoundingBox.of(1, 2, 1, 2)), 0);
+            writer.write(BoundingBox.of(1, 2, 1, 2), 0);
             assertThatThrownBy(writer::finish).hasRootCauseMessage("injected write failure");
         }
     }
@@ -682,7 +681,7 @@ class RTreeGlobalIndexTest {
         for (long last : new long[] {3, 5}) {
             try (RTreeIndexWriter writer = indexer.createWriter(output)) {
                 writer.write(null, 5);
-                writer.write(key(BoundingBox.of(0, 0, 0, 0)), last);
+                writer.write(BoundingBox.of(0, 0, 0, 0), last);
                 if (last == 5) {
                     assertThatThrownBy(writer::finish).hasMessageContaining("Duplicate");
                 } else {
@@ -727,7 +726,7 @@ class RTreeGlobalIndexTest {
             for (int rowId = 0; rowId < nullRows; rowId++) {
                 writer.write(null, rowId);
             }
-            writer.write(key(BoundingBox.of(1, 1, 1, 1)), nullRows);
+            writer.write(BoundingBox.of(1, 1, 1, 1), nullRows);
             files = metas(writer.finish());
         }
         assertThat(files).extracting(GlobalIndexIOMeta::rowCount).containsExactly(nullRows + 1L);
@@ -819,7 +818,7 @@ class RTreeGlobalIndexTest {
                     }
                 };
         int pageCapacity = 1638;
-        Object point = key(BoundingBox.of(1, 1, 1, 1));
+        Object point = BoundingBox.of(1, 1, 1, 1);
         List<GlobalIndexIOMeta> files;
         try (RTreeIndexWriter writer = indexer.createWriter(streamed)) {
             for (int i = 0; i < pageCapacity; i++) {
@@ -851,11 +850,11 @@ class RTreeGlobalIndexTest {
         RTreeGlobalIndexer indexer = indexer(256, 0);
         List<GlobalIndexIOMeta> files;
         try (RTreeIndexWriter writer = indexer.createWriter(output)) {
-            writer.write(key(BoundingBox.of(1, 1, 1, 1)), 0);
+            writer.write(BoundingBox.of(1, 1, 1, 1), 0);
             for (int row = 1; row < rowCount - 1; row++) {
                 writer.write(null, row);
             }
-            writer.write(key(BoundingBox.of(2, 2, 2, 2)), rowCount - 1);
+            writer.write(BoundingBox.of(2, 2, 2, 2), rowCount - 1);
             files = metas(writer.finish());
         }
         assertThat(files).hasSize(1);

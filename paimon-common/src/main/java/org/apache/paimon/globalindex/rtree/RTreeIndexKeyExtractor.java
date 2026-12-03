@@ -62,7 +62,7 @@ public final class RTreeIndexKeyExtractor implements GlobalIndexKeyExtractor {
         consumer.accept(value == null ? null : key(BoundingBox.fromWkb((byte[]) value)));
     }
 
-    static InternalRow key(BoundingBox bounds) {
+    private static InternalRow key(BoundingBox bounds) {
         return GenericRow.of(
                 // The build topology replaces the placeholder after aggregating the bounds.
                 bounds.isEmpty() ? null : 0,
@@ -119,7 +119,13 @@ public final class RTreeIndexKeyExtractor implements GlobalIndexKeyExtractor {
         return Math.min(GRID_MAX, Math.max(0, (int) (fraction * GRID_MAX)));
     }
 
-    static BoundingBox bounds(InternalRow key) {
+    @Override
+    @Nullable
+    public BoundingBox toWriterKey(@Nullable Object sortedKey) {
+        if (sortedKey == null) {
+            return null;
+        }
+        InternalRow key = (InternalRow) sortedKey;
         return key.isNullAt(0)
                 ? BoundingBox.empty()
                 : BoundingBox.of(

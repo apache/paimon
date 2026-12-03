@@ -18,7 +18,6 @@
 
 package org.apache.paimon.globalindex.rtree;
 
-import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
@@ -132,8 +131,7 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
         checkState(
                 rowCount < Integer.MAX_VALUE,
                 "R-tree source row count exceeds the footer's 32-bit range.");
-        BoundingBox envelope =
-                key == null ? null : RTreeIndexKeyExtractor.bounds((InternalRow) key);
+        BoundingBox envelope = (BoundingBox) key;
         duplicateIds |= nulls.contains(relativeRowId) || nonNulls.contains(relativeRowId);
         rowCount++;
         firstRow = Math.min(firstRow, relativeRowId);

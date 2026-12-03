@@ -28,6 +28,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.UnaryOperator;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkState;
@@ -38,32 +39,40 @@ public final class SortedSingleColumnIndexWriter implements Closeable {
     private final long recordsPerRange;
     @Nullable private final Factory factory;
     @Nullable private final Long sourceRowCount;
+    private final UnaryOperator<Object> toWriterKey;
     private final List<List<ResultEntry>> resultGroups = new ArrayList<>();
 
     @Nullable private GlobalIndexSingleColumnWriter currentWriter;
     private long currentRecordCount;
     private boolean finished;
 
-    SortedSingleColumnIndexWriter(long recordsPerRange, Factory factory) {
+    SortedSingleColumnIndexWriter(
+            long recordsPerRange, Factory factory, UnaryOperator<Object> toWriterKey) {
         checkArgument(recordsPerRange > 0, "Records per range must be positive.");
         this.recordsPerRange = recordsPerRange;
         this.factory = factory;
         this.sourceRowCount = null;
+        this.toWriterKey = toWriterKey;
     }
 
     private SortedSingleColumnIndexWriter(
-            long sourceRowCount, GlobalIndexSingleColumnWriter writer) {
+            long sourceRowCount,
+            GlobalIndexSingleColumnWriter writer,
+            UnaryOperator<Object> toWriterKey) {
         checkArgument(sourceRowCount >= 0, "Source row count must be non-negative.");
         this.recordsPerRange = Long.MAX_VALUE;
         this.factory = null;
         this.sourceRowCount = sourceRowCount;
         this.currentWriter = writer;
+        this.toWriterKey = toWriterKey;
     }
 
     /** Creates a non-rotating task writer with an explicit source-row coverage count. */
     static SortedSingleColumnIndexWriter forSourceRowCount(
-            long sourceRowCount, GlobalIndexSingleColumnWriter writer) {
-        return new SortedSingleColumnIndexWriter(sourceRowCount, writer);
+            long sourceRowCount,
+            GlobalIndexSingleColumnWriter writer,
+            UnaryOperator<Object> toWriterKey) {
+        return new SortedSingleColumnIndexWriter(sourceRowCount, writer, toWriterKey);
     }
 
     public void write(@Nullable Object value, long localRowId) throws IOException {
@@ -77,7 +86,7 @@ public final class SortedSingleColumnIndexWriter implements Closeable {
             checkState(factory != null, "Cannot create another source-range index writer.");
             currentWriter = factory.create();
         }
-        currentWriter.write(value, localRowId);
+        currentWriter.write(toWriterKey.apply(value), localRowId);
         currentRecordCount++;
     }
 

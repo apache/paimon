@@ -44,6 +44,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Queue;
+import java.util.function.UnaryOperator;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -146,8 +147,10 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
                 .isEqualTo(2);
 
         try (SortedSingleColumnIndexWriter task = writer.createTaskWriter(new Range(0, 6))) {
-            for (long rowId = 0; rowId < 7; rowId++) {
-                task.write(null, rowId);
+            task.write(null, 0);
+            task.write(GenericRow.of(null, 0.0, 0.0, 0.0, 0.0), 1);
+            for (long rowId = 2; rowId < 7; rowId++) {
+                task.write(GenericRow.of(0, 1.0, 1.0, 1.0, 1.0), rowId);
             }
             assertThat(task.finish())
                     .allSatisfy(entries -> assertThat(entries).hasSize(1))
@@ -191,7 +194,7 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
         Queue<GlobalIndexSingleColumnWriter> writers =
                 new ArrayDeque<>(Arrays.asList(first, second));
         SortedSingleColumnIndexWriter rotatingWriter =
-                new SortedSingleColumnIndexWriter(2, writers::remove);
+                new SortedSingleColumnIndexWriter(2, writers::remove, UnaryOperator.identity());
 
         rotatingWriter.write(10, 0);
         rotatingWriter.write(20, 1);
@@ -217,7 +220,8 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
                 .thenReturn(
                         Collections.singletonList(new ResultEntry("memory://test/index", 5, null)));
         SortedSingleColumnIndexWriter taskWriter =
-                SortedSingleColumnIndexWriter.forSourceRowCount(5, writer);
+                SortedSingleColumnIndexWriter.forSourceRowCount(
+                        5, writer, UnaryOperator.identity());
 
         taskWriter.write(10, 0);
         taskWriter.write(20, 0);
@@ -235,7 +239,8 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
                 .thenReturn(
                         Collections.singletonList(new ResultEntry("memory://test/index", 3, null)));
         SortedSingleColumnIndexWriter taskWriter =
-                SortedSingleColumnIndexWriter.forSourceRowCount(3, writer);
+                SortedSingleColumnIndexWriter.forSourceRowCount(
+                        3, writer, UnaryOperator.identity());
 
         List<List<ResultEntry>> results = taskWriter.finish();
 
@@ -251,7 +256,7 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
                         GlobalIndexSingleColumnWriter.class,
                         org.mockito.Mockito.withSettings().extraInterfaces(Closeable.class));
         SortedSingleColumnIndexWriter rotatingWriter =
-                new SortedSingleColumnIndexWriter(2, () -> activeWriter);
+                new SortedSingleColumnIndexWriter(2, () -> activeWriter, UnaryOperator.identity());
         rotatingWriter.write(10, 0);
 
         assertThat(rotatingWriter).isInstanceOf(AutoCloseable.class);

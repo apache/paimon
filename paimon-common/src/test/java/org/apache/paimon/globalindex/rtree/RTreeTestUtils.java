@@ -18,8 +18,6 @@
 
 package org.apache.paimon.globalindex.rtree;
 
-import org.apache.paimon.data.GenericRow;
-import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.utils.Pair;
@@ -39,7 +37,7 @@ public final class RTreeTestUtils {
     public static void writeSorted(
             GlobalIndexSingleColumnWriter writer, List<Pair<byte[], Long>> rows)
             throws IOException {
-        List<Pair<BoundingBox, Long>> envelopes = new ArrayList<>(rows.size());
+        List<EnvelopeRow> envelopes = new ArrayList<>(rows.size());
         BoundingBox extent = BoundingBox.empty();
         for (Pair<byte[], Long> row : rows) {
             byte[] wkb = row.getLeft();
@@ -47,46 +45,40 @@ public final class RTreeTestUtils {
             if (envelope != null) {
                 extent = extent.union(envelope);
             }
-            envelopes.add(Pair.of(envelope, row.getRight()));
+            envelopes.add(new EnvelopeRow(envelope, row.getRight()));
         }
 
-        List<Pair<InternalRow, Long>> keys = new ArrayList<>(rows.size());
-        for (Pair<BoundingBox, Long> row : envelopes) {
-            keys.add(Pair.of(key(row.getLeft(), extent), row.getRight()));
+        for (EnvelopeRow row : envelopes) {
+            BoundingBox envelope = row.envelope;
+            if (envelope != null && !envelope.isEmpty()) {
+                row.hilbert =
+                        RTreeIndexKeyExtractor.hilbertKey(
+                                envelope.minX(),
+                                envelope.minY(),
+                                envelope.maxX(),
+                                envelope.maxY(),
+                                extent.minX(),
+                                extent.minY(),
+                                extent.maxX(),
+                                extent.maxY());
+            }
         }
-        keys.sort(
-                Comparator.comparingInt(
-                                (Pair<InternalRow, Long> row) -> {
-                                    InternalRow key = row.getLeft();
-                                    return key == null || key.isNullAt(0)
-                                            ? Integer.MIN_VALUE
-                                            : key.getInt(0);
-                                })
-                        .thenComparingLong(Pair::getRight));
-        for (Pair<InternalRow, Long> row : keys) {
-            writer.write(row.getLeft(), row.getRight());
+        envelopes.sort(
+                Comparator.comparingInt((EnvelopeRow row) -> row.hilbert)
+                        .thenComparingLong(row -> row.rowId));
+        for (EnvelopeRow row : envelopes) {
+            writer.write(row.envelope, row.rowId);
         }
     }
 
-    @Nullable
-    private static InternalRow key(@Nullable BoundingBox envelope, BoundingBox extent) {
-        if (envelope == null || envelope.isEmpty()) {
-            return envelope == null ? null : RTreeIndexKeyExtractor.key(envelope);
+    private static final class EnvelopeRow {
+        @Nullable private final BoundingBox envelope;
+        private final long rowId;
+        private int hilbert = Integer.MIN_VALUE;
+
+        private EnvelopeRow(@Nullable BoundingBox envelope, long rowId) {
+            this.envelope = envelope;
+            this.rowId = rowId;
         }
-        double minX = envelope.minX();
-        double minY = envelope.minY();
-        double maxX = envelope.maxX();
-        double maxY = envelope.maxY();
-        int hilbert =
-                RTreeIndexKeyExtractor.hilbertKey(
-                        minX,
-                        minY,
-                        maxX,
-                        maxY,
-                        extent.minX(),
-                        extent.minY(),
-                        extent.maxX(),
-                        extent.maxY());
-        return GenericRow.of(hilbert, minX, minY, maxX, maxY);
     }
 }
