@@ -97,6 +97,13 @@ public class SnapshotManager implements Serializable {
         return new SnapshotManager(fileIO, tablePath, branchName, newSnapshotLoader, cache);
     }
 
+    /** Returns a manager that reads snapshots without using this manager's local cache. */
+    public SnapshotManager withoutCache() {
+        return cache == null
+                ? this
+                : new SnapshotManager(fileIO, tablePath, branch, snapshotLoader, null);
+    }
+
     public FileIO fileIO() {
         return fileIO;
     }

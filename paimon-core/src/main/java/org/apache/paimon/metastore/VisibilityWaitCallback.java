@@ -28,10 +28,12 @@ import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitCallback;
+import org.apache.paimon.utils.SnapshotManager;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -39,6 +41,7 @@ import java.util.Iterator;
 import java.util.Set;
 import java.util.concurrent.TimeoutException;
 
+import static org.apache.paimon.utils.ExceptionUtils.findThrowable;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
 /** A {@link CommitCallback} to wait for compaction and global indexes for visibility. */
@@ -104,25 +107,60 @@ public class VisibilityWaitCallback implements CommitCallback {
             GlobalIndexVisibilityChecker globalIndexVisibilityChecker)
             throws InterruptedException, TimeoutException {
         long startTime = System.currentTimeMillis();
-        boolean compactionDone = namesToTrack.isEmpty();
-        boolean globalIndexDone = globalIndexVisibilityChecker.noNeedToWait();
+        boolean waitForCompaction = !namesToTrack.isEmpty();
+        boolean waitForGlobalIndex = !globalIndexVisibilityChecker.noNeedToWait();
+        boolean checkDataEvolutionIndexes =
+                waitForGlobalIndex && table.coreOptions().dataEvolutionEnabled();
+        boolean checkTogether = waitForCompaction && checkDataEvolutionIndexes;
+        SnapshotManager snapshotManager = table.snapshotManager();
+        if (checkDataEvolutionIndexes) {
+            // An independent writer can replace a snapshot file after rolling back.
+            snapshotManager = snapshotManager.withoutCache();
+        }
+        boolean compactionDone = !waitForCompaction;
+        boolean globalIndexDone = !waitForGlobalIndex;
         Snapshot checkedSnapshot = fromSnapshot;
         while (System.currentTimeMillis() - startTime < timeout.toMillis()) {
-            Snapshot latest = table.snapshotManager().latestSnapshot();
+            Snapshot latest = snapshotManager.latestSnapshot();
             checkNotNull(latest, "No latest snapshot");
 
-            if (!compactionDone
-                    && latest.id() > checkedSnapshot.id()
-                    && !stillInLatest(latest, namesToTrack, partitionsToTrack)) {
-                compactionDone = true;
-            }
-            if (!globalIndexDone && globalIndexVisibilityChecker.visibleIn(latest)) {
-                globalIndexDone = true;
+            if (checkTogether) {
+                // A rollback can invalidate either result while we wait for the other.
+                try {
+                    if (!latest.equals(checkedSnapshot)) {
+                        compactionDone =
+                                latest.id() > fromSnapshot.id()
+                                        && !stillInLatest(latest, namesToTrack, partitionsToTrack);
+                    }
+                    globalIndexDone = globalIndexVisibilityChecker.visibleIn(latest);
+                    checkedSnapshot = latest;
+                } catch (RuntimeException e) {
+                    if (!findThrowable(e, IOException.class).isPresent()) {
+                        throw e;
+                    }
+                    LOG.warn(
+                            "Cannot verify visibility in snapshot {} for {}",
+                            latest.id(),
+                            table.fullName(),
+                            e);
+                    checkedSnapshot = null;
+                    compactionDone = false;
+                    globalIndexDone = false;
+                }
+            } else {
+                if (!compactionDone
+                        && latest.id() > checkedSnapshot.id()
+                        && !stillInLatest(latest, namesToTrack, partitionsToTrack)) {
+                    compactionDone = true;
+                }
+                if (!globalIndexDone && globalIndexVisibilityChecker.visibleIn(latest)) {
+                    globalIndexDone = true;
+                }
+                checkedSnapshot = latest;
             }
             if (compactionDone && globalIndexDone) {
                 return;
             }
-            checkedSnapshot = latest;
 
             LOG.info(
                     "Waiting for visibility of table {}. Compaction done: {}, global index done: {}.",
