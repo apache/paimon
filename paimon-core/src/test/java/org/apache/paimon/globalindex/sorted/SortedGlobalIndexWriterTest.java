@@ -46,6 +46,7 @@ import java.util.List;
 import java.util.Queue;
 import java.util.function.UnaryOperator;
 
+import static org.apache.paimon.geo.WkbTestUtils.point;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
@@ -149,9 +150,14 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
         try (SortedSingleColumnIndexWriter task = writer.createTaskWriter(new Range(0, 6))) {
             task.write(null, 0);
             task.write(GenericRow.of(null, 0.0, 0.0, 0.0, 0.0), 1);
-            for (long rowId = 2; rowId < 7; rowId++) {
-                task.write(GenericRow.of(0, 1.0, 1.0, 1.0, 1.0), rowId);
-            }
+            writer.keyExtractor()
+                    .extract(
+                            point(1, 1),
+                            key -> {
+                                for (long rowId = 2; rowId < 7; rowId++) {
+                                    task.write(key, rowId);
+                                }
+                            });
             assertThat(task.finish())
                     .allSatisfy(entries -> assertThat(entries).hasSize(1))
                     .flatExtracting(entries -> entries)

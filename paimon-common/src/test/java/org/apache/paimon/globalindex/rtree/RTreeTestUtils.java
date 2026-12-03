@@ -18,9 +18,11 @@
 
 package org.apache.paimon.globalindex.rtree;
 
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.utils.Pair;
+import org.apache.paimon.utils.SortUtil;
 
 import javax.annotation.Nullable;
 
@@ -38,33 +40,25 @@ public final class RTreeTestUtils {
             GlobalIndexSingleColumnWriter writer, List<Pair<byte[], Long>> rows)
             throws IOException {
         List<EnvelopeRow> envelopes = new ArrayList<>(rows.size());
-        BoundingBox extent = BoundingBox.empty();
+        RTreeIndexKeyExtractor extractor = new RTreeIndexKeyExtractor();
         for (Pair<byte[], Long> row : rows) {
-            byte[] wkb = row.getLeft();
-            BoundingBox envelope = wkb == null ? null : BoundingBox.fromWkb(wkb);
-            if (envelope != null) {
-                extent = extent.union(envelope);
-            }
-            envelopes.add(new EnvelopeRow(envelope, row.getRight()));
-        }
-
-        for (EnvelopeRow row : envelopes) {
-            BoundingBox envelope = row.envelope;
-            if (envelope != null && !envelope.isEmpty()) {
-                row.hilbert =
-                        RTreeIndexKeyExtractor.hilbertKey(
-                                envelope.minX(),
-                                envelope.minY(),
-                                envelope.maxX(),
-                                envelope.maxY(),
-                                extent.minX(),
-                                extent.minY(),
-                                extent.maxX(),
-                                extent.maxY());
-            }
+            extractor.extract(
+                    row.getLeft(),
+                    key -> {
+                        InternalRow sortedKey = (InternalRow) key;
+                        byte[] hilbert =
+                                sortedKey == null || sortedKey.isNullAt(0)
+                                        ? null
+                                        : sortedKey.getBinary(0);
+                        envelopes.add(
+                                new EnvelopeRow(
+                                        extractor.toWriterKey(key), row.getRight(), hilbert));
+                    });
         }
         envelopes.sort(
-                Comparator.comparingInt((EnvelopeRow row) -> row.hilbert)
+                Comparator.comparing(
+                                (EnvelopeRow row) -> row.hilbert,
+                                Comparator.nullsFirst(SortUtil::compareBinary))
                         .thenComparingLong(row -> row.rowId));
         for (EnvelopeRow row : envelopes) {
             writer.write(row.envelope, row.rowId);
@@ -74,11 +68,12 @@ public final class RTreeTestUtils {
     private static final class EnvelopeRow {
         @Nullable private final BoundingBox envelope;
         private final long rowId;
-        private int hilbert = Integer.MIN_VALUE;
+        @Nullable private final byte[] hilbert;
 
-        private EnvelopeRow(@Nullable BoundingBox envelope, long rowId) {
+        private EnvelopeRow(@Nullable BoundingBox envelope, long rowId, @Nullable byte[] hilbert) {
             this.envelope = envelope;
             this.rowId = rowId;
+            this.hilbert = hilbert;
         }
     }
 }

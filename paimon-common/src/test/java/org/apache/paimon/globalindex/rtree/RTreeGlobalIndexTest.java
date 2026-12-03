@@ -19,6 +19,8 @@
 package org.apache.paimon.globalindex.rtree;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
@@ -41,6 +43,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.sort.hilbert.HilbertIndexer;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
@@ -364,20 +367,16 @@ class RTreeGlobalIndexTest {
     }
 
     @Test
-    void testHilbertGridAndUnsignedOrder() {
-        assertThat(RTreeIndexKeyExtractor.gridCoordinate(-0.001, -100, 100)).isEqualTo(32_767);
-        assertThat(RTreeIndexKeyExtractor.gridCoordinate(0.001, -100, 100)).isEqualTo(32_767);
-        assertThat(RTreeIndexKeyExtractor.gridCoordinate(0, -Double.MAX_VALUE, Double.MAX_VALUE))
-                .isEqualTo(32_767);
-        assertThat(RTreeIndexKeyExtractor.gridCoordinate(4, 4, 4)).isZero();
-        assertThat(RTreeIndexKeyExtractor.hilbertKey(0, 0, 0, 0, 0, 0, 1, 1))
-                .isEqualTo(Integer.MIN_VALUE);
-        assertThat(RTreeIndexKeyExtractor.hilbertKey(0, 1, 0, 1, 0, 0, 1, 1))
-                .isEqualTo(-715_827_883);
-        assertThat(RTreeIndexKeyExtractor.hilbertKey(1, 1, 1, 1, 0, 0, 1, 1))
-                .isEqualTo(715_827_882);
-        assertThat(RTreeIndexKeyExtractor.hilbertKey(1, 0, 1, 0, 0, 0, 1, 1))
-                .isEqualTo(Integer.MAX_VALUE);
+    void testHilbertKeyUsesSharedEncoderOnEnvelopeCenter() throws IOException {
+        RowType centerType = RowType.of(DataTypes.DOUBLE(), DataTypes.DOUBLE());
+        HilbertIndexer indexer = new HilbertIndexer(centerType, centerType.getFieldNames());
+        indexer.open();
+        byte[] expected = indexer.index(GenericRow.of(3.0, 3.0));
+        new RTreeIndexKeyExtractor()
+                .extract(
+                        line(1, 2, 5, 4),
+                        value ->
+                                assertThat(((InternalRow) value).getBinary(0)).isEqualTo(expected));
     }
 
     @Test

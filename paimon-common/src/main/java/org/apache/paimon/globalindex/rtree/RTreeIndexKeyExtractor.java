@@ -22,6 +22,7 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
+import org.apache.paimon.sort.hilbert.HilbertIndexer;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
@@ -30,22 +31,27 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 
-/** Extracts geometry envelopes and encodes their centers once the build range bounds are known. */
-public final class RTreeIndexKeyExtractor implements GlobalIndexKeyExtractor {
+/** Extracts a geometry envelope and the Hilbert key of its center. */
+final class RTreeIndexKeyExtractor implements GlobalIndexKeyExtractor {
 
     private static final long serialVersionUID = 1L;
 
-    private static final int GRID_MAX = 0xFFFF;
+    private static final RowType POINT_TYPE =
+            RowType.of(
+                    new DataType[] {DataTypes.DOUBLE(), DataTypes.DOUBLE()},
+                    new String[] {"x", "y"});
     private static final RowType KEY_TYPE =
             RowType.of(
                     new DataType[] {
-                        DataTypes.INT(),
+                        DataTypes.BYTES(),
                         DataTypes.DOUBLE(),
                         DataTypes.DOUBLE(),
                         DataTypes.DOUBLE(),
                         DataTypes.DOUBLE()
                     },
                     new String[] {"hilbert", "min_x", "min_y", "max_x", "max_y"});
+
+    private transient HilbertIndexer hilbert;
 
     @Override
     public DataType keyType() {
@@ -62,61 +68,24 @@ public final class RTreeIndexKeyExtractor implements GlobalIndexKeyExtractor {
         consumer.accept(value == null ? null : key(BoundingBox.fromWkb((byte[]) value)));
     }
 
-    private static InternalRow key(BoundingBox bounds) {
+    private InternalRow key(BoundingBox bounds) {
         return GenericRow.of(
-                // The build topology replaces the placeholder after aggregating the bounds.
-                bounds.isEmpty() ? null : 0,
+                bounds.isEmpty() ? null : hilbertKey(bounds),
                 bounds.minX(),
                 bounds.minY(),
                 bounds.maxX(),
                 bounds.maxY());
     }
 
-    public static int hilbertKey(
-            double minX,
-            double minY,
-            double maxX,
-            double maxY,
-            double rangeMinX,
-            double rangeMinY,
-            double rangeMaxX,
-            double rangeMaxY) {
-        int x = gridCoordinate(midpoint(minX, maxX), rangeMinX, rangeMaxX);
-        int y = gridCoordinate(midpoint(minY, maxY), rangeMinY, rangeMaxY);
-        int index = 0;
-        for (int bit = 15; bit >= 0; bit--) {
-            int rx = (x >>> bit) & 1;
-            int ry = (y >>> bit) & 1;
-            index |= ((3 * rx) ^ ry) << (2 * bit);
-            if (ry == 0) {
-                if (rx == 1) {
-                    x ^= GRID_MAX;
-                    y ^= GRID_MAX;
-                }
-                int swap = x;
-                x = y;
-                y = swap;
-            }
+    private byte[] hilbertKey(BoundingBox bounds) {
+        if (hilbert == null) {
+            hilbert = new HilbertIndexer(POINT_TYPE, POINT_TYPE.getFieldNames());
+            hilbert.open();
         }
-        // Flip the sign bit so signed integer sorting matches unsigned Hilbert order.
-        return index ^ Integer.MIN_VALUE;
-    }
-
-    private static double midpoint(double min, double max) {
-        double span = max - min;
-        return Double.isFinite(span) ? min + span / 2 : min / 2 + max / 2;
-    }
-
-    static int gridCoordinate(double value, double min, double max) {
-        if (min == max) {
-            return 0;
-        }
-        double span = max - min;
-        double fraction =
-                Double.isFinite(span)
-                        ? (value - min) / span
-                        : (value / 2 - min / 2) / (max / 2 - min / 2);
-        return Math.min(GRID_MAX, Math.max(0, (int) (fraction * GRID_MAX)));
+        return hilbert.index(
+                GenericRow.of(
+                        bounds.minX() / 2 + bounds.maxX() / 2,
+                        bounds.minY() / 2 + bounds.maxY() / 2));
     }
 
     @Override
