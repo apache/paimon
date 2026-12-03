@@ -224,6 +224,8 @@ public class SortedIndexTopoBuilder {
                     partitionRangeSplits.entrySet()) {
                 BinaryRow partition = partitionEntry.getKey();
                 byte[] partitionBytes = binaryRowSerializer.serializeToBytes(partition);
+                // For indexes using local sorting, such as Multivalue, shard large row-ID
+                // ranges to bound source rows per build task and enable parallel sorting.
                 Map<Range, List<Split>> ranges =
                         keyExtractor.oneKeyPerRow() && sourceReadType.getFieldCount() == 1
                                 ? partitionEntry.getValue()
