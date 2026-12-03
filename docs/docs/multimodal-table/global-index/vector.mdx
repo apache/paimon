@@ -444,6 +444,10 @@ to workers. For batch queries, `searchBatch` calls back with the zero-based inde
 query and a chunk of row IDs and scores. Use `createBatchReader` when the query also needs
 table columns.
 
+Range search uses compatible centroid bitmaps for scalar predicates where available.
+Other scalar predicates are evaluated from table data at the task's snapshot, including
+predicates on columns that have standalone scalar global indexes.
+
 ```java
 float[][] queries = {{1.0f, 2.0f, 3.0f}, {3.0f, 2.0f, 1.0f}};
 VectorRangeRead batchRead = table.newVectorSearchBuilder()
