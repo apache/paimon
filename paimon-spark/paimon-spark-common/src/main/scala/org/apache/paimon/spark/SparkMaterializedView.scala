@@ -27,8 +27,8 @@ import org.apache.paimon.spark.catalog.SupportView
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.data.SparkInternalRow
 import org.apache.paimon.table.{AppendOnlyFileStoreTable, FileStoreTable}
-import org.apache.paimon.table.materialized.{DataEvolutionMaterializedDistinctRefresh, DataEvolutionMaterializedGroupRefresh, DataEvolutionMaterializedJoinRefresh, DataEvolutionMaterializedQueryRefresh, DataEvolutionMaterializedScalarRefresh, DataEvolutionMaterializedTableRefresh}
-import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.{Projection, SOURCE_ROW_ID}
+import org.apache.paimon.table.materialized.{DataEvolutionMaterializedDistinctRefresh, DataEvolutionMaterializedGroupRefresh, DataEvolutionMaterializedJoinRefresh, DataEvolutionMaterializedQueryRefresh, DataEvolutionMaterializedScalarRefresh, DataEvolutionMaterializedTableRefresh, MaterializedTableFields}
+import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.Projection
 import org.apache.paimon.types.{DataType, DataTypeChecks, DataTypeRoot, RowType}
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
@@ -82,12 +82,8 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
 
     val query = bind(spark, catalog, identifier, definition, creating = true)
     require(
-      !query.output.fieldNames.exists(_.equalsIgnoreCase(SOURCE_ROW_ID)),
-      s"$SOURCE_ROW_ID is reserved for materialized view refreshes."
-    )
-    require(
-      !query.output.fieldNames.exists(SparkMaterializedViewTable.isStateColumn),
-      s"Column names starting with ${SparkMaterializedViewTable.StateColumnPrefix} " +
+      !query.output.fieldNames.exists(MaterializedTableFields.isInternalColumn),
+      s"Column names starting with ${MaterializedTableFields.INTERNAL_COLUMN_PREFIX} " +
         "are reserved for materialized view refreshes."
     )
     val resolver = spark.sessionState.conf.resolver
@@ -698,7 +694,8 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
 
     def refresh(target: FileStoreTable): Unit = {
       val targetSchema = SparkTypeUtils.fromPaimonRowType(target.rowType())
-      val expected = StructType(targetSchema.fields.filterNot(_.name == SOURCE_ROW_ID))
+      val expected =
+        StructType(targetSchema.fields.filterNot(_.name == MaterializedTableFields.SOURCE_ROW_ID))
       require(
         PaimonUtils.equalsIgnoreCompatibleNullability(backingSchema, expected),
         s"SELECT output schema ${backingSchema.toDDL} must match ${expected.toDDL} in the target table."

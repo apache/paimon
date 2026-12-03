@@ -59,7 +59,7 @@ class DataEvolutionMaterializedScalarDeltaTest extends DataEvolutionMaterialized
     }
   }
 
-  test("reject a materialized view output using the reserved state prefix") {
+  test("reject a materialized view output using the reserved internal column prefix") {
     withTable("events", "pose_mv") {
       sql(s"CREATE TABLE events (v INT) TBLPROPERTIES ($dataEvolutionOptions)")
       val error = intercept[IllegalArgumentException] {

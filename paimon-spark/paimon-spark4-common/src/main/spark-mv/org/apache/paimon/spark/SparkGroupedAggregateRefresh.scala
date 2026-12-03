@@ -18,6 +18,8 @@
 
 package org.apache.paimon.spark
 
+import org.apache.paimon.table.materialized.MaterializedTableFields.AGGREGATE_STATE_PREFIX
+
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, AttributeSet, Cast, Coalesce, Divide, EqualNullSafe, EqualTo, EvalMode, Expression, GreaterThan, Greatest, If, IsNotNull, Least, Literal, Multiply, NamedExpression, Not, NumericEvalContext, Or}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Count, Max, Min, Sum}
 import org.apache.spark.sql.catalyst.plans.LeftOuter
@@ -84,7 +86,7 @@ private[spark] object SparkGroupedAggregateRefresh {
       else Count(Seq(Literal(1))).toAggregateExpression() +: sumsAndCounts
     val hidden = state.zipWithIndex.map {
       case (expression, index) =>
-        Alias(expression, s"${SparkMaterializedViewTable.StateColumnPrefix}$index")()
+        Alias(expression, s"$AGGREGATE_STATE_PREFIX$index")()
     }
     aggregate.copy(aggregateExpressions = aggregate.aggregateExpressions ++ hidden)
   }

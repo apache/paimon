@@ -75,7 +75,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
         sql(s"USE paimon.$dbName0")
       }
       val target = table("pose_mv")
-      assert(!target.rowType().containsField("source_row_id"))
+      assert(!target.rowType().containsField("_paimon_mv_source_row_id"))
       assert(target.options().get(CoreOptions.TYPE.key()) == TableType.MATERIALIZED_TABLE.toString)
       assert(
         target.options().keySet().asScala.filter(_.startsWith("materialized-table.")).toSet ==
@@ -87,7 +87,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
         sql("SELECT * FROM pose_mv").schema.fieldNames.toSeq ==
           Seq("id", "pose_200", "separator"))
       intercept[AnalysisException] {
-        sql("SELECT source_row_id FROM pose_mv")
+        sql("SELECT _paimon_mv_source_row_id FROM pose_mv")
       }
       assert(
         target
@@ -147,6 +147,29 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       } finally {
         sql("UNCACHE TABLE pose_mv")
       }
+    }
+  }
+
+  test("maintain the hidden source row id in an explicit materialized backing table") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      val sourceRowId = "_paimon_mv_source_row_id"
+      sql(s"""CREATE TABLE pose_mv (id INT, $sourceRowId BIGINT NOT NULL)
+             |TBLPROPERTIES ($dataEvolutionOptions,
+             |'type' = 'materialized-table',
+             |'materialized-table.definition-query' = 'SELECT id FROM events')""".stripMargin)
+      insertEvents("(10), (20)")
+
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(10), Row(20)))
+      assert(rowIds("pose_mv", sourceRowId) == rowIds("events"))
+      intercept[AnalysisException] {
+        sql(s"SELECT $sourceRowId FROM pose_mv")
+      }
+
+      sql("DELETE FROM events WHERE id = 10")
+      refreshAndCheck("id")
+      assert(rowIds("pose_mv", sourceRowId) == rowIds("events"))
     }
   }
 
@@ -552,12 +575,14 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
     withTable("events", "pose_mv", "copy_of_pose") {
       sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
       sql("INSERT INTO events VALUES (1)")
-      assertCreateRejected("SELECT id AS source_row_id FROM events", "source_row_id is reserved")
+      assertCreateRejected(
+        "SELECT id AS _PAIMON_MV_SOURCE_ROW_ID FROM events",
+        "Column names starting with _paimon_mv_ are reserved")
       withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
         assertCreateRejected("SELECT 10 DIV (id - 1) AS value FROM events", "DIVIDE_BY_ZERO")
       }
 
-      sql("CREATE MATERIALIZED VIEW pose_mv AS SELECT id FROM events WHERE id = 1")
+      createMaterializedView("id AS source_row_id", "id = 1")
       sql("CREATE MATERIALIZED VIEW IF NOT EXISTS pose_mv AS SELECT id FROM events WHERE id = 2")
       val target = table("pose_mv")
       val first = target.snapshotManager().latestSnapshot()
@@ -565,10 +590,10 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
         sql("INSERT INTO pose_mv VALUES (2)")
       }
       intercept[AnalysisException] {
-        sql("DELETE FROM pose_mv WHERE id = 1")
+        sql("DELETE FROM pose_mv WHERE source_row_id = 1")
       }
       assert(target.snapshotManager().latestSnapshot() == first)
-      checkAnswer(sql("SELECT * FROM pose_mv"), Row(1))
+      checkAnswer(sql("SELECT source_row_id FROM pose_mv"), Row(1))
 
       sql("CREATE TABLE copy_of_pose LIKE pose_mv")
       sql("INSERT INTO copy_of_pose SELECT * FROM pose_mv")
@@ -1003,9 +1028,9 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
     assert(progress.sourceSnapshots().asScala.toMap == Map(sourceId -> Long.box(source.id())))
   }
 
-  private def rowIds(name: String): Map[Int, Long] = {
+  private def rowIds(name: String, field: String = ROW_ID.name()): Map[Int, Long] = {
     val dataTable = table(name)
-    val readType = rowTypeWithRowId(dataTable.rowType()).project(Seq("id", ROW_ID.name()).asJava)
+    val readType = rowTypeWithRowId(dataTable.rowType()).project(Seq("id", field).asJava)
     val builder = dataTable.newReadBuilder().withReadType(readType)
     val rows = new RecordReaderIterator(builder.newRead().createReader(builder.newScan().plan()))
     try rows.asScala.map(row => row.getInt(0) -> row.getLong(1)).toMap

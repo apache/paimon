@@ -56,7 +56,8 @@ the query output, including aliases, to partition the backing table. The default
 The backing table inherits the catalog's file format. It supports Parquet, ROW, ORC,
 and Avro. Paimon uses Parquet by default.
 In Spark, the view exposes the columns of the `SELECT`. Output names beginning with
-`_paimon_mv_state_` are reserved for internal refresh state.
+`_paimon_mv_` are reserved for internal refresh columns, including `_paimon_mv_source_row_id`
+for explicit source row mappings and `_paimon_mv_state_*` for aggregate state.
 Paimon stores the query in the backing table's `materialized-table.definition-query`
 property. An unpartitioned view defined as a plain `SELECT` over one Data Evolution table
 without `WHERE` or `DISTINCT` preserves source row IDs through the backing files'
@@ -595,7 +596,8 @@ the source size and value type.
 On the main branch, eligible single-source `GROUP BY` queries that select every grouping key
 and one unfiltered `COUNT(DISTINCT column)` use a separate Data Evolution table in the same
 catalog and database. Its name is the view name followed by `__mv_groups`. The table stores one
-row per group and member, with the number of source rows for that member.
+row per group and member. Its `_paimon_mv_member_count` column records the number of source rows
+for that member.
 
 For an `events` table with integer `week_id`, `channel`, and `user_id` columns, the following
 view counts distinct active users per week and channel.

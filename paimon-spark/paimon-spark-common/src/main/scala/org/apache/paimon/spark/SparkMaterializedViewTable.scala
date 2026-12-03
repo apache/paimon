@@ -19,7 +19,7 @@
 package org.apache.paimon.spark
 
 import org.apache.paimon.table.FileStoreTable
-import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.SOURCE_ROW_ID
+import org.apache.paimon.table.materialized.MaterializedTableFields
 
 import org.apache.spark.sql.PaimonUtils
 import org.apache.spark.sql.connector.catalog.{SupportsRead, Table, TableCapability, TableCatalog}
@@ -40,7 +40,7 @@ final case class SparkMaterializedViewTable(table: FileStoreTable) extends Table
 
   override lazy val schema: StructType =
     StructType(SparkTypeUtils.fromPaimonRowType(table.rowType()).fields.filterNot {
-      field => field.name == SOURCE_ROW_ID || SparkMaterializedViewTable.isStateColumn(field.name)
+      field => MaterializedTableFields.isInternalColumn(field.name)
     })
 
   override def partitioning: Array[Transform] =
@@ -83,11 +83,6 @@ final case class SparkMaterializedViewTable(table: FileStoreTable) extends Table
 }
 
 object SparkMaterializedViewTable {
-  private[spark] val StateColumnPrefix = "_paimon_mv_state_"
-
-  private[spark] def isStateColumn(name: String): Boolean =
-    name.regionMatches(true, 0, StateColumnPrefix, 0, StateColumnPrefix.length)
-
   private val PrunablePredicates =
     Set("=", "<=>", "<>", ">", ">=", "<", "<=", "IN", "IS_NULL", "IS_NOT_NULL", "AND", "OR", "NOT")
 }
