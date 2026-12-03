@@ -1186,6 +1186,12 @@ Mainly to resolve data skew on primary keys. We recommend starting with 64 mb wh
             <td>Level threshold of lookup to generate remote lookup files. Level files below this threshold will not generate remote lookup files.</td>
         </tr>
         <tr>
+            <td><h5>lookup.remote-file.position-and-sequence.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Store only sequence-field values alongside row positions in compaction remote lookup files. Applies to deduplicate tables with deletion vectors, configured sequence fields, no lookup changelog and no record-level expiration. This option is to avoid invalidating old remote lookup files for existing tables.</td>
+        </tr>
+        <tr>
             <td><h5>manifest-sort.enabled</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
