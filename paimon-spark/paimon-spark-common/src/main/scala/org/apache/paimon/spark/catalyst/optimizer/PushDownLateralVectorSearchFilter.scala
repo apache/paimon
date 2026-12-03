@@ -20,8 +20,8 @@ package org.apache.paimon.spark.catalyst.optimizer
 
 import org.apache.paimon.spark.catalyst.plans.logical.{LateralVectorSearch, PaimonTableValuedFunctions}
 
-import org.apache.spark.sql.catalyst.expressions.{And, PredicateHelper}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan}
+import org.apache.spark.sql.catalyst.expressions.{And, AttributeSet, PredicateHelper}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
 
 /** Pushes filters on the query side below lateral vector search. */
@@ -33,20 +33,27 @@ object PushDownLateralVectorSearchFilter extends Rule[LogicalPlan] with Predicat
       val (pushDownToLeft, otherPredicates) = predicates.partition {
         predicate => predicate.deterministic && predicate.references.subsetOf(lvs.child.outputSet)
       }
-      val (pushDownToSearch, stayUp) = otherPredicates.partition {
-        predicate =>
-          predicate.deterministic &&
-          predicate.references.nonEmpty &&
-          predicate.references.subsetOf(lvs.searchFilterOutputSet) &&
-          PaimonTableValuedFunctions
-            .convertLateralVectorSearchFilters(
-              lvs.innerTable,
-              lvs.vectorSearchOutput,
-              lvs.projectList,
-              lvs.projectOutput,
-              Seq(predicate))
-            .isDefined
-      }
+      val (pushDownToSearch, stayUp) = otherPredicates
+        .map {
+          predicate =>
+            val converted =
+              if (
+                predicate.deterministic &&
+                predicate.references.nonEmpty &&
+                predicate.references.subsetOf(lvs.searchFilterOutputSet)
+              ) {
+                PaimonTableValuedFunctions.convertLateralVectorSearchFilters(
+                  lvs.innerTable,
+                  lvs.vectorSearchOutput,
+                  lvs.projectList,
+                  lvs.projectOutput,
+                  Seq(predicate))
+              } else {
+                None
+              }
+            predicate -> converted
+        }
+        .partition(_._2.isDefined)
 
       if (pushDownToLeft.isEmpty && pushDownToSearch.isEmpty) {
         filter
@@ -58,15 +65,43 @@ object PushDownLateralVectorSearchFilter extends Rule[LogicalPlan] with Predicat
         }
         val newLateralVectorSearch = if (pushDownToSearch.isEmpty) {
           lvsWithPushedLeft
-        } else {
+        } else if (lvs.rangeThreshold.isDefined) {
           lvsWithPushedLeft.copy(
-            searchFilters = lvsWithPushedLeft.searchFilters ++ pushDownToSearch)
+            rangePredicates = lvs.rangePredicates ++ pushDownToSearch.flatMap(_._2.getOrElse(Nil)))
+        } else {
+          lvsWithPushedLeft.copy(searchFilters = lvs.searchFilters ++ pushDownToSearch.map(_._1))
         }
         if (stayUp.isEmpty) {
           newLateralVectorSearch
         } else {
-          Filter(buildBalancedPredicate(stayUp, And), newLateralVectorSearch)
+          Filter(buildBalancedPredicate(stayUp.map(_._1), And), newLateralVectorSearch)
         }
       }
+  }
+}
+
+/** Keeps only the range-search columns required by the consumer and its predicates. */
+object PruneVectorRangeSearchColumns extends Rule[LogicalPlan] {
+  override def apply(plan: LogicalPlan): LogicalPlan = plan.transformUp {
+    case project: Project =>
+      project.copy(child = prune(project.child, project.references))
+    case aggregate: Aggregate =>
+      aggregate.copy(child = prune(aggregate.child, aggregate.references))
+  }
+
+  private def prune(plan: LogicalPlan, required: AttributeSet): LogicalPlan = plan match {
+    case filter: Filter =>
+      filter.copy(child = prune(filter.child, required ++ filter.condition.references))
+    case search: LateralVectorSearch if search.rangeThreshold.isDefined =>
+      val (projects, outputs) = search.projectList
+        .zip(search.projectOutput)
+        .filter { case (_, output) => required.contains(output) }
+        .unzip
+      val inputs = AttributeSet.fromAttributeSets(projects.map(_.references))
+      search.copy(
+        projectList = projects,
+        projectOutput = outputs,
+        vectorSearchOutput = search.vectorSearchOutput.filter(inputs.contains))
+    case other => other
   }
 }

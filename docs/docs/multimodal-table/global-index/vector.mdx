@@ -401,9 +401,9 @@ deletion does not physically remove vectors from existing index files.
 
 ## Vector Range Search
 
-Use the Java API to retrieve rows within a distance threshold on a Data Evolution table with a
-single-vector column. Pass `VectorRangeThreshold.maxDistance(...)` with a finite upper bound.
-Rows match when their distance is less than or equal to this bound.
+Range search retrieves rows within a distance threshold on a Data Evolution table with a
+single-vector column. Rows match when their distance is less than or equal to the specified
+finite upper bound.
 Results have no Top-K limit, and their order is unspecified.
 
 Use the distance units of the index metric.
@@ -414,7 +414,8 @@ Use the distance units of the index metric.
 | Cosine | `1 - cosine similarity` |
 | Inner product | Negative dot product |
 
-The following example uses the cosine index on `embedding` built above.
+Pass `VectorRangeThreshold.maxDistance(...)` to the Java API. The following example uses the
+cosine index on `embedding` built above.
 
 ```java
 Table table = catalog.getTable(identifier);
@@ -442,6 +443,37 @@ Range search probes all centroid shards and IVF lists and uses exhaustive DiskAN
 You can set `centroid.nprobe`, `ivf.nprobe`, or `diskann.l_search` to reduce search work. Narrower
 probing can miss matching rows. Quantized indexes use estimated distances and can miss rows whose
 original vectors satisfy the threshold even with full probing.
+
+### Spark SQL Range Search
+
+Pass an inclusive distance threshold as `max_distance` in the options map. The query uses the
+distance units listed above. The score column remains available for ranking the returned rows.
+
+```sql
+SELECT id, __paimon_search_score
+FROM vector_range_search(
+    'my_table', 'embedding', array(1.0f, 2.0f, 3.0f),
+    map('max_distance', '0.2')
+);
+```
+
+For batch retrieval, use a lateral query with one query vector per input row. Spark searches the
+reference table on executors and returns each matching row alongside its query ID.
+
+```sql
+SELECT q.query_id, r.id, r.__paimon_search_score
+FROM VALUES
+    (1, array(1.0f, 2.0f, 3.0f)),
+    (2, array(3.0f, 2.0f, 1.0f))
+AS q(query_id, query_vector),
+LATERAL (
+    SELECT id, __paimon_search_score
+    FROM vector_range_search(
+        'my_table', 'embedding', q.query_vector,
+        map('max_distance', '0.2', 'ivf.nprobe', '1')
+    )
+) r;
+```
 
 ## Choose an Index Type
 
