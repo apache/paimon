@@ -536,7 +536,7 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
     /** Batch input shared by all shards that use the same queries. */
     static final class RangeQueries {
         private final float[][] vectors;
-        private final boolean cosineNormalized;
+        private final boolean cosinePrepared;
         private float[] packed;
         private int dimension;
 
@@ -544,9 +544,9 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
             this(vectors, false);
         }
 
-        RangeQueries(float[][] vectors, boolean cosineNormalized) {
+        RangeQueries(float[][] vectors, boolean cosinePrepared) {
             this.vectors = vectors;
-            this.cosineNormalized = cosineNormalized;
+            this.cosinePrepared = cosinePrepared;
         }
 
         float[][] vectors() {
@@ -557,16 +557,15 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
             int shardDimension = reader.nativeMeta.dimension();
             if (packed == null) {
                 float[] buffer = new float[Math.multiplyExact(vectors.length, shardDimension)];
-                boolean normalizeCosine =
-                        !cosineNormalized && "cosine".equals(reader.nativeMeta.metric());
+                boolean prescaleCosine =
+                        !cosinePrepared && "cosine".equals(reader.nativeMeta.metric());
                 for (int i = 0; i < vectors.length; i++) {
-                    reader.validateSearchVector(vectors[i]);
-                    int offset = i * shardDimension;
-                    if (normalizeCosine) {
-                        NativeVectorGlobalIndexer.normalizeCosine(vectors[i], buffer, offset);
-                    } else {
-                        System.arraycopy(vectors[i], 0, buffer, offset, shardDimension);
+                    float[] vector = vectors[i];
+                    reader.validateSearchVector(vector);
+                    if (prescaleCosine) {
+                        vector = NativeVectorGlobalIndexer.prescaleCosineQuery(vector);
                     }
+                    System.arraycopy(vector, 0, buffer, i * shardDimension, shardDimension);
                 }
                 dimension = shardDimension;
                 packed = buffer;

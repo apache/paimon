@@ -423,9 +423,7 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
             } else {
                 boolean cosine = "cosine".equals(metric);
                 float[][] routedVectors =
-                        cosine
-                                ? NativeVectorGlobalIndexer.normalizedCosineQueries(vectors)
-                                : vectors;
+                        cosine ? NativeVectorGlobalIndexer.prescaleCosineQueries(vectors) : vectors;
                 Map<Integer, List<Integer>> queriesByCenter = new LinkedHashMap<>();
                 for (int i = 0; i < routedVectors.length; i++) {
                     for (int center : model().findNearestCentroids(routedVectors[i], probes)) {

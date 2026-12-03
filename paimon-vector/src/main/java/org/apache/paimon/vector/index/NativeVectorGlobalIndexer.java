@@ -78,27 +78,47 @@ public class NativeVectorGlobalIndexer implements VectorGlobalIndexer {
 
     /** Normalize nonzero vectors before native cosine computes their squared norm in float. */
     static void normalizeCosine(float[] source, float[] target) {
-        normalizeCosine(source, target, 0);
-    }
-
-    static void normalizeCosine(float[] source, float[] target, int offset) {
         double squared = 0;
         for (float coordinate : source) {
             squared += (double) coordinate * coordinate;
         }
         double scale = squared == 0 ? 1 : 1 / Math.sqrt(squared);
         for (int i = 0; i < source.length; i++) {
-            target[offset + i] = (float) (source[i] * scale);
+            target[i] = (float) (source[i] * scale);
         }
     }
 
-    static float[][] normalizedCosineQueries(float[][] vectors) {
-        float[][] normalized = new float[vectors.length][];
+    static float[][] prescaleCosineQueries(float[][] vectors) {
+        float[][] prepared = new float[vectors.length][];
         for (int i = 0; i < vectors.length; i++) {
-            normalized[i] = new float[vectors[i].length];
-            normalizeCosine(vectors[i], normalized[i]);
+            prepared[i] = prescaleCosineQuery(vectors[i]);
         }
-        return normalized;
+        return prepared;
+    }
+
+    static float[] prescaleCosineQuery(float[] vector) {
+        double squaredNorm = 0;
+        for (float coordinate : vector) {
+            squaredNorm += (double) coordinate * coordinate;
+        }
+        if (squaredNorm == 0 || !Double.isFinite(squaredNorm)) {
+            return vector;
+        }
+
+        // Leave room for rounding when the SDK accumulates the squared norm in float.
+        double maxSafeSquaredNorm =
+                Float.MAX_VALUE / (1.0 + (vector.length + 1.0) * Math.ulp(1.0F));
+        if (squaredNorm >= Float.MIN_NORMAL && squaredNorm <= maxSafeSquaredNorm) {
+            return vector;
+        }
+
+        // A power-of-two scale puts the squared norm in [1, 4). The SDK normalizes the result.
+        int shift = -Math.floorDiv(Math.getExponent(squaredNorm), 2);
+        float[] scaled = new float[vector.length];
+        for (int i = 0; i < vector.length; i++) {
+            scaled[i] = Math.scalb(vector[i], shift);
+        }
+        return scaled;
     }
 
     @Override

@@ -219,20 +219,7 @@ public class NativeVectorGlobalIndexTest {
     @ValueSource(floats = {1e-25F, 1e20F})
     public void testCosineRangeIsInvariantToQueryScale(float scale) throws IOException {
         Assumptions.assumeTrue(isNativeAvailable());
-        Options options = new Options();
-        options.setInteger("ivf-flat.dimension", 2);
-        options.setInteger("ivf-flat.nlist", 1);
-        options.setString("ivf-flat.metric", "cosine");
-        Map<String, String> nativeOptions =
-                NativeVectorGlobalIndexerFactory.nativeOptions(
-                        vectorType, options, "ivf-flat", fieldName);
-        List<ResultEntry> files;
-        try (NativeVectorGlobalIndexWriter writer =
-                new NativeVectorGlobalIndexWriter(
-                        createFileWriter(indexPath), vectorType, nativeOptions, "ivf-flat")) {
-            writeVectors(writer, new float[][] {{1, 0}, {0, 1}});
-            files = writer.finish();
-        }
+        List<ResultEntry> files = writeCosineIvfFlatIndex(new float[][] {{1, 0}, {0, 1}});
         float[] scaledQuery = {scale, 0};
         Map<Integer, Long> hits = new HashMap<>();
         try (GlobalIndexReader reader =
@@ -254,6 +241,55 @@ public class NativeVectorGlobalIndexTest {
         }
         assertThat(hits).containsOnlyKeys(0, 1);
         assertThat(scaledQuery).containsExactly(scale, 0F);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, -80, 80})
+    public void testCosineRangeIncludesZeroDistanceForIdenticalDirection(int exponent)
+            throws IOException {
+        Assumptions.assumeTrue(isNativeAvailable());
+        float[] indexed = {1, 0, 4, 6};
+        List<ResultEntry> files = writeCosineIvfFlatIndex(new float[][] {indexed});
+        float[] query = new float[indexed.length];
+        for (int i = 0; i < indexed.length; i++) {
+            query[i] = Math.scalb(indexed[i], exponent);
+        }
+        List<Long> hits = new ArrayList<>();
+        try (GlobalIndexReader reader =
+                new NativeVectorGlobalIndexReader(
+                        createFileReader(), toIOMetas(files), vectorType, executor)) {
+            assertThat(
+                            reader.visitBatchVectorRangeSearch(
+                                    new BatchVectorRangeSearch(
+                                            new float[][] {query},
+                                            closed(0, 0),
+                                            Collections.emptyMap(),
+                                            null),
+                                    (ordinal, rowIds, scores) -> {
+                                        assertThat(ordinal).isZero();
+                                        assertThat(rowIds).containsExactly(0L);
+                                        assertThat(scores).containsExactly(1.0F);
+                                        hits.add(rowIds[0]);
+                                    }))
+                    .isTrue();
+        }
+        assertThat(hits).containsExactly(0L);
+    }
+
+    private List<ResultEntry> writeCosineIvfFlatIndex(float[][] vectors) throws IOException {
+        Options options = new Options();
+        options.setInteger("ivf-flat.dimension", vectors[0].length);
+        options.setInteger("ivf-flat.nlist", 1);
+        options.setString("ivf-flat.metric", "cosine");
+        Map<String, String> nativeOptions =
+                NativeVectorGlobalIndexerFactory.nativeOptions(
+                        vectorType, options, "ivf-flat", fieldName);
+        try (NativeVectorGlobalIndexWriter writer =
+                new NativeVectorGlobalIndexWriter(
+                        createFileWriter(indexPath), vectorType, nativeOptions, "ivf-flat")) {
+            writeVectors(writer, vectors);
+            return writer.finish();
+        }
     }
 
     @BeforeEach

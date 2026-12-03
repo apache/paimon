@@ -172,7 +172,7 @@ class CentroidTableInteropTest {
     }
 
     @Test
-    void cosineRangeNormalizesQueriesBeforeRouting() throws IOException {
+    void cosineRangePrescalesExtremeQueriesBeforeRouting() throws IOException {
         FileStoreTable table = FileStoreTableFactory.create(fileIO, tablePath("centroid_metrics"));
         IndexFileMeta router =
                 indexFiles(table, "cos", "ivf-flat").stream()
