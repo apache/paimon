@@ -24,6 +24,7 @@ import org.apache.paimon.spark.catalog.WithPaimonCatalog
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog}
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
+import org.apache.spark.sql.internal.StaticSQLConf.GLOBAL_TEMP_DATABASE
 
 case class CreatePaimonMaterializedViewCommand(
     name: Seq[String],
@@ -57,7 +58,11 @@ private object PaimonMaterializedViewCommands {
 
   def resolve(spark: SparkSession, name: Seq[String]): (StagingTableCatalog, Identifier) = {
     val analyzer = spark.sessionState.analyzer
+    val globalTempDb = spark.sessionState.conf.getConf(GLOBAL_TEMP_DATABASE)
     name match {
+      case Seq(db, _, _*) if db.equalsIgnoreCase(globalTempDb) =>
+        throw new IllegalArgumentException(
+          s"Materialized views cannot use the global temporary namespace '$db'.")
       case analyzer.CatalogAndIdentifier(catalog: StagingTableCatalog, ident)
           if catalog.isInstanceOf[WithPaimonCatalog] =>
         (catalog, ident)

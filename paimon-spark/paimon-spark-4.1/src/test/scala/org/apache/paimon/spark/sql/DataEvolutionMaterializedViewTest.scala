@@ -24,7 +24,7 @@ import org.apache.paimon.catalog.Identifier
 import org.apache.paimon.format.blob.BlobFileFormat.isBlobFile
 import org.apache.paimon.io.DataFileMeta
 import org.apache.paimon.reader.RecordReaderIterator
-import org.apache.paimon.spark.{PaimonSparkTestBase, SparkCatalog}
+import org.apache.paimon.spark.{PaimonSparkTestBase, SparkCatalog, SparkGenericCatalog}
 import org.apache.paimon.spark.catalog.WithPaimonCatalog
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.SpecialFields.{rowTypeWithRowId, ROW_ID}
@@ -147,7 +147,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
     }
   }
 
-  test("resolve materialized view targets in the global temp namespace to the session catalog") {
+  test("reject global temp materialized view targets with a Paimon session catalog") {
     withDatabase("paimon.global_temp") {
       sql("CREATE DATABASE paimon.global_temp")
       withTable("events") {
@@ -155,20 +155,27 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
         insertEvents("(1)")
         val definition = s"SELECT id FROM paimon.$dbName0.events"
         val target = "paimon.global_temp.pose_mv"
+        val session = spark.newSession()
+        session.conf.set("spark.sql.catalog.spark_catalog", classOf[SparkGenericCatalog].getName)
+        session.conf.set("spark.sql.catalog.spark_catalog.warehouse", tempDBDir.getCanonicalPath)
+        session.sql(s"USE paimon.$dbName0")
+        val reservedNames = Seq("global_temp.pose_mv", "GLOBAL_TEMP.default.pose_mv")
 
-        val createError = intercept[IllegalArgumentException] {
-          sql(s"CREATE MATERIALIZED VIEW global_temp.pose_mv AS $definition")
+        def assertRejected(command: String): Unit = {
+          val error = intercept[IllegalArgumentException](session.sql(command))
+          assert(error.getMessage.contains("global temporary namespace"))
         }
-        assert(createError.getMessage.contains("Materialized views require a Paimon catalog"))
+
+        reservedNames.foreach(
+          name => assertRejected(s"CREATE MATERIALIZED VIEW $name AS $definition"))
         assert(!spark.catalog.tableExists(target))
 
-        sql(s"CREATE MATERIALIZED VIEW $target AS $definition")
+        session.sql(s"CREATE MATERIALIZED VIEW $target AS $definition")
         insertEvents("(2)")
-        val refreshError = intercept[IllegalArgumentException] {
-          sql("REFRESH MATERIALIZED VIEW global_temp.pose_mv")
-        }
-        assert(refreshError.getMessage.contains("Materialized views require a Paimon catalog"))
-        checkAnswer(sql(s"SELECT id FROM $target"), Row(1))
+        reservedNames.foreach(name => assertRejected(s"REFRESH MATERIALIZED VIEW $name"))
+        checkAnswer(session.sql(s"SELECT id FROM $target"), Row(1))
+        session.sql(s"REFRESH MATERIALIZED VIEW $target")
+        checkAnswer(session.sql(s"SELECT id FROM $target"), Seq(Row(1), Row(2)))
       }
     }
   }
@@ -182,17 +189,17 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       val definition = s"SELECT id FROM paimon.$dbName0.events"
       val plugin = "missing.catalog.Plugin"
       withSparkSQLConf(s"spark.sql.catalog.$dbName0" -> plugin) {
-        val expected = s"Cannot find catalog plugin class for catalog '$dbName0': $plugin"
+        val expected = intercept[SparkException](spark.sessionState.catalogManager.catalog(dbName0))
         val createError = intercept[SparkException] {
           sql(s"CREATE MATERIALIZED VIEW $view AS $definition")
         }
-        assert(createError.getMessage.contains(expected))
+        assert(createError.getMessage == expected.getMessage)
         assert(!spark.catalog.tableExists(target))
 
         sql(s"CREATE MATERIALIZED VIEW $target AS $definition")
         insertEvents("(2)")
         val refreshError = intercept[SparkException](sql(s"REFRESH MATERIALIZED VIEW $view"))
-        assert(refreshError.getMessage.contains(expected))
+        assert(refreshError.getMessage == expected.getMessage)
         checkAnswer(sql(s"SELECT id FROM $target"), Row(1))
       }
     }
