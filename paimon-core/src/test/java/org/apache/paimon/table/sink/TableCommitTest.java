@@ -23,6 +23,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryRowWriter;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.deletionvectors.BucketedDvMaintainer;
 import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.fs.Path;
@@ -37,6 +38,7 @@ import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.operation.FileStoreCommit;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaUtils;
@@ -45,7 +47,9 @@ import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.ScanMode;
+import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
@@ -647,6 +651,91 @@ public class TableCommitTest {
         commit1Ow2.close();
         write2.close();
         commit2.close();
+    }
+
+    @Test
+    public void testStrictModeForOverwriteRewritingAnOlderSnapshot() throws Exception {
+        String path = tempDir.toString();
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()},
+                        new String[] {"pt", "v"});
+        Options options = new Options();
+        options.set(CoreOptions.PATH, path);
+        options.set(CoreOptions.BUCKET, -1);
+        TableSchema tableSchema =
+                SchemaUtils.forceCommit(
+                        new FileSystemSchemaManager(LocalFileIO.create(), new Path(path)),
+                        new Schema(
+                                rowType.getFields(),
+                                Collections.singletonList("pt"),
+                                Collections.emptyList(),
+                                options.toMap(),
+                                ""));
+        FileStoreTable table =
+                FileStoreTableFactory.create(
+                        LocalFileIO.create(),
+                        new Path(path),
+                        tableSchema,
+                        CatalogEnvironment.empty());
+
+        batchWrite(table, null, GenericRow.of(1, 1), GenericRow.of(2, 2));
+
+        // A rewriter, like sort compact, reads the table at snapshot 1 ...
+        ReadBuilder readBuilder = table.newReadBuilder();
+        TableScan.Plan plan = readBuilder.newScan().plan();
+        assertThat(table.latestSnapshot().get().id()).isEqualTo(1L);
+        List<GenericRow> rewritten = new ArrayList<>();
+        try (RecordReader<InternalRow> reader = readBuilder.newRead().createReader(plan)) {
+            reader.forEachRemaining(
+                    row -> rewritten.add(GenericRow.of(row.getInt(0), row.getInt(1))));
+        }
+
+        // ... then another writer appends to pt=1 in snapshot 2.
+        batchWrite(table, null, GenericRow.of(1, 3));
+
+        // Overwriting pt=1 and pt=2 with the rows read from snapshot 1 must fail in strict mode.
+        FileStoreTable strictTable = table.copy(singletonMap(COMMIT_LAST_SAFE_SNAPSHOT.key(), "1"));
+        assertThatThrownBy(
+                        () ->
+                                batchWrite(
+                                        strictTable,
+                                        Collections.emptyMap(),
+                                        rewritten.toArray(new GenericRow[0])))
+                .hasMessageContaining("has found a APPEND snapshot (id: 2) by another user")
+                .hasMessageContaining(
+                        "Giving up committing as commit.strict-mode.enabled is true.");
+        assertThat(readValues(table)).containsExactlyInAnyOrder(1, 2, 3);
+
+        // Without the bound, the overwrite silently drops the concurrently appended row.
+        batchWrite(table, Collections.emptyMap(), rewritten.toArray(new GenericRow[0]));
+        assertThat(readValues(table)).containsExactlyInAnyOrder(1, 2);
+    }
+
+    private static void batchWrite(
+            FileStoreTable table, Map<String, String> overwritePartition, GenericRow... rows)
+            throws Exception {
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        if (overwritePartition != null) {
+            builder.withOverwrite(overwritePartition);
+        }
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            for (GenericRow row : rows) {
+                write.write(row);
+            }
+            commit.commit(write.prepareCommit());
+        }
+    }
+
+    private static List<Integer> readValues(FileStoreTable table) throws Exception {
+        ReadBuilder readBuilder = table.newReadBuilder();
+        List<Integer> values = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                readBuilder.newRead().createReader(readBuilder.newScan().plan())) {
+            reader.forEachRemaining(row -> values.add(row.getInt(1)));
+        }
+        return values;
     }
 
     @ParameterizedTest

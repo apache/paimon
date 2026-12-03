@@ -20,6 +20,7 @@ package org.apache.paimon.flink.action;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.CoreOptions.OrderType;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.flink.FlinkConnectorOptions;
 import org.apache.paimon.flink.sink.SortCompactSinkBuilder;
 import org.apache.paimon.flink.sorter.TableSortInfo;
@@ -35,6 +36,8 @@ import org.apache.flink.table.catalog.ObjectIdentifier;
 import org.apache.flink.table.data.RowData;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -88,9 +91,28 @@ public class SortCompactAction extends CompactAction {
                 && fileStoreTable.bucketMode() != BucketMode.HASH_DYNAMIC) {
             throw new IllegalArgumentException("Sort Compact only supports bucket=-1 yet.");
         }
+        // The sink overwrites every file of the touched partitions in the snapshot it commits on.
+        // If someone appends to these partitions while the job is running, the appended files are
+        // not in the sorted data and would be silently dropped. So pin the read to one snapshot
+        // and use strict mode to fail the commit instead.
+        FileStoreTable sourceTable = fileStoreTable;
+        Long readSnapshotId = readSnapshotId(fileStoreTable);
+        if (readSnapshotId != null) {
+            sourceTable =
+                    fileStoreTable.copy(
+                            Collections.singletonMap(
+                                    CoreOptions.SCAN_SNAPSHOT_ID.key(),
+                                    String.valueOf(readSnapshotId)));
+            fileStoreTable =
+                    fileStoreTable.copy(
+                            Collections.singletonMap(
+                                    CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
+                                    String.valueOf(readSnapshotId)));
+        }
+
         Map<String, String> tableConfig = fileStoreTable.options();
         FlinkSourceBuilder sourceBuilder =
-                new FlinkSourceBuilder(fileStoreTable)
+                new FlinkSourceBuilder(sourceTable)
                         .sourceName(
                                 ObjectIdentifier.of(
                                                 catalogName,
@@ -144,6 +166,23 @@ public class SortCompactAction extends CompactAction {
                 .forRowData(sorter.sort())
                 .overwrite()
                 .build();
+    }
+
+    /**
+     * Returns the snapshot this sort compact reads, or null if it cannot be determined before the
+     * job runs, e.g. the table is empty or time travel other than a snapshot id is configured.
+     */
+    @Nullable
+    private static Long readSnapshotId(FileStoreTable table) {
+        CoreOptions options = table.coreOptions();
+        switch (options.startupMode()) {
+            case LATEST_FULL:
+                return table.latestSnapshot().map(Snapshot::id).orElse(null);
+            case FROM_SNAPSHOT:
+                return options.scanSnapshotId();
+            default:
+                return null;
+        }
     }
 
     public SortCompactAction withOrderStrategy(String sortStrategy) {

@@ -51,6 +51,8 @@ import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.apache.paimon.testutils.assertj.PaimonAssertions.anyCauseMatches;
+
 /** Order Rewrite Action tests for {@link SortCompactAction}. */
 public class SortCompactActionForAppendTableITCase extends ActionITCaseBase {
 
@@ -388,6 +390,28 @@ public class SortCompactActionForAppendTableITCase extends ActionITCaseBase {
                         .withOrderColumns(Collections.singletonList("f0"));
 
         sortCompactAction.run();
+    }
+
+    @Test
+    public void testConcurrentAppendToSamePartitionFailsInsteadOfLosingData() throws Exception {
+        prepareData(10, 1);
+        SortCompactAction action = createAction("order", "size", Collections.singletonList("f1"));
+        // Plan the job, which pins the snapshot to read.
+        action.build();
+
+        // Another writer appends to the same partition before the sort compact commits.
+        commit(writeOnce(getTable(), 0, 2));
+        long snapshotBeforeCompact = getTable().latestSnapshot().get().id();
+
+        // Overwriting the partition would drop the appended rows, so the commit must fail.
+        Assertions.assertThatThrownBy(() -> action.execute("Sort Compact Job"))
+                .satisfies(
+                        anyCauseMatches(
+                                RuntimeException.class,
+                                "Giving up committing as commit.strict-mode.enabled is true."));
+        Assertions.assertThat(getTable().latestSnapshot().get().id())
+                .isEqualTo(snapshotBeforeCompact);
+        Assertions.assertThat(getData(tableName)).hasSize(2 * 10 * 10 + 2 * 2);
     }
 
     private void zorder(List<String> columns) throws Exception {

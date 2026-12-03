@@ -21,6 +21,7 @@ package org.apache.paimon.spark.procedure;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.CoreOptions.OrderType;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.append.AppendCompactCoordinator;
 import org.apache.paimon.append.AppendCompactTask;
 import org.apache.paimon.append.cluster.IncrementalClusterManager;
@@ -819,6 +820,19 @@ public class CompactProcedure extends BaseProcedure {
             List<String> sortColumns,
             DataSourceV2Relation relation,
             @Nullable PartitionPredicate partitionPredicate) {
+        sortCompactUnAwareBucketTable(
+                table, orderType, sortColumns, relation, partitionPredicate, spark(), null);
+    }
+
+    @VisibleForTesting
+    static void sortCompactUnAwareBucketTable(
+            FileStoreTable table,
+            OrderType orderType,
+            List<String> sortColumns,
+            DataSourceV2Relation relation,
+            @Nullable PartitionPredicate partitionPredicate,
+            SparkSession sparkSession,
+            @Nullable Runnable afterScan) {
         if (table.coreOptions().dataEvolutionEnabled()) {
             throw new UnsupportedOperationException("Data Evolution table cannot be sorted!");
         }
@@ -826,7 +840,8 @@ public class CompactProcedure extends BaseProcedure {
         if (partitionPredicate != null) {
             snapshotReader.withPartitionFilter(partitionPredicate);
         }
-        Map<BinaryRow, DataSplit[]> packedSplits = packForSort(snapshotReader.read().dataSplits());
+        SnapshotReader.Plan plan = snapshotReader.read();
+        Map<BinaryRow, DataSplit[]> packedSplits = packForSort(plan.dataSplits());
         // Build the sorter before the emptiness check on purpose: its constructor validates the
         // order columns, and that validation must keep failing fast even for an empty table.
         TableSorter sorter = TableSorter.getSorter(table, orderType, sortColumns);
@@ -848,15 +863,27 @@ public class CompactProcedure extends BaseProcedure {
                                 split -> {
                                     Dataset<Row> dataset =
                                             PaimonUtils.createDataset(
-                                                    spark(),
+                                                    sparkSession,
                                                     ScanPlanHelper$.MODULE$.createNewScanPlan(
                                                             split, relation));
                                     return sorter.sort(dataset);
                                 })
                         .reduce(Dataset::union)
                         .orElse(null);
+        if (afterScan != null) {
+            afterScan.run();
+        }
         if (datasetForWrite != null) {
-            PaimonSparkWriter writer = PaimonSparkWriter.apply(table);
+            // The dynamic partition overwrite below replaces every file of the touched partitions
+            // in the snapshot it commits on. Files appended by others after the scanned snapshot
+            // are not in the rewritten data and would be silently dropped, so use strict mode to
+            // fail the commit instead.
+            FileStoreTable writeTable =
+                    table.copy(
+                            Collections.singletonMap(
+                                    CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
+                                    String.valueOf(plan.snapshotId())));
+            PaimonSparkWriter writer = PaimonSparkWriter.apply(writeTable);
             // Use dynamic partition overwrite
             writer.withOverwrite();
             writer.commit(writer.write(datasetForWrite));
@@ -987,7 +1014,7 @@ public class CompactProcedure extends BaseProcedure {
         }
     }
 
-    private Map<BinaryRow, DataSplit[]> packForSort(List<DataSplit> dataSplits) {
+    private static Map<BinaryRow, DataSplit[]> packForSort(List<DataSplit> dataSplits) {
         // Make a single partition as a compact group
         return dataSplits.stream()
                 .collect(

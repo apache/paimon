@@ -1896,6 +1896,53 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
     }
   }
 
+  test("Paimon Procedure: sort compact fails on concurrent append instead of losing data") {
+    withTable("T") {
+      sql("""
+            |CREATE TABLE T (a INT, b INT, pt STRING)
+            |TBLPROPERTIES ('bucket' = '-1')
+            |PARTITIONED BY (pt)
+            |""".stripMargin)
+      sql("INSERT INTO T VALUES (2, 2, 'p0'), (1, 1, 'p0'), (3, 3, 'p1')")
+      sql("INSERT INTO T VALUES (0, 0, 'p0')")
+
+      val table = loadTable("T")
+      val relation =
+        PaimonRelation.getPaimonRelation(spark.table("T").queryExecution.analyzed)
+      var snapshotBeforeCompact = -1L
+
+      assertThatThrownBy(
+        () =>
+          CompactProcedure.sortCompactUnAwareBucketTable(
+            table,
+            CoreOptions.OrderType.ORDER,
+            util.Arrays.asList("a", "b"),
+            relation,
+            null,
+            spark,
+            () => {
+              // Another writer appends to p0 after the sort compact scanned the table.
+              sql("INSERT INTO T VALUES (9, 9, 'p0')")
+              snapshotBeforeCompact = lastSnapshotId(table)
+            }
+          ))
+        .hasMessageContaining("Giving up committing as commit.strict-mode.enabled is true.")
+
+      assert(lastSnapshotId(table) == snapshotBeforeCompact)
+      checkAnswer(
+        sql("SELECT a, b, pt FROM T"),
+        Seq(Row(0, 0, "p0"), Row(1, 1, "p0"), Row(2, 2, "p0"), Row(9, 9, "p0"), Row(3, 3, "p1")))
+
+      // Without concurrent writers, the sort compact still succeeds.
+      checkAnswer(
+        sql("CALL sys.compact(table => 'T', order_strategy => 'order', order_by => 'a,b')"),
+        Row(true) :: Nil)
+      checkAnswer(
+        sql("SELECT a, b, pt FROM T"),
+        Seq(Row(0, 0, "p0"), Row(1, 1, "p0"), Row(2, 2, "p0"), Row(9, 9, "p0"), Row(3, 3, "p1")))
+    }
+  }
+
   test("Paimon Procedure: finish the last compact batch without chasing concurrent appends") {
     for (candidateFilesPerBatch <- Seq(1, 2, 3)) {
       withTable("T") {
