@@ -309,23 +309,43 @@ case class MergeIntoPaimonDataEvolutionTable(
   override def run(sparkSession: SparkSession): Seq[Row] = {
     // Persist the schema that the analyzer evolved in memory (commit deferred to execution).
     SchemaEvolutionHelper.commitEvolvedSchemaAtExecution(table, targetRelation, sparkSession)
-    invokeMergeInto(sparkSession)
+    val readSnapshot = TimeTravelUtil.tryTravelOrLatest(table)
+    if (
+      readSnapshot != null &&
+      sparkSession.conf.getOption(MergeRuntimePartitions.Enabled).exists(_.toBoolean) &&
+      notMatchedBySourceActions.isEmpty &&
+      !useSelfMergeShortcut && mergePartitionPredicate.isEmpty
+    ) {
+      MergeRuntimePartitions.withPrunedSource(
+        sparkSession,
+        table,
+        targetRelation,
+        sourceTable,
+        matchedCondition) {
+        (partitions, source) => invokeMergeInto(sparkSession, readSnapshot, partitions, source)
+      }
+    } else {
+      invokeMergeInto(sparkSession, readSnapshot, None, None)
+    }
     Seq.empty[Row]
   }
 
-  private def invokeMergeInto(sparkSession: SparkSession): Unit = {
-    val readSnapshot = TimeTravelUtil.tryTravelOrLatest(table)
+  private def invokeMergeInto(
+      sparkSession: SparkSession,
+      readSnapshot: Snapshot,
+      runtimePartitions: Option[Seq[BinaryRow]],
+      checkpointedSource: Option[Dataset[Row]]): Unit = {
     val snapshotReader = table.newSnapshotReader()
     if (readSnapshot != null) {
       snapshotReader.withSnapshot(readSnapshot)
     }
     pushDownMergeFilters(snapshotReader)
-    val plan = snapshotReader.read()
-    val tableSplits: Seq[DataSplit] = plan
-      .splits()
-      .asScala
-      .map(_.asInstanceOf[DataSplit])
-      .toSeq
+    val tableSplits: Seq[DataSplit] = runtimePartitions match {
+      case Some(partitions) if partitions.isEmpty => Seq.empty
+      case partitions =>
+        partitions.foreach(values => snapshotReader.withPartitionFilter(values.asJava))
+        snapshotReader.read().splits().asScala.map(_.asInstanceOf[DataSplit]).toSeq
+    }
 
     val normalDataFiles: Seq[DataFileMeta] = tableSplits
       .flatMap(_.dataFiles().asScala)
@@ -367,7 +387,7 @@ case class MergeIntoPaimonDataEvolutionTable(
       map.toMap
     }
 
-    val persistSourceDss: Option[Dataset[Row]] =
+    val persistSourceDss: Option[Dataset[Row]] = checkpointedSource.orElse {
       if (
         table.coreOptions().dataEvolutionMergeIntoSourcePersist()
         && (matchedActions.nonEmpty || notMatchedActions.nonEmpty || notMatchedBySourceActions.nonEmpty)
@@ -378,6 +398,7 @@ case class MergeIntoPaimonDataEvolutionTable(
       } else {
         None
       }
+    }
 
     var targetActionCleanup = () => ()
     var sharedMatches: Option[SharedMergeJoin] = None
@@ -389,7 +410,8 @@ case class MergeIntoPaimonDataEvolutionTable(
         firstRowIds,
         rowIdRangeEnds,
         firstRowIdToBlobFirstRowIds,
-        persistSourceDss)
+        persistSourceDss,
+        runtimePartitions.isDefined)
       lazy val touchedFileTargetRelation =
         createNewScanPlan(matchedOrInsertDataSplits, targetRelation)
 
@@ -451,7 +473,9 @@ case class MergeIntoPaimonDataEvolutionTable(
         try {
           sharedMatches.foreach(_.cleanup())
         } finally {
-          persistSourceDss.foreach(_.unpersist(blocking = false))
+          if (checkpointedSource.isEmpty) {
+            persistSourceDss.foreach(_.unpersist(blocking = false))
+          }
         }
       }
     }
@@ -612,11 +636,12 @@ case class MergeIntoPaimonDataEvolutionTable(
       firstRowIds: immutable.IndexedSeq[Long],
       rowIdRangeEnds: immutable.IndexedSeq[Long],
       firstRowIdToBlobFirstRowIds: Map[Long, List[Long]],
-      persistSourceDss: Option[Dataset[Row]]): Seq[DataSplit] = {
+      persistSourceDss: Option[Dataset[Row]],
+      runtimePruned: Boolean): Seq[DataSplit] = {
     // Self-Merge shortcut:
     // Snapshot-level merge filters have already removed unrelated splits. MergeRows preserves
     // rows in the remaining splits which do not satisfy any matched action condition.
-    if (useSelfMergeShortcut) {
+    if (useSelfMergeShortcut || (runtimePruned && tableSplits.isEmpty)) {
       return tableSplits
     }
 
@@ -642,7 +667,10 @@ case class MergeIntoPaimonDataEvolutionTable(
 
       case None =>
         // Perform the full join to find related _FIRST_ROW_IDs.
-        val targetDss = createDataset(sparkSession, targetRelation)
+        val targetPlan =
+          if (runtimePruned) createNewScanPlan(tableSplits, targetRelation)
+          else targetRelation
+        val targetDss = createDataset(sparkSession, targetPlan)
         findRelatedFirstRowIds(
           targetDss.alias("_left").join(sourceDss, toColumn(matchedCondition), "inner"),
           sparkSession,
