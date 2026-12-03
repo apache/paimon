@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression}
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.connector.expressions.FieldReference
+import org.apache.spark.sql.connector.expressions.{FieldReference, IdentityTransform, Transform}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.DataSourceStrategy
@@ -124,6 +124,8 @@ object PaimonUtils {
   def fieldReference(parts: Seq[String]): FieldReference = {
     FieldReference(parts)
   }
+
+  def identityTransform(name: String): Transform = IdentityTransform(fieldReference(name))
 
   def bytesToString(size: Long): String = {
     SparkUtils.bytesToString(size)

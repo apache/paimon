@@ -120,6 +120,7 @@ class PaimonSqlExtensionsAstBuilder(delegate: ParserInterface)
       CreatePaimonMaterializedViewCommand(
         typedVisit[Seq[String]](ctx.multipartIdentifier),
         definition,
+        ctx.partitionColumns.asScala.map(_.getText).toSeq,
         ctx.EXISTS() != null)
     }
 

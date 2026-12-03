@@ -21,14 +21,17 @@ package org.apache.paimon.spark
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.SOURCE_ROW_ID
 
+import org.apache.spark.sql.PaimonUtils
 import org.apache.spark.sql.connector.catalog.{SupportsRead, Table, TableCapability, TableCatalog}
-import org.apache.spark.sql.connector.expressions.{Expression, Literal, NamedReference}
+import org.apache.spark.sql.connector.expressions.{Expression, Literal, NamedReference, Transform}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.ScanBuilder
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 import java.util.{Collections, HashMap => JHashMap, Map => JMap, Set => JSet}
+
+import scala.collection.JavaConverters._
 
 /** The Spark relation for a materialization created by CREATE MATERIALIZED VIEW. */
 final case class SparkMaterializedViewTable(table: FileStoreTable) extends Table with SupportsRead {
@@ -38,6 +41,9 @@ final case class SparkMaterializedViewTable(table: FileStoreTable) extends Table
   override lazy val schema: StructType =
     StructType(
       SparkTypeUtils.fromPaimonRowType(table.rowType()).fields.filterNot(_.name == SOURCE_ROW_ID))
+
+  override def partitioning: Array[Transform] =
+    table.partitionKeys().asScala.map(PaimonUtils.identityTransform).toArray
 
   override def capabilities(): JSet[TableCapability] =
     Collections.singleton(TableCapability.BATCH_READ)
