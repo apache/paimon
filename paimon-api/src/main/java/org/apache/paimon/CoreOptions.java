@@ -2490,14 +2490,6 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "The definition query text of materialized table, text is expanded in contrast to the original SQL.");
 
-    @Immutable
-    @ExcludeFromDocumentation("Only used internally to support Spark materialized views")
-    public static final ConfigOption<String> MATERIALIZED_TABLE_MAINTENANCE_COLUMNS =
-            key("materialized-table.maintenance-columns")
-                    .stringType()
-                    .noDefaultValue()
-                    .withDescription("The comma-separated backing columns used during refresh.");
-
     public static final ConfigOption<Boolean> DISABLE_ALTER_COLUMN_NULL_TO_NOT_NULL =
             ConfigOptions.key("alter-column-null-to-not-null.disabled")
                     .booleanType()

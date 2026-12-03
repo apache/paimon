@@ -55,7 +55,8 @@ deletion vectors, then populates it synchronously. Use `PARTITIONED BY` with col
 the query output, including aliases, to partition the backing table. The default is unpartitioned.
 The backing table inherits the catalog's file format. It supports Parquet, ROW, ORC,
 and Avro. Paimon uses Parquet by default.
-In Spark, the view exposes the columns of the `SELECT`.
+In Spark, the view exposes the columns of the `SELECT`. Output names beginning with
+`_paimon_mv_state_` are reserved for internal refresh state.
 Paimon stores the query in the backing table's `materialized-table.definition-query`
 property. An unpartitioned view defined as a plain `SELECT` over one Data Evolution table
 without `WHERE` or `DISTINCT` preserves source row IDs through the backing files'
@@ -533,7 +534,7 @@ For an eligible grouped projection with the group keys and an unfiltered row
 count, refresh can apply signed count changes and sums of `TINYINT`, `SMALLINT`,
 or `INT` values to the values stored in the target snapshot. `SUM` needs a
 matching count of non-NULL input values. `AVG` can reuse a matching sum and
-count. The aggregate arguments and their `FILTER` conditions must match. For a new
+count. The aggregate arguments and their `FILTER` conditions must match. For a
 view that projects its grouping keys and eligible averages of `TINYINT`, `SMALLINT`, or
 `INT` values, Paimon can store the sum and counts as internal backing columns. This lets
 refresh update an average using the changed rows even when the `SELECT` omits those
@@ -723,7 +724,7 @@ REFRESH MATERIALIZED VIEW paimon.default.event_totals;
 Refresh can apply changes to projected counts and exact sums of `TINYINT`,
 `SMALLINT`, or `INT` values using the previous target snapshot. An eligible
 `AVG` uses a matching non-NULL count and a sum that is projected or can be recovered
-exactly. A new view that projects only eligible integer averages can store both
+exactly. A view that projects only eligible integer averages can store both
 measures in the backing table.
 For supported fixed-width extrema, Spark searches unchanged
 rows when a deleted or updated value may remove the previous extreme.

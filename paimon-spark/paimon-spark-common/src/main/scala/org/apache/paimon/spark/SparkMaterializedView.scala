@@ -18,7 +18,7 @@
 
 package org.apache.paimon.spark
 
-import org.apache.paimon.CoreOptions.{BUCKET, DATA_EVOLUTION_ENABLED, DELETION_VECTORS_ENABLED, MATERIALIZED_TABLE_DEFINITION_QUERY, MATERIALIZED_TABLE_MAINTENANCE_COLUMNS, ROW_TRACKING_ENABLED, TYPE}
+import org.apache.paimon.CoreOptions.{BUCKET, DATA_EVOLUTION_ENABLED, DELETION_VECTORS_ENABLED, MATERIALIZED_TABLE_DEFINITION_QUERY, ROW_TRACKING_ENABLED, TYPE}
 import org.apache.paimon.TableType
 import org.apache.paimon.catalog.Catalog.ViewNotExistException
 import org.apache.paimon.data.InternalRow
@@ -85,6 +85,11 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       !query.output.fieldNames.exists(_.equalsIgnoreCase(SOURCE_ROW_ID)),
       s"$SOURCE_ROW_ID is reserved for materialized view refreshes."
     )
+    require(
+      !query.output.fieldNames.exists(SparkMaterializedViewTable.isStateColumn),
+      s"Column names starting with ${SparkMaterializedViewTable.StateColumnPrefix} " +
+        "are reserved for materialized view refreshes."
+    )
     val resolver = spark.sessionState.conf.resolver
     val partitionNames = partitionColumns.map {
       name =>
@@ -96,7 +101,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     }
     require(partitionNames.distinct.size == partitionNames.size, "Duplicate partition columns.")
     val partitions = partitionNames.map(PaimonUtils.identityTransform).toArray
-    val mvProperties = Map(
+    val properties = Map(
       TableCatalog.PROP_PROVIDER -> SparkSource.NAME,
       TYPE.key() -> TableType.MATERIALIZED_TABLE.toString,
       BUCKET.key() -> "-1",
@@ -105,10 +110,6 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       DELETION_VECTORS_ENABLED.key() -> "true",
       MATERIALIZED_TABLE_DEFINITION_QUERY.key() -> definition
     )
-    val columns = query.maintenanceColumns.map(_.name)
-    val properties =
-      if (columns.isEmpty) mvProperties
-      else mvProperties + (MATERIALIZED_TABLE_MAINTENANCE_COLUMNS.key() -> columns.mkString(","))
     val staged =
       try {
         catalog.stageCreate(identifier, query.backingSchema, partitions, properties.asJava)
@@ -137,15 +138,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
 
     // A post-commit callback can fail after publishing the refreshed snapshot.
     PaimonUtils.withFailureCleanup {
-      val hasAggregateState = SparkMaterializedViewTable.maintenanceColumns(targetTable).nonEmpty
-      bind(
-        spark,
-        catalog,
-        identifier,
-        definition,
-        creating = false,
-        hasAggregateState = hasAggregateState)
-        .refresh(targetTable)
+      bind(spark, catalog, identifier, definition, creating = false).refresh(targetTable)
     }(refreshCache())
     refreshCache()
   }
@@ -166,8 +159,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       catalog: StagingTableCatalog,
       identifier: Identifier,
       definition: String,
-      creating: Boolean,
-      hasAggregateState: Boolean = false): BoundDefinition = {
+      creating: Boolean): BoundDefinition = {
     require(
       !PaimonUtils.usesSqlVariableSubstitution(definition),
       "The materialized table definition cannot use SQL variable substitution.")
@@ -179,10 +171,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       case Some(planner) => planner.analyze(spark, catalog.name(), namespace, parsed)
       case None => analyzeSimple(spark, catalog.name(), namespace, parsed)
     }
-    val backingPlan =
-      if (creating || hasAggregateState) {
-        compoundPlanner.map(_.withAggregateState(plan, creating)).getOrElse(plan)
-      } else plan
+    val backingPlan = compoundPlanner.map(_.withAggregateState(plan)).getOrElse(plan)
     val appendSource = hasOrdinaryAppendSource(plan)
     def compound(): BoundDefinition = compoundPlanner match {
       case Some(planner) if appendSource || plan.subqueriesAll.nonEmpty || plan.exists {
@@ -703,9 +692,9 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
   private case class BoundDefinition(
       output: StructType,
       refreshData: FileStoreTable => Unit,
-      maintenanceColumns: Seq[StructField] = Nil) {
+      stateColumns: Seq[StructField] = Nil) {
 
-    def backingSchema: StructType = StructType(output.fields.toSeq ++ maintenanceColumns)
+    def backingSchema: StructType = StructType(output.fields.toSeq ++ stateColumns)
 
     def refresh(target: FileStoreTable): Unit = {
       val targetSchema = SparkTypeUtils.fromPaimonRowType(target.rowType())

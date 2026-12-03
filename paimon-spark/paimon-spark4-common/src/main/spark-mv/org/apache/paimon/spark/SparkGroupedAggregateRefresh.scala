@@ -49,7 +49,7 @@ private[spark] object SparkGroupedAggregateRefresh {
       case _ => false
     }
 
-  def withAverageState(aggregate: Aggregate, creating: Boolean): Aggregate = {
+  def withAverageState(aggregate: Aggregate): Aggregate = {
     val outputs = values(aggregate)
     val keys = groupingPositions(aggregate, outputs)
     val averages = outputs.collect {
@@ -60,26 +60,21 @@ private[spark] object SparkGroupedAggregateRefresh {
       keys.size + averages.size != outputs.size
     ) return aggregate
 
-    if (creating) {
-      val exactInputs = averages.forall {
-        case (call, value) =>
-          maxMagnitude(value).isDefined &&
-          SparkMaterializedQueryRefresh.canProbeExpressions(value +: call.filter.toSeq)
-      }
-      if (!exactInputs || !SparkMaterializedQueryRefresh.canProbeKeys(aggregate.child)) {
-        return aggregate
-      }
+    val exactInputs = averages.forall {
+      case (call, value) =>
+        maxMagnitude(value).isDefined &&
+        SparkMaterializedQueryRefresh.canProbeExpressions(value +: call.filter.toSeq)
+    }
+    if (!exactInputs || !SparkMaterializedQueryRefresh.canProbeKeys(aggregate.child)) {
+      return aggregate
     }
 
     val sumsAndCounts = averages.flatMap {
       case (call, value) =>
-        // A source column can widen without changing AVG's output type. Keep the backing
-        // schema and let the refresh replay the original AVG if its exact delta is unsupported.
-        val sum = if (maxMagnitude(value).isDefined) {
+        val sum =
           call.copy(
             aggregateFunction = Sum(value, NumericEvalContext(EvalMode.TRY)),
             resultId = NamedExpression.newExprId)
-        } else Literal.create(null, LongType)
         val count =
           call.copy(aggregateFunction = Count(Seq(value)), resultId = NamedExpression.newExprId)
         Seq(sum, count)
@@ -87,11 +82,10 @@ private[spark] object SparkGroupedAggregateRefresh {
     val state =
       if (keys.isEmpty) sumsAndCounts
       else Count(Seq(Literal(1))).toAggregateExpression() +: sumsAndCounts
-    val names = Iterator
-      .from(0)
-      .map(index => s"_paimon_mv_state_$index")
-      .filterNot(name => aggregate.output.exists(_.name.equalsIgnoreCase(name)))
-    val hidden = state.map(expression => Alias(expression, names.next())())
+    val hidden = state.zipWithIndex.map {
+      case (expression, index) =>
+        Alias(expression, s"${SparkMaterializedViewTable.StateColumnPrefix}$index")()
+    }
     aggregate.copy(aggregateExpressions = aggregate.aggregateExpressions ++ hidden)
   }
 

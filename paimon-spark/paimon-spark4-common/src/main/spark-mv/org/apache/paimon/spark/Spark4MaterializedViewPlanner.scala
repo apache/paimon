@@ -170,8 +170,8 @@ final class Spark4MaterializedViewPlanner extends SparkMaterializedViewPlanner {
     SparkMaterializedQueryRefresh.preferIncrementalQuery(plan) ||
       SparkMaterializedIntermediateRefresh.supportsDistinctCount(plan)
 
-  override def withAggregateState(plan: LogicalPlan, creating: Boolean): LogicalPlan = plan match {
-    case aggregate: Aggregate => SparkGroupedAggregateRefresh.withAverageState(aggregate, creating)
+  override def withAggregateState(plan: LogicalPlan): LogicalPlan = plan match {
+    case aggregate: Aggregate => SparkGroupedAggregateRefresh.withAverageState(aggregate)
     case _ => plan
   }
 
