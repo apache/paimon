@@ -32,11 +32,14 @@ import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.core.execution.SavepointFormatType;
 import org.apache.flink.runtime.jobgraph.JobGraph;
 import org.apache.flink.runtime.jobgraph.SavepointRestoreSettings;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.graph.StreamGraph;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import javax.annotation.Nullable;
 
@@ -51,6 +54,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.regex.PatternSyntaxException;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.flink.action.MultiTablesSinkMode.COMBINED;
@@ -312,6 +316,110 @@ public class MySqlSyncDatabaseActionITCase extends MySqlActionITCaseBase {
             List<String> primaryKeys2 = Arrays.asList("k1", "k2");
             List<String> expected = Arrays.asList("+I[2, two, 20, 200]", "+I[4, four, 40, 400]");
             waitForResult(expected, table, rowType, primaryKeys2);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(MultiTablesSinkMode.class)
+    @Timeout(60)
+    public void testStartupRepairIgnoresIncompatibleTable(MultiTablesSinkMode mode)
+            throws Exception {
+        String sourceDatabase = "startup_schema_" + mode.configString();
+        String includingTables = "repairable|incompatible\\[";
+        Map<String, String> mySqlConfig = getBasicMySqlConfig();
+        mySqlConfig.put("database-name", sourceDatabase);
+        try (Statement statement = getStatement()) {
+            statement.execute("CREATE DATABASE " + sourceDatabase);
+            statement.execute("USE " + sourceDatabase);
+            statement.execute("CREATE TABLE repairable (id INT PRIMARY KEY)");
+            statement.execute(
+                    "CREATE TABLE `incompatible[` (id INT PRIMARY KEY, value VARCHAR(10))");
+        }
+
+        // The divided source filter uses literal table names as regexes. Bootstrap in combined
+        // mode so the bracketed table exists before the action needs to exclude it.
+        buildStartupSchemaAction(
+                syncDatabaseActionBuilder(mySqlConfig)
+                        .withMode(COMBINED.configString())
+                        .includingTables(includingTables)
+                        .build());
+        FileStoreTable original = getFileStoreTable("repairable");
+        FileStoreTable incompatible = getFileStoreTable("incompatible[");
+
+        try (Statement statement = getStatement()) {
+            statement.execute("USE " + sourceDatabase);
+            statement.execute("ALTER TABLE repairable ADD COLUMN score INT NOT NULL DEFAULT 0");
+            statement.execute(
+                    "ALTER TABLE `incompatible[` MODIFY COLUMN value INT, ADD COLUMN score INT");
+        }
+
+        Map<String, String> invalidConfig = new HashMap<>(mySqlConfig);
+        invalidConfig.put("debezium.table.include.list", "[");
+        MySqlSyncDatabaseAction invalid =
+                syncDatabaseActionBuilder(invalidConfig)
+                        .withMode(mode.configString())
+                        .includingTables(includingTables)
+                        .ignoreIncompatible(true)
+                        .build()
+                        .withAddMissingColumnsOnStartup(true);
+        assertThatThrownBy(() -> buildStartupSchemaAction(invalid))
+                .isInstanceOf(PatternSyntaxException.class);
+        assertThat(getFileStoreTable("repairable").schema()).isEqualTo(original.schema());
+
+        Map<String, String> invalidModeConfig = new HashMap<>(mySqlConfig);
+        invalidModeConfig.put("scan.startup.mode", "latset-offset");
+        MySqlSyncDatabaseAction invalidMode =
+                syncDatabaseActionBuilder(invalidModeConfig)
+                        .withMode(mode.configString())
+                        .includingTables(includingTables)
+                        .ignoreIncompatible(true)
+                        .build()
+                        .withAddMissingColumnsOnStartup(true);
+        assertThatThrownBy(() -> buildStartupSchemaAction(invalidMode))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unknown scan.startup.mode='latset-offset'");
+        assertThat(getFileStoreTable("repairable").schema()).isEqualTo(original.schema());
+
+        try (StreamExecutionEnvironment batchEnv =
+                streamExecutionEnvironmentBuilder().batchMode().build()) {
+            MySqlSyncDatabaseAction batchAction =
+                    syncDatabaseActionBuilder(mySqlConfig)
+                            .withMode(mode.configString())
+                            .includingTables(includingTables)
+                            .ignoreIncompatible(true)
+                            .build()
+                            .withAddMissingColumnsOnStartup(true);
+            batchAction.withStreamExecutionEnvironment(batchEnv);
+            assertThatThrownBy(batchAction::build)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("It's only support STREAMING mode");
+        }
+        assertThat(getFileStoreTable("repairable").schema()).isEqualTo(original.schema());
+
+        MySqlSyncDatabaseAction action =
+                syncDatabaseActionBuilder(mySqlConfig)
+                        .withMode(mode.configString())
+                        .includingTables(includingTables)
+                        .ignoreIncompatible(true)
+                        .build()
+                        .withAddMissingColumnsOnStartup(true);
+        buildStartupSchemaAction(action);
+
+        FileStoreTable repaired = getFileStoreTable("repairable");
+        assertThat(repaired.schema().fieldNames()).containsExactly("id", "score");
+        assertThat(repaired.schema().fields().get(1).type()).isEqualTo(DataTypes.INT());
+        assertThat(repaired.schema().id()).isEqualTo(original.schema().id() + 1);
+        assertThat(getFileStoreTable("incompatible[").schema()).isEqualTo(incompatible.schema());
+        assertThat(action.monitoredTables())
+                .containsExactly(Identifier.create(sourceDatabase, "repairable"));
+        assertThat(action.excludedTables())
+                .contains(Identifier.create(sourceDatabase, "incompatible["));
+    }
+
+    private void buildStartupSchemaAction(MySqlSyncDatabaseAction action) throws Exception {
+        try (StreamExecutionEnvironment executionEnv =
+                streamExecutionEnvironmentBuilder().streamingMode().parallelism(2).build()) {
+            action.withStreamExecutionEnvironment(executionEnv).build();
         }
     }
 
