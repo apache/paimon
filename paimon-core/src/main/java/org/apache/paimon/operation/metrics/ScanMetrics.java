@@ -81,6 +81,17 @@ public class ScanMetrics {
         durationHistogram.update(scanStats.getDuration());
     }
 
+    /** Updates the file counts after DIFF planning, keeping the end inventory's scan metrics. */
+    public void reportDiffFileCounts(long additionallySkipped, long resulted) {
+        latestScan =
+                new ScanStats(
+                        latestScan.getDuration(),
+                        latestScan.getScannedSnapshotId(),
+                        latestScan.getScannedManifests(),
+                        latestScan.getSkippedTableFiles() + additionallySkipped,
+                        resulted);
+    }
+
     public CacheMetrics getCacheMetrics() {
         return cacheMetrics;
     }
