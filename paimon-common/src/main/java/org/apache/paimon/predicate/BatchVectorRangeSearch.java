@@ -28,24 +28,24 @@ import java.util.Map;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
-/** A batch of single-vector queries sharing a threshold, index options and row filter. */
+/** A batch of single-vector queries sharing a distance range, index options and row filter. */
 public final class BatchVectorRangeSearch {
 
     public static final int CHUNK_SIZE = 4096;
 
     private final float[][] vectors;
-    private final VectorRangeThreshold threshold;
+    private final VectorDistanceRange distanceRange;
     private final Map<String, String> options;
     @Nullable private final RoaringNavigableMap64 includeRowIds;
 
     public BatchVectorRangeSearch(
             float[][] vectors,
-            VectorRangeThreshold threshold,
+            VectorDistanceRange distanceRange,
             Map<String, String> options,
             @Nullable RoaringNavigableMap64 includeRowIds) {
         checkArgument(vectors.length > 0, "Vector query batch must not be empty.");
         this.vectors = vectors;
-        this.threshold = checkNotNull(threshold, "Vector range threshold must be set.");
+        this.distanceRange = checkNotNull(distanceRange, "Vector distance range must be set.");
         this.options = options;
         this.includeRowIds = includeRowIds;
     }
@@ -54,8 +54,8 @@ public final class BatchVectorRangeSearch {
         return vectors;
     }
 
-    public VectorRangeThreshold threshold() {
-        return threshold;
+    public VectorDistanceRange distanceRange() {
+        return distanceRange;
     }
 
     public Map<String, String> options() {
@@ -72,7 +72,7 @@ public final class BatchVectorRangeSearch {
                 ? this
                 : new BatchVectorRangeSearch(
                         vectors,
-                        threshold,
+                        distanceRange,
                         options,
                         VectorSearchUtils.offsetRowIds(includeRowIds, from, to));
     }

@@ -21,8 +21,8 @@ package org.apache.paimon.spark.read
 import org.apache.paimon.table.source.VectorRangeRead
 
 import java.io.IOException
-import java.util.concurrent.{ArrayBlockingQueue, ExecutionException, Executors, TimeUnit}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.ArrayDeque
+import java.util.concurrent.{ExecutionException, Executors, FutureTask}
 
 final private[spark] case class VectorRangeChunk(
     task: VectorRangeRead.Task,
@@ -33,7 +33,9 @@ final private[spark] case class VectorRangeChunk(
 /** Adapts the synchronous Native consumer to Spark's pull iterator with bounded buffering. */
 final private[spark] class VectorRangeSearchStream(read: VectorRangeRead) extends AutoCloseable {
 
-  private val closed = new AtomicBoolean()
+  private val maxQueuedChunks = 2
+  private val monitor = new Object
+  private var closed = false
   private val worker = Executors.newSingleThreadExecutor(
     (runnable: Runnable) => {
       val thread = new Thread(runnable, "paimon-vector-range-search")
@@ -44,48 +46,61 @@ final private[spark] class VectorRangeSearchStream(read: VectorRangeRead) extend
   def search(
       tasks: Seq[VectorRangeRead.Task],
       queries: Array[Array[Float]]): Iterator[VectorRangeChunk] = {
-    val chunks = new ArrayBlockingQueue[VectorRangeChunk](2)
-    val future = worker.submit(new Runnable {
-      override def run(): Unit = {
-        tasks.foreach {
-          task =>
-            if (closed.get()) {
-              throw new IOException("Vector range search task was closed.")
-            }
-            read.searchBatch(
-              task,
-              queries,
-              (query: Int, rowIds: Array[Long], scores: Array[Float]) => {
-                val chunk = VectorRangeChunk(task, query, rowIds, scores)
-                // JNI can deliver a chunk on a native thread. Closing the Spark task must also
-                // unblock that thread, even if it does not receive the producer's interrupt.
-                while (!closed.get() && !chunks.offer(chunk, 100, TimeUnit.MILLISECONDS)) {}
-                if (closed.get()) {
-                  throw new IOException("Vector range search task was closed.")
+    val chunks = new ArrayDeque[VectorRangeChunk](maxQueuedChunks)
+    val search = new Runnable {
+      override def run(): Unit = tasks.foreach {
+        task =>
+          monitor.synchronized(checkOpen())
+          read.searchBatch(
+            task,
+            queries,
+            (query: Int, rowIds: Array[Long], scores: Array[Float]) =>
+              monitor.synchronized {
+                // A native callback thread can also be waiting when the Spark task closes.
+                while (!closed && chunks.size() == maxQueuedChunks) {
+                  monitor.wait()
                 }
+                checkOpen()
+                chunks.addLast(VectorRangeChunk(task, query, rowIds, scores))
+                monitor.notifyAll()
               }
-            )
-        }
+          )
       }
-    })
+    }
+    val future = new FutureTask[Unit](search, ()) {
+      override protected def done(): Unit = monitor.synchronized(monitor.notifyAll())
+    }
+    monitor.synchronized {
+      checkOpen()
+      worker.execute(future)
+    }
 
     new Iterator[VectorRangeChunk] {
       private var chunk: VectorRangeChunk = _
       private var finished = false
 
       override def hasNext: Boolean = {
-        while (chunk == null && !finished) {
-          if (future.isDone) {
-            try {
-              future.get()
-            } catch {
-              case e: ExecutionException => throw e.getCause
+        if (chunk == null && !finished) {
+          chunk = monitor.synchronized {
+            while (!closed && chunks.isEmpty && !future.isDone) {
+              monitor.wait()
             }
-            chunk = chunks.poll()
-            finished = chunk == null
-          } else {
-            chunk = chunks.poll(100, TimeUnit.MILLISECONDS)
+            if (closed) {
+              null
+            } else if (!chunks.isEmpty) {
+              val result = chunks.removeFirst()
+              monitor.notifyAll()
+              result
+            } else {
+              try {
+                future.get()
+              } catch {
+                case e: ExecutionException => throw e.getCause
+              }
+              null
+            }
           }
+          finished = chunk == null
         }
         !finished
       }
@@ -101,8 +116,16 @@ final private[spark] class VectorRangeSearchStream(read: VectorRangeRead) extend
     }
   }
 
-  override def close(): Unit = {
-    if (closed.compareAndSet(false, true)) {
+  private def checkOpen(): Unit = {
+    if (closed) {
+      throw new IOException("Vector range search task was closed.")
+    }
+  }
+
+  override def close(): Unit = monitor.synchronized {
+    if (!closed) {
+      closed = true
+      monitor.notifyAll()
       worker.shutdownNow()
     }
   }

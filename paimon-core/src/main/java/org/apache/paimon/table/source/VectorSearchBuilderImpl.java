@@ -25,7 +25,7 @@ import org.apache.paimon.options.VectorIndexOptions;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
-import org.apache.paimon.predicate.VectorRangeThreshold;
+import org.apache.paimon.predicate.VectorDistanceRange;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.InnerTable;
 import org.apache.paimon.types.DataField;
@@ -53,6 +53,7 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
     protected PartitionPredicate partitionFilter;
     protected Predicate filter;
     protected int limit;
+    private boolean limitSet;
     protected DataField vectorColumn;
     protected float[] vector;
     @Nullable protected float[][] multiVector;
@@ -103,6 +104,7 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
     @Override
     public VectorSearchBuilder withLimit(int limit) {
         this.limit = limit;
+        this.limitSet = true;
         return this;
     }
 
@@ -170,22 +172,23 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
     }
 
     @Override
-    public VectorRangeRead newVectorRangeRead(VectorRangeThreshold threshold) {
+    public VectorRangeRead newVectorRangeRead(VectorDistanceRange distanceRange) {
         checkNotNull(vector, "Vector must be set via withVector()");
-        VectorRangeRead read = createVectorRangeRead(vector, threshold);
+        VectorRangeRead read = createVectorRangeRead(vector, distanceRange);
         read.validateQuery(vector);
         return read;
     }
 
     @Override
-    public VectorRangeRead newBatchVectorRangeRead(VectorRangeThreshold threshold) {
-        return createVectorRangeRead(null, threshold);
+    public VectorRangeRead newBatchVectorRangeRead(VectorDistanceRange distanceRange) {
+        return createVectorRangeRead(null, distanceRange);
     }
 
     private VectorRangeRead createVectorRangeRead(
-            @Nullable float[] query, VectorRangeThreshold threshold) {
+            @Nullable float[] query, VectorDistanceRange distanceRange) {
         validateSearch();
-        checkNotNull(threshold, "Vector range threshold must be set.");
+        checkArgument(!limitSet, "Vector range search cannot be combined with withLimit().");
+        checkNotNull(distanceRange, "Vector distance range must be set.");
         checkNotNull(vectorColumn, "Vector column must be set via withVectorColumn()");
         checkArgument(
                 multiVector == null && !VectorIndexUtils.isMultiVector(vectorColumn.type()),
@@ -197,7 +200,7 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
                 table,
                 vectorColumn,
                 query,
-                threshold,
+                distanceRange,
                 options,
                 partitionFilter,
                 filter,

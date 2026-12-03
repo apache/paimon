@@ -65,7 +65,7 @@ object PushDownLateralVectorSearchFilter extends Rule[LogicalPlan] with Predicat
         }
         val newLateralVectorSearch = if (pushDownToSearch.isEmpty) {
           lvsWithPushedLeft
-        } else if (lvs.rangeThreshold.isDefined) {
+        } else if (lvs.distanceRange.isDefined) {
           lvsWithPushedLeft.copy(
             rangePredicates = lvs.rangePredicates ++ pushDownToSearch.flatMap(_._2.getOrElse(Nil)))
         } else {
@@ -92,7 +92,7 @@ object PruneVectorRangeSearchColumns extends Rule[LogicalPlan] {
   private def prune(plan: LogicalPlan, required: AttributeSet): LogicalPlan = plan match {
     case filter: Filter =>
       filter.copy(child = prune(filter.child, required ++ filter.condition.references))
-    case search: LateralVectorSearch if search.rangeThreshold.isDefined =>
+    case search: LateralVectorSearch if search.distanceRange.isDefined =>
       val (projects, outputs) = search.projectList
         .zip(search.projectOutput)
         .filter { case (_, output) => required.contains(output) }

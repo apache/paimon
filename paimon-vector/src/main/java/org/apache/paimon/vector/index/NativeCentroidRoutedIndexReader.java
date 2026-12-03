@@ -509,7 +509,7 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
                             if (!reader.visitBatchVectorRangeSearch(
                                     new BatchVectorRangeSearch(
                                             queries.vectors(),
-                                            search.threshold(),
+                                            search.distanceRange(),
                                             search.options(),
                                             rows),
                                     queries,

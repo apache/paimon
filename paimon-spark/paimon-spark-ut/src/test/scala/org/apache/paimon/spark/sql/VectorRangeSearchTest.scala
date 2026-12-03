@@ -21,7 +21,7 @@ package org.apache.paimon.spark.sql
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.spark.catalyst.plans.logical.LateralVectorSearch
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{SparkConf, SparkException}
 
 class VectorRangeSearchTest extends PaimonSparkTestBase {
 
@@ -62,7 +62,7 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
            |SELECT q.query_id, r.id, r.__paimon_search_score
            |FROM $queries, LATERAL (
            |  SELECT id, __paimon_search_score
-           |  FROM vector_range_search('range_reference', 'v', q.v, map('max_distance', '1.0'))
+           |  FROM vector_range_search('range_reference', 'v', q.v, map('max_distance', 1.0D))
            |) r
            |""".stripMargin)
 
@@ -86,7 +86,7 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
                 |SELECT q.query_id, r._ROW_ID, r.__paimon_search_score
                 |FROM $queries, LATERAL (
                 |  SELECT _ROW_ID, __paimon_search_score
-                |  FROM vector_range_search('range_reference', 'v', q.v, map('max_distance', '1.0'))
+                |  FROM vector_range_search('range_reference', 'v', q.v, map('max_distance', 1.0D))
                 |) r
                 |""".stripMargin)
         .collect()
@@ -96,7 +96,7 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
         spark
           .sql("""
                  |SELECT count(*) FROM vector_range_search(
-                 |  'range_reference', 'v', array(0.0F, 0.0F), map('max_distance', '1.0'))
+                 |  'range_reference', 'v', array(0.0F, 0.0F), map('max_distance', 1.0D))
                  |""".stripMargin)
           .head()
           .getLong(0) == 3L)
@@ -105,7 +105,7 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
           .sql("""
                  |SELECT count(*) FROM vector_range_search(
                  |  'range_reference', 'v', array(0.0F, 0.0F),
-                 |  map('max_distance', '1.0', 'vector-index.search-mode', 'fast'))
+                 |  map('max_distance', 1.0D), map('vector-index.search-mode', 'fast'))
                  |""".stripMargin)
           .head()
           .getLong(0) == 0L)
@@ -123,15 +123,16 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
                 |FROM $queries, LATERAL (
                 |  SELECT id, __paimon_search_score
                 |  FROM vector_range_search('range_reference', 'v', q.v,
-                |    map('max_distance', '1.0', 'vector-index.search-mode', 'fast'))
+                |    map('min_distance', 0.25D, 'max_distance', 1.0D),
+                |    map('vector-index.search-mode', 'fast', 'ivf.nprobe', '1'))
                 |  WHERE id <> 3
                 |) r
                 |""".stripMargin)
         .collect()
-      assert(indexed.length == 6)
+      assert(indexed.length == 4)
       assert(
         indexed.map(row => (row.getInt(0), row.getInt(1), row.getFloat(2))).toSet ==
-          Set((10, 1, 1f), (10, 2, 0.8f), (20, 1, 0.5f), (20, 2, 0.8f), (40, 1, 1f), (40, 2, 0.8f)))
+          Set((10, 2, 0.8f), (20, 1, 0.5f), (20, 2, 0.8f), (40, 2, 0.8f)))
     }
   }
   test("range search collects full rows and scores across partitions") {
@@ -149,7 +150,7 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
                   | (3, array(2.0F, 0.0F), 3)
                   |""".stripMargin)
       val constant =
-        "vector_range_search('range_partitioned', 'v', array(0.0F, 0.0F), map('max_distance', '1.0'))"
+        "vector_range_search('range_partitioned', 'v', array(0.0F, 0.0F), map('max_distance', 1.0D))"
       assert(
         spark.sql(s"SELECT * FROM $constant").collect().map(_.getAs[Int]("id")).toSet ==
           Set(1, 2))
@@ -159,12 +160,30 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
           .collect()
           .map(row => (row.getInt(0), row.getFloat(1)))
           .toSet == Set((1, 1f), (2, 0.5f)))
+      assert(
+        spark
+          .sql("""
+                 |SELECT id FROM vector_range_search(
+                 |  'range_partitioned', 'v', array(0.0F, 0.0F), map('min_distance', 1L), map())
+                 |""".stripMargin)
+          .collect()
+          .map(_.getInt(0))
+          .toSet == Set(2, 3))
+      assert(
+        spark
+          .sql("""
+                 |SELECT id FROM vector_range_search('range_partitioned', 'v', array(0.0F, 0.0F),
+                 |  map('min_distance', 1.0, 'max_distance', 1.0))
+                 |""".stripMargin)
+          .collect()
+          .map(_.getInt(0))
+          .toList == List(2))
 
       val lateral = """
                       |FROM VALUES (10, array(0.0F, 0.0F)) AS q(query_id, query_vector),
                       |LATERAL (
                       | SELECT * FROM vector_range_search('range_partitioned', 'v',
-                      |   q.query_vector, map('max_distance', '1.0'))
+                      |   q.query_vector, map('max_distance', 1.0D))
                       |) r
                       |""".stripMargin
       assert(
@@ -187,13 +206,30 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
       } == Seq(Seq.empty))
       assert(countOnly.head().getLong(0) == 2L)
       assert(spark.sql(s"SELECT count(*) FROM $constant WHERE id = 2").head().getLong(0) == 1L)
+      assert(
+        spark
+          .sql("""
+                 |SELECT id FROM vector_range_search(
+                 |  'range_partitioned', 'v', array(0.0F, 0.0F), map('max_distance', -1.0D))
+                 |""".stripMargin)
+          .collect()
+          .isEmpty)
+      val failed = intercept[SparkException] {
+        spark
+          .sql("""
+                 |SELECT id FROM vector_range_search('range_partitioned', 'v',
+                 |  array(CAST('NaN' AS FLOAT), 0.0F), map('max_distance', 1.0D))
+                 |""".stripMargin)
+          .collect()
+      }
+      assert(failed.getMessage.contains("Query vector values must be finite"))
 
       val lateralWithIdAlias =
         """
           |FROM VALUES (2, array(0.0F, 0.0F)) AS q(query_id, query_vector),
           |LATERAL (
           | SELECT id AS rid FROM vector_range_search('range_partitioned', 'v',
-          |   q.query_vector, map('max_distance', '1.0'))
+          |   q.query_vector, map('max_distance', 1.0D))
           |) r
           |""".stripMargin
       val filteredCount = spark.sql(s"SELECT count(*) $lateralWithIdAlias WHERE r.rid = 2")
@@ -245,7 +281,7 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
           spark.sql("INSERT INTO range_cosine VALUES (2, array(0.1F, 0.0F), 2)")
           val search = """
                          |SELECT id, __paimon_search_score FROM vector_range_search(
-                         |  'range_cosine', 'v', array(1.0F, 0.0F), map('max_distance', '0.25'))
+                         |  'range_cosine', 'v', array(1.0F, 0.0F), map('max_distance', 0.25D))
                          |""".stripMargin
           val hits = spark.sql(search).collect().map(row => (row.getInt(0), row.getFloat(1))).toSet
           val expected = if (indexState == "populated") Set((1, 1f), (2, 1f)) else Set((2, 1f))
@@ -256,25 +292,39 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
       }
   }
 
-  test("range search requires a finite maximum distance") {
+  test("range search validates the distance bounds and search options maps") {
     withTable("range_options") {
       spark.sql("""
                   |CREATE TABLE range_options (v ARRAY<FLOAT>)
                   |TBLPROPERTIES ('bucket' = '-1', 'row-tracking.enabled' = 'true',
                   |               'data-evolution.enabled' = 'true')
                   |""".stripMargin)
-      Seq("map('ivf.nprobe', '1')", "map('max_distance', 'NaN')", "map('max_distance', 'Infinity')")
+      Seq(
+        "map()" -> "must contain min_distance or max_distance",
+        "map('ivf.nprobe', '1')" -> "Distance bounds must have numeric values",
+        "map('ivf.nprobe', 1)" -> "Unknown distance bound",
+        "map('max_distance', '1.0')" -> "Distance bounds must have numeric values",
+        "map('max_distance', DATE '2026-01-01')" -> "Distance bounds must have numeric values",
+        "map(1, 1.0D)" -> "Distance bounds must have string keys",
+        "map('max_distance', CAST('NaN' AS DOUBLE))" -> "max_distance must be a finite number",
+        "map('min_distance', CAST('Infinity' AS DOUBLE))" -> "min_distance must be a finite number",
+        "map('max_distance', CAST(NULL AS DOUBLE))" -> "max_distance must be a finite number",
+        "CAST(NULL AS MAP<STRING, DOUBLE>)" -> "distance bounds map cannot be null",
+        "map('min_distance', 2.0D, 'max_distance', 1.0D)" -> "must not exceed",
+        "map('max_distance', 1.0D), map('ivf.nprobe', 1)" -> "string keys and string values",
+        "map('max_distance', 1.0D), map('min_distance', '0.5')" -> "in the fourth argument"
+      )
         .foreach {
-          options =>
+          case (arguments, expectedError) =>
             val error = intercept[IllegalArgumentException] {
               spark
                 .sql(s"""
                         |SELECT * FROM vector_range_search(
-                        |  'range_options', 'v', array(0.0F, 0.0F), $options)
+                        |  'range_options', 'v', array(0.0F, 0.0F), $arguments)
                         |""".stripMargin)
                 .collect()
             }
-            assert(error.getMessage.contains("max_distance must be a finite number."))
+            assert(error.getMessage.contains(expectedError))
         }
     }
   }
@@ -294,10 +344,19 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
       val matches =
         spark.sql("""
                     |SELECT id FROM vector_range_search(
-                    |  'range_parallel', 'v', array(0.0F, 0.0F), map('max_distance', '1.0'))
+                    |  'range_parallel', 'v', array(0.0F, 0.0F), map('max_distance', 1.0D))
                     |""".stripMargin)
       assert(matches.rdd.getNumPartitions > 1)
       assert(matches.collect().map(_.getLong(0)).toSet == Set(0L, 262144L))
+      assert(
+        spark
+          .sql("""
+                 |SELECT id FROM vector_range_search(
+                 |  'range_parallel', 'v', array(0.0F, 0.0F), map('max_distance', 4.0D))
+                 |LIMIT 1
+                 |""".stripMargin)
+          .collect()
+          .length == 1)
     }
   }
 }

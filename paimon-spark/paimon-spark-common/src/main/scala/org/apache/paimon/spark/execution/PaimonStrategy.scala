@@ -23,7 +23,7 @@ import org.apache.paimon.data.BinaryRow
 import org.apache.paimon.globalindex.{GlobalIndexResult, IndexedSplit, ScoredGlobalIndexResult}
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.partition.PartitionPredicate.splitPartitionPredicatesAndDataPredicates
-import org.apache.paimon.predicate.{Predicate, PredicateBuilder, VectorRangeThreshold}
+import org.apache.paimon.predicate.{Predicate, PredicateBuilder, VectorDistanceRange}
 import org.apache.paimon.spark.{PaimonBaseScan, PaimonRecordReaderIterator, PaimonScan, PostponeMergeInputScan, PostponeMergeOnRead, SparkCatalog, SparkGenericCatalog, SparkTable, SparkUtils}
 import org.apache.paimon.spark.catalog.{SparkBaseCatalog, SupportView}
 import org.apache.paimon.spark.catalyst.analysis.ResolvedPaimonView
@@ -141,7 +141,7 @@ case class PaimonStrategy(spark: SparkSession)
         lvs.projectOutput,
         lvs.searchFilters,
         planLater(lvs.left),
-        lvs.rangeThreshold,
+        lvs.distanceRange,
         rangePredicates = lvs.rangePredicates,
         distributeConstantQuery =
           lvs.standalone && lvs.queryVectorExpr.foldable && lvs.left.isInstanceOf[OneRowRelation]
@@ -370,7 +370,7 @@ case class LateralVectorSearchExec(
     projectOutput: Seq[Attribute],
     searchFilters: Seq[Expression],
     child: SparkPlan,
-    rangeThreshold: Option[VectorRangeThreshold] = None,
+    distanceRange: Option[VectorDistanceRange] = None,
     rangePredicates: Seq[Predicate] = Nil,
     distributeConstantQuery: Boolean = false)
   extends SparkPlan
@@ -418,8 +418,8 @@ case class LateralVectorSearchExec(
   }
 
   override protected def doExecute(): RDD[InternalRow] = {
-    rangeThreshold match {
-      case Some(threshold) => return executeRange(threshold)
+    distanceRange match {
+      case Some(range) => return executeRange(range)
       case None =>
     }
     child.execute().mapPartitions {
@@ -457,7 +457,7 @@ case class LateralVectorSearchExec(
     }
   }
 
-  private def executeRange(threshold: VectorRangeThreshold): RDD[InternalRow] = {
+  private def executeRange(range: VectorDistanceRange): RDD[InternalRow] = {
     val builder = innerTable
       .newVectorSearchBuilder()
       .withVectorColumn(columnName)
@@ -465,7 +465,7 @@ case class LateralVectorSearchExec(
     if (rangePredicates.nonEmpty) {
       builder.withFilter(PredicateBuilder.and(rangePredicates.asJava))
     }
-    val rangeRead = builder.newBatchVectorRangeRead(threshold)
+    val rangeRead = builder.newBatchVectorRangeRead(range)
     val tasks = rangeRead.plan().asScala.toVector
     val spark = SparkSession.active
     Option(rangeRead.createReadProtectionTag(tasks.asJava)).foreach {

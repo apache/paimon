@@ -97,7 +97,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
-import static org.apache.paimon.predicate.VectorRangeThreshold.maxDistance;
+import static org.apache.paimon.predicate.VectorDistanceRange.atLeast;
+import static org.apache.paimon.predicate.VectorDistanceRange.atMost;
+import static org.apache.paimon.predicate.VectorDistanceRange.closed;
 import static org.apache.paimon.table.source.DeletionVectorTestUtils.commitDeletionVectors;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -110,10 +112,75 @@ public class VectorSearchBuilderTest extends TableTestBase {
 
     @ParameterizedTest
     @ValueSource(doubles = {Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY})
-    public void testRangeThresholdRequiresFiniteMaximumDistance(double value) {
-        assertThatThrownBy(() -> maxDistance(value))
+    public void testRangeRequiresFiniteBounds(double value) {
+        assertThatThrownBy(() -> atMost(value))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Maximum vector distance must be finite");
+        assertThatThrownBy(() -> atLeast(value))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Minimum vector distance must be finite");
+        assertThatThrownBy(() -> closed(0.0, value)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    public void testRangeRejectsInvertedBounds() {
+        assertThatThrownBy(() -> closed(0.5, 0.25))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("must not exceed");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 2})
+    public void testRangeRejectsExplicitLimit(int limit) throws Exception {
+        catalog.createTable(identifier(), schemaDefault(), false);
+        VectorSearchBuilder builder =
+                getTableDefault()
+                        .newVectorSearchBuilder()
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .withVector(new float[] {0, 0})
+                        .withLimit(limit);
+
+        assertThatThrownBy(() -> builder.newVectorRangeRead(atMost(1.0)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("withLimit");
+        assertThatThrownBy(() -> builder.newBatchVectorRangeRead(atLeast(0.25)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("withLimit");
+    }
+
+    @Test
+    public void testClosedRangeOnUnindexedRows() throws Exception {
+        catalog.createTable(identifier(), schemaDefault(), false);
+        FileStoreTable table = getTableDefault();
+        writeVectors(table, new float[][] {{0, 0}, {0.5F, 0}, {1, 0}, {2, 0}});
+        VectorSearchBuilder builder =
+                table.newVectorSearchBuilder().withVectorColumn(VECTOR_FIELD_NAME);
+        VectorRangeRead batch = builder.newBatchVectorRangeRead(closed(0.25, 1.0));
+        List<Long> first = new ArrayList<>();
+        List<Long> second = new ArrayList<>();
+        for (VectorRangeRead.Task task : batch.plan()) {
+            batch.searchBatch(
+                    task,
+                    new float[][] {{0, 0}, {2, 0}},
+                    (query, rowIds, scores) -> {
+                        for (long rowId : rowIds) {
+                            (query == 0 ? first : second).add(rowId);
+                        }
+                    });
+        }
+        assertThat(first).containsExactlyInAnyOrder(1L, 2L);
+        assertThat(second).containsExactly(2L);
+
+        RowType projection = table.rowType().project(Collections.singletonList("id"));
+        VectorRangeRead single =
+                builder.withVector(new float[] {0, 0}).newVectorRangeRead(closed(0.25, 0.25));
+        List<Integer> ids = new ArrayList<>();
+        for (VectorRangeRead.Task task : single.plan()) {
+            try (RecordReader<InternalRow> reader = single.createReader(task, projection)) {
+                reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+            }
+        }
+        assertThat(ids).containsExactly(1);
     }
 
     @Test
@@ -125,7 +192,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
         VectorRangeRead read =
                 table.newVectorSearchBuilder()
                         .withVectorColumn(VECTOR_FIELD_NAME)
-                        .newBatchVectorRangeRead(maxDistance(0.5));
+                        .newBatchVectorRangeRead(atMost(0.5));
         VectorRangeRead workerRead = InstantiationUtil.clone(read);
         RoaringNavigableMap64 matched = new RoaringNavigableMap64();
         AtomicInteger chunks = new AtomicInteger();
@@ -151,7 +218,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                         table.newVectorSearchBuilder()
                                 .withVectorColumn(VECTOR_FIELD_NAME)
                                 .withOption(CoreOptions.VECTOR_INDEX_SEARCH_MODE.key(), "fast")
-                                .newBatchVectorRangeRead(maxDistance(0.5))
+                                .newBatchVectorRangeRead(atMost(0.5))
                                 .plan())
                 .isEmpty();
     }
@@ -170,7 +237,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                 protectedTable
                         .newVectorSearchBuilder()
                         .withVectorColumn(VECTOR_FIELD_NAME)
-                        .newBatchVectorRangeRead(maxDistance(0.5));
+                        .newBatchVectorRangeRead(atMost(0.5));
         List<VectorRangeRead.Task> tasks = read.plan();
         long originalTagCount = table.tagManager().tagCount();
         String readTag = read.createReadProtectionTag(tasks);
@@ -213,7 +280,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                         .newVectorSearchBuilder()
                         .withVectorColumn(VECTOR_FIELD_NAME)
                         .withVector(new float[] {0, 0})
-                        .newVectorRangeRead(maxDistance(0.25));
+                        .newVectorRangeRead(atMost(0.25));
         List<VectorRangeRead.Task> tasks = read.plan();
         assertThat(tasks).hasSize(1);
         long tagsBefore = table.tagManager().tagCount();
@@ -250,7 +317,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                 tagged.newVectorSearchBuilder()
                         .withVectorColumn(VECTOR_FIELD_NAME)
                         .withFilter(new PredicateBuilder(table.rowType()).greaterThan(0, 0))
-                        .newBatchVectorRangeRead(maxDistance(0.5));
+                        .newBatchVectorRangeRead(atMost(0.5));
         List<Integer> ids = new ArrayList<>();
         for (VectorRangeRead.Task task : read.plan()) {
             read.searchBatch(
@@ -287,7 +354,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                         .withVectorColumn(VECTOR_FIELD_NAME)
                         .withVector(new float[] {0, 0})
                         .withFilter(new PredicateBuilder(table.rowType()).greaterThan(0, 0))
-                        .newVectorRangeRead(maxDistance(0.25));
+                        .newVectorRangeRead(atMost(0.25));
         List<VectorRangeRead.Task> tasks = range.plan();
         assertThat(tasks).hasSize(2);
         write(table, GenericRow.of(5, new GenericArray(new float[] {0, 0})));
