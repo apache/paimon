@@ -300,8 +300,9 @@ def _clean_failed_upload(prefix, uris, file_io, error):
 
 
 def _prefix_has_files(file_io, prefix):
-    # FUSE may leave empty nested directories after a failed cleanup. Only
-    # objects/files reserve the Dataset prefix.
+    # Empty directories are retryable unless they occupy the publication marker.
+    if file_io.exists(prefix + "/meta/info.json"):
+        return True
     exists = file_io.exists(prefix)
     pending = [prefix]
     while pending:

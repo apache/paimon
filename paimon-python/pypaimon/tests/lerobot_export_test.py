@@ -1113,6 +1113,53 @@ def test_export_to_fuse_object_table(tmp_path, cached):
     assert (fuse_root / dataset_id / "meta/info.json").exists()
 
 
+@pytest.mark.parametrize("version", ["v2.0", "v2.1", "v3.0"])
+@pytest.mark.parametrize("cached", [False, True])
+def test_export_rejects_marker_directory_before_staging(tmp_path, cached, version):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "input"))
+    dataset_id = conn.get_table("robot_datasets").scan().to_arrow()["id"][0].as_py()
+    fuse_root = tmp_path / "fuse"
+    marker = fuse_root / dataset_id / "meta/info.json"
+    marker.mkdir(parents=True)
+    fuse = _fuse_target(fuse_root, cached)
+
+    with _target_object_table(conn, fuse), mock.patch.object(
+            export_module.tempfile, "mkdtemp", wraps=export_module.tempfile.mkdtemp) as staging:
+        with pytest.raises(FileExistsError):
+            conn.export_to_lerobot("robot", output_table="exports", version=version)
+        staging.assert_not_called()
+    assert marker.is_dir()
+    assert not list(marker.iterdir())
+    assert not any(path.is_file() for path in fuse_root.rglob("*"))
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_export_rechecks_marker_directory_before_upload(tmp_path, cached):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "input"))
+    dataset_id = conn.get_table("robot_datasets").scan().to_arrow()["id"][0].as_py()
+    fuse_root = tmp_path / "fuse"
+    fuse_root.mkdir()
+    marker = fuse_root / dataset_id / "meta/info.json"
+    fuse = _fuse_target(fuse_root, cached)
+    original_write = export_module._write_dataset
+
+    def create_directory_after_staging(*args, **kwargs):
+        original_write(*args, **kwargs)
+        marker.mkdir(parents=True)
+
+    with _target_object_table(conn, fuse), mock.patch.object(
+            export_module, "_write_dataset", side_effect=create_directory_after_staging), \
+            mock.patch.object(export_module, "_upload_file") as upload:
+        with pytest.raises(FileExistsError):
+            conn.export_to_lerobot("robot", output_table="exports")
+        upload.assert_not_called()
+    assert marker.is_dir()
+    assert not list(marker.iterdir())
+    assert not any(path.is_file() for path in fuse_root.rglob("*"))
+
+
 @pytest.mark.parametrize("error_type", [OSError, KeyboardInterrupt])
 def test_export_to_fuse_retries_after_interrupted_upload(tmp_path, error_type):
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
