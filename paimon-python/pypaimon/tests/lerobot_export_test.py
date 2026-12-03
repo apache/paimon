@@ -43,6 +43,7 @@ from pypaimon.multimodal.lerobot.export import (
     _safe_path, _video_episode_offset, _write_v3_episodes,
 )
 from pypaimon.multimodal.lerobot.reader import _FrameLocator
+from pypaimon.multimodal.table import _target_schema
 from pypaimon.table.object.object_table import ObjectTable
 from pypaimon.tests.lerobot_aggregate_test import source
 
@@ -188,7 +189,8 @@ def test_export_rejects_sparse_vocabulary_before_staging(tmp_path, version, kind
     rows = original.to_pylist()
     for entry in rows[0][kind + "s"]:
         entry[kind + "_index"] += 9
-    datasets.overwrite(pa.Table.from_pylist(rows, schema=original.schema))
+    datasets.overwrite(pa.Table.from_pylist(
+        rows, schema=_target_schema(datasets.raw_table)))
     frames = conn.get_table("robot_frames")
     data = frames.scan().to_arrow()
     name = kind + "_index"
