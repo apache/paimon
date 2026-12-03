@@ -84,4 +84,44 @@ class AlterViewDialectProcedureTest extends PaimonSparkTestWithRestCatalogBase {
       Row(true))
     checkViewQuery(viewName, newQuery)
   }
+
+  test("alter the Spark query of a view resolving in its namespace") {
+    withTable("T") {
+      withView("v") {
+        spark.sql("CREATE TABLE T (id INT)")
+        spark.sql("INSERT INTO T VALUES (1)")
+        spark.sql("CREATE VIEW v AS SELECT * FROM T")
+        def referredCatalogs: String =
+          spark
+            .sql("DESC EXTENDED v")
+            .collect()
+            .map(_.toString)
+            .find(_.contains("View Properties"))
+            .get
+        assert(referredCatalogs.contains("spark.view.referred-catalogs=[]"))
+
+        // The new query names the catalog paimon, which the view must record to read it.
+        val query = "SELECT * FROM paimon.test.T"
+        checkAnswer(
+          spark.sql(s"CALL sys.alter_view_dialect('v', 'update', 'spark', '$query')"),
+          Row(true))
+        assert(referredCatalogs.contains("""spark.view.referred-catalogs=["paimon"]"""))
+        checkAnswer(spark.sql("SELECT * FROM v"), Row(1))
+
+        // Dropping the Spark query brings back the default one.
+        checkAnswer(spark.sql("CALL sys.alter_view_dialect('v', 'drop', 'spark')"), Row(true))
+        assert(referredCatalogs.contains("spark.view.referred-catalogs=[]"))
+        checkAnswer(spark.sql("SELECT * FROM v"), Row(1))
+
+        // As in CREATE VIEW, such a view cannot read a temporary view.
+        withTempView("tmp") {
+          spark.sql("SELECT 2 AS id").createOrReplaceTempView("tmp")
+          val error = intercept[Exception] {
+            spark.sql("CALL sys.alter_view_dialect('v', 'update', 'spark', 'SELECT * FROM tmp')")
+          }
+          assert(error.getMessage.contains("cannot read the temporary view tmp"), error.getMessage)
+        }
+      }
+    }
+  }
 }

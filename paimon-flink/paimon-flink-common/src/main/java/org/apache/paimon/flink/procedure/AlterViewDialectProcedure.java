@@ -23,12 +23,14 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.utils.StringUtils;
 import org.apache.paimon.view.ViewChange;
 
-import org.apache.paimon.shade.guava30.com.google.common.collect.ImmutableList;
-
 import org.apache.flink.table.annotation.ArgumentHint;
 import org.apache.flink.table.annotation.DataTypeHint;
 import org.apache.flink.table.annotation.ProcedureHint;
 import org.apache.flink.table.procedure.ProcedureContext;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 
 import static org.apache.paimon.flink.FlinkCatalog.DIALECT;
 
@@ -53,6 +55,11 @@ import static org.apache.paimon.flink.FlinkCatalog.DIALECT;
  * </code></pre>
  */
 public class AlterViewDialectProcedure extends ProcedureBase {
+
+    private static final String SPARK_DIALECT = "spark";
+
+    private static final String SPARK_REFERRED_CATALOGS = "spark.view.referred-catalogs";
+
     @ProcedureHint(
             argument = {
                 @ArgumentHint(name = "view", type = @DataTypeHint("STRING")),
@@ -98,7 +105,17 @@ public class AlterViewDialectProcedure extends ProcedureBase {
                     throw new IllegalArgumentException("Unsupported action: " + action);
                 }
         }
-        catalog.alterView(identifier, ImmutableList.of(viewChange), false);
+        List<ViewChange> changes = new ArrayList<>();
+        changes.add(viewChange);
+        if (SPARK_DIALECT.equals(dialect)) {
+            // Spark records the catalogs its query names, which this procedure cannot parse.
+            // Without the record, Spark takes the catalogs registered when the view is read.
+            Map<String, String> options = catalog.getView(identifier).options();
+            if (options != null && options.containsKey(SPARK_REFERRED_CATALOGS)) {
+                changes.add(ViewChange.removeOption(SPARK_REFERRED_CATALOGS));
+            }
+        }
+        catalog.alterView(identifier, changes, false);
         return new String[] {"Success"};
     }
 
