@@ -87,6 +87,7 @@ import static org.apache.paimon.CoreOptions.MAP_SHARED_SHREDDING_COLUMN_PLACEMEN
 import static org.apache.paimon.CoreOptions.MAP_SHARED_SHREDDING_MAX_COLUMNS;
 import static org.apache.paimon.CoreOptions.MAP_STORAGE_LAYOUT;
 import static org.apache.paimon.CoreOptions.NESTED_KEY;
+import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE;
 import static org.apache.paimon.CoreOptions.PK_CLUSTERING_OVERRIDE;
 import static org.apache.paimon.CoreOptions.SEQUENCE_FIELD;
 import static org.apache.paimon.catalog.AbstractCatalog.DB_SUFFIX;
@@ -1133,6 +1134,20 @@ final class SchemaManagerUtils {
             }
         }
 
+        if (PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key().equals(key)) {
+            boolean oldRemoveRecordOnDelete =
+                    oldValue == null
+                            ? PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.defaultValue()
+                            : Boolean.parseBoolean(oldValue);
+            boolean newRemoveRecordOnDelete = Boolean.parseBoolean(newValue);
+            if (oldRemoveRecordOnDelete && !newRemoveRecordOnDelete) {
+                throw new UnsupportedOperationException(
+                        String.format(
+                                "Cannot change %s from true to false.",
+                                PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key()));
+            }
+        }
+
         if (IGNORE_UPDATE_BEFORE.key().equals(key)) {
             boolean oldIgnoreUpdateBefore =
                     oldValue == null
@@ -1191,6 +1206,14 @@ final class SchemaManagerUtils {
         if (IGNORE_UPDATE_BEFORE.key().equals(key)) {
             checkAlterTableOption(
                     options, key, options.get(key), IGNORE_UPDATE_BEFORE.defaultValue().toString());
+        }
+
+        if (PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key().equals(key)) {
+            checkAlterTableOption(
+                    options,
+                    key,
+                    options.get(key),
+                    PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.defaultValue().toString());
         }
 
         if (options.containsKey(PK_CLUSTERING_OVERRIDE.key())

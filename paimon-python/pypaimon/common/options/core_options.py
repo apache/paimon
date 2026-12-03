@@ -128,7 +128,6 @@ class CoreOptions:
         "merge-engine",
         "sequence.snapshot-ordering",
         "aggregation.remove-record-on-delete",
-        "partial-update.remove-record-on-delete",
         "partial-update.remove-record-on-sequence-group",
         "rowkind.field",
         "primary-key",
