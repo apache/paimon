@@ -309,17 +309,37 @@ case class MergeIntoPaimonDataEvolutionTable(
   override def run(sparkSession: SparkSession): Seq[Row] = {
     // Persist the schema that the analyzer evolved in memory (commit deferred to execution).
     SchemaEvolutionHelper.commitEvolvedSchemaAtExecution(table, targetRelation, sparkSession)
-    invokeMergeInto(sparkSession)
+    val staticPartitions =
+      if (
+        notMatchedBySourceActions.isEmpty && !table.partitionKeys().isEmpty && !useSelfMergeShortcut
+      ) {
+        val keys = table
+          .partitionKeys()
+          .asScala
+          .flatMap(key => targetRelation.output.find(_.name == key))
+          .toSeq
+        if (keys.size == table.partitionKeys().size()) {
+          MergeStaticPartitions.restrict(sourceTable, keys, matchedCondition)
+        } else None
+      } else None
+
+    val rewrite =
+      staticPartitions.filterNot(_ => MergeStaticPartitions.usesCache(sparkSession, sourceTable))
+    invokeMergeInto(sparkSession, rewrite.map(_._1), rewrite.flatMap(_._2))
     Seq.empty[Row]
   }
 
-  private def invokeMergeInto(sparkSession: SparkSession): Unit = {
+  private def invokeMergeInto(
+      sparkSession: SparkSession,
+      rewrittenSource: Option[LogicalPlan],
+      staticTargetFilter: Option[Expression]): Unit = {
     val readSnapshot = TimeTravelUtil.tryTravelOrLatest(table)
     val snapshotReader = table.newSnapshotReader()
     if (readSnapshot != null) {
       snapshotReader.withSnapshot(readSnapshot)
     }
-    pushDownMergeFilters(snapshotReader)
+    val staticTargetPredicate = staticTargetFilter.flatMap(tryConvertToPaimonPredicate)
+    pushDownMergeFilters(snapshotReader, staticTargetPredicate)
     val plan = snapshotReader.read()
     val tableSplits: Seq[DataSplit] = plan
       .splits()
@@ -367,17 +387,21 @@ case class MergeIntoPaimonDataEvolutionTable(
       map.toMap
     }
 
-    val persistSourceDss: Option[Dataset[Row]] =
+    val cachedSourceDss: Option[Dataset[Row]] =
       if (
         table.coreOptions().dataEvolutionMergeIntoSourcePersist()
         && (matchedActions.nonEmpty || notMatchedActions.nonEmpty || notMatchedBySourceActions.nonEmpty)
       ) {
-        val dss = createDataset(sparkSession, sourceTable)
+        val dss = createDataset(sparkSession, rewrittenSource.getOrElse(sourceTable))
         dss.persist()
         Some(dss)
       } else {
         None
       }
+
+    val preparedSourceDss = cachedSourceDss.orElse {
+      rewrittenSource.map(plan => createDataset(sparkSession, plan))
+    }
 
     var targetActionCleanup = () => ()
     var sharedMatches: Option[SharedMergeJoin] = None
@@ -389,13 +413,14 @@ case class MergeIntoPaimonDataEvolutionTable(
         firstRowIds,
         rowIdRangeEnds,
         firstRowIdToBlobFirstRowIds,
-        persistSourceDss)
+        preparedSourceDss,
+        staticTargetPredicate.isDefined)
       lazy val touchedFileTargetRelation =
         createNewScanPlan(matchedOrInsertDataSplits, targetRelation)
 
       if (canReuseMergeJoin(sparkSession) && matchedOrInsertDataSplits.nonEmpty) {
         sharedMatches = Some(
-          createSharedMergeJoin(sparkSession, touchedFileTargetRelation, persistSourceDss))
+          createSharedMergeJoin(sparkSession, touchedFileTargetRelation, preparedSourceDss))
       }
 
       // step 2: invoke target-side action
@@ -406,7 +431,7 @@ case class MergeIntoPaimonDataEvolutionTable(
             sparkSession,
             touchedFileTargetRelation,
             firstRowIds,
-            persistSourceDss,
+            preparedSourceDss,
             sharedMatches)
           targetActionCleanup = result.cleanup
           result
@@ -415,7 +440,7 @@ case class MergeIntoPaimonDataEvolutionTable(
         }
       val notMatchedBySourceDvs =
         if (notMatchedBySourceActions.nonEmpty) {
-          notMatchedBySourceDeletionVectors(sparkSession, readSnapshot, persistSourceDss)
+          notMatchedBySourceDeletionVectors(sparkSession, readSnapshot, preparedSourceDss)
         } else None
 
       // Merge deletion vectors generated from NMBS and matched conditions
@@ -430,7 +455,7 @@ case class MergeIntoPaimonDataEvolutionTable(
           insertActionInvoke(
             sparkSession,
             touchedFileTargetRelation,
-            persistSourceDss,
+            preparedSourceDss,
             sharedMatches)
         else Nil
 
@@ -451,7 +476,7 @@ case class MergeIntoPaimonDataEvolutionTable(
         try {
           sharedMatches.foreach(_.cleanup())
         } finally {
-          persistSourceDss.foreach(_.unpersist(blocking = false))
+          cachedSourceDss.foreach(_.unpersist(blocking = false))
         }
       }
     }
@@ -499,7 +524,7 @@ case class MergeIntoPaimonDataEvolutionTable(
   private def createSharedMergeJoin(
       sparkSession: SparkSession,
       touchedFileTargetRelation: DataSourceV2Relation,
-      persistSourceDss: Option[Dataset[Row]]): SharedMergeJoin = {
+      preparedSourceDss: Option[Dataset[Row]]): SharedMergeJoin = {
     val needed = (mergeReadExpressions.flatMap(extractFields) ++ updateColumns)
       .map(_.exprId)
       .toSet
@@ -512,7 +537,7 @@ case class MergeIntoPaimonDataEvolutionTable(
     val targetMarker = Alias(TrueLiteral, ROW_FROM_TARGET)()
     val sourceMarker = Alias(TrueLiteral, ROW_FROM_SOURCE)()
     val targetProject = Project(targetRead.output :+ targetMarker, targetRead)
-    val sourceRead = persistSourceDss.map(_.queryExecution.logical).getOrElse(sourceTable)
+    val sourceRead = preparedSourceDss.map(_.queryExecution.logical).getOrElse(sourceTable)
     val sourceProject = Project(
       sourceRead.output.filter(attr => needed.contains(attr.exprId)) :+ sourceMarker,
       sourceRead)
@@ -522,8 +547,11 @@ case class MergeIntoPaimonDataEvolutionTable(
     SharedMergeJoin(dataset, targetMarker.exprId, sourceMarker.exprId, cleanup)
   }
 
-  private def pushDownMergeFilters(snapshotReader: SnapshotReader): Unit = {
-    val predicates = Seq(mergePartitionPredicate, selfMergeActionPredicate).flatten
+  private def pushDownMergeFilters(
+      snapshotReader: SnapshotReader,
+      staticTargetPredicate: Option[Predicate]): Unit = {
+    val predicates =
+      Seq(mergePartitionPredicate, selfMergeActionPredicate, staticTargetPredicate).flatten
     if (predicates.nonEmpty) {
       snapshotReader.withFilter(PredicateBuilder.and(predicates: _*))
     }
@@ -594,15 +622,18 @@ case class MergeIntoPaimonDataEvolutionTable(
     }
   }
 
-  private def canConvertToPaimonPredicate(expression: Expression): Boolean = {
+  private def canConvertToPaimonPredicate(expression: Expression): Boolean =
+    tryConvertToPaimonPredicate(expression).isDefined
+
+  private def tryConvertToPaimonPredicate(expression: Expression): Option[Predicate] = {
     try {
       convertConditionToPaimonPredicate(
         expression,
         targetRelation.output,
         rowType,
-        ignorePartialFailure = false).isDefined
+        ignorePartialFailure = false)
     } catch {
-      case NonFatal(_) => false
+      case NonFatal(_) => None
     }
   }
 
@@ -612,11 +643,12 @@ case class MergeIntoPaimonDataEvolutionTable(
       firstRowIds: immutable.IndexedSeq[Long],
       rowIdRangeEnds: immutable.IndexedSeq[Long],
       firstRowIdToBlobFirstRowIds: Map[Long, List[Long]],
-      persistSourceDss: Option[Dataset[Row]]): Seq[DataSplit] = {
+      preparedSourceDss: Option[Dataset[Row]],
+      staticTargetPruned: Boolean): Seq[DataSplit] = {
     // Self-Merge shortcut:
     // Snapshot-level merge filters have already removed unrelated splits. MergeRows preserves
     // rows in the remaining splits which do not satisfy any matched action condition.
-    if (useSelfMergeShortcut) {
+    if (useSelfMergeShortcut || (staticTargetPruned && tableSplits.isEmpty)) {
       return tableSplits
     }
 
@@ -627,7 +659,7 @@ case class MergeIntoPaimonDataEvolutionTable(
       return tableSplits
     }
 
-    val sourceDss = persistSourceDss.getOrElse(createDataset(sparkSession, sourceTable))
+    val sourceDss = preparedSourceDss.getOrElse(createDataset(sparkSession, sourceTable))
 
     val firstRowIdsTouched = extractSourceRowIdMapping match {
       case Some(sourceRowIdAttr) =>
@@ -642,7 +674,18 @@ case class MergeIntoPaimonDataEvolutionTable(
 
       case None =>
         // Perform the full join to find related _FIRST_ROW_IDs.
-        val targetDss = createDataset(sparkSession, targetRelation)
+        val targetScan =
+          if (staticTargetPruned) createNewScanPlan(tableSplits, targetRelation)
+          else targetRelation
+        // Bind the target RowID before joining. Spark 3.2 can otherwise add metadata columns
+        // to the source UNION while resolving the RowID projection above the join.
+        val neededMetadata = targetRelation.metadataOutput.filter {
+          attr =>
+            !targetScan.outputSet.contains(attr) &&
+            (attr.name == ROW_ID_NAME || matchedCondition.references.contains(attr))
+        }
+        val probe = targetScan.copy(output = targetScan.output ++ neededMetadata)
+        val targetDss = createDataset(sparkSession, probe)
         findRelatedFirstRowIds(
           targetDss.alias("_left").join(sourceDss, toColumn(matchedCondition), "inner"),
           sparkSession,
@@ -672,7 +715,7 @@ case class MergeIntoPaimonDataEvolutionTable(
       sparkSession: SparkSession,
       touchedFileTargetRelation: DataSourceV2Relation,
       firstRowIds: immutable.IndexedSeq[Long],
-      persistSourceDss: Option[Dataset[Row]],
+      preparedSourceDss: Option[Dataset[Row]],
       sharedMatches: Option[SharedMergeJoin]): TargetActionResult = {
     if (dataSplits.isEmpty) {
       return TargetActionResult(Nil, None, () => ())
@@ -1022,7 +1065,7 @@ case class MergeIntoPaimonDataEvolutionTable(
 
       val sourceTableProjExprs =
         allReadFieldsOnSource.toSeq :+ Alias(TrueLiteral, ROW_FROM_SOURCE)()
-      val sourceChild = persistSourceDss.map(_.queryExecution.logical).getOrElse(sourceTable)
+      val sourceChild = preparedSourceDss.map(_.queryExecution.logical).getOrElse(sourceTable)
       val sourceTableProj = Project(sourceTableProjExprs, sourceChild)
 
       val (joinPlan, rowFromSourceAttr, rowFromTargetAttr) = sharedMatches match {
@@ -1117,7 +1160,7 @@ case class MergeIntoPaimonDataEvolutionTable(
   private def notMatchedBySourceDeletionVectors(
       sparkSession: SparkSession,
       readSnapshot: Snapshot,
-      persistSourceDss: Option[Dataset[Row]]): Option[Dataset[SparkDeletionVector]] = {
+      preparedSourceDss: Option[Dataset[Row]]): Option[Dataset[SparkDeletionVector]] = {
     // Do not reuse tableSplits here because they may have been pruned by the MERGE ON
     // partition filter. NOT MATCHED BY SOURCE must scan target rows independently.
     val snapshotReader = table.newSnapshotReader()
@@ -1146,7 +1189,7 @@ case class MergeIntoPaimonDataEvolutionTable(
     val targetFilteredPlan =
       if (deleteCondition == TrueLiteral) targetReadPlan
       else Filter(deleteCondition, targetReadPlan)
-    val sourceChild = persistSourceDss.map(_.queryExecution.logical).getOrElse(sourceTable)
+    val sourceChild = preparedSourceDss.map(_.queryExecution.logical).getOrElse(sourceTable)
     val antiJoinPlan =
       Join(targetFilteredPlan, sourceChild, LeftAnti, Some(matchedCondition), JoinHint.NONE)
     val deletePlan = Project(Seq(rowIdMetadataColumn), antiJoinPlan)
@@ -1244,9 +1287,9 @@ case class MergeIntoPaimonDataEvolutionTable(
   private def insertActionInvoke(
       sparkSession: SparkSession,
       touchedFileTargetRelation: => DataSourceV2Relation,
-      persistSourceDss: Option[Dataset[Row]],
+      preparedSourceDss: Option[Dataset[Row]],
       sharedMatches: Option[SharedMergeJoin]): Seq[CommitMessage] = {
-    val sourceReadPlan = persistSourceDss.map(_.queryExecution.logical).getOrElse(sourceTable)
+    val sourceReadPlan = preparedSourceDss.map(_.queryExecution.logical).getOrElse(sourceTable)
 
     val joinPlan = sharedMatches match {
       case Some(shared) =>
