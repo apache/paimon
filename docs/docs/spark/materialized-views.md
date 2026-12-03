@@ -95,10 +95,14 @@ and evaluates changes on the Spark driver. A query without `WHERE` rebuilds affe
 row-ID ranges. A filtered query evaluates the affected rows in the previous and current source
 snapshots, then applies the change in the count of each projected result. Both paths handle
 partial-column updates and deletion-vector changes. Paimon commits the refreshed data and source
-progress in the same target snapshot. An unchanged source snapshot keeps the current target
-snapshot when it uses the current read schema.
-Paimon can rebuild the view when the source read schema changes, the required source history
-is unavailable, or filtered changes exceed the in-memory budget.
+progress in the same target snapshot.
+
+A refresh can reuse the current target snapshot when every source snapshot ID matches the
+recorded progress, including after a schema-only change. Keep source schema changes compatible
+with the view definition and its existing results.
+
+Paimon can rebuild the view when the required source history is unavailable, a source's snapshot
+history crosses schema versions, or filtered changes exceed the in-memory budget.
 
 Run refreshes for a given view one at a time and use the same SQL session settings, such as
 the session time zone, for creation and refresh. Use `DROP TABLE` to remove the
@@ -128,10 +132,10 @@ dependent view's results. Keep the upstream snapshot history between refreshes f
 evaluation. If that history expires, Paimon can rebuild the dependent view from the current pinned
 upstream snapshot.
 
-When a source schema change or missing snapshot prevents incremental planning for an eligible
-grouped view, Paimon reevaluates the query and can publish just the changed result rows. The view
-must project all grouping keys and use supported scalar output types. Eligible views can use
-`HAVING` and rename keys through outer projections. Unchanged groups retain their row IDs.
+When incremental planning requires reevaluating an eligible grouped view, Paimon can publish
+just the changed result rows. The view must project all grouping keys and use supported scalar
+output types. Eligible views can use `HAVING` and rename keys through outer projections.
+Unchanged groups retain their row IDs.
 Paimon can fall back to an overwrite if the previous result is unavailable or the row changes
 exceed the refresh budget.
 
@@ -149,9 +153,9 @@ REFRESH MATERIALIZED VIEW paimon.default.all_events;
 Both inputs are Data Evolution tables. Paimon evaluates the affected row-ID ranges in each
 source at its previous and current snapshots. Spark applies the difference in result
 multiplicity across the branches, so identical copies that move between sources can retain
-their existing target rows. Paimon commits every source position with the refreshed data
-in one snapshot. It can rebuild if history is unavailable, the read schema changes, or the set
-of source tables changes.
+their existing target rows. Paimon commits every source position with the refreshed data in one
+snapshot. It can rebuild if history is unavailable, a source's snapshot history crosses schema
+versions, or the set of source tables changes.
 
 ## Distinct projections
 
@@ -224,9 +228,9 @@ Paimon can prune source files by affected keys when file comparisons match Spark
 semantics. A mixed key can use a bounded sample of its fixed-width columns for file
 pruning. Spark compares the full key and can keep larger key sets distributed. Refresh
 applies the change in multiplicity of each projected row and commits every source position with the refreshed
-data in one target snapshot. A source without a snapshot is treated as empty. Refresh
-can rebuild the view if history is missing, the read schema changes, or the result
-changes exceed the refresh budget. The driver budget also respects
+data in one target snapshot. A source without a snapshot is treated as empty. Refresh can rebuild
+the view if history is missing, a source's snapshot history crosses schema versions, or the
+result changes exceed the refresh budget. The driver budget also respects
 `spark.driver.maxResultSize`.
 
 ## Use common table expressions and predicate subqueries
@@ -507,10 +511,11 @@ including all rows that share a NULL key. Eligible key and WHERE predicates prun
 source files. Paimon applies the change in multiplicity of each projected row and commits it
 with the source position in the same target snapshot.
 
-Refresh can rebuild the view when the required history is unavailable, the read schema changes,
-or the affected keys or projected changes exceed the incremental budget. It also rebuilds when
-the previous aggregate values cannot be reproduced exactly. Examples include floating-point
-`SUM` and `AVG`, and sums whose accumulator can overflow given the source size and value type.
+Refresh can rebuild the view when the required history is unavailable, a source's snapshot
+history crosses schema versions, or the affected keys or projected changes exceed the incremental
+budget. It also rebuilds when the previous aggregate values cannot be reproduced exactly.
+Examples include floating-point `SUM` and `AVG`, and sums whose accumulator can overflow given
+the source size and value type.
 
 ### Count distinct members through a catalog intermediate table
 
@@ -653,7 +658,7 @@ An eligible `COUNT(*)` over an inner equijoin multiplies per-key row counts so t
 refresh can avoid enumerating matching pairs.
 
 When numerical bounds, SQL evaluation, or missing projected aggregate values
-require complete evaluation, Spark runs the original query at the pinned source
-snapshots. Schema changes and missing history can also trigger a rebuild.
+require complete evaluation, Spark runs the original query at the pinned source snapshots.
+Missing history and snapshot history that crosses schema versions can also trigger a rebuild.
 Paimon commits the result and all source positions together. If a check proves
 that the scalar result is unchanged, refresh advances only the source positions.

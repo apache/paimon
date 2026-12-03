@@ -75,15 +75,9 @@ final class MaterializedSource {
         validateBlobFields(input, columns, "source");
         this.inputType = input.rowType().project(columns);
         Long previousId = previous == null ? null : previous.sourceSnapshots().get(table.name());
-        // The current read schema can be newer than the latest data snapshot.
-        boolean sameSchema = head == null || head.schemaId() == input.schema().id();
-        this.previouslyEmpty = sameSchema && Objects.equals(previousId, 0L);
-        this.unchanged = sameSchema && Objects.equals(headId(), previousId);
-        if (unchanged) {
-            this.start = head;
-        } else {
-            this.start = sameSchema ? startSnapshot(snapshots, previousId) : null;
-        }
+        this.previouslyEmpty = Objects.equals(previousId, 0L);
+        this.unchanged = Objects.equals(headId(), previousId);
+        this.start = unchanged ? head : startSnapshot(snapshots, previousId);
     }
 
     long headId() {
