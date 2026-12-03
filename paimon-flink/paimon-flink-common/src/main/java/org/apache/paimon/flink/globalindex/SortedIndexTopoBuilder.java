@@ -43,6 +43,7 @@ import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
+import org.apache.paimon.globalindex.rtree.RTreeIndexKeyExtractor;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexWriter;
 import org.apache.paimon.globalindex.sorted.SortedIndexOptions;
@@ -380,6 +381,9 @@ public class SortedIndexTopoBuilder {
                                 InternalTypeInfo.fromRowType(readType),
                                 new ReadDataOperator(readBuilder, keyExtractor, sourceReadType))
                         .setParallelism(parallelism);
+        if (keyExtractor instanceof RTreeIndexKeyExtractor) {
+            rowDataStream = RTreeSortInput.encode(rowDataStream, parallelism);
+        }
 
         DataStream<InternalRow> sortedStream =
                 sortRows(

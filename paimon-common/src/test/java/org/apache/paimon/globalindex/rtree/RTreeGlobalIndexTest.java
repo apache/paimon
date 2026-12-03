@@ -362,6 +362,23 @@ class RTreeGlobalIndexTest {
     }
 
     @Test
+    void testHilbertGridAndUnsignedOrder() {
+        assertThat(RTreeIndexKeyExtractor.gridCoordinate(-0.001, -100, 100)).isEqualTo(32_767);
+        assertThat(RTreeIndexKeyExtractor.gridCoordinate(0.001, -100, 100)).isEqualTo(32_767);
+        assertThat(RTreeIndexKeyExtractor.gridCoordinate(0, -Double.MAX_VALUE, Double.MAX_VALUE))
+                .isEqualTo(32_767);
+        assertThat(RTreeIndexKeyExtractor.gridCoordinate(4, 4, 4)).isZero();
+        assertThat(RTreeIndexKeyExtractor.hilbertKey(0, 0, 0, 0, 0, 0, 1, 1))
+                .isEqualTo(Integer.MIN_VALUE);
+        assertThat(RTreeIndexKeyExtractor.hilbertKey(0, 1, 0, 1, 0, 0, 1, 1))
+                .isEqualTo(-715_827_883);
+        assertThat(RTreeIndexKeyExtractor.hilbertKey(1, 1, 1, 1, 0, 0, 1, 1))
+                .isEqualTo(715_827_882);
+        assertThat(RTreeIndexKeyExtractor.hilbertKey(1, 0, 1, 0, 0, 0, 1, 1))
+                .isEqualTo(Integer.MAX_VALUE);
+    }
+
+    @Test
     void testExtremeFiniteBounds() throws Exception {
         RTreeGlobalIndexer indexer = indexer(2, 0);
         List<byte[]> values =
@@ -705,7 +722,7 @@ class RTreeGlobalIndexTest {
             for (int rowId = 0; rowId < nullRows; rowId++) {
                 writer.write(null, rowId);
             }
-            writer.write(new RTreeIndexKeyExtractor().key(BoundingBox.of(1, 1, 1, 1)), nullRows);
+            writer.write(RTreeIndexKeyExtractor.key(BoundingBox.of(1, 1, 1, 1)), nullRows);
             files = metas(writer.finish());
         }
         assertThat(files).extracting(GlobalIndexIOMeta::rowCount).containsExactly(nullRows + 1L);
@@ -740,6 +757,7 @@ class RTreeGlobalIndexTest {
         List<Long> nulls = new ArrayList<>();
         List<Long> nonNulls = new ArrayList<>();
         byte[] golden = fixture("mixed-v1");
+        GlobalIndexIOMeta written;
         try (RTreeIndexWriter writer = new RTreeIndexWriter(output, 3, false)) {
             for (int i = 0; i < 64; i++) {
                 long id = (1L << 33) + i * 13;
@@ -756,24 +774,22 @@ class RTreeGlobalIndexTest {
                     }
                 }
             }
-            GlobalIndexIOMeta file = metas(writer.finish()).get(0);
-            assertThat(Files.readAllBytes(java.nio.file.Paths.get(file.filePath().toUri())))
-                    .isEqualTo(golden);
-            assertThat(file.metadata())
+            written = metas(writer.finish()).get(0);
+            assertThat(written.metadata())
                     .isEqualTo(
                             Arrays.copyOfRange(
                                     golden,
                                     golden.length - RTreeIndexFile.FOOTER_SIZE,
                                     golden.length));
         }
-        try (GlobalIndexReader reader =
-                reader(
-                        indexer,
-                        Collections.singletonList(fixtureFile(golden, 64)),
-                        (1L << 33) + 64 * 13)) {
-            assertRows(reader.visitBBoxIntersects(ref, -4, -6, 4, 6), spatial);
-            assertRows(reader.visitIsNull(ref), nulls);
-            assertRows(reader.visitIsNotNull(ref), nonNulls);
+        // Different Hilbert normalization can reorder pages within the same file format.
+        for (GlobalIndexIOMeta file : Arrays.asList(written, fixtureFile(golden, 64))) {
+            try (GlobalIndexReader reader =
+                    reader(indexer, Collections.singletonList(file), (1L << 33) + 64 * 13)) {
+                assertRows(reader.visitBBoxIntersects(ref, -4, -6, 4, 6), spatial);
+                assertRows(reader.visitIsNull(ref), nulls);
+                assertRows(reader.visitIsNotNull(ref), nonNulls);
+            }
         }
     }
 
@@ -795,7 +811,7 @@ class RTreeGlobalIndexTest {
                     }
                 };
         int pageCapacity = 1638;
-        Object point = new RTreeIndexKeyExtractor().key(BoundingBox.of(1, 1, 1, 1));
+        Object point = RTreeIndexKeyExtractor.key(BoundingBox.of(1, 1, 1, 1));
         List<GlobalIndexIOMeta> files;
         try (RTreeIndexWriter writer = indexer.createSortedWriter(streamed)) {
             for (int i = 0; i < pageCapacity; i++) {

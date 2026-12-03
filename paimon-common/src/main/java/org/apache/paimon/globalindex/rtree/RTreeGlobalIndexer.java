@@ -63,8 +63,9 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
  * file A and follows intersecting child boxes to the leaf pages. See {@link RTreeIndexWriter} for
  * the byte layout of a file.
  *
- * <p>In a sorted build, the key extractor gives the shared sorter a Hilbert key for each geometry
- * envelope. The shared writer rolls files, and each {@link RTreeIndexWriter} packs one file.
+ * <p>In a sorted build, the topology derives Hilbert keys from geometry envelopes using the shared
+ * bounds of each build range. The shared sorter orders those keys, the shared writer rolls files,
+ * and each {@link RTreeIndexWriter} packs one file.
  */
 public class RTreeGlobalIndexer implements SortedGlobalIndexer {
 

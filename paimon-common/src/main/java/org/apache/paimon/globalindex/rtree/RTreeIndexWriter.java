@@ -26,7 +26,6 @@ import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.globalindex.rtree.RTreeIndexFile.Entry;
 import org.apache.paimon.utils.RoaringNavigableMap64;
-import org.apache.paimon.utils.SortUtil;
 
 import javax.annotation.Nullable;
 
@@ -106,7 +105,6 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
     private final GlobalIndexFileWriter files;
     private final int pageSize;
     @Nullable private final List<UnsortedLeaf> unsorted;
-    private final RTreeIndexKeyExtractor keyExtractor = new RTreeIndexKeyExtractor();
     private final List<List<Entry>> pending = new ArrayList<>();
     private final RoaringNavigableMap64 nulls = new RoaringNavigableMap64();
     private final RoaringNavigableMap64 nonNulls = new RoaringNavigableMap64();
@@ -160,7 +158,7 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
         bounds = bounds.union(envelope);
         Entry leaf = new Entry(envelope, relativeRowId);
         if (unsorted != null) {
-            unsorted.add(new UnsortedLeaf(leaf, keyExtractor.hilbertKey(envelope)));
+            unsorted.add(new UnsortedLeaf(leaf));
             return;
         }
         try {
@@ -185,9 +183,21 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
         try (RTreeIndexWriter writer = this) {
             checkArgument(!duplicateIds, "Duplicate R-tree source row ID.");
             if (unsorted != null) {
+                for (UnsortedLeaf entry : unsorted) {
+                    BoundingBox box = entry.leaf.box;
+                    entry.key =
+                            RTreeIndexKeyExtractor.hilbertKey(
+                                    box.minX(),
+                                    box.minY(),
+                                    box.maxX(),
+                                    box.maxY(),
+                                    bounds.minX(),
+                                    bounds.minY(),
+                                    bounds.maxX(),
+                                    bounds.maxY());
+                }
                 unsorted.sort(
-                        Comparator.comparing(
-                                        (UnsortedLeaf entry) -> entry.key, SortUtil::compareBinary)
+                        Comparator.comparingInt((UnsortedLeaf entry) -> entry.key)
                                 .thenComparingLong(entry -> entry.leaf.id));
                 for (UnsortedLeaf entry : unsorted) {
                     addEntry(0, entry.leaf);
@@ -298,11 +308,10 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
 
     private static final class UnsortedLeaf {
         private final Entry leaf;
-        private final byte[] key;
+        private int key;
 
-        private UnsortedLeaf(Entry leaf, byte[] key) {
+        private UnsortedLeaf(Entry leaf) {
             this.leaf = leaf;
-            this.key = key;
         }
     }
 }

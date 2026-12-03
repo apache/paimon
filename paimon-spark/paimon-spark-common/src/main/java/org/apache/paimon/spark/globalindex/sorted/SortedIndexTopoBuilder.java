@@ -22,10 +22,12 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.BinaryRowSerializer;
+import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
+import org.apache.paimon.globalindex.rtree.RTreeIndexKeyExtractor;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexWriter;
 import org.apache.paimon.globalindex.sorted.SortedIndexOptions;
@@ -61,11 +63,13 @@ import org.apache.spark.sql.Row;
 import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.api.java.UDF1;
+import org.apache.spark.sql.api.java.UDF2;
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation;
 import org.apache.spark.sql.functions;
 import org.apache.spark.sql.paimon.shims.SparkShimLoader;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
+import org.apache.spark.storage.StorageLevel;
 
 import javax.annotation.Nullable;
 
@@ -221,33 +225,50 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                                 taskIdField,
                                 buildTasks,
                                 taskSplits);
-                if (RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType)) {
-                    input = withRTreeKeys(spark, input, keyExtractor);
+                Dataset<Row> envelopes = null;
+                try {
+                    if (keyExtractor instanceof RTreeIndexKeyExtractor) {
+                        envelopes =
+                                rTreeEnvelopes(spark, input, keyExtractor)
+                                        .persist(StorageLevel.DISK_ONLY());
+                        input = withRTreeKeys(envelopes, taskIdField, indexField.name());
+                    }
+                    Dataset<Row> partitioned =
+                            sortBuildTaskInput(
+                                    input,
+                                    partitionNum,
+                                    taskIdField,
+                                    indexField.name(),
+                                    compressNulls);
+                    Map<Long, SortedBuildTask> buildTasksById = new HashMap<>();
+                    for (SortedBuildTask task : buildTasks) {
+                        buildTasksById.put(task.taskId, task);
+                    }
+                    JavaRDD<Row> sortedRows = partitioned.javaRDD();
+                    if (compressNulls) {
+                        sortedRows = sortedRows.mapPartitions(NullBitmapShuffle::expandRows);
+                    }
+                    JavaRDD<byte[]> written =
+                            sortedRows
+                                    .map(
+                                            row ->
+                                                    (InternalRow)
+                                                            (new SparkRow(normalizedReadType, row)))
+                                    .mapPartitions(
+                                            (FlatMapFunction<Iterator<InternalRow>, byte[]>)
+                                                    iter ->
+                                                            buildSortedIndexes(
+                                                                    iter,
+                                                                    serializedWriter,
+                                                                    buildTasksById,
+                                                                    partitionKeyNum,
+                                                                    scanSnapshotId));
+                    allMessages.addAll(CommitMessageSerializer.deserializeAll(written.collect()));
+                } finally {
+                    if (envelopes != null) {
+                        envelopes.unpersist();
+                    }
                 }
-                Dataset<Row> partitioned =
-                        sortBuildTaskInput(
-                                input, partitionNum, taskIdField, indexField.name(), compressNulls);
-                Map<Long, SortedBuildTask> buildTasksById = new HashMap<>();
-                for (SortedBuildTask task : buildTasks) {
-                    buildTasksById.put(task.taskId, task);
-                }
-                JavaRDD<Row> sortedRows = partitioned.javaRDD();
-                if (compressNulls) {
-                    sortedRows = sortedRows.mapPartitions(NullBitmapShuffle::expandRows);
-                }
-                JavaRDD<byte[]> written =
-                        sortedRows
-                                .map(row -> (InternalRow) (new SparkRow(normalizedReadType, row)))
-                                .mapPartitions(
-                                        (FlatMapFunction<Iterator<InternalRow>, byte[]>)
-                                                iter ->
-                                                        buildSortedIndexes(
-                                                                iter,
-                                                                serializedWriter,
-                                                                buildTasksById,
-                                                                partitionKeyNum,
-                                                                scanSnapshotId));
-                allMessages.addAll(CommitMessageSerializer.deserializeAll(written.collect()));
             }
             addDeletedIndexMessages(allMessages, scanResult.deletedIndexEntries());
             return allMessages;
@@ -340,7 +361,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
         return allMessages;
     }
 
-    private static Dataset<Row> withRTreeKeys(
+    private static Dataset<Row> rTreeEnvelopes(
             SparkSession spark, Dataset<Row> input, GlobalIndexKeyExtractor extractor) {
         RowType keyType = (RowType) extractor.keyType();
         StructField[] fields = input.schema().fields().clone();
@@ -354,29 +375,67 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                 input.javaRDD()
                         .map(
                                 row -> {
-                                    Object[] result = {row.getLong(0), null, row.getLong(2)};
+                                    Row envelope = null;
                                     if (!row.isNullAt(1)) {
                                         byte[] wkb =
                                                 SparkShimLoader.shim().toPaimonGeometry(row.get(1));
-                                        extractor.extract(
-                                                wkb,
-                                                key -> {
-                                                    InternalRow normalized = (InternalRow) key;
-                                                    result[1] =
-                                                            RowFactory.create(
-                                                                    normalized.isNullAt(0)
-                                                                            ? null
-                                                                            : normalized.getBinary(
-                                                                                    0),
-                                                                    normalized.getDouble(1),
-                                                                    normalized.getDouble(2),
-                                                                    normalized.getDouble(3),
-                                                                    normalized.getDouble(4));
-                                                });
+                                        BoundingBox box = BoundingBox.fromWkb(wkb);
+                                        envelope =
+                                                RowFactory.create(
+                                                        box.isEmpty() ? null : 0,
+                                                        box.minX(),
+                                                        box.minY(),
+                                                        box.maxX(),
+                                                        box.maxY());
                                     }
-                                    return RowFactory.create(result);
+                                    return RowFactory.create(
+                                            row.getLong(0), envelope, row.getLong(2));
                                 });
         return spark.createDataFrame(rows, new StructType(fields));
+    }
+
+    private static Dataset<Row> withRTreeKeys(
+            Dataset<Row> envelopes, String taskIdField, String indexField) {
+        String extentField = "_rtree_extent";
+        while (Arrays.asList(envelopes.columns()).contains(extentField)) {
+            extentField += "_";
+        }
+        Column box = functions.col(indexField);
+        Dataset<Row> bounds =
+                envelopes
+                        .groupBy(functions.col(taskIdField))
+                        .agg(
+                                functions
+                                        .struct(
+                                                functions.min(box.getField("min_x")),
+                                                functions.min(box.getField("min_y")),
+                                                functions.max(box.getField("max_x")),
+                                                functions.max(box.getField("max_y")))
+                                        .alias(extentField));
+        Column hilbert =
+                functions
+                        .udf(
+                                (UDF2<Row, Row, Integer>)
+                                        (envelope, extent) ->
+                                                envelope == null || envelope.isNullAt(0)
+                                                        ? null
+                                                        : RTreeIndexKeyExtractor.hilbertKey(
+                                                                envelope.getDouble(1),
+                                                                envelope.getDouble(2),
+                                                                envelope.getDouble(3),
+                                                                envelope.getDouble(4),
+                                                                extent.getDouble(0),
+                                                                extent.getDouble(1),
+                                                                extent.getDouble(2),
+                                                                extent.getDouble(3)),
+                                org.apache.spark.sql.types.DataTypes.IntegerType)
+                        .apply(box, functions.col(extentField));
+        return envelopes
+                .join(bounds, taskIdField)
+                .select(
+                        functions.col(taskIdField),
+                        box.withField("hilbert", hilbert).alias(indexField),
+                        functions.col(SpecialFields.ROW_ID.name()));
     }
 
     private static Dataset<Row> createBuildInput(
