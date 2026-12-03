@@ -19,11 +19,11 @@
 package org.apache.paimon.table;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.data.BinaryArray;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
-import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataInputDeserializer;
 import org.apache.paimon.io.DataOutputSerializer;
@@ -39,7 +39,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Objects;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -117,12 +116,16 @@ public class GeospatialTypeTableTest extends TableTestBase {
         assertThat(stats.maxValues().isNullAt(geogPosition)).isTrue();
         assertThat(stats.nullCounts().getLong(geogPosition)).isEqualTo(1L);
 
-        BoundingBox expectedBounds = BoundingBox.of(1, 2, 3, 4);
-        assertThat(stats.geometryBounds())
-                .hasSize(stats.nullCounts().size())
-                .filteredOn(Objects::nonNull)
-                .containsExactly(expectedBounds);
-        assertThat(stats.geometryBounds().get(geomPosition)).isEqualTo(expectedBounds);
+        BinaryArray bounds = stats.geometryBounds();
+        assertThat(bounds.size()).isEqualTo(stats.nullCounts().size());
+        for (int i = 0; i < bounds.size(); i++) {
+            assertThat(bounds.isNullAt(i)).isEqualTo(i != geomPosition);
+        }
+        InternalRow bbox = bounds.getRow(geomPosition, 4);
+        assertThat(bbox.getDouble(0)).isEqualTo(1.0);
+        assertThat(bbox.getDouble(1)).isEqualTo(2.0);
+        assertThat(bbox.getDouble(2)).isEqualTo(3.0);
+        assertThat(bbox.getDouble(3)).isEqualTo(4.0);
 
         DataOutputSerializer out = new DataOutputSerializer(256);
         split.serialize(out);

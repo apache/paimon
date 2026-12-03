@@ -25,15 +25,15 @@ import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.serializer.InternalArraySerializer;
 import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
+import javax.annotation.Nullable;
+
 import java.util.Objects;
 
 import static org.apache.paimon.data.BinaryRow.EMPTY_ROW;
@@ -51,8 +51,8 @@ import static org.apache.paimon.utils.SerializationUtils.serializeBinaryRow;
  *   <li>geometryBounds: optional XY envelopes in the same column order as nullCounts
  * </ul>
  *
- * <p>Scalar statistics are kept in binary form to reduce memory use. Reading min and max values
- * requires the column types.
+ * <p>Statistics are kept in binary form to reduce memory use. Reading min and max values requires
+ * the column types.
  *
  * @since 0.9.0
  */
@@ -79,31 +79,30 @@ public class SimpleStats {
     /** The three-field layout used for key, partition and legacy file statistics. */
     public static final RowType SCALAR_SCHEMA = SCHEMA.project(new int[] {0, 1, 2});
 
+    private static final BinaryArray EMPTY_ARRAY = BinaryArray.fromLongArray(new Long[0]);
+
     /** Empty stats for 0 column number. */
     public static final SimpleStats EMPTY_STATS =
-            new SimpleStats(EMPTY_ROW, EMPTY_ROW, BinaryArray.fromLongArray(new Long[0]));
+            new SimpleStats(EMPTY_ROW, EMPTY_ROW, EMPTY_ARRAY);
 
     private final BinaryRow minValues;
     private final BinaryRow maxValues;
     private final BinaryArray nullCounts;
-    private final List<BoundingBox> geometryBounds;
+    private final BinaryArray geometryBounds;
 
     public SimpleStats(BinaryRow minValues, BinaryRow maxValues, BinaryArray nullCounts) {
-        this(minValues, maxValues, nullCounts, Collections.emptyList());
+        this(minValues, maxValues, nullCounts, EMPTY_ARRAY);
     }
 
     public SimpleStats(
             BinaryRow minValues,
             BinaryRow maxValues,
             BinaryArray nullCounts,
-            List<BoundingBox> geometryBounds) {
+            BinaryArray geometryBounds) {
         this.minValues = minValues;
         this.maxValues = maxValues;
         this.nullCounts = nullCounts;
-        this.geometryBounds =
-                geometryBounds.isEmpty()
-                        ? Collections.emptyList()
-                        : Collections.unmodifiableList(new ArrayList<>(geometryBounds));
+        this.geometryBounds = geometryBounds;
     }
 
     public BinaryRow minValues() {
@@ -120,9 +119,9 @@ public class SimpleStats {
 
     /**
      * Bounds in the same column order as {@link #nullCounts()}, with nulls for missing entries.
-     * Returns an empty list if the file has no geometry bounds.
+     * Returns an empty array if the file has no geometry bounds.
      */
-    public List<BoundingBox> geometryBounds() {
+    public BinaryArray geometryBounds() {
         return geometryBounds;
     }
 
@@ -132,48 +131,50 @@ public class SimpleStats {
     }
 
     public InternalRow toRow() {
-        GenericArray bounds = null;
-        if (!geometryBounds.isEmpty()) {
-            InternalRow[] rows = new InternalRow[geometryBounds.size()];
-            for (int i = 0; i < rows.length; i++) {
-                BoundingBox bbox = geometryBounds.get(i);
-                if (bbox != null) {
-                    rows[i] = GenericRow.of(bbox.minX(), bbox.minY(), bbox.maxX(), bbox.maxY());
-                }
-            }
-            bounds = new GenericArray(rows);
-        }
         return GenericRow.of(
-                serializeBinaryRow(minValues), serializeBinaryRow(maxValues), nullCounts, bounds);
+                serializeBinaryRow(minValues),
+                serializeBinaryRow(maxValues),
+                nullCounts,
+                geometryBounds.size() == 0 ? null : geometryBounds);
     }
 
     public static SimpleStats fromRow(InternalRow row) {
         BinaryRow minValues = deserializeBinaryRow(row.getBinary(0));
         BinaryRow maxValues = deserializeBinaryRow(row.getBinary(1));
         InternalArray nullCounts = row.getArray(2);
-        List<BoundingBox> bounds = Collections.emptyList();
-        if (row.getFieldCount() > 3 && !row.isNullAt(3)) {
-            InternalArray entries = row.getArray(3);
-            bounds = new ArrayList<>(entries.size());
-            for (int i = 0; i < entries.size(); i++) {
-                if (entries.isNullAt(i)) {
-                    bounds.add(null);
-                } else {
-                    InternalRow entry = entries.getRow(i, 4);
-                    bounds.add(
-                            BoundingBox.of(
-                                    entry.getDouble(0), entry.getDouble(1),
-                                    entry.getDouble(2), entry.getDouble(3)));
-                }
-            }
-        }
+        BinaryArray bounds =
+                row.getFieldCount() > 3 && !row.isNullAt(3)
+                        ? toBinaryGeometryBounds(row.getArray(3))
+                        : EMPTY_ARRAY;
         if (minValues.getFieldCount() == 0
                 && maxValues.getFieldCount() == 0
                 && nullCounts.size() == 0
-                && bounds.isEmpty()) {
+                && bounds.size() == 0) {
             return EMPTY_STATS;
         }
         return new SimpleStats(minValues, maxValues, BinaryArray.fromLongArray(nullCounts), bounds);
+    }
+
+    static BinaryArray toBinaryGeometryBounds(@Nullable BoundingBox[] bounds, int size) {
+        if (bounds == null) {
+            return EMPTY_ARRAY;
+        }
+        InternalRow[] rows = new InternalRow[size];
+        for (int i = 0; i < size; i++) {
+            BoundingBox bbox = bounds[i];
+            if (bbox != null) {
+                rows[i] = GenericRow.of(bbox.minX(), bbox.minY(), bbox.maxX(), bbox.maxY());
+            }
+        }
+        return toBinaryGeometryBounds(new GenericArray(rows));
+    }
+
+    private static BinaryArray toBinaryGeometryBounds(InternalArray bounds) {
+        if (bounds instanceof BinaryArray) {
+            return (BinaryArray) bounds;
+        }
+        ArrayType arrayType = (ArrayType) SCHEMA.getTypeAt(3);
+        return new InternalArraySerializer(arrayType.getElementType()).toBinaryArray(bounds);
     }
 
     @Override

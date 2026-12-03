@@ -606,7 +606,7 @@ public class ManifestFileTest {
         assertThat(actual.fileName()).isEqualTo(source.fileName());
         assertThat(actual.file().firstRowId()).isNull();
         assertThat(actual.file().writeCols()).isNull();
-        assertThat(actual.file().valueStats().geometryBounds()).isEmpty();
+        assertThat(actual.file().valueStats().geometryBounds().size()).isZero();
 
         ProjectedManifestEntry.Projection projection = ProjectedManifestEntry.ROW_RANGE_PROJECTION;
         ProjectedManifestEntry binaryEntry = projection.createEntry();

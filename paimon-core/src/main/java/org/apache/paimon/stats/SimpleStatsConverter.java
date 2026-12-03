@@ -27,8 +27,6 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Pair;
 
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -97,9 +95,7 @@ public class SimpleStatsConverter {
                         serializer.toBinaryRow(GenericRow.of(minValues.toArray())).copy(),
                         serializer.toBinaryRow(GenericRow.of(maxValues.toArray())).copy(),
                         BinaryArray.fromLongArray(nullCounts.toArray(new Long[0])),
-                        geometryBounds == null
-                                ? Collections.emptyList()
-                                : Arrays.asList(geometryBounds).subList(0, fields.size()));
+                        SimpleStats.toBinaryGeometryBounds(geometryBounds, fields.size()));
         return Pair.of(fields.size() == rowType.getFieldCount() ? null : fields, simpleStats);
     }
 
@@ -126,6 +122,6 @@ public class SimpleStatsConverter {
                 serializer.toBinaryRow(minValues).copy(),
                 serializer.toBinaryRow(maxValues).copy(),
                 BinaryArray.fromLongArray(nullCounts),
-                geometryBounds == null ? Collections.emptyList() : Arrays.asList(geometryBounds));
+                SimpleStats.toBinaryGeometryBounds(geometryBounds, rowFieldCount));
     }
 }
