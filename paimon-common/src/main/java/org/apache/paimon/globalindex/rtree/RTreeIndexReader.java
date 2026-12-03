@@ -140,7 +140,12 @@ final class RTreeIndexReader implements Closeable {
             if (count < 1 || count > metadata.pageSize || level != expectedLevel) {
                 throw new IOException("Invalid R-tree page header.");
             }
+            int entriesStart = page.position();
             for (int i = 0; i < count; i++) {
+                if (level > 0) {
+                    // Push children in reverse so the stack visits siblings in file order.
+                    page.position(entriesStart + (count - 1 - i) * RTreeIndexFile.ENTRY_BYTES);
+                }
                 BoundingBox box = RTreeIndexFile.getBox(page);
                 long id = page.getLong();
                 if (level == 0) {

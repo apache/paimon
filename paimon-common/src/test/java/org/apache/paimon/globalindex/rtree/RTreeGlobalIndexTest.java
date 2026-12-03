@@ -914,6 +914,38 @@ class RTreeGlobalIndexTest {
     }
 
     @Test
+    void testVisitsSiblingPagesInFileOrder() throws Exception {
+        int pageBytes = RTreeIndexFile.pageBytes(2);
+        byte[] bytes = fixture("interleaved-v1");
+        GlobalIndexIOMeta file = fixtureFile(bytes, 8);
+        List<Long> pageReads = new ArrayList<>();
+        GlobalIndexFileReader traced =
+                ignored ->
+                        new MemoryInput(bytes) {
+                            @Override
+                            public int read(byte[] target, int offset, int length) {
+                                if (length == pageBytes) {
+                                    pageReads.add(getPos() / pageBytes);
+                                }
+                                return super.read(target, offset, length);
+                            }
+                        };
+        try (GlobalIndexReader reader =
+                indexer(2, 0)
+                        .createReader(
+                                traced,
+                                Collections.singletonList(file),
+                                8,
+                                null,
+                                newDirectExecutorService())) {
+            assertRows(
+                    reader.visitBBoxIntersects(ref, 0, 0, 7, 0),
+                    Arrays.asList(0L, 1L, 2L, 3L, 4L, 5L, 6L, 7L));
+        }
+        assertThat(pageReads).containsExactly(6L, 2L, 0L, 1L, 5L, 3L, 4L);
+    }
+
+    @Test
     void testInterleavedChildPages() throws Exception {
         RTreeGlobalIndexer indexer = indexer(2, 0);
         byte[] bytes = fixture("interleaved-v1");
