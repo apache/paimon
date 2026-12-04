@@ -67,7 +67,11 @@ public class DiscardingCompactChangesProvider implements CommitChangesProvider {
                 retained.add(entry);
             }
         }
-        return new CommitChanges(retained, changes.changelogFiles, changes.indexFiles);
+        return new CommitChanges(
+                retained,
+                changes.changelogFiles,
+                changes.indexFiles,
+                changes.indexesBeforeReassignment);
     }
 
     public List<ManifestEntry> retainedOriginalFiles() {

@@ -1531,7 +1531,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                             latestSnapshot,
                             baseDataFiles,
                             SimpleFileEntry.from(deltaFiles),
-                            indexFiles,
+                            changes,
                             rowIdConflictChecker,
                             commitKind);
             while (exception.isPresent()
@@ -1551,7 +1551,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 latestSnapshot,
                                 baseDataFiles,
                                 SimpleFileEntry.from(deltaFiles),
-                                indexFiles,
+                                changes,
                                 rowIdConflictChecker,
                                 commitKind);
             }
@@ -1571,7 +1571,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 throw exception.get();
             }
         }
-        retainedIndexes.check(latestSnapshot, deltaFiles, indexFiles, commitKind);
+        retainedIndexes.check(latestSnapshot, deltaFiles, changes, commitKind);
 
         TableSchema latestSchema =
                 schemaManager.latestOrThrow("Cannot get latest schema for table " + tableName);

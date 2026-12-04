@@ -25,6 +25,7 @@ import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.table.SpecialFields;
@@ -133,6 +134,7 @@ public final class DataEvolutionChangesProvider implements CommitChangesProvider
             files.add(entry.assignFirstRowId(range.from));
         }
         List<IndexManifestEntry> indexes = new ArrayList<>(changes.indexFiles.size());
+        boolean hasCentroidAdditions = false;
         for (IndexManifestEntry entry : changes.indexFiles) {
             IndexFileMeta file = entry.indexFile();
             GlobalIndexMeta meta = file.globalIndexMeta();
@@ -148,6 +150,8 @@ public final class DataEvolutionChangesProvider implements CommitChangesProvider
             }
             Range range = assignment.mapRowRange(entry.partition(), meta.rowRange());
             byte[] descriptor = meta.indexMeta();
+            hasCentroidAdditions |=
+                    entry.kind() == FileKind.ADD && CentroidIndexMeta.isWrapped(descriptor);
             long offset = CentroidIndexMeta.rowIdOffset(descriptor);
             if (offset != 0) {
                 long origin = meta.rowRangeStart() - offset;
@@ -181,6 +185,8 @@ public final class DataEvolutionChangesProvider implements CommitChangesProvider
                                     file.externalPath(),
                                     mapped)));
         }
-        return new CommitChanges(files, changes.changelogFiles, indexes);
+        return hasCentroidAdditions
+                ? changes.reassign(assignment.snapshotId(), files, indexes)
+                : new CommitChanges(files, changes.changelogFiles, indexes);
     }
 }

@@ -27,6 +27,8 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.globalindex.CentroidVectorGlobalIndexer.TrainingBatch;
+import org.apache.paimon.globalindex.DataEvolutionGlobalIndexCoverage;
+import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.GlobalIndexFileReadWrite;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
@@ -46,6 +48,10 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.ExpireSnapshotsImpl;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.TableTestBase;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.CommitMessageSerializer;
 import org.apache.paimon.table.sink.TableCommitImpl;
@@ -57,6 +63,7 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.Range;
 
+import org.apache.commons.io.FileUtils;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -66,6 +73,7 @@ import javax.annotation.Nullable;
 
 import java.io.Closeable;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -220,18 +228,19 @@ class SharedCentroidTableTest extends TableTestBase {
         assertThat(query("fast").executeLocal().results()).containsExactly(0L, 1L, 2L, 3L);
     }
 
-    @Test
-    void deferredScalarReadFallsBackForAppendedCentroidBatches() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full"})
+    void deferredScalarReadFallsBackForAppendedCentroidBatches(String mode) throws Exception {
         write(table, row(0), row(1));
         commit(firstBatch(0, 1, false), Collections.emptyList());
         write(table, row(2), row(3));
         commit(batch(2, 3, 2, false), Collections.emptyList());
 
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.GLOBAL_INDEX_QUERY_IN_READER_ENABLED.key(), "true");
+        options.put(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), mode);
         ReadBuilder read =
-                table.copy(
-                                Collections.singletonMap(
-                                        CoreOptions.GLOBAL_INDEX_QUERY_IN_READER_ENABLED.key(),
-                                        "true"))
+                table.copy(options)
                         .newReadBuilder()
                         .withFilter(new PredicateBuilder(table.rowType()).isNotNull(1));
         List<Integer> ids = new ArrayList<>();
@@ -240,6 +249,17 @@ class SharedCentroidTableTest extends TableTestBase {
             reader.forEachRemaining(row -> ids.add(row.getInt(0)));
         }
         assertThat(ids).containsExactlyInAnyOrder(0, 1, 2, 3);
+
+        List<IndexFileMeta> files = activeIndexes();
+        assertThat(DataEvolutionGlobalIndexScanner.create(table, files)).isEmpty();
+        DataEvolutionGlobalIndexCoverage coverage =
+                new DataEvolutionGlobalIndexCoverage(
+                        table,
+                        table.snapshotManager().latestSnapshot(),
+                        null,
+                        files,
+                        CoreOptions.GlobalIndexSearchMode.FULL);
+        assertThat(coverage.unindexedRanges(1)).containsExactly(new Range(0, 3));
     }
 
     @ParameterizedTest
@@ -271,6 +291,58 @@ class SharedCentroidTableTest extends TableTestBase {
                 Arrays.asList(oldShard, shardInBatch(2, 3, 3, original.get(0))),
                 Collections.emptyList());
         assertThat(query("fast").executeLocal().results()).containsExactly(0L, 1L, 2L, 3L);
+    }
+
+    @Test
+    void checksBaseShardSourceWhenCommittingWithNewerRouterAndBitmap() throws Exception {
+        write(table, row(0), row(1));
+        IndexFileMeta oldShard = batch(0, 1, 0, true).get(0);
+
+        update(
+                0,
+                Collections.singletonList("v"),
+                GenericRow.of(new GenericArray(new float[] {2, 0})),
+                GenericRow.of(new GenericArray(new float[] {3, 0})));
+        long before = table.snapshotManager().latestSnapshotId();
+        List<IndexFileMeta> rebuilt = firstBatch(0, 1, true);
+        rebuilt.set(1, oldShard);
+        assertThatThrownBy(() -> commit(rebuilt, Collections.emptyList()))
+                .hasStackTraceContaining("Centroid index source rows changed");
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(before);
+
+        rebuilt.set(
+                1,
+                indexFiles(0, 1, true, Collections.singletonList(writeShard(2, 3, 2, 0)), null)
+                        .get(0));
+        commit(rebuilt, Collections.emptyList());
+        assertThat(
+                        query("fast")
+                                .withVector(new float[] {2, 0})
+                                .withLimit(1)
+                                .executeLocal()
+                                .results())
+                .containsExactly(0L);
+
+        List<IndexFileMeta> replacement = firstBatch(0, 1, true);
+        replacement.set(1, oldShard);
+        long afterRebuild = table.snapshotManager().latestSnapshotId();
+        CommitMessage message =
+                new CommitMessageImpl(
+                        BinaryRow.EMPTY_ROW,
+                        0,
+                        null,
+                        DataIncrement.emptyIncrement(),
+                        new CompactIncrement(
+                                Collections.emptyList(),
+                                Collections.emptyList(),
+                                Collections.emptyList(),
+                                replacement,
+                                activeIndexes()));
+        try (TableCommitImpl commit = table.newCommit(UUID.randomUUID().toString())) {
+            assertThatThrownBy(() -> commit.commit(Collections.singletonList(message)))
+                    .hasStackTraceContaining("Centroid index source rows changed");
+        }
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(afterRebuild);
     }
 
     @Test
@@ -328,18 +400,7 @@ class SharedCentroidTableTest extends TableTestBase {
     @ValueSource(booleans = {false, true})
     void searchesAndDropsReassignedBatchesInAnInterleavedPartition(boolean builtBeforeReassignment)
             throws Exception {
-        catalog.createTable(
-                identifier("partitioned"),
-                Schema.newBuilder()
-                        .column("id", DataTypes.INT())
-                        .column("v", DataTypes.ARRAY(DataTypes.FLOAT()))
-                        .column("pt", DataTypes.INT())
-                        .partitionKeys("pt")
-                        .options(schemaDefault().options())
-                        .build(),
-                false);
-        table = getTable(identifier("partitioned"));
-        files = GlobalIndexBuilderUtils.createGlobalIndexFileReadWrite(table);
+        createPartitionedTable();
         BinaryRow partition = BinaryRow.singleColumn(1);
         write(table, GenericRow.of(0, new GenericArray(new float[] {0, 0}), 1));
         List<IndexFileMeta> first = firstBatch(0, 0, true);
@@ -372,6 +433,156 @@ class SharedCentroidTableTest extends TableTestBase {
         }
         commit(partition, Collections.emptyList(), activeIndexes());
         assertThat(activeIndexes()).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {-1, 0, 1, 2})
+    void validatesStagedAppendInEachReassignedRowSpace(int updateAfterReassignments)
+            throws Exception {
+        createPartitionedTable();
+        BinaryRow partition = BinaryRow.singleColumn(1);
+        write(table, GenericRow.of(0, new GenericArray(new float[] {0, 0}), 1));
+        commit(partition, firstBatch(0, 0, true), Collections.emptyList());
+        write(table, GenericRow.of(1, null, 2));
+        write(table, GenericRow.of(2, new GenericArray(new float[] {2, 0}), 1));
+        long scanSnapshot = table.snapshotManager().latestSnapshotId();
+        List<IndexFileMeta> staged;
+        List<IndexFileMeta> removed;
+        if (updateAfterReassignments >= 0) {
+            staged = firstBatch(0, 0, true);
+            List<IndexFileMeta> siblings = batch(2, 2, 2, true, staged.get(0));
+            if (updateAfterReassignments == 0) {
+                updateId(2);
+                // Only the Bitmap still uses the older build snapshot.
+                siblings.set(0, batch(2, 2, 2, false, staged.get(0)).get(0));
+            }
+            staged.addAll(siblings);
+            removed = activeIndexes();
+        } else {
+            staged = batch(2, 2, 2, true);
+            removed = Collections.emptyList();
+        }
+        new DataEvolutionRowIdReassigner(table).reassign("first");
+        if (updateAfterReassignments == 1) {
+            updateId(4);
+        }
+        // Interleave the target partition once more to trigger a second reassignment.
+        write(table, GenericRow.of(5, null, 2));
+        write(table, GenericRow.of(6, null, 1));
+        new DataEvolutionRowIdReassigner(table).reassign("second");
+        long finalRow =
+                activeIndexes().stream()
+                                .filter(CentroidIndexMeta::isRoutingModel)
+                                .findFirst()
+                                .get()
+                                .globalIndexMeta()
+                                .rowRangeStart()
+                        + 1;
+        assertThat(finalRow).isGreaterThan(4);
+        if (updateAfterReassignments == 2) {
+            updateId(finalRow);
+        }
+        table =
+                table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
+                                String.valueOf(scanSnapshot)));
+        if (updateAfterReassignments >= 0) {
+            long before = table.snapshotManager().latestSnapshotId();
+            assertThatThrownBy(() -> commit(partition, staged, removed))
+                    .hasStackTraceContaining("Centroid index source rows changed");
+            assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(before);
+        } else {
+            commit(partition, staged, removed);
+            assertThat(
+                            query("fast")
+                                    .withFilter(new PredicateBuilder(table.rowType()).equal(0, 2))
+                                    .executeLocal()
+                                    .results())
+                    .containsExactly(finalRow);
+        }
+    }
+
+    private void updateId(long rowId) throws Exception {
+        update(rowId, Arrays.asList("id", "pt"), GenericRow.of(99, 1));
+    }
+
+    private void update(long rowId, List<String> columns, GenericRow... rows) throws Exception {
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write =
+                        builder.newWrite().withWriteType(table.rowType().project(columns));
+                BatchTableCommit commit = builder.newCommit()) {
+            for (GenericRow row : rows) {
+                write.write(row);
+            }
+            List<CommitMessage> messages = write.prepareCommit();
+            ((CommitMessageImpl) messages.get(0))
+                    .newFilesIncrement()
+                    .newFiles()
+                    .replaceAll(file -> file.assignFirstRowId(rowId));
+            commit.commit(messages);
+        }
+    }
+
+    private void createPartitionedTable() throws Exception {
+        catalog.createTable(
+                identifier("partitioned"),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.ARRAY(DataTypes.FLOAT()))
+                        .column("pt", DataTypes.INT())
+                        .partitionKeys("pt")
+                        .options(schemaDefault().options())
+                        .build(),
+                false);
+        table = getTable(identifier("partitioned"));
+        files = GlobalIndexBuilderUtils.createGlobalIndexFileReadWrite(table);
+    }
+
+    @Test
+    void searchesMultipleFilesForOneCentroidInAnAppendedBatch() throws Exception {
+        write(table, GenericRow.of(0, null), row(1), row(2));
+        commit(firstBatch(1, 2, true), Collections.emptyList());
+        write(table, row(3));
+        write(table, row(4), GenericRow.of(5, null), row(6));
+
+        // Separate workers write batch-local labels 0 and 2 for the same centroid.
+        List<IndexFileMeta> appended =
+                new ArrayList<>(
+                        indexFiles(
+                                4,
+                                6,
+                                true,
+                                Collections.singletonList(writeShard(4, 4, 4, 3)),
+                                null));
+        // A later snapshot adds an unrelated row before the second worker builds its files.
+        write(table, GenericRow.of(7, null));
+        List<ResultEntry> later = new ArrayList<>();
+        later.add(writeShard(6, 6, 4, 3));
+        try (BitmapGlobalIndexWriter bitmap =
+                new BitmapGlobalIndexer(table.rowType().getField("id"), new Options())
+                        .createWriter(files)) {
+            bitmap.write(4, 0);
+            bitmap.write(6, 2);
+            later.add(CentroidIndexMeta.scalarIndex(bitmap.finish().get(0), 0));
+        }
+        appended.addAll(indexFiles(4, 6, true, later, null));
+        commit(appended, Collections.emptyList());
+        assertThat(query("fast").executeLocal().results()).containsExactly(1L, 2L, 4L, 6L);
+        assertThat(query("detail").executeLocal().results()).containsExactly(1L, 2L, 3L, 4L, 6L);
+        assertThat(
+                        query("fast")
+                                .withFilter(new PredicateBuilder(table.rowType()).equal(0, 6))
+                                .executeLocal()
+                                .results())
+                .containsExactly(6L);
+
+        String export = System.getenv("PAIMON_JAVA_CENTROID_FIXTURE");
+        if (export != null) {
+            FileUtils.copyDirectory(
+                    Paths.get(table.location().toUri().getPath()).toFile(),
+                    Paths.get(export, "default.db", DEFAULT_TABLE_NAME).toFile());
+        }
     }
 
     private static GenericRow row(int id) {

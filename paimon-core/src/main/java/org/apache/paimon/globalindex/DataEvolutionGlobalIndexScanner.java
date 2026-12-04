@@ -125,7 +125,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
     static Map<Integer, List<IndexMetaFileGroup>> groupIndexFiles(
             Collection<IndexFileMeta> indexFiles) {
         Map<List<Integer>, IndexMetaFileGroup> primaryGroups = new LinkedHashMap<>();
-        for (IndexFileMeta indexFile : CentroidIndexMeta.withoutAppendedBatches(indexFiles)) {
+        for (IndexFileMeta indexFile : indexFiles) {
             GlobalIndexMeta meta = checkNotNull(indexFile.globalIndexMeta());
             int indexFieldId = meta.indexFieldId();
             List<Integer> fieldIds = meta.getIndexedFieldIds();
@@ -253,7 +253,9 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             GlobalIndexSearchMode searchMode,
             DataEvolutionIndexSchema schema) {
         List<IndexFileMeta> globalIndexFiles =
-                indexFiles.stream().filter(schema::isCompatible).collect(Collectors.toList());
+                indexFiles.stream()
+                        .filter(schema::isCompatibleScalarIndex)
+                        .collect(Collectors.toList());
         if (globalIndexFiles.isEmpty()) {
             return Optional.empty();
         }
@@ -399,7 +401,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                     GlobalIndexMeta globalIndex = entry.indexFile().globalIndexMeta();
                     return globalIndex != null
                             && filterFieldIds.contains(globalIndex.indexFieldId())
-                            && schema.isCompatible(entry.indexFile());
+                            && schema.isCompatibleScalarIndex(entry.indexFile());
                 };
         return indexFileFilter;
     }

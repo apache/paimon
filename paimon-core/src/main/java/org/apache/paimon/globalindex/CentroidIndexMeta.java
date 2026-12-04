@@ -33,11 +33,9 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
@@ -295,32 +293,6 @@ public final class CentroidIndexMeta {
                         !isEmptyRouter(group.get(0).indexFile()) || group.size() == 1,
                         "Empty centroid router has dependent files.");
                 result.add(group);
-            }
-        }
-        return result;
-    }
-
-    /** The generic scalar reader cannot open appended batches without their router. */
-    public static List<IndexFileMeta> withoutAppendedBatches(Collection<IndexFileMeta> files) {
-        Set<List<Object>> appended = new HashSet<>();
-        for (IndexFileMeta file : files) {
-            GlobalIndexMeta meta = file.globalIndexMeta();
-            if (meta != null && rowIdOffset(meta.indexMeta()) != 0) {
-                appended.add(Arrays.asList(file.indexType(), meta.indexFieldId(), meta.rowRange()));
-            }
-        }
-        if (appended.isEmpty()) {
-            return new ArrayList<>(files);
-        }
-        List<IndexFileMeta> result = new ArrayList<>(files.size());
-        for (IndexFileMeta file : files) {
-            GlobalIndexMeta meta = file.globalIndexMeta();
-            if (meta == null
-                    || !isWrapped(meta.indexMeta())
-                    || !appended.contains(
-                            Arrays.asList(
-                                    file.indexType(), meta.indexFieldId(), meta.rowRange()))) {
-                result.add(file);
             }
         }
         return result;

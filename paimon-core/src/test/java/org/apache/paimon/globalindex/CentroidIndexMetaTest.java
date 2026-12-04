@@ -143,14 +143,6 @@ class CentroidIndexMetaTest {
         assertThat(groups.get(0).get(0)).isEqualTo(router);
         assertThat(groups.get(0)).containsExactlyInAnyOrderElementsOf(files);
         assertThat(later.indexFile().globalIndexMeta().rowRangeStart()).isEqualTo(30);
-        assertThat(
-                        CentroidIndexMeta.withoutAppendedBatches(
-                                Arrays.asList(
-                                        router.indexFile(),
-                                        first.indexFile(),
-                                        later.indexFile(),
-                                        bitmap.indexFile())))
-                .containsExactly(router.indexFile(), first.indexFile());
         assertThatThrownBy(() -> CentroidIndexMeta.groups(Arrays.asList(first, later)))
                 .hasMessageContaining("Missing centroid routing model");
         IndexManifestEntry mixed =

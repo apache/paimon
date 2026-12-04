@@ -1995,6 +1995,31 @@ class ConflictDetectionTest {
         verify(indexes, times(1)).readManifest("source");
         verify(indexes, times(2)).readManifest("current");
 
+        // The next attempt crosses a reassignment after the original source manifest expires.
+        Snapshot reassigned = mock(Snapshot.class);
+        when(reassigned.id()).thenReturn(3L);
+        when(reassigned.indexManifest()).thenReturn("reassigned");
+        when(indexes.readManifest("reassigned"))
+                .thenReturn(
+                        Collections.singletonList(
+                                centroidRouter("model", 120, 129, 1, descriptor)));
+        when(snapshots.snapshotExists(1L)).thenReturn(false);
+        IndexManifestEntry mapped =
+                centroidRouter(
+                        "append", 130, 139, 1, append.indexFile().globalIndexMeta().indexMeta());
+        CommitChanges staged =
+                new CommitChanges(
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        Collections.singletonList(append));
+        attempt.check(
+                reassigned,
+                updates,
+                staged.reassign(3, Collections.emptyList(), Collections.singletonList(mapped)),
+                Snapshot.CommitKind.APPEND);
+        verify(indexes, times(1)).readManifest("source");
+        when(snapshots.snapshotExists(1L)).thenReturn(true);
+
         // Compare each appended shard with the model that will survive the whole commit.
         when(indexes.readManifest("current")).thenReturn(Collections.singletonList(original));
         for (List<IndexManifestEntry> changes :
