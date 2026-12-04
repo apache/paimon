@@ -20,6 +20,8 @@ package org.apache.paimon.mergetree.compact.aggregate;
 
 import org.apache.paimon.types.DataType;
 
+import javax.annotation.Nullable;
+
 import java.io.Serializable;
 
 /** abstract class of aggregating a field of a row. */
@@ -44,8 +46,41 @@ public abstract class FieldAggregator implements Serializable {
     /** reset the aggregator to a clean start state. */
     public void reset() {}
 
+    /**
+     * Returns the accumulator before any input is aggregated, or null if the aggregator does not
+     * define one. It is used when a non-nullable field must be initialized from a retraction.
+     */
+    @Nullable
+    public Object emptyAccumulator() {
+        return null;
+    }
+
+    /**
+     * Converts an accumulator that only received retractions into the value of the emitted retract
+     * record. A later merge retracts this value again, so the result must undo the accumulated
+     * retractions.
+     */
+    @Nullable
+    public Object retractionResult(@Nullable Object accumulator) {
+        return accumulator;
+    }
+
     public Object retract(Object accumulator, Object retractField) {
-        throw new UnsupportedOperationException(
+        throw retractNotSupported();
+    }
+
+    /**
+     * Checks that this aggregator supports retracting the given input from the given accumulator,
+     * and throws as {@link #retract} does if it does not. The default implementation calls {@link
+     * #retract}. Aggregators that support every retraction override it to skip the computation, so
+     * that a check never fails on, for example, an overflow.
+     */
+    public void validateRetract(@Nullable Object accumulator, @Nullable Object retractField) {
+        retract(accumulator, retractField);
+    }
+
+    private UnsupportedOperationException retractNotSupported() {
+        return new UnsupportedOperationException(
                 String.format(
                         "Aggregate function '%s' does not support retraction,"
                                 + " If you allow this function to ignore retraction messages,"

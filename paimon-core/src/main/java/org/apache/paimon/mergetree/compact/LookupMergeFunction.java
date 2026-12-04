@@ -136,6 +136,16 @@ public class LookupMergeFunction implements MergeFunction<KeyValue> {
     }
 
     @Override
+    public void validateRetract(KeyValue kv) {
+        mergeFunction.validateRetract(kv);
+    }
+
+    @Override
+    public Object retractValidationKey(KeyValue kv) {
+        return mergeFunction.retractValidationKey(kv);
+    }
+
+    @Override
     public boolean requireCopy() {
         return true;
     }

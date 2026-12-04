@@ -50,7 +50,9 @@ import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /** {@link RecordWriter} for {@code bucket = -2} tables. */
 public class PostponeBucketWriter implements RecordWriter<KeyValue>, MemoryOwner {
@@ -65,7 +67,7 @@ public class PostponeBucketWriter implements RecordWriter<KeyValue>, MemoryOwner
 
     private SinkWriter<KeyValue> sinkWriter;
     private MemorySegmentPool memorySegmentPool;
-    private boolean retractValidated = false;
+    private final Set<Object> validatedRetracts = new HashSet<>();
 
     public PostponeBucketWriter(
             FileIO fileIO,
@@ -131,13 +133,13 @@ public class PostponeBucketWriter implements RecordWriter<KeyValue>, MemoryOwner
 
     private void validateRetract(KeyValue kv) {
         if (kv.valueKind().isRetract()) {
-            if (retractValidated) {
-                return;
+            // Whether a retraction is supported can depend on the record, such as the sequence
+            // groups it sets, so retractions are validated once per validation key.
+            Object key = mergeFunction.retractValidationKey(kv);
+            if (!validatedRetracts.contains(key)) {
+                mergeFunction.validateRetract(kv);
+                validatedRetracts.add(key);
             }
-            mergeFunction.reset();
-            mergeFunction.add(kv);
-            mergeFunction.getResult();
-            retractValidated = true;
         }
     }
 
