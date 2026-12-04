@@ -69,8 +69,10 @@ case class PaimonMergeInto(spark: SparkSession)
               primaryKeys)
           }
 
-          // Evolve the target schema in memory before alignment so the aligned plan sees the new
-          // columns; the commit is deferred to execution (the merge command's run).
+          // Align against the target's full output: for a CHAR column the analyzer adds a
+          // `readSidePadding` Project over the relation, and the assignment keys reference the
+          // Project's attributes, not the relation's. The V1 command then plans on the relation,
+          // so after alignment every expression is rewritten back to `relation.output` attrs.
           val (resolvedMerge, targetOutput) =
             evolveTargetIfNeeded(merge, relation, v2Table, spark, resolveNotMatchedBySourceActions)
               .map { case (m, r, t) => v2Table = t; (m, r.output) }
