@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import math
 import os
 import random
 import shutil
@@ -74,7 +75,8 @@ def test_by_simple_stats_with_nan(data_type, method, arity, finite_result):
 
 
 @pytest.mark.python_plan
-def test_append_read_with_nan_stats(tmp_path):
+@pytest.mark.parametrize('upper_bound', [3.0, float('nan')])
+def test_append_read_with_nan_stats(tmp_path, upper_bound):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', False)
     pa_schema = pa.schema([('d', pa.float64())])
@@ -87,8 +89,9 @@ def test_append_read_with_nan_stats(tmp_path):
         write.write_arrow(pa.Table.from_pydict({'d': [1.0, float('nan'), 3.0]}, schema=pa_schema))
         messages = write.prepare_commit()
         # Java's full stats collector includes NaN as the maximum.
+        # A collector that ignores NaN records the finite upper bound instead.
         messages[0].new_files[0].value_stats = SimpleStats(
-            GenericRow([1.0], table.fields), GenericRow([float('nan')], table.fields), [0])
+            GenericRow([1.0], table.fields), GenericRow([upper_bound], table.fields), [0])
         commit.commit(messages)
     finally:
         write.close()
@@ -99,6 +102,71 @@ def test_append_read_with_nan_stats(tmp_path):
     splits = read.new_scan().plan().splits()
     assert len(splits) == 1
     assert read.new_read().to_arrow(splits).column('d').to_pylist() == [3.0]
+
+    read.with_filter(read.new_predicate_builder().is_nan('d'))
+    splits = read.new_scan().plan().splits()
+    assert sum(len(split.files) for split in splits) == 1
+    values = read.new_read().to_arrow(splits).column('d').to_pylist()
+    assert len(values) == 1 and math.isnan(values[0])
+
+
+@pytest.mark.parametrize('mode,score_type', [
+    ('append', pa.float32()), ('pk', pa.float64()), ('data-evolution', pa.float64())])
+def test_not_like_and_is_nan_read(tmp_path, mode, score_type):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', False)
+    schema = pa.schema([('id', pa.int64()), ('name', pa.string()), ('score', score_type)])
+    options = {'file.format': 'parquet', 'metadata.stats-mode': 'full'}
+    if mode == 'pk':
+        options['bucket'] = '1'
+    elif mode == 'data-evolution':
+        options.update({'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'bucket': '-1'})
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(
+        schema, primary_keys=['id'] if mode == 'pk' else [], options=options), False)
+    table = catalog.get_table('default.t')
+    current = pa.Table.from_pydict({
+        'id': [1, 2, 3, 4], 'name': ['pro-1', 'misc', None, 'pro-\n'],
+        'score': [float('nan'), None, 0.0, float('inf')]}, schema=schema)
+    batches = [current]
+    if mode != 'append':
+        # Both predicates change for id 1 when its latest values replace this row.
+        previous = pa.Table.from_pydict({'id': [1], 'name': ['old'], 'score': [1.0]}, schema=schema)
+        batches = [pa.concat_tables([previous, current.slice(1)])]
+        if mode == 'pk':
+            batches.append(current.slice(0, 1))
+    for batch in batches:
+        builder = table.new_batch_write_builder()
+        writer, commit = builder.new_write(), builder.new_commit()
+        try:
+            writer.write_arrow(batch)
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+    if mode == 'data-evolution':
+        builder = table.new_batch_write_builder()
+        commit = builder.new_commit()
+        try:
+            update = builder.new_update().with_update_type(['name', 'score'])
+            row = current.slice(0, 1).select(['name', 'score']).append_column('_ROW_ID', pa.array([0]))
+            commit.commit(update.update_by_arrow_with_row_id(row))
+        finally:
+            commit.close()
+
+    pb = table.new_read_builder().new_predicate_builder()
+    not_like, is_nan = pb.not_like('name', 'pro-%'), pb.is_nan('score')
+    all_splits = table.new_read_builder().new_scan().plan().splits()
+    for predicate, ids in [
+            (not_like, [2]), ("name NOT LIKE 'pro-%'", [2]), (is_nan, [1]),
+            (pb.is_null('score'), [2]), (pb.is_nan('name'), []),
+            (pb.or_predicates([not_like, is_nan]), [1, 2]),
+            (pb.and_predicates([not_like, is_nan]), [])]:
+        builder = table.new_read_builder().with_filter(predicate).with_projection(['id'])
+        splits = builder.new_scan().plan().splits()
+        if mode == 'append' and ids:
+            assert sum(len(split.files) for split in splits) == 1
+        assert sorted(builder.new_read().to_arrow(splits).column('id').to_pylist()) == ids
+        assert sorted(row.get_field(0) for row in builder.new_read().to_iterator(all_splits)) == ids
 
 
 @pytest.mark.parametrize('data_type', [pa.int8(), pa.int16(), pa.int32(), pa.int64()])
@@ -605,6 +673,27 @@ class PredicateTest(unittest.TestCase):
             builder = PredicateBuilder([DataField(0, 'v', AtomicType(type_name, nullable=False))])
             with self.subTest(type_name=type_name, pattern=pattern):
                 self.assertEqual(builder.like('v', pattern), Predicate(method, 0, 'v', [literal]))
+
+    def test_not_like_patterns(self):
+        table = self.catalog.get_table('default.test_append')
+        pb = table.new_read_builder().new_predicate_builder()
+        for value, pattern, expected in [
+                ('', '', False), ('a', '', True), ('\n', '_', False),
+                ('x%_', r'x\%\_', False), ('xab', r'x\%\_', True),
+                (None, '%', False), ('misc', None, False), (42, 'pro-%', False)]:
+            with self.subTest(value=value, pattern=pattern):
+                predicate = pb.not_like('f1', pattern)
+                self.assertEqual(predicate.test(GenericRow([1, value], table.fields)), expected)
+        with self.assertRaisesRegex(ValueError, 'Invalid escape sequence'):
+            pb.not_like('f1', r'x\q').test(GenericRow([1, 'xq'], table.fields))
+
+    def test_is_nan_values(self):
+        fields = [DataField(0, 'score', AtomicType('DOUBLE'))]
+        predicate = Predicate('isNaN', 0, 'score')
+        for value in (None, 0.0, float('-inf'), float('inf'), 'NaN'):
+            with self.subTest(value=value):
+                self.assertFalse(predicate.test(GenericRow([value], fields)))
+        self.assertTrue(predicate.test(GenericRow([float('nan')], fields)))
 
     def test_like_pk(self):
         table = self.catalog.get_table('default.test_pk')
