@@ -217,13 +217,13 @@ public class SortedIndexTopoBuilder {
                     partitionRangeSplits.entrySet()) {
                 BinaryRow partition = partitionEntry.getKey();
                 byte[] partitionBytes = binaryRowSerializer.serializeToBytes(partition);
-                // For indexes using local sorting, such as Multivalue, shard large row-ID
-                // ranges to bound source rows per build task and enable parallel sorting.
+                // With one key per source row, range-sort each contiguous row-ID range,
+                // including composite BTree keys. Files rolled by the writer share that range.
                 Map<Range, List<Split>> ranges =
-                        keyExtractor.oneKeyPerRow() && sourceReadType.getFieldCount() == 1
+                        keyExtractor.oneKeyPerRow()
                                 ? partitionEntry.getValue()
-                                // Multivalue writes one index file per shard, so rowsPerFile sets
-                                // the shard size.
+                                // Multivalue sorts each shard locally and writes one file per
+                                // shard, so rowsPerFile sets the shard size.
                                 : shardSplitsByRowRange(partitionEntry.getValue(), rowsPerFile);
                 for (Map.Entry<Range, List<Split>> entry : ranges.entrySet()) {
                     Range range = entry.getKey();
@@ -382,7 +382,7 @@ public class SortedIndexTopoBuilder {
                 sortRows(
                         env,
                         rowDataStream,
-                        keyExtractor.oneKeyPerRow() && sourceReadType.getFieldCount() == 1,
+                        keyExtractor.oneKeyPerRow(),
                         taskIdPos,
                         indexFieldPos,
                         coreOptions,
