@@ -18,11 +18,19 @@
 
 package org.apache.paimon.hive.clone;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.hive.HiveCatalog;
+import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataFilePathFactory;
+import org.apache.paimon.migrate.FileMetaUtils;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.types.RowType;
 
 import org.apache.commons.collections.CollectionUtils;
@@ -40,6 +48,7 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -165,6 +174,59 @@ public class HiveCloneUtils {
         return hiveCatalog
                 .getHmsClient()
                 .getConfigValue("hive.exec.default.partition.name", "__HIVE_DEFAULT_PARTITION__");
+    }
+
+    /**
+     * Commits files copied by {@link HiveCloneFileCopier} to a table. Only the partitions which
+     * receive files are replaced, also if the table sets {@code dynamic-partition-overwrite} to
+     * false, which would replace the whole table. A file without rows is deleted instead of
+     * committed, because it has nothing to read, and a data evolution table can not give it a range
+     * of row ids.
+     */
+    public static void commitFiles(FileStoreTable table, Map<BinaryRow, List<DataFileMeta>> files)
+            throws Exception {
+        Map<BinaryRow, List<DataFileMeta>> withRows = new HashMap<>();
+        Map<BinaryRow, List<DataFileMeta>> withoutRows = new HashMap<>();
+        for (Map.Entry<BinaryRow, List<DataFileMeta>> entry : files.entrySet()) {
+            for (DataFileMeta file : entry.getValue()) {
+                (file.rowCount() > 0 ? withRows : withoutRows)
+                        .computeIfAbsent(entry.getKey(), k -> new ArrayList<>())
+                        .add(file);
+            }
+        }
+        deleteFiles(table, withoutRows);
+        if (withRows.isEmpty()) {
+            return;
+        }
+        List<CommitMessage> commitMessages = new ArrayList<>();
+        for (Map.Entry<BinaryRow, List<DataFileMeta>> entry : withRows.entrySet()) {
+            commitMessages.add(
+                    FileMetaUtils.createCommitMessage(entry.getKey(), 0, entry.getValue()));
+        }
+        try (BatchTableCommit commit =
+                table.copy(
+                                Collections.singletonMap(
+                                        CoreOptions.DYNAMIC_PARTITION_OVERWRITE.key(), "true"))
+                        .newBatchWriteBuilder()
+                        .withOverwrite()
+                        .newCommit()) {
+            commit.commit(commitMessages);
+        }
+    }
+
+    /**
+     * Deletes files copied by {@link HiveCloneFileCopier} which no commit references, after a
+     * failure. Do not call it once the commit of the files has started, because the commit may have
+     * succeeded.
+     */
+    public static void deleteFiles(FileStoreTable table, Map<BinaryRow, List<DataFileMeta>> files) {
+        for (Map.Entry<BinaryRow, List<DataFileMeta>> entry : files.entrySet()) {
+            DataFilePathFactory pathFactory =
+                    table.store().pathFactory().createDataFilePathFactory(entry.getKey(), 0);
+            for (DataFileMeta file : entry.getValue()) {
+                table.fileIO().deleteQuietly(pathFactory.toPath(file));
+            }
+        }
     }
 
     /**
