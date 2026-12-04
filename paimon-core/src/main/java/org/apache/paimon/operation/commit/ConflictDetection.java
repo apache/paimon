@@ -20,6 +20,7 @@ package org.apache.paimon.operation.commit;
 
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.Snapshot.CommitKind;
+import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.index.DeletionVectorMeta;
@@ -181,12 +182,33 @@ public abstract class ConflictDetection {
         return false;
     }
 
-    /** Checks whether the existing global indexes can be retained by this commit. */
-    public void checkRetainedGlobalIndexes(
-            Snapshot snapshot,
-            List<ManifestEntry> deltaFiles,
-            List<IndexManifestEntry> indexFiles,
-            CommitKind commitKind) {}
+    /** Creates the retained-index check shared by the attempts of one commit. */
+    public RetainedIndexCheck newRetainedIndexCheck() {
+        return (snapshot, deltaFiles, changes, commitKind) -> {};
+    }
+
+    /** Validates retained indexes against the current head on each commit attempt. */
+    @FunctionalInterface
+    public interface RetainedIndexCheck {
+        void check(
+                @Nullable Snapshot snapshot,
+                List<ManifestEntry> deltaFiles,
+                CommitChanges changes,
+                CommitKind commitKind);
+
+        @VisibleForTesting
+        default void check(
+                @Nullable Snapshot snapshot,
+                List<ManifestEntry> deltaFiles,
+                List<IndexManifestEntry> indexFiles,
+                CommitKind kind) {
+            check(
+                    snapshot,
+                    deltaFiles,
+                    new CommitChanges(deltaFiles, Collections.emptyList(), indexFiles),
+                    kind);
+        }
+    }
 
     @Nullable
     public RowIdConflictChecker createRowIdConflictChecker(
@@ -218,6 +240,7 @@ public abstract class ConflictDetection {
         return false;
     }
 
+    @VisibleForTesting
     public final Optional<RuntimeException> checkConflicts(
             Snapshot latestSnapshot,
             List<SimpleFileEntry> baseEntries,
@@ -225,6 +248,24 @@ public abstract class ConflictDetection {
             List<IndexManifestEntry> deltaIndexEntries,
             @Nullable RowIdConflictChecker rowIdConflictChecker,
             CommitKind commitKind) {
+        return checkConflicts(
+                latestSnapshot,
+                baseEntries,
+                deltaEntries,
+                new CommitChanges(
+                        Collections.emptyList(), Collections.emptyList(), deltaIndexEntries),
+                rowIdConflictChecker,
+                commitKind);
+    }
+
+    public final Optional<RuntimeException> checkConflicts(
+            Snapshot latestSnapshot,
+            List<SimpleFileEntry> baseEntries,
+            List<SimpleFileEntry> deltaEntries,
+            CommitChanges changes,
+            @Nullable RowIdConflictChecker rowIdConflictChecker,
+            CommitKind commitKind) {
+        List<IndexManifestEntry> deltaIndexEntries = changes.indexFiles;
         String baseCommitUser = latestSnapshot.commitUser();
         if (deletionVectorsEnabled && bucketMode.equals(BucketMode.BUCKET_UNAWARE)) {
             // Enrich dvName in fileEntry to checker for base ADD dv and delta DELETE dv.
@@ -286,7 +327,7 @@ public abstract class ConflictDetection {
                 latestSnapshot,
                 baseEntries,
                 deltaEntries,
-                deltaIndexEntries,
+                changes,
                 mergedEntries,
                 rowIdConflictChecker,
                 commitKind,
@@ -297,7 +338,7 @@ public abstract class ConflictDetection {
             Snapshot latestSnapshot,
             List<SimpleFileEntry> baseEntries,
             List<SimpleFileEntry> deltaEntries,
-            List<IndexManifestEntry> deltaIndexEntries,
+            CommitChanges changes,
             Collection<SimpleFileEntry> mergedEntries,
             @Nullable RowIdConflictChecker rowIdConflictChecker,
             CommitKind commitKind,

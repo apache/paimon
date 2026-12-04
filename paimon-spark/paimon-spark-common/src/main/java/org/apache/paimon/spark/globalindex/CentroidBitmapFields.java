@@ -150,6 +150,10 @@ public final class CentroidBitmapFields {
                                 });
         Map<Triple<BinaryRow, Integer, Range>, List<IndexManifestEntry>> groups = new HashMap<>();
         for (IndexManifestEntry entry : entries) {
+            checkArgument(
+                    CentroidIndexMeta.rowIdOffset(entry.indexFile().globalIndexMeta().indexMeta())
+                            == 0,
+                    "Rebuild the centroid index to change Bitmap fields across shared routing batches.");
             groups.computeIfAbsent(
                             Triple.of(
                                     entry.partition(),

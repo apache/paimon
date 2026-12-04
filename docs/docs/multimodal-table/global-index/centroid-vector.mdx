@@ -31,7 +31,7 @@ row-ID range. Spark and PyPaimon support this layout for `ivf-flat`, `ivf-pq`,
 
 Use Spark to build centroid indexes on [Data Evolution append tables](../data-evolution)
 without a primary key. Enable row tracking and Data Evolution and set `bucket=-1`.
-Each source row-ID range in a partition gets a router and one shard per populated centroid.
+By default, each source row-ID range in a partition gets a router and one shard per populated centroid.
 
 The examples use a 768-dimensional `embedding` column and two optional scalar
 filter columns.
@@ -163,18 +163,37 @@ The value ranges from `0` to `2,147,483,647`. The role also determines the paylo
 | Role | Payload |
 | --- | --- |
 | `R` (router) | Build-time distance metric in UTF-8 |
-| `S` (vector shard) | The actual local IVF list count as a 32-bit big-endian integer for populated L2 IVF-FLAT and IVF-PQ shards. Other shards end at the header. |
+| `S` (vector shard) | The actual local IVF list count as a 32-bit big-endian integer for populated L2 IVF-FLAT and IVF-PQ shards. Other shards have no native metadata. An optional 8-byte big-endian `rowIdOffset` follows the native metadata. |
 | `B` (Bitmap) | Standard Bitmap key-bound and null metadata. |
 
-The router and its shards share the manifest row-ID range `[_ROW_RANGE_START, _ROW_RANGE_END]`.
-Each shard stores row IDs relative to `_ROW_RANGE_START`. During a query, Paimon translates
-row-ID filters to this local range and adds the range start back to matching IDs.
+Each shard stores row IDs relative to its own manifest `_ROW_RANGE_START`.
+The optional `rowIdOffset` defaults to zero and is omitted at zero. The shard payload therefore
+has exactly 0 or 4 bytes without an offset, or 8 or 12 bytes with an offset. This field is part
+of the Paimon descriptor; native router and IVF-PQ file bytes are unchanged.
+
+Java builders can reuse a router across batches by setting
+`rowIdOffset = batch_start - router_range_start` with
+`CentroidIndexMeta.shard(file, centroid, rowIdOffset)`. All shards in a batch use the same
+offset. Within a partition, vector column, and index type, the reader locates the router at
+`_ROW_RANGE_START - rowIdOffset`. It searches all files of each selected centroid, adds each
+file's offset before merging Top-K candidates, and finally restores the router's range start.
+Row-ID filters are translated in the opposite direction.
+
+Each batch retains its actual manifest range, and distinct batches must not overlap.
+Coverage is the union of those ranges, so unindexed gaps remain eligible for detail-mode
+search. Bitmap files retain their batch ranges and encoding. An append commits its new files
+atomically with source snapshot/schema metadata; it fails if the source data or the reused
+router changed since that snapshot. Replacing a router requires replacing its dependent
+batches together. For an atomic rebuild, use
+`DataEvolutionIndexSourceMeta.serializeWithRouter(newRouter)` when staging each dependent
+batch. The committer verifies the model used by every shard and Bitmap in that batch and removes the
+declaration before writing the manifest. Spark and PyPaimon build entry points use zero offsets.
 
 ### Router and Vector Shard Files
 
 An all-null vector range has one router entry with outer `nlist=0` and a zero-byte
 router file. In other ranges, the router defines centroid IDs from `0` through
-`nlist - 1`. Each populated centroid has one vector shard file and a manifest
+`nlist - 1`. Each populated centroid has one or more vector shard files and a manifest
 entry with a positive row count. A centroid ID absent from the manifest represents
 an empty shard. Empty centroids still count toward the requested probe width.
 
@@ -237,18 +256,23 @@ depend on a removed field use the existing scalar-filter path. To set
 the full list of scalar columns, including the first Bitmap on a vector-only index, run the
 centroid build with `extra_fields`. For the selected partitions, the build replaces the indexes
 of the same type on the vector column. Pass the vector column as `index_column` to
-`sys.drop_global_index` to remove the group.
+`sys.drop_global_index` to remove the group. For a router shared by multiple batches, rebuild
+the index to change its Bitmap fields; the field-maintenance procedures require range-local routers.
 
 ## Rebuild and Compatibility
 
 If a concurrent write or compaction replaces data in the vector column or any
 configured Bitmap column within a source range, the index commit fails and the
 build must be retried. Updates to unindexed columns and appends outside the source
-ranges can proceed. When a row-ID reassignment moves a whole range by a constant
-offset, the router and shards can be reused with the updated manifest range.
+ranges can proceed. Row-ID reassignment updates each batch range and recalculates its
+offset from the new router start. Safely mapped batches reuse their physical files.
+If the router range cannot be mapped, reassignment retires its dependent index files
+in the same snapshot. A range sort retires the index for each batch it rewrites. If it
+rewrites the router's batch, it also retires every batch that shares that router.
 
 Spark builds and Java searches require the vector plugin and a matching native
-library with centroid model APIs. PyPaimon delegates builds and searches to
+library with centroid model APIs. Reading appended batches in PyPaimon requires a Rust
+runtime that supports shared routers. PyPaimon delegates centroid builds and searches to
 `pypaimon-rust`. See the [PyPaimon guide](../../pypaimon/multimodal-search#centroid-shards-and-bitmap-filters).
 Tables that used an earlier centroid development format need a drop and rebuild.
 Measure model-loading cost and total index size alongside recall, latency, and file reads.

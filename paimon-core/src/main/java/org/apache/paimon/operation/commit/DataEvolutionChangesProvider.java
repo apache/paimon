@@ -21,9 +21,11 @@ package org.apache.paimon.operation.commit;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.append.dataevolution.SerializationAssignment;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.table.SpecialFields;
@@ -132,6 +134,7 @@ public final class DataEvolutionChangesProvider implements CommitChangesProvider
             files.add(entry.assignFirstRowId(range.from));
         }
         List<IndexManifestEntry> indexes = new ArrayList<>(changes.indexFiles.size());
+        boolean hasCentroidAdditions = false;
         for (IndexManifestEntry entry : changes.indexFiles) {
             IndexFileMeta file = entry.indexFile();
             GlobalIndexMeta meta = file.globalIndexMeta();
@@ -146,13 +149,27 @@ public final class DataEvolutionChangesProvider implements CommitChangesProvider
                 continue;
             }
             Range range = assignment.mapRowRange(entry.partition(), meta.rowRange());
+            byte[] descriptor = meta.indexMeta();
+            hasCentroidAdditions |=
+                    entry.kind() == FileKind.ADD && CentroidIndexMeta.isWrapped(descriptor);
+            long offset = CentroidIndexMeta.rowIdOffset(descriptor);
+            if (offset != 0) {
+                long origin = meta.rowRangeStart() - offset;
+                Range routerStart =
+                        assignment.mapRowRange(entry.partition(), new Range(origin, origin));
+                checkState(
+                        range.from > routerStart.from,
+                        "Cannot rebase centroid batch before its router.");
+                descriptor =
+                        CentroidIndexMeta.rebaseShard(descriptor, range.from - routerStart.from);
+            }
             GlobalIndexMeta mapped =
                     new GlobalIndexMeta(
                             range.from,
                             range.to,
                             meta.indexFieldId(),
                             meta.extraFieldIds(),
-                            meta.indexMeta(),
+                            descriptor,
                             meta.sourceMeta());
             indexes.add(
                     new IndexManifestEntry(
@@ -168,6 +185,8 @@ public final class DataEvolutionChangesProvider implements CommitChangesProvider
                                     file.externalPath(),
                                     mapped)));
         }
-        return new CommitChanges(files, changes.changelogFiles, indexes);
+        return hasCentroidAdditions
+                ? changes.reassign(assignment.snapshotId(), files, indexes)
+                : new CommitChanges(files, changes.changelogFiles, indexes);
     }
 }

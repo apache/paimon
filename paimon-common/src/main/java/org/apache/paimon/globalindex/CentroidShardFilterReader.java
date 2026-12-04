@@ -21,8 +21,8 @@ package org.apache.paimon.globalindex;
 import org.apache.paimon.utils.IOFunction;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
-/** Reader that can apply an exact, range-relative row-ID filter before opening each shard. */
+/** Reader that can apply exact, batch-local Bitmap matches before opening each shard. */
 public interface CentroidShardFilterReader extends GlobalIndexReader {
 
-    void withShardFilter(IOFunction<Integer, RoaringNavigableMap64> filter);
+    void withShardFilter(IOFunction<CentroidIndexFile, RoaringNavigableMap64> filter);
 }

@@ -32,7 +32,9 @@ import org.apache.paimon.data.VideoFrameDescriptor;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
+import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.globalindex.btree.BTreeIndexOptions;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
@@ -1952,6 +1954,55 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
                         new Range(10, 10));
         assertThat(readTableRows(table))
                 .containsExactly("0|a|v0", "100|a|v100", "1|b|v1", "2|a|v2", "3|b|v3", "4|a|v4");
+    }
+
+    @Test
+    public void testUnmappableCentroidRouterRetiresDependentBatch() throws Exception {
+        FileStoreTable table = createTableWithInterleavedPartitions();
+        Snapshot before = table.snapshotManager().latestSnapshot();
+        IndexManifestFile manifest = table.store().indexManifestFileFactory().create();
+        BinaryRow partition = BinaryRow.singleColumn("a");
+        Range sparse = new Range(0, 2);
+        Range appended = new Range(4, 4);
+        ResultEntry router = CentroidIndexMeta.router(new ResultEntry("router", 0, null), 1);
+        ResultEntry first = CentroidIndexMeta.shard(new ResultEntry("first", 2, null), 0);
+        ResultEntry second = CentroidIndexMeta.shard(new ResultEntry("second", 1, null), 0, 4L);
+        ResultEntry bitmap = CentroidIndexMeta.scalarIndex(new ResultEntry("bitmap", 1, null), 2);
+        String original =
+                manifest.writeWithoutRolling(
+                        Arrays.asList(
+                                centroidEntry(partition, sparse, router),
+                                centroidEntry(partition, sparse, first),
+                                centroidEntry(
+                                        partition,
+                                        sparse,
+                                        CentroidIndexMeta.scalarIndex(
+                                                new ResultEntry("first-bitmap", 2, null), 2)),
+                                centroidEntry(partition, appended, second),
+                                centroidEntry(partition, appended, bitmap)));
+        replaceLatestSnapshotIndexManifest(table, before, original);
+
+        new DataEvolutionRowIdReassigner(table).reassign("retire-invalid-router");
+
+        assertThat(globalIndexRanges(table)).isEmpty();
+        assertThat(CentroidIndexMeta.groups(manifest.read(original)))
+                .singleElement()
+                .satisfies(group -> assertThat(group).hasSize(5));
+    }
+
+    private static IndexManifestEntry centroidEntry(
+            BinaryRow partition, Range range, ResultEntry file) {
+        return new IndexManifestEntry(
+                FileKind.ADD,
+                partition,
+                0,
+                new IndexFileMeta(
+                        "ivf-flat",
+                        file.filePath(),
+                        64,
+                        file.rowCount(),
+                        new GlobalIndexMeta(range.from, range.to, 1, new int[] {2}, file.meta()),
+                        null));
     }
 
     @Test

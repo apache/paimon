@@ -46,6 +46,12 @@ public final class DataEvolutionIndexSchema {
         this.readType = table.rowType();
     }
 
+    /** Centroid files serve vector search, which applies its colocated Bitmaps with the router. */
+    boolean isCompatibleScalarIndex(IndexFileMeta file) {
+        GlobalIndexMeta meta = file.globalIndexMeta();
+        return meta != null && !CentroidIndexMeta.isWrapped(meta.indexMeta()) && isCompatible(file);
+    }
+
     public boolean isCompatible(IndexFileMeta file) {
         GlobalIndexMeta meta = file.globalIndexMeta();
         if (meta == null) {

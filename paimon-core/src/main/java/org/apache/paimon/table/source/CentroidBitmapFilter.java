@@ -43,6 +43,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.IOFunction;
+import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import javax.annotation.Nullable;
@@ -62,7 +63,7 @@ final class CentroidBitmapFilter {
     private CentroidBitmapFilter() {}
 
     @Nullable
-    static IOFunction<Integer, RoaringNavigableMap64> create(
+    static IOFunction<CentroidIndexFile, RoaringNavigableMap64> create(
             FileStoreTable table,
             @Nullable Predicate filter,
             List<IndexFileMeta> files,
@@ -70,6 +71,42 @@ final class CentroidBitmapFilter {
         if (filter == null || files.isEmpty()) {
             return null;
         }
+        IndexFileMeta router =
+                files.stream().filter(CentroidIndexMeta::isRoutingModel).findFirst().orElse(null);
+        if (router == null) {
+            return null;
+        }
+        Map<Range, List<IndexFileMeta>> batches = new HashMap<>();
+        for (IndexFileMeta file : files) {
+            batches.computeIfAbsent(file.globalIndexMeta().rowRange(), ignored -> new ArrayList<>())
+                    .add(file);
+        }
+        Map<Long, IOFunction<Integer, RoaringNavigableMap64>> filters = new HashMap<>();
+        long origin = router.globalIndexMeta().rowRangeStart();
+        for (Map.Entry<Range, List<IndexFileMeta>> batch : batches.entrySet()) {
+            List<IndexFileMeta> local = batch.getValue();
+            if (local.size() == 1 && CentroidIndexMeta.isEmptyRouter(local.get(0))) {
+                continue;
+            }
+            if (!local.contains(router)) {
+                local.add(router);
+            }
+            IOFunction<Integer, RoaringNavigableMap64> matching =
+                    createRange(table, filter, local, buildSchemas);
+            if (matching == null) {
+                return null;
+            }
+            filters.put(batch.getKey().from - origin, matching);
+        }
+        return shard -> filters.get(shard.rowIdOffset()).apply(shard.centroid());
+    }
+
+    @Nullable
+    private static IOFunction<Integer, RoaringNavigableMap64> createRange(
+            FileStoreTable table,
+            Predicate filter,
+            List<IndexFileMeta> files,
+            Map<Long, RowType> buildSchemas) {
         GlobalIndexMeta meta = files.get(0).globalIndexMeta();
         if (!CentroidIndexMeta.hasBitmapFields(meta)) {
             return null;
