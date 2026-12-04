@@ -341,6 +341,48 @@ class FileStoreCommit:
             allow_empty_commit=True,
         )
 
+    def _resolve_schema_for_partition_layout(self, schema_id, latest_schema, schemas):
+        """Resolve the schema that wrote a file id. Fall back to main on branches."""
+        if schema_id == latest_schema.id:
+            return latest_schema
+        if schema_id in schemas:
+            return schemas[schema_id]
+        file_schema = self.table.schema_manager.get_schema(schema_id)
+        if file_schema is None:
+            from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH
+            branch = self.table.current_branch()
+            if branch != DEFAULT_MAIN_BRANCH:
+                file_schema = self.table.schema_manager.copy_with_branch(
+                    DEFAULT_MAIN_BRANCH).get_schema(schema_id)
+        if file_schema is not None:
+            schemas[schema_id] = file_schema
+        return file_schema
+
+    def _reject_stale_partition_layout(self, latest_schema, entries) -> None:
+        """ADD files record the writer's schema. Readers rebuild partition paths from the latest schema."""
+        if latest_schema is None or not entries:
+            return
+        from pypaimon.schema.schema_manager import _partition_layout
+        latest = _partition_layout(latest_schema.options)
+        schemas = {latest_schema.id: latest_schema}
+        for entry in entries:
+            if entry.kind != 0 or entry.file.schema_id == latest_schema.id:
+                continue
+            schema_id = entry.file.schema_id
+            file_schema = self._resolve_schema_for_partition_layout(
+                schema_id, latest_schema, schemas)
+            if file_schema is None:
+                continue
+            written = _partition_layout(file_schema.options)
+            if written != latest:
+                raise RuntimeError(
+                    "Cannot commit files written with partition layout "
+                    "partition.default-name={}, partition.legacy-name={} "
+                    "after it changed to partition.default-name={}, "
+                    "partition.legacy-name={}.".format(
+                        written[0], str(written[1]).lower(),
+                        latest[0], str(latest[1]).lower()))
+
     def _try_commit(self, commit_kind, commit_identifier, commit_entries_plan,
                     detect_conflicts=False, index_deletes=None,
                     index_adds=None, changelog_entries=None,
@@ -576,6 +618,11 @@ class FileStoreCommit:
         changelog_manifest_list_name = None
         changelog_manifest_list_size = None
         changelog_record_count = None
+        # A writer opened before ALTER still names directories with the old
+        # partition layout. Reject that commit before a snapshot is published.
+        latest_schema = self.table.schema_manager.latest()
+        self._reject_stale_partition_layout(latest_schema, commit_entries)
+        self._reject_stale_partition_layout(latest_schema, changelog_entries)
         try:
             new_manifest_file_metas = self._write_manifest_files(commit_entries, new_manifest_file)
             delta_manifest_list_size = self.manifest_list_manager.write(
@@ -622,13 +669,25 @@ class FileStoreCommit:
                     previous_index_manifest, index_adds or [], index_deletes or [])
                 if index_manifest != previous_index_manifest:
                     new_index_manifest = index_manifest
+        except Exception as e:
+            try:
+                self._clean_up_tmp_manifests(
+                    base_manifest_list, delta_manifest_list,
+                    changelog_manifest_list_name, new_index_manifest)
+            except Exception as cleanup_err:
+                logger.warning(f"Failed to clean up temporary files: {cleanup_err}",
+                               exc_info=True)
+            logger.warning(f"Exception occurs when preparing snapshot: {e}", exc_info=True)
+            raise RuntimeError(f"Failed to prepare snapshot: {e}")
 
-            # Each internal CAS retry can observe a newer schema. Validate the
-            # staged IDs against the exact schema recorded by this attempt,
-            # rather than relying only on the coordinator's earlier check.
+        # Publish under the same lock that guards layout alters on empty tables.
+        with self.snapshot_commit:
             snapshot_schema = self.table.schema_manager.latest()
+            self._reject_stale_partition_layout(snapshot_schema, commit_entries)
+            self._reject_stale_partition_layout(snapshot_schema, changelog_entries)
             if update_files:
-                validate_row_id_update_fields(snapshot_schema, self.table.schema_manager, update_files)
+                validate_row_id_update_fields(
+                    snapshot_schema, self.table.schema_manager, update_files)
             snapshot_data = Snapshot(
                 version=3,
                 id=new_snapshot_id,
@@ -655,22 +714,8 @@ class FileStoreCommit:
                     dict(snapshot_properties)
                     if snapshot_properties else None),
             )
-            # Generate partition statistics for the commit
             statistics = self._generate_partition_statistics(commit_entries)
-        except Exception as e:
             try:
-                self._clean_up_tmp_manifests(
-                    base_manifest_list, delta_manifest_list,
-                    changelog_manifest_list_name, new_index_manifest)
-            except Exception as cleanup_err:
-                logger.warning(f"Failed to clean up temporary files: {cleanup_err}",
-                               exc_info=True)
-            logger.warning(f"Exception occurs when preparing snapshot: {e}", exc_info=True)
-            raise RuntimeError(f"Failed to prepare snapshot: {e}")
-
-        # Use SnapshotCommit for atomic commit
-        try:
-            with self.snapshot_commit:
                 success = self.snapshot_commit.commit(
                     latest_snapshot.uuid if latest_snapshot else None,
                     snapshot_data,
@@ -692,15 +737,15 @@ class FileStoreCommit:
                         None,
                         base_data_files=base_data_files,
                     )
-        except Exception as e:
-            # Commit exception, not sure about the situation and should not clean up the files
-            logger.warning("Retry commit for exception.", exc_info=True)
-            return CommitFailRetryResult(
-                latest_snapshot,
-                e,
-                base_data_files=base_data_files,
-                commit_result_may_be_uncertain=True,
-            )
+            except Exception as e:
+                # Commit exception, not sure about the situation and should not clean up the files
+                logger.warning("Retry commit for exception.", exc_info=True)
+                return CommitFailRetryResult(
+                    latest_snapshot,
+                    e,
+                    base_data_files=base_data_files,
+                    commit_result_may_be_uncertain=True,
+                )
 
         logger.info(
             "Successfully commit snapshot %d to table %s by user %s "

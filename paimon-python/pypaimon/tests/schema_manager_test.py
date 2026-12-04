@@ -806,6 +806,8 @@ class TestAlterTableOptions(unittest.TestCase):
             ({"data-evolution.nested-field.enabled": "true"}, "data-evolution.nested-field.enabled", "false"),
             ({"pk-clustering-override": "true", "clustering.columns": "id"}, "clustering.columns", "name"),
             ({"bucket-function.provider": "old"}, "bucket-function.provider", "new"),
+            ({}, "partition.default-name", "null_part"),
+            ({"partition.legacy-name": "true"}, "partition.legacy-name", "false"),
         ]:
             with self.subTest(key=key):
                 self.assertEqual(self._alter(options, [SetOption(key, value)], False)[key], value)
@@ -819,8 +821,8 @@ class TestAlterTableOptions(unittest.TestCase):
         self.assertEqual(self._alter({"bucket": -1}, [SetOption("bucket", "-1")]), {"bucket": -1})
         self.assertEqual(self._alter({"ignore-delete": True}, [SetOption("ignore-delete", "true")]),
                          {"ignore-delete": "true"})
-        self.assertEqual(self._alter({"partition.default-name": True}, [SetOption("partition.default-name", "true")]),
-                         {"partition.default-name": "true"})
+        self.assertEqual(self._alter({"commit.user-prefix": True}, [SetOption("commit.user-prefix", "true")]),
+                         {"commit.user-prefix": "true"})
         self.assertEqual(self._alter({"deletion-vectors.enabled": "yes"}, [SetOption("deletion-vectors.enabled", "1")]),
                          {"deletion-vectors.enabled": "1"})
         with self.assertRaisesRegex(NotImplementedError, "Cannot change deletion vectors mode"):

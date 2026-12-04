@@ -110,8 +110,23 @@ public interface SchemaManager extends Serializable {
             LazyField<Boolean> hasSnapshots,
             LazyField<Identifier> lazyIdentifier)
             throws Catalog.ColumnAlreadyExistException, Catalog.ColumnNotExistException {
+        return generateTableSchema(oldTableSchema, changes, hasSnapshots, lazyIdentifier, null);
+    }
+
+    /**
+     * @param filesMatchPartitionLayout when non-null, a partition-layout option may change after
+     *     data exists only if this returns true for the options that would be stored. Used to
+     *     restore the layout already written into every live file.
+     */
+    static TableSchema generateTableSchema(
+            TableSchema oldTableSchema,
+            List<SchemaChange> changes,
+            LazyField<Boolean> hasSnapshots,
+            LazyField<Identifier> lazyIdentifier,
+            @Nullable Predicate<Map<String, String>> filesMatchPartitionLayout)
+            throws Catalog.ColumnAlreadyExistException, Catalog.ColumnNotExistException {
         return SchemaManagerUtils.generateTableSchema(
-                oldTableSchema, changes, hasSnapshots, lazyIdentifier);
+                oldTableSchema, changes, hasSnapshots, lazyIdentifier, filesMatchPartitionLayout);
     }
 
     static void applyMove(List<DataField> newFields, SchemaChange.Move move) {
