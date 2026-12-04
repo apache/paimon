@@ -98,6 +98,10 @@ In Python, decode a scanned VARIANT value with
 
 These data/video locations describe the original LeRobot files. Paimon reads
 the imported media through the frame table's BLOB values.
+Episode append assigns new file coordinates; `meta["pypaimon/source"]` retains
+the source path, original Episode index, path templates, and original
+`meta`, `data`, and `videos` values.
+Episode append rejects incoming metadata containing the reserved `meta/pypaimon/source` key.
 
 ### Frame fields
 
@@ -299,28 +303,24 @@ removing suffixes, and names that overwrite standard `_datasets` columns are
 rejected before creating target tables. Training readers project only required
 source metadata and skip extra text columns.
 
-Append another Dataset to an existing source-local group with `append_to_lerobot`.
+Use `load_from_lerobot` for new Datasets and `append_to_lerobot` for new Episodes:
 
 ```python
 conn.load_from_lerobot("robot_merged", ["/data/source_a", "/data/source_b"])
-conn.append_to_lerobot("robot_merged", "/data/source_c", tag_name="after-append")
+conn.load_from_lerobot("robot_merged", "/data/source_c", append=True)
+conn.append_to_lerobot("robot_merged", "/data/new_episodes", dataset_id=dataset_id)
 ```
 
-The target must be a complete LeRobot table group. Table options are set during
-creation. Serialize imports to the same table group because its three component
-tables commit separately. Pass a source list to prepare multiple sources in a
-single call with Ray.
+`dataset_id` is the destination `_datasets.id`. Episode appends keep its UUID
+and name, continue local indices, and update labels and statistics. FPS, robot
+type, and feature contracts must match; only full train splits are supported.
+Repeating a successful call adds the Episodes again.
 
-If source C adds `humidity`, the append adds that column to `_frames`, keeps A
-and B, and reads their humidity values as null. New `extra_dataset_fields` columns
-are added to `_datasets` in the same way; omitted extra fields receive nulls.
-Pass `schema_evolution=False` to `append_to_lerobot` to reject new columns.
-
-If the sole writer stops between component commits, call
-`conn.recover_lerobot_append("robot_merged")` before retrying. This rolls
-unfinished Frame and Episode commits back to the Dataset metadata boundary.
-Nullable columns added before a failed append remain in the schema and are
-reused on retry. This recovery is not a repair mechanism for concurrent appends.
+Serialize writes per group: the three tables commit separately. After an error,
+check the target Dataset's `info.total_episodes` and `info.total_frames` before
+retrying: a lost response can follow a successful commit. For an unpublished
+append, run `conn.recover_lerobot_append("robot_merged")` before retrying.
+Recovery retains added columns; it does not undo published appends or repair concurrent writes.
 
 For FileIO URIs, pass credentials through `source_options`:
 

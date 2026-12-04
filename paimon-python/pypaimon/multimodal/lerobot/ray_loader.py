@@ -274,11 +274,11 @@ def _prepare_merged_source(table, source_path, source_options, info, schema,
     from functools import partial
     from pypaimon.multimodal.lerobot.aggregate import _transform_frames
 
-    mapping = dict(mapping, control_stats={})
+    mapping = dict(mapping, control_stats={}, stored_control_stats={}, control_histograms={})
     messages = _prepare_group(
         table, source_path, source_options, info, schema, batch_size,
         metadata, video_fields, episode_indices, partial(_transform_frames, mapping))
-    return messages, mapping["control_stats"]
+    return messages, mapping["control_stats"], mapping["stored_control_stats"], mapping["control_histograms"]
 
 
 def _prepare_sources_ray(table, plans, source_options, batch_size, parallelism, max_parallelism=None):
@@ -315,7 +315,7 @@ def _prepare_sources_ray(table, plans, source_options, batch_size, parallelism, 
             })
             mapping_ref = ray.put({key: plan[key] for key in (
                 "dataset_id", "frame_offset", "episode_offset",
-                "task_index", "subtask_index") if key in plan})
+                "task_index", "subtask_index", "stored_controls", "nonlinear_controls") if key in plan})
             for group in groups:
                 args = (table_ref, plan["source"].path, source_options,
                         info_ref, plan["schema"], batch_size, metadata_ref,
@@ -340,10 +340,13 @@ def _prepare_sources_ray(table, plans, source_options, batch_size, parallelism, 
             ready, _ = ray.wait(list(pending), num_returns=1)
             task = ready[0]
             key = pending.pop(task)
-            prepared, stats = ray.get(task)
+            prepared, stats, stored_stats, histograms = ray.get(task)
             messages.extend(prepared)
             ordinal = key[0]
             plans[ordinal]["control_stats"].update(stats)
+            if "stored_controls" in plans[ordinal]:
+                plans[ordinal]["stored_control_stats"].update(stored_stats)
+                plans[ordinal]["control_histograms"].update(histograms)
             ray.get(owner.acknowledge.remote(key))
         return messages
     except BaseException:
