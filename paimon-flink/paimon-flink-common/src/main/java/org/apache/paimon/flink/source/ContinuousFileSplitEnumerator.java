@@ -231,6 +231,10 @@ public class ContinuousFileSplitEnumerator
         consumerProgressCalculator
                 .notifyCheckpointComplete(checkpointId)
                 .ifPresent(scan::notifyCheckpointComplete);
+        resetHandledSnapshotCount();
+    }
+
+    protected synchronized void resetHandledSnapshotCount() {
         handledSnapshotCount = 0;
     }
 
