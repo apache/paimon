@@ -19,8 +19,8 @@
 package org.apache.paimon.vector.index;
 
 import org.apache.paimon.data.BinaryRow;
-import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
@@ -38,6 +38,7 @@ import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.RawVectorSearchSplit;
+import org.apache.paimon.table.source.VectorRangeRead;
 import org.apache.paimon.table.source.VectorScan;
 import org.apache.paimon.table.source.VectorSearchBuilder;
 import org.apache.paimon.types.DataTypes;
@@ -54,10 +55,14 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
+import static org.apache.paimon.predicate.VectorDistanceRange.atMost;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -65,7 +70,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class CentroidTableInteropTest {
 
     @TempDir java.nio.file.Path warehouse;
-    private final FileIO fileIO = LocalFileIO.create();
+    private final CountingFileIO fileIO = new CountingFileIO();
 
     @BeforeEach
     void copyWarehouse() throws IOException {
@@ -114,6 +119,11 @@ class CentroidTableInteropTest {
         assertThat(search(table, "v", null, 1)).containsExactly(0);
         assertThat(search(table, "v", predicates.equal(status, 9), 1)).containsExactly(1);
         assertThat(search(table, "v", predicates.isNull(status), 1)).containsExactly(2);
+        assertThat(rangeMatches(table, predicates.equal(status, 9), false))
+                .isNotEmpty()
+                .contains(1L)
+                .doesNotContain(0L, 2L);
+        assertThat(rangeMatches(table, predicates.isNull(status), false)).containsExactly(2L);
 
         new FileSystemSchemaManager(fileIO, location)
                 .commitChanges(SchemaChange.updateColumnType("status", DataTypes.BIGINT()));
@@ -123,6 +133,7 @@ class CentroidTableInteropTest {
         fileIO.delete(indexPath(table, bitmap), false);
         Predicate filter = new PredicateBuilder(evolved.rowType()).equal(status, 9L);
         assertThat(search(evolved, "v", filter, 8)).containsExactly(1);
+        assertThat(rangeMatches(evolved, filter, true)).containsExactly(1L);
     }
 
     @ParameterizedTest
@@ -217,6 +228,39 @@ class CentroidTableInteropTest {
         return bytes;
     }
 
+    private List<Long> rangeMatches(FileStoreTable table, Predicate filter, boolean readsData)
+            throws IOException {
+        VectorRangeRead read =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn("v")
+                        .withFilter(filter)
+                        .newBatchVectorRangeRead(atMost(Float.MAX_VALUE));
+        List<Long> first = new ArrayList<>();
+        List<Long> second = new ArrayList<>();
+        int initialOpens = fileIO.dataFileOpens.get();
+        for (VectorRangeRead.Task task : read.plan()) {
+            for (List<Long> results : Arrays.asList(first, second)) {
+                int opensBeforeSearch = fileIO.dataFileOpens.get();
+                read.searchBatch(
+                        task,
+                        new float[][] {{1, 0}},
+                        (query, ids, scores) -> {
+                            for (long id : ids) {
+                                results.add(id);
+                            }
+                        });
+                if (results == second || !readsData) {
+                    assertThat(fileIO.dataFileOpens.get()).isEqualTo(opensBeforeSearch);
+                }
+            }
+        }
+        if (readsData) {
+            assertThat(fileIO.dataFileOpens.get()).isGreaterThan(initialOpens);
+        }
+        assertThat(first).containsExactlyInAnyOrderElementsOf(second).doesNotHaveDuplicates();
+        return first;
+    }
+
     private static long[] search(
             FileStoreTable table, String column, Predicate filter, int candidatesFactor) {
         VectorSearchBuilder query =
@@ -235,5 +279,17 @@ class CentroidTableInteropTest {
         VectorScan.Plan plan = query.newVectorScan().scan();
         assertThat(plan.splits()).noneMatch(RawVectorSearchSplit.class::isInstance);
         return query.newVectorRead().read(plan).results().toArray(1);
+    }
+
+    private static final class CountingFileIO extends LocalFileIO {
+        private final AtomicInteger dataFileOpens = new AtomicInteger();
+
+        @Override
+        public SeekableInputStream newInputStream(Path path) throws IOException {
+            if (path.getName().endsWith(".parquet")) {
+                dataFileOpens.incrementAndGet();
+            }
+            return super.newInputStream(path);
+        }
     }
 }

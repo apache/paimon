@@ -293,9 +293,18 @@ public class DataEvolutionBatchScan implements DataTableScan {
     /** Applies a row-ID selection against the snapshot on which it was evaluated. */
     public DataEvolutionBatchScan withGlobalIndexResult(
             GlobalIndexResult globalIndexResult, Snapshot snapshot) {
-        withGlobalIndexResult(globalIndexResult);
+        return withGlobalIndexResult(globalIndexResult).withSnapshot(snapshot);
+    }
+
+    /** Pins planning to a resolved snapshot, including one retained by a tag. */
+    public DataEvolutionBatchScan withSnapshot(Snapshot snapshot) {
         batchScan.withStartingSnapshot(snapshot);
         return this;
+    }
+
+    /** Plans data files for a known row span without adding a per-result index selection. */
+    public Plan planFileGroups(List<Range> rowRanges) {
+        return batchScan.withRowRangeIndex(RowRangeIndex.create(rowRanges)).plan();
     }
 
     @Override

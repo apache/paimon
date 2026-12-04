@@ -44,6 +44,7 @@ import org.apache.paimon.index.IndexPathFactory;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
+import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.FieldRef;
@@ -55,6 +56,7 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.Transform;
 import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.reader.ScoreRecordIterator;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
@@ -69,6 +71,7 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
@@ -94,6 +97,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
+import static org.apache.paimon.predicate.VectorDistanceRange.atLeast;
+import static org.apache.paimon.predicate.VectorDistanceRange.atMost;
+import static org.apache.paimon.predicate.VectorDistanceRange.closed;
 import static org.apache.paimon.table.source.DeletionVectorTestUtils.commitDeletionVectors;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -103,6 +109,289 @@ public class VectorSearchBuilderTest extends TableTestBase {
 
     private static final String VECTOR_FIELD_NAME = "vec";
     private static final int DIMENSION = 2;
+
+    @ParameterizedTest
+    @ValueSource(doubles = {Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY})
+    public void testRangeRequiresFiniteBounds(double value) {
+        assertThatThrownBy(() -> atMost(value))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Maximum vector distance must be finite");
+        assertThatThrownBy(() -> atLeast(value))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Minimum vector distance must be finite");
+        assertThatThrownBy(() -> closed(0.0, value)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    public void testRangeRejectsInvertedBounds() {
+        assertThatThrownBy(() -> closed(0.5, 0.25))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("must not exceed");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 2})
+    public void testRangeRejectsExplicitLimit(int limit) throws Exception {
+        catalog.createTable(identifier(), schemaDefault(), false);
+        VectorSearchBuilder builder =
+                getTableDefault()
+                        .newVectorSearchBuilder()
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .withVector(new float[] {0, 0})
+                        .withLimit(limit);
+
+        assertThatThrownBy(() -> builder.newVectorRangeRead(atMost(1.0)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("withLimit");
+        assertThatThrownBy(() -> builder.newBatchVectorRangeRead(atLeast(0.25)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("withLimit");
+    }
+
+    @Test
+    public void testClosedRangeOnUnindexedRows() throws Exception {
+        catalog.createTable(identifier(), schemaDefault(), false);
+        FileStoreTable table = getTableDefault();
+        writeVectors(table, new float[][] {{0, 0}, {0.5F, 0}, {1, 0}, {2, 0}});
+        VectorSearchBuilder builder =
+                table.newVectorSearchBuilder().withVectorColumn(VECTOR_FIELD_NAME);
+        VectorRangeRead batch = builder.newBatchVectorRangeRead(closed(0.25, 1.0));
+        List<Long> first = new ArrayList<>();
+        List<Long> second = new ArrayList<>();
+        for (VectorRangeRead.Task task : batch.plan()) {
+            batch.searchBatch(
+                    task,
+                    new float[][] {{0, 0}, {2, 0}},
+                    (query, rowIds, scores) -> {
+                        for (long rowId : rowIds) {
+                            (query == 0 ? first : second).add(rowId);
+                        }
+                    });
+        }
+        assertThat(first).containsExactlyInAnyOrder(1L, 2L);
+        assertThat(second).containsExactly(2L);
+
+        RowType projection = table.rowType().project(Collections.singletonList("id"));
+        VectorRangeRead single =
+                builder.withVector(new float[] {0, 0}).newVectorRangeRead(closed(0.25, 0.25));
+        List<Integer> ids = new ArrayList<>();
+        for (VectorRangeRead.Task task : single.plan()) {
+            try (RecordReader<InternalRow> reader = single.createReader(task, projection)) {
+                reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+            }
+        }
+        assertThat(ids).containsExactly(1);
+    }
+
+    @Test
+    public void testBatchVectorRangeReadStreamsRawMatchesInChunks() throws Exception {
+        catalog.createTable(identifier(), schemaDefault(), false);
+        FileStoreTable table = getTableDefault();
+        float[][] stored = new float[4100][2];
+        writeVectors(table, stored);
+        VectorRangeRead read =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .newBatchVectorRangeRead(atMost(0.5));
+        VectorRangeRead workerRead = InstantiationUtil.clone(read);
+        RoaringNavigableMap64 matched = new RoaringNavigableMap64();
+        AtomicInteger chunks = new AtomicInteger();
+        for (VectorRangeRead.Task task : read.plan()) {
+            workerRead.searchBatch(
+                    task,
+                    new float[][] {{0, 0}, {1, 0}},
+                    (query, ids, scores) -> {
+                        assertThat(query).isZero();
+                        assertThat(ids.length).isBetween(1, 4096);
+                        assertThat(scores.length).isEqualTo(ids.length);
+                        for (int i = 0; i < ids.length; i++) {
+                            assertThat(matched.contains(ids[i])).isFalse();
+                            matched.add(ids[i]);
+                            assertThat(scores[i]).isEqualTo(1F);
+                        }
+                        chunks.incrementAndGet();
+                    });
+        }
+        assertThat(matched.getLongCardinality()).isEqualTo(stored.length);
+        assertThat(chunks.get()).isGreaterThan(1);
+        assertThat(
+                        table.newVectorSearchBuilder()
+                                .withVectorColumn(VECTOR_FIELD_NAME)
+                                .withOption(CoreOptions.VECTOR_INDEX_SEARCH_MODE.key(), "fast")
+                                .newBatchVectorRangeRead(atMost(0.5))
+                                .plan())
+                .isEmpty();
+    }
+
+    @Test
+    public void testBatchRangeUsesOneReadProtectionTagAcrossHitChunks() throws Exception {
+        catalog.createTable(identifier(), schemaDefault(), false);
+        FileStoreTable table = getTableDefault();
+        writeVectors(table, new float[4100][2]);
+        FileStoreTable protectedTable =
+                table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.SCAN_PLAN_AUTO_TAG_FOR_READ_TIME_RETAINED.key(),
+                                "1 h"));
+        VectorRangeRead read =
+                protectedTable
+                        .newVectorSearchBuilder()
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .newBatchVectorRangeRead(atMost(0.5));
+        List<VectorRangeRead.Task> tasks = read.plan();
+        long originalTagCount = table.tagManager().tagCount();
+        String readTag = read.createReadProtectionTag(tasks);
+        assertThat(readTag).isNotNull();
+        AtomicInteger rows = new AtomicInteger();
+        AtomicInteger chunks = new AtomicInteger();
+        for (VectorRangeRead.Task task : tasks) {
+            read.searchBatch(
+                    task,
+                    new float[][] {{0, 0}},
+                    (query, ids, scores) -> {
+                        chunks.incrementAndGet();
+                        try (RecordReader<InternalRow> reader =
+                                read.createBatchReader(
+                                        task,
+                                        ids,
+                                        scores,
+                                        table.rowType().project(Collections.singletonList("id")))) {
+                            reader.forEachRemaining(row -> rows.incrementAndGet());
+                        }
+                    });
+        }
+        assertThat(rows.get()).isEqualTo(4100);
+        assertThat(chunks.get()).isGreaterThan(1);
+        assertThat(table.tagManager().tagCount()).isEqualTo(originalTagCount + 1);
+    }
+
+    @Test
+    public void testSingleRangeUsesOneReadProtectionTagAcrossHitChunks() throws Exception {
+        catalog.createTable(identifier(), schemaDefault(), false);
+        FileStoreTable table = getTableDefault();
+        writeVectors(table, new float[4100][2]);
+        FileStoreTable protectedTable =
+                table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.SCAN_PLAN_AUTO_TAG_FOR_READ_TIME_RETAINED.key(),
+                                "1 h"));
+        VectorRangeRead read =
+                protectedTable
+                        .newVectorSearchBuilder()
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .withVector(new float[] {0, 0})
+                        .newVectorRangeRead(atMost(0.25));
+        List<VectorRangeRead.Task> tasks = read.plan();
+        assertThat(tasks).hasSize(1);
+        long tagsBefore = table.tagManager().tagCount();
+        assertThat(read.createReadProtectionTag(tasks)).isNotNull();
+        AtomicInteger rows = new AtomicInteger();
+        try (RecordReader<InternalRow> reader = read.createReader(tasks.get(0), table.rowType())) {
+            reader.forEachRemaining(row -> rows.incrementAndGet());
+        }
+        assertThat(rows.get()).isEqualTo(4100);
+        assertThat(table.tagManager().tagCount()).isEqualTo(tagsBefore + 1);
+    }
+
+    @Test
+    public void testRangeReadsExpiredNumberedSnapshotFromTag() throws Exception {
+        catalog.createTable(identifier(), schemaDefault(), false);
+        FileStoreTable table = getTableDefault();
+        float[][] indexed = {{0, 0}, {0, 0}};
+        writeVectors(table, indexed);
+        buildAndCommitIndex(table, indexed);
+        write(table, GenericRow.of(2, new GenericArray(new float[] {0, 0})));
+        long taggedSnapshot = table.snapshotManager().latestSnapshotId();
+        table.createTag("range_snapshot", taggedSnapshot);
+        write(table, GenericRow.of(3, new GenericArray(new float[] {0, 0})));
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMin(1).snapshotRetainMax(1).build())
+                .expire();
+        assertThat(table.snapshotManager().earliestSnapshotId()).isGreaterThan(taggedSnapshot);
+
+        FileStoreTable tagged =
+                table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.SCAN_TAG_NAME.key(), "range_snapshot"));
+        VectorRangeRead read =
+                tagged.newVectorSearchBuilder()
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .withFilter(new PredicateBuilder(table.rowType()).greaterThan(0, 0))
+                        .newBatchVectorRangeRead(atMost(0.5));
+        List<Integer> ids = new ArrayList<>();
+        for (VectorRangeRead.Task task : read.plan()) {
+            read.searchBatch(
+                    task,
+                    new float[][] {{0, 0}},
+                    (query, rowIds, scores) -> {
+                        try (RecordReader<InternalRow> reader =
+                                read.createBatchReader(
+                                        task,
+                                        rowIds,
+                                        scores,
+                                        table.rowType().project(Collections.singletonList("id")))) {
+                            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+                        }
+                    });
+        }
+        assertThat(ids).containsExactlyInAnyOrder(1, 2);
+    }
+
+    @Test
+    public void testVectorRangeReadUsesTaskSnapshotAndIncludesDistanceBoundary() throws Exception {
+        catalog.createTable(identifier(), schemaDefault(), false);
+        FileStoreTable table = getTableDefault();
+        float[][] indexed = {{0, 0}, {0, 0}};
+        writeVectors(table, indexed);
+        buildAndCommitIndex(table, indexed);
+        write(
+                table,
+                GenericRow.of(2, new GenericArray(new float[] {0.5f, 0})),
+                GenericRow.of(3, new GenericArray(new float[] {1, 0})),
+                GenericRow.of(4, null));
+        VectorRangeRead range =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .withVector(new float[] {0, 0})
+                        .withFilter(new PredicateBuilder(table.rowType()).greaterThan(0, 0))
+                        .newVectorRangeRead(atMost(0.25));
+        List<VectorRangeRead.Task> tasks = range.plan();
+        assertThat(tasks).hasSize(2);
+        write(table, GenericRow.of(5, new GenericArray(new float[] {0, 0})));
+
+        Map<Integer, Float> scores = new HashMap<>();
+        for (VectorRangeRead.Task task : tasks) {
+            ByteArrayOutputStream serialized = new ByteArrayOutputStream();
+            try (ObjectOutputStream out = new ObjectOutputStream(serialized)) {
+                out.writeObject(task);
+            }
+            try (ObjectInputStream in =
+                            new ObjectInputStream(
+                                    new ByteArrayInputStream(serialized.toByteArray()));
+                    RecordReader<InternalRow> reader =
+                            range.createReader(
+                                    (VectorRangeRead.Task) in.readObject(),
+                                    table.rowType().project(Collections.singletonList("id")))) {
+                RecordReader.RecordIterator<InternalRow> batch;
+                while ((batch = reader.readBatch()) != null) {
+                    try {
+                        InternalRow row;
+                        while ((row = batch.next()) != null) {
+                            assertThat(
+                                            scores.put(
+                                                    row.getInt(0),
+                                                    ((ScoreRecordIterator<?>) batch)
+                                                            .returnedScore()))
+                                    .isNull();
+                        }
+                    } finally {
+                        batch.releaseBatch();
+                    }
+                }
+            }
+        }
+        assertThat(scores).containsOnlyKeys(1, 2).containsEntry(1, 1F).containsEntry(2, 0.8F);
+    }
 
     @Override
     protected Schema schemaDefault() {

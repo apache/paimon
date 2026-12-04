@@ -20,12 +20,12 @@ package org.apache.paimon.spark.catalyst.plans.logical
 
 import org.apache.paimon.CoreOptions
 import org.apache.paimon.globalindex.HybridSearchRanker
-import org.apache.paimon.predicate.{FullTextSearch, HybridSearch, HybridSearchRoute, Predicate, VectorSearch}
+import org.apache.paimon.predicate.{FullTextSearch, HybridSearch, HybridSearchRoute, Predicate, VectorDistanceRange, VectorSearch}
 import org.apache.paimon.spark.{SparkTable, SparkTypeUtils, SparkV2FilterConverter}
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionUtils.normalizeVectorSearchFilters
 import org.apache.paimon.spark.catalyst.plans.logical.PaimonTableValuedFunctions._
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
-import org.apache.paimon.table.{DataTable, FullTextSearchTable, HybridSearchTable, InnerTable, VectorSearchTable}
+import org.apache.paimon.table.{DataTable, FileStoreTable, FullTextSearchTable, HybridSearchTable, InnerTable, VectorSearchTable}
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil.InconsistentTagBucketException
 
 import org.apache.spark.sql.PaimonUtils.{createDataset, normalizeExprs, toAttributes, translateFilterV2}
@@ -35,11 +35,11 @@ import org.apache.spark.sql.catalyst.analysis.FunctionRegistryBase
 import org.apache.spark.sql.catalyst.analysis.TableFunctionRegistry.TableFunctionBuilder
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeSet, CreateArray, CreateMap, CreateNamedStruct, Expression, ExpressionInfo, ExprId, Literal, OuterReference, Unevaluable}
 import org.apache.spark.sql.catalyst.plans.{Inner, JoinType}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LeafNode, LogicalPlan, Project, SubqueryAlias, UnaryNode}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LeafNode, LogicalPlan, OneRowRelation, Project, SubqueryAlias, UnaryNode}
 import org.apache.spark.sql.catalyst.util.{ArrayData, MapData}
 import org.apache.spark.sql.connector.catalog.{Identifier, Table, TableCatalog}
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
-import org.apache.spark.sql.types.{ArrayType, DataType, DoubleType, FloatType}
+import org.apache.spark.sql.types.{ArrayType, ByteType, DataType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, ShortType, StringType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -70,6 +70,7 @@ object PaimonTableValuedFunctions {
   val INCREMENTAL_BETWEEN_TIMESTAMP = "paimon_incremental_between_timestamp"
   val INCREMENTAL_TO_AUTO_TAG = "paimon_incremental_to_auto_tag"
   val VECTOR_SEARCH = "vector_search"
+  val VECTOR_RANGE_SEARCH = "vector_range_search"
   val HYBRID_SEARCH = "hybrid_search"
   val FULL_TEXT_SEARCH = "full_text_search"
 
@@ -79,6 +80,7 @@ object PaimonTableValuedFunctions {
       INCREMENTAL_BETWEEN_TIMESTAMP,
       INCREMENTAL_TO_AUTO_TAG,
       VECTOR_SEARCH,
+      VECTOR_RANGE_SEARCH,
       HYBRID_SEARCH,
       FULL_TEXT_SEARCH)
 
@@ -111,6 +113,8 @@ object PaimonTableValuedFunctions {
         FunctionRegistryBase.build[IncrementalToAutoTag](fnName, since = None)
       case VECTOR_SEARCH =>
         FunctionRegistryBase.build[VectorSearchQuery](fnName, since = None)
+      case VECTOR_RANGE_SEARCH =>
+        FunctionRegistryBase.build[VectorRangeSearchQuery](fnName, since = None)
       case HYBRID_SEARCH =>
         FunctionRegistryBase.build[HybridSearchQuery](fnName, since = None)
       case FULL_TEXT_SEARCH =>
@@ -149,6 +153,27 @@ object PaimonTableValuedFunctions {
     tvf match {
       case vsq: VectorSearchQuery =>
         resolveVectorSearchQuery(sparkTable, sparkCatalog, ident, vsq, args.tail)
+      case _: VectorRangeSearchQuery =>
+        sparkTable match {
+          case SparkTable(innerTable: FileStoreTable) =>
+            require(
+              innerTable.coreOptions().dataEvolutionEnabled(),
+              "vector_range_search requires a Data Evolution table.")
+            val parser = VectorSearchQuery(Seq.empty)
+            val relation = parser.createDynamicVectorSearch(innerTable, args.tail, range = true)
+            if (parser.hasOuterReference(args.tail)) {
+              relation
+            } else {
+              resolveLateralVectorSearch(
+                OneRowRelation(),
+                relation,
+                Inner,
+                None,
+                standalone = true).get
+            }
+          case _ =>
+            throw new IllegalArgumentException("vector_range_search requires a Paimon table.")
+        }
       case hsq: HybridSearchQuery =>
         resolveHybridSearchQuery(sparkTable, sparkCatalog, ident, hsq, args.tail)
       case ftsq: FullTextSearchQuery =>
@@ -219,7 +244,8 @@ object PaimonTableValuedFunctions {
       left: LogicalPlan,
       right: LogicalPlan,
       joinType: JoinType,
-      condition: Option[Expression]): Option[LogicalPlan] = {
+      condition: Option[Expression],
+      standalone: Boolean = false): Option[LogicalPlan] = {
     extractDynamicVectorSearch(right) match {
       case None if containsDynamicVectorSearch(right) =>
         throw new UnsupportedOperationException(
@@ -233,17 +259,20 @@ object PaimonTableValuedFunctions {
       case Some(
             DynamicVectorSearchExtraction(relation, projectList, projectOutput, searchFilters)) =>
         val vectorSearchOutput = vectorSearchOutputForProject(relation, projectList, searchFilters)
-        if (
-          searchFilters.nonEmpty && convertLateralVectorSearchFilters(
+        val rangePredicates = if (searchFilters.isEmpty) {
+          Nil
+        } else {
+          val converted = convertLateralVectorSearchFilters(
             relation.innerTable,
             vectorSearchOutput,
             projectList,
             projectOutput,
-            searchFilters).isEmpty
-        ) {
-          throw new UnsupportedOperationException(
-            "LATERAL vector_search only supports deterministic subquery predicates " +
-              "convertible to Paimon predicates on searched-table columns.")
+            searchFilters).getOrElse {
+            throw new UnsupportedOperationException(
+              "LATERAL vector_search only supports deterministic subquery predicates " +
+                "convertible to Paimon predicates on searched-table columns.")
+          }
+          if (relation.distanceRange.isDefined) converted else Nil
         }
         val stripOuterRef: Expression => Expression =
           _.transform { case OuterReference(a) => a.toAttribute }
@@ -258,7 +287,10 @@ object PaimonTableValuedFunctions {
             vectorSearchOutput,
             projectList.map(stripOuterRef),
             projectOutput,
-            searchFilters
+            if (relation.distanceRange.isDefined) Nil else searchFilters,
+            relation.distanceRange,
+            standalone,
+            rangePredicates
           )
         Some(condition.map(Filter(_, lateralVectorSearch)).getOrElse(lateralVectorSearch))
     }
@@ -639,15 +671,98 @@ case class VectorSearchQuery(override val args: Seq[Expression])
     expr.isInstanceOf[OuterReference] || expr.children.exists(containsOuterReference)
   }
 
+  private def constantRangeMap(expr: Expression, argument: String): MapData = {
+    require(
+      expr.foldable && expr.dataType.isInstanceOf[MapType],
+      s"$VECTOR_RANGE_SEARCH requires a constant $argument map.")
+    val data = expr.eval().asInstanceOf[MapData]
+    require(data != null, s"$VECTOR_RANGE_SEARCH $argument map cannot be null.")
+    data
+  }
+
+  private def extractDistanceRange(expr: Expression): VectorDistanceRange = {
+    val data = constantRangeMap(expr, "distance bounds")
+    require(
+      data.numElements() > 0,
+      "The distance bounds map must contain min_distance or max_distance.")
+    val valueType = expr.dataType match {
+      case MapType(StringType, valueType, _) => valueType
+      case _ => throw new IllegalArgumentException("Distance bounds must have string keys.")
+    }
+    valueType match {
+      case ByteType | ShortType | IntegerType | LongType | FloatType | DoubleType |
+          _: DecimalType =>
+      case _ => throw new IllegalArgumentException("Distance bounds must have numeric values.")
+    }
+    val keys = data.keyArray()
+    val values = data.valueArray()
+    val bounds = (0 until data.numElements()).map {
+      i =>
+        val key = keys.getUTF8String(i).toString
+        require(
+          key == "min_distance" || key == "max_distance",
+          s"Unknown distance bound '$key'. Expected min_distance or max_distance.")
+        require(!values.isNullAt(i), s"$key must be a finite number.")
+        val distance = values.get(i, valueType) match {
+          case decimal: Decimal => decimal.toDouble
+          case number: java.lang.Number => number.doubleValue()
+          case _ => throw new IllegalArgumentException(s"$key must be a finite number.")
+        }
+        require(java.lang.Double.isFinite(distance), s"$key must be a finite number.")
+        key -> distance
+    }.toMap
+    (bounds.get("min_distance"), bounds.get("max_distance")) match {
+      case (Some(min), Some(max)) => VectorDistanceRange.closed(min, max)
+      case (Some(min), _) => VectorDistanceRange.atLeast(min)
+      case (_, Some(max)) => VectorDistanceRange.atMost(max)
+      case _ =>
+        throw new IllegalArgumentException(
+          "The distance bounds map must contain min_distance or max_distance.")
+    }
+  }
+
+  private def extractRangeOptions(expr: Expression): Map[String, String] = {
+    val data = constantRangeMap(expr, "search options")
+    if (data.numElements() == 0) {
+      Map.empty
+    } else {
+      require(
+        expr.dataType match {
+          case MapType(StringType, StringType, _) => true
+          case _ => false
+        },
+        "The search options map must have string keys and string values.")
+      val keys = data.keyArray()
+      val values = data.valueArray()
+      val options = (0 until data.numElements()).map {
+        i =>
+          require(!values.isNullAt(i), "Search option values cannot be null.")
+          keys.getUTF8String(i).toString -> values.getUTF8String(i).toString
+      }.toMap
+      require(
+        !options.keysIterator.exists(Set("min_distance", "max_distance", "min_score")),
+        "The search options map accepts execution options. Pass distance bounds in the fourth argument."
+      )
+      options
+    }
+  }
+
   def createDynamicVectorSearch(
       innerTable: InnerTable,
-      argsWithoutTable: Seq[Expression]): DynamicVectorSearchRelation = {
-    if (argsWithoutTable.size != 3 && argsWithoutTable.size != 4) {
-      throw new RuntimeException(
-        s"$VECTOR_SEARCH needs three or four parameters after table_name: " +
-          s"column_name, query_vector, limit[, options]. " +
-          s"Got ${argsWithoutTable.size} parameters after table_name."
+      argsWithoutTable: Seq[Expression],
+      range: Boolean = false): DynamicVectorSearchRelation = {
+    val functionName = if (range) VECTOR_RANGE_SEARCH else VECTOR_SEARCH
+    if (range) {
+      require(
+        argsWithoutTable.size == 3 || argsWithoutTable.size == 4,
+        s"$functionName requires table_name, column_name, query_vector, " +
+          "distance_bounds[, search_options]."
       )
+    } else if (argsWithoutTable.size != 3 && argsWithoutTable.size != 4) {
+      throw new RuntimeException(
+        s"$functionName needs three or four parameters after table_name: " +
+          s"column_name, query_vector, limit[, options]. " +
+          s"Got ${argsWithoutTable.size} parameters after table_name.")
     }
     val columnName = argsWithoutTable.head.eval().toString
     if (!innerTable.rowType().containsField(columnName)) {
@@ -655,22 +770,25 @@ case class VectorSearchQuery(override val args: Seq[Expression])
         s"Column $columnName does not exist in table ${innerTable.name()}"
       )
     }
-    val limit = parsePositiveLimit(argsWithoutTable(2).eval())
+    val searchArgument = argsWithoutTable(2)
+    val limit = if (range) 0 else parsePositiveLimit(searchArgument.eval())
+    val distanceRange = if (range) Some(extractDistanceRange(searchArgument)) else None
     val options: Map[String, String] =
       if (argsWithoutTable.size == 4) {
-        extractOptions(argsWithoutTable(3))
+        if (range) extractRangeOptions(argsWithoutTable(3))
+        else extractOptions(argsWithoutTable(3))
       } else {
         Map.empty[String, String]
       }
     val query = argsWithoutTable(1)
+    val queryContext = if (range) functionName else s"LATERAL $functionName"
     query.dataType match {
       case ArrayType(FloatType | DoubleType, _) =>
       case ArrayType(_: ArrayType, _) =>
         throw new UnsupportedOperationException(
-          "LATERAL vector_search requires a single query vector per outer row.")
+          s"$queryContext requires a single query vector per outer row.")
       case _ =>
-        throw new IllegalArgumentException(
-          "LATERAL vector_search requires an array of FLOAT or DOUBLE.")
+        throw new IllegalArgumentException(s"$queryContext requires an array of FLOAT or DOUBLE.")
     }
     DynamicVectorSearchRelation(
       innerTable,
@@ -678,8 +796,17 @@ case class VectorSearchQuery(override val args: Seq[Expression])
       query,
       limit,
       options,
-      toAttributes(SparkTypeUtils.fromPaimonRowType(innerTable.rowType())))
+      toAttributes(SparkTypeUtils.fromPaimonRowType(innerTable.rowType())),
+      distanceRange
+    )
   }
+}
+
+/** Syntax: vector_range_search(table, column, query_vector, distance_bounds[, search_options]). */
+case class VectorRangeSearchQuery(override val args: Seq[Expression])
+  extends PaimonTableValueFunction(VECTOR_RANGE_SEARCH) {
+
+  override def parseArgs(args: Seq[Expression]): Map[String, String] = Map.empty
 }
 
 /**
@@ -885,7 +1012,8 @@ case class DynamicVectorSearchRelation(
     queryVectorExpr: Expression,
     limit: Int,
     options: Map[String, String],
-    relationOutput: Seq[Attribute])
+    relationOutput: Seq[Attribute],
+    distanceRange: Option[VectorDistanceRange] = None)
   extends LeafNode {
 
   private lazy val outputWithMetaFields: Seq[Attribute] =
@@ -905,7 +1033,10 @@ case class LateralVectorSearch(
     vectorSearchOutput: Seq[Attribute],
     projectList: Seq[Expression],
     projectOutput: Seq[Attribute],
-    searchFilters: Seq[Expression] = Nil)
+    searchFilters: Seq[Expression] = Nil,
+    distanceRange: Option[VectorDistanceRange] = None,
+    standalone: Boolean = false,
+    rangePredicates: Seq[Predicate] = Nil)
   extends UnaryNode {
 
   override def child: LogicalPlan = left

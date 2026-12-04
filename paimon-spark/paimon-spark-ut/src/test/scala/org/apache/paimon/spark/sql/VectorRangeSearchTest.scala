@@ -1,0 +1,362 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.paimon.spark.sql
+
+import org.apache.paimon.spark.PaimonSparkTestBase
+import org.apache.paimon.spark.catalyst.plans.logical.LateralVectorSearch
+
+import org.apache.spark.{SparkConf, SparkException}
+
+class VectorRangeSearchTest extends PaimonSparkTestBase {
+
+  override protected def sparkConf: SparkConf =
+    super.sparkConf
+      .set("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
+
+  test("batch range search writes scored rows for each outer query") {
+    withTable("range_reference", "range_hits") {
+      spark.sql("""
+                  |CREATE TABLE range_reference (id INT, v ARRAY<FLOAT>)
+                  |TBLPROPERTIES (
+                  |  'bucket' = '-1',
+                  |  'row-tracking.enabled' = 'true',
+                  |  'data-evolution.enabled' = 'true',
+                  |  'vector-search.lateral-join.batch-size' = '2')
+                  |""".stripMargin)
+      spark.sql("""
+                  |INSERT INTO range_reference VALUES
+                  |  (1, array(0.0F, 0.0F)),
+                  |  (2, array(0.5F, 0.0F)),
+                  |  (3, array(1.0F, 0.0F)),
+                  |  (4, array(3.0F, 0.0F))
+                  |""".stripMargin)
+      spark.sql("CREATE TABLE range_hits (query_id INT, ref_id INT, score FLOAT)")
+
+      val queries = """
+                      |(SELECT /*+ REPARTITION(2) */ * FROM VALUES
+                      | (10, array(0.0F, 0.0F)),
+                      | (20, array(1.0F, 0.0F)),
+                      | (30, cast(NULL AS ARRAY<FLOAT>)),
+                      | (40, array(0.0F, 0.0F))
+                      | AS input(query_id, v)) q
+                      |""".stripMargin
+      spark.sql(
+        s"""
+           |INSERT INTO range_hits
+           |SELECT q.query_id, r.id, r.__paimon_search_score
+           |FROM $queries, LATERAL (
+           |  SELECT id, __paimon_search_score
+           |  FROM vector_range_search('range_reference', 'v', q.v, map('max_distance', 1.0D))
+           |) r
+           |""".stripMargin)
+
+      val rows = spark.sql("SELECT query_id, ref_id, score FROM range_hits").collect()
+      assert(rows.length == 9)
+      assert(
+        rows.map(row => (row.getInt(0), row.getInt(1), row.getFloat(2))).toSet ==
+          Set(
+            (10, 1, 1f),
+            (10, 2, 0.8f),
+            (10, 3, 0.5f),
+            (20, 1, 0.5f),
+            (20, 2, 0.8f),
+            (20, 3, 1f),
+            (40, 1, 1f),
+            (40, 2, 0.8f),
+            (40, 3, 0.5f)))
+
+      val metadataOnly = spark
+        .sql(s"""
+                |SELECT q.query_id, r._ROW_ID, r.__paimon_search_score
+                |FROM $queries, LATERAL (
+                |  SELECT _ROW_ID, __paimon_search_score
+                |  FROM vector_range_search('range_reference', 'v', q.v, map('max_distance', 1.0D))
+                |) r
+                |""".stripMargin)
+        .collect()
+      assert(metadataOnly.length == 9)
+      assert(metadataOnly.forall(row => row.getLong(1) >= 0 && row.getFloat(2) >= 0.5f))
+      assert(
+        spark
+          .sql("""
+                 |SELECT count(*) FROM vector_range_search(
+                 |  'range_reference', 'v', array(0.0F, 0.0F), map('max_distance', 1.0D))
+                 |""".stripMargin)
+          .head()
+          .getLong(0) == 3L)
+      assert(
+        spark
+          .sql("""
+                 |SELECT count(*) FROM vector_range_search(
+                 |  'range_reference', 'v', array(0.0F, 0.0F),
+                 |  map('max_distance', 1.0D), map('vector-index.search-mode', 'fast'))
+                 |""".stripMargin)
+          .head()
+          .getLong(0) == 0L)
+
+      spark
+        .sql("""
+               |CALL sys.create_global_index(
+               |  table => 'range_reference', index_column => 'v', index_type => 'ivf-flat',
+               |  options => 'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=l2,ivf-flat.centroid.nlist=1')
+               |""".stripMargin)
+        .collect()
+      val indexed = spark
+        .sql(s"""
+                |SELECT q.query_id, r.id, r.__paimon_search_score
+                |FROM $queries, LATERAL (
+                |  SELECT id, __paimon_search_score
+                |  FROM vector_range_search('range_reference', 'v', q.v,
+                |    map('min_distance', 0.25D, 'max_distance', 1.0D),
+                |    map('vector-index.search-mode', 'fast', 'ivf.nprobe', '1'))
+                |  WHERE id <> 3
+                |) r
+                |""".stripMargin)
+        .collect()
+      assert(indexed.length == 4)
+      assert(
+        indexed.map(row => (row.getInt(0), row.getInt(1), row.getFloat(2))).toSet ==
+          Set((10, 2, 0.8f), (20, 1, 0.5f), (20, 2, 0.8f), (40, 2, 0.8f)))
+    }
+  }
+  test("range search collects full rows and scores across partitions") {
+    withTable("range_partitioned") {
+      spark.sql("""
+                  |CREATE TABLE range_partitioned (id INT, v ARRAY<FLOAT>, part INT)
+                  |PARTITIONED BY (part)
+                  |TBLPROPERTIES ('bucket' = '-1', 'row-tracking.enabled' = 'true',
+                  |               'data-evolution.enabled' = 'true')
+                  |""".stripMargin)
+      spark.sql("""
+                  |INSERT INTO range_partitioned VALUES
+                  | (1, array(0.0F, 0.0F), 1),
+                  | (2, array(1.0F, 0.0F), 2),
+                  | (3, array(2.0F, 0.0F), 3)
+                  |""".stripMargin)
+      val constant =
+        "vector_range_search('range_partitioned', 'v', array(0.0F, 0.0F), map('max_distance', 1.0D))"
+      assert(
+        spark.sql(s"SELECT * FROM $constant").collect().map(_.getAs[Int]("id")).toSet ==
+          Set(1, 2))
+      assert(
+        spark
+          .sql(s"SELECT id, __paimon_search_score FROM $constant")
+          .collect()
+          .map(row => (row.getInt(0), row.getFloat(1)))
+          .toSet == Set((1, 1f), (2, 0.5f)))
+      assert(
+        spark
+          .sql("""
+                 |SELECT id FROM vector_range_search(
+                 |  'range_partitioned', 'v', array(0.0F, 0.0F), map('min_distance', 1L), map())
+                 |""".stripMargin)
+          .collect()
+          .map(_.getInt(0))
+          .toSet == Set(2, 3))
+      assert(
+        spark
+          .sql("""
+                 |SELECT id FROM vector_range_search('range_partitioned', 'v', array(0.0F, 0.0F),
+                 |  map('min_distance', 1.0, 'max_distance', 1.0))
+                 |""".stripMargin)
+          .collect()
+          .map(_.getInt(0))
+          .toList == List(2))
+
+      val lateral = """
+                      |FROM VALUES (10, array(0.0F, 0.0F)) AS q(query_id, query_vector),
+                      |LATERAL (
+                      | SELECT * FROM vector_range_search('range_partitioned', 'v',
+                      |   q.query_vector, map('max_distance', 1.0D))
+                      |) r
+                      |""".stripMargin
+      assert(
+        spark.sql(s"SELECT * $lateral").collect().map(_.getAs[Int]("id")).toSet ==
+          Set(1, 2))
+      assert(
+        spark
+          .sql(s"SELECT r.id, r.__paimon_search_score $lateral")
+          .collect()
+          .map(row => (row.getInt(0), row.getFloat(1)))
+          .toSet == Set((1, 1f), (2, 0.5f)))
+
+      val scoresOnly = spark.sql(s"SELECT _ROW_ID, __paimon_search_score FROM $constant")
+      val countOnly = spark.sql(s"SELECT count(*) FROM $constant")
+      assert(scoresOnly.queryExecution.optimizedPlan.collect {
+        case search: LateralVectorSearch => search.vectorSearchOutput.map(_.name).toSet
+      } == Seq(Set("_ROW_ID", "__paimon_search_score")))
+      assert(countOnly.queryExecution.optimizedPlan.collect {
+        case search: LateralVectorSearch => search.vectorSearchOutput
+      } == Seq(Seq.empty))
+      assert(countOnly.head().getLong(0) == 2L)
+      assert(spark.sql(s"SELECT count(*) FROM $constant WHERE id = 2").head().getLong(0) == 1L)
+      assert(
+        spark
+          .sql("""
+                 |SELECT id FROM vector_range_search(
+                 |  'range_partitioned', 'v', array(0.0F, 0.0F), map('max_distance', -1.0D))
+                 |""".stripMargin)
+          .collect()
+          .isEmpty)
+      val failed = intercept[SparkException] {
+        spark
+          .sql("""
+                 |SELECT id FROM vector_range_search('range_partitioned', 'v',
+                 |  array(CAST('NaN' AS FLOAT), 0.0F), map('max_distance', 1.0D))
+                 |""".stripMargin)
+          .collect()
+      }
+      assert(failed.getMessage.contains("Query vector values must be finite"))
+
+      val lateralWithIdAlias =
+        """
+          |FROM VALUES (2, array(0.0F, 0.0F)) AS q(query_id, query_vector),
+          |LATERAL (
+          | SELECT id AS rid FROM vector_range_search('range_partitioned', 'v',
+          |   q.query_vector, map('max_distance', 1.0D))
+          |) r
+          |""".stripMargin
+      val filteredCount = spark.sql(s"SELECT count(*) $lateralWithIdAlias WHERE r.rid = 2")
+      assert(filteredCount.head().getLong(0) == 1L)
+      assert(filteredCount.queryExecution.optimizedPlan.collect {
+        case search: LateralVectorSearch => search.vectorSearchOutput
+      } == Seq(Seq.empty))
+      assert(
+        spark
+          .sql(s"SELECT r.rid $lateralWithIdAlias WHERE r.rid = 2")
+          .collect()
+          .map(_.getInt(0))
+          .toList == List(2))
+      val residualCount = spark.sql(s"SELECT count(*) $lateralWithIdAlias WHERE r.rid = q.query_id")
+      assert(residualCount.head().getLong(0) == 1L)
+      assert(residualCount.queryExecution.optimizedPlan.collect {
+        case search: LateralVectorSearch => search.vectorSearchOutput.map(_.name)
+      } == Seq(Seq("id")))
+
+      val tableCount = "(SELECT count(*) FROM range_partitioned)"
+      assert(spark.sql(s"SELECT _ROW_ID FROM $constant WHERE $tableCount = 0").collect().isEmpty)
+      assert(
+        spark
+          .sql(s"SELECT id FROM $constant WHERE $tableCount = 3")
+          .collect()
+          .map(_.getInt(0))
+          .toSet == Set(1, 2))
+    }
+  }
+
+  Seq("populated", "all-null").foreach {
+    indexState =>
+      test(s"range search uses the persisted index metric after $indexState index build") {
+        withTable("range_cosine") {
+          spark.sql("""
+                      |CREATE TABLE range_cosine (id INT, v ARRAY<FLOAT>, part INT)
+                      |PARTITIONED BY (part)
+                      |TBLPROPERTIES ('bucket' = '-1', 'row-tracking.enabled' = 'true',
+                      |               'data-evolution.enabled' = 'true')
+                      |""".stripMargin)
+          val indexedValue = if (indexState == "populated") "array(0.1F, 0.0F)" else "NULL"
+          spark.sql(s"INSERT INTO range_cosine VALUES (1, $indexedValue, 1)")
+          spark.sql(
+            """
+              |CALL sys.create_global_index(
+              |  table => 'range_cosine', index_column => 'v', index_type => 'ivf-flat',
+              |  options => 'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=cosine,ivf-flat.centroid.nlist=1')
+              |""".stripMargin)
+          spark.sql("INSERT INTO range_cosine VALUES (2, array(0.1F, 0.0F), 2)")
+          val search = """
+                         |SELECT id, __paimon_search_score FROM vector_range_search(
+                         |  'range_cosine', 'v', array(1.0F, 0.0F), map('max_distance', 0.25D))
+                         |""".stripMargin
+          val hits = spark.sql(search).collect().map(row => (row.getInt(0), row.getFloat(1))).toSet
+          val expected = if (indexState == "populated") Set((1, 1f), (2, 1f)) else Set((2, 1f))
+          assert(hits == expected)
+          val filtered = spark.sql(s"$search WHERE part = 2").collect()
+          assert(filtered.map(row => (row.getInt(0), row.getFloat(1))).toList == List((2, 1f)))
+        }
+      }
+  }
+
+  test("range search validates the distance bounds and search options maps") {
+    withTable("range_options") {
+      spark.sql("""
+                  |CREATE TABLE range_options (v ARRAY<FLOAT>)
+                  |TBLPROPERTIES ('bucket' = '-1', 'row-tracking.enabled' = 'true',
+                  |               'data-evolution.enabled' = 'true')
+                  |""".stripMargin)
+      Seq(
+        "map()" -> "must contain min_distance or max_distance",
+        "map('ivf.nprobe', '1')" -> "Distance bounds must have numeric values",
+        "map('ivf.nprobe', 1)" -> "Unknown distance bound",
+        "map('max_distance', '1.0')" -> "Distance bounds must have numeric values",
+        "map('max_distance', DATE '2026-01-01')" -> "Distance bounds must have numeric values",
+        "map(1, 1.0D)" -> "Distance bounds must have string keys",
+        "map('max_distance', CAST('NaN' AS DOUBLE))" -> "max_distance must be a finite number",
+        "map('min_distance', CAST('Infinity' AS DOUBLE))" -> "min_distance must be a finite number",
+        "map('max_distance', CAST(NULL AS DOUBLE))" -> "max_distance must be a finite number",
+        "CAST(NULL AS MAP<STRING, DOUBLE>)" -> "distance bounds map cannot be null",
+        "map('min_distance', 2.0D, 'max_distance', 1.0D)" -> "must not exceed",
+        "map('max_distance', 1.0D), map('ivf.nprobe', 1)" -> "string keys and string values",
+        "map('max_distance', 1.0D), map('min_distance', '0.5')" -> "in the fourth argument"
+      )
+        .foreach {
+          case (arguments, expectedError) =>
+            val error = intercept[IllegalArgumentException] {
+              spark
+                .sql(s"""
+                        |SELECT * FROM vector_range_search(
+                        |  'range_options', 'v', array(0.0F, 0.0F), $arguments)
+                        |""".stripMargin)
+                .collect()
+            }
+            assert(error.getMessage.contains(expectedError))
+        }
+    }
+  }
+
+  test("standalone range search distributes reference tasks") {
+    withTable("range_parallel") {
+      spark.sql("""
+                  |CREATE TABLE range_parallel (id BIGINT, v ARRAY<FLOAT>)
+                  |TBLPROPERTIES ('bucket' = '-1', 'row-tracking.enabled' = 'true',
+                  |               'data-evolution.enabled' = 'true')
+                  |""".stripMargin)
+      spark.sql("""
+                  |INSERT INTO range_parallel
+                  |SELECT id, array(IF(id IN (0, 262144), 0.0F, 2.0F), 0.0F)
+                  |FROM range(262145)
+                  |""".stripMargin)
+      val matches =
+        spark.sql("""
+                    |SELECT id FROM vector_range_search(
+                    |  'range_parallel', 'v', array(0.0F, 0.0F), map('max_distance', 1.0D))
+                    |""".stripMargin)
+      assert(matches.rdd.getNumPartitions > 1)
+      assert(matches.collect().map(_.getLong(0)).toSet == Set(0L, 262144L))
+      assert(
+        spark
+          .sql("""
+                 |SELECT id FROM vector_range_search(
+                 |  'range_parallel', 'v', array(0.0F, 0.0F), map('max_distance', 4.0D))
+                 |LIMIT 1
+                 |""".stripMargin)
+          .collect()
+          .length == 1)
+    }
+  }
+}

@@ -25,6 +25,7 @@ import org.apache.paimon.options.VectorIndexOptions;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.predicate.VectorDistanceRange;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.InnerTable;
 import org.apache.paimon.types.DataField;
@@ -39,6 +40,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.apache.paimon.partition.PartitionPredicate.splitPartitionPredicatesAndDataPredicates;
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
 /** Implementation for {@link VectorSearchBuilder}. */
@@ -51,6 +53,7 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
     protected PartitionPredicate partitionFilter;
     protected Predicate filter;
     protected int limit;
+    private boolean limitSet;
     protected DataField vectorColumn;
     protected float[] vector;
     @Nullable protected float[][] multiVector;
@@ -101,6 +104,7 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
     @Override
     public VectorSearchBuilder withLimit(int limit) {
         this.limit = limit;
+        this.limitSet = true;
         return this;
     }
 
@@ -165,6 +169,42 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
                 && vectorColumn != null
                 && VectorIndexOptions.columns(table.coreOptions().toConfiguration())
                         .contains(vectorColumn.name());
+    }
+
+    @Override
+    public VectorRangeRead newVectorRangeRead(VectorDistanceRange distanceRange) {
+        checkNotNull(vector, "Vector must be set via withVector()");
+        VectorRangeRead read = createVectorRangeRead(vector, distanceRange);
+        read.validateQuery(vector);
+        return read;
+    }
+
+    @Override
+    public VectorRangeRead newBatchVectorRangeRead(VectorDistanceRange distanceRange) {
+        return createVectorRangeRead(null, distanceRange);
+    }
+
+    private VectorRangeRead createVectorRangeRead(
+            @Nullable float[] query, VectorDistanceRange distanceRange) {
+        validateSearch();
+        checkArgument(!limitSet, "Vector range search cannot be combined with withLimit().");
+        checkNotNull(distanceRange, "Vector distance range must be set.");
+        checkNotNull(vectorColumn, "Vector column must be set via withVectorColumn()");
+        checkArgument(
+                multiVector == null && !VectorIndexUtils.isMultiVector(vectorColumn.type()),
+                "Vector range search requires a single-vector column and query.");
+        checkArgument(
+                table.coreOptions().dataEvolutionEnabled(),
+                "Vector range search requires a Data Evolution table.");
+        return new VectorRangeRead(
+                table,
+                vectorColumn,
+                query,
+                distanceRange,
+                options,
+                partitionFilter,
+                filter,
+                pinnedSnapshot);
     }
 
     public VectorSearchBuilderImpl withSnapshot(Snapshot snapshot) {

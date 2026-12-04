@@ -23,7 +23,7 @@ import org.apache.paimon.data.BinaryRow
 import org.apache.paimon.globalindex.{GlobalIndexResult, IndexedSplit, ScoredGlobalIndexResult}
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.partition.PartitionPredicate.splitPartitionPredicatesAndDataPredicates
-import org.apache.paimon.predicate.{Predicate, PredicateBuilder}
+import org.apache.paimon.predicate.{Predicate, PredicateBuilder, VectorDistanceRange}
 import org.apache.paimon.spark.{PaimonBaseScan, PaimonRecordReaderIterator, PaimonScan, PostponeMergeInputScan, PostponeMergeOnRead, SparkCatalog, SparkGenericCatalog, SparkTable, SparkUtils}
 import org.apache.paimon.spark.catalog.{SparkBaseCatalog, SupportView}
 import org.apache.paimon.spark.catalyst.analysis.ResolvedPaimonView
@@ -32,12 +32,12 @@ import org.apache.paimon.spark.catalyst.optimizer.RepartitionLateralVectorSearch
 import org.apache.paimon.spark.catalyst.plans.logical.{CopyIntoLocationCommand, CopyIntoLocationSource, CopyIntoTableCommand, CreateOrReplaceTagCommand, CreatePaimonView, DeleteTagCommand, DropPaimonView, LateralVectorSearch, PaimonCallCommand, PaimonDropPartitions, PaimonTableValuedFunctions, RenameTagCommand, ResolvedIdentifier, ShowPaimonViews, ShowTagsCommand, TruncatePaimonTableWithFilter}
 import org.apache.paimon.spark.data.SparkInternalRow
 import org.apache.paimon.spark.format.PaimonFormatTable
-import org.apache.paimon.spark.read.VectorSearchResultUtils
+import org.apache.paimon.spark.read.{BatchReadTagCleanupListener, VectorRangeSearchStream, VectorSearchResultUtils}
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.table.{InnerTable, SpecialFields, Table}
-import org.apache.paimon.table.source.{BatchVectorSearchBuilder, DataSplit, InnerTableScan, PrimaryKeyScoredResult, PrimaryKeySearchPosition, PrimaryKeyVectorResult, ReadBuilder, VectorScan}
+import org.apache.paimon.table.source.{BatchVectorSearchBuilder, DataSplit, InnerTableScan, PrimaryKeyScoredResult, PrimaryKeySearchPosition, PrimaryKeyVectorResult, ReadBuilder, VectorRangeRead, VectorScan}
 import org.apache.paimon.types.RowType
-import org.apache.paimon.utils.RoaringNavigableMap64
+import org.apache.paimon.utils.{InstantiationUtil, RoaringNavigableMap64}
 
 import org.apache.spark.TaskContext
 import org.apache.spark.rdd.RDD
@@ -47,11 +47,11 @@ import org.apache.spark.sql.catalyst.analysis.{ResolvedNamespace, ResolvedTable}
 import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, Expression, GenericInternalRow, JoinedRow, PredicateHelper, UnsafeProjection}
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
-import org.apache.spark.sql.catalyst.plans.logical.{AddPartitions, CreateTableAsSelect, DescribeRelation, DropPartitions, LogicalPlan, RepairTable, ReplaceTable, ReplaceTableAsSelect, ShowCreateTable}
+import org.apache.spark.sql.catalyst.plans.logical.{AddPartitions, CreateTableAsSelect, DescribeRelation, DropPartitions, LogicalPlan, OneRowRelation, RepairTable, ReplaceTable, ReplaceTableAsSelect, ShowCreateTable}
 import org.apache.spark.sql.catalyst.plans.physical.{Distribution, UnspecifiedDistribution}
 import org.apache.spark.sql.catalyst.util.ArrayData
 import org.apache.spark.sql.connector.catalog.{Identifier, PaimonLookupCatalog, TableCatalog}
-import org.apache.spark.sql.execution.{FilterExec, GlobalLimitExec, LeafExecNode, PaimonDescribeTableExec, ProjectExec, SparkPlan, SparkStrategy, UnaryExecNode}
+import org.apache.spark.sql.execution.{FilterExec, GlobalLimitExec, LeafExecNode, PaimonDescribeTableExec, ProjectExec, SparkPlan, SparkStrategy, SQLExecution, UnaryExecNode}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Implicits, DataSourceV2Relation, DataSourceV2ScanRelation}
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeLike
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec}
@@ -140,7 +140,11 @@ case class PaimonStrategy(spark: SparkSession)
         lvs.projectList,
         lvs.projectOutput,
         lvs.searchFilters,
-        planLater(lvs.left)
+        planLater(lvs.left),
+        lvs.distanceRange,
+        rangePredicates = lvs.rangePredicates,
+        distributeConstantQuery =
+          lvs.standalone && lvs.queryVectorExpr.foldable && lvs.left.isInstanceOf[OneRowRelation]
       ) :: Nil
 
     case t @ ShowTagsCommand(PaimonCatalogAndIdentifier(catalog, ident)) =>
@@ -365,7 +369,10 @@ case class LateralVectorSearchExec(
     projectList: Seq[Expression],
     projectOutput: Seq[Attribute],
     searchFilters: Seq[Expression],
-    child: SparkPlan)
+    child: SparkPlan,
+    distanceRange: Option[VectorDistanceRange] = None,
+    rangePredicates: Seq[Predicate] = Nil,
+    distributeConstantQuery: Boolean = false)
   extends SparkPlan
   with PredicateHelper {
 
@@ -411,6 +418,10 @@ case class LateralVectorSearchExec(
   }
 
   override protected def doExecute(): RDD[InternalRow] = {
+    distanceRange match {
+      case Some(range) => return executeRange(range)
+      case None =>
+    }
     child.execute().mapPartitions {
       outerRows =>
         val queryVectorProjection = UnsafeProjection.create(Seq(queryVectorExpr), child.output)
@@ -443,6 +454,157 @@ case class LateralVectorSearchExec(
               }
             }
         }
+    }
+  }
+
+  private def executeRange(range: VectorDistanceRange): RDD[InternalRow] = {
+    val builder = innerTable
+      .newVectorSearchBuilder()
+      .withVectorColumn(columnName)
+      .withOptions(options.asJava)
+    if (rangePredicates.nonEmpty) {
+      builder.withFilter(PredicateBuilder.and(rangePredicates.asJava))
+    }
+    val rangeRead = builder.newBatchVectorRangeRead(range)
+    val tasks = rangeRead.plan().asScala.toVector
+    val spark = SparkSession.active
+    Option(rangeRead.createReadProtectionTag(tasks.asJava)).foreach {
+      name =>
+        val executionId =
+          Option(spark.sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)).map(_.toLong)
+        BatchReadTagCleanupListener
+          .getOrCreate(spark)
+          .registerCleanup(executionId, name, innerTable)
+    }
+    val batchSize =
+      Math.max(1, new CoreOptions(innerTable.options()).vectorSearchLateralJoinBatchSize())
+    val metadataColumns = PaimonMetadataColumn.VECTOR_SEARCH_META_COLUMNS
+      .filter(column => vectorSearchOutput.exists(_.name == column.name))
+    val dataNames = vectorSearchOutput
+      .map(_.name)
+      .filterNot(PaimonMetadataColumn.VECTOR_SEARCH_META_COLUMN_NAMES.contains)
+    val readType = innerTable.rowType().project(dataNames.asJava)
+    val resultType = new RowType(
+      (readType.getFields.asScala ++ metadataColumns.map(_.toPaimonDataField)).asJava)
+    val ordinals = vectorSearchOutput.map(attribute => resultType.getFieldIndex(attribute.name))
+
+    def searchPartition(
+        outerRows: Iterator[InternalRow],
+        partitionTasks: Seq[VectorRangeRead.Task]): Iterator[InternalRow] = {
+      if (partitionTasks.isEmpty) {
+        Iterator.empty
+      } else {
+        val stream = new VectorRangeSearchStream(rangeRead)
+        val tracker = new LateralVectorSearchReaderTracker
+        TaskContext.get().addTaskCompletionListener[Unit] {
+          _ =>
+            try stream.close()
+            finally tracker.closeCurrent()
+        }
+        val queryProjection = UnsafeProjection.create(Seq(queryVectorExpr), child.output)
+        val rightProjection =
+          UnsafeProjection.create(projectList, child.output ++ vectorSearchOutput)
+        val outputProjection = UnsafeProjection.create(output, output)
+        val sparkRow = SparkInternalRow.create(resultType)
+        val joined = new JoinedRow
+
+        outerRows.map(_.copy()).grouped(batchSize).flatMap {
+          rows =>
+            val queries = rows.flatMap {
+              row =>
+                toFloatArray(queryProjection(row).get(0, queryVectorExpr.dataType))
+                  .map(vector => LateralVectorSearchQuery(row, vector))
+            }
+            if (queries.isEmpty) {
+              Iterator.empty
+            } else {
+              stream.search(partitionTasks, queries.map(_.queryVector).toArray).flatMap {
+                chunk =>
+                  val outerRow = queries(chunk.query).outerRow
+                  def outputRow(right: InternalRow): InternalRow = {
+                    val projected = rightProjection(joined(outerRow, right))
+                    outputProjection(joined(outerRow, projected)).copy()
+                  }
+                  if (dataNames.isEmpty) {
+                    chunk.rowIds.indices.iterator.map {
+                      index =>
+                        val values = vectorSearchOutput
+                          .map {
+                            attribute =>
+                              if (attribute.name == PaimonMetadataColumn.ROW_ID_COLUMN) {
+                                Long.box(chunk.rowIds(index))
+                              } else {
+                                Float.box(chunk.scores(index))
+                              }
+                          }
+                          .toArray[Any]
+                        outputRow(new GenericInternalRow(values))
+                    }
+                  } else {
+                    val records =
+                      rangeRead.createBatchReader(chunk.task, chunk.rowIds, chunk.scores, readType)
+                    val reader =
+                      try {
+                        PaimonRecordReaderIterator(
+                          records,
+                          metadataColumns,
+                          null,
+                          scoredBatches = true)
+                      } catch {
+                        case scala.util.control.NonFatal(e) =>
+                          try records.close()
+                          catch {
+                            case scala.util.control.NonFatal(close) => e.addSuppressed(close)
+                          }
+                          throw e
+                      }
+                    val state = tracker.track(reader)
+                    new Iterator[InternalRow] {
+                      override def hasNext: Boolean = {
+                        val available = reader.hasNext
+                        if (!available) {
+                          state.closeOnce()
+                        }
+                        available
+                      }
+
+                      override def next(): InternalRow = {
+                        if (!hasNext) {
+                          throw new NoSuchElementException("Vector range rows are exhausted.")
+                        }
+                        val row = sparkRow.replace(reader.next())
+                        val values = vectorSearchOutput
+                          .zip(ordinals)
+                          .map { case (attribute, ordinal) => row.get(ordinal, attribute.dataType) }
+                          .toArray[Any]
+                        outputRow(new GenericInternalRow(values))
+                      }
+                    }
+                  }
+              }
+            }
+        }
+      }
+    }
+
+    if (tasks.isEmpty) {
+      spark.sparkContext.emptyRDD[InternalRow]
+    } else if (distributeConstantQuery) {
+      // The logical child is a bare OneRowRelation, so it can be synthesized per reference task.
+      // The split metadata uses Java's custom serialization even when the RDD uses Kryo.
+      val encodedTasks = tasks.map(InstantiationUtil.serializeObject)
+      spark.sparkContext
+        .parallelize(encodedTasks, encodedTasks.size)
+        .mapPartitions {
+          work =>
+            val loader = Thread.currentThread().getContextClassLoader
+            val decoded =
+              work.map(
+                bytes => InstantiationUtil.deserializeObject[VectorRangeRead.Task](bytes, loader))
+            searchPartition(Iterator.single(InternalRow.empty), decoded.toVector)
+        }
+    } else {
+      child.execute().mapPartitions(rows => searchPartition(rows, tasks))
     }
   }
 
