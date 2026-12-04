@@ -414,6 +414,63 @@ class PaimonOptionTest extends PaimonSparkTestBase {
     }
   }
 
+  test("Paimon Table Options: read the branch configured for the requested table") {
+    withTable("`sales(v2)`") {
+      sql("CREATE TABLE `sales(v2)` (id INT)")
+      sql(s"CALL paimon.sys.create_branch('$dbName0.`sales(v2)`', 'dev')")
+      sql("ALTER TABLE `sales(v2)$branch_dev` ADD COLUMNS (note STRING)")
+      sql("INSERT INTO `sales(v2)` VALUES (1)")
+      sql("INSERT INTO `sales(v2)$branch_dev` VALUES (2, 'dev-only')")
+
+      withSparkSQLConf(
+        "spark.paimon.branch" -> "main",
+        s"spark.paimon.paimon.$dbName0.sales(v2).branch" -> "dev") {
+        checkAnswer(sql("SELECT * FROM `sales(v2)`"), Row(2, "dev-only"))
+        checkAnswer(sql("SELECT * FROM `sales(v2)$branch_dev`"), Row(2, "dev-only"))
+      }
+
+      withSparkSQLConf(s"spark.paimon.spark_paimon_paimon.$dbName0.sales(v2).branch" -> "dev") {
+        checkAnswer(sql("SELECT * FROM `sales(v2)`"), Row(1))
+      }
+
+      def checkDevAuditLog(name: String): Unit = {
+        val result = sql(s"SELECT * FROM `$name`")
+        assert(result.columns.toSeq == Seq("rowkind", "id", "note"))
+        checkAnswer(result, Row("+I", 2, "dev-only"))
+      }
+
+      val databaseBranch = s"spark.paimon.paimon.$dbName0.*.branch"
+      withSparkSQLConf(databaseBranch -> "main") {
+        checkDevAuditLog("sales(v2)$branch_dev$audit_log")
+      }
+      val auditLogBranch = s"spark.paimon.paimon.$dbName0.sales(v2)$$audit_log.branch"
+      Seq(databaseBranch, auditLogBranch).foreach {
+        key =>
+          withSparkSQLConf(key -> "dev") {
+            checkDevAuditLog("sales(v2)$audit_log")
+          }
+      }
+    }
+  }
+
+  test("Paimon Table Options: read a snapshot from the configured branch") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT)")
+      sql(s"CALL paimon.sys.create_branch('$dbName0.t', 'dev')")
+      sql("INSERT INTO t VALUES (1)")
+      sql("INSERT INTO `t$branch_dev` VALUES (2)")
+      sql("INSERT INTO `t$branch_dev` VALUES (3)")
+
+      val tableOptions = s"spark.paimon.paimon.$dbName0.t"
+      withSparkSQLConf(s"$tableOptions.branch" -> "dev") {
+        checkAnswer(sql("SELECT id FROM t"), Seq(Row(2), Row(3)))
+        withSparkSQLConf(s"$tableOptions.scan.snapshot-id" -> "1") {
+          checkAnswer(sql("SELECT id FROM t"), Row(2))
+        }
+      }
+    }
+  }
+
   test("Paimon Table Options: query multiple tables with sql conf and table options") {
     sql("CREATE TABLE T1 (id INT)")
     sql("INSERT INTO T1 VALUES 1")
