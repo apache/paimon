@@ -251,21 +251,19 @@ public class DataEvolutionVectorScan implements VectorScan {
                                     : scoringIndexType));
         }
 
-        return new ScanPlan(splits, snapshot, new ArrayList<>(rangeGroups.values()));
+        return new ScanPlan(splits, snapshot, rangeGroups.size());
     }
 
     static final class ScanPlan implements Plan {
         private final List<VectorSearchSplit> splits;
         @Nullable private final Snapshot snapshot;
-        private final List<List<IndexFileMeta>> vectorIndexFileGroups;
+        private final int indexGroupCount;
 
         private ScanPlan(
-                List<VectorSearchSplit> splits,
-                @Nullable Snapshot snapshot,
-                List<List<IndexFileMeta>> vectorIndexFileGroups) {
+                List<VectorSearchSplit> splits, @Nullable Snapshot snapshot, int indexGroupCount) {
             this.splits = splits;
             this.snapshot = snapshot;
-            this.vectorIndexFileGroups = vectorIndexFileGroups;
+            this.indexGroupCount = indexGroupCount;
         }
 
         @Override
@@ -279,8 +277,8 @@ public class DataEvolutionVectorScan implements VectorScan {
             return snapshot;
         }
 
-        List<List<IndexFileMeta>> vectorIndexFileGroups() {
-            return vectorIndexFileGroups;
+        int indexGroupCount() {
+            return indexGroupCount;
         }
     }
 

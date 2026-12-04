@@ -40,10 +40,12 @@ import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.VectorRangeRead;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.InstantiationUtil;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -78,6 +80,7 @@ class LuminaVectorRangeReadTest {
         try (BatchTableWrite write = writeBuilder.newWrite();
                 BatchTableCommit commit = writeBuilder.newCommit()) {
             write.write(GenericRow.of(1, new GenericArray(new float[] {2, 0})));
+            write.write(GenericRow.of(2, new GenericArray(new float[] {2, 0})));
             commit.commit(write.prepareCommit());
         }
 
@@ -116,18 +119,25 @@ class LuminaVectorRangeReadTest {
                         .withVectorColumn("vec")
                         .newBatchVectorRangeRead(atMost(0.25));
         List<VectorRangeRead.Task> tasks = read.plan();
-        assertThat(tasks).hasSize(1);
+        assertThat(tasks).hasSize(2);
+        byte[] rawTask = InstantiationUtil.serializeObject(tasks.get(1));
+        assertThat(new String(rawTask, StandardCharsets.ISO_8859_1).contains(file.fileName()))
+                .as("raw task contains the index file descriptor")
+                .isFalse();
         List<Long> hits = new ArrayList<>();
-        read.searchBatch(
-                tasks.get(0),
-                new float[][] {{1, 0}, {2, 0}},
-                (query, ids, scores) -> {
-                    assertThat(query).isEqualTo(1);
-                    assertThat(scores).containsExactly(1.0F);
-                    for (long id : ids) {
-                        hits.add(id);
-                    }
-                });
-        assertThat(hits).containsExactly(0L);
+        for (VectorRangeRead.Task task : tasks) {
+            VectorRangeRead worker = InstantiationUtil.clone(read);
+            worker.searchBatch(
+                    InstantiationUtil.clone(task),
+                    new float[][] {{1, 0}, {2, 0}},
+                    (query, ids, scores) -> {
+                        assertThat(query).isEqualTo(1);
+                        assertThat(scores).containsExactly(1.0F);
+                        for (long id : ids) {
+                            hits.add(id);
+                        }
+                    });
+        }
+        assertThat(hits).containsExactlyInAnyOrder(0L, 1L);
     }
 }

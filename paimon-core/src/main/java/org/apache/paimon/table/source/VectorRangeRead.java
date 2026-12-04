@@ -60,7 +60,6 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
@@ -92,9 +91,8 @@ public final class VectorRangeRead implements Serializable {
     @Nullable private final PartitionPredicate partitionFilter;
     @Nullable private final Predicate filter;
     @Nullable private final Snapshot snapshot;
-    @Nullable private transient IndexVectorSearchSplit cachedMetricIndex;
     @Nullable private transient String cachedMetric;
-    private transient long cachedMetricSnapshotId;
+    @Nullable private transient Snapshot cachedMetricSnapshot;
 
     VectorRangeRead(
             FileStoreTable table,
@@ -133,13 +131,7 @@ public final class VectorRangeRead implements Serializable {
         if (plan.splits().isEmpty()) {
             return Collections.emptyList();
         }
-        List<IndexVectorSearchSplit> metricIndexes = metricIndexes(plan);
-        IndexVectorSearchSplit metricReference =
-                metricIndexes.isEmpty() ? null : metricIndexes.get(0);
-        Map<List<IndexFileMeta>, IndexVectorSearchSplit> unassigned = new LinkedHashMap<>();
-        for (IndexVectorSearchSplit index : metricIndexes) {
-            unassigned.put(index.vectorIndexFiles(), index);
-        }
+        int indexedTasks = 0;
         List<Source> sources = new ArrayList<>();
         for (VectorSearchSplit split : plan.splits()) {
             if (split instanceof IndexVectorSearchSplit) {
@@ -159,7 +151,6 @@ public final class VectorRangeRead implements Serializable {
         sources.sort(Comparator.comparingLong(source -> source.range.from));
         List<Task> tasks = new ArrayList<>();
         for (int i = 0; i < sources.size(); ) {
-            int firstSource = i;
             Source first = sources.get(i++);
             long end = first.range.to;
             boolean overlaps = false;
@@ -168,95 +159,44 @@ public final class VectorRangeRead implements Serializable {
                 end = Math.max(end, sources.get(i++).range.to);
             }
             if (!overlaps && first.indexed != null) {
-                unassigned.remove(first.indexed.vectorIndexFiles());
-                tasks.add(new Task(plan.snapshot(), first.indexed, metricReference));
+                tasks.add(new Task(plan.snapshot(), first.indexed));
+                indexedTasks++;
                 continue;
-            }
-            // Assign validation of each replaced index to the first raw task for this interval.
-            List<IndexVectorSearchSplit> replacedIndexes = new ArrayList<>();
-            for (int j = firstSource; j < i; j++) {
-                IndexVectorSearchSplit index = sources.get(j).indexed;
-                if (index != null) {
-                    unassigned.remove(index.vectorIndexFiles());
-                    replacedIndexes.add(index);
-                }
             }
             // Overlapping indexes can both emit a row ID. Score their union once from the data.
             for (long from = first.range.from; ; ) {
                 long to = from + Math.min(RAW_TASK_ROWS - 1, end - from);
-                Task task =
+                tasks.add(
                         new Task(
                                 plan.snapshot(),
                                 new RawVectorSearchSplit(
                                         Collections.singletonList(new Range(from, to)),
                                         Collections.emptyList(),
-                                        first.indexType),
-                                metricReference);
-                if (from == first.range.from) {
-                    task.metricChecks.addAll(replacedIndexes);
-                }
-                tasks.add(task);
+                                        first.indexType)));
                 if (to == end) {
                     break;
                 }
                 from = to + 1;
             }
         }
-        if (!tasks.isEmpty()) {
-            // Empty routers and indexes outside a raw-only partition still supply a metric.
-            tasks.get(0).metricChecks.addAll(unassigned.values());
+        if (indexedTasks > 0 && indexedTasks == plan.indexGroupCount()) {
+            // Every group has a task to validate it. Carry just the reference group's manifest key.
+            Source firstIndex =
+                    sources.stream().filter(source -> source.indexed != null).findFirst().get();
+            Pair<Range, String> reference = Pair.of(firstIndex.range, firstIndex.indexType);
+            tasks.forEach(task -> task.metricReference = reference);
         }
         return tasks;
     }
 
-    private List<IndexVectorSearchSplit> metricIndexes(DataEvolutionVectorScan.ScanPlan plan) {
-        List<List<IndexFileMeta>> indexes = plan.vectorIndexFileGroups();
-        Snapshot planSnapshot = plan.snapshot();
-        // Partition pruning can leave only unindexed rows in the query, but the
-        // vector field's index metric still applies to their scores.
-        if (indexes.isEmpty() && planSnapshot != null && partitionFilter != null) {
-            Map<Pair<Range, String>, List<IndexFileMeta>> groups = new HashMap<>();
-            for (IndexManifestEntry entry :
-                    table.store()
-                            .newIndexFileHandler()
-                            .scan(
-                                    planSnapshot,
-                                    candidate -> {
-                                        GlobalIndexMeta meta =
-                                                candidate.indexFile().globalIndexMeta();
-                                        return meta != null
-                                                && meta.indexFieldId() == vectorColumn.id();
-                                    })) {
-                IndexFileMeta file = entry.indexFile();
-                groups.computeIfAbsent(
-                                Pair.of(file.globalIndexMeta().rowRange(), file.indexType()),
-                                key -> new ArrayList<>())
-                        .add(file);
-            }
-            indexes = new ArrayList<>(groups.values());
-        }
-        List<IndexVectorSearchSplit> result = new ArrayList<>(indexes.size());
-        for (List<IndexFileMeta> files : indexes) {
-            GlobalIndexMeta meta = files.get(0).globalIndexMeta();
-            result.add(
-                    new IndexVectorSearchSplit(
-                            meta.rowRangeStart(),
-                            meta.rowRangeEnd(),
-                            files,
-                            Collections.emptyList()));
-        }
-        result.sort(
-                Comparator.comparingLong(IndexVectorSearchSplit::rowRangeStart)
-                        .thenComparing(index -> index.vectorIndexFiles().get(0).fileName()));
-        return result;
+    private static Pair<Range, String> groupKey(IndexFileMeta file) {
+        return Pair.of(checkNotNull(file.globalIndexMeta()).rowRange(), file.indexType());
     }
 
-    private synchronized String referenceMetric(
-            long snapshotId, IndexVectorSearchSplit index, Supplier<String> resolve) {
-        if (snapshotId != cachedMetricSnapshotId || !index.equals(cachedMetricIndex)) {
+    private synchronized String referenceMetric(Snapshot snapshot, Supplier<String> resolve) {
+        if (!snapshot.equals(cachedMetricSnapshot)) {
             cachedMetric = resolve.get();
-            cachedMetricIndex = index;
-            cachedMetricSnapshotId = snapshotId;
+            cachedMetricSnapshot = snapshot;
         }
         return cachedMetric;
     }
@@ -289,7 +229,8 @@ public final class VectorRangeRead implements Serializable {
 
     /**
      * Searches one task for the query batch. The query index identifies the input vector, and each
-     * callback contains at most one chunk of that query's scored row IDs.
+     * callback contains at most one chunk of that query's scored row IDs. Each index task checks
+     * its metric before emitting hits. A conflicting task can fail after other tasks have emitted.
      */
     public void searchBatch(Task task, float[][] queries, BatchVectorRangeSearch.Consumer consumer)
             throws IOException {
@@ -358,20 +299,15 @@ public final class VectorRangeRead implements Serializable {
 
         @Nullable private final Snapshot snapshot;
         private final VectorSearchSplit split;
-        @Nullable private final IndexVectorSearchSplit metricReference;
-        private final List<IndexVectorSearchSplit> metricChecks = new ArrayList<>();
+        @Nullable private Pair<Range, String> metricReference;
         @Nullable private transient String metric;
         private boolean protectedByCaller;
         @Nullable private transient List<FileGroup> fileGroups;
         @Nullable private transient IndexCandidates indexCandidates;
 
-        private Task(
-                @Nullable Snapshot snapshot,
-                VectorSearchSplit split,
-                @Nullable IndexVectorSearchSplit metricReference) {
+        private Task(@Nullable Snapshot snapshot, VectorSearchSplit split) {
             this.snapshot = snapshot;
             this.split = split;
-            this.metricReference = metricReference;
         }
 
         private synchronized String metric(Supplier<String> resolve) {
@@ -498,35 +434,74 @@ public final class VectorRangeRead implements Serializable {
         }
 
         private String resolveMetric(Task task) {
-            IndexVectorSearchSplit reference = task.metricReference;
-            if (reference == null) {
-                return rawSearchMetric(
-                        rawSearchIndexer(
-                                Collections.singletonList((RawVectorSearchSplit) task.split),
-                                null));
-            }
+            Pair<Range, String> reference = task.metricReference;
+            List<IndexFileMeta> local =
+                    task.split instanceof IndexVectorSearchSplit
+                            ? ((IndexVectorSearchSplit) task.split).vectorIndexFiles()
+                            : Collections.emptyList();
+            boolean ownsReference = !local.isEmpty() && groupKey(local.get(0)).equals(reference);
             String metric =
                     referenceMetric(
-                            checkNotNull(planSnapshot).id(),
-                            reference,
-                            () ->
-                                    rawSearchMetric(
-                                            createMetricIndexer(reference.vectorIndexFiles())));
-            if (task.split instanceof IndexVectorSearchSplit) {
-                checkMetric((IndexVectorSearchSplit) task.split, reference, metric);
-            }
-            for (IndexVectorSearchSplit index : task.metricChecks) {
-                checkMetric(index, reference, metric);
+                            checkNotNull(planSnapshot),
+                            () -> ownsReference ? storedMetric(local) : manifestMetric(task));
+            if (reference != null && !ownsReference && !local.isEmpty()) {
+                checkMetric(metric, storedMetric(local));
             }
             return metric;
         }
 
-        private void checkMetric(
-                IndexVectorSearchSplit index, IndexVectorSearchSplit reference, String metric) {
-            if (reference.vectorIndexFiles().equals(index.vectorIndexFiles())) {
-                return;
+        private String manifestMetric(Task task) {
+            // Overlaps and empty routers can leave groups without an index task. Validate those
+            // plans against the snapshot here, independently of which task the engine runs first.
+            List<IndexManifestEntry> entries = metricEntries(task.metricReference, partitionFilter);
+            if (entries.isEmpty() && partitionFilter != null && task.metricReference == null) {
+                // A partition with only raw rows still uses the indexed field's persisted metric.
+                entries = metricEntries(null, null);
             }
-            String stored = rawSearchMetric(createMetricIndexer(index.vectorIndexFiles()));
+            Map<Pair<Range, String>, List<IndexFileMeta>> groups = new HashMap<>();
+            for (IndexManifestEntry entry : entries) {
+                IndexFileMeta file = entry.indexFile();
+                groups.computeIfAbsent(groupKey(file), key -> new ArrayList<>()).add(file);
+            }
+            String metric = null;
+            for (List<IndexFileMeta> files : groups.values()) {
+                String stored = storedMetric(files);
+                if (metric != null) {
+                    checkMetric(metric, stored);
+                }
+                metric = stored;
+            }
+            if (metric != null) {
+                return metric;
+            }
+            checkArgument(task.metricReference == null, "Missing vector range metric reference.");
+            return rawSearchMetric(
+                    rawSearchIndexer(
+                            Collections.singletonList((RawVectorSearchSplit) task.split), null));
+        }
+
+        private List<IndexManifestEntry> metricEntries(
+                @Nullable Pair<Range, String> reference, @Nullable PartitionPredicate partitions) {
+            return table.store()
+                    .newIndexFileHandler()
+                    .scan(
+                            planSnapshot,
+                            entry -> {
+                                IndexFileMeta file = entry.indexFile();
+                                GlobalIndexMeta meta = file.globalIndexMeta();
+                                return meta != null
+                                        && meta.indexFieldId() == vectorColumn.id()
+                                        && (partitions == null
+                                                || partitions.test(entry.partition()))
+                                        && (reference == null || reference.equals(groupKey(file)));
+                            });
+        }
+
+        private String storedMetric(List<IndexFileMeta> files) {
+            return rawSearchMetric(createMetricIndexer(files));
+        }
+
+        private void checkMetric(String metric, String stored) {
             checkArgument(
                     metric.equals(stored),
                     "Vector range search found conflicting index metrics %s and %s.",
