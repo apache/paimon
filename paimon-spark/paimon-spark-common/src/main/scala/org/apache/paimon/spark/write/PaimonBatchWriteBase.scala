@@ -18,7 +18,7 @@
 
 package org.apache.paimon.spark.write
 
-import org.apache.paimon.Snapshot
+import org.apache.paimon.{CoreOptions, Snapshot}
 import org.apache.paimon.io.{CompactIncrement, DataFileMeta, DataIncrement}
 import org.apache.paimon.spark.{PaimonDeletedRecordsTaskMetric, SparkTypeUtils}
 import org.apache.paimon.spark.commands.SparkDataFileMeta
@@ -69,6 +69,22 @@ abstract class PaimonBatchWriteBase(
     builder
   }
 
+  /**
+   * Copy-on-write rewrites are written write-only, as in the V1 row-level commands: a compaction in
+   * the writer would also rewrite files that this commit deletes. Commits stay on `table`, so they
+   * still expire snapshots.
+   */
+  private val writeTable: FileStoreTable = copyOnWriteScan match {
+    case Some(_) =>
+      table.copyWithoutTimeTravel(Collections.singletonMap(CoreOptions.WRITE_ONLY.key(), "true"))
+    case None => table
+  }
+
+  private val dataWriteBuilder: BatchWriteBuilder =
+    if (copyOnWriteScan.isDefined) writeTable.newBatchWriteBuilder() else batchWriteBuilder
+
+  private lazy val writeOptions: CoreOptions = writeTable.coreOptions()
+
   private val writeRowTracking: Boolean =
     coreOptions.rowTrackingEnabled() && copyOnWriteScan.isDefined
 
@@ -88,10 +104,10 @@ abstract class PaimonBatchWriteBase(
         createPaimonMetadataAwareDataWriter(uriReaderFactory)
       } else {
         PaimonV2DataWriter(
-          batchWriteBuilder,
+          dataWriteBuilder,
           writeSchema,
           dataSchema,
-          coreOptions,
+          writeOptions,
           uriReaderFactory)
       }
     }
@@ -100,12 +116,12 @@ abstract class PaimonBatchWriteBase(
   private def createPaimonMetadataAwareDataWriter(
       uriReaderFactory: UriReaderFactory): PaimonV2DataWriter = {
     new PaimonV2MetadataAwareDataWriter(
-      batchWriteBuilder,
+      dataWriteBuilder,
       writeSchema,
       rtWriteSchema,
       dataSchema,
       rtMetadataSchema,
-      coreOptions,
+      writeOptions,
       uriReaderFactory,
       rtPaimonWriteType)
   }

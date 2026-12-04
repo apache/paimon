@@ -642,6 +642,27 @@ abstract class DeleteFromTableTestBase extends PaimonSparkTestBase {
     }
   }
 
+  test("Paimon delete: rewriting files of a fixed-bucket append table does not compact them") {
+    for (fullCompaction <- Seq(false, true)) {
+      withTable("t") {
+        val props = if (fullCompaction) ", 'full-compaction.delta-commits' = '1'" else ""
+        sql(
+          s"CREATE TABLE t (id INT, v STRING) TBLPROPERTIES ('bucket' = '1', 'bucket-key' = 'id'$props)")
+        sql("INSERT INTO t VALUES (1, 'a'), (5, 'e')")
+        // With the rewritten file the bucket holds 5 files, the default compaction.min.file-num.
+        Seq(2, 3, 4).foreach(i => sql(s"INSERT INTO t VALUES ($i, 'v$i')"))
+        val table = loadTable("t")
+        val before = table.latestSnapshot().get().id
+
+        sql("DELETE FROM t WHERE id = 1")
+        checkAnswer(sql("SELECT id FROM t ORDER BY id"), Seq(Row(2), Row(3), Row(4), Row(5)))
+        val latestSnapshot = table.latestSnapshot().get()
+        assert(latestSnapshot.id == before + 1)
+        assert(latestSnapshot.commitKind.equals(Snapshot.CommitKind.OVERWRITE))
+      }
+    }
+  }
+
   test("Paimon delete: pk dv table commit kind") {
     withTable("t") {
       sql(
