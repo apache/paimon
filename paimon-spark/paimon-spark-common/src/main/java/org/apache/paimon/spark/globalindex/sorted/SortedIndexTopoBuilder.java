@@ -220,33 +220,48 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                                 taskIdField,
                                 buildTasks,
                                 taskSplits);
-                if (RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType)) {
-                    input = withRTreeKeys(spark, input, keyExtractor);
+                boolean rtree = RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType);
+                if (rtree) {
+                    // Reuse the computed keys for range sampling and shuffle writes.
+                    input = withRTreeKeys(spark, input, keyExtractor).persist();
                 }
-                Dataset<Row> partitioned =
-                        sortBuildTaskInput(
-                                input, partitionNum, taskIdField, indexField.name(), compressNulls);
-                Map<Long, SortedBuildTask> buildTasksById = new HashMap<>();
-                for (SortedBuildTask task : buildTasks) {
-                    buildTasksById.put(task.taskId, task);
+                try {
+                    Dataset<Row> partitioned =
+                            sortBuildTaskInput(
+                                    input,
+                                    partitionNum,
+                                    taskIdField,
+                                    indexField.name(),
+                                    compressNulls);
+                    Map<Long, SortedBuildTask> buildTasksById = new HashMap<>();
+                    for (SortedBuildTask task : buildTasks) {
+                        buildTasksById.put(task.taskId, task);
+                    }
+                    JavaRDD<Row> sortedRows = partitioned.javaRDD();
+                    if (compressNulls) {
+                        sortedRows = sortedRows.mapPartitions(NullBitmapShuffle::expandRows);
+                    }
+                    JavaRDD<byte[]> written =
+                            sortedRows
+                                    .map(
+                                            row ->
+                                                    (InternalRow)
+                                                            (new SparkRow(normalizedReadType, row)))
+                                    .mapPartitions(
+                                            (FlatMapFunction<Iterator<InternalRow>, byte[]>)
+                                                    iter ->
+                                                            buildSortedIndexes(
+                                                                    iter,
+                                                                    serializedWriter,
+                                                                    buildTasksById,
+                                                                    partitionKeyNum,
+                                                                    scanSnapshotId));
+                    allMessages.addAll(CommitMessageSerializer.deserializeAll(written.collect()));
+                } finally {
+                    if (rtree) {
+                        input.unpersist(false);
+                    }
                 }
-                JavaRDD<Row> sortedRows = partitioned.javaRDD();
-                if (compressNulls) {
-                    sortedRows = sortedRows.mapPartitions(NullBitmapShuffle::expandRows);
-                }
-                JavaRDD<byte[]> written =
-                        sortedRows
-                                .map(row -> (InternalRow) (new SparkRow(normalizedReadType, row)))
-                                .mapPartitions(
-                                        (FlatMapFunction<Iterator<InternalRow>, byte[]>)
-                                                iter ->
-                                                        buildSortedIndexes(
-                                                                iter,
-                                                                serializedWriter,
-                                                                buildTasksById,
-                                                                partitionKeyNum,
-                                                                scanSnapshotId));
-                allMessages.addAll(CommitMessageSerializer.deserializeAll(written.collect()));
             }
             addDeletedIndexMessages(allMessages, scanResult.deletedIndexEntries());
             return allMessages;
