@@ -25,47 +25,21 @@ import org.apache.paimon.options.MemorySize;
 /** Options for immutable, partitioned XY R-tree indexes. */
 public class RTreeIndexOptions {
 
-    public static final ConfigOption<Integer> PAGE_SIZE =
-            ConfigOptions.key("rtree-index.page-size")
-                    .intType()
-                    .defaultValue(256)
-                    .withDescription("Maximum entries in an R-tree page, from 2 to 4096.");
-
-    public static final ConfigOption<Integer> PARTITION_ROW_COUNT =
-            ConfigOptions.key("rtree-index.partition-row-count")
-                    .intType()
-                    .defaultValue(65536)
-                    .withDescription(
-                            "Maximum source rows buffered per R-tree file, from 1 to 1048576.");
-
-    public static final ConfigOption<Integer> READ_CACHE_PAGES =
-            ConfigOptions.key("rtree-index.read-cache-pages")
-                    .intType()
-                    .defaultValue(16)
-                    .withDescription(
-                            "Legacy shared cache limit in pages of the configured page size. "
-                                    + "Used only when explicitly set and read-cache-size is absent.");
-
-    public static final ConfigOption<MemorySize> READ_CACHE_SIZE =
-            ConfigOptions.key("rtree-index.read-cache-size")
+    public static final ConfigOption<MemorySize> BLOCK_SIZE =
+            ConfigOptions.key("rtree-index.block-size")
                     .memoryType()
-                    .defaultValue(MemorySize.ofMebiBytes(8))
-                    .withDescription(
-                            "Maximum cached page bytes shared by all readers from one indexer. "
-                                    + "Zero disables caching.");
+                    .defaultValue(MemorySize.ofKibiBytes(64))
+                    .withDescription("Maximum size in bytes of a tree block.");
 
-    public static final ConfigOption<Integer> READ_FILE_CONCURRENCY =
-            ConfigOptions.key("rtree-index.read-file-concurrency")
-                    .intType()
-                    .defaultValue(4)
-                    .withDescription(
-                            "Maximum index files read concurrently across readers sharing an indexer.");
-
-    public static final ConfigOption<MemorySize> READ_BATCH_SIZE =
-            ConfigOptions.key("rtree-index.read-batch-size")
+    public static final ConfigOption<MemorySize> CACHE_SIZE =
+            ConfigOptions.key("rtree-index.cache-size")
                     .memoryType()
-                    .defaultValue(MemorySize.ofMebiBytes(1))
-                    .withDescription(
-                            "Maximum page bytes per read batch, from 4 KiB to 16 MiB. "
-                                    + "A batch always accommodates at least one page.");
+                    .defaultValue(MemorySize.ofMebiBytes(128))
+                    .withDescription("The cache size to use for the R-tree index.");
+
+    public static final ConfigOption<Double> HIGH_PRIORITY_POOL_RATIO =
+            ConfigOptions.key("rtree-index.high-priority-pool-ratio")
+                    .doubleType()
+                    .defaultValue(0.1)
+                    .withDescription("The high priority pool ratio for the R-tree index.");
 }

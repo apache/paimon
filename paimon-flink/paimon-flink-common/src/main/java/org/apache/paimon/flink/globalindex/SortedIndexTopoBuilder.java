@@ -19,6 +19,7 @@
 package org.apache.paimon.flink.globalindex;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -41,6 +42,7 @@ import org.apache.paimon.flink.utils.StreamExecutionEnvironmentUtils;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScanResult;
+import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexWriter;
 import org.apache.paimon.globalindex.sorted.SortedIndexOptions;
@@ -94,6 +96,7 @@ import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.shardSplitsB
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.splitByContiguousRowRange;
 import static org.apache.paimon.io.CompactIncrement.emptyIncrement;
 import static org.apache.paimon.io.DataIncrement.deleteIndexIncrement;
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** The topology builder for sorted indexes in Flink. */
 public class SortedIndexTopoBuilder {
@@ -103,7 +106,9 @@ public class SortedIndexTopoBuilder {
     static final Partitioner<Integer> BUILD_TASK_PARTITIONER =
             (taskId, numPartitions) -> Math.floorMod(taskId, numPartitions);
     private static final HashSet<String> SUPPORTED_INDEX_TYPES =
-            new HashSet<>(Arrays.asList("btree", "bitmap", "multivalue"));
+            new HashSet<>(
+                    Arrays.asList(
+                            "btree", "bitmap", "multivalue", RTreeGlobalIndexerFactory.IDENTIFIER));
 
     public static boolean supports(String indexType) {
         return SUPPORTED_INDEX_TYPES.contains(indexType);
@@ -197,8 +202,7 @@ public class SortedIndexTopoBuilder {
             DataType indexFieldType = sortReadType.getTypeAt(indexFieldPos);
 
             // 3. Calculate maximum parallelism bound
-            long recordsPerRange =
-                    indexOptions.get(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE);
+            long rowsPerFile = indexWriter.targetRecordsPerFile();
             int maxParallelism =
                     indexOptions.get(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM);
 
@@ -213,10 +217,14 @@ public class SortedIndexTopoBuilder {
                     partitionRangeSplits.entrySet()) {
                 BinaryRow partition = partitionEntry.getKey();
                 byte[] partitionBytes = binaryRowSerializer.serializeToBytes(partition);
+                // With one key per source row, range-sort each contiguous row-ID range,
+                // including composite BTree keys. Files rolled by the writer share that range.
                 Map<Range, List<Split>> ranges =
-                        keyExtractor.isIdentity() && sourceReadType.getFieldCount() == 1
+                        keyExtractor.oneKeyPerRow()
                                 ? partitionEntry.getValue()
-                                : shardSplitsByRowRange(partitionEntry.getValue(), recordsPerRange);
+                                // Multivalue sorts each shard locally and writes one file per
+                                // shard, so rowsPerFile sets the shard size.
+                                : shardSplitsByRowRange(partitionEntry.getValue(), rowsPerFile);
                 for (Map.Entry<Range, List<Split>> entry : ranges.entrySet()) {
                     Range range = entry.getKey();
                     List<Split> rangeSplits = entry.getValue();
@@ -253,7 +261,7 @@ public class SortedIndexTopoBuilder {
                             keyExtractor,
                             coreOptions,
                             sortReadType,
-                            recordsPerRange,
+                            rowsPerFile,
                             maxParallelism);
 
             List<IndexManifestEntry> deletedIndexEntries = scanResult.deletedIndexEntries();
@@ -304,10 +312,30 @@ public class SortedIndexTopoBuilder {
             PartitionPredicate partitionPredicate,
             Options userOptions)
             throws Exception {
+        Snapshot snapshot = null;
+        FileStoreTable commitTable = table;
+        if (RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType)) {
+            checkArgument(
+                    table.coreOptions().dataEvolutionEnabled(), "R-tree requires Data Evolution.");
+            snapshot = table.snapshotManager().latestSnapshot();
+            if (snapshot == null || snapshot.nextRowId() == null || snapshot.nextRowId() <= 0) {
+                return;
+            }
+            commitTable =
+                    table.copy(
+                            Collections.singletonMap(
+                                    CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
+                                    Long.toString(snapshot.id())));
+        }
+        Snapshot buildSnapshot = snapshot;
         if (buildIndex(
                 env,
-                () -> new SortedGlobalIndexScanner(table, indexType, userOptions),
-                table,
+                () -> {
+                    SortedGlobalIndexScanner scanner =
+                            new SortedGlobalIndexScanner(table, indexType, userOptions);
+                    return buildSnapshot == null ? scanner : scanner.withSnapshot(buildSnapshot);
+                },
+                commitTable,
                 definitions,
                 indexType,
                 partitionPredicate,
@@ -332,9 +360,9 @@ public class SortedIndexTopoBuilder {
             GlobalIndexKeyExtractor keyExtractor,
             CoreOptions coreOptions,
             RowType readType,
-            long recordsPerRange,
+            long rowsPerFile,
             int maxParallelism) {
-        int parallelism = calculateParallelism(buildTasks, recordsPerRange, maxParallelism);
+        int parallelism = calculateParallelism(buildTasks, rowsPerFile, maxParallelism);
 
         DataStream<SortedSplitTask> sourceStream =
                 StreamExecutionEnvironmentUtils.fromData(
@@ -354,7 +382,7 @@ public class SortedIndexTopoBuilder {
                 sortRows(
                         env,
                         rowDataStream,
-                        keyExtractor.isIdentity() && sourceReadType.getFieldCount() == 1,
+                        keyExtractor.oneKeyPerRow(),
                         taskIdPos,
                         indexFieldPos,
                         coreOptions,
@@ -383,14 +411,14 @@ public class SortedIndexTopoBuilder {
     private static DataStream<InternalRow> sortRows(
             StreamExecutionEnvironment env,
             DataStream<InternalRow> input,
-            boolean identity,
+            boolean rangeSort,
             int taskIdPos,
             int indexFieldPos,
             CoreOptions coreOptions,
             RowType readType,
             boolean compressNulls,
             int parallelism) {
-        if (!identity) {
+        if (!rangeSort) {
             // Only co-location by build task is required here. Using keyBy in batch mode makes
             // Flink insert another managed-memory sorter before Paimon's heap-and-spill sorter.
             // Materialize the repartition result so batch scheduling can reuse slots between the
@@ -457,7 +485,7 @@ public class SortedIndexTopoBuilder {
     }
 
     static int calculateParallelism(
-            List<SortedBuildTask> buildTasks, long recordsPerRange, int maxParallelism) {
+            List<SortedBuildTask> buildTasks, long rowsPerFile, int maxParallelism) {
         long totalRecords = 0;
         for (SortedBuildTask task : buildTasks) {
             long count = task.rowRange.count();
@@ -468,7 +496,7 @@ public class SortedIndexTopoBuilder {
             }
         }
 
-        long parallelism = Math.max(totalRecords / recordsPerRange, 1);
+        long parallelism = Math.max(totalRecords / rowsPerFile, 1);
         return (int) Math.min(parallelism, maxParallelism);
     }
 

@@ -5389,7 +5389,8 @@ public class CoreOptions implements Serializable {
      * Resolves implementation defaults and field overrides for either table mode.
      *
      * <p>The shared field JSON object takes precedence over the legacy JSON object. Short keys are
-     * qualified with the implementation's existing option prefix.
+     * qualified with the implementation's existing option prefix. Fully qualified sorted index
+     * options in the shared field JSON keep their {@code sorted-index.} prefix.
      */
     public Options globalIndexOptions(@Nullable String type, String column) {
         Options resolved = new Options(options.toMap(), options);
@@ -5418,7 +5419,11 @@ public class CoreOptions implements Serializable {
                 checkArgument(
                         value != null, "%s value for key %s must not be null.", optionKey, key);
                 String qualified =
-                        key.startsWith(prefix) || key.startsWith("fields.") ? key : prefix + key;
+                        key.startsWith(prefix)
+                                        || key.startsWith("fields.")
+                                        || (shared && key.startsWith("sorted-index."))
+                                ? key
+                                : prefix + key;
                 String previous = resolved.get(qualified);
                 checkArgument(
                         shared || previous == null || previous.equals(value),

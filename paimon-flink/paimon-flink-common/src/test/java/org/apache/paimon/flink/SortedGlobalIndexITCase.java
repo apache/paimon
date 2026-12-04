@@ -396,14 +396,14 @@ public class SortedGlobalIndexITCase extends CatalogITCaseBase {
                                                         .size()
                                                 == 2)
                         .collect(Collectors.toList());
-        assertThat(compositeEntries).isNotEmpty();
         assertThat(compositeEntries)
+                .hasSizeGreaterThan(1)
                 .allSatisfy(
                         entry -> {
                             assertThat(entry.indexFile().globalIndexMeta().getIndexedFieldIds())
                                     .containsExactly(2, 1);
-                            assertThat(entry.indexFile().globalIndexMeta().rowRange().count())
-                                    .isLessThanOrEqualTo(13);
+                            assertThat(entry.indexFile().globalIndexMeta().rowRange())
+                                    .isEqualTo(new Range(0, 41));
                         });
         assertThat(compositeEntries.stream().mapToLong(entry -> entry.indexFile().rowCount()).sum())
                 .isEqualTo(42);

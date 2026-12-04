@@ -44,7 +44,9 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Queue;
+import java.util.function.UnaryOperator;
 
+import static org.apache.paimon.geo.WkbTestUtils.point;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
@@ -124,6 +126,66 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
     }
 
     @Test
+    public void testRTreeTaskWriterUsesSharedFileRotation() throws Exception {
+        catalog.createTable(
+                identifier(),
+                Schema.newBuilder()
+                        .column("geom", DataTypes.GEOMETRY())
+                        .column("id", DataTypes.INT())
+                        .build(),
+                false);
+        Options options = new Options();
+        options.set(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE, 100L);
+        options.set(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM, 8);
+        options.setString(
+                "fields.geom.index-options",
+                "{\"sorted-index.records-per-file\":5,\"sorted-index.build.max-parallelism\":2}");
+        SortedGlobalIndexWriter writer =
+                new SortedGlobalIndexWriter(getTableDefault(), "rtree", options)
+                        .withIndexFields(Collections.singletonList("geom"));
+        assertThat(writer.targetRecordsPerFile()).isEqualTo(5);
+        assertThat(writer.indexOptions().get(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM))
+                .isEqualTo(2);
+
+        try (SortedSingleColumnIndexWriter task = writer.createTaskWriter(new Range(0, 6))) {
+            task.write(null, 0);
+            task.write(GenericRow.of(null, 0.0, 0.0, 0.0, 0.0), 1);
+            writer.keyExtractor()
+                    .extract(
+                            point(1, 1),
+                            key -> {
+                                for (long rowId = 2; rowId < 7; rowId++) {
+                                    task.write(key, rowId);
+                                }
+                            });
+            assertThat(task.finish())
+                    .allSatisfy(entries -> assertThat(entries).hasSize(1))
+                    .flatExtracting(entries -> entries)
+                    .extracting(ResultEntry::rowCount)
+                    .containsExactly(6L, 1L);
+        }
+
+        SortedGlobalIndexWriter defaultRTreeWriter =
+                new SortedGlobalIndexWriter(getTableDefault(), "rtree")
+                        .withIndexFields(Collections.singletonList("geom"));
+        SortedGlobalIndexWriter defaultBTreeWriter =
+                new SortedGlobalIndexWriter(getTableDefault(), "btree")
+                        .withIndexFields(Collections.singletonList("id"));
+        assertThat(defaultRTreeWriter.recordsPerRange())
+                .isEqualTo(defaultBTreeWriter.recordsPerRange())
+                .isEqualTo(30_000_000L);
+
+        Options invalidOptions = new Options();
+        invalidOptions.set(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE, 0L);
+        SortedGlobalIndexWriter invalidWriter =
+                new SortedGlobalIndexWriter(getTableDefault(), "rtree", invalidOptions)
+                        .withIndexFields(Collections.singletonList("geom"));
+        assertThatThrownBy(() -> invalidWriter.createTaskWriter(new Range(0, 2)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("sorted-index.records-per-file");
+    }
+
+    @Test
     public void testSingleColumnWriterRotationPreservesResultGroups() throws Exception {
         GlobalIndexSingleColumnWriter first = mock(GlobalIndexSingleColumnWriter.class);
         GlobalIndexSingleColumnWriter second = mock(GlobalIndexSingleColumnWriter.class);
@@ -138,7 +200,7 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
         Queue<GlobalIndexSingleColumnWriter> writers =
                 new ArrayDeque<>(Arrays.asList(first, second));
         SortedSingleColumnIndexWriter rotatingWriter =
-                new SortedSingleColumnIndexWriter(2, writers::remove);
+                new SortedSingleColumnIndexWriter(2, writers::remove, UnaryOperator.identity());
 
         rotatingWriter.write(10, 0);
         rotatingWriter.write(20, 1);
@@ -164,7 +226,8 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
                 .thenReturn(
                         Collections.singletonList(new ResultEntry("memory://test/index", 5, null)));
         SortedSingleColumnIndexWriter taskWriter =
-                SortedSingleColumnIndexWriter.forSourceRowCount(5, writer);
+                SortedSingleColumnIndexWriter.forSourceRowCount(
+                        5, writer, UnaryOperator.identity());
 
         taskWriter.write(10, 0);
         taskWriter.write(20, 0);
@@ -182,7 +245,8 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
                 .thenReturn(
                         Collections.singletonList(new ResultEntry("memory://test/index", 3, null)));
         SortedSingleColumnIndexWriter taskWriter =
-                SortedSingleColumnIndexWriter.forSourceRowCount(3, writer);
+                SortedSingleColumnIndexWriter.forSourceRowCount(
+                        3, writer, UnaryOperator.identity());
 
         List<List<ResultEntry>> results = taskWriter.finish();
 
@@ -198,7 +262,7 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
                         GlobalIndexSingleColumnWriter.class,
                         org.mockito.Mockito.withSettings().extraInterfaces(Closeable.class));
         SortedSingleColumnIndexWriter rotatingWriter =
-                new SortedSingleColumnIndexWriter(2, () -> activeWriter);
+                new SortedSingleColumnIndexWriter(2, () -> activeWriter, UnaryOperator.identity());
         rotatingWriter.write(10, 0);
 
         assertThat(rotatingWriter).isInstanceOf(AutoCloseable.class);

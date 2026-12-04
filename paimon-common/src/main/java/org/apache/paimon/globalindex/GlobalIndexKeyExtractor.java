@@ -34,9 +34,20 @@ public interface GlobalIndexKeyExtractor extends Serializable {
     /** Emits normalized keys. Implementations may ignore null source values and null elements. */
     void extract(@Nullable Object sourceValue, KeyConsumer consumer) throws IOException;
 
+    /** Converts a sorted key to the input accepted by the index file writer. */
+    @Nullable
+    default Object toWriterKey(@Nullable Object sortedKey) {
+        return sortedKey;
+    }
+
     /** Whether extraction emits exactly the source value, including null. */
     default boolean isIdentity() {
         return false;
+    }
+
+    /** Whether every source row contributes exactly one key, which may be null. */
+    default boolean oneKeyPerRow() {
+        return isIdentity();
     }
 
     /** Creates an extractor which emits exactly one key for every source value, including null. */

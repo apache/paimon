@@ -108,8 +108,13 @@ public class SortedGlobalIndexWriter implements Serializable {
     }
 
     public long recordsPerRange() {
-        return (long)
-                (indexOptions.get(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE) * FLOATING);
+        return (long) (targetRecordsPerFile() * FLOATING);
+    }
+
+    public long targetRecordsPerFile() {
+        long target = indexOptions.get(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE);
+        checkArgument(target > 0, "sorted-index.records-per-file must be positive.");
+        return target;
     }
 
     public Options indexOptions() {
@@ -137,10 +142,12 @@ public class SortedGlobalIndexWriter implements Serializable {
 
     /** Creates a task writer which owns file rotation and source-row coverage semantics. */
     public SortedSingleColumnIndexWriter createTaskWriter(Range rowRange) throws IOException {
-        if (keyExtractor.isIdentity()) {
-            return new SortedSingleColumnIndexWriter(recordsPerRange(), this::createWriter);
+        if (keyExtractor.oneKeyPerRow()) {
+            return new SortedSingleColumnIndexWriter(
+                    recordsPerRange(), this::createWriter, keyExtractor::toWriterKey);
         }
-        return SortedSingleColumnIndexWriter.forSourceRowCount(rowRange.count(), createWriter());
+        return SortedSingleColumnIndexWriter.forSourceRowCount(
+                rowRange.count(), createWriter(), keyExtractor::toWriterKey);
     }
 
     public GlobalIndexSingleColumnWriter createWriter() throws IOException {
