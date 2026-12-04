@@ -103,6 +103,26 @@ public class KvLayoutTest {
         assertThat(why.toString()).contains("amount");
     }
 
+    @Test
+    public void testRefusesNullableKeys() {
+        RowType nullableKey =
+                new RowType(
+                        Arrays.asList(
+                                new DataField(
+                                        SpecialFields.KEY_FIELD_ID_START,
+                                        SpecialFields.KEY_FIELD_PREFIX + "k",
+                                        DataTypes.INT())));
+        RowType value =
+                new RowType(
+                        Arrays.asList(
+                                new DataField(0, "k", DataTypes.INT()),
+                                new DataField(1, "qty", DataTypes.INT())));
+        StringBuilder why = new StringBuilder();
+
+        assertThat(KvLayout.of(nullableKey, value, options(), why)).isNull();
+        assertThat(why.toString()).contains("nullable key column");
+    }
+
     private static CoreOptions options() {
         Options options = new Options();
         options.set("file.format", "parquet");

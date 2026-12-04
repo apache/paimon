@@ -51,23 +51,19 @@ export CUDF_HOME=$CUDF_DIR/libcudf RMM_HOME=$CUDF_DIR/librmm
 export LD_LIBRARY_PATH=$(find $CUDF_DIR -name '*.so*' -type f -printf '%h\n' | sort -u | paste -sd:)
 ```
 
-**2. A TornadoVM SDK with the cuDF tasks.** The Parquet tasks this module uses need
-beehive-lab/TornadoVM#1329: Paimon's `_VALUE_KIND` is an `INT(8)` column, and compactions mix files
-written by parquet-mr and by libcudf. Until a release contains it, build the SDK from that PR, with
-the environment from step 1 so that the cuDF library is built too:
+**2. A TornadoVM SDK with the cuDF tasks.** The Parquet tasks this module uses need TornadoVM 8.2.0
+or later, which contains beehive-lab/TornadoVM#1329: Paimon's `_VALUE_KIND` is an `INT(8)` column, and
+compactions mix files written by parquet-mr and by libcudf. Install the CUDA SDK with SDKMAN:
 
 ```bash
-git clone https://github.com/beehive-lab/TornadoVM.git && cd TornadoVM
-git fetch origin pull/1329/head:cudf-1329 && git checkout cudf-1329
-export JAVA_HOME=/path/to/jdk-25
-make BACKEND=cuda
-source setvars.sh            # sets TORNADOVM_HOME to the SDK under dist/
+sdk install tornadovm 8.2.0-jdk22plus-cuda
+export TORNADOVM_HOME=$HOME/.sdkman/candidates/tornadovm/8.2.0-jdk22plus-cuda
+export PATH=$TORNADOVM_HOME/bin:$PATH
 tornado --devices            # lists the GPU
 ls $TORNADOVM_HOME/lib/libtornado-cudf.so
 ```
 
-Once a release contains #1329, `sdk install tornadovm <version>-jdk22plus-cuda` (SDKMAN) replaces
-this step. Always point `TORNADOVM_HOME` at a versioned SDK directory, not at SDKMAN's `current`.
+Always point `TORNADOVM_HOME` at a versioned SDK directory, not at SDKMAN's `current`.
 
 **3. Run the JVM with TornadoVM.** Add the SDK's argument file, and give TornadoVM device memory for
 the largest batch (about 150 bytes a row for six columns):
@@ -102,7 +98,7 @@ rewriter is used from Java jobs such as the one above.
 ## Build and test
 
 The module needs JDK 22 or later and is built with `-Pgpu`. The device test runs in a TornadoVM JVM.
-That means TornadoVM 8.1 with beehive-lab/TornadoVM#1329, and libcudf 26.08 on `LD_LIBRARY_PATH`.
+That means TornadoVM 8.2.0 or later, and libcudf 26.08 on `LD_LIBRARY_PATH`.
 Run it on its own:
 
 ```bash

@@ -295,6 +295,11 @@ final class KvLayout {
             if (!KEY_TYPES.contains(field.type().getTypeRoot())) {
                 return "key column " + field;
             }
+            if (field.type().isNullable()) {
+                // The device sorts, compares and bounds key payloads without their validity, so a
+                // NULL key would merge with the key whose payload it shares (primary-key.nullable).
+                return "nullable key column " + field;
+            }
         }
         for (DataField field : valueType.getFields()) {
             if (!VALUE_TYPES.contains(field.type().getTypeRoot())) {
