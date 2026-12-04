@@ -137,8 +137,14 @@ class FilteredRowIdReader {
             // A bbox on this field may have supplied candidates for a sibling geometry comparison.
             return leaf.transform() instanceof GeometryIntersectsTransform
                     || (!rtreeFields.isEmpty()
-                            && !RTreeGlobalIndexerFactory.canEvaluate(leaf)
-                            && !Collections.disjoint(rtreeFields, collectFieldIds(rowType, leaf)))
+                            && collectFieldIds(rowType, leaf).stream()
+                                    .filter(rtreeFields::contains)
+                                    .map(rowType::getField)
+                                    .anyMatch(
+                                            field ->
+                                                    !RTreeGlobalIndexerFactory.canEvaluate(
+                                                            Collections.singletonList(field),
+                                                            leaf)))
                     || function instanceof Contains
                     || function instanceof EndsWith
                     || function instanceof Like;

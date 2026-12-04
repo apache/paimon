@@ -42,6 +42,8 @@ import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.predicate.BBoxIntersects;
+import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
@@ -69,6 +71,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -90,6 +93,32 @@ class RTreeGlobalIndexTableTest extends DataEvolutionTestBase {
                 .option("scalar-index.search-mode", "full")
                 .option("rtree-index.block-size", "92 b")
                 .build();
+    }
+
+    @Test
+    void testDeferredPlanningKeepsDataForIncompatibleQueryCrs() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        write(table, GenericRow.of(0, point(1, 2)));
+        buildIndex(table, new Range(0, 0));
+        table =
+                getTableDefault()
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.GLOBAL_INDEX_QUERY_IN_READER_ENABLED.key(),
+                                        "true"));
+
+        Predicate otherCrs =
+                new LeafPredicate(
+                        BBoxIntersects.INSTANCE,
+                        DataTypes.GEOMETRY("EPSG:4326"),
+                        1,
+                        "geom",
+                        Arrays.asList(40.0, 40.0, 50.0, 50.0));
+
+        assertThat(table.newReadBuilder().withFilter(otherCrs).newScan().plan().splits())
+                .hasSize(1)
+                .allMatch(DataSplit.class::isInstance);
     }
 
     @ParameterizedTest

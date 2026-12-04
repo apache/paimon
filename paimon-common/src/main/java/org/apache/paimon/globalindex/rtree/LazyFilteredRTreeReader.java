@@ -105,7 +105,7 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitBBoxIntersects(
             FieldRef fieldRef, double minX, double minY, double maxX, double maxY) {
-        if (!fieldRef.type().equals(field.type())) {
+        if (!RTreeGlobalIndexerFactory.matchesField(field, fieldRef)) {
             return unsupported();
         }
         BoundingBox query = BoundingBox.of(minX, minY, maxX, maxY);
@@ -116,12 +116,18 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitIsNull(FieldRef fieldRef) {
+        if (!RTreeGlobalIndexerFactory.matchesField(field, fieldRef)) {
+            return unsupported();
+        }
         return visitSelectedFiles(
                 selectFiles(meta -> meta.nulls > 0), RTreeIndexReader::visitIsNull);
     }
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitIsNotNull(FieldRef fieldRef) {
+        if (!RTreeGlobalIndexerFactory.matchesField(field, fieldRef)) {
+            return unsupported();
+        }
         return visitSelectedFiles(
                 selectFiles(meta -> meta.nonNulls > 0), RTreeIndexReader::visitIsNotNull);
     }

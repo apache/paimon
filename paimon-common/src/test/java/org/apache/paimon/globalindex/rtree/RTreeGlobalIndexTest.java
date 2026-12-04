@@ -40,7 +40,9 @@ import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.globalindex.sorted.SortedIndexOptions;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.BBoxIntersects;
 import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.sort.hilbert.HilbertIndexer;
@@ -471,6 +473,47 @@ class RTreeGlobalIndexTest {
             assertThat(opens).hasValue(4);
         } finally {
             executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void testPlanningAndReaderAgreeOnIndexedField() throws Exception {
+        RTreeGlobalIndexer indexer = indexer(2, 0);
+        List<GlobalIndexIOMeta> files = write(indexer, Collections.singletonList(point(1, 2)));
+        List<DataField> fields = Collections.singletonList(field);
+        RTreeGlobalIndexerFactory factory = new RTreeGlobalIndexerFactory();
+        List<Object> disjointBox = Arrays.asList(40.0, 40.0, 50.0, 50.0);
+        LeafPredicate otherCrs =
+                new LeafPredicate(
+                        BBoxIntersects.INSTANCE,
+                        DataTypes.GEOMETRY("EPSG:4326"),
+                        ref.index(),
+                        ref.name(),
+                        disjointBox);
+        LeafPredicate notNull =
+                new LeafPredicate(
+                        BBoxIntersects.INSTANCE,
+                        field.type().notNull(),
+                        ref.index(),
+                        ref.name(),
+                        disjointBox);
+
+        assertThat(RTreeGlobalIndexerFactory.canEvaluate(fields, otherCrs)).isFalse();
+        assertThat(RTreeGlobalIndexerFactory.canEvaluate(fields, notNull)).isTrue();
+        assertThat(RTreeGlobalIndexerFactory.canEvaluate(Collections.emptyList(), notNull))
+                .isFalse();
+        assertThat(factory.selectFiles(fields, otherCrs, files)).containsExactlyElementsOf(files);
+        assertThat(factory.selectFiles(fields, notNull, files)).isEmpty();
+
+        try (GlobalIndexReader reader = reader(indexer, files, 1)) {
+            assertThat(
+                            reader.visitBBoxIntersects(
+                                            otherCrs.fieldRefOptional().get(), 0, 0, 2, 3)
+                                    .join())
+                    .isEmpty();
+            assertRows(
+                    reader.visitBBoxIntersects(notNull.fieldRefOptional().get(), 0, 0, 2, 3),
+                    Collections.singletonList(0L));
         }
     }
 
