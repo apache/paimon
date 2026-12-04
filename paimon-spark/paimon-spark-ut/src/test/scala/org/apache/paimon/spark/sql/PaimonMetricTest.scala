@@ -224,6 +224,47 @@ class PaimonMetricTest extends PaimonSparkTestBase with ScanPlanHelper {
     }
   }
 
+  test("Paimon Metric: escaped identifiers keep distinct JMX metrics") {
+    val tables = Seq(
+      (Identifier.create("metrics", "a.table.orders"), "database.metrics.table.a%2Etable%2Eorders"),
+      (Identifier.create("metrics.table.a", "orders"), "database.metrics%2Etable%2Ea.table.orders"),
+      (
+        Identifier.create("metrics", "a%2Etable%2Eorders"),
+        "database.metrics.table.a%252Etable%252Eorders"),
+      (
+        Identifier.create("metrics%2Etable%2Ea", "orders"),
+        "database.metrics%252Etable%252Ea.table.orders")
+    )
+
+    try {
+      tables.zipWithIndex.foreach {
+        case ((identifier, _), index) =>
+          val database = identifier.getDatabaseName
+          val table = s"`$database`.`${identifier.getObjectName}`"
+          sql(s"CREATE DATABASE IF NOT EXISTS `$database`")
+          sql(s"CREATE TABLE $table (id INT)")
+          val values = (0 to index).map(id => s"($id)").mkString(", ")
+          sql(s"INSERT INTO $table VALUES $values")
+      }
+
+      val server = ManagementFactory.getPlatformMBeanServer
+      val names = server.queryNames(new ObjectName("paimon:*"), null)
+      tables.zipWithIndex.foreach {
+        case ((_, path), index) =>
+          val metricPath = s"commit.$path.lastDeltaRecordsAppended"
+          val objectName = names.toArray.collectFirst {
+            case name: ObjectName if name.getKeyProperty("name") == metricPath => name
+          }
+          assert(objectName.isDefined, s"JMX metric missing: $metricPath")
+          assert(server.getAttribute(objectName.get, "Value") == (index + 1).toLong)
+      }
+    } finally {
+      tables.map(_._1.getDatabaseName).distinct.foreach {
+        database => sql(s"DROP DATABASE IF EXISTS `$database` CASCADE")
+      }
+    }
+  }
+
   test("Paimon Metric: V1 commit metrics are exposed through JMX") {
     withSparkSQLConf("spark.paimon.write.use-v2-write" -> "false") {
       withTable("T_V1_JMX") {
