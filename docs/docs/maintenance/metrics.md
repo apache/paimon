@@ -123,13 +123,50 @@ with labels including `database="my_database"` and `table="word_count"`.
     </tbody>
 </table>
 
-### Preserve Prometheus Metric Names During an Upgrade
+### Upgrade Existing Metrics Consumers
 
-Adding the `database` group changes Flink Prometheus metric names from
+Full Flink metric identifiers gain `.database.<database_name>` after `.paimon`.
+Logical scopes change from `...paimon.table.<group>` to `...paimon.database.table.<group>`.
+
+#### Update Flink Reporter Filters
+
+Flink's [reporter filters](https://nightlies.apache.org/flink/flink-docs-release-1.20/docs/deployment/metric_reporters/)
+match logical scope separately from metric name and type. In
+`metrics.reporter.<name>.filter.includes` and `metrics.reporter.<name>.filter.excludes`,
+replace `*.paimon.table.*` with `*.paimon.database.table.*`. Old includes can drop
+metrics; old excludes can start allowing them. Accept both scopes during rollout:
+
+```yaml
+metrics.reporter.my_reporter.filter.includes: '*.paimon.table.*:*:*;*.paimon.database.table.*:*:*'
+```
+
+Use the configured reporter name and retain existing name/type restrictions and other
+filter entries. Remove the old scope after all jobs are upgraded.
+
+#### Preserve Prometheus Label Values
+
+Flink 1.20.1's default Prometheus and PrometheusPushGateway label filtering maps
+`test-db` and `test_db` to `test_db`. Same-named tables sharing an operator can overwrite
+each other's metrics; closing one metric group can remove the other's series.
+Before relabeling, set this for each affected reporter and restart the affected
+JobManagers and TaskManagers:
+
+```yaml
+metrics.reporter.my_reporter.filterLabelValueCharacters: false
+```
+
+This preserves all reporter label values, including job, operator, and table labels.
+Review queries expecting sanitized values and check the
+[Prometheus label requirements](https://prometheus.io/docs/concepts/data_model/#metric-names-and-labels).
+
+#### Preserve Prometheus Metric Names During an Upgrade
+
+Prometheus metric names change from
 `flink_..._paimon_table_...` to `flink_..._paimon_database_table_...`.
-Before upgrading Paimon in Flink jobs, add the following
+To preserve old names, add this
 [metric relabeling](https://prometheus.io/docs/prometheus/latest/configuration/configuration/#metric_relabel_configs)
-rule under each existing `scrape_configs` job that scrapes Flink JobManagers or TaskManagers:
+rule to existing `scrape_configs` jobs scraping Flink JobManagers, TaskManagers, or
+the Pushgateway receiving Flink metrics:
 
 ```yaml
 metric_relabel_configs:
@@ -140,33 +177,28 @@ metric_relabel_configs:
     action: replace
 ```
 
-Merge this rule into any existing `metric_relabel_configs` list, before rules that
-filter on the old metric names. Keep the existing target discovery configuration.
-Use `metric_relabel_configs` because this rewrite operates on scraped samples.
-If you customize Flink's metric scope, adapt the regex to match the exported names.
+Place it before rules filtering on old names; adapt the regex for customized scopes.
+It retains `database` and supports old and upgraded jobs. Relabeling cannot recover
+metrics dropped or merged inside Flink.
 
-For example, the TaskManager commit metric above is stored as
-`flink_taskmanager_job_task_operator_paimon_table_commit_lastCommitDuration`,
-while retaining `database="my_database"` and `table="word_count"`.
-Old metric names do not match the rule and remain unchanged, so the rule supports
-a rollout with both old and upgraded Flink jobs.
+1. Apply the Flink reporter settings above, validate Prometheus configuration with
+   `promtool check config prometheus.yml`, and [reload Prometheus](https://prometheus.io/docs/prometheus/latest/configuration/configuration/).
+2. Upgrade connectors; verify expected metric names, distinct database labels, and
+   successful scrapes.
+3. Keep the rule until dashboards, recording rules, and alerts use the new names.
 
-1. Add the rule, validate the configuration with `promtool check config prometheus.yml`,
-   and [reload Prometheus](https://prometheus.io/docs/prometheus/latest/configuration/configuration/)
-   before upgrading the Flink connectors.
-2. Confirm that existing scrape targets are healthy and that dashboards and alerts
-   still receive the old metric names, then upgrade the connectors. After upgrading,
-   verify that those names remain present with the `database` label and that scrapes
-   still succeed.
-3. Keep the rule while dashboards, recording rules, and alerting rules use the old
-   names. Remove it only when those consumers are ready to use the new names.
-
-The rule preserves metric-name selectors, but the added `database` label creates
+The added `database` label and changed label values create
 [new time series](https://prometheus.io/docs/concepts/data_model/#metric-names-and-labels).
-Range queries such as `rate()` need fresh samples, and alerts that retain this label
-can restart their pending (`for`) period. Review label-sensitive joins and rules
-before rollout. Retain `database` to distinguish same-named tables in different
-databases; dropping it can cause series collisions.
+Review label-sensitive joins and rules: `rate()` needs fresh samples and alert `for`
+timers may restart. Retain `database` to distinguish same-named tables.
+
+#### Update Other Flink Reporters
+
+InfluxDB measurement names, JMX domains, and OpenTelemetry metric names gain a
+`database` scope component, with database values in tags, properties, or attributes.
+Graphite paths and Slf4j identifiers gain `.database.<database_name>` after `.paimon`.
+Update backend queries and exporter mappings; Prometheus relabeling only affects
+Prometheus ingestion.
 
 ## Bridging To Spark
 
