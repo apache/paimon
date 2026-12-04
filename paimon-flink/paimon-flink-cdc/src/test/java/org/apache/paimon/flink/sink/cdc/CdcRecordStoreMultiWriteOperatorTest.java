@@ -781,6 +781,30 @@ public class CdcRecordStoreMultiWriteOperatorTest {
 
     @Test
     @Timeout(30)
+    public void testRejectRetractionWithoutPartitionValue() throws Exception {
+        OneInputStreamOperatorTestHarness<CdcMultiplexRecord, MultiTableCommittable> harness =
+                createTestHarness(catalogLoader);
+        harness.open();
+
+        Map<String, String> data = new HashMap<>();
+        data.put("pt", null);
+        data.put("k", "1");
+        data.put("v", null);
+        CdcMultiplexRecord record =
+                CdcMultiplexRecord.fromCdcRecord(
+                        databaseName,
+                        firstTable.getObjectName(),
+                        CdcRecord.withKnownFields(
+                                RowKind.DELETE, data, Collections.singleton("k")));
+
+        assertThatThrownBy(() -> harness.processElement(record, 1))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("partition key 'pt' is needed");
+        harness.close();
+    }
+
+    @Test
+    @Timeout(30)
     public void testRestoreWithoutDatabaseName() throws Exception {
         // Preserve the exact legacy union-state behavior: every restored subtask receives every
         // state value. This is compatible with old savepoints, but does not provide unique bucket

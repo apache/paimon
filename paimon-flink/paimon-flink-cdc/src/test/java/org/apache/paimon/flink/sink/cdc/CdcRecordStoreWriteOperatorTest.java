@@ -21,6 +21,7 @@ package org.apache.paimon.flink.sink.cdc;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.flink.sink.Committable;
 import org.apache.paimon.flink.sink.CommittableTypeInfo;
+import org.apache.paimon.flink.sink.StoreSinkWrite;
 import org.apache.paimon.flink.sink.StoreSinkWriteImpl;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
@@ -43,6 +44,7 @@ import org.apache.paimon.utils.TraceableFileIO;
 
 import org.apache.flink.api.common.ExecutionConfig;
 import org.apache.flink.api.common.typeutils.TypeSerializer;
+import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.runtime.state.JavaSerializer;
 import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness;
 import org.junit.jupiter.api.AfterEach;
@@ -55,6 +57,7 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -259,6 +262,299 @@ public class CdcRecordStoreWriteOperatorTest {
         return RowType.of(new DataType[] {DataTypes.INT(), complexType}, new String[] {"k", "v"});
     }
 
+    @Test
+    @Timeout(30)
+    public void testRejectPartialRetractionThatCannotBeApplied() throws Exception {
+        assertRejected(new Options(), "partition key 'region'", true);
+        assertRejected(options("sequence.field", "ts"), "sequence field 'ts'", true);
+        // With ignore-delete, the aggregation merge engine would add each update to the row.
+        assertRejected(
+                options("merge-engine", "aggregation"),
+                "aggregation.remove-record-on-delete",
+                false);
+        // partial-update with no sequence group and no remove-record-on-delete must be rejected;
+        // the merge engine would throw at compaction time if the delete reached it.
+        assertRejected(
+                options("merge-engine", "partial-update"),
+                "partial-update.remove-record-on-delete",
+                true);
+        assertRejected(
+                options("merge-engine", "partial-update", "fields.ts.sequence-group", "v"),
+                "sequence group",
+                true);
+        // The NOT NULL check rejects the NULL partition value even with ignore-delete.
+        assertRejected(
+                createTable(DataTypes.STRING().notNull(), true, new Options()),
+                "partition key 'region'",
+                false);
+        // For deduplicate, the NOT NULL check of a retraction covers only key and sequence fields.
+        assertRejected(
+                createTable(DataTypes.STRING().notNull(), false, options("sequence.field", "ts")),
+                "sequence field 'ts'",
+                true);
+        // A partition key in the primary key is NOT NULL by default, nullable on request.
+        assertRejected(
+                createPartitionedTable(Arrays.asList("k", "region"), new Options()),
+                "partition key 'region'",
+                false);
+        assertRejected(
+                createPartitionedTable(
+                        Arrays.asList("k", "region"), options("primary-key.nullable", "true")),
+                "partition key 'region'",
+                true);
+        // A primary key field other than the document key: NOT NULL by default, nullable on
+        // request.
+        assertRejected(
+                createTable(Arrays.asList("k", "ts"), new Options()),
+                "primary key field 'ts'",
+                false);
+        assertRejected(
+                createTable(Arrays.asList("k", "ts"), options("primary-key.nullable", "true")),
+                "primary key field 'ts'",
+                true);
+        // The CDC writer keeps the value a record carries for a generated column, so a NULL
+        // generated partition value misses the row even if the column is computed from the key.
+        assertRejected(
+                createGeneratedRegionTable("CAST(k AS STRING)"), "partition key 'region'", true);
+    }
+
+    @Test
+    @Timeout(30)
+    public void testAcceptRetractionsThatCanBeApplied() throws Exception {
+        // A full row carries every field, even a NULL one. A key image may include the partition.
+        assertAccepted(createRegionTable(new Options()), new CdcRecord(RowKind.DELETE, row()));
+        assertAccepted(createRegionTable(new Options()), keyOnlyDelete("k", "region"));
+        assertAccepted(createTable(new Options()), keyOnlyDelete("k"));
+        assertAccepted(createTable(options("sequence.field", "ts")), keyOnlyDelete("k", "ts"));
+        assertAccepted(
+                createTable(
+                        options(
+                                "merge-engine",
+                                "aggregation",
+                                "aggregation.remove-record-on-delete",
+                                "true")),
+                keyOnlyDelete("k"));
+        assertAccepted(
+                createTable(
+                        options(
+                                "merge-engine",
+                                "partial-update",
+                                "partial-update.remove-record-on-delete",
+                                "true")),
+                keyOnlyDelete("k"));
+        // A field that the record does not carry is filled the same way for the stored row.
+        Map<String, String> withoutRegion = row();
+        withoutRegion.remove("region");
+        assertAccepted(
+                createRegionTable(new Options()),
+                CdcRecord.withKnownFields(
+                        RowKind.DELETE, withoutRegion, Collections.singleton("k")));
+        assertAccepted(
+                createGeneratedRegionTable("UPPER(ts)"),
+                CdcRecord.withKnownFields(
+                        RowKind.DELETE, withoutRegion, Collections.singleton("k")));
+        // Retracting has no effect on fields that ignore retractions, as for a full row.
+        assertAccepted(
+                createTable(
+                        options(
+                                "merge-engine",
+                                "aggregation",
+                                "fields.region.ignore-retract",
+                                "true",
+                                "fields.ts.ignore-retract",
+                                "true",
+                                "fields.v.ignore-retract",
+                                "true")),
+                keyOnlyDelete("k"));
+        // ignore-delete drops retractions before the merge engine sees them.
+        for (String engine : Arrays.asList("deduplicate", "aggregation", "first-row")) {
+            assertAccepted(
+                    createRegionTable(options("merge-engine", engine, "ignore-delete", "true")),
+                    keyOnlyDelete("k"));
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testIgnoreDeleteAdviceFollowsTheWriter() throws Exception {
+        // Advised: for deduplicate, the writer checks only key and sequence fields of a DELETE.
+        assertAccepted(
+                createTable(
+                        DataTypes.STRING().notNull(),
+                        false,
+                        options("sequence.field", "ts", "ignore-delete", "true")),
+                keyOnlyDelete("k"));
+        // Not advised: the writer checks every NOT NULL field of a cross-partition table.
+        OneInputStreamOperatorTestHarness<CdcRecord, Committable> harness =
+                createTestHarness(
+                        createTable(
+                                DataTypes.STRING().notNull(),
+                                true,
+                                options("ignore-delete", "true")));
+        harness.open();
+        assertThatThrownBy(() -> harness.processElement(keyOnlyDelete("k"), 1))
+                .hasStackTraceContaining("Cannot write null to non-null column(region)");
+        harness.close();
+    }
+
+    @Test
+    @Timeout(30)
+    public void testDynamicBucketRejectsPartialRetraction() throws Exception {
+        Options options = options("sequence.field", "ts");
+        options.set(CoreOptions.BUCKET, -1);
+        FileStoreTable table = createTable(options);
+        CdcDynamicBucketWriteOperator.Factory factory =
+                new CdcDynamicBucketWriteOperator.Factory(
+                        table, storeSinkWriteProvider(), commitUser);
+        OneInputStreamOperatorTestHarness<Tuple2<CdcRecord, Integer>, Committable> harness =
+                new OneInputStreamOperatorTestHarness<>(factory, new JavaSerializer<>());
+        harness.setup(new CommittableTypeInfo().createSerializer(new ExecutionConfig()));
+        harness.open();
+
+        assertThatThrownBy(() -> harness.processElement(Tuple2.of(keyOnlyDelete("k"), 0), 1))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("sequence field 'ts'");
+
+        harness.close();
+    }
+
+    private void assertRejected(Options options, String reason, boolean ignoreDeleteHelps)
+            throws Exception {
+        boolean partitioned = reason.startsWith("partition key");
+        assertRejected(
+                createTable(DataTypes.STRING(), partitioned, options), reason, ignoreDeleteHelps);
+    }
+
+    private void assertRejected(FileStoreTable table, String reason, boolean ignoreDeleteHelps)
+            throws Exception {
+        OneInputStreamOperatorTestHarness<CdcRecord, Committable> harness =
+                createTestHarness(table);
+        harness.open();
+        try {
+            assertThatThrownBy(() -> harness.processElement(keyOnlyDelete("k"), 1))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("carries only fields [k]")
+                    .hasMessageContaining(reason)
+                    .satisfies(
+                            e ->
+                                    assertThat(e.getMessage().contains("'ignore-delete' = 'true'"))
+                                            .isEqualTo(ignoreDeleteHelps));
+        } finally {
+            harness.close();
+        }
+    }
+
+    private void assertAccepted(FileStoreTable table, CdcRecord record) throws Exception {
+        OneInputStreamOperatorTestHarness<CdcRecord, Committable> harness =
+                createTestHarness(table);
+        harness.open();
+        harness.processElement(record, 1);
+        harness.close();
+    }
+
+    private static Options options(String... keyValues) {
+        Options options = new Options();
+        for (int i = 0; i < keyValues.length; i += 2) {
+            options.setString(keyValues[i], keyValues[i + 1]);
+        }
+        return options;
+    }
+
+    private FileStoreTable createGeneratedRegionTable(String expression) throws Exception {
+        tablePath = new Path(TraceableFileIO.SCHEME + "://" + tempDir + "/" + UUID.randomUUID());
+        return createFileStoreTable(
+                new RowType(
+                        Arrays.asList(
+                                new DataField(0, "k", DataTypes.INT().notNull()),
+                                new DataField(
+                                        1, "region", DataTypes.STRING(), null, null, expression),
+                                new DataField(2, "ts", DataTypes.STRING()),
+                                new DataField(3, "v", DataTypes.INT()))),
+                Collections.singletonList("region"),
+                Collections.singletonList("k"),
+                new Options());
+    }
+
+    private FileStoreTable createRegionTable(Options options) throws Exception {
+        return createTable(DataTypes.STRING(), true, options);
+    }
+
+    private FileStoreTable createTable(Options options) throws Exception {
+        return createTable(DataTypes.STRING(), false, options);
+    }
+
+    private FileStoreTable createPartitionedTable(List<String> primaryKeys, Options options)
+            throws Exception {
+        tablePath = new Path(TraceableFileIO.SCHEME + "://" + tempDir + "/" + UUID.randomUUID());
+        return createFileStoreTable(
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.INT().notNull(),
+                            DataTypes.STRING(),
+                            DataTypes.STRING(),
+                            DataTypes.INT()
+                        },
+                        new String[] {"k", "region", "ts", "v"}),
+                Collections.singletonList("region"),
+                primaryKeys,
+                options);
+    }
+
+    private FileStoreTable createTable(List<String> primaryKeys, Options options) throws Exception {
+        tablePath = new Path(TraceableFileIO.SCHEME + "://" + tempDir + "/" + UUID.randomUUID());
+        return createFileStoreTable(
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.INT().notNull(),
+                            DataTypes.STRING(),
+                            DataTypes.STRING(),
+                            DataTypes.INT()
+                        },
+                        new String[] {"k", "region", "ts", "v"}),
+                Collections.emptyList(),
+                primaryKeys,
+                options);
+    }
+
+    private FileStoreTable createTable(DataType regionType, boolean partitioned, Options options)
+            throws Exception {
+        // Each table gets its own path, so one test can create several.
+        tablePath = new Path(TraceableFileIO.SCHEME + "://" + tempDir + "/" + UUID.randomUUID());
+        return createFileStoreTable(
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.INT().notNull(),
+                            regionType,
+                            DataTypes.STRING(),
+                            DataTypes.INT()
+                        },
+                        new String[] {"k", "region", "ts", "v"}),
+                partitioned ? Collections.singletonList("region") : Collections.emptyList(),
+                Collections.singletonList("k"),
+                options);
+    }
+
+    private static Map<String, String> row() {
+        Map<String, String> data = new HashMap<>();
+        data.put("k", "1");
+        data.put("region", null);
+        data.put("ts", null);
+        data.put("v", null);
+        return data;
+    }
+
+    private static CdcRecord keyOnlyDelete(String... knownFields) {
+        Map<String, String> data = row();
+        if (Arrays.asList(knownFields).contains("region")) {
+            data.put("region", "east");
+        }
+        if (Arrays.asList(knownFields).contains("ts")) {
+            data.put("ts", "5");
+        }
+        return CdcRecord.withKnownFields(
+                RowKind.DELETE, data, new HashSet<>(Arrays.asList(knownFields)));
+    }
+
     private CdcRecord recordWithValue(String value) {
         Map<String, String> data = new HashMap<>();
         data.put("k", "1");
@@ -362,19 +658,7 @@ public class CdcRecordStoreWriteOperatorTest {
             FileStoreTable table) throws Exception {
         CdcRecordStoreWriteOperator.Factory operatorFactory =
                 new CdcRecordStoreWriteOperator.Factory(
-                        table,
-                        (t, commitUser, state, ioManager, memoryPoolFactory, metricGroup) ->
-                                new StoreSinkWriteImpl(
-                                        t,
-                                        commitUser,
-                                        state,
-                                        ioManager,
-                                        false,
-                                        false,
-                                        true,
-                                        memoryPoolFactory,
-                                        metricGroup),
-                        commitUser);
+                        table, storeSinkWriteProvider(), commitUser);
         TypeSerializer<CdcRecord> inputSerializer = new JavaSerializer<>();
         TypeSerializer<Committable> outputSerializer =
                 new CommittableTypeInfo().createSerializer(new ExecutionConfig());
@@ -382,6 +666,20 @@ public class CdcRecordStoreWriteOperatorTest {
                 new OneInputStreamOperatorTestHarness<>(operatorFactory, inputSerializer);
         harness.setup(outputSerializer);
         return harness;
+    }
+
+    private static StoreSinkWrite.Provider storeSinkWriteProvider() {
+        return (t, commitUser, state, ioManager, memoryPoolFactory, metricGroup) ->
+                new StoreSinkWriteImpl(
+                        t,
+                        commitUser,
+                        state,
+                        ioManager,
+                        false,
+                        false,
+                        true,
+                        memoryPoolFactory,
+                        metricGroup);
     }
 
     private FileStoreTable createFileStoreTable(
