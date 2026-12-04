@@ -224,14 +224,16 @@ class GeneratedColumnITCase extends CatalogITCaseBase {
                         Row.of("kind_lower=insert"), Row.of("kind_lower=delete"));
     }
 
-    @Test
-    void testChangelogMetadataRejectsStaticGeneratedPartition() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"INSERT INTO", "EXPLAIN PLAN FOR INSERT INTO"})
+    void testChangelogMetadataRejectsStaticGeneratedPartition(String statement) throws Exception {
         createGeneratedChangelogLog();
 
         assertThatThrownBy(
                         () ->
                                 tEnv.executeSql(
-                                        "INSERT INTO event_log PARTITION (kind_lower = 'fixed') "
+                                        statement
+                                                + " event_log PARTITION (kind_lower = 'fixed') "
                                                 + "(id, original_kind, emitted_ms) VALUES "
                                                 + "(1, CAST(NULL AS STRING), CAST(NULL AS BIGINT))"))
                 .isInstanceOf(ValidationException.class)

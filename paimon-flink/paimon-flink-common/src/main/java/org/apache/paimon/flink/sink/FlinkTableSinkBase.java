@@ -264,21 +264,8 @@ public abstract class FlinkTableSinkBase
             supplied.add(kind);
             supplied.add(time);
             for (DataField field : rowType.getFields()) {
-                String name = field.name();
-                if (field.generationExpression() == null
-                        || name.equals(kind)
-                        || name.equals(time)) {
-                    continue;
-                }
-                List<String> sources = GeneratedColumn.create(rowType, field).sourceNames();
-                if (sources.contains(kind) || sources.contains(time)) {
-                    if (staticPartitions.containsKey(name)) {
-                        throw new ValidationException(
-                                "sink.changelog-as-append cannot assign a static partition to '"
-                                        + name
-                                        + "' because it depends on changelog metadata.");
-                    }
-                    supplied.remove(name);
+                if (dependsOnChangelogMetadata(rowType, field, kind, time)) {
+                    supplied.remove(field.name());
                 }
             }
         }
@@ -338,6 +325,13 @@ public abstract class FlinkTableSinkBase
         org.apache.paimon.types.RowType rowType = table.rowType();
         new ChangelogAsAppend(toLogicalType(rowType), kind, time);
         for (DataField field : rowType.getFields()) {
+            if (staticPartitions.containsKey(field.name())
+                    && dependsOnChangelogMetadata(rowType, field, kind, time)) {
+                throw new ValidationException(
+                        "sink.changelog-as-append cannot assign a static partition to '"
+                                + field.name()
+                                + "' because it depends on changelog metadata.");
+            }
             if (field.defaultValue() != null
                     && !field.name().equals(kind)
                     && !field.name().equals(time)) {
@@ -346,6 +340,17 @@ public abstract class FlinkTableSinkBase
                                 + field.name());
             }
         }
+    }
+
+    private static boolean dependsOnChangelogMetadata(
+            org.apache.paimon.types.RowType rowType, DataField field, String kind, String time) {
+        if (field.generationExpression() == null
+                || field.name().equals(kind)
+                || field.name().equals(time)) {
+            return false;
+        }
+        List<String> sources = GeneratedColumn.create(rowType, field).sourceNames();
+        return sources.contains(kind) || sources.contains(time);
     }
 
     protected FlinkSinkBuilder createSinkBuilder() {

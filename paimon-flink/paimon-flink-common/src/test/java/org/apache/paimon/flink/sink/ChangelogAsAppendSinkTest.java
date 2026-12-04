@@ -185,6 +185,27 @@ class ChangelogAsAppendSinkTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"LOWER(kind)", "CAST(emitted_ms AS STRING)"})
+    void rejectsStaticMetadataDerivedPartitionDuringNegotiation(String expression) {
+        FileStoreTable table = table(true, Collections.emptyMap(), false);
+        List<DataField> fields = new ArrayList<>(table.rowType().getFields());
+        fields.add(
+                new DataField(3, "partition_value", new VarCharType(VarCharType.MAX_LENGTH))
+                        .newGenerationExpression(expression));
+        when(table.rowType()).thenReturn(new RowType(fields));
+        when(table.partitionKeys()).thenReturn(Collections.singletonList("partition_value"));
+        FlinkTableSink sink =
+                new FlinkTableSink(ObjectIdentifier.of("catalog", "db", "log"), table, null);
+
+        sink.applyStaticPartition(Collections.singletonMap("partition_value", "fixed"));
+        assertThatThrownBy(() -> sink.getChangelogMode(ChangelogMode.all()))
+                .isInstanceOf(ValidationException.class)
+                .hasMessage(
+                        "sink.changelog-as-append cannot assign a static partition to 'partition_value' "
+                                + "because it depends on changelog metadata.");
+    }
+
     @Test
     void validatesOverwriteAtRuntimeProviderCreation() {
         FlinkTableSink sink = sink(true, Collections.emptyMap(), false);
