@@ -17,28 +17,8 @@
 
 from typing import List
 
-import pyarrow.fs as pafs
-
 from pypaimon.table.format.format_table import FormatTable
-from pypaimon.execution.python.read.format_table_scan import _is_data_file_name
 from pypaimon.table.format.format_commit_message import FormatTableCommitMessage
-
-
-def _delete_data_files_in_path(file_io, path: str) -> None:
-    try:
-        infos = file_io.list_status(path)
-    except Exception:
-        return
-    for info in infos:
-        if info.type == pafs.FileType.Directory:
-            _delete_data_files_in_path(file_io, info.path)
-        elif info.type == pafs.FileType.File:
-            name = info.path.split("/")[-1] if "/" in info.path else info.path
-            if _is_data_file_name(name):
-                try:
-                    file_io.delete(info.path, False)
-                except Exception:
-                    pass
 
 
 class PythonFormatTableCommit:
