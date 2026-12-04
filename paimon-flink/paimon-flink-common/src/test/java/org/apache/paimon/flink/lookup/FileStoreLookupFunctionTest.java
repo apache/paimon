@@ -42,6 +42,7 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.CommonTestUtils;
 import org.apache.paimon.utils.TraceableFileIO;
 
 import org.apache.flink.table.data.RowData;
@@ -60,8 +61,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.FileNotFoundException;
 import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
@@ -76,6 +79,9 @@ import java.util.List;
 import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 
 import static org.apache.paimon.data.BinaryRow.EMPTY_ROW;
 import static org.apache.paimon.flink.FlinkConnectorOptions.LOOKUP_CACHE_MODE;
@@ -296,6 +302,134 @@ public class FileStoreLookupFunctionTest {
                                         s -> s.toString().contains(tempDir.toString()))
                                 .size())
                 .isEqualTo(0);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"FULL, false", "FULL, true", "MEMORY, false", "MEMORY, true", "AUTO, false"})
+    public void testLookupAfterDroppingAllDynamicPartitions(
+            FlinkConnectorOptions.LookupCacheMode cacheMode, boolean partitionRefreshAsync)
+            throws Exception {
+        Options options = new Options();
+        options.set(LOOKUP_CACHE_MODE, cacheMode);
+        options.set(
+                FlinkConnectorOptions.LOOKUP_DYNAMIC_PARTITION_REFRESH_ASYNC,
+                partitionRefreshAsync);
+        options.set(FlinkConnectorOptions.LOOKUP_DYNAMIC_PARTITION_REFRESH_INTERVAL, Duration.ZERO);
+        table = createFileStoreTable(true, true, false, null).copy(options.toMap());
+        try (StreamTableWrite writer = table.newStreamWriteBuilder().newWrite()) {
+            writer.write(GenericRow.of(1, 2, 3L));
+            commit(writer.prepareCommit(true, 1));
+        }
+
+        lookupFunction =
+                new FileStoreLookupFunction(table, new int[] {0, 1, 2}, new int[] {1}, null, null);
+        lookupFunction.open(tempDir.toString());
+        RowData key = new FlinkRowData(GenericRow.of(2));
+        assertThat(lookupFunction.lookup(key))
+                .extracting(row -> row.getLong(2))
+                .containsExactly(3L);
+
+        try (TableCommitImpl commit = table.newCommit(commitUser)) {
+            commit.truncatePartitions(
+                    Collections.singletonList(Collections.singletonMap("pt", "1")));
+        }
+        assertThat(table.newReadBuilder().newScan().topNPartitions(1, 1)).isEmpty();
+        assertThat(lookupFunction.lookup(key)).isEmpty();
+        assertThat(lookupFunction.lookup(key)).isEmpty();
+
+        // Reusing the same partition must load the new rows instead of the old cache.
+        try (StreamTableWrite writer = table.newStreamWriteBuilder().newWrite()) {
+            writer.write(GenericRow.of(1, 2, 4L));
+            commit(writer.prepareCommit(true, 3));
+        }
+        // An async refresh is pending here; the pre-truncate cache must stay hidden meanwhile.
+        assertThat(lookupFunction.lookup(key)).extracting(row -> row.getLong(2)).doesNotContain(3L);
+        CommonTestUtils.waitUtil(
+                () -> lookupFunction.lookup(key).stream().anyMatch(row -> row.getLong(2) == 4L),
+                Duration.ofSeconds(10),
+                Duration.ofMillis(10));
+        assertThat(lookupFunction.lookup(key))
+                .extracting(row -> row.getLong(2))
+                .containsExactly(4L);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"FULL, false", "FULL, true", "MEMORY, false", "MEMORY, true"})
+    public void testAsyncPartitionRefreshFailureAfterEmptySelection(
+            FlinkConnectorOptions.LookupCacheMode cacheMode, boolean clearSelection)
+            throws Exception {
+        Options options = new Options();
+        options.set(LOOKUP_CACHE_MODE, cacheMode);
+        options.set(FlinkConnectorOptions.LOOKUP_DYNAMIC_PARTITION_REFRESH_ASYNC, true);
+        options.set(FlinkConnectorOptions.LOOKUP_DYNAMIC_PARTITION_REFRESH_INTERVAL, Duration.ZERO);
+        table = createFileStoreTable(true, true, false, null).copy(options.toMap());
+        try (StreamTableWrite writer = table.newStreamWriteBuilder().newWrite()) {
+            writer.write(GenericRow.of(1, 2, 3L));
+            commit(writer.prepareCommit(true, 1));
+        }
+
+        CountDownLatch refreshStarted = new CountDownLatch(1);
+        CountDownLatch failRefresh = new CountDownLatch(1);
+        lookupFunction =
+                new FileStoreLookupFunction(table, new int[] {0, 1, 2}, new int[] {1}, null, null);
+        lookupFunction.setCacheRowFilter(
+                row -> {
+                    if (row.getInt(0) == 2) {
+                        refreshStarted.countDown();
+                        try {
+                            if (!failRefresh.await(10, TimeUnit.SECONDS)) {
+                                throw new IllegalStateException(
+                                        "Timed out waiting to fail refresh");
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new RuntimeException(e);
+                        }
+                        throw new RuntimeException(
+                                new FileNotFoundException("refresh file removed"));
+                    }
+                    return true;
+                });
+        lookupFunction.open(tempDir.toString());
+        RowData key = new FlinkRowData(GenericRow.of(2));
+        assertThat(lookupFunction.lookup(key))
+                .extracting(row -> row.getLong(2))
+                .containsExactly(3L);
+        try {
+            try (StreamTableWrite writer = table.newStreamWriteBuilder().newWrite()) {
+                writer.write(GenericRow.of(2, 2, 4L));
+                commit(writer.prepareCommit(true, 2));
+            }
+            lookupFunction.lookup(key);
+            assertThat(refreshStarted.await(10, TimeUnit.SECONDS)).isTrue();
+            if (clearSelection) {
+                try (TableCommitImpl commit = table.newCommit(commitUser)) {
+                    commit.truncatePartitions(
+                            Arrays.asList(
+                                    Collections.singletonMap("pt", "1"),
+                                    Collections.singletonMap("pt", "2")));
+                }
+                assertThat(lookupFunction.lookup(key)).isEmpty();
+            }
+            failRefresh.countDown();
+            Field refresherField =
+                    FileStoreLookupFunction.class.getDeclaredField("partitionRefresher");
+            refresherField.setAccessible(true);
+            Field executorField =
+                    PartitionRefresher.class.getDeclaredField("partitionRefreshExecutor");
+            executorField.setAccessible(true);
+            ExecutorService executor =
+                    (ExecutorService) executorField.get(refresherField.get(lookupFunction));
+            executor.submit(() -> {}).get(10, TimeUnit.SECONDS);
+            if (clearSelection) {
+                assertThat(lookupFunction.lookup(key)).isEmpty();
+            } else {
+                assertThatThrownBy(() -> lookupFunction.lookup(key))
+                        .hasRootCauseInstanceOf(FileNotFoundException.class);
+            }
+        } finally {
+            failRefresh.countDown();
+        }
     }
 
     @Test

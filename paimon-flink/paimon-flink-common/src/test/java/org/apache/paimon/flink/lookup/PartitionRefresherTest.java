@@ -49,7 +49,7 @@ class PartitionRefresherTest {
         PartitionRefresher refresher = createRefresher(initialPartitions);
 
         try {
-            refresher.publishRefreshResult(refreshedTable, refreshedPartitions, refreshPath);
+            refresher.publishRefreshResult(refreshedTable, refreshedPartitions, refreshPath, 0);
 
             assertThat(refresher.getNewLookupTable()).isSameAs(refreshedTable);
             assertThat(refresher.currentPartitions()).isSameAs(refreshedPartitions);
@@ -72,8 +72,8 @@ class PartitionRefresherTest {
         PartitionRefresher refresher = createRefresher(partitions(1));
 
         try {
-            refresher.publishRefreshResult(tableB, partitionsB, pathB);
-            refresher.publishRefreshResult(tableC, partitionsC, pathC);
+            refresher.publishRefreshResult(tableB, partitionsB, pathB, 0);
+            refresher.publishRefreshResult(tableC, partitionsC, pathC, 0);
 
             assertThat(tableB.closed).isTrue();
             assertThat(tableC.closed).isFalse();
@@ -84,6 +84,31 @@ class PartitionRefresherTest {
             refresher.close();
             tableB.close();
             tableC.close();
+        }
+    }
+
+    @Test
+    void testObsoleteCacheCloseFailureDoesNotFailLookup() throws Exception {
+        TestingLookupTable current = new TestingLookupTable();
+        PartitionRefresher refresher = createRefresher(partitions(1));
+
+        try {
+            // a cache built before the selection became empty fails to close when discarded
+            File obsoletePath = tempDir.resolve("refresh-2").toFile();
+            refresher.publishRefreshResult(
+                    new TestingLookupTable(true), partitions(2), obsoletePath, 0);
+            refresher.clearPartitions();
+            assertThat(refresher.getNewLookupTable()).isNull();
+
+            // or when a cache built for the new selection supersedes it
+            refresher.publishRefreshResult(
+                    new TestingLookupTable(true), partitions(2), obsoletePath, 0);
+            refresher.publishRefreshResult(
+                    current, partitions(3), tempDir.resolve("refresh-3").toFile(), 1);
+            assertThat(refresher.getNewLookupTable()).isSameAs(current);
+        } finally {
+            refresher.close();
+            current.close();
         }
     }
 
@@ -101,7 +126,16 @@ class PartitionRefresherTest {
 
     private static class TestingLookupTable implements LookupTable {
 
+        private final boolean failClose;
         private boolean closed;
+
+        private TestingLookupTable() {
+            this(false);
+        }
+
+        private TestingLookupTable(boolean failClose) {
+            this.failClose = failClose;
+        }
 
         @Override
         public void specifyPartitions(List<BinaryRow> scanPartitions, Predicate partitionFilter) {}
@@ -128,6 +162,9 @@ class PartitionRefresherTest {
         @Override
         public void close() throws IOException {
             closed = true;
+            if (failClose) {
+                throw new IOException("cannot delete the cache directory");
+            }
         }
     }
 }
