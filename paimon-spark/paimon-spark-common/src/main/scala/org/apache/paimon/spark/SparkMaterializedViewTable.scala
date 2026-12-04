@@ -19,7 +19,7 @@
 package org.apache.paimon.spark
 
 import org.apache.paimon.table.FileStoreTable
-import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.SOURCE_ROW_ID
+import org.apache.paimon.table.materialized.MaterializedTableFields
 
 import org.apache.spark.sql.PaimonUtils
 import org.apache.spark.sql.connector.catalog.{SupportsRead, Table, TableCapability, TableCatalog}
@@ -39,8 +39,9 @@ final case class SparkMaterializedViewTable(table: FileStoreTable) extends Table
   override def name: String = table.fullName()
 
   override lazy val schema: StructType =
-    StructType(
-      SparkTypeUtils.fromPaimonRowType(table.rowType()).fields.filterNot(_.name == SOURCE_ROW_ID))
+    StructType(SparkTypeUtils.fromPaimonRowType(table.rowType()).fields.filterNot {
+      field => MaterializedTableFields.isInternalColumn(field.name)
+    })
 
   override def partitioning: Array[Transform] =
     table.partitionKeys().asScala.map(PaimonUtils.identityTransform).toArray

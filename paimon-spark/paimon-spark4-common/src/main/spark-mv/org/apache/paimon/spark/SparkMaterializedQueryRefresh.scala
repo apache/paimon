@@ -28,7 +28,7 @@ import org.apache.paimon.utils.Range
 
 import org.apache.spark.sql.{AnalysisException, PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.{InternalRow => CatalystRow}
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, AttributeReference, AttributeSet, BinaryComparison, Cast, Coalesce, EqualNullSafe, EqualTo, ExplodeBase, Expression, GreaterThan, In, Inline, InSet, IsNotNull, IsNull, JsonTuple, Literal, MetadataAttribute, Multiply, NamedExpression, Not, Or, Predicate, Stack}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, AttributeReference, AttributeSet, BinaryComparison, Cast, Coalesce, EqualNullSafe, EqualTo, ExplodeBase, Expression, GreaterThan, In, Inline, InSet, IsNotNull, IsNull, JsonTuple, Literal, MetadataAttribute, Multiply, NamedExpression, Not, Or, Predicate, PredicateHelper, Stack, TruncDate, TruncTimestamp}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Count, Max, Min, PivotFirst, Sum}
 import org.apache.spark.sql.catalyst.optimizer.{ColumnPruning, PullupCorrelatedPredicates, PushDownPredicates, RewritePredicateSubquery}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
@@ -38,7 +38,7 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.WINDOW
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
-import org.apache.spark.sql.types.{DoubleType, FloatType, StringType, TimestampNTZType, TimestampType}
+import org.apache.spark.sql.types.{DateType, DoubleType, FloatType, StringType, TimestampNTZType, TimestampType}
 
 import java.util.{List => JList, Map => JMap}
 
@@ -48,11 +48,12 @@ import scala.collection.mutable
 import scala.util.control.NoStackTrace
 
 /** Builds snapshot-pinned Spark plans for multi-row queries. */
-private[spark] object SparkMaterializedQueryRefresh {
+private[spark] object SparkMaterializedQueryRefresh extends PredicateHelper {
 
   private val MaxLocalKeys = 128
   private val MaxKeyPredicateTerms = 256
   private val MaxMeasuredChangeRows = 4096L
+  private val MaxReplayKeyRows = 16384L
   private val DistributedLookupHint = JoinHint(None, Some(HintInfo(Some(SHUFFLE_MERGE))))
   private val SelectRequirement = "Query refresh requires a SELECT over Data Evolution tables."
 
@@ -63,11 +64,15 @@ private[spark] object SparkMaterializedQueryRefresh {
   private[spark] def canProbeExpressions(expressions: Seq[Expression]): Boolean =
     !expressions.exists(_.exists {
       case _: Attribute | _: Literal | _: Alias | _: BinaryComparison | _: In | _: InSet | _: And |
-          _: Or | _: Not | _: IsNull | _: IsNotNull =>
+          _: Or | _: Not | _: IsNull | _: IsNotNull | _: TruncDate | _: TruncTimestamp =>
         false
       case cast: Cast
           if cast.child.isInstanceOf[Literal] &&
             Cast.canUpCast(cast.child.dataType, cast.dataType) =>
+        false
+      case cast: Cast
+          if cast.dataType == DateType &&
+            (cast.child.dataType == TimestampType || cast.child.dataType == TimestampNTZType) =>
         false
       case _ => true
     })
@@ -178,16 +183,20 @@ private[spark] object SparkMaterializedQueryRefresh {
     case _ => None
   }
 
-  private def appendQuery(plan: LogicalPlan): Boolean = plan match {
-    case PhysicalOperation(_, _, _: DataSourceV2Relation) => true
-    case PhysicalOperation(_, _, join: Join) =>
-      join.joinType == Inner && join.children.forall(rowPreservingSource(_).isDefined)
-    case _ => false
-  }
+  private def appendRowsQuery(plan: LogicalPlan, onlyInnerJoins: Boolean = false): Boolean =
+    plan match {
+      case PhysicalOperation(_, _, _: DataSourceV2Relation) => true
+      case PhysicalOperation(_, _, join: Join) =>
+        (!onlyInnerJoins || join.joinType == Inner) &&
+        join.children.forall(appendRowsQuery(_, onlyInnerJoins))
+      case PhysicalOperation(_, _, union: Union) =>
+        union.children.forall(appendRowsQuery(_, onlyInnerJoins))
+      case _ => false
+    }
 
-  private def appendGroupedQuery(plan: LogicalPlan): Boolean = plan match {
-    case PhysicalOperation(_, _, aggregate: Aggregate) =>
-      aggregate.groupingExpressions.nonEmpty && rowPreservingSource(aggregate.child).isDefined
+  private def appendAggregateOrDistinct(plan: LogicalPlan): Boolean = plan match {
+    case PhysicalOperation(_, _, child @ (_: Aggregate | _: Distinct)) =>
+      appendRowsQuery(child.children.head)
     case _ => false
   }
 
@@ -199,12 +208,11 @@ private[spark] object SparkMaterializedQueryRefresh {
     val appendSource = query
       .collectWithSubqueries { case relation: DataSourceV2Relation => relation }
       .exists(r => SparkMaterializedView.isOrdinaryAppendSource(r.table))
-    val appendRowsDirectly = appendSource && appendQuery(query)
     require(
       !appendSource || (query.subqueriesAll.isEmpty &&
-        (appendRowsDirectly || appendGroupedQuery(query))),
-      "A materialized view over an ordinary Append table requires a single-table projection, " +
-        "single-table GROUP BY, or two-table inner equijoin."
+        (appendRowsQuery(query) || appendAggregateOrDistinct(query))),
+      "A materialized view over an ordinary Append table requires projections, equality-based " +
+        "joins, or UNION ALL of those queries, with optional aggregation or DISTINCT."
     )
     val orderedLimit =
       SparkMaterializedTopKRefresh.orderedLimitOperators(query) ++ nestedOrderedLimit
@@ -214,8 +222,11 @@ private[spark] object SparkMaterializedQueryRefresh {
       case node @ (_: GlobalLimit | _: LocalLimit | _: Sort) if orderedLimit.exists(_ eq node) =>
       case join: Join =>
         require(
-          joinKeys(join).nonEmpty,
-          "A materialized JOIN requires a conjunction of same-type scalar equalities between its inputs."
+          joinEqualities(join, allowResidual = appendSource).nonEmpty,
+          if (appendSource)
+            "A materialized JOIN requires a same-type scalar equality between its inputs."
+          else
+            "A materialized JOIN requires a conjunction of same-type scalar equalities between its inputs."
         )
       case aggregate: Aggregate =>
         val groups = aggregate.groupingExpressions
@@ -309,6 +320,8 @@ private[spark] object SparkMaterializedQueryRefresh {
         val columns = relations.filter(indexes(_) == index).flatMap(referencedColumns).distinct
         new Source(table, columns.asJava)
     }.toList
+    // An append can retract an unmatched outer row or change semi or anti membership.
+    val appendRowsDirectly = appendSource && appendRowsQuery(query, onlyInnerJoins = true)
     val renderer = new QueryPlans(spark, indexes, tables, appendRowsDirectly)
     val strategy = renderer.strategy(lowered)
     val canDiffResult = query match {
@@ -340,7 +353,7 @@ private[spark] object SparkMaterializedQueryRefresh {
           try {
             if (full) {
               renderer.stage(renderer.pin(query, versions, before = false), sink)
-            } else {
+            } else if (versions.exists(_.hasChanges())) {
               DataEvolutionMaterializedQueryRefresh.readChangedInputs(
                 () => strategy.write(versions, sink))
             }
@@ -451,37 +464,41 @@ private[spark] object SparkMaterializedQueryRefresh {
           window.orderSpec.forall(order => supportedKey(order.child))))
     }
 
-  private[spark] def joinKeys(join: Join): Seq[(AttributeReference, AttributeReference)] = {
+  private case class JoinEquality(
+      left: AttributeReference,
+      right: AttributeReference,
+      nullSafe: Boolean)
+
+  private def joinEqualities(join: Join, allowResidual: Boolean): Seq[JoinEquality] = {
     def orient(
         a: AttributeReference,
-        b: AttributeReference): Seq[(AttributeReference, AttributeReference)] = {
+        b: AttributeReference,
+        nullSafe: Boolean): Option[JoinEquality] = {
       val (left, right) = if (join.left.outputSet.contains(a)) (a, b) else (b, a)
       if (
         join.left.outputSet.contains(left) && join.right.outputSet.contains(right) &&
         left.dataType == right.dataType && supportedKey(left)
-      ) Seq(left -> right)
-      else Nil
+      ) Some(JoinEquality(left, right, nullSafe))
+      else None
     }
-
-    def equalities(condition: Expression): Seq[(AttributeReference, AttributeReference)] =
-      condition match {
-        case And(left, right) =>
-          val lhs = equalities(left)
-          val rhs = equalities(right)
-          if (lhs.nonEmpty && rhs.nonEmpty) lhs ++ rhs else Nil
-        case EqualTo(left: AttributeReference, right: AttributeReference) =>
-          orient(left, right)
-        case EqualNullSafe(left: AttributeReference, right: AttributeReference) =>
-          orient(left, right)
-        case _ => Nil
-      }
 
     join.joinType match {
       case Inner | LeftOuter | RightOuter | FullOuter | LeftSemi | LeftAnti =>
-        join.condition.toSeq.flatMap(equalities).distinct
+        val terms = join.condition.toSeq.flatMap(splitConjunctivePredicates)
+        val keys = terms.flatMap {
+          case EqualTo(left: AttributeReference, right: AttributeReference) =>
+            orient(left, right, nullSafe = false)
+          case EqualNullSafe(left: AttributeReference, right: AttributeReference) =>
+            orient(left, right, nullSafe = true)
+          case _ => None
+        }
+        if (allowResidual || keys.size == terms.size) keys else Nil
       case _ => Nil
     }
   }
+
+  private[spark] def joinKeys(join: Join): Seq[(AttributeReference, AttributeReference)] =
+    joinEqualities(join, allowResidual = false).map(key => key.left -> key.right).distinct
 
   private def notInKeys(join: Join): Option[(AttributeReference, AttributeReference)] =
     join match {
@@ -625,6 +642,8 @@ private[spark] object SparkMaterializedQueryRefresh {
 
     private val cachedPlanReleases = mutable.ArrayBuffer.empty[() => Unit]
     private val notInReplacements = mutable.Map.empty[Join, (LogicalPlan, LogicalPlan)]
+    private val keyMultiplicities = mutable.Map
+      .empty[(DataSourceV2Relation, Seq[AttributeReference], Seq[AttributeReference]), Long]
 
     def releaseCachedPlans(): Unit = {
       try {
@@ -632,6 +651,7 @@ private[spark] object SparkMaterializedQueryRefresh {
       } finally {
         cachedPlanReleases.clear()
         notInReplacements.clear()
+        keyMultiplicities.clear()
       }
     }
 
@@ -758,7 +778,7 @@ private[spark] object SparkMaterializedQueryRefresh {
       else
         new Strategy {
           override def write(inputs: Seq[Input], sink: Target): Unit = {
-            if (bounds.exists { case (child, limit) => inputRows(child, inputs) > limit }) {
+            if (bounds.exists { case (child, limit) => exceedsReplayRows(child, inputs, limit) }) {
               sink.rebuild("A grouped aggregate cannot reproduce the previous result exactly.")
             }
             strategy.write(inputs, sink)
@@ -766,26 +786,96 @@ private[spark] object SparkMaterializedQueryRefresh {
         }
     }
 
-    private def inputRows(plan: LogicalPlan, inputs: Seq[Input]): BigInt = plan match {
+    private def exceedsReplayRows(plan: LogicalPlan, inputs: Seq[Input], limit: Long): Boolean =
+      inputRows(plan, inputs) > limit &&
+        (limit <= 0 || !inputs.exists(_.isOrdinaryAppend()) ||
+          inputRows(plan, inputs, measureJoinKeys = true) > limit)
+
+    private def inputRows(
+        plan: LogicalPlan,
+        inputs: Seq[Input],
+        measureJoinKeys: Boolean = false): BigInt = plan match {
       case relation: DataSourceV2Relation => BigInt(inputs(indexes(relation)).allocatedRows())
       case local: LocalRelation => BigInt(local.data.size)
+      case join: Join if join.joinType == LeftSemi || join.joinType == LeftAnti =>
+        inputRows(join.left, inputs, measureJoinKeys)
       case join: Join =>
-        val left = inputRows(join.left, inputs)
-        val right = inputRows(join.right, inputs)
+        val left = inputRows(join.left, inputs, measureJoinKeys)
+        val right = inputRows(join.right, inputs, measureJoinKeys)
+        val keys = if (measureJoinKeys) joinEqualities(join, allowResidual = true) else Nil
+        val (leftMatches, rightMatches) = if (keys.nonEmpty) {
+          (
+            maxJoinMatches(join.left, keys.map(k => k.left -> k.nullSafe), left, inputs),
+            maxJoinMatches(join.right, keys.map(k => k.right -> k.nullSafe), right, inputs))
+        } else (left, right)
+        val pairs = (left * rightMatches).min(right * leftMatches)
         join.joinType match {
-          case LeftSemi | LeftAnti => left
-          case Inner => left * right
-          case LeftOuter => left * right.max(BigInt(1))
-          case RightOuter => right * left.max(BigInt(1))
-          case _ => left * right + left + right
+          case Inner => pairs
+          case LeftOuter => (left * rightMatches.max(BigInt(1))).min(pairs + left)
+          case RightOuter => (right * leftMatches.max(BigInt(1))).min(pairs + right)
+          case FullOuter if keys.nonEmpty =>
+            (left * rightMatches.max(BigInt(1)) + right)
+              .min(right * leftMatches.max(BigInt(1)) + left)
+          case _ => pairs + left + right
         }
-      case expand: Expand => inputRows(expand.child, inputs) * expand.projections.size
+      case expand: Expand =>
+        inputRows(expand.child, inputs, measureJoinKeys) * expand.projections.size
       case aggregate: Aggregate =>
-        val rows = inputRows(aggregate.child, inputs)
+        val rows = inputRows(aggregate.child, inputs, measureJoinKeys)
         if (aggregate.groupingExpressions.isEmpty) rows.max(BigInt(1)) else rows
-      case _: Union | _: SetOperation => plan.children.map(inputRows(_, inputs)).sum
-      case _: Project | _: Filter | _: Distinct => inputRows(plan.children.head, inputs)
+      case _: Union | _: SetOperation =>
+        plan.children.map(inputRows(_, inputs, measureJoinKeys)).sum
+      case _: Project | _: Filter | _: Distinct =>
+        inputRows(plan.children.head, inputs, measureJoinKeys)
       case _ => BigInt(Long.MaxValue)
+    }
+
+    // A physical key can be counted without evaluating the join, its residual, or a
+    // guarded expression. Ignoring filters can only increase the multiplicity.
+    private def maxJoinMatches(
+        plan: LogicalPlan,
+        keys: Seq[(AttributeReference, Boolean)],
+        rows: BigInt,
+        inputs: Seq[Input]): BigInt = plan match {
+      case PhysicalOperation(projects, _, source: DataSourceV2Relation)
+          if rows <= MaxReplayKeyRows =>
+        val mapped = keys.flatMap {
+          case (key, nullSafe) =>
+            projects.collectFirst {
+              case column: AttributeReference if column.exprId == key.exprId => column -> nullSafe
+              case alias @ Alias(column: AttributeReference, _) if alias.exprId == key.exprId =>
+                column -> nullSafe
+            }
+        }
+        if (
+          mapped.size != keys.size || !mapped.forall {
+            case (column, _) =>
+              source.outputSet.contains(column) && UnsafeRowUtils.isBinaryStable(column.dataType)
+          }
+        ) return rows
+
+        val columns = mapped.map(_._1).distinct
+        val required = mapped.collect { case (column, false) => column }.distinct
+        BigInt(
+          keyMultiplicities.getOrElseUpdate(
+            (source, columns, required), {
+              val nonNull = conjunction(required.map(IsNotNull(_)))
+              val eligible = nonNull.map(Filter(_, source)).getOrElse(source)
+              val count = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "key_rows")()
+              val counts = Aggregate(columns, Seq(count), eligible)
+              val max = Alias(Max(count.toAttribute).toAggregateExpression(), "max_key_rows")()
+              val summary = Aggregate(Nil, Seq(max), counts)
+              def multiplicity(before: Boolean): Long =
+                takeRows(pin(summary, inputs, before), 1).headOption
+                  .filterNot(_.isNullAt(0))
+                  .fold(0L)(_.getLong(0))
+
+              val head = multiplicity(before = false)
+              if (inputs(indexes(source)).hasChanges()) math.max(head, multiplicity(before = true))
+              else head
+            }
+          ))
+      case _ => rows
     }
 
     private def numericAggregate(call: AggregateExpression): Boolean =
@@ -842,7 +932,8 @@ private[spark] object SparkMaterializedQueryRefresh {
       case aggregate: Aggregate if aggregate.groupingExpressions.isEmpty =>
         (aggregate.aggregateExpressions, aggregate.child) match {
           case (Seq(Alias(call: AggregateExpression, _)), join: Join)
-              if join.joinType == Inner && canFindChanges(join) && !call.isDistinct &&
+              if join.joinType == Inner && joinKeys(join).nonEmpty && canFindChanges(
+                join) && !call.isDistinct &&
                 call.filter.isEmpty && call.aggregateFunction.isInstanceOf[Count] &&
                 call.aggregateFunction.children == Seq(Literal(1)) =>
             val (leftKeys, rightKeys) = joinKeys(join).unzip
@@ -935,7 +1026,7 @@ private[spark] object SparkMaterializedQueryRefresh {
           scalar =>
             new Strategy {
               override def write(inputs: Seq[Input], sink: Target): Unit = {
-                if (inputRows(aggregate.child, inputs) > scalar.maxRows) {
+                if (exceedsReplayRows(aggregate.child, inputs, scalar.maxRows)) {
                   sink.rebuild("A scalar aggregate cannot reproduce the previous result exactly.")
                 }
                 splitAffected(aggregate.child, inputs).foreach {
@@ -967,7 +1058,7 @@ private[spark] object SparkMaterializedQueryRefresh {
           measured =>
             new Strategy {
               override def write(inputs: Seq[Input], sink: Target): Unit = {
-                if (inputRows(aggregate.child, inputs) > measured.maxSourceRows) {
+                if (exceedsReplayRows(aggregate.child, inputs, measured.maxSourceRows)) {
                   sink.rebuild("A scalar aggregate cannot reproduce the previous result exactly.")
                 }
                 affectedPlan(aggregate.child, inputs).foreach {
@@ -1009,7 +1100,7 @@ private[spark] object SparkMaterializedQueryRefresh {
             grouped =>
               new Strategy {
                 override def write(inputs: Seq[Input], sink: Target): Unit = {
-                  if (inputRows(aggregate.child, inputs) > grouped.maxSourceRows) {
+                  if (exceedsReplayRows(aggregate.child, inputs, grouped.maxSourceRows)) {
                     rowStrategy(plan).write(inputs, sink)
                   } else {
                     affectedPlan(aggregate.child, inputs).foreach {
@@ -1249,7 +1340,8 @@ private[spark] object SparkMaterializedQueryRefresh {
       case set: SetOperation =>
         set.output.forall(supportedKey) && set.children.forall(canFindChanges)
       case join: Join =>
-        (joinKeys(join).nonEmpty || notInKeys(join).nonEmpty) &&
+        (joinEqualities(join, allowResidual = true).nonEmpty || notInKeys(join).nonEmpty) &&
+        canProbeExpressions(join.condition.toSeq) &&
         join.children.forall(child => canProbeKeys(child) && canFindChanges(child))
       case _ => false
     }
@@ -1457,13 +1549,13 @@ private[spark] object SparkMaterializedQueryRefresh {
 
     // Ordinary SQL equality does not match a tuple with a NULL in this component.
     private def nonNullJoinKeys(join: Join, side: LogicalPlan): Seq[AttributeReference] =
-      join.condition.toSeq.flatMap(_.collect {
-        case EqualTo(left: AttributeReference, right: AttributeReference) =>
-          if (side.outputSet.contains(left)) left else right
-      })
+      joinEqualities(join, allowResidual = true).collect {
+        case JoinEquality(left, right, false) => if (side eq join.left) left else right
+      }.distinct
 
     private def splitJoin(join: Join, inputs: Seq[Input]): Option[AffectedRows] = {
-      val (leftKeys, rightKeys) = joinKeys(join).unzip
+      val (leftKeys, rightKeys) =
+        joinEqualities(join, allowResidual = true).map(key => key.left -> key.right).distinct.unzip
       join.joinType match {
         case Inner =>
           innerJoinChanges(join, leftKeys, rightKeys, inputs)
@@ -1471,7 +1563,8 @@ private[spark] object SparkMaterializedQueryRefresh {
           preservedJoinChanges(join, leftKeys, rightKeys, inputs, fromLeft = true)
         case RightOuter if !hasChangedInput(join.left, inputs) =>
           preservedJoinChanges(join, leftKeys, rightKeys, inputs, fromLeft = false)
-        case LeftSemi | LeftAnti if !hasChangedInput(join.left, inputs) =>
+        case LeftSemi | LeftAnti
+            if joinKeys(join).nonEmpty && !hasChangedInput(join.left, inputs) =>
           splitAffected(join.right, inputs).flatMap {
             rows =>
               membershipDelta(rows, rightKeys, nonNullJoinKeys(join, join.right), inputs)
@@ -1553,7 +1646,7 @@ private[spark] object SparkMaterializedQueryRefresh {
 
     private def fullOuterStrategy(original: LogicalPlan): Option[Strategy] = original match {
       case PhysicalOperation(_, _, join: Join)
-          if join.joinType == FullOuter && canFindChanges(join) &&
+          if join.joinType == FullOuter && joinKeys(join).nonEmpty && canFindChanges(join) &&
             join.children.forall(_.isInstanceOf[DataSourceV2Relation]) =>
         Some(new Strategy {
           override def write(inputs: Seq[Input], sink: Target): Unit = {

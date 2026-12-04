@@ -35,9 +35,10 @@ projections and filters from multiple Data Evolution tables with set operations,
 rows with built-in generators, and use Spark window functions.
 Nonrecursive `WITH` clauses can compose these queries. A `WHERE` clause can use
 supported predicate subqueries.
-An [ordinary append table](../append-table/) can also source a single-table projection
-with an optional filter, a single-table `GROUP BY`, or a two-table inner equality join.
-The other input of the join can be an ordinary append or a Data Evolution table.
+An [ordinary append table](../append-table/) can also source a projection with an optional
+filter or a query with multiple joins. The join inputs can be ordinary append or Data Evolution
+tables. Combine these inputs and joins with `UNION ALL` or apply `DISTINCT`, scalar aggregation,
+or `GROUP BY` to the result.
 Use the current branch head of each source table or materialized view. Unqualified source names
 resolve in the view's database. Qualify a source name when it is in another database or catalog.
 
@@ -54,7 +55,9 @@ deletion vectors, then populates it synchronously. Use `PARTITIONED BY` with col
 the query output, including aliases, to partition the backing table. The default is unpartitioned.
 The backing table inherits the catalog's file format. It supports Parquet, ROW, ORC,
 and Avro. Paimon uses Parquet by default.
-In Spark, the view exposes the columns of the `SELECT`.
+In Spark, the view exposes the columns of the `SELECT`. Output names beginning with
+`_paimon_mv_` are reserved for internal refresh columns, including `_paimon_mv_source_row_id`
+for explicit source row mappings and `_paimon_mv_state_*` for aggregate state.
 Paimon stores the query in the backing table's `materialized-table.definition-query`
 property. An unpartitioned view defined as a plain `SELECT` over one Data Evolution table
 without `WHERE` or `DISTINCT` preserves source row IDs through the backing files'
@@ -125,11 +128,39 @@ For an ordinary append source, refresh reads the rows from append commits betwee
 source position and the pinned head. Compaction that preserves the visible rows can advance the
 source position without adding rows to the view. This path works with or without Row Tracking.
 
-Projections append their qualifying results. Grouped queries can merge eligible aggregate values
-with the previous results or recompute the affected groups. Supported aggregates include
-`COUNT`, `COUNT(DISTINCT ...)`, `SUM`, `AVG`, `MIN`, and `MAX`. Inner equality joins
-use the newly appended rows and their matching peers in the pinned snapshots. When both sides
-append, each pair of new rows is counted once.
+Projections and `UNION ALL` preserve the number of qualifying rows from each input.
+`DISTINCT` tracks the first and last occurrence of each supported tuple, including strings
+with binary collation. Scalar and grouped queries can apply eligible aggregate changes to
+the stored results or recompute the affected groups. Supported aggregates include `COUNT`,
+`COUNT(DISTINCT ...)`, `SUM`, `AVG`, `MIN`, and `MAX`.
+
+Ordinary append sources support inner, left, right, and full outer joins, as well as left semi
+and left anti joins. Each `ON` condition must include an `=` or `<=>` between supported,
+same-type scalar columns on opposite sides. This equality can be the entire condition or a
+top-level conjunct. Additional deterministic predicates such as an effective-date range are
+allowed. Refresh can use the original pinned query for predicates that cannot be safely evaluated
+in an independent key probe.
+
+Inner joins use the changed rows and their matching peers in the pinned snapshots. When both
+sides append, each pair of new rows is counted once. An outer join can retract a row with
+NULLs on the other side when its first match appears and restore it when its last match disappears.
+For nested joins, these changes propagate through the remaining join inputs.
+
+For example, aggregate appended orders by day and customer region across a join.
+
+```sql
+CREATE MATERIALIZED VIEW paimon.default.daily_sales AS
+SELECT date_trunc('DAY', o.ordered_at) AS order_day, c.region, SUM(o.amount) AS total
+FROM orders AS o INNER JOIN customers AS c ON o.customer_id = c.id
+GROUP BY date_trunc('DAY', o.ordered_at), c.region;
+```
+
+The refresh evaluates both the old and new grouping keys when a customer's region changes.
+
+When the product of source row counts exceeds the exact replay bound for a numeric aggregate,
+refresh can use the maximum number of matches per complete equality key on small join inputs.
+It reads the physical key columns from the pinned snapshots and uses the bound from both versions.
+This can keep a many-to-one join incremental even when the source row count product is large.
 
 For a partitioned ordinary append source, refresh uses the file and deletion-vector manifests to
 identify affected partitions across the full refresh interval. It compares those partitions at the
@@ -204,9 +235,10 @@ membership check. When a few changed tuples have physical keys, file statistics 
 search for surviving copies. Spark filters the surviving tuples by the candidate keys before
 the shuffle. The target rows for unchanged tuples keep their row IDs.
 
-Single-source distinct projections of boolean, integer, date, decimal, and timestamp values
-can refresh incrementally. Other types on this path use full Spark evaluation. Compound
-distinct queries can keep candidate tuples and survivor checks in distributed Spark plans.
+Single-source distinct projections of boolean, integer, date, decimal, timestamp, and
+binary-collated string values can refresh incrementally. Other types on this path use full
+Spark evaluation. Compound distinct queries can keep candidate tuples and survivor checks
+in distributed Spark plans.
 
 ## Set operations and row generators
 
@@ -479,8 +511,9 @@ previous intermediate snapshot and can preserve the row IDs of unchanged rows.
 
 ### Compound groups
 
-Spark can group by several scalar columns and can group the result of a supported
-composition such as a join, set operation, predicate subquery, or CTE. Use
+Spark can group by several scalar columns or deterministic expressions such as `date_trunc`
+that produce supported scalar keys. It can also group the result of a supported composition
+such as a join, set operation, predicate subquery, or CTE. Use
 `GROUPING SETS`, `ROLLUP`, or `CUBE` to combine levels of grouping. The following
 view counts events by ID and by enabled status.
 
@@ -502,7 +535,11 @@ For an eligible grouped projection with the group keys and an unfiltered row
 count, refresh can apply signed count changes and sums of `TINYINT`, `SMALLINT`,
 or `INT` values to the values stored in the target snapshot. `SUM` needs a
 matching count of non-NULL input values. `AVG` can reuse a matching sum and
-count. The aggregate arguments and their `FILTER` conditions must match.
+count. The aggregate arguments and their `FILTER` conditions must match. For a
+view that projects its grouping keys and eligible averages of `TINYINT`, `SMALLINT`, or
+`INT` values, Paimon can store the sum and counts as internal backing columns. This lets
+refresh update an average using the changed rows even when the `SELECT` omits those
+measures. Spark exposes only the query output columns.
 For an eligible single-source append, refresh can merge projected counts,
 integer sums, and extrema with the stored values. These paths can skip
 unchanged source files within an affected group.
@@ -559,7 +596,8 @@ the source size and value type.
 On the main branch, eligible single-source `GROUP BY` queries that select every grouping key
 and one unfiltered `COUNT(DISTINCT column)` use a separate Data Evolution table in the same
 catalog and database. Its name is the view name followed by `__mv_groups`. The table stores one
-row per group and member, with the number of source rows for that member.
+row per group and member. Its `_paimon_mv_member_count` column records the number of source rows
+for that member.
 
 For an `events` table with integer `week_id`, `channel`, and `user_id` columns, the following
 view counts distinct active users per week and channel.
@@ -671,7 +709,7 @@ existence. A pivot without grouping columns uses the original pinned query.
 
 ## Scalar aggregates
 
-A scalar aggregate operates on all qualifying rows of a Data Evolution input or
+A scalar aggregate operates on all qualifying rows of a Paimon append input or
 a supported compound query. Use `COUNT`, `COUNT(DISTINCT ...)`, `SUM`, `AVG`, `MIN`, or
 `MAX`. A query can combine these aggregates and use `WHERE`, `HAVING`, and aggregate
 `FILTER` clauses.
@@ -687,8 +725,10 @@ REFRESH MATERIALIZED VIEW paimon.default.event_totals;
 
 Refresh can apply changes to projected counts and exact sums of `TINYINT`,
 `SMALLINT`, or `INT` values using the previous target snapshot. An eligible
-`AVG` uses a matching non-NULL count and a sum that is projected or can be
-recovered exactly. For supported fixed-width extrema, Spark searches unchanged
+`AVG` uses a matching non-NULL count and a sum that is projected or can be recovered
+exactly. A view that projects only eligible integer averages can store both
+measures in the backing table.
+For supported fixed-width extrema, Spark searches unchanged
 rows when a deleted or updated value may remove the previous extreme.
 `COUNT(DISTINCT ...)` checks for surviving copies of each affected non-NULL tuple.
 An eligible `COUNT(*)` over an inner equijoin multiplies per-key row counts so the
@@ -697,5 +737,5 @@ refresh can avoid enumerating matching pairs.
 When numerical bounds, SQL evaluation, or missing projected aggregate values
 require complete evaluation, Spark runs the original query at the pinned source snapshots.
 Missing history and snapshot history that crosses schema versions can also trigger a rebuild.
-Paimon commits the result and all source positions together. If a check proves
-that the scalar result is unchanged, refresh advances only the source positions.
+Paimon commits the result and all source positions together. If the result and its
+maintenance values are unchanged, refresh can advance only the source positions.

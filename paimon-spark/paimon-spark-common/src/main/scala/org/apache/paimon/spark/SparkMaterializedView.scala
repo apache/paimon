@@ -27,8 +27,8 @@ import org.apache.paimon.spark.catalog.SupportView
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.data.SparkInternalRow
 import org.apache.paimon.table.{AppendOnlyFileStoreTable, FileStoreTable}
-import org.apache.paimon.table.materialized.{DataEvolutionMaterializedDistinctRefresh, DataEvolutionMaterializedGroupRefresh, DataEvolutionMaterializedJoinRefresh, DataEvolutionMaterializedQueryRefresh, DataEvolutionMaterializedScalarRefresh, DataEvolutionMaterializedTableRefresh}
-import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.{Projection, SOURCE_ROW_ID}
+import org.apache.paimon.table.materialized.{DataEvolutionMaterializedDistinctRefresh, DataEvolutionMaterializedGroupRefresh, DataEvolutionMaterializedJoinRefresh, DataEvolutionMaterializedQueryRefresh, DataEvolutionMaterializedScalarRefresh, DataEvolutionMaterializedTableRefresh, MaterializedTableFields}
+import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.Projection
 import org.apache.paimon.types.{DataType, DataTypeChecks, DataTypeRoot, RowType}
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
@@ -82,8 +82,9 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
 
     val query = bind(spark, catalog, identifier, definition, creating = true)
     require(
-      !query.output.fieldNames.exists(_.equalsIgnoreCase(SOURCE_ROW_ID)),
-      s"$SOURCE_ROW_ID is reserved for materialized view refreshes."
+      !query.output.fieldNames.exists(MaterializedTableFields.isInternalColumn),
+      s"Column names starting with ${MaterializedTableFields.INTERNAL_COLUMN_PREFIX} " +
+        "are reserved for materialized view refreshes."
     )
     val resolver = spark.sessionState.conf.resolver
     val partitionNames = partitionColumns.map {
@@ -107,7 +108,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     )
     val staged =
       try {
-        catalog.stageCreate(identifier, query.output, partitions, properties.asJava)
+        catalog.stageCreate(identifier, query.backingSchema, partitions, properties.asJava)
       } catch {
         case _: TableAlreadyExistsException if ifNotExists => return
       }
@@ -166,6 +167,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       case Some(planner) => planner.analyze(spark, catalog.name(), namespace, parsed)
       case None => analyzeSimple(spark, catalog.name(), namespace, parsed)
     }
+    val backingPlan = compoundPlanner.map(_.withAggregateState(plan)).getOrElse(plan)
     val appendSource = hasOrdinaryAppendSource(plan)
     def compound(): BoundDefinition = compoundPlanner match {
       case Some(planner) if appendSource || plan.subqueriesAll.nonEmpty || plan.exists {
@@ -176,7 +178,9 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
           } =>
         BoundDefinition(
           outputSchema(plan.output),
-          planner.bind(spark, plan, catalog, identifier, creating))
+          planner.bind(spark, backingPlan, catalog, identifier, creating),
+          outputSchema(backingPlan.output.drop(plan.output.size)).fields.toSeq
+        )
       case _ => throw new IllegalArgumentException(SelectRequirement)
     }
     if (appendSource && compoundPlanner.isDefined) {
@@ -188,7 +192,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       )
       return compound()
     }
-    if (plan.subqueriesAll.nonEmpty) return compound()
+    if ((backingPlan ne plan) || plan.subqueriesAll.nonEmpty) return compound()
 
     plan match {
       case distinct @ Distinct(PhysicalOperation(projects, filters, relation: DataSourceV2Relation))
@@ -681,14 +685,20 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
   private def outputSchema(projects: Seq[NamedExpression]): StructType =
     StructType(projects.map(e => StructField(e.name, e.dataType, e.nullable)))
 
-  private case class BoundDefinition(output: StructType, refreshData: FileStoreTable => Unit) {
+  private case class BoundDefinition(
+      output: StructType,
+      refreshData: FileStoreTable => Unit,
+      stateColumns: Seq[StructField] = Nil) {
+
+    def backingSchema: StructType = StructType(output.fields.toSeq ++ stateColumns)
 
     def refresh(target: FileStoreTable): Unit = {
       val targetSchema = SparkTypeUtils.fromPaimonRowType(target.rowType())
-      val expected = StructType(targetSchema.fields.filterNot(_.name == SOURCE_ROW_ID))
+      val expected =
+        StructType(targetSchema.fields.filterNot(_.name == MaterializedTableFields.SOURCE_ROW_ID))
       require(
-        PaimonUtils.equalsIgnoreCompatibleNullability(output, expected),
-        s"SELECT output schema ${output.toDDL} must match ${expected.toDDL} in the target table."
+        PaimonUtils.equalsIgnoreCompatibleNullability(backingSchema, expected),
+        s"SELECT output schema ${backingSchema.toDDL} must match ${expected.toDDL} in the target table."
       )
       requireBlobData(target, target.rowType(), "target")
       refreshData(target)
