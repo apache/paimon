@@ -164,6 +164,13 @@ class _CachePolicyInputStream:
                     self._owner._disable_cache(self._path, "read", error)
                 raise
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+        return False
+
     def __getattr__(self, name):
         return getattr(self._delegate, name)
 
@@ -198,6 +205,13 @@ class _CachePolicyOutputStream:
         if not self._closed:
             self._closed = True
             return self._call("close")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+        return False
 
     def __getattr__(self, name):
         return getattr(self._delegate, name)

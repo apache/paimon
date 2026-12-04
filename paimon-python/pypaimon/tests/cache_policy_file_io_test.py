@@ -297,9 +297,8 @@ class CachePolicyFileIOTest(unittest.TestCase):
         cache.input_stream_factory = lambda: cache_stream
         origin.input_stream_factory = lambda: io.BytesIO(b"origin")
 
-        stream = file_io.new_input_stream(DATA_PATH)
-        self.assertEqual(b"origin", stream.read())
-        stream.close()
+        with file_io.new_input_stream(DATA_PATH) as stream:
+            self.assertEqual(b"origin", stream.read())
         self.assertTrue(file_io._cache_unavailable)
         self.assertTrue(cache_stream.closed)
         self.assertEqual(b"origin", file_io.new_input_stream(DATA_PATH).read())
