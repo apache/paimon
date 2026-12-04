@@ -18,6 +18,7 @@
 
 package org.apache.paimon.globalindex.btree;
 
+import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.compression.BlockCompressionFactory;
 import org.apache.paimon.compression.CompressOptions;
 import org.apache.paimon.globalindex.CompositeKeySerializer;
@@ -30,12 +31,13 @@ import org.apache.paimon.globalindex.SortedGlobalIndexer;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.io.cache.CacheManager;
+import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.BloomFilter;
-import org.apache.paimon.utils.LazyField;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 
 import javax.annotation.Nullable;
@@ -43,6 +45,8 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
@@ -74,12 +78,20 @@ public class BTreeGlobalIndexer implements SortedGlobalIndexer {
 
     private static final double BLOOM_FILTER_FPP = 0.05;
 
+    /**
+     * Committed BTree index files are immutable and have unique paths, so their blocks can be
+     * shared by all readers with the same cache settings instead of being reloaded for every scan.
+     */
+    private static final Map<Pair<MemorySize, Double>, CacheManager> SHARED_CACHE_MANAGERS =
+            new ConcurrentHashMap<>();
+
     private final KeySerializer keySerializer;
     private final List<DataField> fields;
     private final GlobalIndexKeyExtractor keyExtractor;
     private final Options options;
     private final long fallbackScanMaxSize;
-    private final LazyField<CacheManager> cacheManager;
+    private final MemorySize cacheSize;
+    private final double highPriorityPoolRatio;
 
     public BTreeGlobalIndexer(List<DataField> fields, Options options) {
         this.fields = new ArrayList<>(fields);
@@ -99,14 +111,9 @@ public class BTreeGlobalIndexer implements SortedGlobalIndexer {
         this.options = options;
         this.fallbackScanMaxSize =
                 options.get(BTreeIndexOptions.BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE).getBytes();
-        this.cacheManager =
-                new LazyField<>(
-                        () ->
-                                new CacheManager(
-                                        options.get(BTreeIndexOptions.BTREE_INDEX_CACHE_SIZE),
-                                        options.get(
-                                                BTreeIndexOptions
-                                                        .BTREE_INDEX_HIGH_PRIORITY_POOL_RATIO)));
+        this.cacheSize = options.get(BTreeIndexOptions.BTREE_INDEX_CACHE_SIZE);
+        this.highPriorityPoolRatio =
+                options.get(BTreeIndexOptions.BTREE_INDEX_HIGH_PRIORITY_POOL_RATIO);
     }
 
     @Override
@@ -146,10 +153,18 @@ public class BTreeGlobalIndexer implements SortedGlobalIndexer {
                 fields,
                 keySerializer,
                 fileReader,
-                cacheManager.get(),
+                sharedCacheManager(cacheSize, highPriorityPoolRatio),
+                true,
                 fallbackScanMaxSize,
                 totalRowCount,
                 rowRanges,
                 executor);
+    }
+
+    @VisibleForTesting
+    static CacheManager sharedCacheManager(MemorySize cacheSize, double highPriorityPoolRatio) {
+        return SHARED_CACHE_MANAGERS.computeIfAbsent(
+                Pair.of(cacheSize, highPriorityPoolRatio),
+                key -> new CacheManager(key.getLeft(), key.getRight()));
     }
 }
