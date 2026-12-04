@@ -39,6 +39,7 @@ import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.FileStorePathFactory;
+import org.apache.paimon.utils.LazyField;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RangeHelper;
@@ -302,7 +303,13 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             List<ManifestEntry> deltaFiles,
             List<IndexManifestEntry> indexFiles,
             CommitKind commitKind) {
-        checkCentroidRouters(snapshot, indexFiles);
+        LazyField<List<IndexManifestEntry>> retained =
+                new LazyField<>(
+                        () ->
+                                snapshot.indexManifest() == null
+                                        ? Collections.emptyList()
+                                        : indexFileHandler.readManifest(snapshot.indexManifest()));
+        checkCentroidRouters(snapshot, indexFiles, retained);
         if (commitKind == CommitKind.COMPACT || snapshot.indexManifest() == null) {
             return;
         }
@@ -322,7 +329,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
                         .map(entry -> entry.indexFile().fileName())
                         .collect(Collectors.toSet());
         Map<Long, TableSchema> schemas = new HashMap<>();
-        for (IndexManifestEntry index : indexFileHandler.readManifest(snapshot.indexManifest())) {
+        for (IndexManifestEntry index : retained.get()) {
             IndexFileMeta file = index.indexFile();
             GlobalIndexMeta meta = file.globalIndexMeta();
             List<DataFileMeta> partitionUpdates = updates.get(index.partition());
@@ -330,7 +337,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
                     || meta == null
                     || !CentroidIndexMeta.hasBitmapFields(meta)
                     || !(CentroidIndexMeta.isRoutingModel(meta.indexMeta())
-                            || CentroidIndexMeta.isShard(meta.indexMeta()))
+                            || CentroidIndexMeta.rowIdOffset(meta.indexMeta()) != 0)
                     || deletedIndexes.contains(file.fileName())) {
                 continue;
             }
@@ -804,24 +811,20 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
         return Optional.empty();
     }
 
-    private void checkCentroidRouters(Snapshot current, List<IndexManifestEntry> changes) {
+    private void checkCentroidRouters(
+            Snapshot current,
+            List<IndexManifestEntry> changes,
+            LazyField<List<IndexManifestEntry>> retained) {
         List<IndexManifestEntry> added =
                 changes.stream()
                         .filter(entry -> entry.kind() == FileKind.ADD)
                         .collect(Collectors.toList());
-        List<IndexManifestEntry> retained = null;
         for (IndexManifestEntry entry : added) {
             GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
             if (meta == null || CentroidIndexMeta.rowIdOffset(meta.indexMeta()) == 0) {
                 continue;
             }
-            if (retained == null) {
-                retained =
-                        current.indexManifest() == null
-                                ? Collections.emptyList()
-                                : indexFileHandler.readManifest(current.indexManifest());
-            }
-            IndexFileMeta currentRouter = routerFor(entry, retained);
+            IndexFileMeta currentRouter = routerFor(entry, retained.get());
             IndexFileMeta newRouter = routerFor(entry, added);
             if (newRouter != null && !sameRouter(newRouter, currentRouter)) {
                 // A complete new group can introduce its model and all dependent batches

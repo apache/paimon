@@ -101,12 +101,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
         this.indexPathFactory = table.store().pathFactory().globalIndexFileFactory();
         this.coverage =
                 new DataEvolutionGlobalIndexCoverage(
-                        table,
-                        snapshot,
-                        partitionFilter,
-                        CentroidIndexMeta.withoutAppendedBatches(coverageIndexFiles),
-                        searchMode,
-                        schema);
+                        table, snapshot, partitionFilter, coverageIndexFiles, searchMode, schema);
         GlobalIndexFileReader indexFileReader = meta -> fileIO.newInputStream(meta.filePath());
         Map<Integer, List<IndexMetaFileGroup>> groupsByField = groupIndexFiles(this.indexFiles);
         IntFunction<Collection<GlobalIndexReader>> readersFunction =
