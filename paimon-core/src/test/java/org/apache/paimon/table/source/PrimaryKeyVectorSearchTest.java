@@ -606,6 +606,109 @@ class PrimaryKeyVectorSearchTest extends TableTestBase {
     }
 
     @Test
+    void testFilteredVectorSearchWhenMultiFileLevelIsPruned() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("category", DataTypes.INT())
+                        .column("embedding", DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                        .primaryKey("id")
+                        .option(CoreOptions.BUCKET.key(), "1")
+                        .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true")
+                        .option(CoreOptions.TARGET_FILE_SIZE.key(), "1b")
+                        .option(CoreOptions.GLOBAL_INDEX_BTREE_INDEX_COLUMNS.key(), "category")
+                        .option(
+                                "global-index."
+                                        + TestVectorGlobalIndexerFactory.IDENTIFIER
+                                        + ".index-columns",
+                                "embedding")
+                        .option("fields.embedding.index-options", "{\"metric\":\"l2\"}")
+                        .option("test.vector.dimension", "2")
+                        .option("test.vector.metric", "l2")
+                        .build();
+        catalog.createTable(identifier(), schema, false);
+        FileStoreTable table = getTableDefault();
+        // Exceed the 1000-row rolling check so compaction rolls >= 2 data files in the same max
+        // LSM level, covered by a single level ANN segment.
+        int rowCount = 1005;
+        GenericRow[] rows = new GenericRow[rowCount];
+        for (int i = 1; i <= rowCount; i++) {
+            int category = i >= rowCount - 1 ? 1 : 0;
+            rows[i - 1] =
+                    GenericRow.of(
+                            i,
+                            category,
+                            BinaryVector.fromPrimitiveArray(new float[] {(float) i, 0}));
+        }
+        write(table, ioManager, rows);
+        compact(table, BinaryRow.EMPTY_ROW, 0, ioManager, true);
+
+        // Verify precondition: one LSM level contains >= 2 data files covered by 1 ANN segment.
+        PrimaryKeyVectorScan.Plan fullPlan =
+                (PrimaryKeyVectorScan.Plan)
+                        table.newVectorSearchBuilder()
+                                .withVectorColumn("embedding")
+                                .withVector(new float[] {0, 0})
+                                .withLimit(1)
+                                .newVectorScan()
+                                .scan();
+        BucketVectorSearchSplit fullBucket = (BucketVectorSearchSplit) fullPlan.splits().get(0);
+        assertThat(fullBucket.dataSplit().dataFiles()).hasSizeGreaterThanOrEqualTo(2);
+        assertThat(fullBucket.payloadFiles()).hasSize(1);
+
+        // 1) Primary-key stats pruning keeps only the last file in the level (default FAST mode).
+        PredicateBuilder predicateBuilder = new PredicateBuilder(table.rowType());
+        GlobalIndexResult pkFiltered =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn("embedding")
+                        .withVector(new float[] {0, 0})
+                        .withFilter(predicateBuilder.equal(0, rowCount))
+                        .withLimit(1)
+                        .executeLocal();
+        assertThat(readIds(table, pkFiltered)).containsExactly(rowCount);
+
+        // 2) BTree scalar-index pruning drops earlier files and matches rows in the kept file.
+        GlobalIndexResult btreeFiltered =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn("embedding")
+                        .withVector(new float[] {0, 0})
+                        .withFilter(predicateBuilder.equal(1, 1))
+                        .withLimit(2)
+                        .executeLocal();
+        assertThat(readIds(table, btreeFiltered)).containsExactly(rowCount - 1, rowCount);
+
+        // 3) Batch vector search also works on pruned multi-file levels.
+        List<GlobalIndexResult> batchFiltered =
+                table.newBatchVectorSearchBuilder()
+                        .withVectorColumn("embedding")
+                        .withVectors(new float[][] {{0, 0}, {2000, 0}})
+                        .withFilter(predicateBuilder.equal(1, 1))
+                        .withLimit(1)
+                        .executeBatchLocal();
+        assertThat(readIds(table, batchFiltered.get(0))).containsExactly(rowCount - 1);
+        assertThat(readIds(table, batchFiltered.get(1))).containsExactly(rowCount);
+
+        // 4) Deletion vector on the kept file still excludes deleted rows when earlier files are
+        // pruned.
+        write(
+                table,
+                ioManager,
+                GenericRow.ofKind(
+                        RowKind.DELETE,
+                        rowCount - 1,
+                        1,
+                        BinaryVector.fromPrimitiveArray(new float[] {(float) (rowCount - 1), 0})));
+        GlobalIndexResult afterDelete =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn("embedding")
+                        .withVector(new float[] {0, 0})
+                        .withFilter(predicateBuilder.equal(1, 1))
+                        .withLimit(2)
+                        .executeLocal();
+        assertThat(readIds(table, afterDelete)).containsExactly(rowCount);
+    }
+
+    @Test
     void testFirstRowVectorSearch() throws Exception {
         catalog.createTable(identifier(), vectorSchema("first-row", false), false);
         FileStoreTable table = getTableDefault();
