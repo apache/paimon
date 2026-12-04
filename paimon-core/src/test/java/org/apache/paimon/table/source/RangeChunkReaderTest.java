@@ -29,8 +29,6 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -69,6 +67,14 @@ class RangeChunkReaderTest {
             assertThat(reader.readBatch()).isSameAs(batch);
             assertThat(offeringFourthChunk.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(finished.getCount()).isOne();
+            // A consumer may switch to a different reader while this producer waits for space.
+            ScoreRecordReader<InternalRow> otherChunks = mock(ScoreRecordReader.class);
+            when(otherChunks.readBatch()).thenReturn(batch);
+            try (RangeChunkReader<Integer> other =
+                    new RangeChunkReader<>(consumer -> consumer.accept(1), chunk -> otherChunks)) {
+                assertThat(other.readBatch()).isSameAs(batch);
+            }
+            verify(otherChunks).close();
         }
         assertThat(finished.await(5, TimeUnit.SECONDS)).isTrue();
         verify(chunkReader).close();
@@ -167,49 +173,17 @@ class RangeChunkReaderTest {
 
     @Test
     @Timeout(10)
-    void closeRemovesProducerThatIsStillQueued() throws Exception {
-        CountDownLatch producerQueued = new CountDownLatch(1);
-        LinkedBlockingQueue<Runnable> queue =
-                new LinkedBlockingQueue<Runnable>() {
-                    @Override
-                    public boolean offer(Runnable task) {
-                        boolean accepted = super.offer(task);
-                        producerQueued.countDown();
-                        return accepted;
-                    }
-                };
-        ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, queue);
-        CountDownLatch releaseWorker = new CountDownLatch(1);
+    void closeBeforeFirstReadSkipsSearch() throws Exception {
         try (RangeChunkReader<Integer> reader =
                 new RangeChunkReader<>(
                         consumer -> {
-                            throw new AssertionError("Cancelled producer ran.");
+                            throw new AssertionError("Closed reader started a search.");
                         },
                         chunk -> {
-                            throw new AssertionError("Cancelled producer produced a chunk.");
-                        },
-                        executor)) {
-            executor.submit(
-                    () -> {
-                        releaseWorker.await();
-                        return null;
-                    });
-            CompletableFuture<?> read =
-                    CompletableFuture.supplyAsync(
-                            () -> {
-                                try {
-                                    return reader.readBatch();
-                                } catch (IOException e) {
-                                    throw new UncheckedIOException(e);
-                                }
-                            });
-            assertThat(producerQueued.await(5, TimeUnit.SECONDS)).isTrue();
+                            throw new AssertionError("Closed reader opened a chunk.");
+                        })) {
             reader.close();
-            assertThat(read.get(5, TimeUnit.SECONDS)).isNull();
-            assertThat(queue).isEmpty();
-        } finally {
-            releaseWorker.countDown();
-            executor.shutdownNow();
+            assertThat(reader.readBatch()).isNull();
         }
     }
 }

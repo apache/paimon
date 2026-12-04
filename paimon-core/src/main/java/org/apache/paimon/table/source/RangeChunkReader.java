@@ -29,44 +29,29 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.Deque;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
-import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.ThreadFactory;
 
-import static org.apache.paimon.utils.ThreadPoolUtils.createCachedThreadPool;
+import static org.apache.paimon.utils.ThreadUtils.newDaemonThreadFactory;
 
 /** Bridges a range visitor to a pull reader without accumulating an entire range result. */
 final class RangeChunkReader<T> implements ScoreRecordReader<InternalRow> {
 
     private static final int MAX_QUEUED_CHUNKS = 2;
-    private static final int MAX_PRODUCERS = Runtime.getRuntime().availableProcessors();
-    private static final ThreadPoolExecutor PRODUCERS =
-            createCachedThreadPool(
-                    MAX_PRODUCERS, "paimon-vector-range", new ArrayBlockingQueue<>(MAX_PRODUCERS));
+    private static final ThreadFactory PRODUCERS = newDaemonThreadFactory("paimon-vector-range");
 
     private final Deque<T> pending = new ArrayDeque<>(MAX_QUEUED_CHUNKS);
     private final FutureTask<Void> search;
-    private final Runnable runSearch;
-    private final CompletableFuture<Void> producerExited = new CompletableFuture<>();
-    private final ThreadPoolExecutor executor;
     private final IOFunction<T, RecordReader<InternalRow>> openChunk;
-    private boolean started;
+    @Nullable private CompletableFuture<Void> producerExited;
     private boolean closed;
     @Nullable private RecordReader<InternalRow> current;
 
     RangeChunkReader(Producer<T> producer, IOFunction<T, RecordReader<InternalRow>> openChunk) {
-        this(producer, openChunk, PRODUCERS);
-    }
-
-    RangeChunkReader(
-            Producer<T> producer,
-            IOFunction<T, RecordReader<InternalRow>> openChunk,
-            ThreadPoolExecutor executor) {
         this.openChunk = openChunk;
-        this.executor = executor;
         this.search =
                 new FutureTask<Void>(
                         () -> {
@@ -80,14 +65,6 @@ final class RangeChunkReader<T> implements ScoreRecordReader<InternalRow> {
                         }
                     }
                 };
-        this.runSearch =
-                () -> {
-                    try {
-                        search.run();
-                    } finally {
-                        producerExited.complete(null);
-                    }
-                };
     }
 
     @Nullable
@@ -99,9 +76,10 @@ final class RangeChunkReader<T> implements ScoreRecordReader<InternalRow> {
                 if (closed) {
                     return null;
                 }
-                if (!started) {
-                    executor.execute(runSearch);
-                    started = true;
+                if (producerExited == null) {
+                    // A paused reader can block its producer until the next batch or close.
+                    producerExited =
+                            CompletableFuture.runAsync(search, r -> PRODUCERS.newThread(r).start());
                 }
                 reader = current;
             }
@@ -199,7 +177,7 @@ final class RangeChunkReader<T> implements ScoreRecordReader<InternalRow> {
             closeCurrent();
         } finally {
             // FutureTask cancellation can complete before the producer releases its resources.
-            if (started && !executor.remove(runSearch)) {
+            if (producerExited != null) {
                 producerExited.join();
             }
         }
