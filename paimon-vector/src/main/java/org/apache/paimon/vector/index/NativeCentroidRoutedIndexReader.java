@@ -25,16 +25,22 @@ import org.apache.paimon.globalindex.CentroidShardFilterReader;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.ScoreGetter;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
+import org.apache.paimon.globalindex.VectorIndexUtils;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.index.vector.CentroidRouter;
+import org.apache.paimon.predicate.BatchVectorRangeSearch;
 import org.apache.paimon.predicate.BatchVectorSearch;
 import org.apache.paimon.predicate.VectorSearch;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.utils.IOFunction;
 import org.apache.paimon.utils.RoaringNavigableMap64;
+import org.apache.paimon.vector.index.NativeVectorGlobalIndexReader.RangeQueries;
 import org.apache.paimon.vector.index.NativeVectorGlobalIndexReader.SearchScope;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -377,6 +383,173 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
 
     private boolean automatic(VectorSearch query) {
         return !query.options().containsKey("centroid.nprobe");
+    }
+
+    @Override
+    public boolean visitBatchVectorRangeSearch(
+            BatchVectorRangeSearch search, BatchVectorRangeSearch.Consumer consumer)
+            throws IOException {
+        return visitRangeShards(search, new RangeDelivery(consumer));
+    }
+
+    private boolean visitRangeShards(BatchVectorRangeSearch search, RangeDelivery delivery)
+            throws IOException {
+        if (VectorIndexUtils.isMultiVector(fieldType)) {
+            return false;
+        }
+        RoaringNavigableMap64 include = search.includeRowIds();
+        if (vectorCount == 0 || (include != null && include.isEmpty())) {
+            return true;
+        }
+        byte[] sharedFilter = shardFilter == null && include != null ? include.serialize() : null;
+        int probes = rangeProbes(search.options());
+        float[][] vectors = search.vectors();
+        // Deliver callbacks on the caller so a slow consumer cannot occupy the shared index pool.
+        if (probes == routing.nlist()) {
+            RangeQueries queries = new RangeQueries(vectors);
+            for (Map.Entry<Integer, GlobalIndexIOMeta> shard : shards.entrySet()) {
+                visitRangeShard(
+                        shard.getKey(),
+                        shard.getValue(),
+                        search,
+                        queries,
+                        sharedFilter,
+                        delivery,
+                        delivery);
+                if (delivery.stopped) {
+                    break;
+                }
+            }
+        } else {
+            boolean cosine = "cosine".equals(metric);
+            float[][] routedVectors =
+                    cosine ? NativeVectorGlobalIndexer.prescaleCosineQueries(vectors) : vectors;
+            Map<Integer, List<Integer>> queriesByCenter = new LinkedHashMap<>();
+            for (int i = 0; i < routedVectors.length; i++) {
+                checkRangeInterrupted();
+                for (int center : model().findNearestCentroids(routedVectors[i], probes)) {
+                    if (shards.containsKey(center)) {
+                        queriesByCenter
+                                .computeIfAbsent(center, ignored -> new ArrayList<>())
+                                .add(i);
+                    }
+                }
+            }
+            for (Map.Entry<Integer, List<Integer>> group : queriesByCenter.entrySet()) {
+                int center = group.getKey();
+                List<Integer> queryIndices = group.getValue();
+                float[][] batch = new float[queryIndices.size()][];
+                for (int i = 0; i < batch.length; i++) {
+                    batch[i] = routedVectors[queryIndices.get(i)];
+                }
+                visitRangeShard(
+                        center,
+                        shards.get(center),
+                        search,
+                        new RangeQueries(batch, cosine),
+                        sharedFilter,
+                        delivery,
+                        (i, rows, scores) -> delivery.accept(queryIndices.get(i), rows, scores));
+                if (delivery.stopped) {
+                    break;
+                }
+            }
+        }
+        checkRangeInterrupted();
+        return delivery.supported();
+    }
+
+    private void visitRangeShard(
+            int center,
+            GlobalIndexIOMeta shard,
+            BatchVectorRangeSearch search,
+            RangeQueries queries,
+            @Nullable byte[] sharedFilter,
+            RangeDelivery delivery,
+            BatchVectorRangeSearch.Consumer consumer)
+            throws IOException {
+        checkRangeInterrupted();
+        RoaringNavigableMap64 rows = rangeFilter(center, search.includeRowIds());
+        try (NativeVectorGlobalIndexReader reader = openShard(shard)) {
+            if (!reader.visitBatchVectorRangeSearch(
+                    new BatchVectorRangeSearch(
+                            queries.vectors(), search.distanceRange(), search.options(), rows),
+                    queries,
+                    sharedFilter,
+                    consumer)) {
+                delivery.unsupported();
+            }
+        }
+    }
+
+    private static void checkRangeInterrupted() throws InterruptedIOException {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedIOException("Centroid range search interrupted.");
+        }
+    }
+
+    private static final class RangeSearchStopped extends IOException {
+        private static final long serialVersionUID = 1L;
+    }
+
+    static final class RangeDelivery implements BatchVectorRangeSearch.Consumer {
+        private final BatchVectorRangeSearch.Consumer consumer;
+        private volatile boolean stopped;
+        private boolean unsupported;
+        private boolean emitted;
+
+        RangeDelivery(BatchVectorRangeSearch.Consumer consumer) {
+            this.consumer = consumer;
+        }
+
+        @Override
+        public synchronized void accept(int query, long[] rows, float[] scores) throws IOException {
+            checkRangeInterrupted();
+            if (stopped) {
+                throw new RangeSearchStopped();
+            }
+            emitted = true;
+            try {
+                consumer.accept(query, rows, scores);
+            } catch (IOException | RuntimeException | Error e) {
+                stop();
+                throw e;
+            }
+        }
+
+        synchronized void unsupported() {
+            unsupported = true;
+            stop();
+        }
+
+        void stop() {
+            stopped = true;
+        }
+
+        synchronized boolean supported() throws IOException {
+            if (unsupported && emitted) {
+                throw new IOException(
+                        "Centroid shard does not support batch vector range search after results were emitted.");
+            }
+            return !unsupported;
+        }
+    }
+
+    private int rangeProbes(Map<String, String> options) {
+        String width = options.get("centroid.nprobe");
+        int probes = width == null ? routing.nlist() : Integer.parseInt(width);
+        checkArgument(probes > 0, "centroid.nprobe must be greater than 0");
+        return Math.min(probes, routing.nlist());
+    }
+
+    @Nullable
+    private RoaringNavigableMap64 rangeFilter(int center, @Nullable RoaringNavigableMap64 include)
+            throws IOException {
+        if (shardFilter == null) {
+            return include;
+        }
+        RoaringNavigableMap64 rows = shardFilter.apply(center);
+        return include == null ? rows : RoaringNavigableMap64.and(rows, include);
     }
 
     @Override

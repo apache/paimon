@@ -44,6 +44,7 @@ import org.apache.paimon.index.vector.CentroidRouter;
 import org.apache.paimon.index.vector.VectorIndexReader;
 import org.apache.paimon.index.vector.VectorIndexTrainer;
 import org.apache.paimon.index.vector.VectorIndexTraining;
+import org.apache.paimon.predicate.BatchVectorRangeSearch;
 import org.apache.paimon.predicate.BatchVectorSearch;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
@@ -67,6 +68,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -83,11 +85,15 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.apache.paimon.predicate.VectorDistanceRange.atMost;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -262,6 +268,28 @@ class CentroidVectorGlobalIndexTest {
             assertThat(actual.nlist()).isEqualTo(16);
             assertThat(actual.serialize()).isEqualTo(expected.serialize());
         }
+    }
+
+    @Test
+    void testRangeFallbackRequiresNoPublishedHits() throws IOException {
+        AtomicInteger chunks = new AtomicInteger();
+        BatchVectorRangeSearch.Consumer count = (query, ids, scores) -> chunks.incrementAndGet();
+        NativeCentroidRoutedIndexReader.RangeDelivery noHits =
+                new NativeCentroidRoutedIndexReader.RangeDelivery(count);
+        noHits.unsupported();
+        assertThat(noHits.supported()).isFalse();
+        assertThatThrownBy(() -> noHits.accept(0, new long[] {1}, new float[] {1F}))
+                .isInstanceOf(IOException.class);
+        assertThat(chunks.get()).isZero();
+
+        NativeCentroidRoutedIndexReader.RangeDelivery published =
+                new NativeCentroidRoutedIndexReader.RangeDelivery(count);
+        published.accept(0, new long[] {1}, new float[] {1F});
+        published.unsupported();
+        assertThatThrownBy(published::supported)
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("after results were emitted");
+        assertThat(chunks.get()).isOne();
     }
 
     @ParameterizedTest
@@ -478,6 +506,107 @@ class CentroidVectorGlobalIndexTest {
             assertThat(batch.get(1).get().results().contains(BASE + 101L * 200)).isTrue();
             assertThat(batch.get(2).get().results().contains(BASE)).isTrue();
             assertThat(opened.values()).allSatisfy(count -> assertThat(count.get()).isEqualTo(1));
+
+            RoaringNavigableMap64 allowed = new RoaringNavigableMap64();
+            allowed.add(BASE);
+            allowed.add(BASE + 101L * 200);
+            opened.clear();
+            List<RoaringNavigableMap64> rangeRows =
+                    Arrays.asList(
+                            new RoaringNavigableMap64(),
+                            new RoaringNavigableMap64(),
+                            new RoaringNavigableMap64());
+            assertThat(
+                            reader.visitBatchVectorRangeSearch(
+                                    new BatchVectorRangeSearch(
+                                            queries,
+                                            atMost(Float.MAX_VALUE),
+                                            Collections.singletonMap("centroid.nprobe", "1"),
+                                            allowed),
+                                    (queryIndex, ids, scores) -> {
+                                        for (long id : ids) {
+                                            rangeRows.get(queryIndex).add(id);
+                                        }
+                                    }))
+                    .isTrue();
+            assertThat(rangeRows.get(0)).containsExactly(BASE);
+            assertThat(rangeRows.get(1)).containsExactly(BASE + 101L * 200);
+            assertThat(rangeRows.get(2)).containsExactly(BASE);
+            assertThat(opened).hasSize(2);
+            assertThat(opened.values()).allSatisfy(count -> assertThat(count.get()).isOne());
+
+            if ("ivf-flat".equals(type)) {
+                ExecutorService shared = Executors.newSingleThreadExecutor();
+                Thread caller = Thread.currentThread();
+                AtomicInteger openedShards = new AtomicInteger();
+                AtomicBoolean probedExecutor = new AtomicBoolean();
+                try (GlobalIndexReader full =
+                        indexer.createReader(
+                                file -> {
+                                    assertThat(file.filePath()).isNotEqualTo(router.filePath());
+                                    openedShards.incrementAndGet();
+                                    return io.newInputStream(file.filePath());
+                                },
+                                metas,
+                                rowCount,
+                                null,
+                                shared)) {
+                    List<RoaringNavigableMap64> fullRows =
+                            Arrays.asList(
+                                    new RoaringNavigableMap64(),
+                                    new RoaringNavigableMap64(),
+                                    new RoaringNavigableMap64());
+                    assertThat(
+                                    full.visitBatchVectorRangeSearch(
+                                            new BatchVectorRangeSearch(
+                                                    queries,
+                                                    atMost(Float.MAX_VALUE),
+                                                    Collections.emptyMap(),
+                                                    null),
+                                            (queryIndex, ids, scores) -> {
+                                                assertThat(Thread.currentThread()).isSameAs(caller);
+                                                if (probedExecutor.compareAndSet(false, true)) {
+                                                    try {
+                                                        shared.submit(() -> {})
+                                                                .get(5, TimeUnit.SECONDS);
+                                                    } catch (InterruptedException e) {
+                                                        Thread.currentThread().interrupt();
+                                                        throw new IOException(e);
+                                                    } catch (ExecutionException
+                                                            | TimeoutException e) {
+                                                        throw new IOException(e);
+                                                    }
+                                                }
+                                                for (long id : ids) {
+                                                    fullRows.get(queryIndex).add(id);
+                                                }
+                                            }))
+                            .isTrue();
+                    assertThat(fullRows)
+                            .allSatisfy(rows -> assertThat(rows).hasSize(vectors.length));
+                    assertThat(probedExecutor).isTrue();
+                    openedShards.set(0);
+                    try {
+                        assertThatThrownBy(
+                                        () ->
+                                                full.visitBatchVectorRangeSearch(
+                                                        new BatchVectorRangeSearch(
+                                                                new float[][] {vectors[0]},
+                                                                atMost(Float.MAX_VALUE),
+                                                                Collections.emptyMap(),
+                                                                null),
+                                                        (queryIndex, ids, scores) ->
+                                                                caller.interrupt()))
+                                .isInstanceOf(InterruptedIOException.class);
+                        assertThat(caller.isInterrupted()).isTrue();
+                        assertThat(openedShards.get()).isOne();
+                    } finally {
+                        Thread.interrupted();
+                    }
+                } finally {
+                    shared.shutdownNow();
+                }
+            }
 
             // The first batch may already have opened shards near either query. Count fresh opens.
             try (GlobalIndexReader fresh =
