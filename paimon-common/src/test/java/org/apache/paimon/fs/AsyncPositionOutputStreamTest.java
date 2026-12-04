@@ -182,6 +182,24 @@ class AsyncPositionOutputStreamTest {
         assertThatCode(asyncPositionOutputStream::flush).hasMessage("Already closed");
     }
 
+    @Test
+    public void testInterruptedWriteFailsStream() throws IOException {
+        ByteArrayPositionOutputStream byteOut = new ByteArrayPositionOutputStream();
+        AsyncPositionOutputStream out = new AsyncPositionOutputStream(byteOut);
+        Thread.currentThread().interrupt();
+        try {
+            // a cancelled writer, such as an interrupted compaction, must stop writing
+            assertThatThrownBy(() -> out.write(new byte[AsyncPositionOutputStream.BUFFER_SIZE + 1]))
+                    .hasCauseInstanceOf(InterruptedException.class);
+        } finally {
+            Thread.interrupted();
+        }
+        // the worker has stopped without the data, so later calls must fail, not drop it or hang
+        assertThatThrownBy(out::close).hasCauseInstanceOf(InterruptedException.class);
+        assertThat(byteOut.closed).isTrue();
+        assertThatThrownBy(out::flush).hasCauseInstanceOf(InterruptedException.class);
+    }
+
     private static class ByteArrayPositionOutputStream extends PositionOutputStream {
 
         private final ByteArrayOutputStream out;

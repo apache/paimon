@@ -23,6 +23,7 @@ import org.apache.paimon.format.FileAwareFormatWriter;
 import org.apache.paimon.format.FormatWriter;
 import org.apache.paimon.format.FormatWriterFactory;
 import org.apache.paimon.format.SupportsDirectWrite;
+import org.apache.paimon.fs.AsyncPositionOutputStream;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
@@ -38,12 +39,16 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 /** Test for {@link SingleFileWriter}. */
 public class SingleFileWriterTest {
@@ -190,6 +195,74 @@ public class SingleFileWriterTest {
         assertThat(trackedFileIO.exists(path)).isFalse();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testInterruptedAbortDeletesFileAfterAsyncClose(boolean bufferedData)
+            throws Exception {
+        PublishOnCloseFileIO publishingFileIO = new PublishOnCloseFileIO(false);
+        TestSingleFileWriter writer =
+                new TestSingleFileWriter(
+                        publishingFileIO,
+                        (out, compression) -> {
+                            if (bufferedData) {
+                                out.write(new byte[] {1, 2, 3});
+                            }
+                            return new NoOpFormatWriter();
+                        },
+                        path,
+                        true);
+
+        Thread.currentThread().interrupt();
+        try {
+            writer.abort();
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
+
+        // the background worker must close, and so publish, the file before abort deletes it
+        assertThat(publishingFileIO.published.await(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(publishingFileIO.deleted.await(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(publishingFileIO.exists(path)).isFalse();
+    }
+
+    @Test
+    public void testInterruptedAbortDoesNotWaitForBlockedWrite() throws Exception {
+        PublishOnCloseFileIO publishingFileIO = new PublishOnCloseFileIO(true);
+        TestSingleFileWriter writer =
+                new TestSingleFileWriter(
+                        publishingFileIO,
+                        (out, compression) -> {
+                            // hands a full buffer to the worker, which then blocks in storage
+                            out.write(new byte[AsyncPositionOutputStream.BUFFER_SIZE + 1]);
+                            return new NoOpFormatWriter();
+                        },
+                        path,
+                        true);
+        assertThat(publishingFileIO.writing.await(10, TimeUnit.SECONDS)).isTrue();
+
+        try {
+            // a cancelled task aborts the writer while the storage write is still blocked
+            boolean interrupted =
+                    assertTimeoutPreemptively(
+                            Duration.ofSeconds(10),
+                            () -> {
+                                Thread.currentThread().interrupt();
+                                writer.abort();
+                                return Thread.interrupted();
+                            });
+            assertThat(interrupted).isTrue();
+            assertThat(publishingFileIO.published.getCount()).isOne();
+        } finally {
+            publishingFileIO.releaseWrite.countDown();
+        }
+
+        // once the write returns, the worker closes, and so publishes, the file, then deletes it
+        assertThat(publishingFileIO.deleted.await(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(publishingFileIO.published.getCount()).isZero();
+        assertThat(publishingFileIO.exists(path)).isFalse();
+    }
+
     @Test
     public void testCleanupFailureDoesNotReplaceOriginalException() {
         TestSingleFileWriter writer =
@@ -328,6 +401,57 @@ public class SingleFileWriterTest {
                 @Override
                 public void flush() {
                     throw new RuntimeException("cannot flush");
+                }
+            };
+        }
+    }
+
+    /** Publishes the file only when its stream is closed, like an object store uploading it. */
+    private static class PublishOnCloseFileIO extends LocalFileIO {
+
+        private final CountDownLatch writing = new CountDownLatch(1);
+        private final CountDownLatch releaseWrite;
+        private final CountDownLatch published = new CountDownLatch(1);
+        private final CountDownLatch deleted = new CountDownLatch(1);
+
+        private PublishOnCloseFileIO(boolean blockWrite) {
+            this.releaseWrite = new CountDownLatch(blockWrite ? 1 : 0);
+        }
+
+        @Override
+        public boolean delete(Path f, boolean recursive) throws IOException {
+            boolean result = super.delete(f, recursive);
+            deleted.countDown();
+            return result;
+        }
+
+        @Override
+        public PositionOutputStream newOutputStream(Path f, boolean overwrite) throws IOException {
+            Path staged = new Path(f.getParent(), "_staged-" + f.getName());
+            return new PositionOutputStreamWrapper(super.newOutputStream(staged, overwrite)) {
+                @Override
+                public void write(byte[] b, int off, int len) throws IOException {
+                    writing.countDown();
+                    try {
+                        // a storage call that does not respond to interrupts
+                        releaseWrite.await();
+                    } catch (InterruptedException e) {
+                        throw new RuntimeException(e);
+                    }
+                    super.write(b, off, len);
+                }
+
+                @Override
+                public void close() throws IOException {
+                    super.close();
+                    try {
+                        // the upload takes a while
+                        Thread.sleep(100);
+                    } catch (InterruptedException e) {
+                        throw new RuntimeException(e);
+                    }
+                    rename(staged, f);
+                    published.countDown();
                 }
             };
         }
