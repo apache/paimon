@@ -214,7 +214,9 @@ object OptionUtils extends SQLConfHelper with Logging {
   }
 
   def withBranch(identifier: Identifier, branch: String): Identifier = {
-    if (branch != null && identifier.getBranchName == null) {
+    if (
+      branch != null && branch != Identifier.DEFAULT_MAIN_BRANCH && identifier.getBranchName == null
+    ) {
       val resolved = new Identifier(
         identifier.getDatabaseName,
         identifier.getTableName,
