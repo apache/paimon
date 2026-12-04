@@ -218,14 +218,17 @@ public class IndexManifestFileHandler {
             }
 
             // The deleted entry is processed first to avoid overwriting a new entry.
-            List<IndexManifestEntry> removed =
-                    newIndexFiles.stream()
-                            .filter(f -> f.kind() == FileKind.DELETE)
-                            .collect(Collectors.toList());
-            List<IndexManifestEntry> added =
-                    newIndexFiles.stream()
-                            .filter(f -> f.kind() == FileKind.ADD)
-                            .collect(Collectors.toList());
+            List<IndexManifestEntry> removed = new ArrayList<>();
+            List<IndexManifestEntry> added = new ArrayList<>();
+            for (IndexManifestEntry entry : newIndexFiles) {
+                IndexFileMeta file = DataEvolutionIndexSourceMeta.forManifest(entry.indexFile());
+                if (file != entry.indexFile()) {
+                    entry =
+                            new IndexManifestEntry(
+                                    entry.kind(), entry.partition(), entry.bucket(), file);
+                }
+                (entry.kind() == FileKind.ADD ? added : removed).add(entry);
+            }
             Set<Triple<BucketIdentifier, Integer, Range<Long>>> removedCentroidRanges =
                     new HashSet<>();
             for (IndexManifestEntry entry : removed) {

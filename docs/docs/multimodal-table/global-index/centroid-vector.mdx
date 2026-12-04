@@ -184,7 +184,10 @@ Coverage is the union of those ranges, so unindexed gaps remain eligible for det
 search. Bitmap files retain their batch ranges and encoding. An append commits its new files
 atomically with source snapshot/schema metadata; it fails if the source data or the reused
 router changed since that snapshot. Replacing a router requires replacing its dependent
-batches together. Spark and PyPaimon build entry points continue to use zero offsets.
+batches together. For an atomic rebuild, use
+`DataEvolutionIndexSourceMeta.serializeWithRouter(newRouter)` when staging each dependent
+batch. The committer verifies the model used by every shard and Bitmap in that batch and removes the
+declaration before writing the manifest. Spark and PyPaimon build entry points use zero offsets.
 
 ### Router and Vector Shard Files
 
@@ -264,7 +267,8 @@ build must be retried. Updates to unindexed columns and appends outside the sour
 ranges can proceed. Row-ID reassignment updates each batch range and recalculates its
 offset from the new router start. Safely mapped batches reuse their physical files.
 If the router range cannot be mapped, reassignment retires its dependent index files
-in the same snapshot.
+in the same snapshot. A range sort retires the index for each batch it rewrites. If it
+rewrites the router's batch, it also retires every batch that shares that router.
 
 Spark builds and Java searches require the vector plugin and a matching native
 library with centroid model APIs. Reading appended batches in PyPaimon requires a Rust

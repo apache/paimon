@@ -29,6 +29,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexPathFactory;
@@ -110,6 +111,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -1103,6 +1105,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             // latest snapshot here guarantees that an index committed concurrently is either
             // deleted by this attempt or makes this attempt retry and is deleted by the next one.
             if (latestSnapshot != null && latestSnapshot.indexManifest() != null) {
+                List<IndexManifestEntry> centroidFiles = new ArrayList<>();
+                Set<IndexManifestEntry> retired = new LinkedHashSet<>();
                 for (IndexManifestEntry entry :
                         indexManifestFile.read(latestSnapshot.indexManifest())) {
                     GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
@@ -1118,9 +1122,29 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                             || (ranges != null
                                     && ranges.intersects(
                                             meta.rowRangeStart(), meta.rowRangeEnd()))) {
-                        indexFiles.add(entry.toDeleteEntry());
+                        retired.add(entry.toDeleteEntry());
+                    }
+                    if (rangeSort
+                            && ranges != null
+                            && CentroidIndexMeta.isWrapped(meta.indexMeta())) {
+                        centroidFiles.add(entry);
                     }
                 }
+                // Disjoint batches can keep their row IDs but cannot be read without their router.
+                if (rangeSort
+                        && retired.stream()
+                                .anyMatch(
+                                        entry ->
+                                                CentroidIndexMeta.isRoutingModel(
+                                                        entry.indexFile()))) {
+                    for (List<IndexManifestEntry> group : CentroidIndexMeta.groups(centroidFiles)) {
+                        if (retired.contains(group.get(0).toDeleteEntry())) {
+                            group.forEach(entry -> retired.add(entry.toDeleteEntry()));
+                        }
+                    }
+                }
+                retired.removeAll(changes.indexFiles);
+                indexFiles.addAll(retired);
             }
 
             return new CommitChanges(changes.tableFiles, changes.changelogFiles, indexFiles);
@@ -1547,9 +1571,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 throw exception.get();
             }
         }
-        if (latestSnapshot != null) {
-            retainedIndexes.check(latestSnapshot, deltaFiles, indexFiles, commitKind);
-        }
+        retainedIndexes.check(latestSnapshot, deltaFiles, indexFiles, commitKind);
 
         TableSchema latestSchema =
                 schemaManager.latestOrThrow("Cannot get latest schema for table " + tableName);

@@ -190,7 +190,7 @@ public abstract class ConflictDetection {
     @FunctionalInterface
     public interface RetainedIndexCheck {
         void check(
-                Snapshot snapshot,
+                @Nullable Snapshot snapshot,
                 List<ManifestEntry> deltaFiles,
                 List<IndexManifestEntry> indexFiles,
                 CommitKind commitKind);

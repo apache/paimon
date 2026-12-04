@@ -19,6 +19,7 @@
 package org.apache.paimon.index;
 
 import org.apache.paimon.io.DataOutputSerializer;
+import org.apache.paimon.utils.Pair;
 
 import org.junit.jupiter.api.Test;
 
@@ -62,6 +63,30 @@ class DataEvolutionIndexSourceMetaTest {
                                 .putLong(42)
                                 .putLong(0)
                                 .array());
+    }
+
+    @Test
+    void testStagedRouterIdentity() {
+        DataEvolutionIndexSourceMeta source = new DataEvolutionIndexSourceMeta(42L, 1L);
+        IndexFileMeta router =
+                new IndexFileMeta(
+                        "ivf-flat",
+                        "model.index",
+                        100,
+                        0,
+                        null,
+                        "oss://bucket/router/model.index",
+                        null);
+        byte[] staged = source.serializeWithRouter(router);
+        DataEvolutionIndexSourceMeta restored = DataEvolutionIndexSourceMeta.deserialize(staged);
+        assertThat(restored.buildRouter())
+                .isEqualTo(Pair.of(router.fileName(), router.externalPath()));
+        assertThat(restored.serialize()).isEqualTo(source.serialize());
+        assertThatThrownBy(
+                        () ->
+                                DataEvolutionIndexSourceMeta.deserialize(
+                                        Arrays.copyOf(staged, staged.length - 1)))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

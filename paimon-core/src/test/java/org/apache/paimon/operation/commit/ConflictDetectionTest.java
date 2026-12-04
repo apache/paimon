@@ -1995,13 +1995,26 @@ class ConflictDetectionTest {
         verify(indexes, times(1)).readManifest("source");
         verify(indexes, times(2)).readManifest("current");
 
-        // Introducing a new model and all its batches together does not reuse the source model.
+        // Compare each appended shard with the model that will survive the whole commit.
         when(indexes.readManifest("current")).thenReturn(Collections.singletonList(original));
-        attempt.check(
-                current,
-                Collections.emptyList(),
-                Arrays.asList(replacement, append),
-                Snapshot.CommitKind.APPEND);
+        for (List<IndexManifestEntry> changes :
+                Arrays.asList(
+                        Arrays.asList(original.toDeleteEntry(), replacement, append),
+                        Arrays.asList(original.toDeleteEntry(), append))) {
+            assertThatThrownBy(
+                            () ->
+                                    attempt.check(
+                                            current, updates, changes, Snapshot.CommitKind.APPEND))
+                    .hasMessageContaining("routing model changed");
+        }
+        assertThatThrownBy(
+                        () ->
+                                attempt.check(
+                                        null,
+                                        updates,
+                                        Collections.singletonList(append),
+                                        Snapshot.CommitKind.APPEND))
+                .hasMessageContaining("source snapshot");
         when(indexes.readManifest("source")).thenReturn(Collections.emptyList());
         assertThatThrownBy(
                         () ->
@@ -2042,14 +2055,27 @@ class ConflictDetectionTest {
                         1,
                         CentroidIndexMeta.shard(new ResultEntry("appended", 2, null), 0, 10).meta(),
                         0);
+        IndexManifestEntry sibling =
+                centroidRouter(
+                        "sibling",
+                        10,
+                        19,
+                        1,
+                        CentroidIndexMeta.shard(new ResultEntry("sibling", 2, null), 1, 10).meta(),
+                        0);
+        long from = appendedBatch ? 10 : 0;
+        byte[] batchMeta =
+                (appendedBatch ? appended : router).indexFile().globalIndexMeta().indexMeta();
+        IndexManifestEntry secondDefinition =
+                centroidRouter("second-definition", from, from + 9, 1, batchMeta, 3);
         Snapshot current = mock(Snapshot.class);
         when(current.indexManifest()).thenReturn("current");
         IndexFileHandler indexes = mock(IndexFileHandler.class);
         when(indexes.readManifest("current"))
                 .thenReturn(
                         appendedBatch
-                                ? Arrays.asList(router, first, appended)
-                                : Arrays.asList(router, first));
+                                ? Arrays.asList(router, first, appended, sibling, secondDefinition)
+                                : Arrays.asList(router, first, secondDefinition));
         CommitScanner scanner = mock(CommitScanner.class);
         when(scanner.schema(0))
                 .thenReturn(
@@ -2059,8 +2085,8 @@ class ConflictDetectionTest {
                                         .column("label", new IntType())
                                         .column("v", new IntType())
                                         .column("other", new IntType())
+                                        .column("category", new IntType())
                                         .build()));
-        long from = appendedBatch ? 10 : 0;
         ManifestEntry update = manifestEntry(ADD, "updated", from, new Range(from, from + 9));
         when(update.partition()).thenReturn(EMPTY_ROW);
         when(update.file().writeCols()).thenReturn(Collections.singletonList("other"));
@@ -2077,25 +2103,27 @@ class ConflictDetectionTest {
                         null,
                         scanner);
 
-        detection
-                .newRetainedIndexCheck()
-                .check(
-                        current,
-                        Collections.singletonList(update),
-                        Collections.emptyList(),
-                        Snapshot.CommitKind.APPEND);
-        verify(update.file(), times(appendedBatch ? 2 : 1)).nonNullRowIdRange();
-        when(update.file().writeCols()).thenReturn(Collections.singletonList("label"));
-        assertThatThrownBy(
-                        () ->
-                                detection
-                                        .newRetainedIndexCheck()
-                                        .check(
-                                                current,
-                                                Collections.singletonList(update),
-                                                Collections.emptyList(),
-                                                Snapshot.CommitKind.APPEND))
-                .hasMessageContaining("active centroid index with Bitmap fields");
+        Runnable check =
+                () ->
+                        detection
+                                .newRetainedIndexCheck()
+                                .check(
+                                        current,
+                                        Collections.singletonList(update),
+                                        Collections.emptyList(),
+                                        Snapshot.CommitKind.APPEND);
+        check.run();
+        verify(update.file(), times(appendedBatch ? 3 : 2)).nonNullRowIdRange();
+        verify(update.file(), times(2)).writeCols();
+
+        for (String column : Arrays.asList("label", "category")) {
+            when(update.file().writeCols()).thenReturn(Collections.singletonList(column));
+            assertThatThrownBy(check::run)
+                    .hasMessageContaining("active centroid index with Bitmap fields");
+        }
+
+        when(update.bucket()).thenReturn(1);
+        check.run();
     }
 
     private IndexManifestEntry centroidRouter(

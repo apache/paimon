@@ -47,6 +47,7 @@ import org.apache.paimon.table.ExpireSnapshotsImpl;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.sink.CommitMessageSerializer;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.IndexVectorSearchSplit;
 import org.apache.paimon.table.source.ReadBuilder;
@@ -60,6 +61,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+
+import javax.annotation.Nullable;
 
 import java.io.Closeable;
 import java.nio.charset.StandardCharsets;
@@ -127,7 +130,8 @@ class SharedCentroidTableTest extends TableTestBase {
                                                 emptyRouter,
                                                 0,
                                                 "l2".getBytes(StandardCharsets.UTF_8)),
-                                        0))),
+                                        0)),
+                        null),
                 Collections.emptyList());
         assertThat(query("fast").newVectorScan().scan().splits()).isEmpty();
 
@@ -238,6 +242,64 @@ class SharedCentroidTableTest extends TableTestBase {
         assertThat(ids).containsExactlyInAnyOrder(0, 1, 2, 3);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rejectsOldAppendCommittedTogetherWithNewRouter(boolean explicitRouter) throws Exception {
+        write(table, row(0), row(1), row(2), row(3));
+        List<IndexFileMeta> original = firstBatch(0, 1, false);
+        commit(original, Collections.emptyList());
+        long before = table.snapshotManager().latestSnapshotId();
+        IndexFileMeta oldShard = shardInBatch(2, 3, 2, explicitRouter ? original.get(0) : null);
+
+        // The replacement uses a different model with the same origin and centroid count.
+        List<IndexFileMeta> replacement =
+                firstBatch(0, 1, false, new float[] {0, 0, 1, 0, 2, 0, 3, 0});
+        IndexFileMeta rebuiltShard = shardInBatch(2, 3, 3, replacement.get(0));
+        for (List<IndexFileMeta> siblings :
+                Arrays.asList(
+                        Arrays.asList(oldShard, rebuiltShard),
+                        Arrays.asList(rebuiltShard, oldShard))) {
+            List<IndexFileMeta> mixed = new ArrayList<>(replacement);
+            mixed.addAll(siblings);
+            assertThatThrownBy(() -> commit(mixed, original))
+                    .hasStackTraceContaining(
+                            "Centroid routing model changed since the source snapshot");
+        }
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(before);
+        assertThat(query("fast").executeLocal().results()).containsExactly(0L, 1L);
+        commit(
+                Arrays.asList(oldShard, shardInBatch(2, 3, 3, original.get(0))),
+                Collections.emptyList());
+        assertThat(query("fast").executeLocal().results()).containsExactly(0L, 1L, 2L, 3L);
+    }
+
+    @Test
+    void rejectsOldBitmapCommittedTogetherWithRebuiltShards() throws Exception {
+        write(table, row(0), row(1), row(2), row(3));
+        List<IndexFileMeta> original = firstBatch(0, 1, true);
+        commit(original, Collections.emptyList());
+        IndexFileMeta oldBitmap = batch(2, 3, 2, true).get(1);
+
+        List<IndexFileMeta> replacement =
+                firstBatch(0, 1, true, new float[] {0, 0, 1, 0, 2, 0, 3, 0});
+        List<IndexFileMeta> rebuilt = batch(2, 3, 2, true, replacement.get(0));
+        List<IndexFileMeta> mixed = new ArrayList<>(replacement);
+        mixed.add(rebuilt.get(0));
+        mixed.add(oldBitmap);
+        assertThatThrownBy(() -> commit(mixed, original))
+                .hasStackTraceContaining(
+                        "Centroid routing model changed since the source snapshot");
+
+        replacement.addAll(rebuilt);
+        commit(replacement, original);
+        assertThat(
+                        query("fast")
+                                .withFilter(new PredicateBuilder(table.rowType()).equal(0, 3))
+                                .executeLocal()
+                                .results())
+                .containsExactly(3L);
+    }
+
     @Test
     void rejectsStaleAppendAfterAtomicRouterRebuildAtSameOrigin() throws Exception {
         write(table, row(0), row(1), row(2), row(3));
@@ -247,8 +309,12 @@ class SharedCentroidTableTest extends TableTestBase {
         List<IndexFileMeta> staleAppend = batch(4, 5, 4, true);
 
         List<IndexFileMeta> rebuilt = firstBatch(0, 1, true);
-        rebuilt.addAll(batch(2, 3, 2, true));
+        byte[] source = rebuilt.get(0).globalIndexMeta().sourceMeta();
+        rebuilt.addAll(batch(2, 3, 2, true, rebuilt.get(0)));
         commit(rebuilt, activeIndexes());
+        assertThat(activeIndexes())
+                .allSatisfy(
+                        file -> assertThat(file.globalIndexMeta().sourceMeta()).isEqualTo(source));
         assertThat(query("fast").executeLocal().results()).containsExactly(0L, 1L, 2L, 3L);
         assertThatThrownBy(() -> commit(staleAppend, Collections.emptyList()))
                 .hasStackTraceContaining(
@@ -282,9 +348,10 @@ class SharedCentroidTableTest extends TableTestBase {
         }
         write(table, GenericRow.of(1, null, 2));
         write(table, GenericRow.of(2, new GenericArray(new float[] {2, 0}), 1));
-        List<IndexFileMeta> appended = batch(2, 2, 2, true);
         if (builtBeforeReassignment) {
-            commit(partition, appended, Collections.emptyList());
+            commit(partition, batch(2, 2, 2, true), Collections.emptyList());
+        } else {
+            first.addAll(batch(2, 2, 2, true, first.get(0)));
         }
 
         VectorSearchBuilder query = query("fast");
@@ -297,7 +364,6 @@ class SharedCentroidTableTest extends TableTestBase {
                             Collections.singletonMap(
                                     CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
                                     String.valueOf(scanSnapshot)));
-            first.addAll(appended);
             commit(partition, first, Collections.emptyList());
         }
         assertThat(query.executeLocal().results()).containsExactly(3L, 4L);
@@ -323,38 +389,41 @@ class SharedCentroidTableTest extends TableTestBase {
     }
 
     private List<IndexFileMeta> firstBatch(int from, int to, boolean withBitmaps) throws Exception {
+        return firstBatch(from, to, withBitmaps, new float[] {1, 0, 2, 0, 4, 0, 5, 0});
+    }
+
+    private List<IndexFileMeta> firstBatch(
+            int from, int to, boolean withBitmaps, float[] trainingVectors) throws Exception {
         List<ResultEntry> entries = batchEntries(from, to, 0, withBitmaps);
         try (VectorTrainingModel model =
                 indexer.trainGlobalModel(
                         4,
-                        Collections.singletonList(
-                                        new TrainingBatch(new float[] {1, 0, 2, 0, 4, 0, 5, 0}, 4))
+                        Collections.singletonList(new TrainingBatch(trainingVectors, 4))
                                 .iterator())) {
             ResultEntry router =
                     indexer.writeRoutingModel(
                             files, files.newFilePath("router"), model.serialize());
             entries.add(0, CentroidIndexMeta.router(router, model.nlist()));
         }
-        return indexFiles(from, to, withBitmaps, entries);
+        return indexFiles(from, to, withBitmaps, entries, null);
     }
 
     private List<IndexFileMeta> batch(int from, int to, long rowIdOffset, boolean withBitmaps)
             throws Exception {
-        return indexFiles(from, to, withBitmaps, batchEntries(from, to, rowIdOffset, withBitmaps));
+        return batch(from, to, rowIdOffset, withBitmaps, null);
+    }
+
+    private List<IndexFileMeta> batch(
+            int from, int to, long rowIdOffset, boolean withBitmaps, @Nullable IndexFileMeta router)
+            throws Exception {
+        return indexFiles(
+                from, to, withBitmaps, batchEntries(from, to, rowIdOffset, withBitmaps), router);
     }
 
     private List<ResultEntry> batchEntries(int from, int to, long rowIdOffset, boolean withBitmaps)
             throws Exception {
         List<ResultEntry> entries = new ArrayList<>();
-        GlobalIndexSingleColumnWriter writer = indexer.createCentroidWriter(files);
-        try {
-            for (int i = from; i <= to; i++) {
-                writer.write(new float[] {i, 0}, i - from);
-            }
-            entries.add(CentroidIndexMeta.shard(writer.finish().get(0), 0, rowIdOffset));
-        } finally {
-            ((Closeable) writer).close();
-        }
+        entries.add(writeShard(from, to, from, rowIdOffset));
         if (withBitmaps) {
             try (BitmapGlobalIndexWriter bitmap =
                     new BitmapGlobalIndexer(table.rowType().getField("id"), new Options())
@@ -368,8 +437,41 @@ class SharedCentroidTableTest extends TableTestBase {
         return entries;
     }
 
+    // Two workers can produce separate shards for one batch routed from row 0.
+    private IndexFileMeta shardInBatch(int from, int to, int row, @Nullable IndexFileMeta router)
+            throws Exception {
+        return indexFiles(
+                        from,
+                        to,
+                        false,
+                        Collections.singletonList(writeShard(row, row, from, from)),
+                        router)
+                .get(0);
+    }
+
+    private ResultEntry writeShard(int from, int to, int batchStart, long rowIdOffset)
+            throws Exception {
+        GlobalIndexSingleColumnWriter writer = indexer.createCentroidWriter(files);
+        try {
+            for (int i = from; i <= to; i++) {
+                writer.write(new float[] {i, 0}, i - batchStart);
+            }
+            return CentroidIndexMeta.shard(writer.finish().get(0), 0, rowIdOffset);
+        } finally {
+            ((Closeable) writer).close();
+        }
+    }
+
     private List<IndexFileMeta> indexFiles(
-            int from, int to, boolean withBitmaps, List<ResultEntry> entries) throws Exception {
+            int from,
+            int to,
+            boolean withBitmaps,
+            List<ResultEntry> entries,
+            @Nullable IndexFileMeta router)
+            throws Exception {
+        DataEvolutionIndexSourceMeta source =
+                new DataEvolutionIndexSourceMeta(
+                        table.snapshotManager().latestSnapshotId(), table.schema().id());
         return GlobalIndexBuilderUtils.toIndexFileMetas(
                 table.fileIO(),
                 table.coreOptions(),
@@ -380,9 +482,7 @@ class SharedCentroidTableTest extends TableTestBase {
                         : Collections.singletonList(table.rowType().getField("v")),
                 "ivf-flat",
                 entries,
-                new DataEvolutionIndexSourceMeta(
-                                table.snapshotManager().latestSnapshotId(), table.schema().id())
-                        .serialize());
+                source.serializeWithRouter(router));
     }
 
     private List<IndexFileMeta> activeIndexes() {
@@ -398,20 +498,24 @@ class SharedCentroidTableTest extends TableTestBase {
 
     private void commit(BinaryRow partition, List<IndexFileMeta> added, List<IndexFileMeta> removed)
             throws Exception {
+        CommitMessageSerializer serializer = new CommitMessageSerializer();
+        byte[] staged =
+                serializer.serialize(
+                        new CommitMessageImpl(
+                                partition,
+                                0,
+                                null,
+                                new DataIncrement(
+                                        Collections.emptyList(),
+                                        Collections.emptyList(),
+                                        Collections.emptyList(),
+                                        added,
+                                        removed),
+                                CompactIncrement.emptyIncrement()));
         try (TableCommitImpl commit = table.newCommit(UUID.randomUUID().toString())) {
             commit.commit(
                     Collections.singletonList(
-                            new CommitMessageImpl(
-                                    partition,
-                                    0,
-                                    null,
-                                    new DataIncrement(
-                                            Collections.emptyList(),
-                                            Collections.emptyList(),
-                                            Collections.emptyList(),
-                                            added,
-                                            removed),
-                                    CompactIncrement.emptyIncrement())));
+                            serializer.deserialize(serializer.getVersion(), staged)));
         }
     }
 }

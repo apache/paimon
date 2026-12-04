@@ -183,8 +183,8 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
 
         Map<String, IndexManifestEntry> removedFiles = new HashMap<>();
         Set<String> addedFiles = new HashSet<>();
-        Map<IndexCompactionKey, List<Range>> removedRanges = new HashMap<>();
-        Map<IndexCompactionKey, List<Range>> addedRanges = new HashMap<>();
+        Map<GlobalIndexKey, List<Range>> removedRanges = new HashMap<>();
+        Map<GlobalIndexKey, List<Range>> addedRanges = new HashMap<>();
         for (IndexManifestEntry entry : indexFiles) {
             IndexFileMeta file = entry.indexFile();
             GlobalIndexMeta meta = file.globalIndexMeta();
@@ -194,7 +194,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             if (CentroidIndexMeta.rowIdOffset(meta.indexMeta()) != 0) {
                 return false;
             }
-            Map<IndexCompactionKey, List<Range>> ranges;
+            Map<GlobalIndexKey, List<Range>> ranges;
             if (entry.kind() == FileKind.DELETE) {
                 if (removedFiles.put(file.fileName(), entry) != null) {
                     return false;
@@ -206,7 +206,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
                 }
                 ranges = addedRanges;
             }
-            ranges.computeIfAbsent(new IndexCompactionKey(entry), key -> new ArrayList<>())
+            ranges.computeIfAbsent(new GlobalIndexKey(entry), key -> new ArrayList<>())
                     .add(meta.rowRange());
         }
         if (removedFiles.isEmpty()
@@ -215,7 +215,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
                 || !removedRanges.keySet().equals(addedRanges.keySet())) {
             return false;
         }
-        for (Map.Entry<IndexCompactionKey, List<Range>> removed : removedRanges.entrySet()) {
+        for (Map.Entry<GlobalIndexKey, List<Range>> removed : removedRanges.entrySet()) {
             if (!Range.sortAndMergeOverlap(removed.getValue(), true)
                     .equals(Range.sortAndMergeOverlap(addedRanges.get(removed.getKey()), true))) {
                 return false;
@@ -239,14 +239,14 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
         return removedFiles.isEmpty();
     }
 
-    private static class IndexCompactionKey {
+    private static class GlobalIndexKey {
 
         private final BinaryRow partition;
         private final int bucket;
         private final String indexType;
         private final List<Integer> fieldIds;
 
-        private IndexCompactionKey(IndexManifestEntry entry) {
+        private GlobalIndexKey(IndexManifestEntry entry) {
             this.partition = entry.partition();
             this.bucket = entry.bucket();
             this.indexType = entry.indexFile().indexType();
@@ -258,10 +258,10 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             if (this == other) {
                 return true;
             }
-            if (!(other instanceof IndexCompactionKey)) {
+            if (!(other instanceof GlobalIndexKey)) {
                 return false;
             }
-            IndexCompactionKey that = (IndexCompactionKey) other;
+            GlobalIndexKey that = (GlobalIndexKey) other;
             return bucket == that.bucket
                     && partition.equals(that.partition)
                     && indexType.equals(that.indexType)
@@ -299,31 +299,35 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
 
     @Override
     public RetainedIndexCheck newRetainedIndexCheck() {
-        Map<List<Object>, Pair<String, String>> sourceRouters = new HashMap<>();
+        Map<Pair<Long, List<Object>>, Pair<String, String>> sourceRouters = new HashMap<>();
         return (snapshot, deltaFiles, indexFiles, kind) ->
                 checkRetainedGlobalIndexes(snapshot, deltaFiles, indexFiles, kind, sourceRouters);
     }
 
     private void checkRetainedGlobalIndexes(
-            Snapshot snapshot,
+            @Nullable Snapshot snapshot,
             List<ManifestEntry> deltaFiles,
             List<IndexManifestEntry> indexFiles,
             CommitKind commitKind,
-            Map<List<Object>, Pair<String, String>> sourceRouters) {
+            Map<Pair<Long, List<Object>>, Pair<String, String>> sourceRouters) {
         LazyField<List<IndexManifestEntry>> retained =
                 new LazyField<>(
                         () ->
-                                snapshot.indexManifest() == null
+                                snapshot == null || snapshot.indexManifest() == null
                                         ? Collections.emptyList()
                                         : indexFileHandler.readManifest(snapshot.indexManifest()));
         checkCentroidRouters(snapshot, indexFiles, retained, sourceRouters);
-        if (commitKind == CommitKind.COMPACT || snapshot.indexManifest() == null) {
+        if (commitKind == CommitKind.COMPACT
+                || snapshot == null
+                || snapshot.indexManifest() == null) {
             return;
         }
-        Map<BinaryRow, List<DataFileMeta>> updates = new HashMap<>();
+        Map<Pair<BinaryRow, Integer>, List<DataFileMeta>> updates = new HashMap<>();
         for (ManifestEntry change : deltaFiles) {
             if (change.kind() == FileKind.ADD && change.file().firstRowId() != null) {
-                updates.computeIfAbsent(change.partition(), ignored -> new ArrayList<>())
+                updates.computeIfAbsent(
+                                Pair.of(change.partition(), change.bucket()),
+                                ignored -> new ArrayList<>())
                         .add(change.file());
             }
         }
@@ -335,12 +339,14 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
                         .filter(entry -> entry.kind() == FileKind.DELETE)
                         .map(entry -> entry.indexFile().fileName())
                         .collect(Collectors.toSet());
+        Set<Pair<GlobalIndexKey, Range>> checkedBatches = new HashSet<>();
         Map<Long, TableSchema> schemas = new HashMap<>();
         for (IndexManifestEntry index : retained.get()) {
             IndexFileMeta file = index.indexFile();
             GlobalIndexMeta meta = file.globalIndexMeta();
-            List<DataFileMeta> partitionUpdates = updates.get(index.partition());
-            if (partitionUpdates == null
+            List<DataFileMeta> bucketUpdates =
+                    updates.get(Pair.of(index.partition(), index.bucket()));
+            if (bucketUpdates == null
                     || meta == null
                     || !CentroidIndexMeta.hasBitmapFields(meta)
                     || !(CentroidIndexMeta.isRoutingModel(meta.indexMeta())
@@ -348,15 +354,18 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
                     || deletedIndexes.contains(file.fileName())) {
                 continue;
             }
-            for (DataFileMeta update : partitionUpdates) {
+            GlobalIndexKey indexKey = new GlobalIndexKey(index);
+            if (!checkedBatches.add(Pair.of(indexKey, meta.rowRange()))) {
+                continue;
+            }
+            for (DataFileMeta update : bucketUpdates) {
                 Range changed = update.nonNullRowIdRange();
                 if (changed.to < meta.rowRangeStart() || changed.from > meta.rowRangeEnd()) {
                     continue;
                 }
                 TableSchema schema =
                         schemas.computeIfAbsent(update.schemaId(), commitScanner()::schema);
-                if (!Collections.disjoint(
-                        meta.getIndexedFieldIds(), fileFieldIds(schema, update))) {
+                if (!Collections.disjoint(indexKey.fieldIds, fileFieldIds(schema, update))) {
                     throw new IllegalStateException(
                             "Update affects an active centroid index with Bitmap fields. "
                                     + "Drop the index or use DROP_PARTITION_INDEX before updating.");
@@ -819,95 +828,104 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
     }
 
     private void checkCentroidRouters(
-            Snapshot current,
+            @Nullable Snapshot current,
             List<IndexManifestEntry> changes,
             LazyField<List<IndexManifestEntry>> retained,
-            Map<List<Object>, Pair<String, String>> sourceRouters) {
-        Map<Long, List<IndexManifestEntry>> manifests = new HashMap<>();
-        List<IndexManifestEntry> added =
-                changes.stream()
-                        .filter(entry -> entry.kind() == FileKind.ADD)
-                        .collect(Collectors.toList());
-        for (IndexManifestEntry entry : added) {
+            Map<Pair<Long, List<Object>>, Pair<String, String>> sourceRouters) {
+        Map<List<Object>, Long> appended = new HashMap<>();
+        for (IndexManifestEntry entry : changes) {
             GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
-            if (meta == null || CentroidIndexMeta.rowIdOffset(meta.indexMeta()) == 0) {
-                continue;
-            }
-            IndexFileMeta currentRouter = routerFor(entry, retained.get());
-            IndexFileMeta newRouter = routerFor(entry, added);
-            if (newRouter != null && !sameRouter(newRouter, currentRouter)) {
-                // A complete new group can introduce its model and all dependent batches
-                // atomically.
-                continue;
-            }
-            long baseline =
-                    DataEvolutionIndexSourceMeta.fromIndexFile(entry.indexFile()).scanSnapshotId();
-            checkState(baseline <= current.id(), "Invalid centroid routing model source snapshot.");
-            List<Object> key =
-                    Arrays.asList(
-                            baseline,
-                            entry.partition(),
-                            entry.bucket(),
-                            entry.indexFile().indexType(),
-                            meta.indexFieldId(),
-                            meta.rowRangeStart() - CentroidIndexMeta.rowIdOffset(meta.indexMeta()));
-            Pair<String, String> expected = sourceRouters.get(key);
-            if (expected == null) {
-                List<IndexManifestEntry> source =
-                        manifests.computeIfAbsent(baseline, this::sourceIndexManifest);
-                IndexFileMeta router = routerFor(entry, source);
-                if (router != null) {
-                    expected = Pair.of(router.fileName(), router.externalPath());
-                    sourceRouters.put(key, expected);
+            if (entry.kind() == FileKind.ADD && meta != null) {
+                long offset = CentroidIndexMeta.rowIdOffset(meta.indexMeta());
+                if (offset > 0) {
+                    long origin = meta.rowRangeStart() - offset;
+                    Long previous =
+                            appended.putIfAbsent(centroidKey(entry, meta.rowRange()), origin);
+                    checkState(
+                            previous == null || previous == origin,
+                            "Mixed centroid batch offsets.");
                 }
             }
+        }
+        if (appended.isEmpty()) {
+            return;
+        }
+        checkState(current != null, "Invalid centroid routing model source snapshot.");
+        // Only the requested identities survive a retry; the full lookup is local to this attempt.
+        Map<Long, Map<List<Object>, Pair<String, String>>> manifests = new HashMap<>();
+        Map<List<Object>, Pair<String, String>> currentRouters =
+                routers(retained.get(), FileKind.ADD);
+        manifests.put(current.id(), currentRouters);
+        Map<List<Object>, Pair<String, String>> surviving = new HashMap<>(currentRouters);
+        surviving.keySet().removeAll(routers(changes, FileKind.DELETE).keySet());
+        surviving.putAll(routers(changes, FileKind.ADD));
+
+        for (IndexManifestEntry entry : changes) {
+            GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
+            if (entry.kind() != FileKind.ADD
+                    || meta == null
+                    || !CentroidIndexMeta.isWrapped(meta.indexMeta())) {
+                continue;
+            }
+            // Bitmap positions encode centroid IDs, so check them with their sibling shards.
+            Long origin = appended.get(centroidKey(entry, meta.rowRange()));
+            if (origin == null) {
+                continue;
+            }
+            DataEvolutionIndexSourceMeta source =
+                    DataEvolutionIndexSourceMeta.fromIndexFile(entry.indexFile());
+            long baseline = source.scanSnapshotId();
+            checkState(baseline <= current.id(), "Invalid centroid routing model source snapshot.");
+            List<Object> key = centroidKey(entry, origin);
+            Pair<String, String> expected = source.buildRouter();
+            if (expected == null) {
+                expected =
+                        sourceRouters.computeIfAbsent(
+                                Pair.of(baseline, key),
+                                ignored ->
+                                        manifests
+                                                .computeIfAbsent(baseline, this::readSourceRouters)
+                                                .get(key));
+            }
             checkState(
-                    currentRouter != null
-                            && expected != null
-                            && expected.equals(
-                                    Pair.of(
-                                            currentRouter.fileName(),
-                                            currentRouter.externalPath())),
+                    expected != null && expected.equals(surviving.get(key)),
                     "Centroid routing model changed since the source snapshot; rebuild the appended batch.");
         }
     }
 
-    private List<IndexManifestEntry> sourceIndexManifest(long id) {
+    private Map<List<Object>, Pair<String, String>> readSourceRouters(long id) {
         checkState(
                 snapshotManager.snapshotExists(id),
                 "Cannot verify centroid routing model source snapshot %s.",
                 id);
         Snapshot snapshot = snapshotManager.snapshot(id);
         return snapshot.indexManifest() == null
-                ? Collections.emptyList()
-                : indexFileHandler.readManifest(snapshot.indexManifest());
+                ? Collections.emptyMap()
+                : routers(indexFileHandler.readManifest(snapshot.indexManifest()), FileKind.ADD);
     }
 
-    @Nullable
-    private static IndexFileMeta routerFor(
-            IndexManifestEntry shard, List<IndexManifestEntry> files) {
-        GlobalIndexMeta meta = shard.indexFile().globalIndexMeta();
-        long origin = meta.rowRangeStart() - CentroidIndexMeta.rowIdOffset(meta.indexMeta());
-        for (IndexManifestEntry entry : files) {
+    private static Map<List<Object>, Pair<String, String>> routers(
+            List<IndexManifestEntry> entries, FileKind kind) {
+        Map<List<Object>, Pair<String, String>> routers = new HashMap<>();
+        for (IndexManifestEntry entry : entries) {
             IndexFileMeta file = entry.indexFile();
-            GlobalIndexMeta candidate = file.globalIndexMeta();
-            if (CentroidIndexMeta.isRoutingModel(file)
-                    && entry.partition().equals(shard.partition())
-                    && entry.bucket() == shard.bucket()
-                    && file.indexType().equals(shard.indexFile().indexType())
-                    && candidate.indexFieldId() == meta.indexFieldId()
-                    && candidate.rowRangeStart() == origin) {
-                return file;
+            if (entry.kind() == kind && CentroidIndexMeta.isRoutingModel(file)) {
+                routers.put(
+                        centroidKey(entry, file.globalIndexMeta().rowRangeStart()),
+                        Pair.of(file.fileName(), file.externalPath()));
             }
         }
-        return null;
+        return routers;
     }
 
-    private static boolean sameRouter(@Nullable IndexFileMeta left, @Nullable IndexFileMeta right) {
-        return left != null
-                && right != null
-                && left.fileName().equals(right.fileName())
-                && Objects.equals(left.externalPath(), right.externalPath());
+    private static List<Object> centroidKey(IndexManifestEntry entry, Object rangeOrOrigin) {
+        IndexFileMeta file = entry.indexFile();
+        return Arrays.asList(
+                entry.partition(),
+                entry.bucket(),
+                file.indexType(),
+                file.globalIndexMeta().indexFieldId(),
+                rangeOrOrigin);
     }
 
     private List<IndexManifestEntry> globalIndexFileAdditions(
