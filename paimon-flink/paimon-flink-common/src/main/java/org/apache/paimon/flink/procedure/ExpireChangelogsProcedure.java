@@ -87,6 +87,10 @@ public class ExpireChangelogsProcedure extends ProcedureBase {
         }
         Table table = table(tableId);
         ExpireChangelogImpl expireChangelogs = (ExpireChangelogImpl) table.newExpireChangelog();
+        if (Boolean.TRUE.equals(deleteAll)) {
+            expireChangelogs.expireAll();
+            return new String[] {"Delete all separated changelogs success."};
+        }
         ExpireConfig.Builder builder =
                 ProcedureUtils.fillInChangelogOptions(
                         ((FileStoreTable) table).store().options(),
@@ -94,10 +98,6 @@ public class ExpireChangelogsProcedure extends ProcedureBase {
                         retainMin,
                         olderThanStr,
                         maxDeletes);
-        if (deleteAll != null && deleteAll) {
-            expireChangelogs.expireAll();
-            return new String[] {"Delete all separated changelogs success."};
-        }
         return new String[] {expireChangelogs.config(builder.build()).expire() + ""};
     }
 }
