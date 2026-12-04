@@ -19,6 +19,7 @@
 package org.apache.paimon.metrics;
 
 import org.apache.paimon.annotation.Public;
+import org.apache.paimon.catalog.Identifier;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -32,8 +33,14 @@ import java.util.Map;
 public interface MetricRegistry {
 
     default MetricGroup createTableMetricGroup(String groupName, String tableName) {
+        return createTableMetricGroup(
+                groupName, Identifier.create(Identifier.UNKNOWN_DATABASE, tableName));
+    }
+
+    default MetricGroup createTableMetricGroup(String groupName, Identifier tableIdentifier) {
         Map<String, String> variables = new LinkedHashMap<>();
-        variables.put("table", tableName);
+        variables.put("database", tableIdentifier.getDatabaseName());
+        variables.put("table", tableIdentifier.getObjectName());
         return createMetricGroup(groupName, variables);
     }
 

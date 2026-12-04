@@ -116,7 +116,7 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
                 valueType,
                 extractor,
                 mfFactory,
-                name(),
+                identifier(),
                 catalogEnvironment);
     }
 
