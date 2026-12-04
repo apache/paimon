@@ -16,14 +16,16 @@
 # under the License.
 
 import unittest
+from decimal import Decimal
 from unittest.mock import patch
 
 import pyarrow as pa
 
 from pypaimon.common.predicate import Predicate
+from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.read.reader.filter_record_batch_reader import (FilterRecordBatchReader)
 from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
-from pypaimon.schema.data_types import AtomicType, DataField
+from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
 
 
 class _Batches(RecordBatchReader):
@@ -38,6 +40,39 @@ class _Batches(RecordBatchReader):
 
 
 class FilterRecordBatchReaderTest(unittest.TestCase):
+    def test_array_or_preserves_arrow_scalar_membership(self):
+        fields = [DataField(0, 'a', ArrayType(True, AtomicType('INT'))), DataField(1, 'x', AtomicType('DOUBLE'))]
+        pb = PredicateBuilder(fields)
+        predicate = pb.or_predicates([pb.array_contains('a', 1), pb.is_in('x', [float('nan')])])
+        batch = pa.RecordBatch.from_arrays([pa.array([[0], [1], []]), pa.array([float('nan'), 0., 7.])],
+                                           names=['a', 'x'])
+        reader = FilterRecordBatchReader(_Batches([batch]), predicate, schema_fields=fields)
+        self.assertEqual(reader.read_arrow_batch().column(0).to_pylist(), [[0], [1]])
+
+    def test_array_membership_uses_masked_values_with_scalar_or(self):
+        fields = [DataField(0, 'amounts', ArrayType(True, AtomicType('DECIMAL(8,2)'))),
+                  DataField(1, '_paimon_array_filter_0', AtomicType('STRING'))]
+        builder = PredicateBuilder(fields)
+        predicate = builder.or_predicates([builder.array_contains('amounts', Decimal('1.25')),
+                                           builder.contains('_paimon_array_filter_0', 'keep')])
+        amounts = pa.list_(pa.decimal128(8, 2))
+        batch = pa.RecordBatch.from_arrays([pa.array([[Decimal('1.25')], [], None], type=amounts),
+                                            pa.array(['miss', 'hit', 'keep'])],
+                                           names=[f.name for f in fields])
+
+        def masked_view(source):
+            return pa.RecordBatch.from_arrays([pa.array([None, [Decimal('1.25')], []], type=amounts),
+                                               source.column(1)], schema=source.schema)
+
+        reader = FilterRecordBatchReader(_Batches([batch]), predicate, schema_fields=fields, filter_view=masked_view)
+        try:
+            result = reader.read_arrow_batch()
+            self.assertEqual(result.schema, batch.schema)
+            self.assertEqual(result.column(0).to_pylist(), [[], None])
+            self.assertEqual(result.column(1).to_pylist(), ['hit', 'keep'])
+        finally:
+            reader.close()
+
     def test_wide_integer_compound_uses_arrow_filtering(self):
         schema = pa.schema([
             ('id', pa.int64()), ('name', pa.string()), ('n', pa.int64()),
