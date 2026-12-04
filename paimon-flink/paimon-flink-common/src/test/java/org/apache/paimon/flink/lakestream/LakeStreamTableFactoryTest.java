@@ -118,10 +118,14 @@ public class LakeStreamTableFactoryTest {
     }
 
     private FlinkCatalog newCatalog(String factoryMode) {
+        return newCatalog("test-catalog", factoryMode);
+    }
+
+    private FlinkCatalog newCatalog(String catalogName, String factoryMode) {
         return new FlinkCatalogFactory()
                 .createCatalog(
                         new FactoryUtil.DefaultCatalogContext(
-                                "test-catalog",
+                                catalogName,
                                 conf(factoryMode).toMap(),
                                 new Configuration(),
                                 getClass().getClassLoader()));
@@ -488,7 +492,8 @@ public class LakeStreamTableFactoryTest {
 
     @Test
     public void testChangelogAsAppendRejectsLakeStreamWrites() throws Exception {
-        FlinkCatalog catalog = newCatalog(null);
+        FlinkCatalog catalog = newCatalog("lake+prod", null);
+        ObjectIdentifier identifier = ObjectIdentifier.of(catalog.getName(), "db1", "t1");
         try {
             createTable(catalog, T1, true);
             CatalogTable paimonTable = (CatalogTable) catalog.getTable(T1);
@@ -496,12 +501,12 @@ public class LakeStreamTableFactoryTest {
             Map<String, String> options = new HashMap<>(paimonTable.getOptions());
             options.put("sink.changelog-as-append", "true");
             Configuration jobConfig = new Configuration();
-            jobConfig.setString("paimon.test-catalog.db1.t1.sink.changelog-as-append", "true");
+            jobConfig.setString("paimon.lake+prod.db1.t1.sink.changelog-as-append", "true");
 
             for (DynamicTableFactory.Context write :
                     Arrays.asList(
-                            context(id("t1"), resolved(paimonTable.copy(options), idSchema())),
-                            context(id("t1"), resolved(paimonTable, idSchema()), jobConfig))) {
+                            context(identifier, resolved(paimonTable.copy(options), idSchema())),
+                            context(identifier, resolved(paimonTable, idSchema()), jobConfig))) {
                 assertThatThrownBy(() -> factory.createDynamicTableSink(write))
                         .isInstanceOf(ValidationException.class)
                         .hasMessageContaining("sink.changelog-as-append")

@@ -79,9 +79,11 @@ public class AbstractFlinkTableFactoryTest {
         configuration = new Configuration();
         configuration.setString("k1", "v2");
         configuration.setString("k3", "v3");
-        configuration.setString("paimon.catalog1.db.T.k1", "v1");
-        configuration.setString("paimon.*.db.*.k2", "v2");
-        identifier = ObjectIdentifier.of("catalog1", "db", "T");
+        configuration.setString("paimon.lake+prod.db(1).T[1].k1", "v1");
+        configuration.setString("paimon.*.db(1).*.k2", "v2");
+        String globalKey = "custom.paimon.lake+prod.db(1).T[1].k4";
+        configuration.setString(globalKey, "v4");
+        identifier = ObjectIdentifier.of("lake+prod", "db(1)", "T[1]");
         context =
                 new FactoryUtil.DefaultDynamicTableContext(
                         identifier,
@@ -91,7 +93,8 @@ public class AbstractFlinkTableFactoryTest {
                         AbstractFlinkTableFactoryTest.class.getClassLoader(),
                         false);
         options = AbstractFlinkTableFactory.getDynamicConfigOptions(context);
-        assertThat(options).isEqualTo(ImmutableMap.of("k1", "v1", "k2", "v2", "k3", "v3"));
+        assertThat(options)
+                .isEqualTo(ImmutableMap.of("k1", "v1", "k2", "v2", "k3", "v3", globalKey, "v4"));
     }
 
     private void innerTest(RowType r1, RowType r2, boolean expectEquals) {

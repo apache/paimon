@@ -342,14 +342,14 @@ public abstract class AbstractFlinkTableFactory
 
         String template =
                 String.format(
-                        "(%s)(%s|\\*)\\.(%s|\\*)\\.(%s|\\*)\\.(.+)",
-                        FlinkConnectorOptions.TABLE_DYNAMIC_OPTION_PREFIX,
-                        identifier.getCatalogName(),
-                        identifier.getDatabaseName(),
-                        tableName);
+                        "^%s(?:%s|\\*)\\.(?:%s|\\*)\\.(?:%s|\\*)\\.(.+)",
+                        Pattern.quote(FlinkConnectorOptions.TABLE_DYNAMIC_OPTION_PREFIX),
+                        Pattern.quote(identifier.getCatalogName()),
+                        Pattern.quote(identifier.getDatabaseName()),
+                        Pattern.quote(tableName));
         Pattern pattern = Pattern.compile(template);
         Map<String, String> optionsFromTableConfig =
-                OptionsUtils.convertToDynamicTableProperties(conf, "", pattern, 5);
+                OptionsUtils.convertToDynamicTableProperties(conf, "", pattern, 1);
 
         if (!optionsFromTableConfig.isEmpty()) {
             LOG.info(
