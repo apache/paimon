@@ -264,6 +264,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                 final byte[] partitionBytes =
                         binaryRowSerializer.serializeToBytes(partitionEntry.getKey());
 
+                // Multivalue writes one index file per shard, so rowsPerFile sets the shard size.
                 Map<Range, List<Split>> shardedSplits =
                         shardSplitsByRowRange(
                                 Collections.singletonMap(range, rangeSplits), rowsPerFile);
