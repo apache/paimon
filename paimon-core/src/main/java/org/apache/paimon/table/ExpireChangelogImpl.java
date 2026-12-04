@@ -265,7 +265,7 @@ public class ExpireChangelogImpl implements ExpireSnapshots {
                         + "please check your table!");
         List<Snapshot> skippingSnapshots =
                 findSkippingTags(taggedSnapshots, earliestChangelogId, earliestSnapshotId);
-        skippingSnapshots.add(snapshotManager.snapshot(earliestSnapshotId));
+        skippingSnapshots.add(snapshotManager.snapshotFromFileSystem(earliestSnapshotId));
 
         Set<String> manifestSkippSet = changelogDeletion.manifestSkippingSet(skippingSnapshots);
         int deleted = 0;

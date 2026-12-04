@@ -163,7 +163,7 @@ public class ExpireSnapshotsImpl implements ExpireSnapshots {
             // A snapshot can only be expired if its next snapshot has been alive
             // longer than snapshotTimeRetain, providing stronger protection
             try {
-                Snapshot nextSnapshot = snapshotManager.tryGetSnapshot(id + 1);
+                Snapshot nextSnapshot = snapshotManager.tryGetSnapshotFromFileSystem(id + 1);
                 if (olderThanMills <= nextSnapshot.timeMillis()) {
                     return expireUntil(earliest, id);
                 }
@@ -464,7 +464,9 @@ public class ExpireSnapshotsImpl implements ExpireSnapshots {
                     CompletableFuture.supplyAsync(
                             () -> {
                                 try {
-                                    return Optional.of(snapshotManager.tryGetSnapshot(snapshotId));
+                                    return Optional.of(
+                                            snapshotManager.tryGetSnapshotFromFileSystem(
+                                                    snapshotId));
                                 } catch (FileNotFoundException ignored) {
                                     return Optional.empty();
                                 }
