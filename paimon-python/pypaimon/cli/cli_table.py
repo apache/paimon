@@ -694,6 +694,8 @@ def _show_snapshot_system_table(args, system_table, result_key, label):
 
         snapshot, view = _resolve_snapshot_view(table, args.snapshot_id, for_query=False)
         batch = system_table(view)._build_arrow_table()
+        if args.limit is not None:
+            batch = batch.slice(0, args.limit)
         snapshot_id = snapshot.id if snapshot is not None else None
         # to_pydict is available in PyArrow 6, unlike Table.to_pylist.
         columns = batch.to_pydict()
@@ -705,8 +707,9 @@ def _show_snapshot_system_table(args, system_table, result_key, label):
             print(f"No {label} found for table '{args.table}' (snapshot {_snapshot_display_value(snapshot_id)}).")
         else:
             import pandas as pd
-            values = [[_snapshot_display_value(value) for value in row.values()] for row in rows]
-            print(pd.DataFrame(values, columns=batch.column_names).to_string(index=False))
+            display_id = _snapshot_display_value(snapshot_id)
+            values = [[display_id, *(_snapshot_display_value(value) for value in row.values())] for row in rows]
+            print(pd.DataFrame(values, columns=['snapshot_id'] + batch.column_names).to_string(index=False))
     except Exception as e:
         print(f"Error: Failed to inspect {label} for table '{args.table}': {e}", file=sys.stderr)
         sys.exit(1)
@@ -1757,6 +1760,10 @@ def add_table_subcommands(table_parser):
         inspection_parser.add_argument(
             '--snapshot-id', type=_positive_int, default=None,
             help='Snapshot ID to inspect (default: the latest snapshot)'
+        )
+        inspection_parser.add_argument(
+            '--limit', '-l', type=_positive_int, default=None,
+            help='Maximum number of rows to display (default: all)'
         )
         inspection_parser.add_argument(
             '--format', '-f', choices=['table', 'json'], default='table',
