@@ -63,7 +63,7 @@ final class CentroidBitmapFilter {
     private CentroidBitmapFilter() {}
 
     @Nullable
-    static IOFunction<Integer, RoaringNavigableMap64> create(
+    static IOFunction<CentroidIndexFile, RoaringNavigableMap64> create(
             FileStoreTable table,
             @Nullable Predicate filter,
             List<IndexFileMeta> files,
@@ -98,16 +98,7 @@ final class CentroidBitmapFilter {
             }
             filters.put(batch.getKey().from - origin, matching);
         }
-        return centroid -> {
-            RoaringNavigableMap64 matches = new RoaringNavigableMap64();
-            for (Map.Entry<Long, IOFunction<Integer, RoaringNavigableMap64>> batch :
-                    filters.entrySet()) {
-                for (long row : batch.getValue().apply(centroid)) {
-                    matches.add(row + batch.getKey());
-                }
-            }
-            return matches;
-        };
+        return shard -> filters.get(shard.rowIdOffset()).apply(shard.centroid());
     }
 
     @Nullable

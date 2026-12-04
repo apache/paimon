@@ -52,6 +52,7 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -80,7 +81,6 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
     private final SnapshotManager snapshotManager;
     private final IndexFileHandler indexFileHandler;
     private final boolean nestedFieldEnabled;
-    private final Map<Long, List<IndexManifestEntry>> centroidBaselines = new HashMap<>();
 
     private @Nullable Long rowIdCheckFromSnapshot;
     private @Nullable RowIdConflictCheckStrategy rowIdConflictCheckStrategy;
@@ -298,18 +298,25 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
     }
 
     @Override
-    public void checkRetainedGlobalIndexes(
+    public RetainedIndexCheck newRetainedIndexCheck() {
+        Map<List<Object>, Pair<String, String>> sourceRouters = new HashMap<>();
+        return (snapshot, deltaFiles, indexFiles, kind) ->
+                checkRetainedGlobalIndexes(snapshot, deltaFiles, indexFiles, kind, sourceRouters);
+    }
+
+    private void checkRetainedGlobalIndexes(
             Snapshot snapshot,
             List<ManifestEntry> deltaFiles,
             List<IndexManifestEntry> indexFiles,
-            CommitKind commitKind) {
+            CommitKind commitKind,
+            Map<List<Object>, Pair<String, String>> sourceRouters) {
         LazyField<List<IndexManifestEntry>> retained =
                 new LazyField<>(
                         () ->
                                 snapshot.indexManifest() == null
                                         ? Collections.emptyList()
                                         : indexFileHandler.readManifest(snapshot.indexManifest()));
-        checkCentroidRouters(snapshot, indexFiles, retained);
+        checkCentroidRouters(snapshot, indexFiles, retained, sourceRouters);
         if (commitKind == CommitKind.COMPACT || snapshot.indexManifest() == null) {
             return;
         }
@@ -814,7 +821,9 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
     private void checkCentroidRouters(
             Snapshot current,
             List<IndexManifestEntry> changes,
-            LazyField<List<IndexManifestEntry>> retained) {
+            LazyField<List<IndexManifestEntry>> retained,
+            Map<List<Object>, Pair<String, String>> sourceRouters) {
+        Map<Long, List<IndexManifestEntry>> manifests = new HashMap<>();
         List<IndexManifestEntry> added =
                 changes.stream()
                         .filter(entry -> entry.kind() == FileKind.ADD)
@@ -834,23 +843,44 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             long baseline =
                     DataEvolutionIndexSourceMeta.fromIndexFile(entry.indexFile()).scanSnapshotId();
             checkState(baseline <= current.id(), "Invalid centroid routing model source snapshot.");
-            List<IndexManifestEntry> source =
-                    centroidBaselines.computeIfAbsent(
+            List<Object> key =
+                    Arrays.asList(
                             baseline,
-                            id -> {
-                                checkState(
-                                        snapshotManager.snapshotExists(id),
-                                        "Cannot verify centroid routing model source snapshot %s.",
-                                        id);
-                                Snapshot snapshot = snapshotManager.snapshot(id);
-                                return snapshot.indexManifest() == null
-                                        ? Collections.emptyList()
-                                        : indexFileHandler.readManifest(snapshot.indexManifest());
-                            });
+                            entry.partition(),
+                            entry.bucket(),
+                            entry.indexFile().indexType(),
+                            meta.indexFieldId(),
+                            meta.rowRangeStart() - CentroidIndexMeta.rowIdOffset(meta.indexMeta()));
+            Pair<String, String> expected = sourceRouters.get(key);
+            if (expected == null) {
+                List<IndexManifestEntry> source =
+                        manifests.computeIfAbsent(baseline, this::sourceIndexManifest);
+                IndexFileMeta router = routerFor(entry, source);
+                if (router != null) {
+                    expected = Pair.of(router.fileName(), router.externalPath());
+                    sourceRouters.put(key, expected);
+                }
+            }
             checkState(
-                    sameRouter(routerFor(entry, source), currentRouter),
+                    currentRouter != null
+                            && expected != null
+                            && expected.equals(
+                                    Pair.of(
+                                            currentRouter.fileName(),
+                                            currentRouter.externalPath())),
                     "Centroid routing model changed since the source snapshot; rebuild the appended batch.");
         }
+    }
+
+    private List<IndexManifestEntry> sourceIndexManifest(long id) {
+        checkState(
+                snapshotManager.snapshotExists(id),
+                "Cannot verify centroid routing model source snapshot %s.",
+                id);
+        Snapshot snapshot = snapshotManager.snapshot(id);
+        return snapshot.indexManifest() == null
+                ? Collections.emptyList()
+                : indexFileHandler.readManifest(snapshot.indexManifest());
     }
 
     @Nullable

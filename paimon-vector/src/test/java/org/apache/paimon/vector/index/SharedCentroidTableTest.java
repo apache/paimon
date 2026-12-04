@@ -18,6 +18,8 @@
 
 package org.apache.paimon.vector.index;
 
+import org.apache.paimon.CoreOptions;
+import org.apache.paimon.append.dataevolution.DataEvolutionRowIdReassigner;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
@@ -215,6 +217,28 @@ class SharedCentroidTableTest extends TableTestBase {
     }
 
     @Test
+    void deferredScalarReadFallsBackForAppendedCentroidBatches() throws Exception {
+        write(table, row(0), row(1));
+        commit(firstBatch(0, 1, false), Collections.emptyList());
+        write(table, row(2), row(3));
+        commit(batch(2, 3, 2, false), Collections.emptyList());
+
+        ReadBuilder read =
+                table.copy(
+                                Collections.singletonMap(
+                                        CoreOptions.GLOBAL_INDEX_QUERY_IN_READER_ENABLED.key(),
+                                        "true"))
+                        .newReadBuilder()
+                        .withFilter(new PredicateBuilder(table.rowType()).isNotNull(1));
+        List<Integer> ids = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                read.newRead().createReader(read.newScan().plan())) {
+            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+        }
+        assertThat(ids).containsExactlyInAnyOrder(0, 1, 2, 3);
+    }
+
+    @Test
     void rejectsStaleAppendAfterAtomicRouterRebuildAtSameOrigin() throws Exception {
         write(table, row(0), row(1), row(2), row(3));
         commit(firstBatch(0, 1, true), Collections.emptyList());
@@ -232,6 +256,56 @@ class SharedCentroidTableTest extends TableTestBase {
 
         commit(batch(4, 5, 4, true), Collections.emptyList());
         assertThat(query("fast").executeLocal().results()).containsExactly(0L, 1L, 2L, 3L, 4L, 5L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void searchesAndDropsReassignedBatchesInAnInterleavedPartition(boolean builtBeforeReassignment)
+            throws Exception {
+        catalog.createTable(
+                identifier("partitioned"),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.ARRAY(DataTypes.FLOAT()))
+                        .column("pt", DataTypes.INT())
+                        .partitionKeys("pt")
+                        .options(schemaDefault().options())
+                        .build(),
+                false);
+        table = getTable(identifier("partitioned"));
+        files = GlobalIndexBuilderUtils.createGlobalIndexFileReadWrite(table);
+        BinaryRow partition = BinaryRow.singleColumn(1);
+        write(table, GenericRow.of(0, new GenericArray(new float[] {0, 0}), 1));
+        List<IndexFileMeta> first = firstBatch(0, 0, true);
+        if (builtBeforeReassignment) {
+            commit(partition, first, Collections.emptyList());
+        }
+        write(table, GenericRow.of(1, null, 2));
+        write(table, GenericRow.of(2, new GenericArray(new float[] {2, 0}), 1));
+        List<IndexFileMeta> appended = batch(2, 2, 2, true);
+        if (builtBeforeReassignment) {
+            commit(partition, appended, Collections.emptyList());
+        }
+
+        VectorSearchBuilder query = query("fast");
+        VectorScan.Plan before = query.newVectorScan().scan();
+        long scanSnapshot = table.snapshotManager().latestSnapshotId();
+        new DataEvolutionRowIdReassigner(table).reassign("reassign");
+        if (!builtBeforeReassignment) {
+            table =
+                    table.copy(
+                            Collections.singletonMap(
+                                    CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
+                                    String.valueOf(scanSnapshot)));
+            first.addAll(appended);
+            commit(partition, first, Collections.emptyList());
+        }
+        assertThat(query.executeLocal().results()).containsExactly(3L, 4L);
+        if (builtBeforeReassignment) {
+            assertThat(query.newVectorRead().read(before).results()).containsExactly(0L, 2L);
+        }
+        commit(partition, Collections.emptyList(), activeIndexes());
+        assertThat(activeIndexes()).isEmpty();
     }
 
     private static GenericRow row(int id) {
@@ -319,11 +393,16 @@ class SharedCentroidTableTest extends TableTestBase {
     }
 
     private void commit(List<IndexFileMeta> added, List<IndexFileMeta> removed) throws Exception {
+        commit(BinaryRow.EMPTY_ROW, added, removed);
+    }
+
+    private void commit(BinaryRow partition, List<IndexFileMeta> added, List<IndexFileMeta> removed)
+            throws Exception {
         try (TableCommitImpl commit = table.newCommit(UUID.randomUUID().toString())) {
             commit.commit(
                     Collections.singletonList(
                             new CommitMessageImpl(
-                                    BinaryRow.EMPTY_ROW,
+                                    partition,
                                     0,
                                     null,
                                     new DataIncrement(

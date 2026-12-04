@@ -181,12 +181,20 @@ public abstract class ConflictDetection {
         return false;
     }
 
-    /** Checks whether the existing global indexes can be retained by this commit. */
-    public void checkRetainedGlobalIndexes(
-            Snapshot snapshot,
-            List<ManifestEntry> deltaFiles,
-            List<IndexManifestEntry> indexFiles,
-            CommitKind commitKind) {}
+    /** Creates the retained-index check shared by the attempts of one commit. */
+    public RetainedIndexCheck newRetainedIndexCheck() {
+        return (snapshot, deltaFiles, indexFiles, commitKind) -> {};
+    }
+
+    /** Validates retained indexes against the current head on each commit attempt. */
+    @FunctionalInterface
+    public interface RetainedIndexCheck {
+        void check(
+                Snapshot snapshot,
+                List<ManifestEntry> deltaFiles,
+                List<IndexManifestEntry> indexFiles,
+                CommitKind commitKind);
+    }
 
     @Nullable
     public RowIdConflictChecker createRowIdConflictChecker(

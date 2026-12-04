@@ -53,6 +53,7 @@ import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.function.BiConsumer;
 
@@ -60,7 +61,7 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /**
  * Routes queries once per model, restoring each shard's row IDs before merging candidates. Query
- * filters and centroid callbacks use reader row IDs, before any enclosing table reader's offset.
+ * filters use reader row IDs, and Bitmap callbacks return IDs local to each shard's batch.
  */
 final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexReader
         implements CentroidShardFilterReader {
@@ -77,7 +78,7 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
     private final long vectorCount;
     private final String indexType;
     private CentroidRouter model;
-    private IOFunction<Integer, RoaringNavigableMap64> shardFilter;
+    private IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter;
     private volatile boolean closed;
 
     NativeCentroidRoutedIndexReader(
@@ -149,7 +150,7 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
     }
 
     @Override
-    public void withShardFilter(IOFunction<Integer, RoaringNavigableMap64> filter) {
+    public void withShardFilter(IOFunction<CentroidIndexFile, RoaringNavigableMap64> filter) {
         this.shardFilter = filter;
     }
 
@@ -272,7 +273,10 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
     private CompletableFuture<List<Optional<ScoredGlobalIndexResult>>> search(
             List<int[]> centers, BatchVectorSearch batch) {
         VectorSearch query = batch.forIndex(0);
-        SearchScope scope = SearchScope.of(batch.includeRowIds(), batch.limit());
+        int effectiveK =
+                batch.includeRowIds() == null
+                        ? batch.limit()
+                        : (int) Math.min(batch.limit(), batch.includeRowIds().getLongCardinality());
         boolean considerJoint =
                 shardFilter == null
                         && centers.get(0).length == 8
@@ -303,9 +307,9 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
                     new Route(
                             joint ? Arrays.copyOf(nearest, JOINT_OUTER_PROBES) : nearest,
                             joint,
-                            scope.effectiveK));
+                            effectiveK));
         }
-        return searchRound(batch, plans, scope);
+        return searchRound(batch, plans, shardScopes(batch));
     }
 
     private static final class Route {
@@ -413,18 +417,50 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
         return routes(batch).thenComposeAsync(centers -> search(centers, batch));
     }
 
+    private IOFunction<CentroidIndexFile, SearchScope> shardScopes(BatchVectorSearch batch) {
+        RoaringNavigableMap64 include = batch.includeRowIds();
+        if (shardFilter != null) {
+            return shard -> {
+                RoaringNavigableMap64 rows = shardFilter.apply(shard);
+                if (include != null) {
+                    rows =
+                            RoaringNavigableMap64.and(
+                                    rows, include.relativeRange(shard.batchRange()));
+                }
+                return SearchScope.of(rows, batch.limit());
+            };
+        }
+        if (include == null) {
+            SearchScope all = SearchScope.of(null, batch.limit());
+            return shard -> all;
+        }
+        // Shards of the same batch share its serialized include filter across probe rounds.
+        Map<Range, SearchScope> batches = new ConcurrentHashMap<>();
+        return shard ->
+                batches.computeIfAbsent(
+                        shard.batchRange(),
+                        range ->
+                                SearchScope.of(
+                                        range.from == 0 && include.last() <= range.to
+                                                ? include
+                                                : include.relativeRange(range),
+                                        batch.limit()));
+    }
+
     private CompletableFuture<List<Optional<ScoredGlobalIndexResult>>> searchRound(
-            BatchVectorSearch batch, List<Route> plans, SearchScope scope) {
+            BatchVectorSearch batch,
+            List<Route> plans,
+            IOFunction<CentroidIndexFile, SearchScope> scopes) {
         Map<GlobalIndexIOMeta, Map<Boolean, List<Integer>>> groups = shardsForRound(plans);
         List<CompletableFuture<Void>> pending = new ArrayList<>(groups.size());
         groups.forEach(
                 (file, policies) ->
                         pending.add(
                                 CompletableFuture.runAsync(
-                                        () -> searchShard(file, policies, batch, plans, scope),
+                                        () -> searchShard(file, policies, batch, plans, scopes),
                                         executor)));
         return CompletableFuture.allOf(pending.toArray(new CompletableFuture[0]))
-                .thenComposeAsync(done -> finishRound(batch, plans, scope));
+                .thenComposeAsync(done -> finishRound(batch, plans, scopes));
     }
 
     private void searchShard(
@@ -432,21 +468,11 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
             Map<Boolean, List<Integer>> policies,
             BatchVectorSearch batch,
             List<Route> plans,
-            SearchScope scope) {
+            IOFunction<CentroidIndexFile, SearchScope> scopes) {
         try {
             CentroidIndexFile shard = (CentroidIndexFile) file;
-            RoaringNavigableMap64 rows = batch.includeRowIds();
-            if (shardFilter != null) {
-                RoaringNavigableMap64 matching = shardFilter.apply(shard.centroid());
-                rows = rows == null ? matching : RoaringNavigableMap64.and(matching, rows);
-            }
+            SearchScope scope = scopes.apply(shard);
             long offset = shard.rowIdOffset();
-            if (offset != 0 && rows != null) {
-                rows = rows.relativeRange(new Range(offset, Long.MAX_VALUE));
-            }
-            if (offset != 0 || shardFilter != null) {
-                scope = SearchScope.of(rows, batch.limit());
-            }
             if (scope.effectiveK == 0) {
                 return;
             }
@@ -539,8 +565,9 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
     }
 
     private CompletableFuture<List<Optional<ScoredGlobalIndexResult>>> finishRound(
-            BatchVectorSearch batch, List<Route> plans, SearchScope scope) {
-        long required = Math.min(vectorCount, scope.effectiveK);
+            BatchVectorSearch batch,
+            List<Route> plans,
+            IOFunction<CentroidIndexFile, SearchScope> scopes) {
         boolean widen = false;
         for (int i = 0; i < plans.size(); i++) {
             Route route = plans.get(i);
@@ -548,7 +575,7 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
                 int visited = route.visited.size();
                 if (!batch.options().containsKey("centroid.nprobe")
                         && visited < routing.nlist()
-                        && route.matches.size() < required) {
+                        && route.matches.size() < Math.min(vectorCount, route.matches.limit)) {
                     int width = (int) Math.min(routing.nlist(), (long) visited * 2);
                     route.centers = model().findNearestCentroids(batch.vectors()[i], width);
                     route.joint = false;
@@ -559,7 +586,7 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
             }
         }
         if (widen) {
-            return searchRound(batch, plans, scope);
+            return searchRound(batch, plans, scopes);
         }
         List<Optional<ScoredGlobalIndexResult>> output = new ArrayList<>(plans.size());
         for (Route route : plans) {

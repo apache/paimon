@@ -21,6 +21,7 @@ package org.apache.paimon.operation.commit;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.append.dataevolution.SerializationAssignment;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.DataFileMeta;
@@ -146,13 +147,25 @@ public final class DataEvolutionChangesProvider implements CommitChangesProvider
                 continue;
             }
             Range range = assignment.mapRowRange(entry.partition(), meta.rowRange());
+            byte[] descriptor = meta.indexMeta();
+            long offset = CentroidIndexMeta.rowIdOffset(descriptor);
+            if (offset != 0) {
+                long origin = meta.rowRangeStart() - offset;
+                Range routerStart =
+                        assignment.mapRowRange(entry.partition(), new Range(origin, origin));
+                checkState(
+                        range.from > routerStart.from,
+                        "Cannot rebase centroid batch before its router.");
+                descriptor =
+                        CentroidIndexMeta.rebaseShard(descriptor, range.from - routerStart.from);
+            }
             GlobalIndexMeta mapped =
                     new GlobalIndexMeta(
                             range.from,
                             range.to,
                             meta.indexFieldId(),
                             meta.extraFieldIds(),
-                            meta.indexMeta(),
+                            descriptor,
                             meta.sourceMeta());
             indexes.add(
                     new IndexManifestEntry(

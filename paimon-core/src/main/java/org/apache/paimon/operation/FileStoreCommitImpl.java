@@ -53,6 +53,7 @@ import org.apache.paimon.operation.commit.CommitResult;
 import org.apache.paimon.operation.commit.CommitRollback;
 import org.apache.paimon.operation.commit.CommitScanner;
 import org.apache.paimon.operation.commit.ConflictDetection;
+import org.apache.paimon.operation.commit.ConflictDetection.RetainedIndexCheck;
 import org.apache.paimon.operation.commit.DataEvolutionChangesProvider;
 import org.apache.paimon.operation.commit.DataEvolutionRowRangeConflictException;
 import org.apache.paimon.operation.commit.DiscardingCompactChangesProvider;
@@ -1161,12 +1162,14 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         int retryCount = 0;
         RetryCommitResult retryResult = null;
         long startMillis = System.currentTimeMillis();
+        RetainedIndexCheck retainedIndexes = conflictDetection.newRetainedIndexCheck();
         while (true) {
             Exception failure;
             try {
                 CommitResult result =
                         tryCommitOnce(
                                 retryResult,
+                                retainedIndexes,
                                 changesProvider,
                                 compactionBaselines,
                                 identifier,
@@ -1319,6 +1322,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         CommitResult result =
                 tryCommitOnce(
                         retryResult,
+                        conflictDetection.newRetainedIndexCheck(),
                         CommitChangesProvider.provider(deltaFiles, changelogFiles, indexFiles),
                         emptyMap(),
                         identifier,
@@ -1336,6 +1340,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
 
     private CommitResult tryCommitOnce(
             @Nullable RetryCommitResult retryResult,
+            RetainedIndexCheck retainedIndexes,
             CommitChangesProvider changesProvider,
             Map<Pair<BinaryRow, Integer>, Long> compactionBaselines,
             long identifier,
@@ -1353,6 +1358,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     () ->
                             tryCommitOnceWithoutLock(
                                     retryResult,
+                                    retainedIndexes,
                                     changesProvider,
                                     compactionBaselines,
                                     identifier,
@@ -1374,6 +1380,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
 
     private CommitResult tryCommitOnceWithoutLock(
             @Nullable RetryCommitResult retryResult,
+            RetainedIndexCheck retainedIndexes,
             CommitChangesProvider changesProvider,
             Map<Pair<BinaryRow, Integer>, Long> compactionBaselines,
             long identifier,
@@ -1541,8 +1548,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             }
         }
         if (latestSnapshot != null) {
-            conflictDetection.checkRetainedGlobalIndexes(
-                    latestSnapshot, deltaFiles, indexFiles, commitKind);
+            retainedIndexes.check(latestSnapshot, deltaFiles, indexFiles, commitKind);
         }
 
         TableSchema latestSchema =

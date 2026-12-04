@@ -89,10 +89,10 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             @Nullable PartitionPredicate partitionFilter,
             GlobalIndexSearchMode searchMode,
             Collection<IndexFileMeta> coverageIndexFiles,
-            Collection<IndexFileMeta> indexFiles,
+            List<IndexFileMeta> indexFiles,
             DataEvolutionIndexSchema schema) {
         this.table = table;
-        this.indexFiles = CentroidIndexMeta.withoutAppendedBatches(indexFiles);
+        this.indexFiles = indexFiles;
         this.fileIO = table.fileIO();
         this.options = table.coreOptions().toConfiguration();
         this.rowType = table.rowType();
@@ -125,7 +125,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
     static Map<Integer, List<IndexMetaFileGroup>> groupIndexFiles(
             Collection<IndexFileMeta> indexFiles) {
         Map<List<Integer>, IndexMetaFileGroup> primaryGroups = new LinkedHashMap<>();
-        for (IndexFileMeta indexFile : indexFiles) {
+        for (IndexFileMeta indexFile : CentroidIndexMeta.withoutAppendedBatches(indexFiles)) {
             GlobalIndexMeta meta = checkNotNull(indexFile.globalIndexMeta());
             int indexFieldId = meta.indexFieldId();
             List<Integer> fieldIds = meta.getIndexedFieldIds();

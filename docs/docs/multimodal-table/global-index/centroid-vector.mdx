@@ -261,11 +261,14 @@ the index to change its Bitmap fields; the field-maintenance procedures require 
 If a concurrent write or compaction replaces data in the vector column or any
 configured Bitmap column within a source range, the index commit fails and the
 build must be retried. Updates to unindexed columns and appends outside the source
-ranges can proceed. When a row-ID reassignment moves a whole range by a constant
-offset, the router and shards can be reused with the updated manifest range.
+ranges can proceed. Row-ID reassignment updates each batch range and recalculates its
+offset from the new router start. Safely mapped batches reuse their physical files.
+If the router range cannot be mapped, reassignment retires its dependent index files
+in the same snapshot.
 
 Spark builds and Java searches require the vector plugin and a matching native
-library with centroid model APIs. PyPaimon delegates builds and searches to
+library with centroid model APIs. Reading appended batches in PyPaimon requires a Rust
+runtime that supports shared routers. PyPaimon delegates centroid builds and searches to
 `pypaimon-rust`. See the [PyPaimon guide](../../pypaimon/multimodal-search#centroid-shards-and-bitmap-filters).
 Tables that used an earlier centroid development format need a drop and rebuild.
 Measure model-loading cost and total index size alongside recall, latency, and file reads.

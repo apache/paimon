@@ -24,6 +24,7 @@ import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.codegen.CodeGenUtils;
 import org.apache.paimon.codegen.RecordComparator;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.manifest.FileKind;
@@ -59,6 +60,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -748,6 +750,23 @@ public class DataEvolutionRowIdReassigner {
             return new RewrittenIndexManifest(null, 0);
         }
 
+        // A retained batch can move by a different distance from its router.
+        Map<IndexManifestEntry, Optional<Range>> routerRanges = new IdentityHashMap<>();
+        for (List<IndexManifestEntry> group : CentroidIndexMeta.groups(indexEntries)) {
+            IndexManifestEntry router = group.get(0);
+            RowRangeMappingIndex mappings = assignment.rowIdMappings.get(router.partition());
+            if (mappings == null) {
+                continue;
+            }
+            Range initial = router.indexFile().globalIndexMeta().rowRange();
+            Optional<Range> mapped = reassignedIndexRange(mappings, initial);
+            for (IndexManifestEntry entry : group) {
+                if (entry.indexFile().globalIndexMeta().rowRangeStart() != initial.from) {
+                    routerRanges.put(entry, mapped);
+                }
+            }
+        }
+
         List<IndexManifestEntry> rewritten = new ArrayList<>(indexEntries.size());
         long globalIndexFileCount = 0;
         for (IndexManifestEntry entry : indexEntries) {
@@ -765,12 +784,12 @@ public class DataEvolutionRowIdReassigner {
                 continue;
             }
 
-            Optional<Range> newRange = mappingIndex.map(globalIndex.rowRange());
-            if (!newRange.isPresent()) {
-                if (!mappingIndex.overlaps(globalIndex.rowRange())) {
-                    rewritten.add(entry);
-                    continue;
-                }
+            Range oldRange = globalIndex.rowRange();
+            Optional<Range> newRange = reassignedIndexRange(mappingIndex, oldRange);
+            Optional<Range> router = routerRanges.get(entry);
+            if (!newRange.isPresent()
+                    || (router != null
+                            && (!router.isPresent() || newRange.get().from <= router.get().from))) {
                 LOG.warn(
                         "Drop global index file '{}' from table {} during row-id reassignment because its row range {} cannot be rewritten safely.",
                         indexFile.fileName(),
@@ -779,6 +798,16 @@ public class DataEvolutionRowIdReassigner {
                 continue;
             }
             Range rewrittenRange = newRange.get();
+            byte[] descriptor = globalIndex.indexMeta();
+            if (router != null && CentroidIndexMeta.isShard(descriptor)) {
+                descriptor =
+                        CentroidIndexMeta.rebaseShard(
+                                descriptor, rewrittenRange.from - router.get().from);
+            }
+            if (rewrittenRange.equals(oldRange) && descriptor == globalIndex.indexMeta()) {
+                rewritten.add(entry);
+                continue;
+            }
             globalIndexFileCount++;
             GlobalIndexMeta newGlobalIndex =
                     new GlobalIndexMeta(
@@ -786,7 +815,7 @@ public class DataEvolutionRowIdReassigner {
                             rewrittenRange.to,
                             globalIndex.indexFieldId(),
                             globalIndex.extraFieldIds(),
-                            globalIndex.indexMeta(),
+                            descriptor,
                             globalIndex.sourceMeta());
             IndexFileMeta newIndexFile =
                     new IndexFileMeta(
@@ -804,6 +833,10 @@ public class DataEvolutionRowIdReassigner {
 
         return new RewrittenIndexManifest(
                 indexManifestFile.writeWithoutRolling(rewritten), globalIndexFileCount);
+    }
+
+    private static Optional<Range> reassignedIndexRange(RowRangeMappingIndex mapping, Range range) {
+        return mapping.overlaps(range) ? mapping.map(range) : Optional.of(range);
     }
 
     private RecordComparator partitionComparator() {

@@ -1935,6 +1935,15 @@ class ConflictDetectionTest {
                         19,
                         1,
                         CentroidIndexMeta.shard(new ResultEntry("append", 2, null), 0, 10).meta());
+        IndexManifestEntry secondRouter = centroidRouter("second-model", 100, 109, 1, descriptor);
+        IndexManifestEntry secondAppend =
+                centroidRouter(
+                        "second-append",
+                        110,
+                        119,
+                        1,
+                        CentroidIndexMeta.shard(new ResultEntry("second-append", 2, null), 0, 10)
+                                .meta());
         Snapshot source = mock(Snapshot.class);
         when(source.indexManifest()).thenReturn("source");
         Snapshot current = mock(Snapshot.class);
@@ -1944,8 +1953,8 @@ class ConflictDetectionTest {
         when(snapshots.snapshotExists(1L)).thenReturn(true);
         when(snapshots.snapshot(1L)).thenReturn(source);
         IndexFileHandler indexes = mock(IndexFileHandler.class);
-        when(indexes.readManifest("source")).thenReturn(Collections.singletonList(original));
-        when(indexes.readManifest("current")).thenReturn(Collections.singletonList(original));
+        when(indexes.readManifest("source")).thenReturn(Arrays.asList(original, secondRouter));
+        when(indexes.readManifest("current")).thenReturn(Arrays.asList(original, secondRouter));
         DataEvolutionConflictDetection detection =
                 new DataEvolutionConflictDetection(
                         "table",
@@ -1963,20 +1972,21 @@ class ConflictDetectionTest {
         when(update.partition()).thenReturn(EMPTY_ROW);
         List<ManifestEntry> updates =
                 withDataUpdates ? Collections.singletonList(update) : Collections.emptyList();
-        detection.checkRetainedGlobalIndexes(
+        ConflictDetection.RetainedIndexCheck attempt = detection.newRetainedIndexCheck();
+        attempt.check(
                 current,
                 Collections.emptyList(),
                 Collections.emptyList(),
                 Snapshot.CommitKind.APPEND);
         verifyNoInteractions(indexes);
-        detection.checkRetainedGlobalIndexes(
-                current, updates, Collections.singletonList(append), Snapshot.CommitKind.APPEND);
+        attempt.check(
+                current, updates, Arrays.asList(append, secondAppend), Snapshot.CommitKind.APPEND);
         verify(indexes, times(1)).readManifest("current");
         // A retry must reread current identity even when the immutable source manifest is cached.
         when(indexes.readManifest("current")).thenReturn(Collections.singletonList(replacement));
         assertThatThrownBy(
                         () ->
-                                detection.checkRetainedGlobalIndexes(
+                                attempt.check(
                                         current,
                                         updates,
                                         Collections.singletonList(append),
@@ -1987,31 +1997,21 @@ class ConflictDetectionTest {
 
         // Introducing a new model and all its batches together does not reuse the source model.
         when(indexes.readManifest("current")).thenReturn(Collections.singletonList(original));
-        detection.checkRetainedGlobalIndexes(
+        attempt.check(
                 current,
                 Collections.emptyList(),
                 Arrays.asList(replacement, append),
                 Snapshot.CommitKind.APPEND);
         when(indexes.readManifest("source")).thenReturn(Collections.emptyList());
-        DataEvolutionConflictDetection withoutBaseline =
-                new DataEvolutionConflictDetection(
-                        "table",
-                        "writer",
-                        RowType.of(),
-                        null,
-                        BucketMode.BUCKET_UNAWARE,
-                        false,
-                        false,
-                        indexes,
-                        snapshots,
-                        null);
         assertThatThrownBy(
                         () ->
-                                withoutBaseline.checkRetainedGlobalIndexes(
-                                        current,
-                                        Collections.emptyList(),
-                                        Collections.singletonList(append),
-                                        Snapshot.CommitKind.APPEND))
+                                detection
+                                        .newRetainedIndexCheck()
+                                        .check(
+                                                current,
+                                                Collections.emptyList(),
+                                                Collections.singletonList(append),
+                                                Snapshot.CommitKind.APPEND))
                 .hasMessageContaining("routing model changed");
     }
 
@@ -2077,20 +2077,24 @@ class ConflictDetectionTest {
                         null,
                         scanner);
 
-        detection.checkRetainedGlobalIndexes(
-                current,
-                Collections.singletonList(update),
-                Collections.emptyList(),
-                Snapshot.CommitKind.APPEND);
+        detection
+                .newRetainedIndexCheck()
+                .check(
+                        current,
+                        Collections.singletonList(update),
+                        Collections.emptyList(),
+                        Snapshot.CommitKind.APPEND);
         verify(update.file(), times(appendedBatch ? 2 : 1)).nonNullRowIdRange();
         when(update.file().writeCols()).thenReturn(Collections.singletonList("label"));
         assertThatThrownBy(
                         () ->
-                                detection.checkRetainedGlobalIndexes(
-                                        current,
-                                        Collections.singletonList(update),
-                                        Collections.emptyList(),
-                                        Snapshot.CommitKind.APPEND))
+                                detection
+                                        .newRetainedIndexCheck()
+                                        .check(
+                                                current,
+                                                Collections.singletonList(update),
+                                                Collections.emptyList(),
+                                                Snapshot.CommitKind.APPEND))
                 .hasMessageContaining("active centroid index with Bitmap fields");
     }
 

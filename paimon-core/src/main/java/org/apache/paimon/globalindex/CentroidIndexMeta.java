@@ -93,6 +93,18 @@ public final class CentroidIndexMeta {
         return offset;
     }
 
+    /** Updates an appended shard's offset after its batch and router ranges are reassigned. */
+    public static byte[] rebaseShard(byte[] descriptor, long newOffset) {
+        long oldOffset = rowIdOffset(descriptor);
+        checkArgument(oldOffset > 0 && newOffset > 0, "Expected an appended centroid shard.");
+        if (oldOffset == newOffset) {
+            return descriptor;
+        }
+        byte[] result = descriptor.clone();
+        ByteBuffer.wrap(result).putLong(result.length - Long.BYTES, newOffset);
+        return result;
+    }
+
     /** Whether the router covers a range with no non-null vectors. */
     public static boolean isEmptyRouter(IndexFileMeta file) {
         GlobalIndexMeta meta = file.globalIndexMeta();
@@ -175,14 +187,21 @@ public final class CentroidIndexMeta {
     }
 
     public static GlobalIndexIOMeta file(IndexFileMeta file, IndexPathFactory paths) {
+        GlobalIndexMeta meta = checkNotNull(file.globalIndexMeta());
         return file(
                 paths.toPath(file),
                 file.fileSize(),
                 file.rowCount(),
-                checkNotNull(file.globalIndexMeta()).indexMeta());
+                meta.indexMeta(),
+                meta.rowRange());
     }
 
     public static GlobalIndexIOMeta file(Path path, long size, long rows, @Nullable byte[] meta) {
+        return file(path, size, rows, meta, null);
+    }
+
+    private static GlobalIndexIOMeta file(
+            Path path, long size, long rows, @Nullable byte[] meta, @Nullable Range range) {
         if (!isWrapped(meta)) {
             return new GlobalIndexIOMeta(path, size, rows, meta);
         }
@@ -201,7 +220,18 @@ public final class CentroidIndexMeta {
             in.get(payload);
         }
         return new CentroidIndexFile(
-                path, size, rows, payload, role == ROUTER, role == BITMAP, countOrId, offset);
+                path,
+                size,
+                rows,
+                payload,
+                role == ROUTER,
+                role == BITMAP,
+                countOrId,
+                new Range(
+                        offset,
+                        range == null
+                                ? Long.MAX_VALUE
+                                : Math.addExact(offset, range.to - range.from)));
     }
 
     /**
