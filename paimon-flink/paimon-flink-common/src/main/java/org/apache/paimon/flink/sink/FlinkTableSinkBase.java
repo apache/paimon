@@ -24,12 +24,18 @@ import org.apache.paimon.CoreOptions.MergeEngine;
 import org.apache.paimon.flink.FlinkConnectorOptions;
 import org.apache.paimon.flink.PaimonDataStreamSinkProvider;
 import org.apache.paimon.flink.utils.ChangelogModeUtils;
+import org.apache.paimon.options.ConfigOption;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FormatTable;
 import org.apache.paimon.table.Table;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.utils.GeneratedColumn;
 import org.apache.paimon.utils.GeneratedColumnRow;
 
 import org.apache.flink.streaming.api.datastream.DataStream;
+import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
+import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.catalog.ObjectIdentifier;
 import org.apache.flink.table.connector.ChangelogMode;
 import org.apache.flink.table.connector.sink.DynamicTableSink;
@@ -37,10 +43,13 @@ import org.apache.flink.table.connector.sink.abilities.SupportsOverwrite;
 import org.apache.flink.table.connector.sink.abilities.SupportsPartitioning;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.factories.DynamicTableFactory;
+import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
+import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.types.RowKind;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -56,7 +65,13 @@ import static org.apache.paimon.CoreOptions.CLUSTERING_STRATEGY;
 import static org.apache.paimon.CoreOptions.MERGE_ENGINE;
 import static org.apache.paimon.flink.FlinkConnectorOptions.CLUSTERING_SAMPLE_FACTOR;
 import static org.apache.paimon.flink.FlinkConnectorOptions.CLUSTERING_SORT_IN_CLUSTER;
+import static org.apache.paimon.flink.FlinkConnectorOptions.SINK_CHANGELOG_AS_APPEND;
+import static org.apache.paimon.flink.FlinkConnectorOptions.SINK_CHANGELOG_KIND_FIELD;
+import static org.apache.paimon.flink.FlinkConnectorOptions.SINK_CHANGELOG_TIME_FIELD;
+import static org.apache.paimon.flink.FlinkConnectorOptions.SINK_KEY_ONLY_DELETES_ENABLED;
 import static org.apache.paimon.flink.FlinkConnectorOptions.SINK_PARALLELISM;
+import static org.apache.paimon.flink.LogicalTypeConversion.toLogicalType;
+import static org.apache.paimon.flink.utils.ParallelismUtils.forwardParallelism;
 
 /** Table sink to create sink. */
 public abstract class FlinkTableSinkBase
@@ -82,6 +97,12 @@ public abstract class FlinkTableSinkBase
 
     @Override
     public ChangelogMode getChangelogMode(ChangelogMode requestedMode) {
+        if (changelogAsAppend()) {
+            validateChangelogAsAppend();
+            // Event materialization needs before-images and full deletes, even if the source
+            // advertises an upsert changelog. Do not enable the key-only deletes capability.
+            return ChangelogMode.all();
+        }
         if (table.primaryKeys().isEmpty()) {
             // Don't check this, for example, only inserts are available from the database, but the
             // plan phase contains all changelogs
@@ -133,12 +154,17 @@ public abstract class FlinkTableSinkBase
 
     @Override
     public SinkRuntimeProvider getSinkRuntimeProvider(Context context) {
+        Options conf = Options.fromMap(table.options());
+        boolean materializeChangelog = conf.get(SINK_CHANGELOG_AS_APPEND);
+        if (materializeChangelog) {
+            validateChangelogAsAppend();
+        }
         if (overwrite && !context.isBounded()) {
             throw new UnsupportedOperationException(
                     "Paimon doesn't support streaming INSERT OVERWRITE.");
         }
         String name = tableIdentifier.asSummaryString();
-        int[] generatedColumns = omittedGeneratedColumns(context);
+        int[] generatedColumns = columnsToGenerate(context, conf);
 
         if (table instanceof FormatTable) {
             FormatTable formatTable = (FormatTable) table;
@@ -151,18 +177,34 @@ public abstract class FlinkTableSinkBase
                     table);
         }
 
-        Options conf = Options.fromMap(table.options());
         // Do not sink to log store when overwrite mode
         return new PaimonDataStreamSinkProvider(
                 (dataStream) -> {
                     DataStream<RowData> input = dataStream;
+                    if (materializeChangelog) {
+                        RowType rowType = (RowType) toLogicalType(table.rowType());
+                        SingleOutputStreamOperator<RowData> materialized =
+                                input.map(
+                                                new ChangelogAsAppend(
+                                                        rowType,
+                                                        conf.get(SINK_CHANGELOG_KIND_FIELD),
+                                                        conf.get(SINK_CHANGELOG_TIME_FIELD)))
+                                        .returns(InternalTypeInfo.of(rowType))
+                                        .name("Materialize changelog as append");
+                        forwardParallelism(materialized, input);
+                        input = materialized;
+                    }
                     if (generatedColumns.length > 0) {
-                        input =
+                        SingleOutputStreamOperator<RowData> generated =
                                 input.map(
                                                 new GeneratedColumnMapFunction(
                                                         table.rowType(), generatedColumns),
                                                 input.getType())
                                         .name("Paimon generated columns");
+                        if (materializeChangelog) {
+                            forwardParallelism(generated, input);
+                        }
+                        input = generated;
                     }
                     FlinkSinkBuilder builder = createSinkBuilder();
                     builder.forRowData(
@@ -186,37 +228,55 @@ public abstract class FlinkTableSinkBase
                 table);
     }
 
-    private int[] omittedGeneratedColumns(Context context) {
-        if (rowLevelUpdate || !GeneratedColumnRow.hasGeneratedColumns(table.rowType())) {
+    private int[] columnsToGenerate(Context context, Options conf) {
+        org.apache.paimon.types.RowType rowType = table.rowType();
+        if (rowLevelUpdate || !GeneratedColumnRow.hasGeneratedColumns(rowType)) {
             return new int[0];
         }
-        int[][] targets;
+        int[][] targets = null;
         try {
-            // Flink 1.16 and 1.17 do not expose target columns. Keep their full-row writes working.
             targets = context.getTargetColumns().orElse(null);
-        } catch (NoSuchMethodError e) {
+        } catch (NoSuchMethodError ignored) {
+            // Flink 1.16 and 1.17 do not expose target columns and write full rows.
+        }
+        boolean fullRow = targets == null || targets.length == 0;
+        boolean materializeChangelog = conf.get(SINK_CHANGELOG_AS_APPEND);
+        if (fullRow && !materializeChangelog) {
             return new int[0];
         }
-        if (targets == null || targets.length == 0) {
-            return new int[0];
-        }
-        List<String> columnNames =
-                this.context.getCatalogTable().getResolvedSchema().getColumnNames();
+
         Set<String> supplied = new HashSet<>(staticPartitions.keySet());
-        for (int[] path : targets) {
-            // Target paths include virtual columns, while the runtime row contains physical ones.
-            supplied.add(columnNames.get(path[0]));
+        if (fullRow) {
+            supplied.addAll(rowType.getFieldNames());
+        } else {
+            List<String> columnNames =
+                    this.context.getCatalogTable().getResolvedSchema().getColumnNames();
+            for (int[] path : targets) {
+                // Target paths include virtual columns, while the runtime row contains physical
+                // ones.
+                supplied.add(columnNames.get(path[0]));
+            }
         }
-        int[] omitted =
-                IntStream.range(0, table.rowType().getFieldCount())
-                        .filter(
-                                i ->
-                                        table.rowType().getFields().get(i).generationExpression()
-                                                != null)
-                        .filter(i -> !supplied.contains(table.rowType().getFields().get(i).name()))
+        if (materializeChangelog) {
+            String kind = conf.get(SINK_CHANGELOG_KIND_FIELD);
+            String time = conf.get(SINK_CHANGELOG_TIME_FIELD);
+            // Materialization supplies these fields before generated expressions run.
+            supplied.add(kind);
+            supplied.add(time);
+            for (DataField field : rowType.getFields()) {
+                if (dependsOnChangelogMetadata(rowType, field, kind, time)) {
+                    supplied.remove(field.name());
+                }
+            }
+        }
+        List<DataField> fields = rowType.getFields();
+        int[] generated =
+                IntStream.range(0, fields.size())
+                        .filter(i -> fields.get(i).generationExpression() != null)
+                        .filter(i -> !supplied.contains(fields.get(i).name()))
                         .toArray();
-        for (int index : omitted) {
-            String name = table.rowType().getFields().get(index).name();
+        for (int index : generated) {
+            String name = fields.get(index).name();
             if (table.primaryKeys().contains(name)
                     || (!table.primaryKeys().isEmpty() && table.partitionKeys().contains(name))) {
                 throw new UnsupportedOperationException(
@@ -226,7 +286,71 @@ public abstract class FlinkTableSinkBase
                                 + "Supply its value explicitly.");
             }
         }
-        return omitted;
+        return generated;
+    }
+
+    private boolean changelogAsAppend() {
+        return Options.fromMap(table.options()).get(SINK_CHANGELOG_AS_APPEND);
+    }
+
+    private void validateChangelogAsAppend() {
+        Options options = Options.fromMap(table.options());
+        if (!(table instanceof FileStoreTable) || !table.primaryKeys().isEmpty()) {
+            throw new ValidationException(
+                    "sink.changelog-as-append requires a non-keyed file-store table.");
+        }
+        if (overwrite) {
+            throw new ValidationException(
+                    "sink.changelog-as-append does not support INSERT OVERWRITE.");
+        }
+        for (ConfigOption<Boolean> option :
+                Arrays.asList(
+                        CoreOptions.IGNORE_DELETE,
+                        CoreOptions.IGNORE_UPDATE_BEFORE,
+                        SINK_KEY_ONLY_DELETES_ENABLED)) {
+            if (options.get(option)) {
+                throw new ValidationException(
+                        "sink.changelog-as-append does not support " + option.key() + "=true.");
+            }
+        }
+        if (table.options().containsKey(CoreOptions.ROWKIND_FIELD.key())) {
+            throw new ValidationException(
+                    "sink.changelog-as-append does not support rowkind.field.");
+        }
+        String kind = options.get(SINK_CHANGELOG_KIND_FIELD);
+        String time = options.get(SINK_CHANGELOG_TIME_FIELD);
+        if (table.partitionKeys().contains(kind) || table.partitionKeys().contains(time)) {
+            throw new ValidationException("Changelog metadata cannot be partition fields.");
+        }
+        org.apache.paimon.types.RowType rowType = table.rowType();
+        new ChangelogAsAppend(toLogicalType(rowType), kind, time);
+        for (DataField field : rowType.getFields()) {
+            if (staticPartitions.containsKey(field.name())
+                    && dependsOnChangelogMetadata(rowType, field, kind, time)) {
+                throw new ValidationException(
+                        "sink.changelog-as-append cannot assign a static partition to '"
+                                + field.name()
+                                + "' because it depends on changelog metadata.");
+            }
+            if (field.defaultValue() != null
+                    && !field.name().equals(kind)
+                    && !field.name().equals(time)) {
+                throw new ValidationException(
+                        "sink.changelog-as-append requires payload columns without defaults: "
+                                + field.name());
+            }
+        }
+    }
+
+    private static boolean dependsOnChangelogMetadata(
+            org.apache.paimon.types.RowType rowType, DataField field, String kind, String time) {
+        if (field.generationExpression() == null
+                || field.name().equals(kind)
+                || field.name().equals(time)) {
+            return false;
+        }
+        List<String> sources = GeneratedColumn.create(rowType, field).sourceNames();
+        return sources.contains(kind) || sources.contains(time);
     }
 
     protected FlinkSinkBuilder createSinkBuilder() {
