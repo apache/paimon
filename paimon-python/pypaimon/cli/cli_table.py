@@ -668,6 +668,50 @@ def cmd_table_list_files(args):
         sys.exit(1)
 
 
+def cmd_table_indexes(args):
+    """Inspect the index manifest for a selected snapshot."""
+    from pypaimon.table.system.table_indexes_table import TableIndexesTable
+
+    _show_snapshot_system_table(args, TableIndexesTable, 'indexes', 'indexes')
+
+
+def cmd_table_file_key_ranges(args):
+    """Inspect the key bounds of live data files in a selected snapshot."""
+    from pypaimon.table.system.file_key_ranges_table import FileKeyRangesTable
+
+    _show_snapshot_system_table(args, FileKeyRangesTable, 'file_key_ranges', 'file key ranges')
+
+
+def _show_snapshot_system_table(args, system_table, result_key, label):
+    from pypaimon.table.file_store_table import FileStoreTable
+
+    table = _open_schema_table(args)
+    try:
+        if not isinstance(table, FileStoreTable):
+            raise ValueError('Metadata inspection requires a FileStoreTable.')
+        if table.options.query_auth_enabled:
+            raise NotImplementedError('Raw file metadata is not supported on a query-auth table.')
+
+        snapshot, view = _resolve_snapshot_view(table, args.snapshot_id, for_query=False)
+        batch = system_table(view)._build_arrow_table()
+        snapshot_id = snapshot.id if snapshot is not None else None
+        # to_pydict is available in PyArrow 6, unlike Table.to_pylist.
+        columns = batch.to_pydict()
+        rows = [dict(zip(columns, values)) for values in zip(*columns.values())]
+        if args.format == 'json':
+            result = _manifest_json_value({'table': args.table, 'snapshot_id': snapshot_id, result_key: rows})
+            print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+        elif not rows:
+            print(f"No {label} found for table '{args.table}' (snapshot {_snapshot_display_value(snapshot_id)}).")
+        else:
+            import pandas as pd
+            values = [[_snapshot_display_value(value) for value in row.values()] for row in rows]
+            print(pd.DataFrame(values, columns=batch.column_names).to_string(index=False))
+    except Exception as e:
+        print(f"Error: Failed to inspect {label} for table '{args.table}': {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 def cmd_table_file(args):
     """
     Execute the 'table file' command.
@@ -1703,6 +1747,22 @@ def add_table_subcommands(table_parser):
         help='Output format: table (default) or json'
     )
     list_files_parser.set_defaults(func=cmd_table_list_files)
+
+    for command, help_text, handler in [
+        ('indexes', 'Inspect the index files referenced by a snapshot', cmd_table_indexes),
+        ('file-key-ranges', 'Inspect the recorded key bounds of data files', cmd_table_file_key_ranges),
+    ]:
+        inspection_parser = table_subparsers.add_parser(command, help=help_text)
+        inspection_parser.add_argument('table', help='Table identifier in format: database.table')
+        inspection_parser.add_argument(
+            '--snapshot-id', type=_positive_int, default=None,
+            help='Snapshot ID to inspect (default: the latest snapshot)'
+        )
+        inspection_parser.add_argument(
+            '--format', '-f', choices=['table', 'json'], default='table',
+            help='Output format: table (default) or json'
+        )
+        inspection_parser.set_defaults(func=handler)
 
     # table file command
     file_parser = table_subparsers.add_parser('file', help="Inspect a Parquet file's schema and footer metadata")
