@@ -82,7 +82,8 @@ def check_retained_centroid_indexes(detection, snapshot, existing_row_changes, i
 
     def retained(entry):
         meta = entry.index_file.global_index_meta
-        return (meta is not None and meta.is_centroid_router() and entry.index_file.file_name not in removed
+        return (meta is not None and (meta.is_centroid_router() or meta.centroid_row_id_offset())
+                and entry.index_file.file_name not in removed
                 and (deletes or meta.has_centroid_bitmap_fields()))
 
     sources = [(snapshot.id, entry) for entry in IndexFileHandler(detection.table).scan(snapshot, retained)]

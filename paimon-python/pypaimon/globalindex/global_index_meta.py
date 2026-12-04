@@ -44,6 +44,18 @@ class GlobalIndexMeta:
     def is_centroid_router(self) -> bool:
         return self.index_meta is not None and self.index_meta.startswith(CENTROID_INDEX_MAGIC + b"\x01R")
 
+    def centroid_row_id_offset(self) -> int:
+        if self.index_meta is None or not self.index_meta.startswith(CENTROID_INDEX_MAGIC + b"\x01S"):
+            return 0
+        # A shard has a 14-byte header, then 0 or 4 native bytes and an optional 8-byte offset.
+        size = len(self.index_meta) - 14
+        if size not in (0, 4, 8, 12):
+            raise ValueError("Invalid centroid shard payload length")
+        offset = int.from_bytes(self.index_meta[-8:], 'big', signed=True) if size >= 8 else 0
+        if not 0 <= offset <= self.row_range_start:
+            raise ValueError("Invalid centroid shard row ID offset")
+        return offset
+
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, GlobalIndexMeta):
             return False
