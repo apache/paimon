@@ -25,9 +25,11 @@ import org.apache.paimon.format.SimpleColStats;
 import org.apache.paimon.format.SimpleStatsExtractor;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.statistics.SimpleColStatsCollector;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.RowType;
@@ -42,6 +44,7 @@ import org.apache.parquet.column.statistics.FloatStatistics;
 import org.apache.parquet.column.statistics.IntStatistics;
 import org.apache.parquet.column.statistics.LongStatistics;
 import org.apache.parquet.column.statistics.Statistics;
+import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType;
@@ -51,6 +54,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.Collections;
 import java.util.Map;
 import java.util.stream.IntStream;
 
@@ -62,6 +66,7 @@ public class ParquetSimpleStatsExtractor implements SimpleStatsExtractor {
     private final RowType rowType;
     private final SimpleColStatsCollector.Factory[] statsCollectors;
     private final Options options;
+    private final boolean hasGeometry;
 
     public ParquetSimpleStatsExtractor(
             Options options, RowType rowType, SimpleColStatsCollector.Factory[] statsCollectors) {
@@ -71,6 +76,8 @@ public class ParquetSimpleStatsExtractor implements SimpleStatsExtractor {
                 rowType.getFieldCount() == statsCollectors.length,
                 "The stats collector is not aligned to write schema.");
         this.options = options;
+        this.hasGeometry =
+                rowType.getFieldTypes().stream().anyMatch(type -> type.is(DataTypeRoot.GEOMETRY));
     }
 
     @Override
@@ -86,17 +93,7 @@ public class ParquetSimpleStatsExtractor implements SimpleStatsExtractor {
             // Use in-memory metadata directly, avoiding re-reading the file.
             // This is critical for object stores (OSS/S3) where the file may not be
             // immediately visible after close.
-            Map<String, Statistics<?>> columnStats =
-                    ParquetUtil.extractColumnStats((ParquetMetadata) writerMetadata);
-            SimpleColStatsCollector[] collectors = SimpleColStatsCollector.create(statsCollectors);
-            return IntStream.range(0, rowType.getFieldCount())
-                    .mapToObj(
-                            i -> {
-                                DataField field = rowType.getFields().get(i);
-                                return toFieldStats(
-                                        field, columnStats.get(field.name()), collectors[i]);
-                            })
-                    .toArray(SimpleColStats[]::new);
+            return extractFromFooter((ParquetMetadata) writerMetadata);
         }
         return extract(fileIO, path, length);
     }
@@ -104,25 +101,40 @@ public class ParquetSimpleStatsExtractor implements SimpleStatsExtractor {
     @Override
     public Pair<SimpleColStats[], FileInfo> extractWithFileInfo(
             FileIO fileIO, Path path, long length) throws IOException {
-        Pair<Map<String, Statistics<?>>, FileInfo> statsPair =
-                ParquetUtil.extractColumnStats(fileIO, path, length, options);
+        try (ParquetFileReader reader =
+                ParquetUtil.getParquetReader(fileIO, path, length, options)) {
+            return Pair.of(
+                    extractFromFooter(reader.getFooter()), new FileInfo(reader.getRecordCount()));
+        }
+    }
+
+    private SimpleColStats[] extractFromFooter(ParquetMetadata metadata) {
+        Map<String, BoundingBox> geometryBounds =
+                hasGeometry ? ParquetUtil.extractGeometryBounds(metadata) : Collections.emptyMap();
+        Map<String, Statistics<?>> columnStats = ParquetUtil.extractColumnStats(metadata);
         SimpleColStatsCollector[] collectors = SimpleColStatsCollector.create(statsCollectors);
-        return Pair.of(
-                IntStream.range(0, rowType.getFieldCount())
-                        .mapToObj(
-                                i -> {
-                                    DataField field = rowType.getFields().get(i);
-                                    return toFieldStats(
-                                            field,
-                                            statsPair.getLeft().get(field.name()),
-                                            collectors[i]);
-                                })
-                        .toArray(SimpleColStats[]::new),
-                statsPair.getRight());
+        return IntStream.range(0, rowType.getFieldCount())
+                .mapToObj(
+                        i -> {
+                            DataField field = rowType.getFields().get(i);
+                            return toFieldStats(
+                                    field,
+                                    columnStats.get(field.name()),
+                                    geometryBounds.get(field.name()),
+                                    collectors[i]);
+                        })
+                .toArray(SimpleColStats[]::new);
     }
 
     private SimpleColStats toFieldStats(
-            DataField field, Statistics<?> stats, SimpleColStatsCollector collector) {
+            DataField field,
+            Statistics<?> stats,
+            @Nullable BoundingBox geometryBounds,
+            SimpleColStatsCollector collector) {
+        if (field.type().is(DataTypeRoot.GEOMETRY)) {
+            Long nullCount = stats == null ? null : stats.getNumNulls();
+            return collector.convert(new SimpleColStats(null, null, nullCount, geometryBounds));
+        }
         if (stats == null) {
             return new SimpleColStats(null, null, null);
         }
@@ -153,7 +165,6 @@ public class ParquetSimpleStatsExtractor implements SimpleStatsExtractor {
                                 binaryStats.genericGetMax().getBytes(),
                                 nullCount);
                 break;
-            case GEOMETRY:
             case GEOGRAPHY:
                 fieldStats = new SimpleColStats(null, null, nullCount);
                 break;

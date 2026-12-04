@@ -64,7 +64,7 @@ public class DataSplit implements Split {
 
     private static final long serialVersionUID = 7L;
     private static final long MAGIC = -2394839472490812314L;
-    private static final int VERSION = 9;
+    private static final int VERSION = 10;
 
     private long snapshotId = 0;
     private BinaryRow partition;
@@ -515,6 +515,9 @@ public class DataSplit implements Split {
                     new DataFileMetaWriteColsLegacySerializer();
             return serializer::deserialize;
         } else if (version == 9) {
+            DataFileMetaSerializer serializer = DataFileMetaSerializer.legacyStatsSerializer();
+            return serializer::deserialize;
+        } else if (version == VERSION) {
             DataFileMetaSerializer serializer = new DataFileMetaSerializer();
             return serializer::deserialize;
         } else {

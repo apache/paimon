@@ -27,7 +27,6 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.table.sink.CommitMessageImpl;
-import org.apache.paimon.utils.CompatibilityUtils;
 import org.apache.paimon.utils.IOUtils;
 
 import org.junit.jupiter.api.Test;
@@ -45,9 +44,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Compatibility Test for {@link ManifestCommittableSerializer}. */
 public class ManifestCommittableSerializerCompatibilityTest {
-
-    private static final String GENERATE_GOLDEN_FILES_PROPERTY =
-            "generateManifestCommittableGoldenFiles";
 
     @Test
     public void testCompatibilityToV5CommitV13AndV14() throws IOException {
@@ -92,24 +88,18 @@ public class ManifestCommittableSerializerCompatibilityTest {
                         legacyCommittable.properties());
 
         ManifestCommittableSerializer serializer = new ManifestCommittableSerializer();
-        byte[] current = serializer.serialize(committable);
-        byte[] serialized;
-        if (Boolean.parseBoolean(
-                System.getProperties().getProperty(GENERATE_GOLDEN_FILES_PROPERTY))) {
-            CompatibilityUtils.writeCompatibilityFile("manifest-committable-v14-v5", current);
-            serialized = current;
-        } else {
-            serialized =
-                    IOUtils.readFully(
-                            ManifestCommittableSerializerCompatibilityTest.class
-                                    .getClassLoader()
-                                    .getResourceAsStream(
-                                            "compatibility/manifest-committable-v14-v5"),
-                            true);
-        }
+        assertThat(
+                        serializer.deserialize(
+                                serializer.getVersion(), serializer.serialize(committable)))
+                .isEqualTo(committable);
 
-        assertThat(current).isEqualTo(serialized);
-        ManifestCommittable restored = serializer.deserialize(5, serialized);
+        byte[] v14Serialized =
+                IOUtils.readFully(
+                        ManifestCommittableSerializerCompatibilityTest.class
+                                .getClassLoader()
+                                .getResourceAsStream("compatibility/manifest-committable-v14-v5"),
+                        true);
+        ManifestCommittable restored = serializer.deserialize(5, v14Serialized);
         assertThat(restored).isEqualTo(committable);
         assertThat(restored.fileCommittables().get(0).checkFromSnapshot()).isEqualTo(3L);
 

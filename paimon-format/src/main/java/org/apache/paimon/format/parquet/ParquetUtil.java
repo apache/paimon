@@ -21,22 +21,27 @@ package org.apache.paimon.format.parquet;
 import org.apache.paimon.format.SimpleStatsExtractor;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.Pair;
 
 import org.apache.parquet.ParquetReadOptions;
 import org.apache.parquet.column.statistics.Statistics;
+import org.apache.parquet.column.statistics.geospatial.GeospatialStatistics;
 import org.apache.parquet.conf.PlainParquetConfiguration;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
+import org.apache.parquet.schema.LogicalTypeAnnotation;
 
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** Parquet utilities that support to extract the metadata, assert expected stats, etc. */
 public class ParquetUtil {
@@ -86,6 +91,49 @@ public class ParquetUtil {
             }
         }
         return resultStats;
+    }
+
+    /** Merges XY bounds only for columns with bounds for every non-null row group. */
+    static Map<String, BoundingBox> extractGeometryBounds(ParquetMetadata metadata) {
+        Map<String, BoundingBox> bounds = new HashMap<>();
+        Set<String> missingBounds = new HashSet<>();
+        for (BlockMetaData block : metadata.getBlocks()) {
+            for (ColumnChunkMetaData column : block.getColumns()) {
+                if (column.getPath().size() != 1
+                        || !(column.getPrimitiveType().getLogicalTypeAnnotation()
+                                instanceof LogicalTypeAnnotation.GeometryLogicalTypeAnnotation)) {
+                    continue;
+                }
+                String name = column.getPath().toDotString();
+                Statistics<?> stats = column.getStatistics();
+                if (stats != null
+                        && stats.isNumNullsSet()
+                        && stats.getNumNulls() == column.getValueCount()) {
+                    continue;
+                }
+                GeospatialStatistics geoStats = column.getGeospatialStatistics();
+                org.apache.parquet.column.statistics.geospatial.BoundingBox bbox =
+                        geoStats == null ? null : geoStats.getBoundingBox();
+                if (bbox == null
+                        || !bbox.isValid()
+                        || !Double.isFinite(bbox.getXMin())
+                        || !Double.isFinite(bbox.getYMin())
+                        || !Double.isFinite(bbox.getXMax())
+                        || !Double.isFinite(bbox.getYMax())
+                        || bbox.getXMin() > bbox.getXMax()
+                        || bbox.getYMin() > bbox.getYMax()) {
+                    missingBounds.add(name);
+                    continue;
+                }
+                bounds.merge(
+                        name,
+                        BoundingBox.of(
+                                bbox.getXMin(), bbox.getYMin(), bbox.getXMax(), bbox.getYMax()),
+                        BoundingBox::union);
+            }
+        }
+        missingBounds.forEach(bounds::remove);
+        return bounds;
     }
 
     /**

@@ -52,7 +52,7 @@ public class ManifestFileMetaSerializer extends ObjectSerializer<ManifestFileMet
                 meta.fileSize(),
                 meta.numAddedFiles(),
                 meta.numDeletedFiles(),
-                meta.partitionStats().toRow(),
+                meta.partitionStats().toScalarRow(),
                 meta.schemaId(),
                 meta.minBucket(),
                 meta.maxBucket(),
