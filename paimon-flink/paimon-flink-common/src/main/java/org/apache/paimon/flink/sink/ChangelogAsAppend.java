@@ -72,8 +72,8 @@ final class ChangelogAsAppend implements MapFunction<RowData, RowData> {
                 getters[i] = RowData.createFieldGetter(rowType.getTypeAt(i), i);
             }
         }
-        // Deep copy first: upstream operators may reuse both rows and nested values.
-        RowData copy = serializer.copy(input);
+        // Nested values can point into reusable serializer buffers. Give each event its own bytes.
+        RowData copy = serializer.toBinaryRow(input).copy();
         GenericRowData output = new GenericRowData(RowKind.INSERT, getters.length);
         for (int i = 0; i < getters.length; i++) {
             output.setField(i, getters[i].getFieldOrNull(copy));

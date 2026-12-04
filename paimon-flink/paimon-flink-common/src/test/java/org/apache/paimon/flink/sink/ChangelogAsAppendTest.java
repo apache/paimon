@@ -18,11 +18,19 @@
 
 package org.apache.paimon.flink.sink;
 
+import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.flink.FlinkRowData;
+
 import org.apache.flink.table.api.ValidationException;
+import org.apache.flink.table.data.ArrayData;
+import org.apache.flink.table.data.GenericArrayData;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.types.logical.ArrayType;
 import org.apache.flink.table.types.logical.BigIntType;
 import org.apache.flink.table.types.logical.IntType;
+import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.table.types.logical.VarCharType;
 import org.apache.flink.types.RowKind;
@@ -38,7 +46,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class ChangelogAsAppendTest {
     private final RowType type =
             RowType.of(
-                    new org.apache.flink.table.types.logical.LogicalType[] {
+                    new LogicalType[] {
                         new IntType(),
                         RowType.of(new IntType()),
                         new VarCharType(VarCharType.MAX_LENGTH),
@@ -75,6 +83,39 @@ class ChangelogAsAppendTest {
     }
 
     @Test
+    void retainsDistinctNestedArraysAcrossSerializerReuse() {
+        RowType arrayType =
+                RowType.of(
+                        new LogicalType[] {
+                            new ArrayType(new ArrayType(new IntType())),
+                            new VarCharType(VarCharType.MAX_LENGTH),
+                            new BigIntType()
+                        },
+                        new String[] {"arrays", "kind", "emitted_ms"});
+        ChangelogAsAppend converter = new ChangelogAsAppend(arrayType, "kind", "emitted_ms");
+        int[] first = {7};
+        FlinkRowData source =
+                new FlinkRowData(
+                        GenericRow.of(new GenericArray(first), new GenericArray(new int[] {42})));
+        GenericRowData input =
+                GenericRowData.of(
+                        new GenericArrayData(
+                                new ArrayData[] {source.getArray(0), source.getArray(1)}),
+                        null,
+                        null);
+
+        ArrayData original = converter.map(input).getArray(0);
+        assertThat(original.getArray(0).toIntArray()).containsExactly(7);
+        assertThat(original.getArray(1).toIntArray()).containsExactly(42);
+
+        first[0] = 99;
+        ArrayData next = converter.map(input).getArray(0);
+        assertThat(next.getArray(0).toIntArray()).containsExactly(99);
+        assertThat(original.getArray(0).toIntArray()).containsExactly(7);
+        assertThat(original.getArray(1).toIntArray()).containsExactly(42);
+    }
+
+    @Test
     void retainsNullPayloadFields() {
         RowData row =
                 new ChangelogAsAppend(type, "kind", "emitted_ms")
@@ -95,8 +136,8 @@ class ChangelogAsAppendTest {
 
     @Test
     void rejectsNonNullableOrTruncatedMetadata() {
-        for (org.apache.flink.table.types.logical.LogicalType[] fields :
-                new org.apache.flink.table.types.logical.LogicalType[][] {
+        for (LogicalType[] fields :
+                new LogicalType[][] {
                     {new VarCharType(false, VarCharType.MAX_LENGTH), new BigIntType()},
                     {new VarCharType(VarCharType.MAX_LENGTH), new BigIntType(false)},
                     {new VarCharType(12), new BigIntType()}
