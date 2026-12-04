@@ -22,6 +22,7 @@ import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.data.BlobDescriptor;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.utils.IOUtils;
 
 import java.io.IOException;
 import java.io.Serializable;
@@ -156,6 +157,16 @@ public class ResolvingFileIO implements FileIO {
                     } catch (IOException e) {
                         throw new RuntimeException(e);
                     }
+                });
+    }
+
+    @Override
+    public void close() throws IOException {
+        wrap(
+                () -> {
+                    fileIOMap.values().forEach(IOUtils::closeQuietly);
+                    fileIOMap.clear();
+                    return null;
                 });
     }
 

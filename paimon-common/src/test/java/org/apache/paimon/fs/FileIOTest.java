@@ -44,6 +44,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -492,6 +493,84 @@ public class FileIOTest {
 
             return new File(localPath);
         }
+    }
+
+    @Test
+    public void testCheckAccessClosesProbedFileIO() throws Exception {
+        AtomicInteger created = new AtomicInteger();
+        AtomicInteger closed = new AtomicInteger();
+        FileIOLoader successLoader =
+                new FileIOLoader() {
+                    private static final long serialVersionUID = 1L;
+
+                    @Override
+                    public String getScheme() {
+                        return "counting-scheme";
+                    }
+
+                    @Override
+                    public FileIO load(Path path) {
+                        created.incrementAndGet();
+                        return new LocalFileIO() {
+                            @Override
+                            public boolean exists(Path path) {
+                                return true;
+                            }
+
+                            @Override
+                            public void close() {
+                                closed.incrementAndGet();
+                            }
+                        };
+                    }
+                };
+
+        Path path = new Path("counting-scheme://bucket/table");
+        try (FileIO fileIO =
+                FileIO.get(path, CatalogContext.create(new Options(), successLoader, null))) {
+            // probed instance is closed; the returned one is still open
+            assertThat(created.get()).isEqualTo(2);
+            assertThat(closed.get()).isEqualTo(1);
+        }
+        assertThat(closed.get()).isEqualTo(2);
+
+        // Failing probe closes the probed instance before falling back.
+        AtomicInteger failedCreated = new AtomicInteger();
+        AtomicInteger failedClosed = new AtomicInteger();
+        FileIOLoader failingPrefer =
+                new FileIOLoader() {
+                    private static final long serialVersionUID = 1L;
+
+                    @Override
+                    public String getScheme() {
+                        return "counting-scheme";
+                    }
+
+                    @Override
+                    public FileIO load(Path path) {
+                        failedCreated.incrementAndGet();
+                        return new LocalFileIO() {
+                            @Override
+                            public boolean exists(Path path) throws IOException {
+                                throw new IOException("probe failed");
+                            }
+
+                            @Override
+                            public void close() {
+                                failedClosed.incrementAndGet();
+                            }
+                        };
+                    }
+                };
+        try (FileIO fileIO =
+                FileIO.get(
+                        path, CatalogContext.create(new Options(), failingPrefer, successLoader))) {
+            assertThat(failedCreated.get()).isEqualTo(1);
+            assertThat(failedClosed.get()).isEqualTo(1);
+            assertThat(created.get()).isEqualTo(4);
+            assertThat(closed.get()).isEqualTo(3);
+        }
+        assertThat(closed.get()).isEqualTo(4);
     }
 
     /** A {@link FileIOLoader} whose {@link FileIO} fails the access check with a given failure. */

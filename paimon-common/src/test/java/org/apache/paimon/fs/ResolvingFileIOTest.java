@@ -224,4 +224,22 @@ public class ResolvingFileIOTest {
         // the interface default would construct its own iterator backed by listStatus
         verify(delegate, never()).listStatus(any());
     }
+
+    @Test
+    public void testCloseClosesAllResolvedDelegatesOnce() throws IOException {
+        FileIO probe = mock(FileIO.class);
+        FileIO delegate = mock(FileIO.class);
+        FileIOLoader loader = mock(FileIOLoader.class);
+        // first load is the access probe
+        when(loader.load(any())).thenReturn(probe, delegate);
+        when(loader.getScheme()).thenReturn("s3");
+        resolvingFileIO.configure(CatalogContext.create(new Options(), loader, null));
+
+        Path tableRoot = new Path("s3://bucket/table");
+        assertSame(delegate, resolvingFileIO.fileIO(tableRoot));
+
+        resolvingFileIO.close();
+        resolvingFileIO.close();
+        verify(delegate).close();
+    }
 }

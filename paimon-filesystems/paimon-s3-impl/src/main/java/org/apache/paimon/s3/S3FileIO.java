@@ -23,6 +23,7 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.TwoPhaseOutputStream;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Pair;
 
 import org.apache.hadoop.conf.Configuration;
@@ -32,10 +33,17 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URI;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
+
+import static org.apache.paimon.options.CatalogOptions.FILE_IO_ALLOW_CACHE;
 
 /** S3 {@link FileIO}. */
 public class S3FileIO extends HadoopCompliantFileIO {
@@ -76,6 +84,11 @@ public class S3FileIO extends HadoopCompliantFileIO {
 
     private Options hadoopOptions;
 
+    // Inverted so that instances deserialized from before this field existed keep using the cache.
+    private boolean disableCache;
+
+    private transient Set<FileSystem> retiredFileSystems;
+
     @Override
     public boolean isObjectStore() {
         return true;
@@ -83,6 +96,7 @@ public class S3FileIO extends HadoopCompliantFileIO {
 
     @Override
     public void configure(CatalogContext context) {
+        this.disableCache = !context.options().get(FILE_IO_ALLOW_CACHE);
         this.hadoopOptions = mirrorCertainHadoopConfig(loadHadoopConfigFromContext(context));
     }
 
@@ -133,6 +147,10 @@ public class S3FileIO extends HadoopCompliantFileIO {
      */
     @Override
     protected FileSystem getFileSystem(org.apache.hadoop.fs.Path path) throws IOException {
+        if (disableCache) {
+            return getUncachedFileSystem(path);
+        }
+
         if (fsMap == null) {
             synchronized (this) {
                 if (fsMap == null) {
@@ -185,6 +203,64 @@ public class S3FileIO extends HadoopCompliantFileIO {
         }
     }
 
+    private FileSystem getUncachedFileSystem(org.apache.hadoop.fs.Path path) throws IOException {
+        if (fsMap == null) {
+            synchronized (this) {
+                if (fsMap == null) {
+                    fsMap = new ConcurrentHashMap<>();
+                }
+            }
+        }
+
+        Map<Pair<String, String>, FileSystem> map = fsMap;
+        URI uri = path.toUri();
+        Pair<String, String> key = Pair.of(uri.getScheme(), uri.getAuthority());
+        FileSystem current = map.get(key);
+        if (isUsableFileSystem(current)) {
+            return current;
+        }
+
+        FileSystem[] replaced = new FileSystem[1];
+        FileSystem fs;
+        try {
+            fs =
+                    map.compute(
+                            key,
+                            (k, existing) -> {
+                                if (isUsableFileSystem(existing)) {
+                                    return existing;
+                                }
+                                replaced[0] = existing;
+                                try {
+                                    return initializeFileSystem(
+                                            path, created -> retireUncachedFileSystem(k, created));
+                                } catch (IOException e) {
+                                    throw new UncheckedIOException(e);
+                                }
+                            });
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        }
+
+        if (replaced[0] != null) {
+            addRetiredFileSystem(replaced[0]);
+        }
+        return fs;
+    }
+
+    private void retireUncachedFileSystem(Pair<String, String> key, FileSystem fs) {
+        if (fsMap.remove(key, fs)) {
+            addRetiredFileSystem(fs);
+        }
+    }
+
+    private synchronized void addRetiredFileSystem(FileSystem fs) {
+        if (retiredFileSystems == null) {
+            retiredFileSystems = Collections.newSetFromMap(new IdentityHashMap<>());
+        }
+        retiredFileSystems.add(fs);
+    }
+
     @Override
     protected FileSystem createFileSystem(org.apache.hadoop.fs.Path path) throws IOException {
         final String scheme = path.toUri().getScheme();
@@ -206,27 +282,13 @@ public class S3FileIO extends HadoopCompliantFileIO {
             // Only this confirmed mapping may be removed if initialize fails.
             final S3AFileSystem expectedOld = cached;
 
-            Configuration hadoopConf = new Configuration();
-            cacheKey.options.toMap().forEach(hadoopConf::set);
-            URI fsUri = path.toUri();
-            if (scheme == null && authority == null) {
-                fsUri = FileSystem.getDefaultUri(hadoopConf);
-            } else if (scheme != null && authority == null) {
-                URI defaultUri = FileSystem.getDefaultUri(hadoopConf);
-                if (scheme.equals(defaultUri.getScheme()) && defaultUri.getAuthority() != null) {
-                    fsUri = defaultUri;
-                }
-            }
-
-            RecoverableS3AFileSystem fs = newRecoverableFileSystem();
-            fs.bind(() -> CACHE.remove(cacheKey, fs));
+            RecoverableS3AFileSystem fs;
             try {
-                fs.initialize(fsUri, hadoopConf);
-                if (!fs.isUsable()) {
-                    throw new IOException("S3A filesystem became unusable during initialize");
-                }
+                fs = initializeFileSystem(path, created -> CACHE.remove(cacheKey, created));
             } catch (IOException | RuntimeException | Error e) {
-                discardFailedCreate(cacheKey, expectedOld, fs);
+                if (expectedOld != null) {
+                    CACHE.remove(cacheKey, expectedOld);
+                }
                 throw e;
             }
 
@@ -242,24 +304,56 @@ public class S3FileIO extends HadoopCompliantFileIO {
         }
     }
 
-    RecoverableS3AFileSystem newRecoverableFileSystem() {
-        return new RecoverableS3AFileSystem();
-    }
+    private RecoverableS3AFileSystem initializeFileSystem(
+            org.apache.hadoop.fs.Path path, Consumer<RecoverableS3AFileSystem> evictAction)
+            throws IOException {
+        final String scheme = path.toUri().getScheme();
+        final String authority = path.toUri().getAuthority();
+        Configuration hadoopConf = new Configuration();
+        hadoopOptions.toMap().forEach(hadoopConf::set);
+        URI fsUri = path.toUri();
+        if (scheme == null && authority == null) {
+            fsUri = FileSystem.getDefaultUri(hadoopConf);
+        } else if (scheme != null && authority == null) {
+            URI defaultUri = FileSystem.getDefaultUri(hadoopConf);
+            if (scheme.equals(defaultUri.getScheme()) && defaultUri.getAuthority() != null) {
+                fsUri = defaultUri;
+            }
+        }
 
-    /**
-     * Cleans up after a failed create: remove only {@code expectedOld} if it is still cached, and
-     * close the unpublished filesystem. Never removes a newer published instance.
-     */
-    private static void discardFailedCreate(
-            CacheKey cacheKey, S3AFileSystem expectedOld, S3AFileSystem unpublished) {
-        if (expectedOld != null) {
-            CACHE.remove(cacheKey, expectedOld);
+        RecoverableS3AFileSystem fs = newRecoverableFileSystem();
+        if (evictAction != null) {
+            fs.bind(() -> evictAction.accept(fs));
         }
         try {
-            unpublished.close();
-        } catch (Throwable t) {
-            LOG.warn("Failed to close unpublished S3AFileSystem after initialize failure", t);
+            fs.initialize(fsUri, hadoopConf);
+            if (!fs.isUsable()) {
+                throw new IOException("S3A filesystem became unusable during initialize");
+            }
+            return fs;
+        } catch (IOException | RuntimeException | Error e) {
+            IOUtils.closeQuietly(fs);
+            throw e;
         }
+    }
+
+    /** Only closes private filesystems; instances in the shared {@link #CACHE} are never closed. */
+    @Override
+    public synchronized void close() {
+        if (disableCache) {
+            if (fsMap != null) {
+                fsMap.values().forEach(IOUtils::closeQuietly);
+                fsMap.clear();
+            }
+            if (retiredFileSystems != null) {
+                retiredFileSystems.forEach(IOUtils::closeQuietly);
+                retiredFileSystems.clear();
+            }
+        }
+    }
+
+    RecoverableS3AFileSystem newRecoverableFileSystem() {
+        return new RecoverableS3AFileSystem();
     }
 
     private static Object[] createCacheLocks() {

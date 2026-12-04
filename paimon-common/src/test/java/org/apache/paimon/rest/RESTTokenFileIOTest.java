@@ -35,6 +35,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -338,5 +339,33 @@ class RESTTokenFileIOTest {
         assertThat(fileIO.listStatusIterative(tableRoot)).isSameAs(iterator);
         // the interface default would construct its own iterator backed by listStatus
         verify(delegate, never()).listStatus(any());
+    }
+
+    @Test
+    void testTokenExpiryFollowsTokenDeadlinePlusGrace() {
+        AtomicLong clockMillis = new AtomicLong(1_000_000L);
+        RESTTokenFileIO.TokenExpiry expiry = new RESTTokenFileIO.TokenExpiry(clockMillis::get);
+        FileIO fileIO = mock(FileIO.class);
+        long grace = TimeUnit.MINUTES.toNanos(5);
+
+        // 24h token is kept for its full lifetime instead of the previous fixed 10h
+        RESTToken token24h =
+                new RESTToken(
+                        Collections.singletonMap("k", "24h"),
+                        clockMillis.get() + TimeUnit.HOURS.toMillis(24));
+        assertThat(expiry.expireAfterCreate(token24h, fileIO, 0L))
+                .isEqualTo(TimeUnit.HOURS.toNanos(24) + grace);
+        assertThat(expiry.expireAfterRead(token24h, fileIO, 0L, 123L)).isEqualTo(123L);
+
+        RESTToken expired =
+                new RESTToken(Collections.singletonMap("k", "expired"), clockMillis.get() - 1L);
+        assertThat(expiry.expireAfterCreate(expired, fileIO, 0L)).isEqualTo(grace);
+
+        RESTToken forever = new RESTToken(Collections.singletonMap("k", "forever"), Long.MAX_VALUE);
+        assertThat(expiry.expireAfterCreate(forever, fileIO, 0L)).isEqualTo(Long.MAX_VALUE);
+
+        RESTToken farFuture =
+                new RESTToken(Collections.singletonMap("k", "far"), Long.MAX_VALUE - 1L);
+        assertThat(expiry.expireAfterCreate(farFuture, fileIO, 0L)).isEqualTo(Long.MAX_VALUE);
     }
 }
