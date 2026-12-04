@@ -20,7 +20,6 @@ package org.apache.paimon.manifest;
 
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
-import org.apache.paimon.globalindex.SharedCentroidIndex;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
@@ -252,30 +251,40 @@ public class IndexManifestFileHandler {
                 }
             }
             validateRetainedIndexFiles(indexEntries.values(), added);
+            for (List<IndexManifestEntry> group : CentroidIndexMeta.groups(prevIndexFiles)) {
+                IndexFileMeta router = group.get(0).indexFile();
+                boolean sameRouter =
+                        indexEntries.containsKey(router.fileName())
+                                || added.stream()
+                                        .anyMatch(
+                                                entry ->
+                                                        entry.indexFile()
+                                                                        .fileName()
+                                                                        .equals(router.fileName())
+                                                                && Objects.equals(
+                                                                        entry.indexFile()
+                                                                                .externalPath(),
+                                                                        router.externalPath()));
+                checkState(
+                        sameRouter
+                                || group.stream()
+                                        .noneMatch(
+                                                entry ->
+                                                        indexEntries.containsKey(
+                                                                entry.indexFile().fileName())),
+                        "Cannot remove centroid routing model while dependent files remain.");
+            }
             for (IndexManifestEntry entry : added) {
-                if (entry.indexFile().globalIndexMeta() != null
-                        && CentroidIndexMeta.isShared(
-                                entry.indexFile().globalIndexMeta().indexMeta())) {
-                    checkState(
-                            !indexEntries.containsKey(entry.indexFile().fileName()),
-                            "Shared centroid file already exists: %s.",
-                            entry.indexFile().fileName());
-                }
                 indexEntries.put(entry.indexFile().fileName(), entry);
             }
-            if (!SharedCentroidIndex.groupAndValidate(indexEntries.values()).isEmpty()) {
-                SharedCentroidIndex.validateReplacements(
-                        prevIndexFiles, indexEntries.values(), removed, added);
-            }
+            CentroidIndexMeta.groups(indexEntries.values());
             return new ArrayList<>(indexEntries.values());
         }
 
         private static @Nullable Triple<BucketIdentifier, Integer, Range<Long>> centroidRange(
                 IndexManifestEntry entry) {
             GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
-            return meta != null
-                            && CentroidIndexMeta.isWrapped(meta.indexMeta())
-                            && !CentroidIndexMeta.isShared(meta.indexMeta())
+            return meta != null && CentroidIndexMeta.isWrapped(meta.indexMeta())
                     ? Triple.of(
                             identifier(entry),
                             meta.indexFieldId(),
@@ -306,9 +315,7 @@ public class IndexManifestFileHandler {
                     new HashMap<>();
             for (IndexManifestEntry entry : addedIndexFiles) {
                 GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
-                if (meta == null
-                        || fileLocal(meta) != fileLocalAdditions
-                        || !CentroidIndexMeta.suppliesCoverage(entry.indexFile())) {
+                if (meta == null || fileLocal(meta) != fileLocalAdditions) {
                     continue;
                 }
                 TreeRangeMap<Long, IndexManifestEntry> ranges =
@@ -332,7 +339,6 @@ public class IndexManifestFileHandler {
                 GlobalIndexMeta retainedMeta = retained.indexFile().globalIndexMeta();
                 if (partition == null
                         || retainedMeta == null
-                        || !CentroidIndexMeta.suppliesCoverage(retained.indexFile())
                         || (fileLocalAdditions && fileLocal(retainedMeta))) {
                     continue;
                 }

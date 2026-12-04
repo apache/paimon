@@ -539,9 +539,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         if (shardFilter != null) {
             ((CentroidShardFilterReader) reader).withShardFilter(shardFilter);
         }
-        return CentroidIndexMeta.isShared(vectorIndexFiles.get(0).globalIndexMeta().indexMeta())
-                ? reader
-                : new OffsetGlobalIndexReader(reader, rowRangeStart, rowRangeEnd);
+        return new OffsetGlobalIndexReader(reader, rowRangeStart, rowRangeEnd);
     }
 
     private CompletableFuture<List<Optional<ScoredGlobalIndexResult>>> evalPostFilter(

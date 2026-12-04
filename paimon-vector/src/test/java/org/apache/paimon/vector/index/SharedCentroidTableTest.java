@@ -33,7 +33,6 @@ import org.apache.paimon.globalindex.VectorTrainingModel;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexWriter;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexer;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
-import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataIncrement;
@@ -55,10 +54,13 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.Range;
 
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.Closeable;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -69,9 +71,14 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Shared router append, query coverage, and snapshot isolation with real native files. */
 class SharedCentroidTableTest extends TableTestBase {
+
+    private FileStoreTable table;
+    private NativeCentroidVectorGlobalIndexer indexer;
+    private GlobalIndexFileReadWrite files;
 
     @Override
     protected Schema schemaDefault() {
@@ -84,80 +91,66 @@ class SharedCentroidTableTest extends TableTestBase {
                 .build();
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void appendsDisjointBatchesAndKeepsUnindexedGapsAndOldSnapshots(boolean withBitmaps)
-            throws Exception {
+    @BeforeEach
+    void createTableAndIndexer() throws Exception {
         createTableDefault();
-        FileStoreTable table = getTableDefault();
-        write(table, GenericRow.of(0, null));
-        commit(table, Collections.singletonList(coverage(0, 0, 0, null)), Collections.emptyList());
-        assertThat(query(table, "fast").newVectorScan().scan().splits()).isEmpty();
-
+        table = getTableDefault();
         Map<String, String> options = new HashMap<>();
         options.put("index.type", "ivf_flat");
         options.put("dimension", "2");
         options.put("metric", "l2");
         options.put("centroid.nlist", "1");
         options.put("nlist", "1");
-        NativeCentroidVectorGlobalIndexer indexer =
+        indexer =
                 new NativeCentroidVectorGlobalIndexer(
                         new ArrayType(DataTypes.FLOAT()), options, "ivf-flat", 1);
-        GlobalIndexFileReadWrite files =
-                new GlobalIndexFileReadWrite(
-                        table.fileIO(), table.store().pathFactory().globalIndexFileFactory());
-        List<IndexFileMeta> first = new ArrayList<>();
-        String routerName;
-        try (VectorTrainingModel model =
-                indexer.trainGlobalModel(
-                        2,
-                        Collections.singletonList(new TrainingBatch(new float[] {1, 0, 2, 0}, 2))
-                                .iterator())) {
-            ResultEntry router =
-                    indexer.writeRoutingModel(
-                            files, files.newFilePath("router"), model.serialize());
-            routerName = new Path(router.filePath()).getName();
-            first.addAll(
-                    GlobalIndexBuilderUtils.toIndexFileMetas(
-                            table.fileIO(),
-                            table.coreOptions(),
-                            new Range(0, 0),
-                            1,
-                            "ivf-flat",
-                            Collections.singletonList(
-                                    CentroidIndexMeta.sharedRouter(router, model.nlist()))));
-        }
+        files = GlobalIndexBuilderUtils.createGlobalIndexFileReadWrite(table);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void appendsDisjointBatchesAndKeepsUnindexedGapsAndOldSnapshots(boolean withBitmaps)
+            throws Exception {
+        write(table, GenericRow.of(0, null));
+        String emptyRouter = files.newFilePath("empty-router");
+        files.newOutputStream(emptyRouter).close();
+        commit(
+                indexFiles(
+                        0,
+                        0,
+                        withBitmaps,
+                        Collections.singletonList(
+                                CentroidIndexMeta.router(
+                                        new ResultEntry(
+                                                emptyRouter,
+                                                0,
+                                                "l2".getBytes(StandardCharsets.UTF_8)),
+                                        0))),
+                Collections.emptyList());
+        assertThat(query("fast").newVectorScan().scan().splits()).isEmpty();
+
         write(table, row(1), row(2));
-        IndexFileMeta firstShard = shard(table, indexer, files, routerName, 1, 2);
-        first.add(firstShard);
-        first.add(coverage(1, 2, 2, routerName));
-        if (withBitmaps) {
-            first.add(bitmap(table, files, routerName, 1, 2));
-            first = bitmapFields(first);
-        }
-        firstShard = commit(table, first, Collections.emptyList()).get(1);
-        VectorSearchBuilder query = query(table, "fast");
+        List<IndexFileMeta> first = firstBatch(1, 2, withBitmaps);
+        commit(first, Collections.emptyList());
+        VectorSearchBuilder query = query("fast");
         VectorScan.Plan oldPlan = query.newVectorScan().scan();
         assertThat(query.newVectorRead().read(oldPlan).results()).containsExactly(1L, 2L);
 
         write(table, row(3)); // Deliberately leave a non-null gap unindexed.
         write(table, row(4), row(5));
-        List<IndexFileMeta> second =
-                new ArrayList<>(
-                        Arrays.asList(
-                                shard(table, indexer, files, routerName, 4, 5),
-                                coverage(4, 5, 2, routerName)));
-        if (withBitmaps) {
-            second.add(bitmap(table, files, routerName, 4, 5));
-            second = bitmapFields(second);
-        }
-        commit(table, second, Collections.emptyList());
+        List<IndexFileMeta> second = batch(4, 5, 3, withBitmaps);
+        commit(second, Collections.emptyList());
         VectorScan.Plan plan = query.newVectorScan().scan();
         assertThat(plan.splits()).hasSize(1).allMatch(IndexVectorSearchSplit.class::isInstance);
         assertThat(query.newVectorRead().read(plan).results()).containsExactly(1L, 2L, 4L, 5L);
         assertThat(query.newVectorRead().read(oldPlan).results()).containsExactly(1L, 2L);
-        assertThat(query(table, "detail").executeLocal().results())
-                .containsExactly(1L, 2L, 3L, 4L, 5L);
+        assertThat(query("detail").executeLocal().results()).containsExactly(1L, 2L, 3L, 4L, 5L);
+        assertThat(
+                        query("detail")
+                                .withFilter(new PredicateBuilder(table.rowType()).equal(0, 3))
+                                .executeLocal()
+                                .results())
+                .containsExactly(3L);
         ReadBuilder scalarRead =
                 table.newReadBuilder().withFilter(new PredicateBuilder(table.rowType()).isNull(1));
         List<Integer> nullRows = new ArrayList<>();
@@ -173,7 +166,7 @@ class SharedCentroidTableTest extends TableTestBase {
         }
         assertThat(nullRows).containsExactly(0);
         assertThat(
-                        query(table, "fast")
+                        query("fast")
                                 .withLimit(1)
                                 .withOption(
                                         "vector-index.post-filter.candidates-factor",
@@ -183,90 +176,69 @@ class SharedCentroidTableTest extends TableTestBase {
                                 .results())
                 .containsExactly(5L);
 
-        IndexFileMeta replacement = shard(table, indexer, files, routerName, 1, 2);
-        commit(
-                table,
-                Collections.singletonList(replacement),
-                Collections.singletonList(firstShard));
-        assertThat(query(table, "fast").executeLocal().results()).containsExactly(1L, 2L, 4L, 5L);
+        // Replacing a complete appended batch retains the shared router and pinned plans.
+        commit(batch(4, 5, 3, withBitmaps), second);
+        assertThat(query("fast").executeLocal().results()).containsExactly(1L, 2L, 4L, 5L);
+        assertThat(query.newVectorRead().read(plan).results()).containsExactly(1L, 2L, 4L, 5L);
         assertThat(query.newVectorRead().read(oldPlan).results()).containsExactly(1L, 2L);
-        assertThat(
-                        table.fileIO()
-                                .exists(
-                                        table.store()
-                                                .pathFactory()
-                                                .globalIndexFileFactory()
-                                                .toPath(first.get(0))))
-                .isTrue();
 
         long latest = table.snapshotManager().latestSnapshotId();
         ((ExpireSnapshotsImpl) table.newExpireSnapshots()).expireUntil(1, latest);
-        Path oldShardPath = table.store().pathFactory().globalIndexFileFactory().toPath(firstShard);
+        Path oldShardPath =
+                table.store().pathFactory().globalIndexFileFactory().toPath(second.get(0));
         Path routerPath = table.store().pathFactory().globalIndexFileFactory().toPath(first.get(0));
         assertThat(table.fileIO().exists(oldShardPath)).isFalse();
         assertThat(table.fileIO().exists(routerPath)).isTrue();
-        List<IndexFileMeta> active =
-                table.store().newIndexFileHandler()
-                        .scan(table.snapshotManager().latestSnapshot(), "ivf-flat").stream()
-                        .map(IndexManifestEntry::indexFile)
-                        .collect(Collectors.toList());
-        commit(table, Collections.emptyList(), active);
-        assertThat(query(table, "fast").newVectorScan().scan().splits()).isEmpty();
+        assertThat(query("fast").executeLocal().results()).containsExactly(1L, 2L, 4L, 5L);
+
+        commit(Collections.emptyList(), activeIndexes());
+        assertThat(query("fast").newVectorScan().scan().splits()).isEmpty();
         assertThat(table.fileIO().exists(routerPath)).isTrue();
         ((ExpireSnapshotsImpl) table.newExpireSnapshots())
                 .expireUntil(latest, table.snapshotManager().latestSnapshotId());
         assertThat(table.fileIO().exists(routerPath)).isFalse();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rejectsChangingFirstBatchWhileLaterBatchesRemain(boolean replace) throws Exception {
+        write(table, row(0), row(1), row(2), row(3));
+        List<IndexFileMeta> first = firstBatch(0, 1, false);
+        commit(first, Collections.emptyList());
+        commit(batch(2, 3, 2, false), Collections.emptyList());
+
+        List<IndexFileMeta> replacement =
+                replace ? firstBatch(0, 1, false) : Collections.emptyList();
+        assertThatThrownBy(() -> commit(replacement, first))
+                .hasStackTraceContaining("Cannot remove centroid routing model");
+        assertThat(query("fast").executeLocal().results()).containsExactly(0L, 1L, 2L, 3L);
+    }
+
+    @Test
+    void rejectsStaleAppendAfterAtomicRouterRebuildAtSameOrigin() throws Exception {
+        write(table, row(0), row(1), row(2), row(3));
+        commit(firstBatch(0, 1, true), Collections.emptyList());
+        commit(batch(2, 3, 2, true), Collections.emptyList());
+        write(table, row(4), row(5));
+        List<IndexFileMeta> staleAppend = batch(4, 5, 4, true);
+
+        List<IndexFileMeta> rebuilt = firstBatch(0, 1, true);
+        rebuilt.addAll(batch(2, 3, 2, true));
+        commit(rebuilt, activeIndexes());
+        assertThat(query("fast").executeLocal().results()).containsExactly(0L, 1L, 2L, 3L);
+        assertThatThrownBy(() -> commit(staleAppend, Collections.emptyList()))
+                .hasStackTraceContaining(
+                        "Centroid routing model changed since the source snapshot");
+
+        commit(batch(4, 5, 4, true), Collections.emptyList());
+        assertThat(query("fast").executeLocal().results()).containsExactly(0L, 1L, 2L, 3L, 4L, 5L);
+    }
+
     private static GenericRow row(int id) {
         return GenericRow.of(id, new GenericArray(new float[] {id, 0}));
     }
 
-    private static List<IndexFileMeta> bitmapFields(List<IndexFileMeta> files) {
-        return files.stream()
-                .map(
-                        file -> {
-                            GlobalIndexMeta meta = file.globalIndexMeta();
-                            return new IndexFileMeta(
-                                    file.indexType(),
-                                    file.fileName(),
-                                    file.fileSize(),
-                                    file.rowCount(),
-                                    new GlobalIndexMeta(
-                                            meta.rowRangeStart(),
-                                            meta.rowRangeEnd(),
-                                            meta.indexFieldId(),
-                                            new int[] {0},
-                                            meta.indexMeta(),
-                                            meta.sourceMeta()),
-                                    file.externalPath());
-                        })
-                .collect(Collectors.toList());
-    }
-
-    private static IndexFileMeta bitmap(
-            FileStoreTable table, GlobalIndexFileReadWrite files, String router, int from, int to)
-            throws Exception {
-        try (BitmapGlobalIndexWriter writer =
-                new BitmapGlobalIndexer(table.rowType().getField("id"), new Options())
-                        .createWriter(files)) {
-            for (int i = from; i <= to; i++) {
-                writer.write(i, i - from);
-            }
-            return GlobalIndexBuilderUtils.toIndexFileMetas(
-                            table.fileIO(),
-                            table.coreOptions(),
-                            new Range(from, to),
-                            1,
-                            "ivf-flat",
-                            Collections.singletonList(
-                                    CentroidIndexMeta.scalarIndex(
-                                            writer.finish().get(0), 0, router)))
-                    .get(0);
-        }
-    }
-
-    private static VectorSearchBuilder query(FileStoreTable table, String mode) {
+    private VectorSearchBuilder query(String mode) {
         return table.newVectorSearchBuilder()
                 .withVectorColumn("v")
                 .withVector(new float[] {0, 0})
@@ -276,70 +248,77 @@ class SharedCentroidTableTest extends TableTestBase {
                 .withOption("ivf.nprobe", "1");
     }
 
-    private static IndexFileMeta coverage(long from, long to, long rows, String router) {
-        ResultEntry coverage =
-                CentroidIndexMeta.coverage(
-                        new ResultEntry("coverage-" + UUID.randomUUID(), rows, null), router);
-        return new IndexFileMeta(
-                "ivf-flat",
-                coverage.filePath(),
-                0,
-                rows,
-                new GlobalIndexMeta(from, to, 1, null, coverage.meta()),
-                null);
+    private List<IndexFileMeta> firstBatch(int from, int to, boolean withBitmaps) throws Exception {
+        List<ResultEntry> entries = batchEntries(from, to, 0, withBitmaps);
+        try (VectorTrainingModel model =
+                indexer.trainGlobalModel(
+                        4,
+                        Collections.singletonList(
+                                        new TrainingBatch(new float[] {1, 0, 2, 0, 4, 0, 5, 0}, 4))
+                                .iterator())) {
+            ResultEntry router =
+                    indexer.writeRoutingModel(
+                            files, files.newFilePath("router"), model.serialize());
+            entries.add(0, CentroidIndexMeta.router(router, model.nlist()));
+        }
+        return indexFiles(from, to, withBitmaps, entries);
     }
 
-    private static IndexFileMeta shard(
-            FileStoreTable table,
-            NativeCentroidVectorGlobalIndexer indexer,
-            GlobalIndexFileReadWrite files,
-            String router,
-            int from,
-            int to)
+    private List<IndexFileMeta> batch(int from, int to, long rowIdOffset, boolean withBitmaps)
             throws Exception {
+        return indexFiles(from, to, withBitmaps, batchEntries(from, to, rowIdOffset, withBitmaps));
+    }
+
+    private List<ResultEntry> batchEntries(int from, int to, long rowIdOffset, boolean withBitmaps)
+            throws Exception {
+        List<ResultEntry> entries = new ArrayList<>();
         GlobalIndexSingleColumnWriter writer = indexer.createCentroidWriter(files);
         try {
             for (int i = from; i <= to; i++) {
                 writer.write(new float[] {i, 0}, i - from);
             }
-            return GlobalIndexBuilderUtils.toIndexFileMetas(
-                            table.fileIO(),
-                            table.coreOptions(),
-                            new Range(from, to),
-                            1,
-                            "ivf-flat",
-                            Collections.singletonList(
-                                    CentroidIndexMeta.shard(writer.finish().get(0), 0, router)))
-                    .get(0);
+            entries.add(CentroidIndexMeta.shard(writer.finish().get(0), 0, rowIdOffset));
         } finally {
             ((Closeable) writer).close();
         }
+        if (withBitmaps) {
+            try (BitmapGlobalIndexWriter bitmap =
+                    new BitmapGlobalIndexer(table.rowType().getField("id"), new Options())
+                            .createWriter(files)) {
+                for (int i = from; i <= to; i++) {
+                    bitmap.write(i, i - from);
+                }
+                entries.add(CentroidIndexMeta.scalarIndex(bitmap.finish().get(0), 0));
+            }
+        }
+        return entries;
     }
 
-    private static List<IndexFileMeta> commit(
-            FileStoreTable table, List<IndexFileMeta> added, List<IndexFileMeta> removed)
-            throws Exception {
-        List<IndexFileMeta> sourced = new ArrayList<>();
-        for (IndexFileMeta file : added) {
-            GlobalIndexMeta meta = file.globalIndexMeta();
-            sourced.add(
-                    new IndexFileMeta(
-                            file.indexType(),
-                            file.fileName(),
-                            file.fileSize(),
-                            file.rowCount(),
-                            new GlobalIndexMeta(
-                                    meta.rowRangeStart(),
-                                    meta.rowRangeEnd(),
-                                    meta.indexFieldId(),
-                                    meta.extraFieldIds(),
-                                    meta.indexMeta(),
-                                    new DataEvolutionIndexSourceMeta(
-                                                    table.snapshotManager().latestSnapshotId(),
-                                                    table.schema().id())
-                                            .serialize()),
-                            file.externalPath()));
-        }
+    private List<IndexFileMeta> indexFiles(
+            int from, int to, boolean withBitmaps, List<ResultEntry> entries) throws Exception {
+        return GlobalIndexBuilderUtils.toIndexFileMetas(
+                table.fileIO(),
+                table.coreOptions(),
+                new Range(from, to),
+                withBitmaps
+                        ? Arrays.asList(
+                                table.rowType().getField("v"), table.rowType().getField("id"))
+                        : Collections.singletonList(table.rowType().getField("v")),
+                "ivf-flat",
+                entries,
+                new DataEvolutionIndexSourceMeta(
+                                table.snapshotManager().latestSnapshotId(), table.schema().id())
+                        .serialize());
+    }
+
+    private List<IndexFileMeta> activeIndexes() {
+        return table.store().newIndexFileHandler()
+                .scan(table.snapshotManager().latestSnapshot(), "ivf-flat").stream()
+                .map(IndexManifestEntry::indexFile)
+                .collect(Collectors.toList());
+    }
+
+    private void commit(List<IndexFileMeta> added, List<IndexFileMeta> removed) throws Exception {
         try (TableCommitImpl commit = table.newCommit(UUID.randomUUID().toString())) {
             commit.commit(
                     Collections.singletonList(
@@ -351,10 +330,9 @@ class SharedCentroidTableTest extends TableTestBase {
                                             Collections.emptyList(),
                                             Collections.emptyList(),
                                             Collections.emptyList(),
-                                            sourced,
+                                            added,
                                             removed),
                                     CompactIncrement.emptyIncrement())));
         }
-        return sourced;
     }
 }

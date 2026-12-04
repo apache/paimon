@@ -81,13 +81,12 @@ public class DataEvolutionGlobalIndexCoverage {
         this.partitionFilter = partitionFilter;
         this.searchMode = checkNotNull(searchMode);
         this.coverageByField = new HashMap<>();
-        for (IndexFileMeta indexFile : indexFiles) {
+        for (IndexFileMeta indexFile : CentroidIndexMeta.withoutAppendedBatches(indexFiles)) {
             GlobalIndexMeta meta = checkNotNull(indexFile.globalIndexMeta());
             // Single-field coverage belongs to single-field index definitions. Multi-field
             // query paths supply their actual coverage explicitly.
             if ((meta.extraFieldIds() != null && meta.extraFieldIds().length > 0)
-                    || !schema.isCompatible(indexFile)
-                    || !CentroidIndexMeta.suppliesCoverage(indexFile)) {
+                    || !schema.isCompatible(indexFile)) {
                 continue;
             }
             addCoverage(meta.indexFieldId(), meta.rowRange());

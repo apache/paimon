@@ -80,6 +80,7 @@ import static org.apache.paimon.manifest.FileKind.DELETE;
 import static org.apache.paimon.operation.commit.ConflictDetection.buildBaseEntriesWithDV;
 import static org.apache.paimon.operation.commit.ConflictDetection.buildDeltaEntriesWithDV;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -1793,23 +1794,12 @@ class ConflictDetectionTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"legacy", "coverage", "shard", "bitmap"})
-    void testCentroidIndexChecksContiguousSourceRange(String role) {
-        ResultEntry file = new ResultEntry("model", 0, null);
-        byte[] meta;
-        switch (role) {
-            case "coverage":
-                meta = CentroidIndexMeta.coverage(file, "router").meta();
-                break;
-            case "shard":
-                meta = CentroidIndexMeta.shard(file, 0, "router").meta();
-                break;
-            case "bitmap":
-                meta = CentroidIndexMeta.scalarIndex(file, 0, "router").meta();
-                break;
-            default:
-                meta = CentroidIndexMeta.router(file, 2).meta();
-        }
+    @ValueSource(booleans = {false, true})
+    void testCentroidIndexChecksContiguousSourceRange(boolean appendedBatch) {
+        byte[] meta =
+                appendedBatch
+                        ? CentroidIndexMeta.shard(new ResultEntry("shard", 2, null), 0, 10).meta()
+                        : CentroidIndexMeta.router(new ResultEntry("model", 0, null), 2).meta();
         IndexManifestEntry index = centroidRouter("first", 10, 19, 1, meta);
         List<SimpleFileEntry> data =
                 Arrays.asList(
@@ -1922,6 +1912,98 @@ class ConflictDetectionTest {
                                 Snapshot.CommitKind.APPEND))
                 .hasValueSatisfying(
                         error -> assertThat(error).hasMessageContaining("source rows changed"));
+    }
+
+    @Test
+    void rechecksRetainedCentroidRouterOnCommitRetry() {
+        byte[] descriptor = CentroidIndexMeta.router(new ResultEntry("model", 0, null), 1).meta();
+        IndexManifestEntry original = centroidRouter("model", 0, 9, 1, descriptor);
+        IndexFileMeta relocated =
+                new IndexFileMeta(
+                        "ivf-pq",
+                        "model",
+                        100,
+                        0,
+                        original.indexFile().globalIndexMeta(),
+                        "oss://other/model");
+        IndexManifestEntry replacement = new IndexManifestEntry(ADD, EMPTY_ROW, 0, relocated);
+        IndexManifestEntry append =
+                centroidRouter(
+                        "append",
+                        10,
+                        19,
+                        1,
+                        CentroidIndexMeta.shard(new ResultEntry("append", 2, null), 0, 10).meta());
+        Snapshot source = mock(Snapshot.class);
+        when(source.indexManifest()).thenReturn("source");
+        Snapshot current = mock(Snapshot.class);
+        when(current.id()).thenReturn(2L);
+        when(current.indexManifest()).thenReturn("current");
+        SnapshotManager snapshots = mock(SnapshotManager.class);
+        when(snapshots.snapshotExists(1L)).thenReturn(true);
+        when(snapshots.snapshot(1L)).thenReturn(source);
+        IndexFileHandler indexes = mock(IndexFileHandler.class);
+        when(indexes.readManifest("source")).thenReturn(Collections.singletonList(original));
+        when(indexes.readManifest("current")).thenReturn(Collections.singletonList(original));
+        DataEvolutionConflictDetection detection =
+                new DataEvolutionConflictDetection(
+                        "table",
+                        "writer",
+                        RowType.of(),
+                        null,
+                        BucketMode.BUCKET_UNAWARE,
+                        false,
+                        false,
+                        indexes,
+                        snapshots,
+                        null);
+
+        detection.checkRetainedGlobalIndexes(
+                current,
+                Collections.emptyList(),
+                Collections.singletonList(append),
+                Snapshot.CommitKind.APPEND);
+        // A retry must reread current identity even when the immutable source manifest is cached.
+        when(indexes.readManifest("current")).thenReturn(Collections.singletonList(replacement));
+        assertThatThrownBy(
+                        () ->
+                                detection.checkRetainedGlobalIndexes(
+                                        current,
+                                        Collections.emptyList(),
+                                        Collections.singletonList(append),
+                                        Snapshot.CommitKind.APPEND))
+                .hasMessageContaining("routing model changed");
+        verify(indexes, times(1)).readManifest("source");
+        verify(indexes, times(2)).readManifest("current");
+
+        // Introducing a new model and all its batches together does not reuse the source model.
+        when(indexes.readManifest("current")).thenReturn(Collections.singletonList(original));
+        detection.checkRetainedGlobalIndexes(
+                current,
+                Collections.emptyList(),
+                Arrays.asList(replacement, append),
+                Snapshot.CommitKind.APPEND);
+        when(indexes.readManifest("source")).thenReturn(Collections.emptyList());
+        DataEvolutionConflictDetection withoutBaseline =
+                new DataEvolutionConflictDetection(
+                        "table",
+                        "writer",
+                        RowType.of(),
+                        null,
+                        BucketMode.BUCKET_UNAWARE,
+                        false,
+                        false,
+                        indexes,
+                        snapshots,
+                        null);
+        assertThatThrownBy(
+                        () ->
+                                withoutBaseline.checkRetainedGlobalIndexes(
+                                        current,
+                                        Collections.emptyList(),
+                                        Collections.singletonList(append),
+                                        Snapshot.CommitKind.APPEND))
+                .hasMessageContaining("routing model changed");
     }
 
     private IndexManifestEntry centroidRouter(

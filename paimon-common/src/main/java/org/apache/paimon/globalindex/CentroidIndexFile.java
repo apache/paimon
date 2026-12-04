@@ -19,21 +19,26 @@
 package org.apache.paimon.globalindex;
 
 import org.apache.paimon.fs.Path;
-import org.apache.paimon.utils.Range;
 
 import javax.annotation.Nullable;
 
 import java.util.Objects;
 
-/** A router, vector shard or scalar bitmap file in a centroid index. */
+import static org.apache.paimon.utils.Preconditions.checkArgument;
+
+/**
+ * A router, vector shard or scalar bitmap file in a centroid index.
+ *
+ * <p>For a vector shard, {@code readerRowId = nativeRowId + rowIdOffset}. Callers must supply files
+ * belonging to the same router, with disjoint translated row IDs and sums that fit in a nonnegative
+ * long. Reader row IDs may still be offset by an enclosing table reader.
+ */
 public final class CentroidIndexFile extends GlobalIndexIOMeta {
 
     private final boolean routingModel;
     private final boolean scalarIndex;
     private final int countOrId;
-    private final boolean coverage;
-    @Nullable private final String routerFileName;
-    @Nullable private final Range rowRange;
+    private final long rowIdOffset;
 
     public CentroidIndexFile(
             Path path,
@@ -43,7 +48,7 @@ public final class CentroidIndexFile extends GlobalIndexIOMeta {
             boolean routingModel,
             boolean scalarIndex,
             int countOrId) {
-        this(path, size, rows, payload, routingModel, scalarIndex, countOrId, false, null, null);
+        this(path, size, rows, payload, routingModel, scalarIndex, countOrId, 0);
     }
 
     public CentroidIndexFile(
@@ -54,32 +59,17 @@ public final class CentroidIndexFile extends GlobalIndexIOMeta {
             boolean routingModel,
             boolean scalarIndex,
             int countOrId,
-            boolean coverage,
-            @Nullable String routerFileName,
-            @Nullable Range rowRange) {
+            long rowIdOffset) {
         super(path, size, rows, payload);
+        checkArgument(rowIdOffset >= 0, "Row ID offset must be nonnegative.");
         this.routingModel = routingModel;
         this.scalarIndex = scalarIndex;
         this.countOrId = countOrId;
-        this.coverage = coverage;
-        this.routerFileName = routerFileName;
-        this.rowRange = rowRange;
+        this.rowIdOffset = rowIdOffset;
     }
 
-    public boolean coverage() {
-        return coverage;
-    }
-
-    /** Immutable router file shared by this index generation; null for legacy files. */
-    @Nullable
-    public String routerFileName() {
-        return routerFileName;
-    }
-
-    /** Absolute range whose start is the origin of this file's local row IDs. */
-    @Nullable
-    public Range rowRange() {
-        return rowRange;
+    public long rowIdOffset() {
+        return rowIdOffset;
     }
 
     public boolean routingModel() {
@@ -100,7 +90,7 @@ public final class CentroidIndexFile extends GlobalIndexIOMeta {
 
     /** Centroid to which this shard belongs. */
     public int centroid() {
-        if (routingModel || scalarIndex || coverage) {
+        if (routingModel || scalarIndex) {
             throw new IllegalStateException("Expected a centroid shard.");
         }
         return countOrId;
@@ -123,20 +113,11 @@ public final class CentroidIndexFile extends GlobalIndexIOMeta {
         return routingModel == file.routingModel
                 && scalarIndex == file.scalarIndex
                 && countOrId == file.countOrId
-                && coverage == file.coverage
-                && Objects.equals(routerFileName, file.routerFileName)
-                && Objects.equals(rowRange, file.rowRange);
+                && rowIdOffset == file.rowIdOffset;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(
-                super.hashCode(),
-                routingModel,
-                scalarIndex,
-                countOrId,
-                coverage,
-                routerFileName,
-                rowRange);
+        return Objects.hash(super.hashCode(), routingModel, scalarIndex, countOrId, rowIdOffset);
     }
 }

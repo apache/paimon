@@ -79,6 +79,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
     private final SnapshotManager snapshotManager;
     private final IndexFileHandler indexFileHandler;
     private final boolean nestedFieldEnabled;
+    private final Map<Long, List<IndexManifestEntry>> centroidBaselines = new HashMap<>();
 
     private @Nullable Long rowIdCheckFromSnapshot;
     private @Nullable RowIdConflictCheckStrategy rowIdConflictCheckStrategy;
@@ -187,6 +188,9 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             IndexFileMeta file = entry.indexFile();
             GlobalIndexMeta meta = file.globalIndexMeta();
             if (meta == null || file.dvRanges() != null) {
+                return false;
+            }
+            if (CentroidIndexMeta.rowIdOffset(meta.indexMeta()) != 0) {
                 return false;
             }
             Map<IndexCompactionKey, List<Range>> ranges;
@@ -298,6 +302,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             List<ManifestEntry> deltaFiles,
             List<IndexManifestEntry> indexFiles,
             CommitKind commitKind) {
+        checkCentroidRouters(snapshot, indexFiles);
         if (commitKind == CommitKind.COMPACT || snapshot.indexManifest() == null) {
             return;
         }
@@ -324,7 +329,8 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             if (partitionUpdates == null
                     || meta == null
                     || !CentroidIndexMeta.hasBitmapFields(meta)
-                    || !CentroidIndexMeta.isSourceRange(file)
+                    || !(CentroidIndexMeta.isRoutingModel(meta.indexMeta())
+                            || CentroidIndexMeta.isShard(meta.indexMeta()))
                     || deletedIndexes.contains(file.fileName())) {
                 continue;
             }
@@ -697,10 +703,6 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
         for (IndexManifestEntry indexEntry : indexesToCheck) {
             GlobalIndexMeta globalIndex = indexEntry.indexFile().globalIndexMeta();
             checkState(globalIndex != null, "Global index meta must not be null.");
-            if (CentroidIndexMeta.isShared(globalIndex.indexMeta())
-                    && CentroidIndexMeta.isRoutingModel(globalIndex.indexMeta())) {
-                continue;
-            }
             RowRangeIndex rowRangeIndex =
                     rowRangeIndexes.get(Pair.of(indexEntry.partition(), indexEntry.bucket()));
             Range indexRange = globalIndex.rowRange();
@@ -727,7 +729,9 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             IndexFileMeta file = index.indexFile();
             if (index.kind() == FileKind.ADD
                     && file.globalIndexMeta() != null
-                    && CentroidIndexMeta.isSourceRange(file)) {
+                    && (CentroidIndexMeta.isRoutingModel(file.globalIndexMeta().indexMeta())
+                            || CentroidIndexMeta.rowIdOffset(file.globalIndexMeta().indexMeta())
+                                    != 0)) {
                 long baseline =
                         DataEvolutionIndexSourceMeta.fromIndexFile(index.indexFile())
                                 .scanSnapshotId();
@@ -798,6 +802,79 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             }
         }
         return Optional.empty();
+    }
+
+    private void checkCentroidRouters(Snapshot current, List<IndexManifestEntry> changes) {
+        List<IndexManifestEntry> added =
+                changes.stream()
+                        .filter(entry -> entry.kind() == FileKind.ADD)
+                        .collect(Collectors.toList());
+        List<IndexManifestEntry> retained = null;
+        for (IndexManifestEntry entry : added) {
+            GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
+            if (meta == null || CentroidIndexMeta.rowIdOffset(meta.indexMeta()) == 0) {
+                continue;
+            }
+            if (retained == null) {
+                retained =
+                        current.indexManifest() == null
+                                ? Collections.emptyList()
+                                : indexFileHandler.readManifest(current.indexManifest());
+            }
+            IndexFileMeta currentRouter = routerFor(entry, retained);
+            IndexFileMeta newRouter = routerFor(entry, added);
+            if (newRouter != null && !sameRouter(newRouter, currentRouter)) {
+                // A complete new group can introduce its model and all dependent batches
+                // atomically.
+                continue;
+            }
+            long baseline =
+                    DataEvolutionIndexSourceMeta.fromIndexFile(entry.indexFile()).scanSnapshotId();
+            checkState(baseline <= current.id(), "Invalid centroid routing model source snapshot.");
+            List<IndexManifestEntry> source =
+                    centroidBaselines.computeIfAbsent(
+                            baseline,
+                            id -> {
+                                checkState(
+                                        snapshotManager.snapshotExists(id),
+                                        "Cannot verify centroid routing model source snapshot %s.",
+                                        id);
+                                Snapshot snapshot = snapshotManager.snapshot(id);
+                                return snapshot.indexManifest() == null
+                                        ? Collections.emptyList()
+                                        : indexFileHandler.readManifest(snapshot.indexManifest());
+                            });
+            checkState(
+                    sameRouter(routerFor(entry, source), currentRouter),
+                    "Centroid routing model changed since the source snapshot; rebuild the appended batch.");
+        }
+    }
+
+    @Nullable
+    private static IndexFileMeta routerFor(
+            IndexManifestEntry shard, List<IndexManifestEntry> files) {
+        GlobalIndexMeta meta = shard.indexFile().globalIndexMeta();
+        long origin = meta.rowRangeStart() - CentroidIndexMeta.rowIdOffset(meta.indexMeta());
+        for (IndexManifestEntry entry : files) {
+            IndexFileMeta file = entry.indexFile();
+            GlobalIndexMeta candidate = file.globalIndexMeta();
+            if (CentroidIndexMeta.isRoutingModel(file)
+                    && entry.partition().equals(shard.partition())
+                    && entry.bucket() == shard.bucket()
+                    && file.indexType().equals(shard.indexFile().indexType())
+                    && candidate.indexFieldId() == meta.indexFieldId()
+                    && candidate.rowRangeStart() == origin) {
+                return file;
+            }
+        }
+        return null;
+    }
+
+    private static boolean sameRouter(@Nullable IndexFileMeta left, @Nullable IndexFileMeta right) {
+        return left != null
+                && right != null
+                && left.fileName().equals(right.fileName())
+                && Objects.equals(left.externalPath(), right.externalPath());
     }
 
     private List<IndexManifestEntry> globalIndexFileAdditions(

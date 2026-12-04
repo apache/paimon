@@ -98,7 +98,7 @@ class CentroidVectorGlobalIndexTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"ivf-flat", "ivf-pq"})
-    void searchesAllBatchesOfOneCentroidUsingEachFilesRowRange(String type) throws Exception {
+    void searchesAllFilesOfOneCentroidUsingRowIdOffsets(String type) throws Exception {
         FileIO io = LocalFileIO.create();
         Path directory = new Path(temp.toString());
         GlobalIndexFileWriter output = fileWriter(io, directory);
@@ -123,9 +123,7 @@ class CentroidVectorGlobalIndexTest {
             ResultEntry router =
                     indexer.writeRoutingModel(
                             output, output.newFilePath("router"), model.serialize());
-            String reference = new Path(router.filePath()).getName();
-            entries.add(
-                    toIOMeta(io, directory, CentroidIndexMeta.sharedRouter(router, model.nlist())));
+            entries.add(toIOMeta(io, directory, CentroidIndexMeta.router(router, model.nlist())));
             for (int batch = 0; batch < 2; batch++) {
                 GlobalIndexSingleColumnWriter writer = indexer.createCentroidWriter(output);
                 try {
@@ -136,8 +134,7 @@ class CentroidVectorGlobalIndexTest {
                                     toIOMeta(
                                             io,
                                             directory,
-                                            CentroidIndexMeta.shard(
-                                                    writer.finish().get(0), 0, reference));
+                                            CentroidIndexMeta.shard(writer.finish().get(0), 0));
                     entries.add(
                             new CentroidIndexFile(
                                     file.filePath(),
@@ -147,9 +144,7 @@ class CentroidVectorGlobalIndexTest {
                                     false,
                                     false,
                                     0,
-                                    false,
-                                    reference,
-                                    new Range(BASE + batch * 100, BASE + batch * 100 + 2)));
+                                    batch * BASE));
                 } finally {
                     ((Closeable) writer).close();
                 }
@@ -166,26 +161,83 @@ class CentroidVectorGlobalIndexTest {
                             return io.newInputStream(file.filePath());
                         },
                         entries,
-                        103,
+                        BASE + 3,
                         null,
                         executor)) {
             BatchVectorSearch query =
                     new BatchVectorSearch(new float[][] {{0, 0}, {10, 0}}, 4, "v");
             List<Optional<ScoredGlobalIndexResult>> results =
                     reader.visitBatchVectorSearch(query).get(30, TimeUnit.SECONDS);
-            for (Optional<ScoredGlobalIndexResult> result : results) {
-                assertThat(result.get().results().toArray(4))
-                        .containsExactly(BASE, BASE + 2, BASE + 100, BASE + 102);
+            long[] rowIds = {0, 2, BASE, BASE + 2};
+            float[] positions = {0, 1, 10, 11};
+            for (int i = 0; i < results.size(); i++) {
+                ScoredGlobalIndexResult result = results.get(i).get();
+                assertThat(result.results().toArray(4)).containsExactly(rowIds);
+                for (int j = 0; j < rowIds.length; j++) {
+                    float distance = positions[j] - query.vectors()[i][0];
+                    assertThat(result.scoreGetter().score(rowIds[j]))
+                            .isEqualTo(1f / (1f + distance * distance));
+                }
             }
+            assertSameScores(
+                    results.get(0).get(),
+                    reader.visitVectorSearch(new VectorSearch(new float[] {0, 0}, 4, "v"))
+                            .get(30, TimeUnit.SECONDS)
+                            .get(),
+                    4);
+
+            // Native ID 0 in the second file ties with ID 2 in the first file. Restore IDs
+            // before top-K so the smaller reader ID wins.
+            assertThat(
+                            reader.visitVectorSearch(
+                                            new VectorSearch(new float[] {5.5f, 0}, 1, "v"))
+                                    .get(30, TimeUnit.SECONDS)
+                                    .get()
+                                    .results())
+                    .containsExactly(2L);
+
             RoaringNavigableMap64 included = new RoaringNavigableMap64();
-            included.add(BASE + 102);
+            included.add(2);
+            included.add(BASE + 2);
             ScoredGlobalIndexResult filtered =
                     reader.visitVectorSearch(
-                                    new VectorSearch(new float[] {0, 0}, 1, "v")
+                                    new VectorSearch(new float[] {10, 0}, 1, "v")
                                             .withIncludeRowIds(included))
                             .get(30, TimeUnit.SECONDS)
                             .get();
-            assertThat(filtered.results().toArray(1)).containsExactly(BASE + 102);
+            assertThat(filtered.results()).containsExactly(BASE + 2);
+            assertThat(filtered.scoreGetter().score(BASE + 2)).isEqualTo(0.5f);
+
+            RoaringNavigableMap64 cached = new RoaringNavigableMap64();
+            cached.add(0);
+            cached.add(BASE + 2);
+            ((CentroidShardFilterReader) reader).withShardFilter(centroid -> cached);
+            for (int repeat = 0; repeat < 2; repeat++) {
+                List<Optional<ScoredGlobalIndexResult>> matches =
+                        reader.visitBatchVectorSearch(query.withIncludeRowIds(included))
+                                .get(30, TimeUnit.SECONDS);
+                for (int i = 0; i < matches.size(); i++) {
+                    assertThat(matches.get(i).get().results()).containsExactly(BASE + 2);
+                    assertThat(matches.get(i).get().scoreGetter().score(BASE + 2))
+                            .isEqualTo(results.get(i).get().scoreGetter().score(BASE + 2));
+                }
+                assertThat(cached).containsExactly(0L, BASE + 2);
+                assertThat(included).containsExactly(2L, BASE + 2);
+            }
+
+            long outerOffset = 100;
+            OffsetGlobalIndexReader outer =
+                    new OffsetGlobalIndexReader(reader, outerOffset, outerOffset + BASE + 2);
+            RoaringNavigableMap64 tableRows = new RoaringNavigableMap64();
+            tableRows.add(outerOffset + BASE + 2);
+            ScoredGlobalIndexResult tableResult =
+                    outer.visitVectorSearch(
+                                    new VectorSearch(new float[] {10, 0}, 1, "v")
+                                            .withIncludeRowIds(tableRows))
+                            .get(30, TimeUnit.SECONDS)
+                            .get();
+            assertThat(tableResult.results()).containsExactly(outerOffset + BASE + 2);
+            assertThat(tableResult.scoreGetter().score(outerOffset + BASE + 2)).isEqualTo(0.5f);
             assertThat(routerOpens).hasValue(1);
         } finally {
             executor.shutdownNow();
@@ -861,6 +913,18 @@ class CentroidVectorGlobalIndexTest {
                                         "diskann"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Centroid routing model has no vector shards.");
+        CentroidIndexFile validShard =
+                new CentroidIndexFile(new Path("shard"), 100, 1, null, false, false, 0);
+        assertThatThrownBy(
+                        () ->
+                                new NativeCentroidRoutedIndexReader(
+                                        input,
+                                        Arrays.asList(router, validShard, validShard),
+                                        new ArrayType(new FloatType()),
+                                        null,
+                                        "diskann"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Duplicate centroid file.");
     }
 
     @ParameterizedTest

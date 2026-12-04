@@ -184,9 +184,9 @@ class GlobalIndexVisibilityChecker {
                         entry -> {
                             GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
                             return meta != null
-                                    && CentroidIndexMeta.suppliesCoverage(entry.indexFile())
                                     && (!CentroidIndexMeta.hasBitmapFields(meta)
-                                            || CentroidIndexMeta.isSourceRange(entry.indexFile()));
+                                            || CentroidIndexMeta.isRoutingModel(meta.indexMeta())
+                                            || CentroidIndexMeta.isShard(meta.indexMeta()));
                         });
     }
 

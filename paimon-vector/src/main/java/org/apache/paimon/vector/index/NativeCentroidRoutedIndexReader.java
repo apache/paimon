@@ -18,6 +18,7 @@
 
 package org.apache.paimon.vector.index;
 
+import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.globalindex.AbstractVectorGlobalIndexReader;
 import org.apache.paimon.globalindex.CentroidIndexFile;
@@ -57,7 +58,10 @@ import java.util.function.BiConsumer;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
-/** Routes queries once per model, restoring each shard's row IDs before merging candidates. */
+/**
+ * Routes queries once per model, restoring each shard's row IDs before merging candidates. Query
+ * filters and centroid callbacks use reader row IDs, before any enclosing table reader's offset.
+ */
 final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexReader
         implements CentroidShardFilterReader {
     private static final int JOINT_OUTER_PROBES = 4;
@@ -95,7 +99,7 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
             checkArgument(
                     file instanceof CentroidIndexFile, "Mixed centroid and range index files.");
             CentroidIndexFile meta = (CentroidIndexFile) file;
-            if (meta.scalarIndex() || meta.coverage()) {
+            if (meta.scalarIndex()) {
                 continue;
             }
             if (meta.routingModel()) {
@@ -103,13 +107,7 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
                 modelMeta = meta;
             } else {
                 checkArgument(file.rowCount() > 0, "Centroid shards must contain vectors.");
-                List<GlobalIndexIOMeta> centroidFiles =
-                        shards.computeIfAbsent(meta.centroid(), ignored -> new ArrayList<>());
-                checkArgument(
-                        meta.routerFileName() != null || centroidFiles.isEmpty(),
-                        "Duplicate centroid shard %s.",
-                        meta.centroid());
-                centroidFiles.add(file);
+                shards.computeIfAbsent(meta.centroid(), ignored -> new ArrayList<>()).add(file);
                 count = Math.addExact(count, file.rowCount());
             }
         }
@@ -120,19 +118,13 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
         int nlist = routing.nlist();
         checkArgument(nlist == 0 || count > 0, "Centroid routing model has no vector shards.");
         boolean storesLocalNlist = storesLocalNlist(indexType, metric);
-        Set<org.apache.paimon.fs.Path> paths = new HashSet<>();
+        Set<Path> paths = new HashSet<>();
         for (GlobalIndexIOMeta entry : entries) {
             CentroidIndexFile shard = (CentroidIndexFile) entry;
-            if (shard.routingModel() || shard.scalarIndex() || shard.coverage()) {
+            if (shard.routingModel() || shard.scalarIndex()) {
                 continue;
             }
             checkArgument(paths.add(shard.filePath()), "Duplicate centroid file.");
-            checkArgument(
-                    java.util.Objects.equals(shard.routerFileName(), routing.routerFileName()),
-                    "Mismatched centroid routing model.");
-            checkArgument(
-                    shard.routerFileName() == null || shard.rowRange() != null,
-                    "Missing shared centroid row range.");
             int centroid = shard.centroid();
             checkArgument(
                     centroid >= 0 && centroid < nlist, "Invalid shard centroid %s.", centroid);
@@ -443,26 +435,16 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
             SearchScope scope) {
         try {
             CentroidIndexFile shard = (CentroidIndexFile) file;
-            Range range = shard.rowRange();
             RoaringNavigableMap64 rows = batch.includeRowIds();
-            RoaringNavigableMap64 localInclude =
-                    range == null || rows == null ? null : rows.relativeRange(range);
-            if (localInclude != null && localInclude.isEmpty()) {
-                return;
-            }
             if (shardFilter != null) {
-                rows =
-                        shardFilter instanceof FileFilter
-                                ? ((FileFilter) shardFilter).apply(shard.centroid(), range)
-                                : shardFilter.apply(shard.centroid());
-                if (batch.includeRowIds() != null) {
-                    rows = RoaringNavigableMap64.and(rows, batch.includeRowIds());
-                }
+                RoaringNavigableMap64 matching = shardFilter.apply(shard.centroid());
+                rows = rows == null ? matching : RoaringNavigableMap64.and(matching, rows);
             }
-            if (range != null && rows != null) {
-                rows = shardFilter == null ? localInclude : rows.relativeRange(range);
+            long offset = shard.rowIdOffset();
+            if (offset != 0 && rows != null) {
+                rows = rows.relativeRange(new Range(offset, Long.MAX_VALUE));
             }
-            if (range != null || shardFilter != null) {
+            if (offset != 0 || shardFilter != null) {
                 scope = SearchScope.of(rows, batch.limit());
             }
             if (scope.effectiveK == 0) {
@@ -477,13 +459,7 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
                             scope,
                             policy.getValue(),
                             policy.getKey(),
-                            (index, result) ->
-                                    plans.get(index)
-                                            .matches
-                                            .add(
-                                                    range == null
-                                                            ? result
-                                                            : result.offset(range.from)));
+                            (index, result) -> plans.get(index).matches.add(result.offset(offset)));
                 }
             }
         } catch (IOException e) {
