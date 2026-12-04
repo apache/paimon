@@ -49,7 +49,7 @@ case class PaimonV2DataWriter(
   private val metricRegistry = SparkMetricRegistry()
 
   val fullCompactionDeltaCommits: Option[Int] =
-    Option.apply(coreOptions.fullCompactionDeltaCommits())
+    InnerTableDataWrite.fullCompactionDeltaCommits(coreOptions)
 
   private def createTableWrite(writeType: Option[RowType]): TableWriteImpl[InternalRow] = {
     val w = writeBuilder
