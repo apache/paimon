@@ -107,36 +107,45 @@ class SnapshotManager:
         Returns:
             The latest snapshot, or None if the table genuinely has none
         """
-        if not self.file_io.exists(self.snapshot_dir):
-            return None
-
         hint_id = None
         hint_indicates_data = False
         hint_read_error = None
-        if self.file_io.exists(self.latest_file):
-            try:
-                content = self.file_io.read_file_utf8(self.latest_file)
-                if content and content.strip():
-                    hint_indicates_data = True
-                    hint_id = int(content.strip())
-            except IOError as e:
-                # A present-but-unreadable hint most likely guards existing
-                # snapshots; remember the failure so we fail closed below.
+        try:
+            # Reading the hint already checks its existence; avoid probing the
+            # directory and hint separately on every latest-snapshot lookup.
+            content = self.file_io.read_file_utf8(self.latest_file)
+            if content and content.strip():
                 hint_indicates_data = True
-                hint_read_error = e
-            except ValueError:
-                # Non-empty but corrupt hint; reconcile with a listing.
-                hint_indicates_data = True
+                hint_id = int(content.strip())
+        except FileNotFoundError:
+            # Retain the empty-table path for backends without directory
+            # listing support, including legacy OSS on PyArrow < 16.
+            if not self.file_io.exists(self.snapshot_dir):
+                return None
+        except IOError as e:
+            # An unreadable hint may guard existing snapshots. Do not let an
+            # empty listing turn a read failure into an apparently empty table.
+            hint_indicates_data = True
+            hint_read_error = e
+        except ValueError:
+            # Non-empty but corrupt hint; reconcile with a listing.
+            hint_indicates_data = True
 
         # Trust the hint only when it points to an existing snapshot and no
         # newer snapshot exists -- a lagging _commit_latest_hint leaves the
         # hint stale. Otherwise reconcile with a directory listing (mirrors
-        # Java SnapshotManager.findLatest).
+        # Java SnapshotManager.findLatest). A cached snapshot body does not
+        # prove that the snapshot still exists after expiration.
         latest_snapshot_id = hint_id
         if (latest_snapshot_id is None
                 or not self.file_io.exists(self.get_snapshot_path(latest_snapshot_id))
                 or self.file_io.exists(self.get_snapshot_path(latest_snapshot_id + 1))):
-            latest_snapshot_id = self._max_snapshot_id_from_listing()
+            try:
+                latest_snapshot_id = self._max_snapshot_id_from_listing()
+            except FileNotFoundError:
+                # A missing directory is empty only if the hint supplied no
+                # evidence of snapshots; the check below still fails closed.
+                latest_snapshot_id = None
 
         if latest_snapshot_id is None:
             if hint_indicates_data:
