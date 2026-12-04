@@ -172,7 +172,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                 new SortedGlobalIndexWriter(table, indexType, options).withIndexFields(indexNames);
         Options indexOptions = indexWriter.indexOptions();
         // Calculate maximum parallelism bound
-        long recordsPerRange = indexWriter.targetRecordsPerFile();
+        long rowsPerFile = indexWriter.targetRecordsPerFile();
         int maxParallelism =
                 indexOptions.get(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM);
 
@@ -205,8 +205,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
             }
 
             if (!buildTasks.isEmpty()) {
-                int partitionNum =
-                        calculateParallelism(buildTasks, recordsPerRange, maxParallelism);
+                int partitionNum = calculateParallelism(buildTasks, rowsPerFile, maxParallelism);
                 boolean compressNulls =
                         extraFields.isEmpty()
                                 && indexOptions.get(
@@ -267,7 +266,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
 
                 Map<Range, List<Split>> shardedSplits =
                         shardSplitsByRowRange(
-                                Collections.singletonMap(range, rangeSplits), recordsPerRange);
+                                Collections.singletonMap(range, rangeSplits), rowsPerFile);
                 if (shardedSplits.isEmpty()) {
                     continue;
                 }
@@ -276,7 +275,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                 Map<Long, Range> taskRanges = new HashMap<>();
                 for (Map.Entry<Range, List<Split>> shard : shardedSplits.entrySet()) {
                     splitsToRead.addAll(shard.getValue());
-                    taskRanges.put(shard.getKey().from / recordsPerRange, shard.getKey());
+                    taskRanges.put(shard.getKey().from / rowsPerFile, shard.getKey());
                 }
 
                 Dataset<Row> source =
@@ -296,7 +295,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                                                         "`"
                                                                 + SpecialFields.ROW_ID.name()
                                                                 + "` DIV "
-                                                                + recordsPerRange)
+                                                                + rowsPerFile)
                                                 .cast("long"));
                 Dataset<Row> normalized =
                         selected.select(
@@ -536,7 +535,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
     }
 
     static int calculateParallelism(
-            List<SortedBuildTask> buildTasks, long recordsPerRange, int maxParallelism) {
+            List<SortedBuildTask> buildTasks, long rowsPerFile, int maxParallelism) {
         long totalRecords = 0;
         for (SortedBuildTask task : buildTasks) {
             long count = task.rowRange.count();
@@ -547,7 +546,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
             }
         }
 
-        long parallelism = Math.max(totalRecords / recordsPerRange, 1);
+        long parallelism = Math.max(totalRecords / rowsPerFile, 1);
         return (int) Math.min(parallelism, maxParallelism);
     }
 

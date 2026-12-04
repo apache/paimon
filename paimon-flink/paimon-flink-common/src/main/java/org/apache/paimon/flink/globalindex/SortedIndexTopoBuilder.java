@@ -202,7 +202,7 @@ public class SortedIndexTopoBuilder {
             DataType indexFieldType = sortReadType.getTypeAt(indexFieldPos);
 
             // 3. Calculate maximum parallelism bound
-            long recordsPerRange = indexWriter.targetRecordsPerFile();
+            long rowsPerFile = indexWriter.targetRecordsPerFile();
             int maxParallelism =
                     indexOptions.get(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM);
 
@@ -222,7 +222,7 @@ public class SortedIndexTopoBuilder {
                 Map<Range, List<Split>> ranges =
                         keyExtractor.oneKeyPerRow() && sourceReadType.getFieldCount() == 1
                                 ? partitionEntry.getValue()
-                                : shardSplitsByRowRange(partitionEntry.getValue(), recordsPerRange);
+                                : shardSplitsByRowRange(partitionEntry.getValue(), rowsPerFile);
                 for (Map.Entry<Range, List<Split>> entry : ranges.entrySet()) {
                     Range range = entry.getKey();
                     List<Split> rangeSplits = entry.getValue();
@@ -259,7 +259,7 @@ public class SortedIndexTopoBuilder {
                             keyExtractor,
                             coreOptions,
                             sortReadType,
-                            recordsPerRange,
+                            rowsPerFile,
                             maxParallelism);
 
             List<IndexManifestEntry> deletedIndexEntries = scanResult.deletedIndexEntries();
@@ -358,9 +358,9 @@ public class SortedIndexTopoBuilder {
             GlobalIndexKeyExtractor keyExtractor,
             CoreOptions coreOptions,
             RowType readType,
-            long recordsPerRange,
+            long rowsPerFile,
             int maxParallelism) {
-        int parallelism = calculateParallelism(buildTasks, recordsPerRange, maxParallelism);
+        int parallelism = calculateParallelism(buildTasks, rowsPerFile, maxParallelism);
 
         DataStream<SortedSplitTask> sourceStream =
                 StreamExecutionEnvironmentUtils.fromData(
@@ -483,7 +483,7 @@ public class SortedIndexTopoBuilder {
     }
 
     static int calculateParallelism(
-            List<SortedBuildTask> buildTasks, long recordsPerRange, int maxParallelism) {
+            List<SortedBuildTask> buildTasks, long rowsPerFile, int maxParallelism) {
         long totalRecords = 0;
         for (SortedBuildTask task : buildTasks) {
             long count = task.rowRange.count();
@@ -494,7 +494,7 @@ public class SortedIndexTopoBuilder {
             }
         }
 
-        long parallelism = Math.max(totalRecords / recordsPerRange, 1);
+        long parallelism = Math.max(totalRecords / rowsPerFile, 1);
         return (int) Math.min(parallelism, maxParallelism);
     }
 
