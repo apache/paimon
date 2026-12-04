@@ -23,7 +23,7 @@ import org.apache.paimon.spark.catalyst.optimizer.OptimizeMetadataOnlyDeleteFrom
 import org.apache.paimon.table.{FileStoreTable, Table}
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSet, BinaryExpression, EqualTo, Expression, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, BinaryExpression, EqualTo, Expression, ExprId, OuterReference, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, MergeIntoTable, UpdateTable}
 
 trait RowLevelHelper extends SQLConfHelper {
@@ -107,5 +107,37 @@ trait RowLevelHelper extends SQLConfHelper {
     shouldFallbackToV1(table) ||
     !m.rewritable ||
     !m.aligned
+  }
+
+  /**
+   * Rewrites references from the attributes of `from` to the positionally matching attributes of
+   * `to`. Both sequences come from the same table so they line up 1:1; attributes that already
+   * share an exprId (every non-CHAR/VARCHAR column) are left unchanged. The common case — no
+   * CHAR/VARCHAR columns — produces the identity function cheaply.
+   */
+  protected def relationAttributeRewriter(
+      from: Seq[Attribute],
+      to: Seq[Attribute]): Expression => Expression = {
+    require(
+      from.size == to.size,
+      s"Table output ${from.mkString(", ")} does not line up with relation output " +
+        s"${to.mkString(", ")}.")
+    val mapping: Map[ExprId, Attribute] = from
+      .zip(to)
+      .collect { case (f, t) if f.exprId != t.exprId => f.exprId -> t }
+      .toMap
+    if (mapping.isEmpty) {
+      identity
+    } else {
+      expression =>
+        expression.transform {
+          case attr: AttributeReference if mapping.contains(attr.exprId) => mapping(attr.exprId)
+          case subquery: SubqueryExpression =>
+            subquery.withNewPlan(subquery.plan.transformAllExpressions {
+              case OuterReference(attr) if mapping.contains(attr.exprId) =>
+                OuterReference(mapping(attr.exprId))
+            })
+        }
+    }
   }
 }

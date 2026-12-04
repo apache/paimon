@@ -1003,6 +1003,71 @@ abstract class MergeIntoTableTestBase extends PaimonSparkTestBase with PaimonTab
     }
   }
 
+  test("Paimon MergeInto: merge-schema adds a column to a target with a VARCHAR(4) column") {
+    val expected = Seq("u1", "v2", "u3")
+    val targetType = "VARCHAR(4)"
+    withTable("source", "target") {
+      withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+        createTable("source", "a INT, b STRING, c INT", Seq("a"))
+        spark.sql("INSERT INTO source VALUES (1, 'u1', 10), (3, 'u3', 30), (4, 'toolong', 40)")
+
+        def mergeInto(condition: String): Unit = {
+          sql("DROP TABLE IF EXISTS target")
+          createTable("target", s"a INT, b $targetType", Seq("a"))
+          sql("INSERT INTO target VALUES (1, 'v1'), (2, 'v2')")
+          sql(s"""
+                 |MERGE INTO target
+                 |USING (SELECT * FROM source WHERE $condition) s
+                 |ON target.a = s.a
+                 |WHEN MATCHED THEN
+                 |UPDATE SET *
+                 |WHEN NOT MATCHED THEN
+                 |INSERT *
+                 |""".stripMargin)
+        }
+
+        mergeInto("a < 4")
+        checkAnswer(
+          sql("SELECT * FROM target ORDER BY a"),
+          Seq(Row(1, expected(0), 10), Row(2, expected(1), null), Row(3, expected(2), 30)))
+
+        // `b` keeps its type, so the length limit still applies.
+        assertThatThrownBy(() => mergeInto("a = 4"))
+          .hasMessageContaining("Exceeds char/varchar type length limitation")
+      }
+    }
+  }
+
+  test("Paimon MergeInto: merge-schema widens a VARCHAR column and adds a column") {
+    withTable("source", "target") {
+      createTable("target", "a INT, b VARCHAR(4)", Seq("a"))
+      spark.sql("INSERT INTO target VALUES (1, 'v1'), (2, 'v2')")
+
+      createTable("source", "a INT, b STRING, c INT", Seq("a"))
+      spark.sql("INSERT INTO source VALUES (1, 'toolong', 10), (3, 'u3', 30)")
+
+      withSparkSQLConf(
+        "spark.paimon.write.merge-schema" -> "true",
+        "spark.paimon.write.merge-schema.type-widening" -> "true") {
+        spark.sql("""
+                    |MERGE INTO target
+                    |USING source
+                    |ON target.a = source.a
+                    |WHEN MATCHED THEN
+                    |UPDATE SET *
+                    |WHEN NOT MATCHED THEN
+                    |INSERT *
+                    |""".stripMargin)
+
+        // `b` is widened to STRING, so the old length limit no longer applies.
+        checkAnswer(
+          spark.sql("SELECT * FROM target ORDER BY a"),
+          Seq(Row(1, "toolong", 10), Row(2, "v2", null), Row(3, "u3", 30)))
+        assert(loadTable("target").rowType().getField("b").`type`().asSQLString() == "STRING")
+      }
+    }
+  }
+
   test("Paimon MergeInto: merge-schema disabled silently drops source-extra columns") {
     withTable("source", "target") {
       withSparkSQLConf("spark.paimon.write.merge-schema" -> "false") {

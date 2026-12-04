@@ -22,7 +22,6 @@ import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.commands.{UpdatePaimonDataEvolutionTableCommand, UpdatePaimonTableCommand}
 import org.apache.paimon.table.FileStoreTable
 
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, ExprId, OuterReference, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.plans.logical.{AnalysisHelper, LogicalPlan, UpdateTable}
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -120,38 +119,6 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
               throw new RuntimeException("Update Operation is only supported for FileStoreTable.")
           }
       }
-    }
-  }
-
-  /**
-   * Rewrites references to the attributes of `from` into the positionally matching attributes of
-   * `to`. Both come from the same table, so they line up 1:1; attributes that already share an
-   * exprId (every non-CHAR column) are left alone.
-   */
-  private def relationAttributeRewriter(
-      from: Seq[Attribute],
-      to: Seq[Attribute]): Expression => Expression = {
-    require(
-      from.size == to.size,
-      s"UPDATE table output ${from.mkString(", ")} does not line up with relation output " +
-        s"${to.mkString(", ")}.")
-    val mapping: Map[ExprId, Attribute] = from
-      .zip(to)
-      .collect { case (f, t) if f.exprId != t.exprId => f.exprId -> t }
-      .toMap
-    if (mapping.isEmpty) {
-      identity
-    } else {
-      expression =>
-        expression.transform {
-          case attr: AttributeReference if mapping.contains(attr.exprId) => mapping(attr.exprId)
-          case subquery: SubqueryExpression =>
-            // A correlated subquery refers to the outer row through OuterReference.
-            subquery.withNewPlan(subquery.plan.transformAllExpressions {
-              case OuterReference(attr) if mapping.contains(attr.exprId) =>
-                OuterReference(mapping(attr.exprId))
-            })
-        }
     }
   }
 }
