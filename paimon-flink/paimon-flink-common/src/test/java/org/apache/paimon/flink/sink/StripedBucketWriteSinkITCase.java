@@ -19,6 +19,7 @@
 package org.apache.paimon.flink.sink;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.flink.source.FlinkSourceBuilder;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
@@ -27,6 +28,7 @@ import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.sink.PartitionBucketMapping;
 
 import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.configuration.BatchExecutionOptions;
@@ -193,6 +195,20 @@ public class StripedBucketWriteSinkITCase {
         assertThatThrownBy(() -> buildJob(env, table, 1))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("deletion-vectors");
+    }
+
+    @Test
+    public void testStripedWriteRejectsPartitionBucketOverrides() {
+        Map<BinaryRow, Integer> partitionBucketOverrides = new HashMap<>();
+        partitionBucketOverrides.put(BinaryRow.EMPTY_ROW, NUM_BUCKETS * 2);
+
+        assertThatThrownBy(
+                        () ->
+                                FlinkSinkBuilder.validateStripedBucketWriteBucketMapping(
+                                        new PartitionBucketMapping(
+                                                NUM_BUCKETS, partitionBucketOverrides)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("partition-specific bucket counts");
     }
 
     @Test

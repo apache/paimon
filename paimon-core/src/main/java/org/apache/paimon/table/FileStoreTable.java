@@ -29,6 +29,7 @@ import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.table.query.LocalTableQuery;
 import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.KeyAndBucketExtractor;
 import org.apache.paimon.table.sink.PostponeFixedBucketWriteBuilder;
 import org.apache.paimon.table.sink.RowKeyExtractor;
 import org.apache.paimon.table.sink.TableCommitImpl;
@@ -51,6 +52,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
 
 /**
  * An abstraction layer above {@link FileStore} to provide reading and writing of {@link
@@ -151,6 +153,12 @@ public interface FileStoreTable extends DataTable {
     }
 
     TableWriteImpl<?> newWrite(String commitUser, @Nullable Integer writeId);
+
+    /** Creates a new write using the supplied bucket assignment logic. */
+    TableWriteImpl<?> newWrite(
+            String commitUser,
+            @Nullable Integer writeId,
+            Function<RowType, KeyAndBucketExtractor<InternalRow>> keyAndBucketExtractorFactory);
 
     /** Creates a fixed-bucket merge-tree write for a postpone-bucket batch write. */
     default TableWriteImpl<?> newPostponeFixedBucketWrite(

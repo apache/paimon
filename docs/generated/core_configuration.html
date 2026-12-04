@@ -1357,6 +1357,18 @@ For an internal format table in a REST catalog, it also makes the catalog own th
             <td>Define partition by table options, cannot define partition on DDL and table options at the same time.</td>
         </tr>
         <tr>
+            <td><h5>partition-bucket-mapping.cache-enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>If true, cache partition bucket mappings in the current JVM when initializing writers. This avoids repeated manifest scans by multiple writers in the same TaskManager, but the cached mapping is shared until the table snapshot changes.</td>
+        </tr>
+        <tr>
+            <td><h5>partition-bucket-mapping.cache-max-entries</h5></td>
+            <td style="word-wrap: break-word;">128</td>
+            <td>Integer</td>
+            <td>Maximum number of partition bucket mappings to cache in the current JVM. Older snapshots of the same table are invalidated when a newer snapshot mapping is loaded.</td>
+        </tr>
+        <tr>
             <td><h5>partition.default-name</h5></td>
             <td style="word-wrap: break-word;">"__DEFAULT_PARTITION__"</td>
             <td>String</td>
