@@ -21,6 +21,8 @@ package org.apache.paimon.fs;
 import org.apache.paimon.data.BlobDescriptor;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -60,28 +62,53 @@ class PluginFileIOTest {
         assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(original);
     }
 
-    @Test
-    void testListFilesIterativeReachesPluginOverride() throws IOException {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testFileListingUsesPluginClassLoader(boolean recursive) throws IOException {
         FileIO delegate = mock(FileIO.class);
         ClassLoader pluginClassLoader = new ClassLoader() {};
         TestPluginFileIO fileIO = new TestPluginFileIO(delegate, pluginClassLoader);
         Path tableRoot = new Path("oss://bucket/table");
         @SuppressWarnings("unchecked")
-        RemoteIterator<FileStatus> marker = mock(RemoteIterator.class);
+        RemoteIterator<FileStatus> entries = mock(RemoteIterator.class);
+        FileStatus status = mock(FileStatus.class);
         ClassLoader original = Thread.currentThread().getContextClassLoader();
-        when(delegate.listFilesIterative(tableRoot, true))
+        when(delegate.listFilesIterative(tableRoot, recursive))
                 .thenAnswer(
                         ignored -> {
                             assertThat(Thread.currentThread().getContextClassLoader())
                                     .isSameAs(pluginClassLoader);
-                            return marker;
+                            return entries;
                         });
+        IOException failure = new IOException("Failed to fetch the next page");
+        when(entries.hasNext())
+                .thenAnswer(
+                        ignored -> {
+                            assertThat(Thread.currentThread().getContextClassLoader())
+                                    .isSameAs(pluginClassLoader);
+                            return true;
+                        })
+                .thenThrow(failure);
+        when(entries.next())
+                .thenAnswer(
+                        ignored -> {
+                            assertThat(Thread.currentThread().getContextClassLoader())
+                                    .isSameAs(pluginClassLoader);
+                            return status;
+                        })
+                .thenThrow(failure);
 
-        assertThat(fileIO.listFilesIterative(tableRoot, true)).isSameAs(marker);
-        verify(delegate).listFilesIterative(tableRoot, true);
-        // the interface default would construct its own iterator backed by listStatus
-        verify(delegate, never()).listStatus(any());
+        RemoteIterator<FileStatus> actual = fileIO.listFilesIterative(tableRoot, recursive);
         assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(original);
+        assertThat(actual.hasNext()).isTrue();
+        assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(original);
+        assertThat(actual.next()).isSameAs(status);
+        assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(original);
+        assertThatThrownBy(actual::hasNext).isSameAs(failure);
+        assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(original);
+        assertThatThrownBy(actual::next).isSameAs(failure);
+        assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(original);
+        verify(delegate, never()).listStatus(any());
     }
 
     @Test
