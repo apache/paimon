@@ -18,8 +18,4 @@
 
 package org.apache.paimon.spark.sql
 
-class DescribeTableTest extends DescribeTableTestBase {
-
-  // TODO(#11383): DESCRIBE TABLE ... PARTITION bypasses Paimon's describe on Spark 4.2+.
-  override protected def excluded: Seq[String] = Seq("Paimon describe: describe table partition")
-}
+class DescribeTableTest extends DescribeTableTestBase {}
