@@ -16,6 +16,7 @@
 # under the License.
 
 import unittest
+from unittest.mock import patch
 
 from pypaimon.api.api_response import GetTagResponse
 from pypaimon.catalog.catalog_exception import (TableNotExistException,
@@ -54,7 +55,9 @@ class RESTCatalogTagCRUDTest(RESTBaseTest):
         table.file_io.delete(table.snapshot_manager().get_snapshot_path(1))
 
         self.assertEqual(self.rest_catalog.list_tags_paged(identifier).elements, ["t1"])
-        response = self.rest_catalog.get_tag(identifier, "t1")
+        with patch.object(self.rest_catalog.rest_api, "get_tag",
+                          side_effect=AssertionError("tag lookup must read the file")):
+            response = self.rest_catalog.get_tag(identifier, "t1")
         self.assertEqual(response.snapshot.id, 1)
         self.assertIsNotNone(response.tag_create_time)
         self.assertEqual(response.tag_time_retained, "PT24H")

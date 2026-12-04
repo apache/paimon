@@ -37,8 +37,6 @@ from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options_utils import OptionsUtils
-from pypaimon.common.time_utils import (duration_to_iso8601,
-                                        local_datetime_to_system_zone_millis)
 from pypaimon.filesystem.caching_file_io import CachingFileIO
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
@@ -400,34 +398,7 @@ class FileSystemCatalog(Catalog):
             identifier: Union[str, Identifier],
             tag_name: str,
     ) -> GetTagResponse:
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
-        table = self.get_table(identifier)
-        tag = table.tag_manager().get(tag_name)
-        if tag is None:
-            raise TagNotExistException(tag_name)
-        # Surface tag_create_time as epoch millis and tag_time_retained as an
-        # ISO-8601 duration string (types match the Java REST GetTagResponse
-        # Long / String). The create-time is converted with the host's system
-        # default time zone, mirroring the Java REST path
-        # (RESTFileSystemCatalog#getTag uses
-        # tagCreateTime.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()).
-        # This intentionally differs from the ``$tags`` system table, which is a
-        # zone-less Timestamp; both follow their respective Java conversions.
-        # Both fields are None for tags created without a retention
-        # (plain-snapshot tag files).
-        return GetTagResponse(
-            tag_name=tag_name,
-            snapshot=tag.trim_to_snapshot(),
-            tag_create_time=(
-                None if tag.tag_create_time is None
-                else local_datetime_to_system_zone_millis(tag.tag_create_time)
-            ),
-            tag_time_retained=(
-                None if tag.tag_time_retained is None
-                else duration_to_iso8601(tag.tag_time_retained)
-            ),
-        )
+        return self._get_tag_from_file(identifier, tag_name)
 
     def list_tags_paged(
             self,

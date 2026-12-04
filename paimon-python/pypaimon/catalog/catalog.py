@@ -19,10 +19,12 @@ from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Union
 
 from pypaimon.api.api_response import GetTagResponse, PagedList, Partition
+from pypaimon.catalog.catalog_exception import TagNotExistException
 from pypaimon.catalog.database import Database
 from pypaimon.catalog.rest.property_change import PropertyChange
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.identifier import Identifier
+from pypaimon.common.time_utils import duration_to_iso8601, local_datetime_to_system_zone_millis
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.snapshot.snapshot import Snapshot
@@ -440,6 +442,31 @@ class Catalog(ABC):
         """
         raise NotImplementedError(
             "get_tag is not supported by this catalog."
+        )
+
+    def _get_tag_from_file(self, identifier: Union[str, Identifier], tag_name: str) -> GetTagResponse:
+        from pypaimon.table.file_store_table import FileStoreTable
+
+        table = self.get_table(identifier)
+        if not isinstance(table, FileStoreTable):
+            raise NotImplementedError("Tag lookup requires a Paimon file store table.")
+        tag = table.tag_manager().get(tag_name)
+        if tag is None:
+            raise TagNotExistException(tag_name)
+
+        # Tag files store a local date-time and a duration in seconds.
+        # GetTagResponse uses epoch milliseconds and an ISO-8601 duration.
+        return GetTagResponse(
+            tag_name=tag_name,
+            snapshot=tag.trim_to_snapshot(),
+            tag_create_time=(
+                None if tag.tag_create_time is None
+                else local_datetime_to_system_zone_millis(tag.tag_create_time)
+            ),
+            tag_time_retained=(
+                None if tag.tag_time_retained is None
+                else duration_to_iso8601(tag.tag_time_retained)
+            ),
         )
 
     def list_tags_paged(

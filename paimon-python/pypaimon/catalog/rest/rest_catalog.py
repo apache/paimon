@@ -755,16 +755,7 @@ class RESTCatalog(Catalog):
             raise IllegalArgumentError(str(e)) from e
 
     def get_tag(self, identifier: Union[str, Identifier], tag_name: str) -> GetTagResponse:
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
-        try:
-            return self.rest_api.get_tag(identifier, tag_name)
-        except NoSuchResourceException as e:
-            if e.resource_type == ErrorResponse.RESOURCE_TYPE_TAG:
-                raise TagNotExistException(tag_name) from e
-            raise TableNotExistException(identifier) from e
-        except ForbiddenException as e:
-            raise TableNoPermissionException(identifier) from e
+        return self._get_tag_from_file(identifier, tag_name)
 
     def list_tags_paged(self, identifier: Union[str, Identifier],
                         max_results: Optional[int] = None,

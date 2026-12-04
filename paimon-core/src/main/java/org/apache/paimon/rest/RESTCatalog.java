@@ -70,6 +70,7 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FormatTable;
 import org.apache.paimon.table.Instant;
 import org.apache.paimon.table.Table;
@@ -77,6 +78,7 @@ import org.apache.paimon.table.TableSnapshot;
 import org.apache.paimon.table.format.FormatTablePartitionPathResolver;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.system.SystemTableLoader;
+import org.apache.paimon.tag.Tag;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.SnapshotNotExistException;
@@ -89,6 +91,7 @@ import org.apache.paimon.view.ViewSchema;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -1497,7 +1500,7 @@ public class RESTCatalog implements Catalog {
     }
 
     /**
-     * Get tag for table.
+     * Read a tag from the table's storage.
      *
      * @param identifier database name and table name.
      * @param tagName tag name
@@ -1509,16 +1512,26 @@ public class RESTCatalog implements Catalog {
     @Override
     public GetTagResponse getTag(Identifier identifier, String tagName)
             throws TableNotExistException, TagNotExistException {
-        try {
-            return api.getTag(identifier, tagName);
-        } catch (NoSuchResourceException e) {
-            if (StringUtils.equals(e.resourceType(), ErrorResponse.RESOURCE_TYPE_TAG)) {
-                throw new TagNotExistException(identifier, tagName);
-            }
-            throw new TableNotExistException(identifier);
-        } catch (ForbiddenException e) {
-            throw new TableNoPermissionException(identifier, e);
+        Table table = getTable(identifier);
+        if (!(table instanceof FileStoreTable)) {
+            throw new UnsupportedOperationException(
+                    "Tag lookup requires a Paimon file store table.");
         }
+        Tag tag =
+                ((FileStoreTable) table)
+                        .tagManager()
+                        .get(tagName)
+                        .orElseThrow(() -> new TagNotExistException(identifier, tagName));
+        Long createTime =
+                tag.getTagCreateTime() == null
+                        ? null
+                        : tag.getTagCreateTime()
+                                .atZone(ZoneId.systemDefault())
+                                .toInstant()
+                                .toEpochMilli();
+        String timeRetained =
+                tag.getTagTimeRetained() == null ? null : tag.getTagTimeRetained().toString();
+        return new GetTagResponse(tagName, tag.trimToSnapshot(), createTime, timeRetained);
     }
 
     /**

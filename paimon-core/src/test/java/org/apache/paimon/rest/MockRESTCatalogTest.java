@@ -62,6 +62,7 @@ import org.apache.paimon.rest.exceptions.NotImplementedException;
 import org.apache.paimon.rest.requests.CreatePartitionsRequest;
 import org.apache.paimon.rest.responses.ConfigResponse;
 import org.apache.paimon.rest.responses.ErrorResponse;
+import org.apache.paimon.rest.responses.GetTagResponse;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
@@ -611,6 +612,27 @@ class MockRESTCatalogTest extends RESTCatalogTest {
         restCatalog.dropPartitions(identifier, Collections.singletonList(partition));
 
         assertThat(partitionManager.listPartitions(Collections.emptyMap(), null)).isEmpty();
+    }
+
+    @Test
+    void testGetTagReadsFile() throws Exception {
+        catalog.createDatabase("tag_db", true);
+        Identifier identifier = Identifier.create("tag_db", "tag_table");
+        catalog.createTable(
+                identifier, Schema.newBuilder().column("col", DataTypes.INT()).build(), true);
+        batchWrite(catalog.getTable(identifier), Collections.singletonList(1));
+        restCatalog.createTag(identifier, "release", 1L, "1d", false);
+
+        String tagResource =
+                ResourcePaths.forCatalogProperties(restCatalog.api().options())
+                        .tag(identifier.getDatabaseName(), identifier.getObjectName(), "release");
+        restCatalogServer.clearReceivedHeaders();
+
+        GetTagResponse tag = restCatalog.getTag(identifier, "release");
+        assertThat(tag.snapshot().id()).isEqualTo(1);
+        assertThat(tag.tagCreateTime()).isNotNull();
+        assertThat(tag.tagTimeRetained()).isEqualTo("PT24H");
+        assertThat(restCatalogServer.getReceivedHeaders(tagResource)).isEmpty();
     }
 
     @Test
