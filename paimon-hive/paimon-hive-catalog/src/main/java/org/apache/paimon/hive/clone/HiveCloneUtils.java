@@ -179,15 +179,27 @@ public class HiveCloneUtils {
     /**
      * Commits files copied by {@link HiveCloneFileCopier} to a table. Only the partitions which
      * receive files are replaced, also if the table sets {@code dynamic-partition-overwrite} to
-     * false, which would replace the whole table.
+     * false, which would replace the whole table. A file without rows is deleted instead of
+     * committed, because it has nothing to read, and a data evolution table can not give it a range
+     * of row ids.
      */
     public static void commitFiles(FileStoreTable table, Map<BinaryRow, List<DataFileMeta>> files)
             throws Exception {
-        if (files.isEmpty()) {
+        Map<BinaryRow, List<DataFileMeta>> withRows = new HashMap<>();
+        Map<BinaryRow, List<DataFileMeta>> withoutRows = new HashMap<>();
+        for (Map.Entry<BinaryRow, List<DataFileMeta>> entry : files.entrySet()) {
+            for (DataFileMeta file : entry.getValue()) {
+                (file.rowCount() > 0 ? withRows : withoutRows)
+                        .computeIfAbsent(entry.getKey(), k -> new ArrayList<>())
+                        .add(file);
+            }
+        }
+        deleteFiles(table, withoutRows);
+        if (withRows.isEmpty()) {
             return;
         }
         List<CommitMessage> commitMessages = new ArrayList<>();
-        for (Map.Entry<BinaryRow, List<DataFileMeta>> entry : files.entrySet()) {
+        for (Map.Entry<BinaryRow, List<DataFileMeta>> entry : withRows.entrySet()) {
             commitMessages.add(
                     FileMetaUtils.createCommitMessage(entry.getKey(), 0, entry.getValue()));
         }

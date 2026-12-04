@@ -59,6 +59,9 @@ public class SparkProcedureUtils {
     @Nullable
     public static PartitionPredicate convertToPartitionPredicate(
             @Nullable String where, RowType partitionType, SparkSession sparkSession) {
+        if (StringUtils.isNullOrWhitespaceOnly(where)) {
+            return null;
+        }
         return convertToPartitionPredicate(
                 where, partitionType, sparkSession, ExpressionUtils.emptyRelation(partitionType));
     }

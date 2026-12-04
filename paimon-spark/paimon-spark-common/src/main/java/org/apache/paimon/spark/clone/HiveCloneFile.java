@@ -35,19 +35,12 @@ public class HiveCloneFile implements Serializable {
 
     private final byte[] partition;
     private final Path path;
-    private final long fileSize;
     private final String format;
 
-    public HiveCloneFile(byte[] partition, Path path, long fileSize, String format) {
+    public HiveCloneFile(byte[] partition, Path path, String format) {
         this.partition = partition;
         this.path = path;
-        this.fileSize = fileSize;
         this.format = format;
-    }
-
-    /** The serialized partition, as spark ships it to executors. */
-    public byte[] serializedPartition() {
-        return partition;
     }
 
     public BinaryRow partition() {
@@ -56,10 +49,6 @@ public class HiveCloneFile implements Serializable {
 
     public Path path() {
         return path;
-    }
-
-    public long fileSize() {
-        return fileSize;
     }
 
     public String format() {
@@ -74,10 +63,7 @@ public class HiveCloneFile implements Serializable {
             for (int i = 0; i < partition.paths().size(); i++) {
                 files.add(
                         new HiveCloneFile(
-                                serializedPartition,
-                                partition.paths().get(i),
-                                partition.fileSizes().get(i),
-                                partition.format()));
+                                serializedPartition, partition.paths().get(i), partition.format()));
             }
         }
         // a fixed order, so that a retry copies the same files in the same tasks

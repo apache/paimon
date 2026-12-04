@@ -146,13 +146,15 @@ public class CloneProcedure extends BaseProcedure {
 
             HiveCloneUtils.checkCopyFilesSupported(hiveCatalog, Collections.singletonList(source));
             // no preferred file format, and an existing target is cloned into, like in Flink
-            new HiveCloneSchemaOperator(hiveCatalog, targetCatalog, null, true, copyFiles)
-                    .execute(source, target);
-
-            FileStoreTable targetTable = (FileStoreTable) targetCatalog.getTable(target);
+            HiveCloneSchemaOperator schemaOperator =
+                    new HiveCloneSchemaOperator(hiveCatalog, targetCatalog, null, true, copyFiles);
+            // an invalid where must not leave a new database or table behind
             PartitionPredicate predicate =
                     SparkProcedureUtils.convertToPartitionPredicate(
-                            where, targetTable.schema().logicalPartitionType(), spark());
+                            where, schemaOperator.partitionType(source, target), spark());
+            schemaOperator.execute(source, target);
+
+            FileStoreTable targetTable = (FileStoreTable) targetCatalog.getTable(target);
             List<HiveCloneFile> files =
                     HiveCloneFile.fromPartitions(
                             HiveCloneUtils.listFiles(

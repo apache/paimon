@@ -36,14 +36,16 @@ import java.util.Map;
 
 /**
  * Copies the data files of a Hive table to a Paimon table as they are. It does not depend on an
- * engine, so Flink and Spark can share it. It keeps the path factory of each partition and is not
- * thread safe, so use one copier for each task. A file whose copy fails is deleted.
+ * engine, so Flink and Spark can share it. It keeps the path factory of each partition and the
+ * stats extractor of each format. It is not thread safe, so use one copier for each task. A file
+ * whose copy fails is deleted.
  */
 public class HiveCloneFileCopier {
 
     private final FileIO sourceFileIO;
     private final FileStoreTable targetTable;
     private final Map<BinaryRow, DataFilePathFactory> pathFactories = new HashMap<>();
+    private final Map<String, SimpleStatsExtractor> statsExtractors = new HashMap<>();
 
     public HiveCloneFileCopier(FileIO sourceFileIO, FileStoreTable targetTable) {
         this.sourceFileIO = sourceFileIO;
@@ -51,23 +53,18 @@ public class HiveCloneFileCopier {
     }
 
     /**
-     * Copies a file to a partition of the target table.
+     * Copies a file to a partition of the target table. The metadata is of the copy, because the
+     * source may change after it is copied.
      *
      * @return the metadata of the copy, to commit it with {@link
      *     HiveCloneUtils#commitFiles(FileStoreTable, Map)}
      */
-    public DataFileMeta copy(BinaryRow partition, Path path, long fileSize, String format)
-            throws IOException {
-        Path targetFilePath =
-                pathFactories
-                        .computeIfAbsent(
-                                partition,
-                                k ->
-                                        targetTable
-                                                .store()
-                                                .pathFactory()
-                                                .createDataFilePathFactory(k, 0))
-                        .newPathFromExtension("." + format);
+    public DataFileMeta copy(BinaryRow partition, Path path, String format) throws IOException {
+        DataFilePathFactory pathFactory =
+                pathFactories.computeIfAbsent(
+                        partition,
+                        k -> targetTable.store().pathFactory().createDataFilePathFactory(k, 0));
+        Path targetFilePath = pathFactory.newPathFromExtension("." + format);
         FileIO targetFileIO = targetTable.fileIO();
 
         boolean created = false;
@@ -80,15 +77,20 @@ public class HiveCloneFileCopier {
             }
 
             SimpleStatsExtractor simpleStatsExtractor =
-                    FileMetaUtils.createSimpleStatsExtractor(targetTable, format);
+                    statsExtractors.computeIfAbsent(
+                            format, f -> FileMetaUtils.createSimpleStatsExtractor(targetTable, f));
             DataFileMeta meta =
                     FileMetaUtils.constructFileMeta(
                             targetFilePath.getName(),
-                            fileSize,
-                            path,
+                            targetFileIO.getFileSize(targetFilePath),
+                            targetFilePath,
                             simpleStatsExtractor,
-                            sourceFileIO,
+                            targetFileIO,
                             targetTable);
+            if (pathFactory.isExternalPath()) {
+                // the file is not in the directory of the table, so the metadata must say where
+                meta = meta.newExternalPath(targetFilePath.toString());
+            }
             completed = true;
             return meta;
         } finally {

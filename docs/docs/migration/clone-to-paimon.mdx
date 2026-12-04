@@ -312,8 +312,8 @@ Copied files keep the columns they were written with, and Paimon reads them by c
   table columns.
 
 Files are committed like any clone, by overwriting: a rerun replaces the partitions that receive
-files, or the whole table if it is not partitioned. If no file is copied, the target does not
-change.
+files, or the whole table if it is not partitioned. A file without rows is not committed. If no
+file is committed, the target does not change.
 
 Only the partitions registered in the metastore are copied. A partitioned table without
 registered partitions copies nothing, even if its location holds files.

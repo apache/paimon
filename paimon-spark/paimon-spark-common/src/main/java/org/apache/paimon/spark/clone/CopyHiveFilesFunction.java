@@ -65,7 +65,7 @@ public class CopyHiveFilesFunction
                 HiveCloneFile file = files.next();
                 BinaryRow partition = file.partition();
                 copied.computeIfAbsent(partition, k -> new ArrayList<>())
-                        .add(copier.copy(partition, file.path(), file.fileSize(), file.format()));
+                        .add(copier.copy(partition, file.path(), file.format()));
             }
 
             DataFileMetaSerializer serializer = new DataFileMetaSerializer();

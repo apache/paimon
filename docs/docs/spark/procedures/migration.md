@@ -96,7 +96,7 @@ CALL sys.copy(source_table => "t1", target_table => "t1_copy", where => "day = '
 Clone a Hive table into a Paimon table by copying its data files as they are. The Hive source is
 read from the catalog in `catalog_conf`, not from the catalog the procedure is called from. The
 target table is created if it does not exist. Only the partitions which receive files are
-replaced. See [Copy Data Files](../../migration/clone-to-paimon#copy-data-files) for the
+replaced, and a file without rows is not copied. See [Copy Data Files](../../migration/clone-to-paimon#copy-data-files) for the
 requirements on the target.
 
 If a copy fails, the procedure deletes the files it copied, and the files of the table do not

@@ -65,11 +65,7 @@ public class CloneFilesFunction extends CloneFilesProcessFunction<CloneFileInfo,
                                 new HiveCloneFileCopier(
                                         hiveCatalog.fileIO(), (FileStoreTable) getTable(k)));
         DataFileMeta dataFileMeta =
-                copier.copy(
-                        partition,
-                        cloneFileInfo.path(),
-                        cloneFileInfo.fileSize(),
-                        cloneFileInfo.format());
+                copier.copy(partition, cloneFileInfo.path(), cloneFileInfo.format());
 
         collector.collect(
                 new DataFileInfo(

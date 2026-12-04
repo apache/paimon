@@ -76,6 +76,31 @@ public class HiveCloneSchemaOperator {
     }
 
     /**
+     * Returns the type of the partitions of the target: the one of the existing table, or the one
+     * the table would be created with. Unlike {@link #execute}, it creates nothing, so a caller can
+     * check what depends on the partitions before the target exists.
+     */
+    public RowType partitionType(Identifier source, Identifier target) throws Exception {
+        try {
+            return asFileStoreTable(targetCatalog.getTable(target), target)
+                    .schema()
+                    .logicalPartitionType();
+        } catch (Catalog.TableNotExistException e) {
+            Schema schema = HiveCloneUtils.hiveTableToPaimonSchema(hiveCatalog, source, copyFiles);
+            return new RowType(schema.fields()).project(schema.partitionKeys());
+        }
+    }
+
+    private static FileStoreTable asFileStoreTable(Table existedTable, Identifier target) {
+        checkState(
+                existedTable instanceof FileStoreTable,
+                String.format(
+                        "existed paimon table '%s' is not a FileStoreTable, but a %s",
+                        target, existedTable.getClass().getName()));
+        return (FileStoreTable) existedTable;
+    }
+
+    /**
      * Creates the target table, or checks that the existing one can receive the clone.
      *
      * @return empty if the target exists and is skipped because clone_if_exists is false, else
@@ -119,16 +144,12 @@ public class HiveCloneSchemaOperator {
                 return Optional.empty();
             }
 
-            checkState(
-                    existedTable instanceof FileStoreTable,
-                    String.format(
-                            "existed paimon table '%s' is not a FileStoreTable, but a %s",
-                            target, existedTable.getClass().getName()));
-            checkCompatible(schema, (FileStoreTable) existedTable);
+            FileStoreTable existedFileStoreTable = asFileStoreTable(existedTable, target);
+            checkCompatible(schema, existedFileStoreTable);
             if (copyFiles) {
                 checkReadableFields(
                         schema.fields(),
-                        ((FileStoreTable) existedTable).schema().fields(),
+                        existedFileStoreTable.schema().fields(),
                         existedTable.fullName());
             }
 
@@ -272,9 +293,8 @@ public class HiveCloneSchemaOperator {
         List<DataField> existedFields = existedSchema.fields();
 
         checkState(
-                existedFields.size() >= sourceFields.size()
-                        && new HashSet<>(existedPartitionFields).containsAll(sourcePartitionFields),
-                "source table partition keys is not compatible with existed paimon table partition keys. Existed paimon table is "
+                existedFields.size() >= sourceFields.size(),
+                "source table fields are not compatible with existed paimon table fields. Existed paimon table is "
                         + existedTable.fullName());
     }
 }
