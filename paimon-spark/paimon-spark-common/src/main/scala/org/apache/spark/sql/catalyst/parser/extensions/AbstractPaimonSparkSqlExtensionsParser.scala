@@ -91,7 +91,11 @@ abstract class AbstractPaimonSparkSqlExtensionsParser(val delegate: ParserInterf
   )
 
   /** Parses a string to a LogicalPlan. */
-  def parsePlan(sqlText: String): LogicalPlan = {
+  def parsePlan(sqlText: String): LogicalPlan =
+    parsePlanWithDelegate(sqlText)(delegate.parsePlan(sqlText))
+
+  protected def parsePlanWithDelegate(
+      sqlText: String)(parseDelegate: => LogicalPlan): LogicalPlan = {
     if (isMaterializedViewCommand(sqlText)) {
       // Keep the definition intact so binding can reject session variable substitution.
       return parse(sqlText)(parser => astBuilder.visit(parser.singleStatement()))
@@ -104,7 +108,7 @@ abstract class AbstractPaimonSparkSqlExtensionsParser(val delegate: ParserInterf
     } else {
       var plan =
         try {
-          delegate.parsePlan(sqlText)
+          parseDelegate
         } catch {
           case _: ParseException if maybeCatalogCreateTableLike(sqlTextAfterSubstitution) =>
             parse(sqlTextAfterSubstitution)(parser => astBuilder.visit(parser.singleStatement()))
