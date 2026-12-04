@@ -52,6 +52,8 @@ import org.apache.paimon.utils.RoaringNavigableMap64;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -247,6 +249,16 @@ public final class PrimaryKeySortedIndexScan {
             Predicate predicate,
             List<PrimaryKeyIndexDefinition> definitions,
             ReaderFactory readerFactory) {
+        return evaluate(plan, rowType, predicate, definitions, readerFactory, null);
+    }
+
+    static EvaluatedPlan evaluate(
+            Plan plan,
+            RowType rowType,
+            Predicate predicate,
+            List<PrimaryKeyIndexDefinition> definitions,
+            ReaderFactory readerFactory,
+            @Nullable PrimaryKeySortedIndexBucketRouter bucketRouter) {
         Map<Integer, PrimaryKeyIndexDefinition> definitionsByField = new LinkedHashMap<>();
         for (PrimaryKeyIndexDefinition definition : definitions) {
             if (definition.family().isScalar()) {
@@ -255,11 +267,33 @@ public final class PrimaryKeySortedIndexScan {
         }
 
         Map<PkSortedIndexGroup, SharedGlobalIndexReader> sharedReaders = new IdentityHashMap<>();
+        Map<Pair<Integer, Integer>, Predicate> routedPredicates = new HashMap<>();
         List<GlobalIndexEvaluator> evaluators = new ArrayList<>();
         List<CompletableFuture<Optional<GlobalIndexResult>>> resultFutures = new ArrayList<>();
         List<EvaluatedFile> files = new ArrayList<>();
         try {
             for (FilePlan file : plan.files()) {
+                Predicate filePredicate = predicate;
+                Integer totalBuckets = file.sourceSplit().totalBuckets();
+                int bucket = file.sourceSplit().bucket();
+                if (bucketRouter != null
+                        && bucket >= 0
+                        && totalBuckets != null
+                        && totalBuckets > 0) {
+                    filePredicate =
+                            routedPredicates.computeIfAbsent(
+                                    Pair.of(bucket, totalBuckets),
+                                    key ->
+                                            bucketRouter.route(
+                                                    predicate, key.getLeft(), key.getRight()));
+                    if (PrimaryKeySortedIndexBucketRouter.isAlwaysFalse(filePredicate)) {
+                        // no row of this bucket can match, so skip probing its index
+                        resultFutures.add(
+                                CompletableFuture.completedFuture(
+                                        Optional.of(GlobalIndexResult.createEmpty())));
+                        continue;
+                    }
+                }
                 GlobalIndexEvaluator evaluator =
                         new GlobalIndexEvaluator(
                                 rowType,
@@ -290,7 +324,7 @@ public final class PrimaryKeySortedIndexScan {
                                 });
                 evaluators.add(evaluator);
                 try {
-                    resultFutures.add(evaluator.evaluateAsync(predicate));
+                    resultFutures.add(evaluator.evaluateAsync(filePredicate));
                 } catch (RuntimeException e) {
                     rethrowIfInterrupted(e);
                     resultFutures.add(FutureUtils.completedExceptionally(e));

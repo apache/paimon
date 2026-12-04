@@ -50,6 +50,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -213,6 +214,79 @@ class PrimaryKeySortedIndexReadTest extends TableTestBase {
             reader.forEachRemaining(row -> ids.add(row.getInt(0)));
         }
         assertThat(ids).containsExactlyInAnyOrderElementsOf(expectedIds);
+    }
+
+    @Test
+    void testBucketKeyPredicatesAcrossBuckets() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("score", DataTypes.INT())
+                        .column("tag", DataTypes.STRING())
+                        .primaryKey("id")
+                        .option(CoreOptions.BUCKET.key(), "4")
+                        .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true")
+                        .option(CoreOptions.GLOBAL_INDEX_BTREE_INDEX_COLUMNS.key(), "id")
+                        .build();
+        catalog.createTable(identifier(), schema, false);
+        FileStoreTable table = getTableDefault();
+        BinaryString tag = BinaryString.fromString("tag");
+        List<InternalRow> firstBatch = new ArrayList<>();
+        List<InternalRow> secondBatch = new ArrayList<>();
+        for (int id = 0; id < 200; id++) {
+            (id % 2 == 0 ? secondBatch : firstBatch).add(GenericRow.of(id, id % 7, tag));
+        }
+        write(table, ioManager, firstBatch.toArray(new InternalRow[0]));
+        write(table, ioManager, secondBatch.toArray(new InternalRow[0]));
+        for (int bucket = 0; bucket < 4; bucket++) {
+            compact(table, BinaryRow.EMPTY_ROW, bucket, ioManager, true);
+        }
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+
+        // more than 20 literals stay a single IN predicate; 200..240 do not exist
+        List<Object> keys = new ArrayList<>();
+        List<Integer> expected = new ArrayList<>();
+        for (int id = 0; id < 250; id += 10) {
+            keys.add(id);
+            if (id < 200) {
+                expected.add(id);
+            }
+        }
+        Predicate in = builder.in(0, keys);
+        assertThat(table.newReadBuilder().withFilter(in).newScan().plan().splits())
+                .isNotEmpty()
+                .allMatch(IndexedSplit.class::isInstance);
+        assertThat(readIds(table, in)).containsExactlyInAnyOrderElementsOf(expected);
+
+        // short IN lists become OR of EQUAL
+        assertThat(
+                        readIds(
+                                table,
+                                PredicateBuilder.and(
+                                        builder.in(0, Arrays.asList(3, 77, 150, 199)),
+                                        builder.equal(2, tag))))
+                .containsExactlyInAnyOrder(3, 77, 150, 199);
+
+        // an OR branch outside the bucket key must keep every bucket readable
+        List<Integer> orExpected = new ArrayList<>();
+        for (int id = 0; id < 200; id++) {
+            if (id == 5 || id % 7 == 3) {
+                orExpected.add(id);
+            }
+        }
+        assertThat(readIds(table, PredicateBuilder.or(builder.equal(0, 5), builder.equal(1, 3))))
+                .containsExactlyInAnyOrderElementsOf(orExpected);
+    }
+
+    private static List<Integer> readIds(FileStoreTable table, Predicate predicate)
+            throws Exception {
+        ReadBuilder readBuilder = table.newReadBuilder().withFilter(predicate);
+        List<Integer> ids = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                readBuilder.newRead().executeFilter().createReader(readBuilder.newScan().plan())) {
+            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+        }
+        return ids;
     }
 
     @ParameterizedTest(name = "compaction committed before checkpoint: {0}")
