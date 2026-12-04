@@ -366,10 +366,6 @@ class CachePolicyFileIO(FileIO):
                     candidate = None
                     try:
                         candidate = self._file_io_factory(self._path, self._cache_options)
-                        # Native writers may defer the connection until close. Probe the
-                        # first allowed path before handing out a stream or filesystem.
-                        # False is valid for a file that has not been created yet.
-                        candidate.exists(path)
                     except Exception as error:
                         if candidate is not None:
                             try:

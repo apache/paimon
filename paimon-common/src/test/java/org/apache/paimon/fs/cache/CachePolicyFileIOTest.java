@@ -91,6 +91,17 @@ class CachePolicyFileIOTest {
     }
 
     @Test
+    void testCacheInitializationDoesNotProbe() throws Exception {
+        RecordingLoader loader = new RecordingLoader();
+        try (FileIO fileIO = create(options(), loader)) {
+            ((HadoopOptionsProvider) fileIO).hadoopOptions(DATA, "read");
+            assertThat(loader.delegate("cache").calls).isEmpty();
+            assertThat(fileIO.exists(DATA)).isTrue();
+            assertThat(loader.delegate("cache").calls).containsExactly("exists");
+        }
+    }
+
+    @Test
     void testOriginOnlyOperationsPreserveDelegateOverrides() throws Exception {
         RecordingLoader loader = new RecordingLoader();
         try (FileIO fileIO = create(options(), loader)) {
@@ -360,20 +371,21 @@ class CachePolicyFileIOTest {
     }
 
     @Test
-    void testUnreachableCacheIsDisabledBeforeOpeningWriteAndAfterSerialization() throws Exception {
+    void testUnreachableCacheIsDisabledAfterFirstRealOperationAndAfterSerialization()
+            throws Exception {
         RecordingLoader loader = new RecordingLoader();
-        loader.cacheProbeFailure = new ConnectException("Connection refused");
         try (FileIO fileIO = create(options(), loader)) {
-            fileIO.newOutputStream(DATA, false);
+            ((HadoopOptionsProvider) fileIO).hadoopOptions(DATA, "write");
             RecordingFileIO cache = loader.delegate("cache");
-            assertThat(cache.calls).containsExactly("exists");
-            assertThat(cache.closeCount).isEqualTo(1);
+            cache.outputFailure = new ConnectException("Connection refused");
+            fileIO.newOutputStream(DATA, false);
+            assertThat(cache.calls).containsExactly("write");
             fileIO.newInputStream(DATA);
             fileIO.getFileStatus(DATA);
             fileIO.exists(DATA);
             assertThat(loader.delegate("origin").calls)
                     .containsSubsequence("write", "read", "stat", "exists");
-            assertThat(cache.calls).containsExactly("exists");
+            assertThat(cache.calls).containsExactly("write");
             try (FileIO cloned = InstantiationUtil.clone(fileIO)) {
                 assertThat(
                                 ((HadoopOptionsProvider) cloned)
@@ -436,9 +448,8 @@ class CachePolicyFileIOTest {
     }
 
     @Test
-    void testConcurrentUnreachableCacheIsProbedOnlyOnce() throws Exception {
+    void testConcurrentCacheInitializationDoesNotProbe() throws Exception {
         RecordingLoader loader = new RecordingLoader();
-        loader.cacheProbeFailure = new ConnectException("refused");
         try (FileIO fileIO = create(options(), loader)) {
             ExecutorService executor = Executors.newFixedThreadPool(4);
             try {
@@ -447,9 +458,9 @@ class CachePolicyFileIOTest {
                     tasks.add(() -> ((HadoopOptionsProvider) fileIO).hadoopOptions(DATA, "read"));
                 }
                 for (Future<Options> result : executor.invokeAll(tasks)) {
-                    assertThat(result.get().get("fs.oss.endpoint")).isEqualTo("origin");
+                    assertThat(result.get().get("fs.oss.endpoint")).isEqualTo("cache");
                 }
-                assertThat(loader.delegate("cache").calls).containsExactly("exists");
+                assertThat(loader.delegate("cache").calls).isEmpty();
             } finally {
                 executor.shutdownNow();
             }

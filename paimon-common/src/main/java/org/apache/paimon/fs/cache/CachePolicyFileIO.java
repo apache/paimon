@@ -161,10 +161,6 @@ public class CachePolicyFileIO implements FileIO, HadoopOptionsProvider {
                     try {
                         current = FileIO.get(tablePath, cacheContext);
                         current.setRuntimeContext(new HashMap<>(runtimeOptions));
-                        // Some SDKs defer all network I/O until an output stream is closed.
-                        // Confirm connectivity before returning such a stream or native options.
-                        // A false result is valid: a newly written file need not exist yet.
-                        current.exists(path);
                     } catch (IOException | RuntimeException | Error e) {
                         if (current != null) {
                             try {

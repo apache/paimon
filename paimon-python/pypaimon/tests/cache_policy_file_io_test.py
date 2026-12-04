@@ -259,6 +259,16 @@ class CachePolicyFileIOTest(unittest.TestCase):
                                       ("status", DATA_PATH)], io.calls)
                     self.assertEqual("cache-endpoint", io.properties.get(OssOptions.OSS_ENDPOINT))
 
+    def test_cache_initialization_does_not_probe(self):
+        factory = _RecordingFactory()
+        file_io = CachePolicyFileIO.create(TABLE_ROOT, _options(), factory)
+        file_io._get_cache_file_io(DATA_PATH, "read")
+        cache = factory.calls[1][2]
+        self.assertEqual([], cache.calls)
+        self.assertTrue(file_io.exists(DATA_PATH))
+        self.assertEqual([("exists", DATA_PATH)], cache.calls)
+        file_io.close()
+
     def test_vortex_native_options_follow_operation_path_and_disabled_state(self):
         from pypaimon.filesystem.vortex_utils import to_vortex_specified
 
@@ -536,13 +546,17 @@ class CachePolicyFileIOTest(unittest.TestCase):
                       OSError("AWS Error ACCESS_DENIED: HTTP 403")):
             self.assertFalse(_is_connection_failure(error), repr(error))
 
-    def test_unreachable_cache_is_probed_once_and_warns_once(self):
+    def test_unreachable_cache_fails_on_first_real_operation_and_warns_once(self):
         factory = _RecordingFactory()
         file_io = CachePolicyFileIO.create(TABLE_ROOT, _options(), factory)
+        file_io._get_cache_file_io(DATA_PATH, "read")
+        cache = factory.calls[1][2]
         with patch.object(_RecordingFileIO, "exists", side_effect=ConnectionRefusedError("refused")), \
                 self.assertLogs("pypaimon.filesystem.cache_policy_file_io", level="WARNING") as logs:
-            with ThreadPoolExecutor(max_workers=4) as executor:
-                results = list(executor.map(file_io.new_input_stream, [DATA_PATH] * 16))
+            with patch.object(
+                    cache, "new_input_stream", side_effect=ConnectionRefusedError("refused")):
+                with ThreadPoolExecutor(max_workers=4) as executor:
+                    results = list(executor.map(file_io.new_input_stream, [DATA_PATH] * 16))
             self.assertTrue(all("origin-endpoint" in result[0] for result in results))
             self.assertIn("origin-endpoint", file_io.new_output_stream(DATA_PATH)[0])
         self.assertEqual(2, len(factory.calls))
@@ -624,7 +638,8 @@ class CachePolicyFileIOTest(unittest.TestCase):
                 return super()._create_s3_retry_config(
                     max_attempts=1, request_timeout=1, connect_timeout=1)
 
-        for first in ("new_input_stream", "new_output_stream", "get_file_status"):
+        # Without eager probing, use a metadata API that performs its own request and fallback.
+        for first in ("get_file_status",):
             options = _options(**{
                 OssOptions.OSS_IMPL.key(): impl,
                 OssOptions.OSS_ENDPOINT.key(): "127.0.0.1:1",
@@ -643,8 +658,6 @@ class CachePolicyFileIOTest(unittest.TestCase):
                 TABLE_ROOT, options, origin, options, lambda path, opts: cache)
             with self.assertLogs("pypaimon.filesystem.cache_policy_file_io", level="WARNING") as logs:
                 self.assertEqual("origin", getattr(file_io, first)(DATA_PATH)[0])
-                self.assertEqual("origin", file_io.new_input_stream(DATA_PATH)[0])
-                self.assertEqual("origin", file_io.new_output_stream(DATA_PATH)[0])
             self.assertEqual(1, len(logs.output))
             file_io.close()
 
