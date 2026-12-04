@@ -54,6 +54,7 @@ public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIn
     private final KeySerializer keySerializer;
     private final List<DataField> indexFields;
     private final CacheManager cacheManager;
+    private final boolean sharedCache;
     private final GlobalIndexFileReader fileReader;
     @Nullable private final RoaringNavigableMap64 rowIdFilter;
     private final Comparator<Object> comparator;
@@ -72,8 +73,37 @@ public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIn
             long totalRowCount,
             @Nullable List<Range> rowRanges,
             ExecutorService executor) {
+        this(
+                files,
+                indexFields,
+                keySerializer,
+                fileReader,
+                cacheManager,
+                false,
+                fallbackScanMaxSize,
+                totalRowCount,
+                rowRanges,
+                executor);
+    }
+
+    /**
+     * @param sharedCache whether {@code cacheManager} is shared beyond this reader, in which case
+     *     cached blocks are kept when file readers are closed.
+     */
+    public LazyFilteredBTreeReader(
+            List<GlobalIndexIOMeta> files,
+            List<DataField> indexFields,
+            KeySerializer keySerializer,
+            GlobalIndexFileReader fileReader,
+            CacheManager cacheManager,
+            boolean sharedCache,
+            long fallbackScanMaxSize,
+            long totalRowCount,
+            @Nullable List<Range> rowRanges,
+            ExecutorService executor) {
         super(files, keySerializer, fallbackScanMaxSize, totalRowCount, executor);
         this.cacheManager = cacheManager;
+        this.sharedCache = sharedCache;
         this.fileReader = fileReader;
         this.keySerializer = keySerializer;
         this.indexFields = indexFields;
@@ -302,7 +332,8 @@ public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIn
     @Override
     protected BTreeIndexReader openReader(GlobalIndexIOMeta meta) {
         try {
-            return new BTreeIndexReader(keySerializer, fileReader, meta, cacheManager, rowIdFilter);
+            return new BTreeIndexReader(
+                    keySerializer, fileReader, meta, cacheManager, sharedCache, rowIdFilter);
         } catch (IOException e) {
             throw new RuntimeException("Can't create BTree index reader for " + meta.filePath(), e);
         }

@@ -43,6 +43,7 @@ public class FileBasedBloomFilter implements Closeable {
     private final BloomFilter filter;
     private final PositionCacheKey cacheKey;
     private final boolean cacheable;
+    private final boolean invalidateOnClose;
 
     public FileBasedBloomFilter(
             SeekableInputStream input,
@@ -51,7 +52,19 @@ public class FileBasedBloomFilter implements Closeable {
             long expectedEntries,
             long readOffset,
             int readLength) {
+        this(input, filePath, cacheManager, expectedEntries, readOffset, readLength, true);
+    }
+
+    public FileBasedBloomFilter(
+            SeekableInputStream input,
+            Path filePath,
+            CacheManager cacheManager,
+            long expectedEntries,
+            long readOffset,
+            int readLength,
+            boolean invalidateOnClose) {
         this.input = input;
+        this.invalidateOnClose = invalidateOnClose;
         this.cacheManager = cacheManager;
         checkArgument(expectedEntries >= 0);
         this.filter = new BloomFilter(expectedEntries, readLength);
@@ -65,6 +78,16 @@ public class FileBasedBloomFilter implements Closeable {
             Path filePath,
             CacheManager cacheManager,
             @Nullable BloomFilterHandle bloomFilterHandle) {
+        return create(input, filePath, cacheManager, bloomFilterHandle, true);
+    }
+
+    @Nullable
+    public static FileBasedBloomFilter create(
+            SeekableInputStream input,
+            Path filePath,
+            CacheManager cacheManager,
+            @Nullable BloomFilterHandle bloomFilterHandle,
+            boolean invalidateOnClose) {
         if (bloomFilterHandle == null) {
             return null;
         }
@@ -74,7 +97,8 @@ public class FileBasedBloomFilter implements Closeable {
                 cacheManager,
                 bloomFilterHandle.expectedEntries(),
                 bloomFilterHandle.offset(),
-                bloomFilterHandle.size());
+                bloomFilterHandle.size(),
+                invalidateOnClose);
     }
 
     /** Whether the complete filter fits the configured index cache budget. */
@@ -128,6 +152,8 @@ public class FileBasedBloomFilter implements Closeable {
 
     @Override
     public void close() throws IOException {
-        cacheManager.invalidPage(cacheKey);
+        if (invalidateOnClose) {
+            cacheManager.invalidPage(cacheKey);
+        }
     }
 }
