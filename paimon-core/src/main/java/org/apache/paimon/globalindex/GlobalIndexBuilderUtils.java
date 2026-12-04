@@ -318,8 +318,8 @@ public class GlobalIndexBuilderUtils {
 
     /** Splits contiguous build ranges into globally aligned, source-row bounded shards. */
     public static Map<Range, List<Split>> shardSplitsByRowRange(
-            Map<Range, List<Split>> rangeSplits, long rowsPerShard) {
-        checkArgument(rowsPerShard > 0, "Rows per sorted-index shard must be positive.");
+            Map<Range, List<Split>> rangeSplits, long rowsPerFile) {
+        checkArgument(rowsPerFile > 0, "Rows per sorted-index file must be positive.");
         Map<Range, List<Split>> result = new LinkedHashMap<>();
         for (Map.Entry<Range, List<Split>> entry : rangeSplits.entrySet()) {
             Range buildRange = entry.getKey();
@@ -327,9 +327,9 @@ public class GlobalIndexBuilderUtils {
                     buildRange.from >= 0,
                     "Sorted-index row IDs must be non-negative, but range starts at %s.",
                     buildRange.from);
-            long shardStart = (buildRange.from / rowsPerShard) * rowsPerShard;
+            long shardStart = (buildRange.from / rowsPerFile) * rowsPerFile;
             while (shardStart <= buildRange.to) {
-                long unboundedShardEnd = shardStart + rowsPerShard - 1;
+                long unboundedShardEnd = shardStart + rowsPerFile - 1;
                 long shardEnd = unboundedShardEnd < shardStart ? Long.MAX_VALUE : unboundedShardEnd;
                 Range shardRange =
                         new Range(
