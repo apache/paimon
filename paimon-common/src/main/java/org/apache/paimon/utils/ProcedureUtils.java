@@ -109,6 +109,10 @@ public class ProcedureUtils {
             builder.snapshotTimeRetain(
                     Duration.ofMillis(System.currentTimeMillis() - olderThanMills));
         }
+        // Like CoreOptions#consumerChangelogOnly: consumers may stop fencing snapshots only
+        // while this expiration keeps changelogs, which procedure overrides can change.
+        builder.consumerChangelogOnly(
+                tableOptions.consumerChangelogOnly() && builder.build().isChangelogDecoupled());
         return builder;
     }
 
