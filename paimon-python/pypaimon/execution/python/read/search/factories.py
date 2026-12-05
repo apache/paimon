@@ -19,8 +19,8 @@
 
 from typing import NamedTuple
 
-from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.globalindex.vindex_options import is_multi_vector_type
+from pypaimon.read.push_down_utils import simplify_filter
 
 
 class _VectorSearchTypes(NamedTuple):
@@ -50,7 +50,7 @@ def new_vector_scan(request):
     return _vector_search_types(request).scan(
         request._table,
         request._vector_column,
-        filter_=_simplify_filter(request._filter),
+        filter_=simplify_filter(request._filter),
         partition_filter=request._partition_filter,
         options=request._options,
     )
@@ -70,7 +70,7 @@ def _new_vector_reader(request, read_class, queries):
         request._limit,
         request._vector_column,
         queries,
-        filter_=_simplify_filter(request._filter),
+        filter_=simplify_filter(request._filter),
         partition_filter=request._partition_filter,
         options=request._options,
     )
@@ -87,7 +87,7 @@ def new_full_text_scan(request):
         request._table,
         request._text_columns(),
         partition_filter=request._partition_filter,
-        filter_=_simplify_filter(request._filter),
+        filter_=simplify_filter(request._filter),
     )
 
 
@@ -105,28 +105,5 @@ def new_full_text_read(request):
         request._text_columns(),
         request._query,
         partition_filter=request._partition_filter,
-        filter_=_simplify_filter(request._filter),
+        filter_=simplify_filter(request._filter),
     )
-
-
-def _simplify_filter(predicate):
-    """Fold constants for Python search without changing the caller's predicate."""
-    if predicate is None or predicate.constant_value() is True:
-        return None
-    if predicate.method not in ('and', 'or'):
-        return predicate
-    is_and = predicate.method == 'and'
-    children = []
-    for child in predicate.literals or []:
-        child = _simplify_filter(child)
-        if child is None:
-            if not is_and:
-                return None
-        elif child.constant_value() is False:
-            if is_and:
-                return child
-        else:
-            children.append(child)
-    if not children:
-        return None if is_and else PredicateBuilder.always_false()
-    return children[0] if len(children) == 1 else predicate.new_literals(children)

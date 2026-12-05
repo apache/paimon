@@ -26,6 +26,7 @@ from pypaimon.execution.native.table import (_catalog_metastore, _filesystem_vec
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.read.native_search_plan import _native_prefilter_options, _result
+from pypaimon.read.push_down_utils import simplify_filter
 
 
 def _has_vector_layout_api():
@@ -84,6 +85,11 @@ def _native_vector_builder(builder, batch=False):
     if catalog == 'rest' and (not native_runtime_available()
                               or (_multi_vector_requested(builder) and not _has_vector_layout_api())):
         return None
+    row_filter = simplify_filter(builder._filter)
+    partition_filter = simplify_filter(builder._partition_filter)
+    # The native binding requires a field name for every leaf. Let Python handle FALSE.
+    if any(p is not None and p.constant_value() is False for p in (row_filter, partition_filter)):
+        return None
     native_table = _native_table(table)
     native = (native_table.new_batch_vector_search_builder() if batch else
               native_table.new_vector_search_builder())
@@ -91,10 +97,10 @@ def _native_vector_builder(builder, batch=False):
         native.with_vector_column(builder._vector_column.name)
     native.with_limit(builder._limit).with_options(_native_prefilter_options(table, builder._options))
     try:
-        if builder._filter is not None:
-            native.with_filter(_predicate_to_native(builder._filter))
-        if builder._partition_filter is not None:
-            native.with_partition_filter(_predicate_to_native(builder._partition_filter))
+        if row_filter is not None:
+            native.with_filter(_predicate_to_native(row_filter))
+        if partition_filter is not None:
+            native.with_partition_filter(_predicate_to_native(partition_filter))
     except ValueError:
         # Qualify unsupported typed literals before searching.
         return None
