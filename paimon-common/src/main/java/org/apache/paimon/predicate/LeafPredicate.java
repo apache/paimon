@@ -94,7 +94,7 @@ public class LeafPredicate implements Predicate {
             @JsonProperty(FIELD_FUNCTION) LeafFunction function,
             @JsonProperty(FIELD_LITERALS) List<Object> literals) {
         List<Object> convertedLiterals =
-                deserializeLiterals(function.literalType(transform.outputType()), literals);
+                function.deserializeLiterals(transform.outputType(), literals);
         return new LeafPredicate(transform, function, convertedLiterals);
     }
 
@@ -332,6 +332,10 @@ public class LeafPredicate implements Predicate {
                 return Instant.parse(text);
             case DECIMAL:
                 return new BigDecimal(text);
+            case FLOAT:
+                return Float.valueOf(text);
+            case DOUBLE:
+                return Double.valueOf(text);
             default:
                 return literal;
         }

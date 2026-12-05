@@ -102,6 +102,11 @@ public abstract class LeafFunction implements Serializable {
 
     public abstract Optional<LeafFunction> negate();
 
+    /** Converts JSON literals before constructing the predicate. */
+    public List<Object> deserializeLiterals(DataType fieldType, List<Object> literals) {
+        return LeafPredicate.deserializeLiterals(literalType(fieldType), literals);
+    }
+
     /** Normalizes literals before evaluation and serialization. */
     public List<Object> normalizeLiterals(DataType fieldType, List<Object> literals) {
         return literals;

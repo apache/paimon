@@ -251,11 +251,9 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends TableTestBase {
         assertThat(projectedIds(read, read.newScan().plan())).isEqualTo(expected);
         Predicate restoredPredicate = InstantiationUtil.clone(predicate);
         assertThat(restoredPredicate).isEqualTo(predicate);
-        if (type instanceof org.apache.paimon.types.DecimalType || literal instanceof Timestamp) {
-            Predicate jsonPredicate =
-                    JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(predicate), Predicate.class);
-            assertThat(jsonPredicate).isEqualTo(predicate);
-        }
+        Predicate jsonPredicate =
+                JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(predicate), Predicate.class);
+        assertThat(jsonPredicate).isEqualTo(predicate);
         ReadBuilder restoredRead =
                 getTableDefault()
                         .newReadBuilder()

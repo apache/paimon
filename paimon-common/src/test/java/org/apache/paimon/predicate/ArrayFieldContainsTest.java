@@ -19,9 +19,11 @@
 package org.apache.paimon.predicate;
 
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
@@ -29,6 +31,7 @@ import org.apache.paimon.utils.JsonSerdeUtil;
 
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.Arrays;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -65,6 +68,69 @@ class ArrayFieldContainsTest {
                 JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(predicate), Predicate.class);
         assertThat(restored).isEqualTo(predicate);
         assertThat(restored.test(row)).isTrue();
+    }
+
+    @Test
+    void jsonDecimalDoesNotRoundBeforeNormalization() throws Exception {
+        for (int precision : new int[] {8, 20}) {
+            PredicateBuilder decimalBuilder =
+                    new PredicateBuilder(
+                            RowType.of(
+                                    DataTypes.ARRAY(
+                                            RowType.of(
+                                                    new DataField(
+                                                            10,
+                                                            "value",
+                                                            DataTypes.DECIMAL(precision, 2))))));
+            Decimal one = Decimal.fromBigDecimal(new BigDecimal("1.00"), precision, 2);
+            String template =
+                    JsonSerdeUtil.toJson(decimalBuilder.arrayFieldContains(0, "value", one));
+            assertThat(template).contains("\"1.00\"");
+            GenericRow row = GenericRow.of(new GenericArray(new Object[] {GenericRow.of(one)}));
+            for (String text : new String[] {"1.0", "1.001", "0.999", "100000000000000000000"}) {
+                Predicate restored =
+                        JsonSerdeUtil.fromJson(
+                                template.replace("\"1.00\"", "\"" + text + "\""), Predicate.class);
+                Decimal literal =
+                        Decimal.fromBigDecimal(
+                                new BigDecimal(text), 38, new BigDecimal(text).scale());
+                Predicate expected = decimalBuilder.arrayFieldContains(0, "value", literal);
+                assertThat(restored).isEqualTo(expected);
+                assertThat(restored.test(row)).isEqualTo(expected.test(row));
+                assertThat(InstantiationUtil.clone(restored)).isEqualTo(expected);
+            }
+        }
+    }
+
+    @Test
+    void jsonFloatingPointSpecialValuesRoundTrip() throws Exception {
+        for (DataType type : new DataType[] {DataTypes.FLOAT(), DataTypes.DOUBLE()}) {
+            PredicateBuilder floatingBuilder =
+                    new PredicateBuilder(
+                            RowType.of(
+                                    DataTypes.ARRAY(RowType.of(new DataField(10, "value", type)))));
+            for (double value :
+                    new double[] {
+                        Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, -0.0d, 0.0d
+                    }) {
+                Object literal;
+                if (type.equals(DataTypes.FLOAT())) {
+                    literal = (float) value;
+                } else {
+                    literal = value;
+                }
+                Predicate predicate = floatingBuilder.arrayFieldContains(0, "value", literal);
+                Predicate restored =
+                        JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(predicate), Predicate.class);
+                assertThat(restored).isEqualTo(predicate);
+                assertThat(
+                                restored.test(
+                                        GenericRow.of(
+                                                new GenericArray(
+                                                        new Object[] {GenericRow.of(literal)}))))
+                        .isTrue();
+            }
+        }
     }
 
     @Test

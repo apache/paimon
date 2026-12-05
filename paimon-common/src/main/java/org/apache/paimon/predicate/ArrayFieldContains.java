@@ -31,6 +31,7 @@ import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.TimestampType;
 
+import java.math.BigDecimal;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
@@ -61,6 +62,28 @@ public class ArrayFieldContains extends LeafBinaryFunction {
     }
 
     @Override
+    public List<Object> deserializeLiterals(DataType fieldType, List<Object> literals) {
+        DataType type = literalType(fieldType);
+        if (!(type instanceof DecimalType)) {
+            return super.deserializeLiterals(fieldType, literals);
+        }
+        checkArgument(literals != null && literals.size() == 1, "Expected one array-field literal");
+        Object literal = literals.get(0);
+        // Validate the original decimal before the generic converter can round it.
+        return Collections.singletonList(
+                literal == null
+                        ? null
+                        : normalizeDecimal((DecimalType) type, new BigDecimal(literal.toString())));
+    }
+
+    private static Decimal normalizeDecimal(DecimalType type, BigDecimal literal) {
+        Decimal normalized = Decimal.fromBigDecimal(literal, type.getPrecision(), type.getScale());
+        return normalized != null && literal.compareTo(normalized.toBigDecimal()) == 0
+                ? normalized
+                : null;
+    }
+
+    @Override
     public List<Object> normalizeLiterals(DataType fieldType, List<Object> literals) {
         checkArgument(literals.size() == 1, "Expected one array-field literal");
         Object literal = literals.get(0);
@@ -71,14 +94,7 @@ public class ArrayFieldContains extends LeafBinaryFunction {
         Object normalized = literal;
         if (type instanceof DecimalType) {
             DecimalType decimalType = (DecimalType) type;
-            normalized =
-                    Decimal.fromBigDecimal(
-                            ((Decimal) literal).toBigDecimal(),
-                            decimalType.getPrecision(),
-                            decimalType.getScale());
-            if (normalized != null && compareLiteral(type, literal, normalized) != 0) {
-                normalized = null;
-            }
+            normalized = normalizeDecimal(decimalType, ((Decimal) literal).toBigDecimal());
         } else if ((type instanceof TimestampType || type instanceof LocalZonedTimestampType)
                 && Timestamp.isCompact(DataTypeChecks.getPrecision(type))
                 && ((Timestamp) literal).getNanoOfMillisecond() != 0) {
