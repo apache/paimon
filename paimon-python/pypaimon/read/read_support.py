@@ -155,10 +155,12 @@ def _try_to_pad_batch_by_schema(
 
     columns = []
     num_rows = batch.num_rows
-    same_order = batch.schema.names == target_schema.names
+    names = batch.schema.names
+    same_order = names == target_schema.names
+    available_names = set(names)
 
     for index, field in enumerate(target_schema):
-        if field.name in batch.schema.names:
+        if field.name in available_names:
             # Result projections may repeat a column. A name lookup is
             # ambiguous even when the batch already has the correct order.
             col = batch.column(index if same_order else field.name)
