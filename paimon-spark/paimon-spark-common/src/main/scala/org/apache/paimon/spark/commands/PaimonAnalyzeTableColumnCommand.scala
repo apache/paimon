@@ -91,9 +91,9 @@ case class PaimonAnalyzeTableColumnCommand(
     val commit = table.newBatchWriteBuilder().newCommit()
     try {
       commit.updateStatistics(stats)
-    } finally {  
+    } finally {
       commit.close()
-      } 
+    }
 
     Seq.empty[Row]
   }
