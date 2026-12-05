@@ -130,6 +130,15 @@ public interface FileStoreCommit extends AutoCloseable {
     /** Compact the manifest entries only. */
     void compactManifest();
 
+    /** Compact manifests and remove the specified columns' value statistics. */
+    default void compactManifest(List<String> dropStatsColumns) {
+        if (!dropStatsColumns.isEmpty()) {
+            throw new UnsupportedOperationException(
+                    "Dropping manifest column statistics is unsupported.");
+        }
+        compactManifest();
+    }
+
     /** Roll back to the target snapshot and materialize it as the latest snapshot. */
     boolean rollbackToAsLatest(Snapshot targetSnapshot);
 

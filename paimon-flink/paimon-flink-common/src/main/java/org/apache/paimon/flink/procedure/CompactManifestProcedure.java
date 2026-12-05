@@ -31,7 +31,10 @@ import org.apache.flink.table.procedure.ProcedureContext;
 
 import javax.annotation.Nullable;
 
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 
 /** Compact manifest file to reduce deleted manifest entries. */
 public class CompactManifestProcedure extends ProcedureBase {
@@ -59,6 +62,10 @@ public class CompactManifestProcedure extends ProcedureBase {
                 @ArgumentHint(
                         name = "manifest_sort_max_rewrite_size",
                         type = @DataTypeHint("STRING"),
+                        isOptional = true),
+                @ArgumentHint(
+                        name = "drop_stats_columns",
+                        type = @DataTypeHint("STRING"),
                         isOptional = true)
             })
     public String[] call(
@@ -68,7 +75,8 @@ public class CompactManifestProcedure extends ProcedureBase {
             @Nullable Boolean dryRun,
             @Nullable Boolean manifestSortEnabled,
             @Nullable String manifestSortPartitionField,
-            @Nullable String manifestSortMaxRewriteSize)
+            @Nullable String manifestSortMaxRewriteSize,
+            @Nullable String dropStatsColumns)
             throws Exception {
 
         FileStoreTable table = (FileStoreTable) table(tableId);
@@ -90,13 +98,17 @@ public class CompactManifestProcedure extends ProcedureBase {
         }
 
         table = table.copy(dynamicOptions);
+        List<String> columns =
+                dropStatsColumns == null
+                        ? Collections.emptyList()
+                        : Arrays.asList(dropStatsColumns.split(",", -1));
 
         if (dryRun != null && dryRun) {
-            return new String[] {ManifestCompactDryRun.execute(table)};
+            return new String[] {ManifestCompactDryRun.execute(table, columns)};
         }
 
         try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
-            commit.compactManifests();
+            commit.compactManifests(columns);
         }
         return new String[] {"success"};
     }
