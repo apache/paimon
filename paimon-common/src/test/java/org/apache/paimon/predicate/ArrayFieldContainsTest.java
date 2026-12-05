@@ -172,6 +172,10 @@ class ArrayFieldContainsTest {
                     literal = value;
                 }
                 Predicate predicate = floatingBuilder.arrayFieldContains(0, "value", literal);
+                assertThat(
+                                JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.convertValue(
+                                        predicate, Predicate.class))
+                        .isEqualTo(predicate);
                 Predicate restored =
                         JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(predicate), Predicate.class);
                 assertThat(restored).isEqualTo(predicate);
@@ -181,6 +185,70 @@ class ArrayFieldContainsTest {
                                                 new GenericArray(
                                                         new Object[] {GenericRow.of(literal)}))))
                         .isTrue();
+            }
+        }
+    }
+
+    @Test
+    void ordinaryFloatingPredicatesConvertValue() {
+        for (DataType type : new DataType[] {DataTypes.FLOAT(), DataTypes.DOUBLE()}) {
+            PredicateBuilder scalar = new PredicateBuilder(RowType.of(type));
+            for (double value :
+                    new double[] {
+                        Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, -0.0, 0.1
+                    }) {
+                Object literal;
+                if (type.equals(DataTypes.FLOAT())) {
+                    literal = (float) value;
+                } else {
+                    literal = value;
+                }
+                Predicate expected = scalar.equal(0, literal);
+                assertThat(
+                                JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.convertValue(
+                                        expected, Predicate.class))
+                        .isEqualTo(expected);
+            }
+        }
+    }
+
+    @Test
+    void jsonNegativeZeroMatchesOnlyNegativeZero() {
+        for (DataType type : new DataType[] {DataTypes.FLOAT(), DataTypes.DOUBLE()}) {
+            PredicateBuilder typed =
+                    new PredicateBuilder(
+                            RowType.of(
+                                    DataTypes.ARRAY(RowType.of(new DataField(10, "value", type)))));
+            Object negative;
+            Object positive;
+            if (type.equals(DataTypes.FLOAT())) {
+                negative = -0.0f;
+                positive = 0.0f;
+            } else {
+                negative = -0.0d;
+                positive = 0.0d;
+            }
+            Predicate expected = typed.arrayFieldContains(0, "value", negative);
+            String template = JsonSerdeUtil.toFlatJson(expected);
+            for (String token : new String[] {"-0", "-0.0", "-0e0"}) {
+                String json =
+                        template.replaceFirst(
+                                "\"literals\"\\s*:\\s*\\[[^\\]]*\\]",
+                                "\"literals\":[" + token + "]");
+                Predicate actual = JsonSerdeUtil.fromJson(json, Predicate.class);
+                assertThat(actual).isEqualTo(expected);
+                assertThat(
+                                actual.test(
+                                        GenericRow.of(
+                                                new GenericArray(
+                                                        new Object[] {GenericRow.of(negative)}))))
+                        .isTrue();
+                assertThat(
+                                actual.test(
+                                        GenericRow.of(
+                                                new GenericArray(
+                                                        new Object[] {GenericRow.of(positive)}))))
+                        .isFalse();
             }
         }
     }

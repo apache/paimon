@@ -99,23 +99,69 @@ public class LeafPredicate implements Predicate {
             @JsonProperty(FIELD_FUNCTION) LeafFunction function,
             @JsonProperty(FIELD_LITERALS) @JsonDeserialize(contentUsing = LiteralDeserializer.class)
                     List<Object> literals) {
+        if (literals != null) {
+            List<Object> decoded = new ArrayList<>(literals.size());
+            for (Object literal : literals) {
+                if (literal instanceof JsonNumber) {
+                    JsonNumber number = (JsonNumber) literal;
+                    literal =
+                            function instanceof ArrayFieldContains
+                                    ? number.forArrayField(
+                                            function.literalType(transform.outputType()))
+                                    : number.value;
+                }
+                decoded.add(literal);
+            }
+            literals = decoded;
+        }
         List<Object> convertedLiterals =
                 function.deserializeLiterals(transform.outputType(), literals);
         return new LeafPredicate(transform, function, convertedLiterals);
     }
 
-    /** Retains JSON numeric range before field-specific conversion. */
+    /** Keeps numeric spelling until the predicate function is known. */
     public static class LiteralDeserializer extends JsonDeserializer<Object> {
         @Override
         public Object deserialize(JsonParser parser, DeserializationContext context)
                 throws IOException {
-            if (parser.currentToken() == JsonToken.VALUE_NUMBER_FLOAT) {
+            if (parser.currentToken() == JsonToken.VALUE_NUMBER_FLOAT
+                    || parser.currentToken() == JsonToken.VALUE_NUMBER_INT) {
                 String text = parser.getText();
-                BigDecimal value = new BigDecimal(text);
-                // BigDecimal has no signed zero; preserve IEEE equality semantics.
-                return value.signum() == 0 && text.startsWith("-") ? -0.0d : value;
+                boolean fractional = parser.currentToken() == JsonToken.VALUE_NUMBER_FLOAT;
+                Number value = (Number) parser.readValueAs(Object.class);
+                return new JsonNumber(text, value, fractional);
             }
             return parser.readValueAs(Object.class);
+        }
+    }
+
+    private static class JsonNumber {
+        private final String text;
+        private final Number value;
+        private final boolean fractional;
+
+        private JsonNumber(String text, Number value, boolean fractional) {
+            this.text = text;
+            this.value = value;
+            this.fractional = fractional;
+        }
+
+        private Object forArrayField(DataType type) {
+            if (text.equals("NaN") || text.equals("Infinity") || text.equals("-Infinity")) {
+                return text;
+            }
+            BigDecimal decimal = new BigDecimal(text);
+            switch (type.getTypeRoot()) {
+                case FLOAT:
+                case DOUBLE:
+                    if (decimal.signum() == 0 && text.startsWith("-")) {
+                        return -0.0d;
+                    }
+                    break;
+                default:
+                    break;
+            }
+            return fractional ? decimal : value;
         }
     }
 
