@@ -510,6 +510,9 @@ def _transform_frames(plan, batch, episode):
     for name in _CONTROLS:
         if name not in batch.column_names:
             continue
+        if name == "subtask_index" and not plan.get("subtask_index"):
+            # Keep unresolved source IDs; no vocabulary can map global statistics.
+            continue
         column = batch[name]
         if name == "index":
             offset = plan["frame_offset"]

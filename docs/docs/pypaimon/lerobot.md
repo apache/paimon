@@ -159,6 +159,15 @@ Frames with a null `subtask_index` are imported. `PaimonLeRobotDataset[index]`
 returns `None` for `subtask_index` and `subtask`. DataLoader batches use a
 validity mask for missing indices (see training below).
 
+`meta/subtasks.parquet` is optional even when frames declare `subtask_index`.
+Without a vocabulary, imports preserve the original numeric IDs and store null
+`_datasets.subtasks`. Readers return those IDs with `subtask=None`. If a source
+in a combined view declares `subtask_index` without a vocabulary, the view keeps source-local subtask IDs
+and exposes no global subtask text mapping; supplied vocabularies remain in
+their Dataset rows. Provided vocabularies and their referenced frame IDs are
+still validated during import. Global subtask statistics are omitted when IDs
+cannot be resolved. No labels are inferred from the numeric IDs.
+
 The frame table's `pypaimon.lerobot.<component>-table` options identify the
 components created.
 
