@@ -84,6 +84,12 @@ public class DataEvolutionTableRead extends AppendTableRead {
     private RecordReader<InternalRow> createSelectedReader(
             Split dataSplit, QueryAuthContext queryAuthContext, boolean filterOnRead)
             throws IOException {
+        final boolean needsFilter =
+                filterOnRead
+                        && !(dataSplit instanceof IndexedSplit
+                                && queryAuthContext.authResult() == null
+                                && !options.queryAuthEnabled()
+                                && ((IndexedSplit) dataSplit).evaluates(predicate()));
         int[] blobViewFields =
                 BlobViewTableReadSupport.blobViewFieldIndexes(currentReadType(), options);
         ReadBatchSizer sizer = readBatchSizer();
@@ -101,20 +107,20 @@ public class DataEvolutionTableRead extends AppendTableRead {
                     predicate(),
                     topN,
                     limit,
-                    filterOnRead,
-                    () -> createDataReader(dataSplit, queryAuthContext.authResult(), filterOnRead),
+                    needsFilter,
+                    () -> createDataReader(dataSplit, queryAuthContext.authResult(), needsFilter),
                     () -> {
                         InnerTableRead prescanRead = readFactory.get();
                         if (sizer != null) {
                             // Blob-view prescan is a separate physical read under the same budget.
                             prescanRead.withReadBatchSizer(sizer);
                         }
-                        if (filterOnRead) {
+                        if (needsFilter) {
                             prescanRead.executeFilter();
                         }
                         return prescanRead;
                     });
         }
-        return createDataReader(dataSplit, queryAuthContext.authResult(), filterOnRead);
+        return createDataReader(dataSplit, queryAuthContext.authResult(), needsFilter);
     }
 }

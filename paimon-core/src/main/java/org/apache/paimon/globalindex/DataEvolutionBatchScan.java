@@ -30,6 +30,7 @@ import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.predicate.ArrayFieldContains;
 import org.apache.paimon.predicate.BBoxIntersects;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.LeafPredicate;
@@ -87,6 +88,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
     private final AppendBatchTableScan batchScan;
 
     private Predicate filter;
+    private Predicate evaluatedPredicate;
     private TopN topN;
     private Long pushDownLimit;
     // set when part of the filter reaches the reader only, so limit/TopN must not prune ahead of it
@@ -318,6 +320,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
     }
 
     private Plan planEager() {
+        evaluatedPredicate = null;
         RowRangeIndex rowRangeIndex = this.pushedRowRangeIndex;
         ScoreGetter scoreGetter = null;
         boolean globalIndexTopNCandidatesFound = false;
@@ -374,7 +377,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
         }
 
         List<Split> splits = batchScan.withRowRangeIndex(rowRangeIndex).plan().splits();
-        return wrapToIndexSplits(splits, rowRangeIndex, scoreGetter);
+        return wrapToIndexSplits(splits, rowRangeIndex, scoreGetter, evaluatedPredicate);
     }
 
     private Plan planWithFileGroupPruning(
@@ -669,8 +672,15 @@ public class DataEvolutionBatchScan implements DataTableScan {
             long lookupDuration = System.nanoTime() - lookupStart;
             if (result.isPresent()) {
                 long coverageStart = System.nanoTime();
-                GlobalIndexResult finalResult =
-                        result.get().result().or(scanner.unindexedRowsForEvaluation(result.get()));
+                GlobalIndexResult unindexed = scanner.unindexedRowsForEvaluation(result.get());
+                GlobalIndexResult finalResult = result.get().result().or(unindexed);
+                // Compound predicates may retain residuals; unindexed rows also need rechecking.
+                if (filter instanceof LeafPredicate
+                        && ((LeafPredicate) filter).function() instanceof ArrayFieldContains
+                        && filter.equals(globalIndexFilter)
+                        && unindexed.results().isEmpty()) {
+                    evaluatedPredicate = filter;
+                }
                 long coverageDuration = System.nanoTime() - coverageStart;
                 long totalDuration = System.nanoTime() - totalStart;
                 LOG.info(
@@ -759,19 +769,33 @@ public class DataEvolutionBatchScan implements DataTableScan {
 
     public static Plan wrapToIndexSplits(
             List<Split> splits, RowRangeIndex rowRangeIndex, ScoreGetter scoreGetter) {
+        return wrapToIndexSplits(splits, rowRangeIndex, scoreGetter, null);
+    }
+
+    private static Plan wrapToIndexSplits(
+            List<Split> splits,
+            RowRangeIndex rowRangeIndex,
+            ScoreGetter scoreGetter,
+            Predicate evaluatedPredicate) {
         List<Split> indexedSplits = new ArrayList<>();
         Function<Split, List<Split>> process =
-                split -> Collections.singletonList(wrap(split, rowRangeIndex, scoreGetter));
+                split ->
+                        Collections.singletonList(
+                                wrap(split, rowRangeIndex, scoreGetter, evaluatedPredicate));
         randomlyExecuteSequentialReturn(process, splits, null).forEachRemaining(indexedSplits::add);
         return () -> indexedSplits;
     }
 
     private static Split wrap(
-            Split split, final RowRangeIndex rowRangeIndex, ScoreGetter scoreGetter) {
+            Split split,
+            final RowRangeIndex rowRangeIndex,
+            ScoreGetter scoreGetter,
+            Predicate evaluatedPredicate) {
         if (split instanceof QueryAuthSplit) {
             QueryAuthSplit authSplit = (QueryAuthSplit) split;
             return new QueryAuthSplit(
-                    wrap(authSplit.split(), rowRangeIndex, scoreGetter), authSplit.authResult());
+                    wrap(authSplit.split(), rowRangeIndex, scoreGetter, null),
+                    authSplit.authResult());
         }
         if (split instanceof IndexedSplit) {
             return split;
@@ -809,6 +833,6 @@ public class DataEvolutionBatchScan implements DataTableScan {
             }
         }
 
-        return new IndexedSplit(dataSplit, expected, scores);
+        return new IndexedSplit(dataSplit, expected, scores, evaluatedPredicate);
     }
 }

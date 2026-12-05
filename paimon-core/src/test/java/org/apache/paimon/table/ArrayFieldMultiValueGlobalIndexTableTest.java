@@ -19,14 +19,17 @@
 package org.apache.paimon.table;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.catalog.TableQueryAuthResult;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexTestUtils;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataIncrement;
+import org.apache.paimon.predicate.NullTransform;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.Schema;
@@ -34,11 +37,16 @@ import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.QueryAuthSplit;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.InstantiationUtil;
+import org.apache.paimon.utils.JsonSerdeUtil;
+import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.Test;
 
@@ -94,7 +102,11 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends TableTestBase {
         assertThat(readIds(table, PredicateBuilder.and(keyOne, valueOne)))
                 .containsExactlyInAnyOrder(1, 2);
         assertThat(readIdsWithFallback(table, builder.isNull(1))).containsExactly(3);
-        write(table, GenericRow.of(6, array(GenericRow.of(1, 3))));
+        write(
+                table,
+                GenericRow.of(6, array(GenericRow.of(1, 3))),
+                GenericRow.of(7, array(GenericRow.of(2, 3))),
+                GenericRow.of(8, null));
         table = getTableDefault();
         assertThat(readIds(table, keyOne)).containsExactlyInAnyOrder(1, 2, 6);
         FileStoreTable fast =
@@ -104,6 +116,100 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends TableTestBase {
         assertThat(readIds(fast, keyOne)).containsExactlyInAnyOrder(1, 2);
         buildIndex(table);
         assertThat(readIds(getTableDefault(), keyOne)).containsExactlyInAnyOrder(1, 2, 6);
+    }
+
+    @Test
+    public void testExactIndexSkipsOnlyItsOwnPredicate() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        write(
+                table,
+                GenericRow.of(1, array(GenericRow.of(1, 2))),
+                GenericRow.of(2, array(GenericRow.of(2, 2))),
+                GenericRow.of(3, array(GenericRow.of(1, 3))));
+        buildIndex(table);
+        table = getTableDefault();
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate keyOne = builder.arrayFieldContains(1, "key", 1);
+        ReadBuilder read = table.newReadBuilder().withFilter(keyOne).withProjection(new int[] {0});
+        TableScan.Plan plan = read.newScan().plan();
+        assertEvaluated(plan, keyOne, true);
+        List<Split> restored = new ArrayList<>();
+        for (Split split : plan.splits()) {
+            restored.add(
+                    InstantiationUtil.deserializeObject(
+                            InstantiationUtil.serializeObject(split), getClass().getClassLoader()));
+        }
+        assertEvaluated(() -> restored, keyOne, true);
+        assertThat(projectedIds(read, () -> restored)).containsExactlyInAnyOrder(1, 3);
+
+        TableQueryAuthResult masked =
+                new TableQueryAuthResult(
+                        null,
+                        Collections.singletonMap(
+                                "tags", JsonSerdeUtil.toFlatJson(NullTransform.INSTANCE)));
+        List<Split> authed = new ArrayList<>();
+        for (Split split : restored) {
+            authed.add(new QueryAuthSplit(split, masked));
+        }
+        assertThat(projectedIds(read, () -> authed)).isEmpty();
+
+        FileStoreTable deferred =
+                table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.GLOBAL_INDEX_QUERY_IN_READER_ENABLED.key(), "true"));
+        ReadBuilder deferredRead =
+                deferred.newReadBuilder().withFilter(keyOne).withProjection(new int[] {0});
+        assertThat(projectedIds(deferredRead, deferredRead.newScan().plan()))
+                .containsExactlyInAnyOrder(1, 3);
+
+        Predicate residual = PredicateBuilder.and(keyOne, builder.equal(0, 3));
+        ReadBuilder changed =
+                table.newReadBuilder().withFilter(residual).withProjection(new int[] {0});
+        assertThat(projectedIds(changed, () -> restored)).containsExactly(3);
+        TableScan.Plan residualPlan = changed.newScan().plan();
+        assertEvaluated(residualPlan, residual, false);
+        assertThat(projectedIds(changed, residualPlan)).containsExactly(3);
+
+        // Publicly supplied candidates carry no proof that the filter was evaluated.
+        TableScan.Plan supplied =
+                read.newScan()
+                        .withGlobalIndexResult(
+                                GlobalIndexResult.fromRanges(
+                                        Collections.singletonList(new Range(0, 2))))
+                        .plan();
+        assertEvaluated(supplied, keyOne, false);
+        assertThat(projectedIds(read, supplied)).containsExactlyInAnyOrder(1, 3);
+
+        write(
+                table,
+                GenericRow.of(4, array(GenericRow.of(2, 1))),
+                GenericRow.of(5, array(GenericRow.of(1, 1))));
+        ReadBuilder incomplete =
+                getTableDefault().newReadBuilder().withFilter(keyOne).withProjection(new int[] {0});
+        TableScan.Plan incompletePlan = incomplete.newScan().plan();
+        assertEvaluated(incompletePlan, keyOne, false);
+        assertThat(projectedIds(incomplete, incompletePlan)).containsExactlyInAnyOrder(1, 3, 5);
+    }
+
+    private void assertEvaluated(TableScan.Plan plan, Predicate predicate, boolean expected) {
+        assertThat(plan.splits())
+                .isNotEmpty()
+                .allSatisfy(
+                        split -> {
+                            assertThat(split).isInstanceOf(IndexedSplit.class);
+                            assertThat(((IndexedSplit) split).evaluates(predicate))
+                                    .isEqualTo(expected);
+                        });
+    }
+
+    private List<Integer> projectedIds(ReadBuilder read, TableScan.Plan plan) throws Exception {
+        List<Integer> ids = new ArrayList<>();
+        read.newRead()
+                .executeFilter()
+                .createReader(plan)
+                .forEachRemaining(row -> ids.add(row.getInt(0)));
+        return ids;
     }
 
     private void buildIndex(FileStoreTable table) throws Exception {
