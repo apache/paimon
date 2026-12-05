@@ -38,6 +38,10 @@ public abstract class LeafFunction implements Serializable {
 
     @JsonCreator
     public static LeafFunction fromJson(String name) throws IOException {
+        if (name.startsWith(ArrayFieldContains.PREFIX)) {
+            return new ArrayFieldContains(
+                    Integer.parseInt(name.substring(ArrayFieldContains.PREFIX.length())));
+        }
         LeafFunction function = RegistryHolder.REGISTRY.get(name);
         if (function == null) {
             throw new IllegalArgumentException("Could not resolve leaf function '" + name + "'");

@@ -113,6 +113,13 @@ public class OffsetGlobalIndexReader implements ContainsRefiningGlobalIndexReade
     }
 
     @Override
+    public CompletableFuture<Optional<GlobalIndexResult>> visitArrayFieldContains(
+            FieldRef fieldRef, int fieldId, Object literal) {
+        return wrapped.visitArrayFieldContains(fieldRef, fieldId, literal)
+                .thenApply(this::applyOffset);
+    }
+
+    @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitArrayContains(
             FieldRef fieldRef, Object literal) {
         return wrapped.visitArrayContains(fieldRef, literal).thenApply(this::applyOffset);

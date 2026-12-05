@@ -235,7 +235,9 @@ class MultiValueBitmapIndexReaderTest {
                                                                 new DataField(
                                                                         4,
                                                                         "value",
-                                                                        DataTypes.INT())))),
+                                                                        DataTypes.ARRAY(
+                                                                                DataTypes
+                                                                                        .INT()))))),
                                         new Options()))
                 .isInstanceOf(UnsupportedOperationException.class)
                 .hasMessageContaining("not supported by global index");

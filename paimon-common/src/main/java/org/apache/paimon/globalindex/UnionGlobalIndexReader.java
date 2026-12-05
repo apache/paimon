@@ -116,6 +116,12 @@ public class UnionGlobalIndexReader implements ContainsRefiningGlobalIndexReader
     }
 
     @Override
+    public CompletableFuture<Optional<GlobalIndexResult>> visitArrayFieldContains(
+            FieldRef fieldRef, int fieldId, Object literal) {
+        return unionAsync(reader -> reader.visitArrayFieldContains(fieldRef, fieldId, literal));
+    }
+
+    @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitArrayContains(
             FieldRef fieldRef, Object literal) {
         return unionAsync(reader -> reader.visitArrayContains(fieldRef, literal));

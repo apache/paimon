@@ -38,8 +38,8 @@ For membership lookup, the index has these semantics:
   element cannot match; an empty contains-all literal safely falls back because the index cannot
   distinguish a null array from a non-null array with no indexed elements.
 
-The indexed column must be an `ARRAY` whose element type is supported by the global-index key
-serializer. A Multivalue index is single-column.
+The indexed column must be an `ARRAY` of supported scalar keys or rows with supported scalar
+fields (see below). A Multivalue index is single-column.
 
 For shared build, refresh, and coverage behavior, see
 [Manage Global Indexes](./manage-indexes).
@@ -95,6 +95,20 @@ Paimon automatically uses matching Multivalue global index files and maps their 
 Evolution splits. SQL engines use the index after their connector translates an array-membership
 expression to Paimon's `ARRAY_CONTAINS`, `ARRAYS_OVERLAP`, or `ARRAY_CONTAINS_ALL` predicate; that
 connector translation is separate from the Core index implementation.
+
+## Fields of Array Elements
+
+For `ARRAY<ROW<...>>`, build on the array column to index all direct scalar fields.
+Nested arrays, maps, and rows are not supported.
+
+```java
+// tags ARRAY<ROW<tag_id BIGINT, tag_value STRING>>
+Predicate filter = predicates.arrayFieldContains(tagsFieldIndex, "tag_id", 123L);
+```
+
+This matches any element with `tag_id = 123`; null values do not match.
+Separate predicates may match different elements, not necessarily the same tag.
+Ranges and full-text search are not supported. SQL connectors require separate predicate translation.
 
 ## Drop the Index
 

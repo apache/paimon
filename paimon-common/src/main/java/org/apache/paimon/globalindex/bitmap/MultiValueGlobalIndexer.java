@@ -20,7 +20,9 @@ package org.apache.paimon.globalindex.bitmap;
 
 import org.apache.paimon.compression.BlockCompressionFactory;
 import org.apache.paimon.compression.CompressOptions;
+import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.InternalArray;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -32,12 +34,16 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.InternalRowUtils;
 import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.Range;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 
@@ -57,8 +63,12 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
                 dataField.name(),
                 dataField.type());
         this.elementType = ((ArrayType) dataField.type()).getElementType();
-        this.keySerializer = KeySerializer.create(elementType);
-        this.keyExtractor = new ArrayElementKeyExtractor(elementType);
+        if (elementType instanceof RowType) {
+            this.keyExtractor = new RowElementKeyExtractor((RowType) elementType);
+        } else {
+            this.keyExtractor = new ArrayElementKeyExtractor(elementType);
+        }
+        this.keySerializer = KeySerializer.create(keyExtractor.keyType());
         this.dictionaryBlockSize =
                 (int) options.get(MultiValueGlobalIndexOptions.DICTIONARY_BLOCK_SIZE).getBytes();
         CompressOptions compressOptions =
@@ -88,7 +98,65 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
             @Nullable List<Range> rowRanges,
             ExecutorService executor) {
         return new MultiValueBitmapIndexReader(
-                fileReader, files, keySerializer, totalRowCount, executor);
+                fileReader, files, keySerializer, totalRowCount, executor, elementType);
+    }
+
+    static BinaryString fieldKey(int fieldId, KeySerializer serializer, Object value) {
+        byte[] bytes = serializer.serialize(value);
+        return BinaryString.fromBytes(
+                ByteBuffer.allocate(Integer.BYTES + bytes.length)
+                        .putInt(fieldId)
+                        .put(bytes)
+                        .array());
+    }
+
+    private static class RowElementKeyExtractor implements GlobalIndexKeyExtractor {
+        private static final long serialVersionUID = 1L;
+        private final RowType rowType;
+        private transient KeySerializer[] serializers;
+
+        private RowElementKeyExtractor(RowType rowType) {
+            this.rowType = rowType;
+            // Reject unsupported children before building any index files.
+            for (DataField field : rowType.getFields()) {
+                KeySerializer.create(field.type());
+            }
+        }
+
+        @Override
+        public DataType keyType() {
+            return DataTypes.STRING();
+        }
+
+        @Override
+        public void extract(@Nullable Object sourceValue, KeyConsumer consumer) throws IOException {
+            if (sourceValue == null) {
+                return;
+            }
+            if (serializers == null) {
+                serializers =
+                        rowType.getFields().stream()
+                                .map(field -> KeySerializer.create(field.type()))
+                                .toArray(KeySerializer[]::new);
+            }
+            InternalArray array = (InternalArray) sourceValue;
+            for (int i = 0; i < array.size(); i++) {
+                if (array.isNullAt(i)) {
+                    continue;
+                }
+                InternalRow row = array.getRow(i, rowType.getFieldCount());
+                for (int j = 0; j < rowType.getFieldCount(); j++) {
+                    if (!row.isNullAt(j)) {
+                        DataField field = rowType.getFields().get(j);
+                        consumer.accept(
+                                fieldKey(
+                                        field.id(),
+                                        serializers[j],
+                                        InternalRowUtils.get(row, j, field.type())));
+                    }
+                }
+            }
+        }
     }
 
     private static class ArrayElementKeyExtractor implements GlobalIndexKeyExtractor {

@@ -24,6 +24,9 @@ import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.RowType;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -38,6 +41,7 @@ import java.util.concurrent.ExecutorService;
 public class MultiValueBitmapIndexReader implements GlobalIndexReader {
 
     private final KeySerializer keySerializer;
+    private final DataType elementType;
     private final LazyFilteredBitmapReader bitmapReader;
 
     MultiValueBitmapIndexReader(
@@ -45,11 +49,29 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
             List<GlobalIndexIOMeta> files,
             KeySerializer keySerializer,
             long totalRowCount,
-            ExecutorService executor) {
+            ExecutorService executor,
+            DataType elementType) {
+        this.elementType = elementType;
         this.keySerializer = keySerializer;
         this.bitmapReader =
                 new LazyFilteredBitmapReader(
                         fileReader, files, keySerializer, 0, totalRowCount, executor);
+    }
+
+    @Override
+    public CompletableFuture<Optional<GlobalIndexResult>> visitArrayFieldContains(
+            FieldRef fieldRef, int fieldId, Object literal) {
+        if (!(elementType instanceof RowType)) {
+            return unsupported();
+        }
+        DataField child = ((RowType) elementType).getField(fieldId);
+        if (literal == null) {
+            return CompletableFuture.completedFuture(Optional.of(GlobalIndexResult.createEmpty()));
+        }
+        return bitmapReader.visitEqual(
+                fieldRef,
+                MultiValueGlobalIndexer.fieldKey(
+                        fieldId, KeySerializer.create(child.type()), literal));
     }
 
     @Override
@@ -65,18 +87,27 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitArrayContains(
             FieldRef fieldRef, Object literal) {
+        if (elementType instanceof RowType) {
+            return unsupported();
+        }
         return bitmapReader.visitEqual(fieldRef, literal);
     }
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitArraysOverlap(
             FieldRef fieldRef, List<Object> literals) {
+        if (elementType instanceof RowType) {
+            return unsupported();
+        }
         return bitmapReader.visitIn(fieldRef, literals);
     }
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitArrayContainsAll(
             FieldRef fieldRef, List<Object> literals) {
+        if (elementType instanceof RowType) {
+            return unsupported();
+        }
         if (literals.isEmpty()) {
             return unsupported();
         }
