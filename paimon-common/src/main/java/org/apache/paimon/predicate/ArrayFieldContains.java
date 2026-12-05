@@ -69,11 +69,14 @@ public class ArrayFieldContains extends LeafBinaryFunction {
         }
         checkArgument(literals != null && literals.size() == 1, "Expected one array-field literal");
         Object literal = literals.get(0);
+        checkArgument(
+                literal == null || literal instanceof String,
+                "Decimal JSON literal must be a string (or null)");
         // Validate the original decimal before the generic converter can round it.
         return Collections.singletonList(
                 literal == null
                         ? null
-                        : normalizeDecimal((DecimalType) type, new BigDecimal(literal.toString())));
+                        : normalizeDecimal((DecimalType) type, new BigDecimal((String) literal)));
     }
 
     private static Decimal normalizeDecimal(DecimalType type, BigDecimal literal) {

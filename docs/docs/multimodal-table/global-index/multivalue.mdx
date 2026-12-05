@@ -109,6 +109,7 @@ Predicate filter = predicates.arrayFieldContains(tagsFieldIndex, "tag_id", 123L)
 This matches any element with `tag_id = 123`; null values do not match.
 Separate predicates may match different elements, not necessarily the same tag.
 Ranges and full-text search are not supported. SQL connectors require separate predicate translation.
+For array-field predicate JSON, encode Decimal literals as strings (for example, `"1.00"`); JSON numbers are rejected to avoid precision loss.
 
 ## Drop the Index
 
