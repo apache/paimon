@@ -80,7 +80,7 @@ public class LeafPredicate implements Predicate {
     public LeafPredicate(Transform transform, LeafFunction function, List<Object> literals) {
         this.transform = transform;
         this.function = function;
-        this.literals = literals;
+        this.literals = function.normalizeLiterals(transform.outputType(), literals);
     }
 
     public static LeafPredicate of(

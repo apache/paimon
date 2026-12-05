@@ -18,13 +18,20 @@
 
 package org.apache.paimon.predicate;
 
+import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.DecimalType;
+import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.TimestampType;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 
@@ -51,6 +58,34 @@ public class ArrayFieldContains extends LeafBinaryFunction {
         DataType element = ((ArrayType) type).getElementType();
         checkArgument(element instanceof RowType, "Expected ARRAY<ROW>, got %s", type);
         return (RowType) element;
+    }
+
+    @Override
+    public List<Object> normalizeLiterals(DataType fieldType, List<Object> literals) {
+        checkArgument(literals.size() == 1, "Expected one array-field literal");
+        Object literal = literals.get(0);
+        if (literal == null) {
+            return literals;
+        }
+        DataType type = literalType(fieldType);
+        Object normalized = literal;
+        if (type instanceof DecimalType) {
+            DecimalType decimalType = (DecimalType) type;
+            normalized =
+                    Decimal.fromBigDecimal(
+                            ((Decimal) literal).toBigDecimal(),
+                            decimalType.getPrecision(),
+                            decimalType.getScale());
+            if (normalized != null && compareLiteral(type, literal, normalized) != 0) {
+                normalized = null;
+            }
+        } else if ((type instanceof TimestampType || type instanceof LocalZonedTimestampType)
+                && Timestamp.isCompact(DataTypeChecks.getPrecision(type))
+                && ((Timestamp) literal).getNanoOfMillisecond() != 0) {
+            normalized = null;
+        }
+        // Null means no match; never round an unrepresentable equality to another value.
+        return Collections.singletonList(normalized);
     }
 
     @Override

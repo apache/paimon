@@ -249,6 +249,42 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends TableTestBase {
                         .withFilter(predicate)
                         .withProjection(new int[] {0});
         assertThat(projectedIds(read, read.newScan().plan())).isEqualTo(expected);
+        Predicate restoredPredicate = InstantiationUtil.clone(predicate);
+        assertThat(restoredPredicate).isEqualTo(predicate);
+        if (type instanceof org.apache.paimon.types.DecimalType || literal instanceof Timestamp) {
+            Predicate jsonPredicate =
+                    JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(predicate), Predicate.class);
+            assertThat(jsonPredicate).isEqualTo(predicate);
+        }
+        ReadBuilder restoredRead =
+                getTableDefault()
+                        .newReadBuilder()
+                        .withFilter(restoredPredicate)
+                        .withProjection(new int[] {0});
+        assertThat(projectedIds(restoredRead, restoredRead.newScan().plan())).isEqualTo(expected);
+        for (boolean deferred : new boolean[] {false, true}) {
+            FileStoreTable source =
+                    getTableDefault()
+                            .copy(
+                                    Collections.singletonMap(
+                                            CoreOptions.GLOBAL_INDEX_QUERY_IN_READER_ENABLED.key(),
+                                            String.valueOf(deferred)));
+            ReadBuilder splitRead =
+                    source.newReadBuilder().withFilter(predicate).withProjection(new int[] {0});
+            List<Split> restoredSplits = new ArrayList<>();
+            for (Split split : splitRead.newScan().plan().splits()) {
+                restoredSplits.add(InstantiationUtil.clone(split));
+            }
+            assertThat(projectedIds(splitRead, () -> restoredSplits)).isEqualTo(expected);
+            if (type instanceof org.apache.paimon.types.DecimalType && matches) {
+                Predicate different =
+                        new PredicateBuilder(source.rowType())
+                                .arrayFieldContains(1, "value", decimal("0.10", 8, 2));
+                ReadBuilder differentRead =
+                        source.newReadBuilder().withFilter(different).withProjection(new int[] {0});
+                assertThat(projectedIds(differentRead, () -> restoredSplits)).isEmpty();
+            }
+        }
     }
 
     private static Stream<Arguments> literalEqualityCases() {

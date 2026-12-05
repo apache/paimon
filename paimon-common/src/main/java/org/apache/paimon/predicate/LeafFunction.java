@@ -102,6 +102,11 @@ public abstract class LeafFunction implements Serializable {
 
     public abstract Optional<LeafFunction> negate();
 
+    /** Normalizes literals before evaluation and serialization. */
+    public List<Object> normalizeLiterals(DataType fieldType, List<Object> literals) {
+        return literals;
+    }
+
     /** Returns the type used to serialize literals for a field of the given type. */
     public DataType literalType(DataType fieldType) {
         return fieldType;
