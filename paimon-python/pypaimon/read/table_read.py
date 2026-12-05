@@ -60,6 +60,10 @@ class TableRead:
         self.table: "FileStoreTable" = table
         from pypaimon.read.read_dispatch import validate_read_backend
         validate_read_backend(self)
+        if predicate is not None and not predicate_field_names(predicate):
+            if not predicate.test(None):
+                limit = 0
+            predicate = None
         self.predicate = predicate
         self.read_type = read_type
         self.output_projection = output_projection

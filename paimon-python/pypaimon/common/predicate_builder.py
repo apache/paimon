@@ -121,17 +121,37 @@ class PredicateBuilder:
         return predicate
 
     @staticmethod
+    def always_true() -> Predicate:
+        """Create a predicate that matches every row."""
+        return Predicate('alwaysTrue', None, None, [])
+
+    @staticmethod
+    def always_false() -> Predicate:
+        """Create a predicate that matches no rows."""
+        return Predicate('alwaysFalse', None, None, [])
+
+    @staticmethod
     def and_predicates(predicates: List[Predicate]) -> Optional[Predicate]:
         """Create an AND predicate from multiple predicates."""
         if len(predicates) == 0:
             return None
-        if len(predicates) == 1:
-            return predicates[0]
+        filtered = []
+        for predicate in predicates:
+            constant = predicate.constant_value()
+            if constant is True:
+                continue
+            if constant is False:
+                return PredicateBuilder.always_false()
+            filtered.append(predicate)
+        if not filtered:
+            return PredicateBuilder.always_true()
+        if len(filtered) == 1:
+            return filtered[0]
         return Predicate(
             method='and',
             index=None,
             field=None,
-            literals=predicates
+            literals=filtered
         )
 
     @staticmethod
@@ -139,11 +159,21 @@ class PredicateBuilder:
         """Create an OR predicate from multiple predicates."""
         if len(predicates) == 0:
             return None
-        if len(predicates) == 1:
-            return predicates[0]
+        filtered = []
+        for predicate in predicates:
+            constant = predicate.constant_value()
+            if constant is False:
+                continue
+            if constant is True:
+                return PredicateBuilder.always_true()
+            filtered.append(predicate)
+        if not filtered:
+            return PredicateBuilder.always_false()
+        if len(filtered) == 1:
+            return filtered[0]
         return Predicate(
             method='or',
             index=None,
             field=None,
-            literals=predicates
+            literals=filtered
         )

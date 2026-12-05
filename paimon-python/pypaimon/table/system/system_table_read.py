@@ -197,6 +197,8 @@ class SystemTableRead:
             if current.method in ("and", "or"):
                 pending.extend(current.literals or [])
                 continue
+            if current.constant_value() is not None:
+                continue
             if current.method not in Predicate.testers:
                 raise ValueError("Unsupported predicate method: " + current.method)
             if current.method in _COMPARISON_NEEDS_SCALAR:

@@ -74,6 +74,14 @@ class Predicate:
 
     testers: ClassVar[Dict[str, Any]] = {}
 
+    def constant_value(self) -> Optional[bool]:
+        """Return the value of a constant leaf, or None for other predicates."""
+        if self.method == 'alwaysTrue':
+            return True
+        if self.method == 'alwaysFalse':
+            return False
+        return None
+
     def new_index(self, index: int):
         return Predicate(
             method=self.method,
@@ -96,6 +104,9 @@ class Predicate:
         if self.method == 'or':
             t = any(p.test(record) for p in self.literals)
             return t
+        constant = self.constant_value()
+        if constant is not None:
+            return constant
         field_value = record.get_field(self.index)
         tester = Predicate.testers.get(self.method)
         if tester:
@@ -108,6 +119,9 @@ class Predicate:
             return all(p.test_by_simple_stats(stat, row_count) for p in self.literals)
         if self.method == 'or':
             return any(p.test_by_simple_stats(stat, row_count) for p in self.literals)
+        constant = self.constant_value()
+        if constant is not None:
+            return constant
         if self.field_path and len(self.field_path) > 1:
             # Parent ROW stats do not describe a nested field transform.
             return True
@@ -153,6 +167,9 @@ class Predicate:
 
     def to_arrow(self, schema: Optional[pyarrow.Schema] = None) -> Any:
         """Convert to Arrow, using the input schema for exact decimal comparisons."""
+        constant = self.constant_value()
+        if constant is not None:
+            return pyarrow_dataset.scalar(constant)
         if self.method == 'and':
             return _combine_arrow_expressions(
                 [

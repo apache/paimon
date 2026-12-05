@@ -130,6 +130,18 @@ def test_single_and_batch_search_match_python(vector_table, metric, filtered):
         assert len(rows) == 3
 
 
+def test_indexed_vector_search_with_constant_filters(vector_table):
+    vector_table.create_global_index('embedding', index_type='ivf-flat', options={
+        'ivf-flat.dimension': '2', 'ivf-flat.nlist': '1', 'ivf-flat.distance.metric': 'l2'})
+    native = vector_table.copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
+    pb = native.new_read_builder().new_predicate_builder()
+
+    expected = _scores(_single(native, limit=6).execute_local())
+    assert len(expected) == 5
+    assert _scores(_single(native, limit=6).with_filter(pb.always_true()).execute_local()) == expected
+    assert _single(native, limit=6).with_filter(pb.always_false()).execute_local().is_empty()
+
+
 @pytest.mark.parametrize('empty', ['table', 'filter', 'partition'])
 def test_empty_search_keeps_batch_arity(vector_table, rest_catalog, empty):
     native = vector_table.copy({'read.native.enabled': 'true'})

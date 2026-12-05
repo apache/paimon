@@ -35,6 +35,29 @@ _FLOATING_POINT_TYPES = frozenset(['FLOAT', 'DOUBLE'])
 _MAX_ARROW_FILTER_LEAVES = 256
 
 
+def simplify_filter(predicate: Optional[Predicate]) -> Optional[Predicate]:
+    """Fold constants without changing the caller's predicate. None means no filter."""
+    if predicate is None or predicate.constant_value() is True:
+        return None
+    if predicate.method not in ('and', 'or'):
+        return predicate
+    is_and = predicate.method == 'and'
+    children = []
+    for child in predicate.literals or []:
+        child = simplify_filter(child)
+        if child is None:
+            if not is_and:
+                return None
+        elif child.constant_value() is False:
+            if is_and:
+                return child
+        else:
+            children.append(child)
+    if not children:
+        return None if is_and else PredicateBuilder.always_false()
+    return children[0] if len(children) == 1 else predicate.new_literals(children)
+
+
 def extract_partition_spec_from_predicate(
     predicate: Predicate, partition_keys: List[str]
 ) -> Optional[Dict[str, str]]:
@@ -105,6 +128,8 @@ def rewrite_predicate_indices(
 
 
 def _rewrite_by_name(p: Predicate, name_to_pos: Dict[str, int]) -> Predicate:
+    if p.constant_value() is not None:
+        return p
     if p.method == 'and' or p.method == 'or':
         return p.new_literals(
             [_rewrite_by_name(c, name_to_pos) for c in (p.literals or [])]
@@ -119,8 +144,8 @@ def _rewrite_by_name(p: Predicate, name_to_pos: Dict[str, int]) -> Predicate:
 
 
 def _change_index(input_predicate: Predicate, mapping: Dict[int, int]):
-    if not input_predicate:
-        return None
+    if input_predicate is None or input_predicate.constant_value() is not None:
+        return input_predicate
 
     if input_predicate.method == 'and' or input_predicate.method == 'or':
         predicates: list[Predicate] = input_predicate.literals

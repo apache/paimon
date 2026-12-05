@@ -49,6 +49,61 @@ def _random_format():
     return random.choice(['parquet', 'avro', 'orc'])
 
 
+@pytest.mark.parametrize('value', [True, False])
+def test_constant_predicate(value):
+    from pypaimon.read.push_down_utils import predicate_field_names
+
+    pred = PredicateBuilder.always_true() if value else PredicateBuilder.always_false()
+    assert predicate_field_names(pred) == set()
+    assert pred.test(GenericRow([], [])) is value
+    assert pred.test_by_simple_stats(SimpleStats.empty_stats(), 3) is value
+    data = pa.table({'id': [1, 2, None]})
+    assert ds.dataset(data).to_table(filter=pred.to_arrow()).num_rows == (3 if value else 0)
+
+
+@pytest.mark.parametrize('method,value,expected', [
+    ('and', True, None), ('and', False, False),
+    ('or', False, None), ('or', True, True),
+])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_combine_constant_predicates(method, value, expected, reverse):
+    fields = [DataField(0, 'id', AtomicType('INT'))]
+    pb = PredicateBuilder(fields)
+    constant = pb.always_true() if value else pb.always_false()
+    equal = pb.equal('id', 2)
+    children = [equal, constant] if reverse else [constant, equal]
+    original = list(children)
+    combine = pb.and_predicates if method == 'and' else pb.or_predicates
+    predicate = combine(children)
+    if expected is None:
+        assert predicate is equal
+        assert [predicate.test(GenericRow([i], fields)) for i in (1, 2)] == [False, True]
+    else:
+        assert predicate.constant_value() is expected
+        assert predicate.test(None) is expected
+    assert children == original
+
+
+@pytest.mark.parametrize('method,value', [('and', True), ('or', False)])
+def test_combine_constant_predicates_preserves_children(method, value):
+    pb = PredicateBuilder([DataField(0, 'id', AtomicType('INT'))])
+    combine = pb.and_predicates if method == 'and' else pb.or_predicates
+    constant = pb.always_true() if value else pb.always_false()
+    first, second = pb.equal('id', 1), pb.equal('id', 2)
+    children = [constant, first, constant, second]
+    predicate = combine(children)
+    assert predicate.method == method
+    assert predicate.literals == [first, second]
+    assert predicate.literals[0] is first
+    assert predicate.literals[1] is second
+    assert children == [constant, first, constant, second]
+    assert combine([]) is None
+    assert combine([first]) is first
+    assert combine([constant]).constant_value() is value
+    assert combine([constant, constant]).constant_value() is value
+    assert combine([pb.always_true(), pb.always_false()]).constant_value() is (not value)
+
+
 @pytest.mark.parametrize('data_type', ['FLOAT', 'DOUBLE'])
 @pytest.mark.parametrize('method,arity,finite_result', [
     ('equal', 1, True), ('notEqual', 1, False),
@@ -245,6 +300,29 @@ class PredicateTest(unittest.TestCase):
         with self.assertRaises(ValueError) as e:
             predicate_builder.equal('f2', 'a')
         self.assertEqual(str(e.exception), "The field f2 is not in field list ['f0', 'f1'].")
+
+    def test_constant_reader_on_unfiltered_splits(self):
+        for name in ('default.test_append', 'default.test_pk'):
+            table = self.catalog.get_table(name)
+            for columns in (['f1'], []):
+                rb = table.new_read_builder().with_projection(columns)
+                splits = rb.new_scan().plan().splits()
+                self.assertTrue(splits)
+                expected = rb.new_read().to_arrow(splits)
+                expected_rows = sum(1 for _ in rb.new_read().to_iterator(splits))
+                for predicate, value in ((PredicateBuilder.always_true(), True),
+                                         (PredicateBuilder.always_false(), False),
+                                         ('FALSE OR FALSE', False),
+                                         ('f0 = 2 AND FALSE', False),
+                                         ('f0 = 2 OR TRUE', True)):
+                    read = rb.with_filter(predicate).new_read()
+                    planned = rb.new_scan().plan().splits()
+                    result = expected if value else expected.slice(0, 0)
+                    self.assertTrue(read.to_arrow(planned).equals(result))
+                    self.assertTrue(read.to_arrow(splits).equals(result))
+                    self.assertEqual(sum(1 for _ in read.to_iterator(splits)), expected_rows if value else 0)
+                    batches = read.to_arrow_batch_reader(splits)
+                    self.assertTrue(batches.read_all().equals(result))
 
     def test_exclude_predicate_with_fields(self):
         from pypaimon.read.push_down_utils import exclude_predicate_with_fields
