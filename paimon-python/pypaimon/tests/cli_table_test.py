@@ -1290,6 +1290,62 @@ class CliTableTest(unittest.TestCase):
                     self.assertIn('not supported on a query-auth table', err)
         paths.assert_not_called()
 
+    def test_cli_table_inspects_index_metadata_for_a_snapshot(self):
+        from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
+        from pypaimon.index.index_file_meta import IndexFileMeta
+        from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+        from pypaimon.manifest.index_manifest_file import IndexManifestFile
+
+        identifier, table = self._create_snapshot_table(snapshots=[])
+        partition = GenericRow([], [])
+        index_manifest = IndexManifestFile(table).write([
+            IndexManifestEntry(0, partition, 0, IndexFileMeta(
+                index_type='BTREE', file_name='idx-range', file_size=123, row_count=3,
+                global_index_meta=GlobalIndexMeta(2**53 + 1, 2**53 + 3, 0))),
+            IndexManifestEntry(0, partition, 0, IndexFileMeta(
+                index_type='HASH', file_name='idx-hash', file_size=64, row_count=3)),
+        ])
+        manager = table.snapshot_manager()
+        table.file_io.mkdirs(manager.snapshot_dir)
+        for snapshot in (self._snapshot(1, index_manifest=index_manifest), self._snapshot(2)):
+            table.file_io.try_to_write_atomic(manager.get_snapshot_path(snapshot.id), JSON.to_json(snapshot))
+        table.file_io.try_to_write_atomic(manager.latest_file, '2')
+
+        result = json.loads(self._run_table_command_success(
+            'indexes', identifier, '--snapshot-id', '1', '--limit', '1', '-f', 'json'))
+        self.assertEqual((identifier, 1), (result['table'], result['snapshot_id']))
+        row, = result['indexes']
+        self.assertEqual(('idx-range', 'BTREE', 2**53 + 1, 2**53 + 3, None),
+                         (row['file_name'], row['index_type'], row['row_range_start'], row['row_range_end'],
+                          row['dv_ranges']))
+        output = self._run_table_command_success('indexes', identifier, '--snapshot-id', '1', '-l', '1')
+        header, index = output.splitlines()
+        self.assertEqual('snapshot_id', header.split()[0])
+        self.assertEqual('1', index.split()[0])
+        self.assertIn(str(2**53 + 1), index.split())
+        self.assertIn('idx-range', index.split())
+        self.assertEqual(f"No indexes found for table '{identifier}' (snapshot 2).",
+                         self._run_table_command_success('indexes', identifier).strip())
+        result = json.loads(self._run_table_command_success('indexes', identifier, '-f', 'json'))
+        self.assertEqual(dict(table=identifier, snapshot_id=2, indexes=[]), result)
+
+    def test_cli_table_file_key_ranges_reads_live_files(self):
+        identifier, _, entry = self._create_manifest_table()
+        result = json.loads(self._run_table_command_success(
+            'file-key-ranges', identifier, '--snapshot-id', '1', '-f', 'json'
+        ))
+        self.assertEqual((identifier, 1), (result['table'], result['snapshot_id']))
+        self.assertEqual([entry.file.file_name],
+                         [os.path.basename(row['file_path']) for row in result['file_key_ranges']])
+        output = self._run_table_command_success('file-key-ranges', identifier, '--limit', '1')
+        header, file = output.splitlines()
+        self.assertEqual('snapshot_id', header.split()[0])
+        self.assertEqual('2', file.split()[0])
+        for command in ('indexes', 'file-key-ranges'):
+            out, err, code = self._run_table_command(command, identifier, '--snapshot-id', '999')
+            self.assertEqual(('', 1), (out, code))
+            self.assertIn('999', err)
+
     def test_cli_table_file_parquet_metadata_and_formats(self):
         import pyarrow.parquet as pq
 
