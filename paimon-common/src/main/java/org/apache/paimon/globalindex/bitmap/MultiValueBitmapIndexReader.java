@@ -18,14 +18,17 @@
 
 package org.apache.paimon.globalindex.bitmap;
 
+import org.apache.paimon.data.Decimal;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
+import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.RowType;
 
 import java.io.IOException;
@@ -36,6 +39,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
+
+import static org.apache.paimon.predicate.CompareUtils.compareLiteral;
 
 /** Exposes array-element membership over the bitmap global index format. */
 public class MultiValueBitmapIndexReader implements GlobalIndexReader {
@@ -68,10 +73,26 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
         if (literal == null) {
             return CompletableFuture.completedFuture(Optional.of(GlobalIndexResult.createEmpty()));
         }
+        Object key = literal;
+        if (child.type() instanceof DecimalType) {
+            DecimalType type = (DecimalType) child.type();
+            key =
+                    Decimal.fromBigDecimal(
+                            ((Decimal) literal).toBigDecimal(),
+                            type.getPrecision(),
+                            type.getScale());
+            if (key == null || compareLiteral(child.type(), literal, key) != 0) {
+                return unsupported();
+            }
+        }
+        KeySerializer serializer = KeySerializer.create(child.type());
+        // Only return exact matches: encoding must not truncate the query's precision.
+        Object decoded = serializer.deserialize(MemorySlice.wrap(serializer.serialize(key)));
+        if (compareLiteral(child.type(), literal, decoded) != 0) {
+            return unsupported();
+        }
         return bitmapReader.visitEqual(
-                fieldRef,
-                MultiValueGlobalIndexer.fieldKey(
-                        fieldId, KeySerializer.create(child.type()), literal));
+                fieldRef, MultiValueGlobalIndexer.fieldKey(fieldId, serializer, key));
     }
 
     @Override

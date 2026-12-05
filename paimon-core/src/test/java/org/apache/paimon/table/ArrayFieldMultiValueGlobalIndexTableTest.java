@@ -20,8 +20,10 @@ package org.apache.paimon.table;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.TableQueryAuthResult;
+import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.globalindex.ScanResult;
@@ -42,6 +44,7 @@ import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
@@ -49,11 +52,16 @@ import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -210,6 +218,84 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends TableTestBase {
                 .createReader(plan)
                 .forEachRemaining(row -> ids.add(row.getInt(0)));
         return ids;
+    }
+
+    @ParameterizedTest
+    @MethodSource("literalEqualityCases")
+    public void testLiteralEqualityBeforeAndAfterIndex(
+            DataType type, Object stored, Object literal, boolean matches) throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column(
+                                "tags",
+                                DataTypes.ARRAY(RowType.of(new DataField(10, "value", type))))
+                        .option("bucket", "-1")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.GLOBAL_INDEX_ENABLED.key(), "true")
+                        .build();
+        catalog.createTable(identifier(), schema, false);
+        FileStoreTable table = getTableDefault();
+        write(table, GenericRow.of(1, array(GenericRow.of(stored))), GenericRow.of(2, null));
+        Predicate predicate =
+                new PredicateBuilder(table.rowType()).arrayFieldContains(1, "value", literal);
+        List<Integer> expected = matches ? Collections.singletonList(1) : Collections.emptyList();
+        assertThat(readIdsWithFallback(table, predicate)).isEqualTo(expected);
+        buildIndex(table);
+        ReadBuilder read =
+                getTableDefault()
+                        .newReadBuilder()
+                        .withFilter(predicate)
+                        .withProjection(new int[] {0});
+        assertThat(projectedIds(read, read.newScan().plan())).isEqualTo(expected);
+    }
+
+    private static Stream<Arguments> literalEqualityCases() {
+        return Stream.of(
+                Arguments.of(
+                        DataTypes.DECIMAL(8, 2), decimal("1.00", 8, 2), decimal("1.0", 8, 1), true),
+                Arguments.of(
+                        DataTypes.DECIMAL(8, 2),
+                        decimal("1.00", 8, 2),
+                        decimal("1.001", 8, 3),
+                        false),
+                Arguments.of(
+                        DataTypes.DECIMAL(8, 2),
+                        decimal("1.00", 8, 2),
+                        decimal("1000000000000000000", 20, 0),
+                        false),
+                Arguments.of(
+                        DataTypes.DECIMAL(20, 2),
+                        decimal("1.00", 20, 2),
+                        decimal("1.0", 20, 1),
+                        true),
+                Arguments.of(
+                        DataTypes.TIMESTAMP(3),
+                        Timestamp.fromEpochMillis(10),
+                        Timestamp.fromEpochMillis(10, 1),
+                        false),
+                Arguments.of(
+                        DataTypes.TIMESTAMP(3),
+                        Timestamp.fromEpochMillis(10),
+                        Timestamp.fromEpochMillis(10),
+                        true),
+                Arguments.of(
+                        DataTypes.TIMESTAMP(9),
+                        Timestamp.fromEpochMillis(10, 1),
+                        Timestamp.fromEpochMillis(10, 1),
+                        true),
+                Arguments.of(
+                        DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3),
+                        Timestamp.fromEpochMillis(10),
+                        Timestamp.fromEpochMillis(10, 1),
+                        false),
+                Arguments.of(DataTypes.FLOAT(), Float.NaN, Float.intBitsToFloat(0x7fc00001), true),
+                Arguments.of(DataTypes.DOUBLE(), -0.0d, 0.0d, false));
+    }
+
+    private static Decimal decimal(String value, int precision, int scale) {
+        return Decimal.fromBigDecimal(new BigDecimal(value), precision, scale);
     }
 
     private void buildIndex(FileStoreTable table) throws Exception {
