@@ -47,6 +47,8 @@ import org.apache.flink.connector.testutils.source.reader.TestingSplitEnumerator
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -57,6 +59,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.apache.flink.connector.testutils.source.reader.TestingSplitEnumeratorContext.SplitAssignmentState;
@@ -64,6 +71,8 @@ import static org.apache.paimon.io.DataFileTestUtils.fromMinMax;
 import static org.apache.paimon.io.DataFileTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /** Unit tests for the {@link ContinuousFileSplitEnumerator}. */
 public class ContinuousFileSplitEnumeratorTest
@@ -920,6 +929,46 @@ public class ContinuousFileSplitEnumeratorTest
 
         Assertions.assertThat(enumerator.splitAssigner.remainingSplits().size()).isEqualTo(15 * 2);
         Assertions.assertThat(enumerator.splitAssigner.numberOfRemainingSplits()).isEqualTo(15 * 2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {-1, 1})
+    public void testCheckpointCompletesWhilePlanning(int maxSnapshotCount) throws Exception {
+        CountDownLatch planningStarted = new CountDownLatch(1);
+        CountDownLatch releasePlanning = new CountDownLatch(1);
+        StreamTableScan scan = mock(StreamTableScan.class);
+        when(scan.plan())
+                .thenAnswer(
+                        invocation -> {
+                            planningStarted.countDown();
+                            releasePlanning.await();
+                            return new DataFilePlan(Collections.emptyList());
+                        });
+        ContinuousFileSplitEnumerator enumerator =
+                new Builder()
+                        .setSplitEnumeratorContext(getSplitEnumeratorContext(1))
+                        .setScan(scan)
+                        .withMaxSnapshotCount(maxSnapshotCount)
+                        .build();
+        enumerator.snapshotState(1L);
+
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> planning = executor.submit(enumerator::scanNextSnapshot);
+            assertThat(planningStarted.await(10, TimeUnit.SECONDS)).isTrue();
+            Future<?> checkpoint =
+                    executor.submit(
+                            () -> {
+                                enumerator.notifyCheckpointComplete(1L);
+                                return null;
+                            });
+            checkpoint.get(10, TimeUnit.SECONDS);
+            releasePlanning.countDown();
+            planning.get(10, TimeUnit.SECONDS);
+        } finally {
+            releasePlanning.countDown();
+            executor.shutdownNow();
+        }
     }
 
     @Test

@@ -56,6 +56,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
@@ -92,7 +93,7 @@ public class ContinuousFileSplitEnumerator
 
     private boolean stopTriggerScan = false;
 
-    private long handledSnapshotCount = 0;
+    private final AtomicLong handledSnapshotCount = new AtomicLong();
 
     private final int maxSnapshotCount;
 
@@ -234,8 +235,8 @@ public class ContinuousFileSplitEnumerator
         resetHandledSnapshotCount();
     }
 
-    protected synchronized void resetHandledSnapshotCount() {
-        handledSnapshotCount = 0;
+    protected void resetHandledSnapshotCount() {
+        handledSnapshotCount.set(0);
     }
 
     // ------------------------------------------------------------------------
@@ -247,21 +248,20 @@ public class ContinuousFileSplitEnumerator
         if (splitAssigner.numberOfRemainingSplits() >= splitMaxNum) {
             return Optional.empty();
         }
-        if (maxSnapshotCount > 0 && handledSnapshotCount >= maxSnapshotCount) {
+        long snapshotCount = handledSnapshotCount.get();
+        if (maxSnapshotCount > 0 && snapshotCount >= maxSnapshotCount) {
             LOG.debug(
                     "There is {} in-flight snapshot, pending to scan next snapshot.",
-                    handledSnapshotCount);
+                    snapshotCount);
             return Optional.empty();
         }
 
         TableScan.Plan plan = scan.plan();
         Long nextSnapshotId = scan.checkpoint();
-        if (nextSnapshotId != null && !plan.splits().isEmpty()) {
-            if (this.nextSnapshotId == null) {
-                handledSnapshotCount++;
-            } else if (!nextSnapshotId.equals(this.nextSnapshotId)) {
-                handledSnapshotCount++;
-            }
+        if (nextSnapshotId != null
+                && !plan.splits().isEmpty()
+                && !nextSnapshotId.equals(this.nextSnapshotId)) {
+            handledSnapshotCount.incrementAndGet();
         }
         return Optional.of(new PlanWithNextSnapshotId(plan, nextSnapshotId));
     }
