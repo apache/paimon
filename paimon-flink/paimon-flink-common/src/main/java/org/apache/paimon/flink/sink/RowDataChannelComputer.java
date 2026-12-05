@@ -25,24 +25,36 @@ import org.apache.paimon.table.sink.ChannelComputer;
 import org.apache.paimon.table.sink.FixedBucketRowKeyExtractor;
 import org.apache.paimon.table.sink.KeyAndBucketExtractor;
 
+import javax.annotation.Nullable;
+
 /** {@link ChannelComputer} for {@link InternalRow}. */
 public class RowDataChannelComputer implements ChannelComputer<InternalRow> {
 
     private static final long serialVersionUID = 1L;
 
-    private final TableSchema schema;
+    @Nullable private final TableSchema schema;
+    @Nullable private final KeyAndBucketExtractor<InternalRow> suppliedExtractor;
 
     protected transient int numChannels;
     protected transient KeyAndBucketExtractor<InternalRow> extractor;
 
+    public RowDataChannelComputer(KeyAndBucketExtractor<InternalRow> extractor) {
+        this.schema = null;
+        this.suppliedExtractor = extractor;
+    }
+
     public RowDataChannelComputer(TableSchema schema) {
         this.schema = schema;
+        this.suppliedExtractor = null;
     }
 
     @Override
     public void setup(int numChannels) {
         this.numChannels = numChannels;
-        this.extractor = new FixedBucketRowKeyExtractor(schema);
+        this.extractor =
+                suppliedExtractor == null
+                        ? new FixedBucketRowKeyExtractor(schema)
+                        : suppliedExtractor;
     }
 
     @Override
