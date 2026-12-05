@@ -789,6 +789,14 @@ def _validate_columns_and_keys(schema: Schema):
                 f"Table column {names} should include all {included} {keys}")
 
 
+def _validate_sequence_field_option(value: Optional[str]) -> None:
+    if value == "":
+        raise ValueError(
+            f"Option '{CoreOptions.SEQUENCE_FIELD.key()}' must not be empty. "
+            "Omit or remove it to use the default record ordering."
+        )
+
+
 def _validate_options(options: dict, previous_options: Optional[dict] = None):
     from pypaimon.common.options.core_options import MergeEngine
 
@@ -800,13 +808,6 @@ def _validate_options(options: dict, previous_options: Optional[dict] = None):
         valid_values = [engine.value for engine in MergeEngine]
         if not isinstance(value, str) or value.lower() not in valid_values:
             raise ValueError(f"Invalid value {value!r} for '{key}'. Expected one of {', '.join(valid_values)}.")
-
-    sequence_field_key = CoreOptions.SEQUENCE_FIELD.key()
-    if options.get(sequence_field_key) == "":
-        raise ValueError(
-            f"Option '{sequence_field_key}' must not be empty. "
-            "Omit or remove it to use the default record ordering."
-        )
 
     core_options = CoreOptions(Options(options))
     target_file_row_num = core_options.target_file_row_num()
@@ -1105,6 +1106,7 @@ class SchemaManager:
             )
 
             _validate_columns_and_keys(schema)
+            _validate_sequence_field_option(schema.options.get(CoreOptions.SEQUENCE_FIELD.key()))
             table_schema = TableSchema.from_schema(schema_id=0, schema=schema)
             success = self.commit(table_schema)
             if success:
@@ -1171,6 +1173,11 @@ class SchemaManager:
 
             new_table_schema = self._generate_table_schema(old_table_schema, changes)
             try:
+                # Unrelated changes may retain an empty value from an older schema.
+                sequence_field_key = CoreOptions.SEQUENCE_FIELD.key()
+                for change in changes:
+                    if isinstance(change, SetOption) and change.key == sequence_field_key:
+                        _validate_sequence_field_option(change.value)
                 success = self.commit(new_table_schema, old_table_schema.options)
                 if success:
                     return new_table_schema
