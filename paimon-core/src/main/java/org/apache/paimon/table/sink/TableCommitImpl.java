@@ -280,6 +280,11 @@ public class TableCommitImpl implements InnerTableCommit {
         commit.compactManifest();
     }
 
+    @Override
+    public void compactManifests(List<String> dropStatsColumns) {
+        commit.compactManifest(dropStatsColumns);
+    }
+
     public boolean rollbackToAsLatest(Tag targetTag) {
         checkCommitted();
         boolean success = commit.rollbackToAsLatest(targetTag.trimToSnapshot());

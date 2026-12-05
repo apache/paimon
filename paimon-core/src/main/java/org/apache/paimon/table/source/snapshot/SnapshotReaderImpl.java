@@ -79,6 +79,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.Snapshot.FIRST_SNAPSHOT_ID;
@@ -544,6 +545,10 @@ public class SnapshotReaderImpl implements SnapshotReader {
             @Nullable Snapshot afterSnapshot,
             @Nullable Long afterWatermark,
             Map<BinaryRow, Map<Integer, List<ManifestEntry>>> afterFiles) {
+        boolean appendTable = tableSchema.primaryKeys().isEmpty();
+        // A manifest-only rewrite can change value stats without adding an append data file.
+        Function<ManifestEntry, ManifestEntry> comparisonKey =
+                !isStreaming && appendTable ? ManifestEntry::copyWithoutStats : Function.identity();
         List<Split> splits = new ArrayList<>();
         Map<BinaryRow, Set<Integer>> buckets = new HashMap<>();
         beforeFiles.forEach(
@@ -602,8 +607,9 @@ public class SnapshotReaderImpl implements SnapshotReader {
                 deduplicate(
                         beforeEntries,
                         dataEntries,
+                        comparisonKey,
                         file ->
-                                tableSchema.primaryKeys().isEmpty()
+                                appendTable
                                         || sameDeletionVector(
                                                 part,
                                                 bucket,
@@ -813,20 +819,22 @@ public class SnapshotReaderImpl implements SnapshotReader {
         return dvIndex.readDeletionVector(before).equals(dvIndex.readDeletionVector(after));
     }
 
-    /**
-     * Remove unchanged entries common to both lists using HashSet for O(n+m) complexity instead of
-     * O(n*m) with List.remove().
-     */
+    /** Remove unchanged entries common to both lists in O(n+m) time using their comparison keys. */
     private static void deduplicate(
             List<ManifestEntry> beforeEntries,
             List<ManifestEntry> dataEntries,
+            Function<ManifestEntry, ManifestEntry> comparisonKey,
             Filter<String> unchangedFile) {
-        Set<ManifestEntry> afterSet = new HashSet<>(dataEntries);
+        Map<ManifestEntry, ManifestEntry> afterByKey = new HashMap<>();
+        for (ManifestEntry entry : dataEntries) {
+            afterByKey.put(comparisonKey.apply(entry), entry);
+        }
         Set<ManifestEntry> commonEntries = new HashSet<>();
         beforeEntries.removeIf(
                 entry -> {
-                    if (afterSet.contains(entry) && unchangedFile.test(entry.file().fileName())) {
-                        commonEntries.add(entry);
+                    ManifestEntry after = afterByKey.get(comparisonKey.apply(entry));
+                    if (after != null && unchangedFile.test(entry.file().fileName())) {
+                        commonEntries.add(after);
                         return true;
                     }
                     return false;
