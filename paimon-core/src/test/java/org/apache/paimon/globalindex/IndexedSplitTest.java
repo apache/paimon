@@ -26,6 +26,8 @@ import org.apache.paimon.io.DataOutputViewStreamWrapper;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.QueryAuthSplit;
+import org.apache.paimon.table.source.SplitSerializer;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
@@ -69,13 +71,18 @@ public class IndexedSplitTest {
             DataInputViewStreamWrapper header =
                     new DataInputViewStreamWrapper(new ByteArrayInputStream(bytes.toByteArray()));
             header.readLong();
-            assertThat(header.readInt()).isEqualTo(evaluated == null ? 1 : 2);
+            assertThat(header.readInt()).isEqualTo(1);
             IndexedSplit restored =
                     IndexedSplit.deserialize(
                             new DataInputViewStreamWrapper(
                                     new ByteArrayInputStream(bytes.toByteArray())));
-            assertThat(restored).isEqualTo(split);
-            assertThat(restored.evaluates(predicate)).isEqualTo(evaluated != null);
+            IndexedSplit withoutProof = new IndexedSplit(dataSplit, split.rowRanges(), null);
+            assertThat(restored).isEqualTo(withoutProof);
+            assertThat(restored.evaluates(predicate)).isFalse();
+            assertThat(SplitSerializer.serialize(split))
+                    .isEqualTo(SplitSerializer.serialize(withoutProof));
+            assertThat(SplitSerializer.serialize(new QueryAuthSplit(split, null)))
+                    .isEqualTo(SplitSerializer.serialize(new QueryAuthSplit(withoutProof, null)));
             assertThat(restored.evaluates(builder.equal(0, 2))).isFalse();
             assertThat(restored.evaluates(null)).isFalse();
             IndexedSplit javaRestored =

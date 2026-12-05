@@ -30,9 +30,13 @@ import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.JsonSerdeUtil;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.math.BigDecimal;
 import java.util.Arrays;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -168,6 +172,36 @@ class ArrayFieldContainsTest {
                         .isTrue();
             }
         }
+    }
+
+    @ParameterizedTest
+    @MethodSource("lossyJsonCases")
+    void rejectsLossyJsonConversion(DataType type, Object stored, String jsonLiteral) {
+        PredicateBuilder typed =
+                new PredicateBuilder(
+                        RowType.of(DataTypes.ARRAY(RowType.of(new DataField(10, "value", type)))));
+        Predicate expected = typed.arrayFieldContains(0, "value", stored);
+        String template = JsonSerdeUtil.toFlatJson(expected);
+        Predicate restored = JsonSerdeUtil.fromJson(template, Predicate.class);
+        assertThat(restored).isEqualTo(expected);
+        String lossy =
+                template.replaceFirst(
+                        "\"literals\"\\s*:\\s*\\[[^\\]]*\\]", "\"literals\":[" + jsonLiteral + "]");
+        assertThat(lossy).isNotEqualTo(template);
+        assertThatThrownBy(() -> JsonSerdeUtil.fromJson(lossy, Predicate.class))
+                .hasMessageContaining("Array-field JSON literal cannot be represented exactly");
+    }
+
+    private static Stream<Arguments> lossyJsonCases() {
+        return Stream.of(
+                Arguments.of(DataTypes.TINYINT(), (byte) 1, "257"),
+                Arguments.of(DataTypes.SMALLINT(), (short) 1, "65537"),
+                Arguments.of(DataTypes.INT(), 1, "1.9"),
+                Arguments.of(DataTypes.INT(), 1, "2147483648"),
+                Arguments.of(DataTypes.BIGINT(), 1L, "9223372036854775808"),
+                Arguments.of(DataTypes.BIGINT(), 1L, "9007199254740993.0"),
+                Arguments.of(DataTypes.TIME(3), 43200123, "\"12:00:00.1239\""),
+                Arguments.of(DataTypes.TIME(3), 43200123, "\"12:00:00.123000001\""));
     }
 
     @Test

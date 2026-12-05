@@ -32,6 +32,8 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.TimestampType;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.time.LocalTime;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
@@ -64,11 +66,55 @@ public class ArrayFieldContains extends LeafBinaryFunction {
     @Override
     public List<Object> deserializeLiterals(DataType fieldType, List<Object> literals) {
         DataType type = literalType(fieldType);
+        checkArgument(literals != null && literals.size() == 1, "Expected one array-field literal");
+        Object literal = literals.get(0);
+        if (literal == null) {
+            return literals;
+        }
+        // Check before generic conversion can truncate or overflow the original value.
+        switch (type.getTypeRoot()) {
+            case TINYINT:
+            case SMALLINT:
+            case INTEGER:
+            case BIGINT:
+                checkArgument(
+                        literal instanceof Byte
+                                || literal instanceof Short
+                                || literal instanceof Integer
+                                || literal instanceof Long
+                                || literal instanceof BigInteger,
+                        "Array-field JSON literal cannot be represented exactly: %s",
+                        literal);
+                BigDecimal integer = new BigDecimal(literal.toString());
+                try {
+                    switch (type.getTypeRoot()) {
+                        case TINYINT:
+                            return Collections.singletonList(integer.byteValueExact());
+                        case SMALLINT:
+                            return Collections.singletonList(integer.shortValueExact());
+                        case INTEGER:
+                            return Collections.singletonList(integer.intValueExact());
+                        default:
+                            return Collections.singletonList(integer.longValueExact());
+                    }
+                } catch (ArithmeticException e) {
+                    throw new IllegalArgumentException(
+                            "Array-field JSON literal cannot be represented exactly: " + literal,
+                            e);
+                }
+            case TIME_WITHOUT_TIME_ZONE:
+                long nanos = LocalTime.parse((String) literal).toNanoOfDay();
+                checkArgument(
+                        nanos % 1_000_000 == 0,
+                        "Array-field JSON literal cannot be represented exactly: %s",
+                        literal);
+                return Collections.singletonList((int) (nanos / 1_000_000));
+            default:
+                break;
+        }
         if (!(type instanceof DecimalType)) {
             return super.deserializeLiterals(fieldType, literals);
         }
-        checkArgument(literals != null && literals.size() == 1, "Expected one array-field literal");
-        Object literal = literals.get(0);
         checkArgument(
                 literal == null || literal instanceof String,
                 "Decimal JSON literal must be a string (or null)");

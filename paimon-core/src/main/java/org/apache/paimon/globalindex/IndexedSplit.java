@@ -135,9 +135,13 @@ public class IndexedSplit implements Split {
     }
 
     public void serialize(DataOutputView out) throws IOException {
+        // Cross-language readers consume v1 and recheck the predicate themselves.
+        serialize(out, 1);
+    }
+
+    private void serialize(DataOutputView out, int version) throws IOException {
         out.writeLong(MAGIC);
-        // Preserve the original format for splits without an evaluated predicate.
-        out.writeInt(evaluatedPredicate == null ? 1 : VERSION);
+        out.writeInt(version);
         split.serialize(out);
         out.writeInt(rowRanges.size());
         for (Range range : rowRanges) {
@@ -153,7 +157,7 @@ public class IndexedSplit implements Split {
         } else {
             out.writeBoolean(false);
         }
-        if (evaluatedPredicate != null) {
+        if (version >= 2) {
             byte[] bytes = InstantiationUtil.serializeObject(evaluatedPredicate);
             out.writeInt(bytes.length);
             out.write(bytes);
@@ -202,7 +206,7 @@ public class IndexedSplit implements Split {
     }
 
     private void writeObject(ObjectOutputStream out) throws IOException {
-        serialize(new DataOutputViewStreamWrapper(out));
+        serialize(new DataOutputViewStreamWrapper(out), evaluatedPredicate == null ? 1 : VERSION);
     }
 
     private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
