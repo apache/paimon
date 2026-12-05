@@ -906,6 +906,35 @@ def test_update_columns_by_row_id_only_writes_explicit_columns(frames):
     assert all(file.write_cols == ["score"] for name, file in _files(frames).items() if name not in files)
 
 
+@pytest.mark.parametrize("native", [False, True])
+def test_stale_read_checks_only_columns_written_by_partial_files(tmp_path, native):
+    from pypaimon.schema.data_types import AtomicType
+    from pypaimon.schema.schema_change import SchemaChange
+
+    if native:
+        pytest.importorskip("pypaimon_rust")
+    connection = pmm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    backend = str(native).lower()
+    stale = connection.create_table(
+        "scores", schema=pa.schema([("score", pa.int32()), ("flag", pa.bool_())]),
+        data=[{"score": 10, "flag": False}, {"score": 11, "flag": False}],
+        options={"scan.native-plan.enabled": backend, "read.native.enabled": backend},
+    )
+    connection.catalog.alter_table("default.scores", [SchemaChange.update_column_type("score", AtomicType("BIGINT"))])
+    current = connection.get_table("scores")
+    current.update_columns_by_row_id(pa.table({"_ROW_ID": [1], "flag": [True]}), columns="flag")
+
+    assert stale.scan().select(["score"]).to_arrow().sort_by("score")["score"].to_pylist() == [10, 11]
+    assert stale.scan().where("score >= 11").select(["flag"]).to_list() == [{"flag": True}]
+
+    current.update_columns_by_row_id(pa.table({"_ROW_ID": [1], "score": [2**40]}), columns="score")
+    with pytest.raises(ValueError, match="older schema for widened column score"):
+        stale.scan().select(["score"]).to_arrow()
+    with pytest.raises(ValueError, match="older schema for widened column score"):
+        stale.scan().where("score >= 11").select(["flag"]).to_arrow()
+    assert current.scan().select(["score"]).to_arrow().sort_by("score")["score"].to_pylist() == [10, 2**40]
+
+
 def test_update_columns_by_row_id_requires_explicit_columns(frames):
     snapshot = _snapshot(frames)
     with pytest.raises(TypeError, match="columns"):
