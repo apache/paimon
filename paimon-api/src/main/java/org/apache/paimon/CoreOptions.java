@@ -6075,7 +6075,9 @@ public class CoreOptions implements Serializable {
 
         ENTROPY_INJECT(
                 "entropy-inject",
-                "When writing a new file, a path is chosen based on the hash value of the file's content."),
+                "When writing a new file, a path is chosen from data-file.external-paths in turn, "
+                        + "and hash directories computed from the file name are added under the bucket directory "
+                        + "to spread object storage prefixes."),
 
         ENTROPY_INJECT_TEMPLATE(
                 "entropy-inject-template",
