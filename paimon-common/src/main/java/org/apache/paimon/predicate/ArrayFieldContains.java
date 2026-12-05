@@ -1,0 +1,113 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.paimon.predicate;
+
+import org.apache.paimon.data.InternalArray;
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.types.ArrayType;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.RowType;
+
+import java.util.List;
+import java.util.Optional;
+
+import static org.apache.paimon.predicate.CompareUtils.compareLiteral;
+import static org.apache.paimon.utils.InternalRowUtils.get;
+import static org.apache.paimon.utils.Preconditions.checkArgument;
+
+/** Tests equality on a direct field of any non-null array element. */
+public class ArrayFieldContains extends LeafBinaryFunction {
+
+    public static final String PREFIX = "ARRAY_FIELD_CONTAINS:";
+    private final int fieldId;
+
+    public ArrayFieldContains(int fieldId) {
+        this.fieldId = fieldId;
+    }
+
+    public int fieldId() {
+        return fieldId;
+    }
+
+    public static RowType elementType(DataType type) {
+        checkArgument(type instanceof ArrayType, "Expected ARRAY<ROW>, got %s", type);
+        DataType element = ((ArrayType) type).getElementType();
+        checkArgument(element instanceof RowType, "Expected ARRAY<ROW>, got %s", type);
+        return (RowType) element;
+    }
+
+    @Override
+    public DataType literalType(DataType fieldType) {
+        return elementType(fieldType).getField(fieldId).type();
+    }
+
+    @Override
+    public boolean test(DataType type, Object field, Object literal) {
+        if (field == null || literal == null) {
+            return false;
+        }
+        RowType rowType = elementType(type);
+        DataField child = rowType.getField(fieldId);
+        int position = rowType.getFieldIndexByFieldId(fieldId);
+        InternalArray array = (InternalArray) field;
+        for (int i = 0; i < array.size(); i++) {
+            if (!array.isNullAt(i)) {
+                InternalRow row = array.getRow(i, rowType.getFieldCount());
+                Object value = get(row, position, child.type());
+                if (value != null && compareLiteral(child.type(), literal, value) == 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    @Override
+    public boolean test(
+            DataType type, long rowCount, Object min, Object max, Long nullCount, Object literal) {
+        return true;
+    }
+
+    @Override
+    public Optional<LeafFunction> negate() {
+        return Optional.empty();
+    }
+
+    @Override
+    public <T> T visit(FunctionVisitor<T> visitor, FieldRef fieldRef, List<Object> literals) {
+        return visitor.visitArrayFieldContains(fieldRef, fieldId, literals.get(0));
+    }
+
+    @Override
+    public String toJson() {
+        return PREFIX + fieldId;
+    }
+
+    @Override
+    public boolean equals(Object other) {
+        return other instanceof ArrayFieldContains
+                && fieldId == ((ArrayFieldContains) other).fieldId;
+    }
+
+    @Override
+    public int hashCode() {
+        return 31 * super.hashCode() + fieldId;
+    }
+}

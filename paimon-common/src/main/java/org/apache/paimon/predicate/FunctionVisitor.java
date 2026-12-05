@@ -83,6 +83,16 @@ public interface FunctionVisitor<T> extends PredicateVisitor<T> {
         throw new UnsupportedOperationException();
     }
 
+    default T visitArrayFieldContains(FieldRef fieldRef, int fieldId, Object literal) {
+        return visitNonFieldLeaf(
+                new LeafPredicate(
+                        new ArrayFieldContains(fieldId),
+                        fieldRef.type(),
+                        fieldRef.index(),
+                        fieldRef.name(),
+                        java.util.Collections.singletonList(literal)));
+    }
+
     default T visitArrayContains(FieldRef fieldRef, Object literal) {
         throw new UnsupportedOperationException();
     }

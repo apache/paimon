@@ -185,6 +185,15 @@ public class PredicateBuilder {
         return leaf(Contains.INSTANCE, transform, patternLiteral);
     }
 
+    /**
+     * Tests a direct ROW field within an array. Separate predicates may match different elements.
+     */
+    public Predicate arrayFieldContains(int idx, String fieldName, Object literal) {
+        DataField field = rowType.getFields().get(idx);
+        DataField child = ArrayFieldContains.elementType(field.type()).getField(fieldName);
+        return leaf(new ArrayFieldContains(child.id()), idx, literal);
+    }
+
     public Predicate arrayContains(int idx, Object elementLiteral) {
         DataField field = rowType.getFields().get(idx);
         ArrayContains.elementType(field.type());

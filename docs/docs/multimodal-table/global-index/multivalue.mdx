@@ -38,8 +38,8 @@ For membership lookup, the index has these semantics:
   element cannot match; an empty contains-all literal safely falls back because the index cannot
   distinguish a null array from a non-null array with no indexed elements.
 
-The indexed column must be an `ARRAY` whose element type is supported by the global-index key
-serializer. A Multivalue index is single-column.
+The indexed column must be an `ARRAY` of supported scalar keys or rows with supported scalar
+fields (see below). A Multivalue index is single-column.
 
 For shared build, refresh, and coverage behavior, see
 [Manage Global Indexes](./manage-indexes).
@@ -95,6 +95,27 @@ Paimon automatically uses matching Multivalue global index files and maps their 
 Evolution splits. SQL engines use the index after their connector translates an array-membership
 expression to Paimon's `ARRAY_CONTAINS`, `ARRAYS_OVERLAP`, or `ARRAY_CONTAINS_ALL` predicate; that
 connector translation is separate from the Core index implementation.
+
+## Fields of Array Elements
+
+For `ARRAY<ROW<...>>`, a Multivalue index indexes every direct scalar child of each
+non-null element. Keys include the child's stable field ID, so equal values in different
+fields cannot collide. All child types must be supported by the global-index key serializer;
+nested arrays, maps, and rows are rejected. The number of postings grows with the number of
+non-null child values, not just the number of source rows.
+
+Build on the array column with the same procedure above. Query a child through Core:
+
+```java
+// tags ARRAY<ROW<tag_id BIGINT, tag_value STRING>>
+Predicate filter = predicates.arrayFieldContains(tagsFieldIndex, "tag_id", 123L);
+```
+
+This matches rows with at least one element whose `tag_id` equals `123`. Null arrays,
+null elements, and null child values do not match. Independent `arrayFieldContains`
+predicates may match different elements; combining them does not express a same-element
+conjunction. Whole-ROW membership, child ranges, and full-text search are not accelerated.
+SQL engines must translate their corresponding existential expression to this predicate.
 
 ## Drop the Index
 
