@@ -34,6 +34,7 @@ import org.apache.paimon.format.SimpleStatsExtractor;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.manifest.FileSource;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.statistics.NoneSimpleColStatsCollector;
 import org.apache.paimon.statistics.SimpleColStatsCollector;
 import org.apache.paimon.table.SpecialFields;
@@ -41,7 +42,6 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.FileStorePathFactory;
-import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.StatsCollectorFactories;
 
 import javax.annotation.Nullable;
@@ -50,6 +50,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -335,9 +336,8 @@ public class KeyValueFileWriterFactory {
         private final Function<WriteFormatKey, String> key2Compress;
         private final Function<WriteFormatKey, String> key2Stats;
 
-        private final Map<Pair<String, String>, Optional<SimpleStatsExtractor>>
-                formatStats2Extractor;
-        private final Map<String, SimpleColStatsCollector.Factory[]> statsMode2AvroStats;
+        private final Map<WriteFormatKey, Optional<SimpleStatsExtractor>> statsExtractors;
+        private final Map<WriteFormatKey, SimpleColStatsCollector.Factory[]> avroStats;
         private final Map<String, DataFilePathFactory> format2PathFactory;
         private final Map<String, FileFormat> formatFactory;
 
@@ -348,6 +348,8 @@ public class KeyValueFileWriterFactory {
         private final RowType writeRowType;
         private final Function<String, FileStorePathFactory> parentFactories;
         private final CoreOptions options;
+        private final CoreOptions changelogStatsOptions;
+        private final List<String> statsKeyNames;
         private final boolean thinModeEnabled;
 
         private FileWriterContextFactory(
@@ -364,10 +366,15 @@ public class KeyValueFileWriterFactory {
             this.valueType = valueType;
             this.parentFactories = parentFactories;
             this.options = options;
+            Options changelogOptions = new Options(options.toMap());
+            changelogOptions.remove(CoreOptions.METADATA_STATS_COLUMNS);
+            this.changelogStatsOptions = new CoreOptions(changelogOptions);
             this.thinModeEnabled =
                     options.dataFileThinMode() && supportsThinMode(keyType, valueType);
             this.writeRowType =
                     KeyValue.schema(thinModeEnabled ? RowType.of() : keyType, valueType);
+            this.statsKeyNames =
+                    thinModeEnabled ? keyType.getFieldNames() : Collections.emptyList();
 
             Map<Integer, String> fileFormatPerLevel = options.fileFormatPerLevel();
             String defaultFormat = defaultFileFormat.getFormatIdentifier();
@@ -402,8 +409,8 @@ public class KeyValueFileWriterFactory {
                         return statsModePerLevel.getOrDefault(key.level, statsMode);
                     };
 
-            this.formatStats2Extractor = new HashMap<>();
-            this.statsMode2AvroStats = new HashMap<>();
+            this.statsExtractors = new HashMap<>();
+            this.avroStats = new HashMap<>();
             this.format2PathFactory = new HashMap<>();
             this.formatFactory = new HashMap<>();
         }
@@ -432,34 +439,32 @@ public class KeyValueFileWriterFactory {
         private SimpleStatsProducer statsProducer(WriteFormatKey key) {
             String format = key2Format.apply(key);
             String statsMode = key2Stats.apply(key);
+            CoreOptions statsOptions = key.isChangelog ? changelogStatsOptions : options;
             if (format.equals("avro")) {
-                // In avro format, minValue, maxValue, and nullCount are not counted, so use
-                // SimpleStatsExtractor to collect stats
                 SimpleColStatsCollector.Factory[] factories =
-                        statsMode2AvroStats.computeIfAbsent(
-                                statsMode,
+                        avroStats.computeIfAbsent(
+                                key,
                                 k ->
                                         StatsCollectorFactories.createStatsFactoriesForAvro(
-                                                statsMode, options, writeRowType.getFieldNames()));
+                                                statsMode,
+                                                statsOptions,
+                                                writeRowType.getFieldNames(),
+                                                statsKeyNames));
                 SimpleStatsCollector collector = new SimpleStatsCollector(writeRowType, factories);
                 return SimpleStatsProducer.fromCollector(collector);
             }
 
             Optional<SimpleStatsExtractor> extractor =
-                    formatStats2Extractor.computeIfAbsent(
-                            Pair.of(format, statsMode),
-                            k -> createSimpleStatsExtractor(format, statsMode));
+                    statsExtractors.computeIfAbsent(
+                            key, k -> createSimpleStatsExtractor(format, statsMode, statsOptions));
             return SimpleStatsProducer.fromExtractor(extractor.orElse(null));
         }
 
         private Optional<SimpleStatsExtractor> createSimpleStatsExtractor(
-                String format, String statsMode) {
+                String format, String statsMode, CoreOptions statsOptions) {
             SimpleColStatsCollector.Factory[] statsFactories =
                     StatsCollectorFactories.createStatsFactories(
-                            statsMode,
-                            options,
-                            writeRowType.getFieldNames(),
-                            thinModeEnabled ? keyType.getFieldNames() : Collections.emptyList());
+                            statsMode, statsOptions, writeRowType.getFieldNames(), statsKeyNames);
             boolean isDisabled =
                     Arrays.stream(SimpleColStatsCollector.create(statsFactories))
                             .allMatch(p -> p instanceof NoneSimpleColStatsCollector);

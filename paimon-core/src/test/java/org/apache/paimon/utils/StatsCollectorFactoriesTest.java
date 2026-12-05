@@ -20,10 +20,12 @@ package org.apache.paimon.utils;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.statistics.CountsSimpleColStatsCollector;
 import org.apache.paimon.statistics.FullSimpleColStatsCollector;
 import org.apache.paimon.statistics.NoneSimpleColStatsCollector;
 import org.apache.paimon.statistics.SimpleColStatsCollector;
 import org.apache.paimon.statistics.TruncateSimpleColStatsCollector;
+import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.types.CharType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
@@ -31,8 +33,13 @@ import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.VarCharType;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.time.Duration;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -83,5 +90,62 @@ public class StatsCollectorFactoriesTest {
         assertThat(((TruncateSimpleColStatsCollector) stats[0]).getLength()).isEqualTo(16);
         assertThat(stats[1] instanceof NoneSimpleColStatsCollector).isTrue();
         assertThat(stats[2] instanceof FullSimpleColStatsCollector).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testStatsColumns(boolean avro) {
+        Options options = new Options();
+        options.set(CoreOptions.METADATA_STATS_COLUMNS, " c, d , e ");
+        options.set(CoreOptions.METADATA_STATS_KEEP_FIRST_N_COLUMNS, 1);
+        options.set("fields.b.stats-mode", "full");
+        options.set("fields.c.stats-mode", "full");
+        options.set("fields.e.stats-mode", "none");
+        List<String> fields = Arrays.asList("a", "b", "c", "d", "e");
+
+        SimpleColStatsCollector[] stats = createCollectors(avro, "counts", options, fields);
+        assertThat(stats[0]).isInstanceOf(NoneSimpleColStatsCollector.class);
+        assertThat(stats[1]).isInstanceOf(NoneSimpleColStatsCollector.class);
+        assertThat(stats[2]).isInstanceOf(FullSimpleColStatsCollector.class);
+        assertThat(stats[3]).isInstanceOf(CountsSimpleColStatsCollector.class);
+        assertThat(stats[4]).isInstanceOf(NoneSimpleColStatsCollector.class);
+
+        stats = createCollectors(avro, "none", options, fields);
+        assertThat(stats[2]).isInstanceOf(FullSimpleColStatsCollector.class);
+        assertThat(stats[3]).isInstanceOf(NoneSimpleColStatsCollector.class);
+
+        options.set(CoreOptions.METADATA_STATS_COLUMNS, " ");
+        stats = createCollectors(avro, "counts", options, fields);
+        assertThat(stats[0]).isInstanceOf(CountsSimpleColStatsCollector.class);
+        assertThat(stats[1]).isInstanceOf(FullSimpleColStatsCollector.class);
+        assertThat(stats[3]).isInstanceOf(NoneSimpleColStatsCollector.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testStatsColumnsKeepsRequiredColumns(boolean avro) {
+        Options options = new Options();
+        options.set(CoreOptions.METADATA_STATS_COLUMNS, "score");
+        options.set(CoreOptions.RECORD_LEVEL_EXPIRE_TIME, Duration.ofHours(1));
+        options.set(CoreOptions.RECORD_LEVEL_TIME_FIELD, "event_time");
+        List<String> fields =
+                Arrays.asList("event_time", SpecialFields.SEQUENCE_NUMBER.name(), "score");
+        SimpleColStatsCollector[] stats = createCollectors(avro, "truncate(16)", options, fields);
+        assertThat(stats)
+                .allSatisfy(
+                        collector ->
+                                assertThat(collector)
+                                        .isInstanceOf(TruncateSimpleColStatsCollector.class));
+    }
+
+    private SimpleColStatsCollector[] createCollectors(
+            boolean avro, String statsMode, Options options, List<String> fields) {
+        CoreOptions coreOptions = new CoreOptions(options);
+        return SimpleColStatsCollector.create(
+                avro
+                        ? StatsCollectorFactories.createStatsFactoriesForAvro(
+                                statsMode, coreOptions, fields, Collections.emptyList())
+                        : StatsCollectorFactories.createStatsFactories(
+                                statsMode, coreOptions, fields));
     }
 }

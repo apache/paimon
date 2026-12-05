@@ -34,8 +34,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -45,7 +47,7 @@ import java.util.stream.Stream;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Tests for time travel across changes to directive-managed columns. */
+/** Tests for time travel across schema changes. */
 public class TimeTravelSchemaEvolutionTest extends TableTestBase {
 
     @ParameterizedTest
@@ -183,6 +185,61 @@ public class TimeTravelSchemaEvolutionTest extends TableTestBase {
         assertHistoricalTable(historicalTable, historicalSchema);
         assertThat(historicalTable.options()).doesNotContainKey("blob.stored-descriptor-fields");
         assertThat(historicalTable.coreOptions().blobDescriptorField()).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testTimeTravelAfterRenamingStatsColumn(boolean historicalSelection)
+            throws Exception {
+        String statsOption = CoreOptions.METADATA_STATS_COLUMNS.key();
+        String oldMode = "fields.score.stats-mode";
+        String newMode = "fields.quality.stats-mode";
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("score", DataTypes.STRING());
+        if (historicalSelection) {
+            schema.option(statsOption, "score").option(oldMode, "full");
+        }
+        catalog.createTable(identifier(), schema.build(), false);
+        write(getTableDefault(), GenericRow.of(1, BinaryString.fromString("old value")));
+
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("score", "quality"), false);
+        if (!historicalSelection) {
+            catalog.alterTable(
+                    identifier(),
+                    Arrays.asList(
+                            SchemaChange.setOption(statsOption, "quality"),
+                            SchemaChange.setOption(newMode, "full")),
+                    false);
+        }
+        FileStoreTable table = getTableDefault();
+        assertThat(table.options())
+                .containsEntry(statsOption, "quality")
+                .containsEntry(newMode, "full")
+                .doesNotContainKey(oldMode);
+        write(table, GenericRow.of(2, BinaryString.fromString("new value")));
+
+        FileStoreTable historicalTable =
+                table.copy(Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), "1"));
+        assertThat(historicalTable.rowType().getFieldNames()).containsExactly("id", "score");
+        assertThat(historicalTable.options()).doesNotContainKey(newMode);
+        if (historicalSelection) {
+            assertThat(historicalTable.options())
+                    .containsEntry(statsOption, "score")
+                    .containsEntry(oldMode, "full");
+        } else {
+            assertThat(historicalTable.options()).doesNotContainKeys(statsOption, oldMode);
+        }
+        assertThat(read(historicalTable))
+                .extracting(row -> row.getString(1).toString())
+                .containsExactly("old value");
+
+        FileStoreTable overridden =
+                historicalTable.copy(Collections.singletonMap(oldMode, "counts"));
+        assertThat(overridden.options()).containsEntry(oldMode, "counts");
+        assertThat(overridden.copy(Collections.singletonMap(oldMode, null)).options())
+                .doesNotContainKey(oldMode);
     }
 
     @Test

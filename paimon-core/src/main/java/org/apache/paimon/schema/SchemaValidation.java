@@ -417,6 +417,7 @@ public class SchemaValidation {
         validateMapStorageLayout(schema, options);
         validateVariantShreddingInferenceOptions(options);
 
+        validateStatsColumns(schema, options);
         validateFileIndex(schema);
 
         validateRowTracking(schema, options);
@@ -1174,6 +1175,19 @@ public class SchemaValidation {
                     String.format(
                             "MAP shared-shredding only supports parquet/orc file formats, but %s is %s.",
                             optionKey, format));
+        }
+    }
+
+    private static void validateStatsColumns(TableSchema schema, CoreOptions options) {
+        List<String> fieldNames = schema.fieldNames();
+        for (String column : options.statsColumns()) {
+            checkArgument(
+                    fieldNames.contains(column),
+                    "Column '%s' specified in '%s' does not exist in table schema. "
+                            + "Existing columns: %s.",
+                    column,
+                    CoreOptions.METADATA_STATS_COLUMNS.key(),
+                    fieldNames);
         }
     }
 

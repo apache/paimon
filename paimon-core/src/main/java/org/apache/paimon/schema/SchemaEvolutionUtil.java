@@ -18,6 +18,7 @@
 
 package org.apache.paimon.schema;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.casting.CastElementGetter;
 import org.apache.paimon.casting.CastExecutor;
 import org.apache.paimon.casting.CastExecutors;
@@ -43,12 +44,16 @@ import org.apache.paimon.utils.ProjectedRow;
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
@@ -58,6 +63,86 @@ import static org.apache.paimon.utils.Preconditions.checkState;
 public class SchemaEvolutionUtil {
 
     private static final int NULL_FIELD_INDEX = -1;
+
+    /**
+     * Updates statistics options for renamed and dropped top-level columns (null means dropped).
+     */
+    public static void remapColumnStatsOptions(
+            Map<String, String> options,
+            Map<String, String> columnChanges,
+            @Nullable Set<String> dynamicOptionKeys) {
+        if (columnChanges.isEmpty()) {
+            return;
+        }
+
+        String selectionKey = CoreOptions.METADATA_STATS_COLUMNS.key();
+        String selection = options.get(selectionKey);
+        if (selection != null) {
+            List<String> columns =
+                    Arrays.stream(selection.split(","))
+                            .map(String::trim)
+                            .filter(column -> !column.isEmpty())
+                            .collect(Collectors.toList());
+            if (columns.stream().anyMatch(columnChanges::containsKey)) {
+                String remapped =
+                        columns.stream()
+                                .map(column -> columnChanges.getOrDefault(column, column))
+                                .filter(Objects::nonNull)
+                                .collect(Collectors.joining(","));
+                if (remapped.isEmpty()) {
+                    options.remove(selectionKey);
+                    if (dynamicOptionKeys != null) {
+                        dynamicOptionKeys.remove(selectionKey);
+                    }
+                } else {
+                    options.put(selectionKey, remapped);
+                }
+            }
+        }
+
+        remapColumnStatsModes(options, columnChanges, dynamicOptionKeys);
+    }
+
+    private static void remapColumnStatsModes(
+            Map<String, String> options,
+            Map<String, String> columnChanges,
+            @Nullable Set<String> dynamicOptionKeys) {
+        // Collect moved modes and keys separately so name swaps retain both overrides.
+        Map<String, String> renamedModes = new HashMap<>();
+        Set<String> renamedDynamicKeys = new HashSet<>();
+        columnChanges.forEach(
+                (oldName, newName) -> {
+                    String oldKey = columnStatsModeKey(oldName);
+                    String mode = options.remove(oldKey);
+                    boolean dynamic = dynamicOptionKeys != null && dynamicOptionKeys.remove(oldKey);
+                    if (newName != null) {
+                        String newKey = columnStatsModeKey(newName);
+                        if (mode != null) {
+                            renamedModes.put(newKey, mode);
+                        }
+                        if (dynamic) {
+                            renamedDynamicKeys.add(newKey);
+                        }
+                    }
+                });
+        options.putAll(renamedModes);
+        if (dynamicOptionKeys != null) {
+            dynamicOptionKeys.addAll(renamedDynamicKeys);
+        }
+    }
+
+    public static boolean isColumnStatsOption(String key) {
+        return CoreOptions.METADATA_STATS_COLUMNS.key().equals(key) || isColumnStatsModeOption(key);
+    }
+
+    public static boolean isColumnStatsModeOption(String key) {
+        return key.startsWith(CoreOptions.FIELDS_PREFIX + ".")
+                && key.endsWith("." + CoreOptions.STATS_MODE_SUFFIX);
+    }
+
+    private static String columnStatsModeKey(String column) {
+        return CoreOptions.FIELDS_PREFIX + "." + column + "." + CoreOptions.STATS_MODE_SUFFIX;
+    }
 
     /**
      * Create index mapping from table fields to underlying data fields. For example, the table and
