@@ -49,15 +49,6 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
             List<GlobalIndexIOMeta> files,
             KeySerializer keySerializer,
             long totalRowCount,
-            ExecutorService executor) {
-        this(fileReader, files, keySerializer, totalRowCount, executor, null);
-    }
-
-    MultiValueBitmapIndexReader(
-            GlobalIndexFileReader fileReader,
-            List<GlobalIndexIOMeta> files,
-            KeySerializer keySerializer,
-            long totalRowCount,
             ExecutorService executor,
             DataType elementType) {
         this.elementType = elementType;
