@@ -139,7 +139,10 @@ public interface FileStoreTable extends DataTable {
     /** Doesn't change table schema even when there exists time travel scan options. */
     FileStoreTable copyWithoutTimeTravel(Map<String, String> dynamicOptions);
 
-    /** TODO: this method is weird, old options will overwrite new options. */
+    /**
+     * Copies the latest schema, giving captured options precedence. Column statistics options are
+     * mapped to the current column names.
+     */
     FileStoreTable copyWithLatestSchema();
 
     @Override

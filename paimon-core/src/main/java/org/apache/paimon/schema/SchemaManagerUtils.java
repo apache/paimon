@@ -145,6 +145,10 @@ final class SchemaManagerUtils {
             if (change instanceof SetOption) {
                 SetOption setOption = (SetOption) change;
                 String oldValue = oldOptions.get(setOption.key());
+                if (SchemaEvolutionUtil.isColumnStatsOption(setOption.key())) {
+                    // A preceding rename may already have rewritten these options.
+                    oldValue = newOptions.get(setOption.key());
+                }
                 String newValue = setOption.value();
                 boolean unchanged =
                         Objects.equals(oldValue, newValue)
@@ -292,6 +296,7 @@ final class SchemaManagerUtils {
                         }
                     }
                 }.updateIntermediateColumn(newFields, 0);
+                applyRenameColumnToStatsOptions(newOptions, rename);
             } else if (change instanceof DropColumn) {
                 DropColumn drop = (DropColumn) change;
                 dropColumnValidation(oldTableSchema, drop);
@@ -608,6 +613,16 @@ final class SchemaManagerUtils {
             throw new UnsupportedOperationException(
                     String.format("Cannot move itself for column %s", move.fieldName()));
         }
+    }
+
+    private static void applyRenameColumnToStatsOptions(
+            Map<String, String> options, RenameColumn rename) {
+        if (rename.fieldNames().length != 1) {
+            return;
+        }
+
+        SchemaEvolutionUtil.remapColumnStatsOptions(
+                options, Collections.singletonMap(rename.fieldNames()[0], rename.newName()), null);
     }
 
     static Map<String, String> applyRenameColumnsToOptions(

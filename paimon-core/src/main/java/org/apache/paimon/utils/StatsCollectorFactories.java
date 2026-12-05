@@ -28,6 +28,7 @@ import org.apache.paimon.table.SpecialFields;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static org.apache.paimon.CoreOptions.FIELDS_PREFIX;
@@ -57,56 +58,52 @@ public class StatsCollectorFactories {
 
     public static SimpleColStatsCollector.Factory[] createStatsFactories(
             String statsMode, CoreOptions coreOptions, List<String> fields, List<String> keyNames) {
-        Options options = coreOptions.toConfiguration();
-        SimpleColStatsCollector.Factory[] modes =
-                new SimpleColStatsCollector.Factory[fields.size()];
-        int columnCount = 0;
-        int prefixColumnNum = coreOptions.statsKeepFirstNColumns();
-        for (int i = 0; i < fields.size(); i++) {
-
-            String field = fields.get(i);
-            String fieldMode = fieldMode(options, field);
-            if (fieldMode != null) {
-                modes[i] = SimpleColStatsCollector.from(fieldMode);
-                columnCount++;
-            } else if (SpecialFields.isSystemField(field)
-                    ||
-                    // If we config DATA_FILE_THIN_MODE to true, we need to maintain the
-                    // stats for key fields.
-                    keyNames.contains(SpecialFields.KEY_FIELD_PREFIX + field)) {
-                modes[i] = () -> new TruncateSimpleColStatsCollector(128);
-            } else {
-                // Field mode has the highest priority.
-                // If field mode is not set and columnCount has exceeded prefixColumnNum ignoring
-                // system field, rest columns' stats will be set to none.
-                if (prefixColumnNum >= 0 && columnCount >= prefixColumnNum) {
-                    modes[i] = NoneSimpleColStatsCollector::new;
-                } else {
-                    modes[i] = SimpleColStatsCollector.from(statsMode);
-                }
-                columnCount++;
-            }
-        }
-        return modes;
+        return createStatsFactories(statsMode, coreOptions, fields, keyNames, false);
     }
 
-    /**
-     * If all are None, return all None to Avro Writer, which can greatly accelerate the writing
-     * speed.
-     */
     public static SimpleColStatsCollector.Factory[] createStatsFactoriesForAvro(
-            String statsMode, CoreOptions coreOptions, List<String> fields) {
+            String statsMode, CoreOptions options, List<String> fields, List<String> keyNames) {
+        return createStatsFactories(statsMode, options, fields, keyNames, true);
+    }
+
+    private static SimpleColStatsCollector.Factory[] createStatsFactories(
+            String statsMode,
+            CoreOptions coreOptions,
+            List<String> fields,
+            List<String> keyNames,
+            boolean avro) {
         Options options = coreOptions.toConfiguration();
+        Set<String> statsColumns = coreOptions.statsColumns();
+        String expireTimeField =
+                statsColumns.isEmpty() || coreOptions.recordLevelExpireTime() == null
+                        ? null
+                        : coreOptions.recordLevelTimeField();
         SimpleColStatsCollector.Factory[] modes =
                 new SimpleColStatsCollector.Factory[fields.size()];
         int columnCount = 0;
         int prefixColumnNum = coreOptions.statsKeepFirstNColumns();
         for (int i = 0; i < fields.size(); i++) {
             String field = fields.get(i);
+            boolean internalField =
+                    SpecialFields.isSystemField(field)
+                            || keyNames.contains(SpecialFields.KEY_FIELD_PREFIX + field);
+            boolean useExistingSelection =
+                    statsColumns.isEmpty() || internalField || field.equals(expireTimeField);
+            if (!useExistingSelection && !statsColumns.contains(field)) {
+                modes[i] = NoneSimpleColStatsCollector::new;
+                columnCount++;
+                continue;
+            }
+
             String fieldMode = fieldMode(options, field);
             if (fieldMode != null) {
                 modes[i] = SimpleColStatsCollector.from(fieldMode);
-            } else if (prefixColumnNum >= 0 && columnCount >= prefixColumnNum) {
+            } else if (!avro && internalField) {
+                modes[i] = () -> new TruncateSimpleColStatsCollector(128);
+                continue;
+            } else if (useExistingSelection
+                    && prefixColumnNum >= 0
+                    && columnCount >= prefixColumnNum) {
                 modes[i] = NoneSimpleColStatsCollector::new;
             } else {
                 modes[i] = SimpleColStatsCollector.from(statsMode);

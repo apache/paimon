@@ -565,6 +565,7 @@ public class KeyValueFileReadWriteTest {
     void testChangelogFile() throws Exception {
         Options options = new Options();
         options.set(CoreOptions.METADATA_STATS_MODE, "FULL");
+        options.set(CoreOptions.METADATA_STATS_COLUMNS, "comment");
         options.setString("file-index.bloom-filter.columns", "comment");
         options.setString("file-index.in-manifest-threshold", "1B");
 
@@ -578,7 +579,9 @@ public class KeyValueFileReadWriteTest {
         dataWriter.close();
         List<DataFileMeta> dataFileMetas = dataWriter.result();
 
-        assertThat(dataFileMetas).isNotEmpty();
+        assertThat(dataFileMetas)
+                .isNotEmpty()
+                .allSatisfy(meta -> assertThat(meta.valueStatsCols()).containsExactly("comment"));
         assertThat(
                         dataFileMetas.stream()
                                 .anyMatch(
@@ -599,6 +602,7 @@ public class KeyValueFileReadWriteTest {
 
         assertThat(changelogMetas).isNotEmpty();
         for (DataFileMeta meta : changelogMetas) {
+            assertThat(meta.valueStats().minValues().getFieldCount()).isGreaterThan(1);
             assertThat(meta.extraFiles())
                     .noneMatch(f -> f.endsWith(DataFilePathFactory.INDEX_PATH_SUFFIX));
         }

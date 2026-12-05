@@ -37,6 +37,7 @@ import org.apache.paimon.options.FallbackKey;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.schema.FileSystemSchemaManager;
+import org.apache.paimon.schema.SchemaEvolutionUtil;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.SchemaValidation;
 import org.apache.paimon.schema.TableSchema;
@@ -57,6 +58,7 @@ import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.table.source.snapshot.SnapshotReaderImpl;
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.tag.TagAutoManager;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.BranchManager;
 import org.apache.paimon.utils.BranchMergeHandler;
@@ -480,7 +482,8 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         if (tryTimeTravel) {
             // see if merged options contain time travel option
             newTableSchema =
-                    tryTimeTravel(newOptions, mergedDynamicOptionKeys).orElse(newTableSchema);
+                    tryTimeTravel(newOptions, mergedDynamicOptionKeys, dynamicOptions.keySet())
+                            .orElse(newTableSchema);
         }
 
         if (new CoreOptions(tableSchema.options())
@@ -506,12 +509,46 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         if (optionalLatestSchema.isPresent()) {
             TableSchema latestSchema = optionalLatestSchema.get();
             Map<String, String> mergedOptions = new HashMap<>(latestSchema.options());
-            mergedOptions.putAll(tableSchema.options());
-            TableSchema newTableSchema = latestSchema.copy(mergedOptions);
-            return copy(newTableSchema);
+            Map<String, String> capturedOptions = new HashMap<>(tableSchema.options());
+            Set<String> dynamicOptionKeys =
+                    appliedDynamicOptionKeys == null
+                            ? null
+                            : new HashSet<>(appliedDynamicOptionKeys);
+            SchemaEvolutionUtil.remapColumnStatsOptions(
+                    capturedOptions, columnChanges(latestSchema), dynamicOptionKeys);
+            if (dynamicOptionKeys != null) {
+                // Refresh falls back to persisted values for explicitly removed options.
+                dynamicOptionKeys.removeIf(
+                        key ->
+                                SchemaEvolutionUtil.isColumnStatsOption(key)
+                                        && !capturedOptions.containsKey(key)
+                                        && mergedOptions.containsKey(key));
+            }
+            mergedOptions.putAll(capturedOptions);
+            FileStoreTable copied = copy(latestSchema.copy(mergedOptions));
+            if (copied instanceof AbstractFileStoreTable) {
+                ((AbstractFileStoreTable) copied).appliedDynamicOptionKeys = dynamicOptionKeys;
+            }
+            return copied;
         } else {
             return this;
         }
+    }
+
+    private Map<String, String> columnChanges(TableSchema targetSchema) {
+        Map<String, String> changes = new HashMap<>();
+        if (tableSchema.id() != targetSchema.id()) {
+            Map<Integer, DataField> targetFields = targetSchema.idToFieldMap();
+            for (DataField field : tableSchema.fields()) {
+                DataField targetField = targetFields.get(field.id());
+                if (targetField == null) {
+                    changes.put(field.name(), null);
+                } else if (!field.name().equals(targetField.name())) {
+                    changes.put(field.name(), targetField.name());
+                }
+            }
+        }
+        return changes;
     }
 
     /** Tables the mirror cannot publish must still load; every commit still checks them. */
@@ -680,7 +717,8 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         return snapshotExpire;
     }
 
-    private Optional<TableSchema> tryTimeTravel(Options options, Set<String> dynamicOptionKeys) {
+    private Optional<TableSchema> tryTimeTravel(
+            Options options, Set<String> dynamicOptionKeys, Set<String> suppliedOptionKeys) {
         Snapshot snapshot;
         try {
             snapshot =
@@ -693,25 +731,69 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
             return Optional.empty();
         }
         TableSchema historicalSchema = schemaManager().schema(snapshot.schemaId());
-        return Optional.of(
-                historicalSchema.copy(
-                        excludeCurrentSchemaFieldOptions(
-                                historicalSchema, options, dynamicOptionKeys)));
+        Map<String, String> historicalOptions = new HashMap<>(options.toMap());
+        remapInheritedStatsOptions(
+                historicalSchema, historicalOptions, dynamicOptionKeys, suppliedOptionKeys);
+        restoreHistoricalFieldOptions(historicalSchema, historicalOptions, dynamicOptionKeys);
+        return Optional.of(historicalSchema.copy(historicalOptions));
     }
 
-    /** Prevents current column declarations from overriding a historical schema's field options. */
-    private static Map<String, String> excludeCurrentSchemaFieldOptions(
-            TableSchema historicalSchema, Options options, Set<String> dynamicOptionKeys) {
-        // Keep scan and runtime options. These column storage declarations
-        // must follow the historical schema, since columns may have been added or dropped.
-        Map<String, String> historicalOptions = new HashMap<>(options.toMap());
+    private void remapInheritedStatsOptions(
+            TableSchema historicalSchema,
+            Map<String, String> historicalOptions,
+            Set<String> dynamicOptionKeys,
+            Set<String> suppliedOptionKeys) {
+        if (appliedDynamicOptionKeys == null) {
+            return;
+        }
+        Map<String, String> changes = columnChanges(historicalSchema);
+        if (changes.isEmpty()) {
+            return;
+        }
+
+        // Capture inherited values from the source schema before matching overrides by target key.
+        Map<String, String> inheritedOptions = new HashMap<>();
+        Set<String> inheritedKeys = new HashSet<>();
+        for (String key : appliedDynamicOptionKeys) {
+            if (SchemaEvolutionUtil.isColumnStatsOption(key)) {
+                inheritedKeys.add(key);
+                String value = tableSchema.options().get(key);
+                if (value != null) {
+                    inheritedOptions.put(key, value);
+                }
+                if (!suppliedOptionKeys.contains(key)) {
+                    historicalOptions.remove(key);
+                    dynamicOptionKeys.remove(key);
+                }
+            }
+        }
+
+        SchemaEvolutionUtil.remapColumnStatsOptions(inheritedOptions, changes, inheritedKeys);
+        inheritedKeys.removeAll(suppliedOptionKeys);
+        for (String key : inheritedKeys) {
+            dynamicOptionKeys.add(key);
+            String value = inheritedOptions.get(key);
+            if (value == null) {
+                historicalOptions.remove(key);
+            } else {
+                historicalOptions.put(key, value);
+            }
+        }
+    }
+
+    /** Restores persisted options that refer to the historical schema's fields. */
+    private static void restoreHistoricalFieldOptions(
+            TableSchema historicalSchema,
+            Map<String, String> historicalOptions,
+            Set<String> dynamicOptionKeys) {
         for (ConfigOption<String> option :
                 Arrays.asList(
                         CoreOptions.VECTOR_FIELD,
                         CoreOptions.BLOB_FIELD,
                         CoreOptions.BLOB_DESCRIPTOR_FIELD,
                         CoreOptions.BLOB_VIEW_FIELD,
-                        CoreOptions.VIDEO_FRAME_FIELD)) {
+                        CoreOptions.VIDEO_FRAME_FIELD,
+                        CoreOptions.METADATA_STATS_COLUMNS)) {
             // Restore the canonical key and aliases together, or a stale alias may take effect
             // when the historical schema has no canonical value.
             List<String> keys = new ArrayList<>();
@@ -732,7 +814,21 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                 }
             }
         }
-        return historicalOptions;
+        historicalOptions
+                .keySet()
+                .removeIf(
+                        key ->
+                                SchemaEvolutionUtil.isColumnStatsModeOption(key)
+                                        && !dynamicOptionKeys.contains(key));
+        historicalSchema
+                .options()
+                .forEach(
+                        (key, value) -> {
+                            if (SchemaEvolutionUtil.isColumnStatsModeOption(key)
+                                    && !dynamicOptionKeys.contains(key)) {
+                                historicalOptions.put(key, value);
+                            }
+                        });
     }
 
     @Override
