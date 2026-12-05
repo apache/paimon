@@ -224,25 +224,34 @@ abstract class PaimonSparkTableBase(val table: Table)
 
 object PaimonSparkTableBase {
 
-  /** Bind the operation's switch before Spark selects write capabilities and a writer. */
+  /** Bind the operation's write options before Spark plans the write. */
   def withWriteOptions(
       table: SparkCatalogTable,
       options: JMap[String, String]): SparkCatalogTable = {
-    val key = SparkConnectorOptions.USE_V2_WRITE.key()
-    Option(new CaseInsensitiveStringMap(options).get(key)) match {
-      case Some(value) =>
-        table match {
-          case target: SparkTable if target.getTable.options().get(key) != value =>
-            SparkTable.of(target.getTable.copy(Collections.singletonMap(key, value)))
-          case staged: RollbackStagedTable =>
-            val updated = withWriteOptions(staged.wrappedTable(), options)
-            if (updated ne staged.wrappedTable()) {
-              staged.replaceWrappedTable(updated)
-            }
-            staged
-          case _ => table
+    if (options.isEmpty) return table
+
+    table match {
+      case target: SparkTable =>
+        val writeOptions = new CaseInsensitiveStringMap(options)
+        val overrides = new JHashMap[String, String]()
+        val keys =
+          Seq(
+            SparkConnectorOptions.USE_V2_WRITE.key(),
+            SparkConnectorOptions.WRITE_PARALLELISM.key())
+        for (key <- keys) {
+          val value = writeOptions.get(key)
+          if (value != null && value != target.getTable.options().get(key)) {
+            overrides.put(key, value)
+          }
         }
-      case None => table
+        if (overrides.isEmpty) target else SparkTable.of(target.getTable.copy(overrides))
+      case staged: RollbackStagedTable =>
+        val updated = withWriteOptions(staged.wrappedTable(), options)
+        if (updated ne staged.wrappedTable()) {
+          staged.replaceWrappedTable(updated)
+        }
+        staged
+      case _ => table
     }
   }
 }
