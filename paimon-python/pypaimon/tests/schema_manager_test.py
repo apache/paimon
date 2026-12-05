@@ -610,17 +610,28 @@ class TestOptionValidation(unittest.TestCase):
         self.assertEqual(persisted.id, original.id)
         self.assertEqual(persisted.options[key], "ts")
 
-    def test_remove_legacy_empty_sequence_field(self):
+    def test_alter_legacy_empty_sequence_field(self):
         key = CoreOptions.SEQUENCE_FIELD.key()
         manager = SchemaManager(self.file_io, self.table_path)
         legacy = TableSchema.from_schema(0, self._group_schema({key: ""}))
         self.assertTrue(self.file_io.try_to_write_atomic(manager._to_schema_path(0), JSON.to_json(legacy)))
         self.assertEqual(manager.latest().options[key], "")
 
-        manager.commit_changes([RemoveOption(key)])
+        manager.commit_changes([SetOption("write-only", "true")])
 
         persisted = SchemaManager(self.file_io, self.table_path).latest()
         self.assertEqual(persisted.id, 1)
+        self.assertEqual(persisted.options["write-only"], "true")
+        self.assertEqual(persisted.options[key], "")
+
+        with self.assertRaisesRegex(RuntimeError, r"'sequence\.field' must not be empty"):
+            manager.commit_changes([SetOption(key, "")])
+        self.assertEqual(SchemaManager(self.file_io, self.table_path).latest().id, 1)
+
+        manager.commit_changes([RemoveOption(key)])
+
+        persisted = SchemaManager(self.file_io, self.table_path).latest()
+        self.assertEqual(persisted.id, 2)
         self.assertNotIn(key, persisted.options)
 
     def test_create_rejects_invalid_sequence_group_sort_order(self):
