@@ -50,6 +50,8 @@ public class CatalogSnapshotCommit extends SnapshotCommit {
             throws Exception {
         Identifier newIdentifier =
                 new Identifier(identifier.getDatabaseName(), identifier.getTableName(), branch);
+        // A catalog may retry publication internally. A false response can follow an earlier
+        // request that published the snapshot, so it must retain the unknown outcome.
         return catalog.commitSnapshot(newIdentifier, uuid, baseSnapshotUuid, snapshot, statistics);
     }
 

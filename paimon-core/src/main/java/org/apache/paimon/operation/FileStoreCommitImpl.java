@@ -24,6 +24,8 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.Snapshot.CommitKind;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.catalog.SnapshotCommit;
+import org.apache.paimon.catalog.SnapshotCommit.NotPublishedException;
+import org.apache.paimon.catalog.SnapshotCommit.PublicationResult;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
@@ -2203,7 +2205,36 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         null,
                         latestSnapshot.refreshState());
 
-        return commitSnapshotImpl(latestSnapshot, newSnapshot, emptyList());
+        PublicationResult result;
+        try {
+            result = commitSnapshotWithResultImpl(latestSnapshot, newSnapshot, emptyList());
+        } catch (NotPublishedException failure) {
+            try {
+                cleanUpManifestCompaction(
+                        baseManifestList,
+                        deltaManifestList,
+                        mergeBeforeManifests,
+                        mergeAfterManifests);
+            } catch (Throwable cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
+        }
+        if (result == PublicationResult.REJECTED) {
+            cleanUpManifestCompaction(
+                    baseManifestList, deltaManifestList, mergeBeforeManifests, mergeAfterManifests);
+        }
+        return result == PublicationResult.SUCCESS;
+    }
+
+    private void cleanUpManifestCompaction(
+            Pair<String, Long> baseManifestList,
+            Pair<String, Long> deltaManifestList,
+            List<ManifestFileMeta> mergeBeforeManifests,
+            List<ManifestFileMeta> mergeAfterManifests) {
+        manifestList.delete(deltaManifestList.getLeft());
+        commitCleaner.cleanUpNoReuseTmpManifests(
+                baseManifestList, mergeBeforeManifests, mergeAfterManifests);
     }
 
     static CoreOptions manifestCompactionOptions(CoreOptions options) {
@@ -2219,16 +2250,26 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             @Nullable Snapshot baseSnapshot,
             Snapshot newSnapshot,
             List<PartitionEntry> deltaPartitionEntries) {
+        return commitSnapshotWithResultImpl(baseSnapshot, newSnapshot, deltaPartitionEntries)
+                == PublicationResult.SUCCESS;
+    }
+
+    private PublicationResult commitSnapshotWithResultImpl(
+            @Nullable Snapshot baseSnapshot,
+            Snapshot newSnapshot,
+            List<PartitionEntry> deltaPartitionEntries) {
         try {
             List<PartitionStatistics> statistics = new ArrayList<>(deltaPartitionEntries.size());
             for (PartitionEntry entry : deltaPartitionEntries) {
                 statistics.add(entry.toPartitionStatistics(partitionComputer));
             }
-            return snapshotCommit.commit(
+            return snapshotCommit.commitWithResult(
                     baseSnapshot == null ? null : baseSnapshot.uuid(),
                     newSnapshot,
                     options.branch(),
                     statistics);
+        } catch (NotPublishedException e) {
+            throw e;
         } catch (Throwable e) {
             // exception when performing the atomic rename,
             // we cannot clean up because we can't determine the success

@@ -103,7 +103,8 @@ class SnapshotCommitTest {
                                                         "main",
                                                         Collections.emptyList());
                                             }))
-                    .hasMessage("Lost lease");
+                    .isInstanceOf(SnapshotCommit.NotPublishedException.class)
+                    .hasRootCauseMessage("Lost lease");
             assertThat(publisher.publications).isZero();
             assertThat(lock.held).isFalse();
             lock.expired = false;
@@ -122,6 +123,91 @@ class SnapshotCommitTest {
                         "release",
                         "close-lock",
                         "close-publisher");
+    }
+
+    @Test
+    void directPublicationWithExpiredLeaseIsNotPublished() throws Exception {
+        RecordingLock lock = new RecordingLock();
+        lock.expired = true;
+        try (RecordingSnapshotCommit publisher = new RecordingSnapshotCommit(lock)) {
+            assertThatThrownBy(
+                            () ->
+                                    publisher.commit(
+                                            null,
+                                            mock(Snapshot.class),
+                                            "main",
+                                            Collections.emptyList()))
+                    .isInstanceOf(SnapshotCommit.NotPublishedException.class)
+                    .hasRootCauseMessage("Lost lease");
+            assertThat(publisher.publications).isZero();
+            assertThat(lock.held).isFalse();
+        }
+    }
+
+    @Test
+    void publicationFailurePreservesOriginalException() throws Exception {
+        IOException failure = new IOException("Lost publication response");
+        try (SnapshotCommit publisher =
+                new SnapshotCommit(Lock.empty()) {
+                    @Override
+                    protected boolean commitImpl(
+                            String baseSnapshotUuid,
+                            Snapshot snapshot,
+                            String branch,
+                            List<PartitionStatistics> statistics)
+                            throws Exception {
+                        throw failure;
+                    }
+                }) {
+            assertThatThrownBy(
+                            () ->
+                                    publisher.commit(
+                                            null,
+                                            mock(Snapshot.class),
+                                            "main",
+                                            Collections.emptyList()))
+                    .isSameAs(failure);
+        }
+    }
+
+    @Test
+    void falseFromCustomBackendHasUnknownOutcome() throws Exception {
+        try (SnapshotCommit publisher =
+                new SnapshotCommit(Lock.empty()) {
+                    @Override
+                    protected boolean commitImpl(
+                            String baseSnapshotUuid,
+                            Snapshot snapshot,
+                            String branch,
+                            List<PartitionStatistics> statistics) {
+                        return false;
+                    }
+                }) {
+            Snapshot snapshot = mock(Snapshot.class);
+            assertThat(publisher.commitWithResult(null, snapshot, "main", Collections.emptyList()))
+                    .isEqualTo(SnapshotCommit.PublicationResult.UNKNOWN);
+            assertThat(publisher.commit(null, snapshot, "main", Collections.emptyList())).isFalse();
+        }
+    }
+
+    @Test
+    void definiteRejectionRetainsBooleanCommitContract() throws Exception {
+        try (SnapshotCommit publisher =
+                new SnapshotCommit(Lock.empty()) {
+                    @Override
+                    protected boolean commitImpl(
+                            String baseSnapshotUuid,
+                            Snapshot snapshot,
+                            String branch,
+                            List<PartitionStatistics> statistics) {
+                        return rejectPublication();
+                    }
+                }) {
+            Snapshot snapshot = mock(Snapshot.class);
+            assertThat(publisher.commitWithResult(null, snapshot, "main", Collections.emptyList()))
+                    .isEqualTo(SnapshotCommit.PublicationResult.REJECTED);
+            assertThat(publisher.commit(null, snapshot, "main", Collections.emptyList())).isFalse();
+        }
     }
 
     @Test

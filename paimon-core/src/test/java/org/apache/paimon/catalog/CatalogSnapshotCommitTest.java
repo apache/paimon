@@ -22,20 +22,23 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.operation.Lock;
 import org.apache.paimon.utils.SnapshotManagerTest;
 
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /** Tests for {@link CatalogSnapshotCommit}. */
 public class CatalogSnapshotCommitTest {
 
-    @Test
-    public void testCommitForwardsBaseSnapshotUuid() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testCommitForwardsBaseSnapshotUuid(boolean accepted) throws Exception {
         Catalog catalog = mock(Catalog.class);
         Identifier identifier = Identifier.create("database", "table");
         Identifier branchIdentifier = new Identifier("database", "table", "branch");
@@ -46,14 +49,21 @@ public class CatalogSnapshotCommitTest {
                         "base-snapshot-uuid",
                         snapshot,
                         Collections.emptyList()))
-                .thenReturn(true);
+                .thenReturn(accepted);
 
         CatalogSnapshotCommit commit =
                 new CatalogSnapshotCommit(catalog, identifier, "table-uuid", Lock.empty());
 
         assertThat(commit.commit("base-snapshot-uuid", snapshot, "branch", Collections.emptyList()))
-                .isTrue();
-        verify(catalog)
+                .isEqualTo(accepted);
+        assertThat(
+                        commit.commitWithResult(
+                                "base-snapshot-uuid", snapshot, "branch", Collections.emptyList()))
+                .isEqualTo(
+                        accepted
+                                ? SnapshotCommit.PublicationResult.SUCCESS
+                                : SnapshotCommit.PublicationResult.UNKNOWN);
+        verify(catalog, times(2))
                 .commitSnapshot(
                         branchIdentifier,
                         "table-uuid",

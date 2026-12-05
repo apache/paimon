@@ -90,15 +90,20 @@ public class RenamingSnapshotCommit extends SnapshotCommit {
                     if (committed) {
                         snapshotManager.commitLatestHint(snapshot.id());
                     }
+                    // A mismatching read-back cannot rule out a previously visible snapshot.
                     return committed;
                 };
         // fs.rename may not return false if the target file already exists, or even be atomic.
         // The bound lock lets us check existence before publishing.
         if (fileIO.exists(newSnapshotPath)) {
-            return false;
+            return rejectPublication();
         }
         // Checking existence may outlast the lease, so check it again before writing.
-        ensureValid();
+        try {
+            ensureValid();
+        } catch (RuntimeException e) {
+            throw new NotPublishedException(e);
+        }
         return callable.call();
     }
 }

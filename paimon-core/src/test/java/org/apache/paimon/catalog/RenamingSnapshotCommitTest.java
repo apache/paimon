@@ -52,6 +52,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -63,6 +64,34 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  * false while the target file is actually created, and to verify failure when target is missing.
  */
 public class RenamingSnapshotCommitTest {
+
+    @Test
+    public void testExistingSnapshotRejectsWithoutWriting(@TempDir java.nio.file.Path tmp)
+            throws Exception {
+        AtomicInteger writes = new AtomicInteger();
+        FileIO fileIO =
+                new LocalFileIO() {
+                    @Override
+                    public boolean tryToWriteAtomic(Path path, String content) throws IOException {
+                        writes.incrementAndGet();
+                        return super.tryToWriteAtomic(path, content);
+                    }
+                };
+        SnapshotManager snapshotManager =
+                new SnapshotManager(fileIO, new Path(tmp.toUri()), null, null, null);
+        Snapshot existing = createSnapshot(5L);
+        Path target = snapshotManager.snapshotPath(existing.id());
+        fileIO.writeFile(target, existing.toJson(), false);
+        try (RenamingSnapshotCommit publisher =
+                new RenamingSnapshotCommit(snapshotManager, Lock.empty())) {
+            assertThat(
+                            publisher.commitWithResult(
+                                    null, createSnapshot(5L), "main", Collections.emptyList()))
+                    .isEqualTo(SnapshotCommit.PublicationResult.REJECTED);
+        }
+        assertThat(writes.get()).isZero();
+        assertThat(Snapshot.fromJson(fileIO.readFileUtf8(target))).isEqualTo(existing);
+    }
 
     /**
      * Simulate the object storage scenario where rename actually succeeds but returns false, which
@@ -212,10 +241,10 @@ public class RenamingSnapshotCommitTest {
 
         RenamingSnapshotCommit commit = new RenamingSnapshotCommit(snapshotManager, lock);
         Snapshot snapshot = createSnapshot(5L);
-        // thrown by the check in commitImpl, not wrapped like a failure to acquire the lock
+        // The backend's last lease check also establishes that publication was not attempted.
         assertThatThrownBy(() -> commit.commit(null, snapshot, "main", Collections.emptyList()))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessage("Lease expired");
+                .isInstanceOf(SnapshotCommit.NotPublishedException.class)
+                .hasRootCauseMessage("Lease expired");
 
         assertThat(new LocalFileIO().exists(snapshotPath)).isFalse();
     }
