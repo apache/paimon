@@ -50,6 +50,8 @@ from pypaimon.schema.table_schema import TableSchema
 
 # Python strips these control characters at field boundaries; the native reader keeps them.
 _PYTHON_ONLY_SEQUENCE_PADDING = re.compile(r"^\s*[\x1c-\x1f]|[\x1c-\x1f]\s*$")
+# Java's String.trim() removes characters up to U+0020.
+_JAVA_TRIM_CHARACTERS = "".join(chr(codepoint) for codepoint in range(0x21))
 
 
 def _find_field_index(fields: List[DataField], field_name: str) -> Optional[int]:
@@ -1359,6 +1361,21 @@ class SchemaManager:
 
             for i, old_name in enumerate(parsed_names):
                 entry = sequence_fields[i]
+                # Preserve Java bindings to column names with whitespace Python strips.
+                java_name = entry.strip(_JAVA_TRIM_CHARACTERS)
+                java_final_name = sequence_names.get(java_name)
+                if java_final_name is not None and java_name != java_name.strip():
+                    if java_final_name == java_name:
+                        continue
+                    if (not java_final_name or "," in java_final_name
+                            or java_final_name != java_final_name.strip(_JAVA_TRIM_CHARACTERS)):
+                        raise ValueError(
+                            f"Cannot preserve Java sequence.field binding for {java_name!r} "
+                            f"after rename to {java_final_name!r}"
+                        )
+                    sequence_fields[i] = java_final_name
+                    continue
+
                 new_name = sequence_names.get(old_name)
                 if new_name is None or (old_name != entry and (
                     _PYTHON_ONLY_SEQUENCE_PADDING.search(entry)
