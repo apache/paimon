@@ -26,6 +26,7 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.RowType;
@@ -33,7 +34,11 @@ import org.apache.paimon.types.TimestampType;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.ZoneOffset;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
@@ -97,6 +102,47 @@ public class ArrayFieldContains extends LeafBinaryFunction {
                         default:
                             return Collections.singletonList(integer.longValueExact());
                     }
+                } catch (ArithmeticException e) {
+                    throw new IllegalArgumentException(
+                            "Array-field JSON literal cannot be represented exactly: " + literal,
+                            e);
+                }
+            case FLOAT:
+            case DOUBLE:
+                String text = literal.toString();
+                boolean single = type.getTypeRoot() == DataTypeRoot.FLOAT;
+                double floating = single ? Float.parseFloat(text) : Double.parseDouble(text);
+                boolean special =
+                        literal instanceof String
+                                && (text.equals("NaN")
+                                        || text.equals("Infinity")
+                                        || text.equals("-Infinity"));
+                checkArgument(
+                        special
+                                || (Double.isFinite(floating)
+                                        && (floating != 0 || new BigDecimal(text).signum() == 0)),
+                        "Array-field JSON literal cannot be represented exactly: %s",
+                        literal);
+                if (single) {
+                    return Collections.singletonList((float) floating);
+                }
+                return Collections.singletonList(floating);
+            case DATE:
+            case TIMESTAMP_WITHOUT_TIME_ZONE:
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+                try {
+                    if (type.getTypeRoot() == DataTypeRoot.DATE) {
+                        return Collections.singletonList(
+                                Math.toIntExact(LocalDate.parse((String) literal).toEpochDay()));
+                    }
+                    Instant instant =
+                            type instanceof LocalZonedTimestampType
+                                    ? Instant.parse((String) literal)
+                                    : LocalDateTime.parse((String) literal)
+                                            .toInstant(ZoneOffset.UTC);
+                    return Collections.singletonList(
+                            Timestamp.fromEpochMillis(
+                                    instant.toEpochMilli(), instant.getNano() % 1_000_000));
                 } catch (ArithmeticException e) {
                     throw new IllegalArgumentException(
                             "Array-field JSON literal cannot be represented exactly: " + literal,

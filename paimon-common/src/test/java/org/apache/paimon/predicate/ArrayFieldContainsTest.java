@@ -22,6 +22,7 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
@@ -152,7 +153,17 @@ class ArrayFieldContainsTest {
                                     DataTypes.ARRAY(RowType.of(new DataField(10, "value", type)))));
             for (double value :
                     new double[] {
-                        Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, -0.0d, 0.0d
+                        Double.NaN,
+                        Double.POSITIVE_INFINITY,
+                        Double.NEGATIVE_INFINITY,
+                        -0.0d,
+                        0.0d,
+                        0.1d,
+                        -0.1d,
+                        Float.MIN_VALUE,
+                        Float.MAX_VALUE,
+                        Double.MIN_VALUE,
+                        Double.MAX_VALUE
                     }) {
                 Object literal;
                 if (type.equals(DataTypes.FLOAT())) {
@@ -194,6 +205,20 @@ class ArrayFieldContainsTest {
 
     private static Stream<Arguments> lossyJsonCases() {
         return Stream.of(
+                Arguments.of(DataTypes.FLOAT(), Float.POSITIVE_INFINITY, "1e39"),
+                Arguments.of(DataTypes.FLOAT(), 0.0f, "1e-50"),
+                Arguments.of(DataTypes.DOUBLE(), 0.0d, "1e-400"),
+                Arguments.of(DataTypes.DOUBLE(), Double.POSITIVE_INFINITY, "1e400"),
+                Arguments.of(DataTypes.DOUBLE(), -0.0d, "-1e-400"),
+                Arguments.of(DataTypes.DATE(), 0, "\"+12000000-01-01\""),
+                Arguments.of(
+                        DataTypes.TIMESTAMP(3),
+                        Timestamp.fromEpochMillis(0),
+                        "\"+999999999-01-01T00:00:00\""),
+                Arguments.of(
+                        DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3),
+                        Timestamp.fromEpochMillis(0),
+                        "\"+999999999-01-01T00:00:00Z\""),
                 Arguments.of(DataTypes.TINYINT(), (byte) 1, "257"),
                 Arguments.of(DataTypes.SMALLINT(), (short) 1, "65537"),
                 Arguments.of(DataTypes.INT(), 1, "1.9"),

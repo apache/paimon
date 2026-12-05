@@ -31,6 +31,11 @@ import org.apache.paimon.utils.StringUtils;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonCreator;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonGetter;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonProperty;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.core.JsonParser;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.core.JsonToken;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.DeserializationContext;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.JsonDeserializer;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 
 import java.io.IOException;
 import java.io.ObjectInputStream;
@@ -92,10 +97,26 @@ public class LeafPredicate implements Predicate {
     protected static LeafPredicate fromJson(
             @JsonProperty(FIELD_TRANSFORM) Transform transform,
             @JsonProperty(FIELD_FUNCTION) LeafFunction function,
-            @JsonProperty(FIELD_LITERALS) List<Object> literals) {
+            @JsonProperty(FIELD_LITERALS) @JsonDeserialize(contentUsing = LiteralDeserializer.class)
+                    List<Object> literals) {
         List<Object> convertedLiterals =
                 function.deserializeLiterals(transform.outputType(), literals);
         return new LeafPredicate(transform, function, convertedLiterals);
+    }
+
+    /** Retains JSON numeric range before field-specific conversion. */
+    public static class LiteralDeserializer extends JsonDeserializer<Object> {
+        @Override
+        public Object deserialize(JsonParser parser, DeserializationContext context)
+                throws IOException {
+            if (parser.currentToken() == JsonToken.VALUE_NUMBER_FLOAT) {
+                String text = parser.getText();
+                BigDecimal value = new BigDecimal(text);
+                // BigDecimal has no signed zero; preserve IEEE equality semantics.
+                return value.signum() == 0 && text.startsWith("-") ? -0.0d : value;
+            }
+            return parser.readValueAs(Object.class);
+        }
     }
 
     public LeafPredicate copyWithNewInputs(List<Object> newInputs) {
