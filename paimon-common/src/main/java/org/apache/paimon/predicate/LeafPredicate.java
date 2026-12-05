@@ -128,10 +128,10 @@ public class LeafPredicate implements Predicate {
                     || parser.currentToken() == JsonToken.VALUE_NUMBER_INT) {
                 String text = parser.getText();
                 boolean fractional = parser.currentToken() == JsonToken.VALUE_NUMBER_FLOAT;
-                Number value = (Number) parser.readValueAs(Object.class);
+                Number value = (Number) context.readValue(parser, Object.class);
                 return new JsonNumber(text, value, fractional);
             }
-            return parser.readValueAs(Object.class);
+            return context.readValue(parser, Object.class);
         }
     }
 

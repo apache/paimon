@@ -30,6 +30,8 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.JsonSerdeUtil;
 
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.DeserializationFeature;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -187,6 +189,22 @@ class ArrayFieldContainsTest {
                         .isTrue();
             }
         }
+    }
+
+    @Test
+    void ordinaryDecimalHonorsReaderConfiguration() throws Exception {
+        PredicateBuilder scalar = new PredicateBuilder(RowType.of(DataTypes.DECIMAL(10, 2)));
+        Decimal value = Decimal.fromBigDecimal(new BigDecimal("1.25"), 10, 2);
+        Predicate expected = scalar.equal(0, value);
+        String json = JsonSerdeUtil.toFlatJson(expected).replace("\"1.25\"", "1.25");
+        assertThat(json).doesNotContain("\"1.25\"");
+        Predicate restored =
+                JsonSerdeUtil.OBJECT_MAPPER_INSTANCE
+                        .readerFor(Predicate.class)
+                        .with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+                        .readValue(json);
+        assertThat(restored).isEqualTo(expected);
+        assertThat(restored.test(GenericRow.of(value))).isTrue();
     }
 
     @Test
