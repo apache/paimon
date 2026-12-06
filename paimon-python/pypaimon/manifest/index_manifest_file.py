@@ -378,7 +378,8 @@ def _global_index_ranges(entries):
         meta = file.global_index_meta
         if entry.kind != _ADD or meta is None or not _is_global_index(file.index_type):
             continue
-        if meta.is_centroid_index() and not (meta.is_centroid_router() or meta.centroid_row_id_offset()):
+        # A centroid group has the same range and fields as its router.
+        if meta.is_centroid_index() and not meta.is_centroid_router():
             continue
         extra = () if meta.has_centroid_bitmap_fields() else tuple(meta.extra_field_ids or ())
         groups[tuple(entry.partition.values), file.index_type, meta.index_field_id, extra].append(entry)

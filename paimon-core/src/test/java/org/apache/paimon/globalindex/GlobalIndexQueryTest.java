@@ -131,7 +131,7 @@ class GlobalIndexQueryTest {
         RowType rowType = RowType.of(DataTypes.ARRAY(DataTypes.FLOAT()));
         ResultEntry router = CentroidIndexMeta.router(new ResultEntry("router", 0, null), 2);
         ResultEntry shard =
-                CentroidIndexMeta.shard(new ResultEntry("shard", 3, new byte[] {0, 0, 0, 42}), 1);
+                CentroidIndexMeta.shard(new ResultEntry("shard", 3, new byte[] {42}), 1);
         List<IndexFileMeta> files = new ArrayList<>();
         for (ResultEntry file : Arrays.asList(router, shard)) {
             files.add(
@@ -173,7 +173,7 @@ class GlobalIndexQueryTest {
                             CentroidIndexFile local = (CentroidIndexFile) selected.get(1);
                             assertThat(model.nlist()).isEqualTo(2);
                             assertThat(local.centroid()).isEqualTo(1);
-                            assertThat(local.metadata()).containsExactly(0, 0, 0, 42);
+                            assertThat(local.metadata()).containsExactly(42);
                             return reader;
                         });
         GlobalIndexerFactory factory = mock(GlobalIndexerFactory.class);

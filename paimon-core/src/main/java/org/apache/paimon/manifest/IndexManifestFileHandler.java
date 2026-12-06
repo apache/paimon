@@ -218,17 +218,14 @@ public class IndexManifestFileHandler {
             }
 
             // The deleted entry is processed first to avoid overwriting a new entry.
-            List<IndexManifestEntry> removed = new ArrayList<>();
-            List<IndexManifestEntry> added = new ArrayList<>();
-            for (IndexManifestEntry entry : newIndexFiles) {
-                IndexFileMeta file = DataEvolutionIndexSourceMeta.forManifest(entry.indexFile());
-                if (file != entry.indexFile()) {
-                    entry =
-                            new IndexManifestEntry(
-                                    entry.kind(), entry.partition(), entry.bucket(), file);
-                }
-                (entry.kind() == FileKind.ADD ? added : removed).add(entry);
-            }
+            List<IndexManifestEntry> removed =
+                    newIndexFiles.stream()
+                            .filter(f -> f.kind() == FileKind.DELETE)
+                            .collect(Collectors.toList());
+            List<IndexManifestEntry> added =
+                    newIndexFiles.stream()
+                            .filter(f -> f.kind() == FileKind.ADD)
+                            .collect(Collectors.toList());
             Set<Triple<BucketIdentifier, Integer, Range<Long>>> removedCentroidRanges =
                     new HashSet<>();
             for (IndexManifestEntry entry : removed) {
@@ -254,33 +251,9 @@ public class IndexManifestFileHandler {
                 }
             }
             validateRetainedIndexFiles(indexEntries.values(), added);
-            for (List<IndexManifestEntry> group : CentroidIndexMeta.groups(prevIndexFiles)) {
-                IndexFileMeta router = group.get(0).indexFile();
-                boolean sameRouter =
-                        indexEntries.containsKey(router.fileName())
-                                || added.stream()
-                                        .anyMatch(
-                                                entry ->
-                                                        entry.indexFile()
-                                                                        .fileName()
-                                                                        .equals(router.fileName())
-                                                                && Objects.equals(
-                                                                        entry.indexFile()
-                                                                                .externalPath(),
-                                                                        router.externalPath()));
-                checkState(
-                        sameRouter
-                                || group.stream()
-                                        .noneMatch(
-                                                entry ->
-                                                        indexEntries.containsKey(
-                                                                entry.indexFile().fileName())),
-                        "Cannot remove centroid routing model while dependent files remain.");
-            }
             for (IndexManifestEntry entry : added) {
                 indexEntries.put(entry.indexFile().fileName(), entry);
             }
-            CentroidIndexMeta.groups(indexEntries.values());
             return new ArrayList<>(indexEntries.values());
         }
 

@@ -33,8 +33,6 @@ import org.apache.paimon.deletionvectors.BucketedDvMaintainer;
 import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
-import org.apache.paimon.globalindex.CentroidIndexMeta;
-import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.IndexFileMeta;
@@ -52,7 +50,6 @@ import org.apache.paimon.manifest.ManifestFile;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ManifestList;
 import org.apache.paimon.operation.commit.CommitChanges;
-import org.apache.paimon.operation.commit.CommitChangesProvider;
 import org.apache.paimon.operation.commit.ConflictDetection;
 import org.apache.paimon.operation.commit.ManifestEntryChanges;
 import org.apache.paimon.operation.commit.RetryCommitResult;
@@ -1052,111 +1049,6 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
                             manifest, refreshed.indexFiles, store.bucketMode());
             assertThat(manifestFile.read(refreshedManifest)).containsExactly(otherBucketIndex);
         }
-    }
-
-    @ParameterizedTest
-    @ValueSource(longs = {10, 30})
-    public void testRangeSortRetiresSharedCentroidBatches(long sortedRowId) throws Exception {
-        TestFileStore store = createRowTrackingDataEvolutionStore();
-        BinaryRow partition = gen.getPartition(gen.next());
-        IndexManifestEntry router =
-                centroidEntry(
-                        partition,
-                        10,
-                        CentroidIndexMeta.router(new ResultEntry("router", 0, null), 1));
-        IndexManifestEntry first =
-                centroidEntry(
-                        partition,
-                        10,
-                        CentroidIndexMeta.shard(new ResultEntry("first", 1, null), 0));
-        IndexManifestEntry middle =
-                centroidEntry(
-                        partition,
-                        20,
-                        CentroidIndexMeta.shard(new ResultEntry("middle", 1, null), 0, 10));
-        IndexManifestEntry later =
-                centroidEntry(
-                        partition,
-                        30,
-                        CentroidIndexMeta.shard(new ResultEntry("later", 1, null), 0, 20));
-        IndexManifestEntry bitmap =
-                centroidEntry(
-                        partition,
-                        30,
-                        CentroidIndexMeta.scalarIndex(new ResultEntry("bitmap", 1, null), 2));
-        IndexManifestEntry independent =
-                centroidEntry(
-                        partition,
-                        50,
-                        CentroidIndexMeta.router(new ResultEntry("independent", 0, null), 1));
-        IndexManifestEntry independentShard =
-                centroidEntry(
-                        partition,
-                        70,
-                        CentroidIndexMeta.shard(
-                                new ResultEntry("independent-shard", 1, null), 0, 20));
-        List<IndexManifestEntry> files =
-                new ArrayList<>(
-                        Arrays.asList(first, independent, middle, router, independentShard));
-        IndexManifestFile manifestFile = store.indexManifestFileFactory().create();
-        Snapshot snapshot = mock(Snapshot.class);
-        when(snapshot.indexManifest()).thenReturn(manifestFile.writeWithoutRolling(files));
-        ManifestEntry input =
-                ManifestEntry.create(
-                        FileKind.DELETE,
-                        partition,
-                        0,
-                        1,
-                        addFile(partition, 0, 1, 0).file().assignFirstRowId(sortedRowId));
-        CommitChanges changes =
-                new CommitChanges(
-                        Collections.singletonList(input),
-                        Collections.emptyList(),
-                        sortedRowId == 10
-                                ? Collections.singletonList(middle.toDeleteEntry())
-                                : Collections.emptyList());
-
-        try (FileStoreCommitImpl commit = store.newCommit()) {
-            commit.dataEvolutionRangeSortCheck();
-            CommitChangesProvider provider =
-                    commit.dataEvolutionChangesProvider(
-                            changes,
-                            Snapshot.CommitKind.COMPACT,
-                            Collections.singleton(Pair.of(partition, 0)));
-            List<IndexManifestEntry> expected = new ArrayList<>();
-            if (sortedRowId == 10) {
-                expected.add(router.toDeleteEntry());
-                expected.add(first.toDeleteEntry());
-                expected.add(middle.toDeleteEntry());
-            }
-            assertThat(provider.provide(snapshot).indexFiles)
-                    .containsExactlyInAnyOrderElementsOf(expected);
-
-            // A concurrent index build appended a disjoint batch before the sort retried.
-            Snapshot retry = mock(Snapshot.class);
-            files.add(bitmap);
-            files.add(later);
-            when(retry.indexManifest()).thenReturn(manifestFile.writeWithoutRolling(files));
-            expected.add(later.toDeleteEntry());
-            expected.add(bitmap.toDeleteEntry());
-            assertThat(provider.provide(retry).indexFiles)
-                    .containsExactlyInAnyOrderElementsOf(expected);
-        }
-    }
-
-    private static IndexManifestEntry centroidEntry(
-            BinaryRow partition, long rowId, ResultEntry file) {
-        return new IndexManifestEntry(
-                FileKind.ADD,
-                partition,
-                0,
-                new IndexFileMeta(
-                        "ivf-flat",
-                        file.filePath(),
-                        100,
-                        file.rowCount(),
-                        new GlobalIndexMeta(rowId, rowId, 1, new int[] {2}, file.meta()),
-                        null));
     }
 
     private static IndexManifestEntry globalIndexEntry(
