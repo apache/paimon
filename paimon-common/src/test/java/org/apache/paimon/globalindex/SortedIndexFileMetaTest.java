@@ -38,6 +38,7 @@ import java.util.Collections;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link SortedIndexFileMeta}. */
 class SortedIndexFileMetaTest {
@@ -58,6 +59,21 @@ class SortedIndexFileMetaTest {
         int[] copy = extended.indexedChildFieldIds();
         copy[0] = 99;
         assertThat(extended.indexedChildFieldIds()).containsExactly(10, 12);
+    }
+
+    @Test
+    void testTruncatedChildCoverageHeader() {
+        byte[] base =
+                new SortedIndexFileMeta(new byte[] {1}, new byte[] {9}, false, null).serialize();
+        byte[] extended =
+                new SortedIndexFileMeta(new byte[] {1}, new byte[] {9}, false, new int[] {10})
+                        .serialize();
+        for (int remaining = 1; remaining < 8; remaining++) {
+            byte[] truncated = java.util.Arrays.copyOf(extended, base.length + remaining);
+            assertThatThrownBy(() -> SortedIndexFileMeta.deserialize(truncated))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Truncated multivalue child metadata header");
+        }
     }
 
     @Test

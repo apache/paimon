@@ -94,11 +94,12 @@ public class ArrayFieldTransform implements Transform {
         InternalArray array = row.getArray(fieldRef.index());
         RowType element = elementType();
         int position = element.getFieldIndexByFieldId(fieldId);
+        DataType childType = element.getField(fieldId).type();
         Object[] values = new Object[array.size()];
         for (int i = 0; i < values.length; i++) {
             if (!array.isNullAt(i)) {
                 InternalRow child = array.getRow(i, element.getFieldCount());
-                values[i] = InternalRowUtils.get(child, position, element.getField(fieldId).type());
+                values[i] = InternalRowUtils.get(child, position, childType);
             }
         }
         return new GenericArray(values);

@@ -162,6 +162,8 @@ public class SortedIndexFileMeta {
         int[] children = null;
         if (sliceInput.available() > 0) {
             checkArgument(
+                    sliceInput.available() >= 8, "Truncated multivalue child metadata header");
+            checkArgument(
                     sliceInput.readInt() == 1, "Unsupported multivalue child metadata version");
             int count = sliceInput.readInt();
             checkArgument(

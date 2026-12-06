@@ -467,12 +467,7 @@ public final class PrimaryKeySortedIndexScan {
         public CompletableFuture<Optional<GlobalIndexResult>> visitArrayField(
                 FieldRef fieldRef, int fieldId, LeafFunction function, List<Object> literals) {
             return query(
-                    QueryKey.of(
-                            QueryOperation.ARRAY_FIELD_CONTAINS,
-                            fieldRef,
-                            fieldId,
-                            function,
-                            literals),
+                    QueryKey.of(QueryOperation.ARRAY_FIELD, fieldRef, fieldId, function, literals),
                     () -> reader().visitArrayField(fieldRef, fieldId, function, literals));
         }
 
@@ -674,7 +669,7 @@ public final class PrimaryKeySortedIndexScan {
         ENDS_WITH,
         CONTAINS,
         ARRAY_CONTAINS,
-        ARRAY_FIELD_CONTAINS,
+        ARRAY_FIELD,
         ARRAYS_OVERLAP,
         ARRAY_CONTAINS_ALL,
         LIKE,
