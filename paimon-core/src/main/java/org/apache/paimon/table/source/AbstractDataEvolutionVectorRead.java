@@ -28,6 +28,7 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.globalindex.CentroidShardFilterReader;
+import org.apache.paimon.globalindex.DataEvolutionBatchScan;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
@@ -189,17 +190,25 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
     }
 
     protected GlobalIndexer createGlobalIndexer(List<IndexVectorSearchSplit> splits) {
-        IndexFileMeta firstFile = firstVectorIndexFile(splits);
+        return createGlobalIndexer(
+                firstVectorIndexFile(splits), splits.get(0).vectorIndexFiles(), false);
+    }
+
+    protected GlobalIndexer createMetricIndexer(List<IndexFileMeta> files) {
+        return createGlobalIndexer(files.get(0), files, true);
+    }
+
+    private GlobalIndexer createGlobalIndexer(
+            IndexFileMeta firstFile, List<IndexFileMeta> files, boolean bindPersistedMetric) {
         GlobalIndexMeta firstMeta = checkNotNull(firstFile.globalIndexMeta());
         GlobalIndexer indexer = createGlobalIndexer(firstFile.indexType(), firstMeta);
-        if (CentroidIndexMeta.isWrapped(firstMeta.indexMeta())
+        if ((bindPersistedMetric || CentroidIndexMeta.isWrapped(firstMeta.indexMeta()))
                 && indexer instanceof VectorGlobalIndexer) {
             return ((VectorGlobalIndexer) indexer)
                     .forRead(
                             file -> table.fileIO().newInputStream(file.filePath()),
                             buildIOMetaList(
-                                    table.store().pathFactory().globalIndexFileFactory(),
-                                    splits.get(0).vectorIndexFiles()));
+                                    table.store().pathFactory().globalIndexFileFactory(), files));
         }
         return indexer;
     }
@@ -520,7 +529,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                 .whenComplete((r, t) -> IOUtils.closeQuietly(reader));
     }
 
-    private GlobalIndexReader createVectorReader(
+    protected GlobalIndexReader createVectorReader(
             GlobalIndexer globalIndexer,
             IndexPathFactory indexPathFactory,
             long rowRangeStart,
@@ -807,13 +816,27 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             @Nullable RoaringNavigableMap64 candidates,
             boolean includeFilter,
             RawVectorConsumer consumer) {
+        readRawVectorRows(rawRowRanges, candidates, includeFilter, null, consumer);
+    }
+
+    void readRawVectorRows(
+            List<Range> rawRowRanges,
+            @Nullable RoaringNavigableMap64 candidates,
+            boolean includeFilter,
+            @Nullable Snapshot snapshot,
+            RawVectorConsumer consumer) {
         if (rawRowRanges.isEmpty()) {
             return;
         }
+        FileStoreTable readTable = snapshot == null ? rawReadTable() : table;
         RowType readType = rawSearchReadType(includeFilter);
-        TableScan.Plan plan =
-                newRawReadBuilder(readType, false).withRowRanges(rawRowRanges).newScan().plan();
-        ReadBuilder readBuilder = newRawReadBuilder(readType, includeFilter);
+        TableScan scan =
+                newRawReadBuilder(readTable, readType, false).withRowRanges(rawRowRanges).newScan();
+        if (snapshot != null) {
+            ((DataEvolutionBatchScan) scan).withSnapshot(snapshot);
+        }
+        TableScan.Plan plan = scan.plan();
+        ReadBuilder readBuilder = newRawReadBuilder(readTable, readType, includeFilter);
         int vectorIndex = readType.getFieldIndex(vectorColumn.name());
         int rowIdIndex = readType.getFieldIndex(SpecialFields.ROW_ID.name());
 
@@ -895,7 +918,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         return ScoredGlobalIndexResult.create(resultBitmap, scoreMap::get);
     }
 
-    private static void checkVectorDimension(float[] queryVector, float[] stored) {
+    protected static void checkVectorDimension(float[] queryVector, float[] stored) {
         if (stored.length != queryVector.length) {
             throw new IllegalArgumentException(
                     String.format(
@@ -921,8 +944,9 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         return SpecialFields.rowTypeWithRowId(tableRowType.project(readFields));
     }
 
-    private ReadBuilder newRawReadBuilder(RowType readType, boolean includeFilter) {
-        ReadBuilder readBuilder = rawReadTable().newReadBuilder().withReadType(readType);
+    private ReadBuilder newRawReadBuilder(
+            FileStoreTable readTable, RowType readType, boolean includeFilter) {
+        ReadBuilder readBuilder = readTable.newReadBuilder().withReadType(readType);
         if (partitionFilter != null) {
             readBuilder.withPartitionFilter(partitionFilter);
         }
@@ -985,7 +1009,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         return null;
     }
 
-    private float[] getVector(InternalRow row, int vectorIndex) {
+    protected float[] getVector(InternalRow row, int vectorIndex) {
         if (vectorColumn.type().getTypeRoot() == DataTypeRoot.VECTOR) {
             InternalVector vector = row.getVector(vectorIndex);
             return vector.toFloatArray();

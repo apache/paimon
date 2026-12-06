@@ -18,30 +18,44 @@
 
 package org.apache.paimon.vector.index;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryRow;
-import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
+import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
+import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.FileSystemSchemaManager;
+import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.RawVectorSearchSplit;
+import org.apache.paimon.table.source.VectorRangeRead;
 import org.apache.paimon.table.source.VectorScan;
 import org.apache.paimon.table.source.VectorSearchBuilder;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.CompatibilityTestUtils;
+import org.apache.paimon.utils.InstantiationUtil;
+import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -54,10 +68,16 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
+import static org.apache.paimon.predicate.VectorDistanceRange.atMost;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -65,7 +85,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class CentroidTableInteropTest {
 
     @TempDir java.nio.file.Path warehouse;
-    private final FileIO fileIO = LocalFileIO.create();
+    private final CountingFileIO fileIO = new CountingFileIO();
 
     @BeforeEach
     void copyWarehouse() throws IOException {
@@ -114,6 +134,11 @@ class CentroidTableInteropTest {
         assertThat(search(table, "v", null, 1)).containsExactly(0);
         assertThat(search(table, "v", predicates.equal(status, 9), 1)).containsExactly(1);
         assertThat(search(table, "v", predicates.isNull(status), 1)).containsExactly(2);
+        assertThat(rangeMatches(table, predicates.equal(status, 9), false))
+                .isNotEmpty()
+                .contains(1L)
+                .doesNotContain(0L, 2L);
+        assertThat(rangeMatches(table, predicates.isNull(status), false)).containsExactly(2L);
 
         new FileSystemSchemaManager(fileIO, location)
                 .commitChanges(SchemaChange.updateColumnType("status", DataTypes.BIGINT()));
@@ -123,6 +148,7 @@ class CentroidTableInteropTest {
         fileIO.delete(indexPath(table, bitmap), false);
         Predicate filter = new PredicateBuilder(evolved.rowType()).equal(status, 9L);
         assertThat(search(evolved, "v", filter, 8)).containsExactly(1);
+        assertThat(rangeMatches(evolved, filter, true)).containsExactly(1L);
     }
 
     @ParameterizedTest
@@ -156,6 +182,142 @@ class CentroidTableInteropTest {
                             }
                         });
         assertThat(search(table, column, null, 8)).containsExactly(expected);
+    }
+
+    @Test
+    void cosineRangePrescalesExtremeQueriesBeforeRouting() throws IOException {
+        FileStoreTable table = FileStoreTableFactory.create(fileIO, tablePath("centroid_metrics"));
+        IndexFileMeta router =
+                indexFiles(table, "cos", "ivf-flat").stream()
+                        .filter(CentroidIndexMeta::isRoutingModel)
+                        .findFirst()
+                        .get();
+        assertThat(ByteBuffer.wrap(descriptor(router)).getInt(10)).isGreaterThan(1);
+        VectorRangeRead read =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn("cos")
+                        .withOption("centroid.nprobe", "1")
+                        .newBatchVectorRangeRead(atMost(0.1));
+        Map<Integer, List<Long>> hits = new HashMap<>();
+        for (VectorRangeRead.Task task : read.plan()) {
+            read.searchBatch(
+                    task,
+                    new float[][] {{1, 0}, {1e-25F, 0}, {1e20F, 0}},
+                    (query, ids, scores) -> {
+                        List<Long> rows = hits.computeIfAbsent(query, ignored -> new ArrayList<>());
+                        for (long id : ids) {
+                            rows.add(id);
+                        }
+                    });
+        }
+        assertThat(hits).containsOnlyKeys(0, 1, 2);
+        assertThat(hits.get(0)).contains(0L);
+        assertThat(hits.get(1)).containsExactlyInAnyOrderElementsOf(hits.get(0));
+        assertThat(hits.get(2)).containsExactlyInAnyOrderElementsOf(hits.get(0));
+    }
+
+    @Test
+    void plansLegacyNativeRangesWithoutOpeningTheIndex() throws Exception {
+        Path location = tablePath("legacy");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("vec", DataTypes.ARRAY(DataTypes.FLOAT()))
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option("ivf-flat.metric", "l2")
+                        .build();
+        FileStoreTable table =
+                FileStoreTableFactory.create(
+                        fileIO,
+                        location,
+                        new FileSystemSchemaManager(fileIO, location).createTable(schema));
+        float[] stored = {2, 0};
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            write.write(GenericRow.of(new GenericArray(stored)));
+            write.write(GenericRow.of(new GenericArray(stored)));
+            commit.commit(write.prepareCommit());
+        }
+        IndexFileMeta legacy = commitLegacyIndex(table, stored, 0, "cosine");
+        assertThat(VectorIndexMeta.read(descriptor(legacy)).metric()).isNull();
+        VectorRangeRead read =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn("vec")
+                        .newBatchVectorRangeRead(atMost(0.1));
+        fileIO.forbiddenOpen = legacy.fileName();
+        List<VectorRangeRead.Task> tasks = read.plan();
+        assertThat(tasks).hasSize(2);
+        fileIO.forbiddenOpen = null;
+        List<Long> hits = new ArrayList<>();
+        // An independently scheduled raw task can run before the reference index task.
+        Collections.reverse(tasks);
+        for (VectorRangeRead.Task task : tasks) {
+            read.searchBatch(
+                    InstantiationUtil.clone(task),
+                    new float[][] {{1, 0}},
+                    (query, ids, scores) -> {
+                        for (long id : ids) {
+                            hits.add(id);
+                        }
+                    });
+        }
+        assertThat(hits).containsExactlyInAnyOrder(0L, 1L);
+
+        commitLegacyIndex(table, stored, 1, "l2");
+        List<VectorRangeRead.Task> mixed = read.plan();
+        assertThat(mixed).hasSize(2);
+        assertThatThrownBy(
+                        () ->
+                                read.searchBatch(
+                                        mixed.get(1),
+                                        new float[][] {{1, 0}},
+                                        (query, ids, scores) -> {
+                                            throw new AssertionError("Mixed metrics emitted hits.");
+                                        }))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("conflicting index metrics");
+    }
+
+    private IndexFileMeta commitLegacyIndex(
+            FileStoreTable table, float[] stored, long rowId, String metric) throws Exception {
+        DataField field = table.rowType().getField("vec");
+        Options options = new Options();
+        options.setInteger("ivf-flat.dimension", stored.length);
+        options.setInteger("ivf-flat.nlist", 1);
+        options.setString("ivf-flat.metric", metric);
+        List<ResultEntry> entries;
+        try (NativeVectorGlobalIndexWriter writer =
+                new NativeVectorGlobalIndexWriter(
+                        GlobalIndexBuilderUtils.createGlobalIndexFileReadWrite(table),
+                        field.type(),
+                        NativeVectorGlobalIndexerFactory.nativeOptions(
+                                field.type(), options, "ivf-flat", field.name()),
+                        "ivf-flat")) {
+            writer.write(stored, 0);
+            entries = writer.finish();
+        }
+        List<IndexFileMeta> files =
+                GlobalIndexBuilderUtils.toIndexFileMetas(
+                        fileIO,
+                        table.coreOptions(),
+                        new Range(rowId, rowId),
+                        field.id(),
+                        "ivf-flat",
+                        entries);
+        assertThat(files).hasSize(1);
+        try (TableCommitImpl commit = table.newCommit("legacy-native-vector-" + rowId)) {
+            commit.commit(
+                    Collections.singletonList(
+                            new CommitMessageImpl(
+                                    BinaryRow.EMPTY_ROW,
+                                    0,
+                                    null,
+                                    DataIncrement.indexIncrement(files),
+                                    CompactIncrement.emptyIncrement())));
+        }
+        return files.get(0);
     }
 
     private Path tablePath(String table) {
@@ -217,6 +379,39 @@ class CentroidTableInteropTest {
         return bytes;
     }
 
+    private List<Long> rangeMatches(FileStoreTable table, Predicate filter, boolean readsData)
+            throws IOException {
+        VectorRangeRead read =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn("v")
+                        .withFilter(filter)
+                        .newBatchVectorRangeRead(atMost(Float.MAX_VALUE));
+        List<Long> first = new ArrayList<>();
+        List<Long> second = new ArrayList<>();
+        int initialOpens = fileIO.dataFileOpens.get();
+        for (VectorRangeRead.Task task : read.plan()) {
+            for (List<Long> results : Arrays.asList(first, second)) {
+                int opensBeforeSearch = fileIO.dataFileOpens.get();
+                read.searchBatch(
+                        task,
+                        new float[][] {{1, 0}},
+                        (query, ids, scores) -> {
+                            for (long id : ids) {
+                                results.add(id);
+                            }
+                        });
+                if (results == second || !readsData) {
+                    assertThat(fileIO.dataFileOpens.get()).isEqualTo(opensBeforeSearch);
+                }
+            }
+        }
+        if (readsData) {
+            assertThat(fileIO.dataFileOpens.get()).isGreaterThan(initialOpens);
+        }
+        assertThat(first).containsExactlyInAnyOrderElementsOf(second).doesNotHaveDuplicates();
+        return first;
+    }
+
     private static long[] search(
             FileStoreTable table, String column, Predicate filter, int candidatesFactor) {
         VectorSearchBuilder query =
@@ -235,5 +430,21 @@ class CentroidTableInteropTest {
         VectorScan.Plan plan = query.newVectorScan().scan();
         assertThat(plan.splits()).noneMatch(RawVectorSearchSplit.class::isInstance);
         return query.newVectorRead().read(plan).results().toArray(1);
+    }
+
+    private static final class CountingFileIO extends LocalFileIO {
+        private final AtomicInteger dataFileOpens = new AtomicInteger();
+        private String forbiddenOpen;
+
+        @Override
+        public SeekableInputStream newInputStream(Path path) throws IOException {
+            if (path.getName().equals(forbiddenOpen)) {
+                throw new AssertionError("Planning opened " + path);
+            }
+            if (path.getName().endsWith(".parquet")) {
+                dataFileOpens.incrementAndGet();
+            }
+            return super.newInputStream(path);
+        }
     }
 }
