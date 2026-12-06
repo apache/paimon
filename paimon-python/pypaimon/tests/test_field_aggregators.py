@@ -1497,6 +1497,19 @@ class FieldNestedUpdateAggTest(unittest.TestCase):
         accumulator = agg.retract(accumulator, [self.row(0, 1, "b")])
         self.assertCountEqual(accumulator, [self.row(0, 1, "B")])
 
+    def test_field_nested_append_retract_removes_one_copy(self):
+        agg = self._make(self._make_data_type())
+
+        accumulator = agg.agg(None, [self.row(0, 1, "B")])
+        accumulator = agg.agg(accumulator, [self.row(0, 1, "B")])
+        accumulator = agg.agg(accumulator, [self.row(0, 2, "C")])
+
+        accumulator = agg.retract(accumulator, [self.row(0, 1, "B")])
+        self.assertCountEqual(accumulator, [self.row(0, 1, "B"), self.row(0, 2, "C")])
+
+        accumulator = agg.retract(accumulator, [self.row(0, 1, "B")])
+        self.assertCountEqual(accumulator, [self.row(0, 2, "C")])
+
     def test_field_nested_update_with_sequence_field_prerequisite(self):
         # nested-sequence-field without nested-key should fail
         with self.assertRaisesRegex(
