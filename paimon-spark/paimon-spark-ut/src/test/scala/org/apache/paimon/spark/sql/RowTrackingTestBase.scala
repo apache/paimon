@@ -25,7 +25,7 @@ import org.apache.paimon.spark.{PaimonSparkTestBase, SparkCatalog}
 import org.apache.paimon.spark.PaimonMetrics.RESULTED_TABLE_FILES
 import org.apache.paimon.spark.catalyst.analysis.PaimonRelation
 import org.apache.paimon.spark.commands.{DataEvolutionPaimonWriter, DataEvolutionRowIdConflictCommitter, DeleteFromPaimonTableCommand, PaimonRowLevelCommand, PaimonSparkWriter}
-import org.apache.paimon.spark.read.PaimonSplitScan
+import org.apache.paimon.spark.read.{BaseScan, PaimonSplitScan}
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.source.DataSplit
 
@@ -1333,6 +1333,137 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
           )
         }
       }
+    }
+  }
+
+  test("Data Evolution: MERGE propagates static partitions through tombstone EXISTS and UNION") {
+    val original = Seq(
+      Row(1, 10, 1, "x"),
+      Row(2, 20, 1, "x"),
+      Row(4, 40, 1, "y"),
+      Row(5, 50, 2, "x"),
+      Row(6, 60, 2, "y"),
+      Row(7, 70, 1, null),
+      Row(8, 80, 1, null))
+    val single = original.filterNot(row => Set(1, 2).contains(row.getInt(0))) ++
+      Seq(Row(1, 100, 1, "x"), Row(3, 300, 1, "x"))
+    val multiple = single.filterNot(_.getInt(0) == 6) :+ Row(6, 600, 2, "y")
+    val nullSafe = original.filterNot(row => Set(7, 8).contains(row.getInt(0))) ++
+      Seq(Row(7, 700, 1, null), Row(9, 900, 1, null))
+
+    val unbounded = multiple.filterNot(_.getInt(0) == 7) ++
+      Seq(Row(7, 700, 1, null), Row(9, 900, 1, null))
+    val noExists = Seq(Row(1, 100, 1, "x"), Row(3, 300, 1, "x"))
+
+    case class Scenario(
+        sourceFilter: String,
+        expectedRows: Seq[Row],
+        targetPartitions: Int,
+        tombstonePartitions: Int,
+        positiveExists: Boolean = true,
+        boundNormalArm: Boolean = true,
+        filePruning: Boolean = false,
+        cacheSource: Boolean = false)
+
+    val singleFilter = "dt = 1 AND region = 'x'"
+    Seq(
+      Scenario(singleFilter, single, 1, 1),
+      Scenario(singleFilter, single, 1, 1, filePruning = true),
+      Scenario("(dt = 1 AND region = 'x') OR (dt = 2 AND region = 'y')", multiple, 2, 2),
+      Scenario("dt = 1 AND region IS NULL", nullSafe, 1, 1),
+      Scenario(s"$singleFilter AND value < 0", original, 1, 1),
+      Scenario(singleFilter, noExists, 5, 5, positiveExists = false),
+      Scenario(singleFilter, unbounded, 5, 1, boundNormalArm = false),
+      Scenario(singleFilter, single, 5, 5, cacheSource = true)
+    ).foreach {
+      scenario =>
+        withTable("target", "tombstone_source") {
+          sql("""
+                |CREATE TABLE target (id INT, value INT, dt INT, region STRING)
+                |PARTITIONED BY (dt, region)
+                |TBLPROPERTIES ('row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+                |'deletion-vectors.enabled' = 'true')
+                |""".stripMargin)
+          sql("""
+                |INSERT INTO target VALUES (1, 10, 1, 'x'), (2, 20, 1, 'x'), (4, 40, 1, 'y'),
+                |(5, 50, 2, 'x'), (6, 60, 2, 'y'), (7, 70, 1, NULL), (8, 80, 1, NULL)
+                |""".stripMargin)
+          sql("CREATE TABLE tombstone_source (id INT, value INT, dt INT, region STRING)")
+          sql("""
+                |INSERT INTO tombstone_source VALUES (1, 100, 1, 'x'), (3, 300, 1, 'x'),
+                |(6, 600, 2, 'y'), (7, 700, 1, NULL), (9, 900, 1, NULL)
+                |""".stripMargin)
+
+          val exists = if (scenario.positiveExists) {
+            "EXISTS (SELECT 1 FROM batch p WHERE o.dt <=> p.dt AND o.region <=> p.region) AND "
+          } else ""
+          val normalArm = if (scenario.boundNormalArm) "batch" else "tombstone_source"
+          val scans = new java.util.concurrent.CopyOnWriteArrayList[(Boolean, Int)]()
+          val listener = new QueryExecutionListener {
+            override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
+
+            override def onSuccess(name: String, qe: QueryExecution, duration: Long): Unit = {
+              collect(qe.executedPlan) {
+                case batch: BatchScanExec
+                    if batch.scan.isInstanceOf[BaseScan] &&
+                      batch.scan.description().contains("[target]") =>
+                  val scan = batch.scan.asInstanceOf[BaseScan]
+                  val partitions = scan.inputSplits.collect {
+                    case split: DataSplit => split.partition()
+                  }.toSet
+                  (scan.isInstanceOf[PaimonSplitScan], partitions.size)
+              }.foreach(scans.add)
+            }
+          }
+
+          Utils.waitUntilEventEmpty(spark)
+          spark.listenerManager.register(listener)
+          try {
+            if (scenario.cacheSource) {
+              spark.catalog.cacheTable("tombstone_source")
+            }
+            withSparkSQLConf(
+              "spark.paimon.data-evolution.merge-into.file-pruning" -> scenario.filePruning.toString) {
+              sql(s"""
+                     |MERGE INTO target t USING (
+                     |  WITH batch AS (SELECT * FROM tombstone_source WHERE ${scenario.sourceFilter})
+                     |  SELECT id, value, dt, region, FALSE AS tombstone FROM $normalArm s
+                     |  UNION ALL
+                     |  SELECT o.id, o.value, o.dt, o.region, TRUE AS tombstone FROM target o
+                     |  WHERE ${exists}NOT EXISTS (SELECT 1 FROM batch n
+                     |    WHERE o.id <=> n.id AND o.dt <=> n.dt AND o.region <=> n.region)
+                     |) u ON t.id <=> u.id AND t.dt <=> u.dt AND t.region <=> u.region
+                     |WHEN MATCHED AND u.tombstone THEN DELETE
+                     |WHEN MATCHED AND NOT u.tombstone THEN UPDATE SET value = u.value
+                     |WHEN NOT MATCHED AND NOT u.tombstone THEN INSERT (id, value, dt, region)
+                     |  VALUES (u.id, u.value, u.dt, u.region)
+                     |""".stripMargin).collect()
+              Utils.waitUntilEventEmpty(spark)
+            }
+          } finally {
+            spark.listenerManager.unregister(listener)
+            if (scenario.cacheSource) {
+              spark.catalog.uncacheTable("tombstone_source")
+            }
+          }
+          checkAnswer(sql("SELECT * FROM target"), scenario.expectedRows)
+          val targetReads = scans.asScala.collect { case (true, partitions) => partitions }
+          val tombstoneReads = scans.asScala.collect { case (false, partitions) => partitions }
+          if (scenario.expectedRows == original) {
+            assert(targetReads.forall(_ <= scenario.targetPartitions), scans)
+            assert(tombstoneReads.forall(_ <= scenario.tombstonePartitions), scans)
+          } else if (!scenario.cacheSource) {
+            assert(
+              targetReads.nonEmpty && targetReads.forall(_ == scenario.targetPartitions),
+              scans)
+            assert(
+              tombstoneReads.nonEmpty && tombstoneReads.forall(_ == scenario.tombstonePartitions),
+              scans)
+            if (scenario.filePruning) {
+              assert(targetReads.size >= 2, "Expected the probe to use the restricted splits.")
+            }
+          }
+        }
     }
   }
 
