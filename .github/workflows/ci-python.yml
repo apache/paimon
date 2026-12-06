@@ -356,14 +356,16 @@ jobs:
           legacy_data="$RUNNER_TEMP/lerobot-061-tables"
           python -m venv --system-site-packages "$legacy_env"
           "$legacy_env/bin/python" -m pip install 'lerobot[dataset]==0.6.1' \
-            'torch==${{ matrix.torch }}' 'torchvision==${{ matrix.torchvision }}' 'torchcodec==${{ matrix.torchcodec }}'
+            'torch==${{ matrix.torch }}' 'torchvision==${{ matrix.torchvision }}' 'torchcodec==${{ matrix.torchcodec }}' \
+            --extra-index-url https://download.pytorch.org/whl/cpu
           "$legacy_env/bin/python" -m pip check
           PYTHONPATH="$PWD" "$legacy_env/bin/python" pypaimon/tests/lerobot_writer_upgrade_test.py "$legacy_data"
           PYPAIMON_LEROBOT_SOURCE_WAREHOUSE="$legacy_data" python -m pytest -q \
-            pypaimon/tests/lerobot_writer_upgrade_test.py --junitxml=lerobot-upgrade.xml
+            pypaimon/tests/lerobot_writer_upgrade_test.py --junitxml="$RUNNER_TEMP/lerobot-upgrade.xml"
           python - <<'PYTEST_REPORT'
+          import os
           import xml.etree.ElementTree as ET
-          cases = list(ET.parse("lerobot-upgrade.xml").iter("testcase"))
+          cases = list(ET.parse(os.path.join(os.environ["RUNNER_TEMP"], "lerobot-upgrade.xml")).iter("testcase"))
           assert cases, "No writer upgrade tests ran"
           assert not any(case.find("skipped") is not None for case in cases), "Writer upgrade tests must not skip"
           PYTEST_REPORT
@@ -379,18 +381,20 @@ jobs:
           "$legacy_python" -m venv "$legacy_env"
           "$legacy_env/bin/python" -m pip install --upgrade pip
           "$legacy_env/bin/python" -m pip install torch==${{ matrix.torch }} torchvision==${{ matrix.torchvision }} torchcodec==${{ matrix.torchcodec }} --index-url https://download.pytorch.org/whl/cpu
-          "$legacy_env/bin/python" -m pip install -e '.[lerobot]' 'lerobot==0.4.4' --group ./pyproject.toml:test
+          "$legacy_env/bin/python" -m pip install -e '.[lerobot]' 'lerobot==0.4.4' --group ./pyproject.toml:test \
+            --extra-index-url https://download.pytorch.org/whl/cpu
           "$legacy_env/bin/python" -m pip check
           PYTHONPATH="$PWD" python pypaimon/tests/lerobot_writer_upgrade_test.py "$modern_data"
           PYPAIMON_LEROBOT_SOURCE_WAREHOUSE="$modern_data" "$legacy_env/bin/python" -m pytest -q \
-            pypaimon/tests/lerobot_writer_upgrade_test.py --junitxml=lerobot-downgrade.xml
+            pypaimon/tests/lerobot_writer_upgrade_test.py --junitxml="$RUNNER_TEMP/lerobot-downgrade.xml"
           PYTHONPATH="$PWD" "$legacy_env/bin/python" pypaimon/tests/lerobot_writer_upgrade_test.py "$legacy_data"
           PYPAIMON_LEROBOT_SOURCE_WAREHOUSE="$legacy_data" python -m pytest -q \
-            pypaimon/tests/lerobot_writer_upgrade_test.py --junitxml=lerobot-04-upgrade.xml
+            pypaimon/tests/lerobot_writer_upgrade_test.py --junitxml="$RUNNER_TEMP/lerobot-04-upgrade.xml"
           python - <<'PYTEST_REPORT'
+          import os
           import xml.etree.ElementTree as ET
           for report in ("lerobot-downgrade.xml", "lerobot-04-upgrade.xml"):
-              cases = list(ET.parse(report).iter("testcase"))
+              cases = list(ET.parse(os.path.join(os.environ["RUNNER_TEMP"], report)).iter("testcase"))
               assert cases, "No writer compatibility tests ran"
               assert not any(case.find("skipped") is not None for case in cases), "Writer compatibility tests must not skip"
           PYTEST_REPORT

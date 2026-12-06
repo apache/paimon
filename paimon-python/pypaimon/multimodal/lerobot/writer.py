@@ -172,7 +172,7 @@ def _image_stats(values):
         np.stack(images), axis=(0, 2, 3), keepdims=True)
     # LeRobot 0.7 weights sampled image estimates by the full episode length.
     if _lerobot_version() >= Version("0.7"):
-        stats["count"] = np.array([len(values)])
+        stats["count"] = np.array([len(values)], dtype=np.int64)
     return {
         name: value if name == "count" else np.squeeze(
             value / 255.0, axis=0)
@@ -518,7 +518,11 @@ class PaimonLeRobotWriter:
             raise ValueError(
                 "Existing LeRobot stats metadata is inconsistent.")
         # Dataset aggregates can use another version's image weights and quantiles.
-        numpy_stats = self._restore_episode_stats()
+        try:
+            numpy_stats = self._restore_episode_stats()
+            _aggregate_stats([numpy_stats], self.features)
+        except (TypeError, ValueError) as error:
+            raise ValueError("Existing LeRobot episode statistics are invalid.") from error
         if numpy_stats["index"]["count"].tolist() != [next_index]:
             raise ValueError("Existing LeRobot episode statistics are inconsistent.")
         return (next_index, len(episode_rows), task_indices, numpy_stats,
@@ -549,7 +553,7 @@ class PaimonLeRobotWriter:
                             if feature.get("dtype") == "image":
                                 count = (row["length"] if use_episode_length
                                          else len(sample_indices(row["length"])))
-                                episode_stats[name]["count"] = np.array([count])
+                                episode_stats[name]["count"] = np.array([count], dtype=np.int64)
                         stats = (_aggregate_stats([stats, episode_stats], self.features)
                                  if stats is not None else episode_stats)
         if stats is None:

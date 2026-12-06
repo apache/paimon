@@ -30,9 +30,10 @@ import pyarrow as pa
 
 import pypaimon.multimodal as pmm
 from pypaimon.multimodal.lerobot import PaimonLeRobotWriter
-from pypaimon.multimodal.lerobot.metadata import _append_arrow
-from pypaimon.multimodal.lerobot.writer import _read_arrow
+from pypaimon.multimodal.lerobot.metadata import _append_arrow, _overwrite_arrow
+from pypaimon.multimodal.lerobot.writer import _aggregate_stats, _read_arrow
 from pypaimon.multimodal.table import _target_schema
+from pypaimon.read.table_scan import TableScan
 from pypaimon.write import table_commit as table_commit_module
 
 try:
@@ -773,6 +774,75 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
         )
         self.assertEqual(2, resumed.num_episodes)
         resumed.finalize()
+
+    def test_resume_rejects_invalid_episode_statistics(self):
+        features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
+        writer = PaimonLeRobotWriter(self.connection, "invalid_episode_stats", fps=10, features=features)
+        for value in (1, 3):
+            writer.add_frame({"action": np.array([value], np.float32), "task": "pick"})
+        writer.save_episode()
+        writer.finalize()
+        episodes = self.connection.get_table("invalid_episode_stats_episodes").raw_table
+        rows = _catalog_rows(self.connection, "invalid_episode_stats_episodes")
+        rows[0]["stats/action/std"] = [None]
+        _overwrite_arrow(episodes, pa.Table.from_pylist(rows, schema=_target_schema(episodes)))
+        with self.assertRaisesRegex(ValueError, "episode statistics are invalid") as error:
+            PaimonLeRobotWriter(self.connection, "invalid_episode_stats", fps=10, features=features)
+        self.assertIsInstance(error.exception.__cause__, (TypeError, ValueError))
+
+    def test_resume_statistics_ignore_split_order_across_commits(self):
+        features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
+        episodes = [(2, 0), (3, 10), (5, 20)]
+        writer = PaimonLeRobotWriter(
+            self.connection, "split_order", fps=10, features=features, episodes_per_commit=1)
+        for length, value in episodes:
+            for _ in range(length):
+                writer.add_frame({"action": np.array([value], np.float32), "task": "pick"})
+            writer.save_episode()
+        writer.finalize()
+
+        episodes_path = self.connection.get_table("split_order_episodes").raw_table.table_path
+        get_table = self.connection.catalog.get_table
+        plan_scan = TableScan.plan
+        observed = []
+
+        def small_splits(identifier):
+            table = get_table(identifier)
+            return table.copy({"source.split.target-size": "1 b"}) if table.table_path == episodes_path else table
+
+        def reverse_splits(scan):
+            plan = plan_scan(scan)
+            if scan.table.table_path == episodes_path:
+                self.assertEqual(3, len(plan.splits()))
+                return plan._with_splits(reversed(plan.splits()))
+            return plan
+
+        def record_aggregation(parts, mapping):
+            if len(parts) == 2:
+                observed.append(float(parts[-1]["action"]["mean"][0]))
+            return _aggregate_stats(parts, mapping)
+
+        with patch.object(self.connection.catalog, "get_table", side_effect=small_splits), \
+                patch.object(TableScan, "plan", reverse_splits), \
+                patch("pypaimon.multimodal.lerobot.writer._aggregate_stats", side_effect=record_aggregation):
+            resumed = PaimonLeRobotWriter(self.connection, "split_order", fps=10, features=features)
+        self.assertEqual([10, 0], observed)
+        for _ in range(4):
+            resumed.add_frame({"action": np.array([30], np.float32), "task": "pick"})
+        resumed.save_episode()
+        resumed.finalize()
+
+        reference = PaimonLeRobotWriter(self.connection, "split_reference", fps=10, features=features)
+        for length, value in episodes + [(4, 30)]:
+            for _ in range(length):
+                reference.add_frame({"action": np.array([value], np.float32), "task": "pick"})
+            reference.save_episode()
+        reference.finalize()
+        actual = json.loads(_dataset_row(self.connection, "split_order")["stats"])
+        expected = json.loads(_dataset_row(self.connection, "split_reference")["stats"])
+        for feature, stats in expected.items():
+            for name, value in stats.items():
+                np.testing.assert_allclose(actual[feature][name], value, atol=1e-9)
 
     def test_metadata_read_projects_only_resume_columns(self):
         writer = PaimonLeRobotWriter(
