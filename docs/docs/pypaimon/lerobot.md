@@ -192,15 +192,10 @@ conn.load_from_lerobot(
 )
 ```
 
-Each source has one row in `_datasets`. Dataset and Episode statistics preserve
-the source values. New Dataset tables contain only `id`, `name`, `info`, `tasks`,
-`subtasks`, and `stats`, plus explicitly requested user fields. Reader control
-statistics are computed on first access to `meta.stats`, cached in memory, and
-not stored as an internal table column. The calculation streams only control
-columns from the reader's captured frame snapshot, without decoding media or
-reading Episode statistics. Older tables with an internal statistics column
-remain readable; its cached values are ignored. When metadata is pickled for
-DataLoader workers, pending statistics are resolved once in the parent process.
+Each source has one row in `_datasets`; Dataset and Episode `stats` retain their
+source values. For a group with one source, `meta.stats` uses the stored Dataset
+statistics directly. For multiple sources, remapped index statistics are computed
+on first access and cached in memory.
 `dataset_name` accepts a string for one source or a list/tuple with one label per
 source in input order. Omitted names are null, and duplicate labels do not merge
 sources. [Dataset fields](#dataset-fields) describes the retained source metadata.

@@ -1145,15 +1145,16 @@ def _load_dataset(table, tag_name):
         snapshot = frames.snapshot_manager().get_latest_snapshot()
         if tag_name is None and snapshot is not None:
             frames = _time_travel_table(frames, snapshot_id=snapshot.id)
-        stats = None
-    else:
+    multiple_sources = source_local_layout and len(source_rows) > 1
+    stats = None
+    if not multiple_sources:
         value = source_rows[0]["stats"]
         stats = _numpy_stats(json.loads(value)) if value is not None else None
     metadata = _PaimonLeRobotMetadata(
         str(table.identifier), tag_name, info, stats, episodes, tasks,
         subtasks, datasets)
     metadata._source_vocabulary_maps = source_vocabulary_maps
-    if source_local_layout:
+    if multiple_sources:
         metadata._stats_loader = partial(_merged_source_stats, source_rows, frames)
     metadata._compress_episodes = True
     return frames, metadata

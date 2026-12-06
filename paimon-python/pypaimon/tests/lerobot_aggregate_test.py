@@ -573,13 +573,52 @@ def test_append_preserves_source_episode_stats(setup):
         dataset.close()
 
 
-def test_reader_control_stats_are_lazy_cached_and_snapshot_bound(setup, monkeypatch):
+@pytest.mark.parametrize("has_stats", [False, True])
+@pytest.mark.parametrize("tag_name", [None, "train"])
+def test_single_source_uses_stored_stats_without_frame_scan(setup, monkeypatch, has_stats, tag_name):
+    pytest.importorskip("datasets")
+    pytest.importorskip("torch")
+    import pickle
+    from pypaimon.multimodal.lerobot import dataset as dataset_module
+
+    conn, sources = setup
+    stats_path = Path(sources[0][7:]) / "meta/stats.json"
+    expected = json.loads(stats_path.read_text()) if has_stats else None
+    if has_stats:
+        expected["index"]["q50"] = [2.]
+        stats_path.write_text(json.dumps(expected))
+    else:
+        stats_path.unlink()
+    conn.load_from_lerobot("robot", sources[0], tag_name="train")
+
+    def unexpected_scan(*args):
+        raise AssertionError("Single-source statistics must not scan frames")
+
+    monkeypatch.setattr(dataset_module, "_frame_control_stats", unexpected_scan)
+    reader = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"), tag_name=tag_name)
+    try:
+        assert int(reader[0]["index"]) == 0
+        assert reader.meta._stats_loader is None
+        for actual in (reader.meta.stats, pickle.loads(pickle.dumps(reader.meta)).stats):
+            if expected is None:
+                assert actual is None
+            else:
+                assert actual.keys() == expected.keys()
+                for name, stats in expected.items():
+                    assert actual[name].keys() == stats.keys()
+                    for key, value in stats.items():
+                        np.testing.assert_allclose(actual[name][key], value)
+    finally:
+        reader.close()
+
+
+def test_reader_control_stats_are_lazy_cached_and_snapshot_bound(setup, monkeypatch, tmp_path):
     pytest.importorskip("datasets")
     pytest.importorskip("torch")
     from pypaimon.multimodal.lerobot import dataset as dataset_module
 
     conn, sources = setup
-    conn.load_from_lerobot("robot", sources[0], tag_name="before")
+    conn.load_from_lerobot("robot", sources, tag_name="before")
     original = dataset_module._frame_control_stats
     scans = []
 
@@ -593,10 +632,10 @@ def test_reader_control_stats_are_lazy_cached_and_snapshot_bound(setup, monkeypa
         assert scans == []
         assert int(reader[0]["index"]) == 0
         assert scans == []
-        conn.append_to_lerobot("robot", sources[1], tag_name="after")
+        conn.append_to_lerobot("robot", source(tmp_path / "third"), tag_name="after")
         stats = reader.meta.stats
-        assert stats["index"]["mean"] == pytest.approx([2])
-        assert stats["index"]["count"].tolist() == [5]
+        assert stats["index"]["mean"] == pytest.approx([4.5])
+        assert stats["index"]["count"].tolist() == [10]
         assert reader.meta.stats is stats
         assert len(scans) == 1
         assert reader.meta.__getstate__()["_stats_loader"] is None
@@ -604,7 +643,7 @@ def test_reader_control_stats_are_lazy_cached_and_snapshot_bound(setup, monkeypa
     finally:
         reader.close()
 
-    for tag, mean in (("before", 2), ("after", 4.5), (None, 4.5)):
+    for tag, mean in (("before", 4.5), ("after", 7), (None, 7)):
         reader = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"), tag_name=tag)
         try:
             assert reader.meta.stats["index"]["mean"] == pytest.approx([mean])
