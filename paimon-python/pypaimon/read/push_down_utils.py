@@ -26,6 +26,8 @@ _UNSAFE_ARROW_FILTER_METHODS = frozenset([
     'endsWith',
     'contains',
     'like',
+    'notLike',
+    'isNaN',
 ])
 
 _FLOATING_POINT_TYPES = frozenset(['FLOAT', 'DOUBLE'])
@@ -194,6 +196,7 @@ def predicate_supports_arrow_filter(predicate: Optional[Predicate]) -> bool:
     isin, but string match compute functions do not accept dataset expressions.
     Predicate.to_arrow() currently falls back to a truthy expression or None for
     those methods, which is safe for file pruning but not for final row filters.
+    NOT LIKE and IS_NAN are evaluated by the row reader.
     """
     if predicate is None:
         return True
