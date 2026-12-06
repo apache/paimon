@@ -141,6 +141,50 @@ class ArrayFieldTransformTest {
     }
 
     @Test
+    void booleanAndCharacterJsonRequireMatchingTokenTypes() {
+        for (DataType type :
+                new DataType[] {DataTypes.BOOLEAN(), DataTypes.CHAR(8), DataTypes.VARCHAR(8)}) {
+            boolean bool = type.equals(DataTypes.BOOLEAN());
+            PredicateBuilder b =
+                    new PredicateBuilder(
+                            RowType.of(
+                                    new DataField(
+                                            0,
+                                            "tags",
+                                            DataTypes.ARRAY(
+                                                    RowType.of(
+                                                            new DataField(10, "value", type))))));
+            String json = JsonSerdeUtil.toFlatJson(b.arrayFieldContains(0, "value", null));
+            String[] invalid =
+                    bool
+                            ? new String[] {"\"true\"", "1", "[]", "{}"}
+                            : new String[] {"123", "true", "[\"a\"]", "{}"};
+            for (String literal : invalid) {
+                assertThatThrownBy(
+                                () ->
+                                        JsonSerdeUtil.fromJson(
+                                                json.replace("[null]", "[" + literal + "]"),
+                                                Predicate.class))
+                        .hasRootCauseInstanceOf(IllegalArgumentException.class);
+            }
+            Object value = bool ? true : BinaryString.fromString("true");
+            Predicate expected = b.arrayFieldContains(0, "value", value);
+            Predicate restored =
+                    JsonSerdeUtil.fromJson(JsonSerdeUtil.toFlatJson(expected), Predicate.class);
+            assertThat(restored).isEqualTo(expected);
+            assertThat(
+                            restored.test(
+                                    GenericRow.of(
+                                            new GenericArray(new Object[] {GenericRow.of(value)}))))
+                    .isTrue();
+            assertThat(JsonSerdeUtil.fromJson(json, Predicate.class))
+                    .isEqualTo(b.arrayFieldContains(0, "value", null));
+            assertThat(((LeafPredicate) expected).transform().toString())
+                    .isEqualTo("ARRAY_FIELD(tags, fieldId=10)");
+        }
+    }
+
+    @Test
     void invalidTemporalJsonHasAnArgumentError() {
         for (DataType type :
                 new DataType[] {

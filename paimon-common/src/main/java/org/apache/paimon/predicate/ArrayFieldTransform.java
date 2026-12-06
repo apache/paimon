@@ -123,6 +123,11 @@ public class ArrayFieldTransform implements Transform {
     }
 
     @Override
+    public String toString() {
+        return NAME + "(" + fieldRef.name() + ", fieldId=" + fieldId + ")";
+    }
+
+    @Override
     public int hashCode() {
         return Objects.hash(fieldRef, fieldId);
     }

@@ -357,6 +357,17 @@ public class LeafPredicate implements Predicate {
             return null;
         }
         switch (type.getTypeRoot()) {
+            case BOOLEAN:
+                checkArgument(
+                        literal instanceof Boolean,
+                        "ARRAY_FIELD Boolean JSON literal must be a boolean");
+                break;
+            case CHAR:
+            case VARCHAR:
+                checkArgument(
+                        literal instanceof String,
+                        "ARRAY_FIELD character JSON literal must be a string");
+                break;
             case DECIMAL:
                 checkArgument(
                         literal instanceof String,

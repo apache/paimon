@@ -213,15 +213,14 @@ public class PredicateBuilder {
                         && ((ArrayType) field.type()).getElementType() instanceof RowType,
                 "Expected ARRAY<ROW>");
         RowType element = (RowType) ((ArrayType) field.type()).getElementType();
-        DataType childType = element.getField(fieldName).type();
+        DataField child = element.getField(fieldName);
+        DataType childType = child.type();
         List<Object> normalized = new ArrayList<>(literals.size());
         for (Object literal : literals) {
             normalized.add(normalizeArrayFieldLiteral(childType, literal));
         }
         return new LeafPredicate(
-                new ArrayFieldTransform(
-                        new FieldRef(idx, field.name(), field.type()),
-                        element.getField(fieldName).id()),
+                new ArrayFieldTransform(new FieldRef(idx, field.name(), field.type()), child.id()),
                 function,
                 normalized);
     }
