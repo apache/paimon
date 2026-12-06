@@ -29,6 +29,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.globalindex.index_types import BITMAP_IDENTIFIER, BTREE_IDENTIFIER
@@ -109,22 +110,19 @@ def _recover_incomplete_append(connection, table_name):
         _read_arrow, _source_dataset_ranges,
     )
 
-    frames_name = _companion_identifier(
-        connection._identifier(table_name), "_frames")
-    frames = connection.get_table(frames_name).raw_table
+    frames = _resolve_import_target(connection, table_name, append=True).raw_table
     identifiers = _companion_table_identifiers(frames)
     datasets = connection.catalog.get_table(identifiers["datasets"])
     episodes = connection.catalog.get_table(identifiers["episodes"])
     source_rows = _read_arrow(datasets, ["id", "info"]).sort_by("id").to_pylist()
-    if not source_rows:
-        raise ValueError("LeRobot append recovery requires Dataset metadata.")
-    ranges = _source_dataset_ranges(source_rows)
-    expected = {"frames": ranges[-1][4], "episodes": ranges[-1][2]}
+    ranges = _source_dataset_ranges(source_rows) if source_rows else []
+    expected = {"frames": ranges[-1][4] if ranges else 0,
+                "episodes": ranges[-1][2] if ranges else 0}
     restored = []
     for name, table in (("frames", frames), ("episodes", episodes)):
         manager = table.snapshot_manager()
         latest = manager.get_latest_snapshot()
-        if latest is not None and latest.next_row_id == expected[name]:
+        if (latest.next_row_id if latest is not None else 0) == expected[name]:
             continue
         if latest is None or latest.next_row_id < expected[name]:
             raise RuntimeError(
@@ -578,7 +576,18 @@ def _resolve_import_target(connection, table_name, append):
     prefix = connection._identifier(table_name)
     frames_name = _companion_identifier(prefix, "_frames")
     if append:
-        return connection.get_table(frames_name)
+        table = connection.get_table(frames_name)
+        identifiers = _companion_table_identifiers(table.raw_table)
+        for name, suffix in _TABLE_SUFFIXES.items():
+            expected = _companion_identifier(prefix, suffix)
+            if Identifier.from_string(identifiers[name]) != Identifier.from_string(expected):
+                raise ValueError("LeRobot target %s has an invalid %s companion: expected %s, found %s."
+                                 % (prefix, name, expected, identifiers[name]))
+        components = [table.raw_table] + [connection.catalog.get_table(value) for value in identifiers.values()]
+        for component in components:
+            if not component.options.row_tracking_enabled():
+                raise ValueError("LeRobot table %s requires row-tracking.enabled=true." % component.identifier)
+        return table
     if _table_exists(connection.catalog, frames_name):
         raise ValueError("LeRobot target %s already exists; use a new target table." % frames_name)
 
@@ -626,15 +635,13 @@ def _read_append_target(connection, table, options, tag_name):
     source_rows = _read_arrow(tables["datasets"], [
         "id", "info", "tasks", "subtasks", "stats",
     ]).sort_by("id").to_pylist()
-    if not source_rows:
-        raise ValueError("LeRobot append requires an initialized table group.")
-    ranges = _source_dataset_ranges(source_rows)
-    expected_counts = {"frames": ranges[-1][4],
-                       "episodes": ranges[-1][2],
+    ranges = _source_dataset_ranges(source_rows) if source_rows else []
+    expected_counts = {"frames": ranges[-1][4] if ranges else 0,
+                       "episodes": ranges[-1][2] if ranges else 0,
                        "datasets": len(source_rows)}
     for name, component in components.items():
         snapshot = component.snapshot_manager().get_latest_snapshot()
-        if snapshot is None or snapshot.next_row_id != expected_counts[name]:
+        if (snapshot.next_row_id if snapshot is not None else 0) != expected_counts[name]:
             raise ValueError(
                 "LeRobot group %s has incomplete %s data; call "
                 "recover_lerobot_append before appending." % (table.identifier, name))
@@ -658,10 +665,11 @@ def _plan_append_changes(components, target_schema, metadata, plans, ranges, sch
     if conflicts:
         raise ValueError("LeRobot append Episode VARIANT groups conflict with "
                          "plain columns: %s." % conflicts)
-    first_info = ranges[0][0]
-    for ordinal, plan in enumerate(plans):
-        if first_info.get("codebase_version") != plan["info"].get("codebase_version"):
-            raise ValueError("LeRobot source %d has incompatible info.codebase_version." % ordinal)
+    if ranges:
+        first_info = ranges[0][0]
+        for ordinal, plan in enumerate(plans):
+            if first_info.get("codebase_version") != plan["info"].get("codebase_version"):
+                raise ValueError("LeRobot source %d has incompatible info.codebase_version." % ordinal)
     _check_video_fields(set(target_schema.names) & set(schemas["frames"].names),
                         metadata["video_fields"], components["frames"].options.video_frame_fields())
     requests = {
@@ -809,8 +817,8 @@ def _import_sources(connection, table_name, sources, batch_size, options,
             table = connection.get_table(table.identifier)
             tables = {name: connection.catalog.get_table(components[name].identifier)
                       for name in ("episodes", "datasets")}
-            frame_offset = ranges[-1][4]
-            episode_offset = ranges[-1][2]
+            frame_offset = ranges[-1][4] if ranges else 0
+            episode_offset = ranges[-1][2] if ranges else 0
             for plan in plans:
                 plan["frame_offset"] += frame_offset
                 plan["episode_offset"] += episode_offset
@@ -849,6 +857,12 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                                        "merged Episodes", 0, "LeRobot")
                     episode_write.write_arrow(episodes)
                 episode_messages = episode_write.prepare_commit()
+                if append and not source_rows:
+                    # Retain an empty snapshot so the first append can roll back.
+                    for component in (table.raw_table, tables["episodes"]):
+                        if component.snapshot_manager().get_latest_snapshot() is None:
+                            _append_arrow(component, pa.Table.from_batches(
+                                [], schema=_target_schema(component)), allow_empty=True)
             except BaseException:
                 commit.abort(messages)
                 raise
