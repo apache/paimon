@@ -449,6 +449,43 @@ public class JavaPyE2ETest {
 
     @Test
     @EnabledIfSystemProperty(named = "run.e2e.tests", matches = "true")
+    public void testJavaWriteReadFirstNonNullValueLateNull() throws Exception {
+        Identifier identifier = identifier("first_non_null_value_late_null");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("seq", DataTypes.INT())
+                        .column("metric", DataTypes.INT())
+                        .column("other", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("file.format", "parquet")
+                        // keep the records in separate files, so every reader has to merge them
+                        .option("write-only", "true")
+                        .option("merge-engine", "partial-update")
+                        .option("fields.seq.sequence-group", "metric,other")
+                        .option("fields.metric.aggregate-function", "first_non_null_value")
+                        .build();
+        catalog.dropTable(identifier, true);
+        catalog.createTable(identifier, schema, false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        try (StreamTableWrite write = table.newWrite(commitUser);
+                InnerTableCommit commit = table.newCommit(commitUser)) {
+            write.write(GenericRow.of(1, 10, 70, 100));
+            commit.commit(0, write.prepareCommit(true, 0));
+            write.write(GenericRow.of(1, 4, null, 40));
+            commit.commit(1, write.prepareCommit(true, 1));
+        }
+        assertThat(
+                        getResult(
+                                table.newRead(),
+                                new ArrayList<>(table.newSnapshotReader().read().dataSplits()),
+                                row -> DataFormatTestUtil.toStringNoRowKind(row, table.rowType())))
+                .containsExactly("1, 10, 70, 100");
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "run.e2e.tests", matches = "true")
     public void testPKDeletionVectorWrite() throws Exception {
         Consumer<Options> optionsSetter =
                 options -> {
