@@ -695,22 +695,20 @@ def _import_sources(connection, table_name, sources, batch_size, options,
             source_rows = _read_arrow(tables["datasets"], [
                 "id", "info", "tasks", "subtasks", "stats",
             ]).sort_by("id").to_pylist()
-            if not source_rows:
-                raise ValueError("LeRobot append requires an initialized table group.")
-            ranges = _source_dataset_ranges(source_rows)
-            expected_counts = {"frames": ranges[-1][4],
-                               "episodes": ranges[-1][2],
+            ranges = _source_dataset_ranges(source_rows) if source_rows else []
+            expected_counts = {"frames": ranges[-1][4] if ranges else 0,
+                               "episodes": ranges[-1][2] if ranges else 0,
                                "datasets": len(source_rows)}
             for name, component in (("frames", table.raw_table),
                                     ("episodes", tables["episodes"]),
                                     ("datasets", tables["datasets"])):
                 snapshot = component.snapshot_manager().get_latest_snapshot()
-                if snapshot is None or snapshot.next_row_id != expected_counts[name]:
+                if (snapshot.next_row_id if snapshot is not None else 0) != expected_counts[name]:
                     raise ValueError(
                         "LeRobot group has incomplete %s data; call "
                         "recover_lerobot_append before appending." % name)
             existing = (table, tables, source_rows, ranges)
-        previous = source_rows[-1]["id"] if existing is not None else None
+        previous = source_rows[-1]["id"] if existing is not None and source_rows else None
         for plan in plans:
             previous = _next_dataset_uuid(previous)
             plan[_DATASET_ID_COLUMN] = previous
@@ -743,25 +741,26 @@ def _import_sources(connection, table_name, sources, batch_size, options,
             if conflicts:
                 raise ValueError("LeRobot append Episode VARIANT groups conflict with "
                                  "plain columns: %s." % conflicts)
-            first_info = ranges[0][0]
-            old_features = {}
-            for source in source_rows:
-                old_features.update(_feature_contract(json.loads(source["info"])["features"]))
-            for ordinal, plan in enumerate(plans):
-                for key in ("codebase_version", "robot_type"):
-                    if first_info.get(key) != plan["info"].get(key):
-                        raise ValueError(
-                            "LeRobot source %d has incompatible info.%s."
-                            % (ordinal, key))
-                new_features = _feature_contract(plan["info"]["features"])
-                for name in old_features.keys() & new_features.keys():
-                    if old_features[name] != new_features[name]:
-                        raise ValueError("LeRobot source %d has incompatible features.%s."
-                                         % (ordinal, name))
-            old_stats = source_rows[0]["stats"]
-            new_stats = metadata["datasets_table"]["stats"][0].as_py()
-            if (old_stats is None) != (new_stats is None):
-                raise ValueError("LeRobot append has incompatible statistics.")
+            if source_rows:
+                first_info = ranges[0][0]
+                old_features = {}
+                for source in source_rows:
+                    old_features.update(_feature_contract(json.loads(source["info"])["features"]))
+                for ordinal, plan in enumerate(plans):
+                    for key in ("codebase_version", "robot_type"):
+                        if first_info.get(key) != plan["info"].get(key):
+                            raise ValueError(
+                                "LeRobot source %d has incompatible info.%s."
+                                % (ordinal, key))
+                    new_features = _feature_contract(plan["info"]["features"])
+                    for name in old_features.keys() & new_features.keys():
+                        if old_features[name] != new_features[name]:
+                            raise ValueError("LeRobot source %d has incompatible features.%s."
+                                             % (ordinal, name))
+                old_stats = source_rows[0]["stats"]
+                new_stats = metadata["datasets_table"]["stats"][0].as_py()
+                if (old_stats is None) != (new_stats is None):
+                    raise ValueError("LeRobot append has incompatible statistics.")
             _validate_lerobot_schema(target_schema, _target_schema(table.raw_table), "append")
             # Validate every component before making any catalog changes.
             requests = [
@@ -783,15 +782,15 @@ def _import_sources(connection, table_name, sources, batch_size, options,
             table = connection.get_table(table.identifier)
             tables = {name: connection.catalog.get_table(component.identifier)
                       for name, component in tables.items()}
-            frame_offset = ranges[-1][4]
-            episode_offset = ranges[-1][2]
+            frame_offset = ranges[-1][4] if ranges else 0
+            episode_offset = ranges[-1][2] if ranges else 0
             for plan in plans:
                 plan["frame_offset"] += frame_offset
                 plan["episode_offset"] += episode_offset
             metadata["datasets_table"] = pa.Table.from_pylist(
                 metadata["datasets_table"].to_pylist(),
                 schema=_target_schema(tables["datasets"]))
-        if existing is not None:
+        if existing is not None and source_rows:
             stack.enter_context(_recover_failed_append(connection, table_name))
         tables = _metadata_write_tables(tables)
         episode_schema = _target_schema(tables["episodes"])
