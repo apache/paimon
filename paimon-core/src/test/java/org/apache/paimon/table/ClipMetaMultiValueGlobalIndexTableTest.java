@@ -76,6 +76,7 @@ public class ClipMetaMultiValueGlobalIndexTableTest extends TableTestBase {
                                                         16,
                                                         "tagger_version",
                                                         DataTypes.STRING())))))
+                .option("multivalue-index.fields", "id,key,value,trigger,timestamp_ns")
                 .option("bucket", "-1")
                 .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
                 .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")

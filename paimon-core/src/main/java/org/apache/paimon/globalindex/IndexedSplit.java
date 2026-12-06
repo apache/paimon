@@ -22,11 +22,9 @@ import org.apache.paimon.io.DataInputView;
 import org.apache.paimon.io.DataInputViewStreamWrapper;
 import org.apache.paimon.io.DataOutputView;
 import org.apache.paimon.io.DataOutputViewStreamWrapper;
-import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.utils.FloatUtils;
-import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.Range;
 
 import javax.annotation.Nullable;
@@ -50,31 +48,16 @@ public class IndexedSplit implements Split {
 
     private static final long serialVersionUID = 1L;
     private static final long MAGIC = -938472394838495695L;
-    private static final int VERSION = 2;
+    private static final int VERSION = 1;
 
     private DataSplit split;
     private List<Range> rowRanges;
     @Nullable private float[] scores;
-    @Nullable private Predicate evaluatedPredicate;
 
     public IndexedSplit(DataSplit split, List<Range> rowRanges, @Nullable float[] scores) {
-        this(split, rowRanges, scores, null);
-    }
-
-    IndexedSplit(
-            DataSplit split,
-            List<Range> rowRanges,
-            @Nullable float[] scores,
-            @Nullable Predicate evaluatedPredicate) {
         this.split = split;
         this.rowRanges = rowRanges;
         this.scores = scores;
-        this.evaluatedPredicate = evaluatedPredicate;
-    }
-
-    /** Whether the index has already evaluated this entire predicate exactly. */
-    public boolean evaluates(@Nullable Predicate predicate) {
-        return evaluatedPredicate != null && evaluatedPredicate.equals(predicate);
     }
 
     public DataSplit dataSplit() {
@@ -113,7 +96,6 @@ public class IndexedSplit implements Split {
 
         return split.equals(that.split)
                 && rowRanges.equals(that.rowRanges)
-                && Objects.equals(evaluatedPredicate, that.evaluatedPredicate)
                 && FloatUtils.equals(scores, that.scores, 0.00001f);
     }
 
@@ -131,17 +113,12 @@ public class IndexedSplit implements Split {
 
     @Override
     public int hashCode() {
-        return Objects.hash(split, rowRanges, Arrays.hashCode(scores), evaluatedPredicate);
+        return Objects.hash(split, rowRanges, Arrays.hashCode(scores));
     }
 
     public void serialize(DataOutputView out) throws IOException {
-        // Cross-language readers consume v1 and recheck the predicate themselves.
-        serialize(out, 1);
-    }
-
-    private void serialize(DataOutputView out, int version) throws IOException {
         out.writeLong(MAGIC);
-        out.writeInt(version);
+        out.writeInt(VERSION);
         split.serialize(out);
         out.writeInt(rowRanges.size());
         for (Range range : rowRanges) {
@@ -157,11 +134,6 @@ public class IndexedSplit implements Split {
         } else {
             out.writeBoolean(false);
         }
-        if (version >= 2) {
-            byte[] bytes = InstantiationUtil.serializeObject(evaluatedPredicate);
-            out.writeInt(bytes.length);
-            out.write(bytes);
-        }
     }
 
     public static IndexedSplit deserialize(DataInputView in) throws IOException {
@@ -170,7 +142,7 @@ public class IndexedSplit implements Split {
             throw new IOException("Corrupted IndexedSplit: wrong magic number " + magic);
         }
         int version = in.readInt();
-        if (version != 1 && version != VERSION) {
+        if (version != VERSION) {
             throw new IOException("Unsupported IndexedSplit version: " + version);
         }
         DataSplit split = DataSplit.deserialize(in);
@@ -190,23 +162,11 @@ public class IndexedSplit implements Split {
                 scores[i] = in.readFloat();
             }
         }
-        Predicate evaluatedPredicate = null;
-        if (version >= 2) {
-            byte[] bytes = new byte[in.readInt()];
-            in.readFully(bytes);
-            try {
-                evaluatedPredicate =
-                        InstantiationUtil.deserializeObject(
-                                bytes, IndexedSplit.class.getClassLoader());
-            } catch (ClassNotFoundException e) {
-                throw new IOException("Failed to deserialize evaluated predicate", e);
-            }
-        }
-        return new IndexedSplit(split, rowRanges, scores, evaluatedPredicate);
+        return new IndexedSplit(split, rowRanges, scores);
     }
 
     private void writeObject(ObjectOutputStream out) throws IOException {
-        serialize(new DataOutputViewStreamWrapper(out), evaluatedPredicate == null ? 1 : VERSION);
+        serialize(new DataOutputViewStreamWrapper(out));
     }
 
     private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
@@ -215,6 +175,5 @@ public class IndexedSplit implements Split {
         this.split = other.split;
         this.rowRanges = other.rowRanges;
         this.scores = other.scores;
-        this.evaluatedPredicate = other.evaluatedPredicate;
     }
 }

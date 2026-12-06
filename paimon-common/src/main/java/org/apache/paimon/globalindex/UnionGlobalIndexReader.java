@@ -19,6 +19,7 @@
 package org.apache.paimon.globalindex;
 
 import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.predicate.LeafFunction;
 import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.predicate.VectorSearch;
 import org.apache.paimon.utils.IOUtils;
@@ -116,9 +117,9 @@ public class UnionGlobalIndexReader implements ContainsRefiningGlobalIndexReader
     }
 
     @Override
-    public CompletableFuture<Optional<GlobalIndexResult>> visitArrayFieldContains(
-            FieldRef fieldRef, int fieldId, Object literal) {
-        return unionAsync(reader -> reader.visitArrayFieldContains(fieldRef, fieldId, literal));
+    public CompletableFuture<Optional<GlobalIndexResult>> visitArrayField(
+            FieldRef fieldRef, int fieldId, LeafFunction function, List<Object> literals) {
+        return unionAsync(reader -> reader.visitArrayField(fieldRef, fieldId, function, literals));
     }
 
     @Override

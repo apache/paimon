@@ -649,6 +649,36 @@ public class SortedGlobalIndexITCase extends CatalogITCaseBase {
     }
 
     @Test
+    public void testArrayRowMultiValueIndex() throws Exception {
+        tEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, true);
+        sql(
+                "CREATE TABLE T_ROW_MULTIVALUE (id INT, tags ARRAY<ROW<tag_id INT, tag_value STRING, ignored ARRAY<INT>>>) WITH ("
+                        + "'bucket'='-1', 'global-index.enabled'='true', 'row-tracking.enabled'='true', 'data-evolution.enabled'='true', 'multivalue-index.fields'='tag_id,tag_value')");
+        sql(
+                "INSERT INTO T_ROW_MULTIVALUE VALUES (1, ARRAY[ROW(10, 'kitchen', ARRAY[1]), ROW(20, 'office', ARRAY[2])]), (2, ARRAY[ROW(20, 'kitchen', ARRAY[3])])");
+        sql(
+                "CALL sys.create_global_index(`table` => 'default.T_ROW_MULTIVALUE', index_column => 'tags', index_type => 'multivalue', options => 'sorted-index.records-per-range=1')");
+        FileStoreTable table = paimonTable("T_ROW_MULTIVALUE");
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        for (Predicate predicate :
+                new Predicate[] {
+                    builder.arrayFieldContains(1, "tag_id", 10),
+                    builder.arrayFieldOverlaps(1, "tag_id", java.util.Arrays.asList(10, 30)),
+                    builder.arrayFieldContainsAll(1, "tag_id", java.util.Arrays.asList(10, 20))
+                }) {
+            ReadBuilder read = table.newReadBuilder().withFilter(predicate);
+            TableScan.Plan plan = read.newScan().plan();
+            assertThat(plan.splits()).isNotEmpty().allMatch(IndexedSplit.class::isInstance);
+            List<Integer> ids = new java.util.ArrayList<>();
+            read.newRead()
+                    .executeFilter()
+                    .createReader(plan)
+                    .forEachRemaining(row -> ids.add(row.getInt(0)));
+            assertThat(ids).containsExactly(1);
+        }
+    }
+
+    @Test
     public void testMultiValueIndex() throws Exception {
         tEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, true);
         sql(

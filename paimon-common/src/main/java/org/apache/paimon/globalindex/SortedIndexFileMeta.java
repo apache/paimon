@@ -24,6 +24,8 @@ import org.apache.paimon.memory.MemorySliceOutput;
 
 import javax.annotation.Nullable;
 
+import static org.apache.paimon.utils.Preconditions.checkArgument;
+
 /** Manifest-level min/max metadata for one global index file. */
 public class SortedIndexFileMeta {
 
@@ -31,6 +33,7 @@ public class SortedIndexFileMeta {
     private static final byte FIRST_KEY_IS_NULL = 1;
     private static final byte LAST_KEY_IS_NULL = 1 << 1;
 
+    @Nullable private final int[] indexedChildFieldIds;
     @Nullable private final byte[] firstKey;
     @Nullable private final byte[] lastKey;
     private final boolean hasNulls;
@@ -46,10 +49,31 @@ public class SortedIndexFileMeta {
             @Nullable byte[] lastKey,
             boolean hasNulls,
             boolean ambiguousNullBounds) {
+        this(firstKey, lastKey, hasNulls, ambiguousNullBounds, null);
+    }
+
+    public SortedIndexFileMeta(
+            byte[] firstKey, byte[] lastKey, boolean hasNulls, int[] indexedChildFieldIds) {
+        this(firstKey, lastKey, hasNulls, false, indexedChildFieldIds);
+    }
+
+    private SortedIndexFileMeta(
+            byte[] firstKey,
+            byte[] lastKey,
+            boolean hasNulls,
+            boolean ambiguousNullBounds,
+            int[] indexedChildFieldIds) {
+        this.indexedChildFieldIds =
+                indexedChildFieldIds == null ? null : indexedChildFieldIds.clone();
         this.ambiguousNullBounds = ambiguousNullBounds;
         this.firstKey = firstKey;
         this.lastKey = lastKey;
         this.hasNulls = hasNulls;
+    }
+
+    @Nullable
+    public int[] indexedChildFieldIds() {
+        return indexedChildFieldIds == null ? null : indexedChildFieldIds.clone();
     }
 
     @Nullable
@@ -88,7 +112,8 @@ public class SortedIndexFileMeta {
     private int memorySize() {
         return (firstKey == null ? 0 : firstKey.length)
                 + (lastKey == null ? 0 : lastKey.length)
-                + (ambiguousNullBounds ? 9 : 11);
+                + (ambiguousNullBounds ? 9 : 11)
+                + (indexedChildFieldIds == null ? 0 : 8 + 4 * indexedChildFieldIds.length);
     }
 
     public byte[] serialize() {
@@ -114,6 +139,13 @@ public class SortedIndexFileMeta {
             sliceOutput.writeByte(FORMAT_VERSION_WITH_NULL_FLAGS);
             sliceOutput.writeByte(nullKeyFlags);
         }
+        if (indexedChildFieldIds != null) {
+            sliceOutput.writeInt(1);
+            sliceOutput.writeInt(indexedChildFieldIds.length);
+            for (int fieldId : indexedChildFieldIds) {
+                sliceOutput.writeInt(fieldId);
+            }
+        }
         return sliceOutput.toSlice().getHeapMemory();
     }
 
@@ -137,7 +169,20 @@ public class SortedIndexFileMeta {
             // inspect the index file instead of treating this metadata as proof of all-null data.
             return new SortedIndexFileMeta(null, null, true, true);
         }
-        return new SortedIndexFileMeta(firstKey, lastKey, hasNulls);
+        int[] children = null;
+        if (sliceInput.available() > 0) {
+            checkArgument(
+                    sliceInput.readInt() == 1, "Unsupported multivalue child metadata version");
+            int count = sliceInput.readInt();
+            checkArgument(
+                    count >= 0 && count <= sliceInput.available() / 4,
+                    "Invalid indexed child count");
+            children = new int[count];
+            for (int i = 0; i < count; i++) {
+                children[i] = sliceInput.readInt();
+            }
+        }
+        return new SortedIndexFileMeta(firstKey, lastKey, hasNulls, children);
     }
 
     private static byte[] readKey(MemorySliceInput sliceInput, int keyLength) {

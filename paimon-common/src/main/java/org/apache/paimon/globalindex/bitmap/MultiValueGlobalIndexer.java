@@ -20,7 +20,6 @@ package org.apache.paimon.globalindex.bitmap;
 
 import org.apache.paimon.compression.BlockCompressionFactory;
 import org.apache.paimon.compression.CompressOptions;
-import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
@@ -44,31 +43,64 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 
 /** Bitmap-backed multivalue index over the elements of an array column. */
 public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
 
     private final DataType elementType;
+    private final int[] indexedChildFieldIds;
     private final KeySerializer keySerializer;
     private final GlobalIndexKeyExtractor keyExtractor;
     private final int dictionaryBlockSize;
     @Nullable private final BlockCompressionFactory compressionFactory;
 
     public MultiValueGlobalIndexer(DataField dataField, Options options) {
+        this(dataField, options, false);
+    }
+
+    MultiValueGlobalIndexer(DataField dataField, Options options, boolean forRead) {
         Preconditions.checkArgument(
                 dataField.type() instanceof ArrayType,
                 "Multivalue index requires an ARRAY column, but column '%s' has type %s.",
                 dataField.name(),
                 dataField.type());
         this.elementType = ((ArrayType) dataField.type()).getElementType();
-        if (elementType instanceof RowType) {
-            this.keyExtractor = new RowElementKeyExtractor((RowType) elementType);
+        if (forRead && elementType instanceof RowType) {
+            this.keyExtractor = null;
+            this.indexedChildFieldIds = null;
+        } else if (elementType instanceof RowType) {
+            RowType row = (RowType) elementType;
+            List<DataField> fields = new ArrayList<>();
+            Set<Integer> ids = new HashSet<>();
+            String configured = options.get(MultiValueGlobalIndexOptions.FIELDS);
+            Preconditions.checkArgument(
+                    !configured.trim().isEmpty(),
+                    "multivalue-index.fields is required for ARRAY<ROW>");
+            for (String name : configured.split(",", -1)) {
+                name = name.trim();
+                Preconditions.checkArgument(
+                        row.containsField(name), "Unknown multivalue field '%s'", name);
+                DataField field = row.getField(name);
+                Preconditions.checkArgument(
+                        ids.add(field.id()), "Duplicate multivalue field '%s'", name);
+                KeySerializer.create(field.type());
+                fields.add(field);
+            }
+            this.indexedChildFieldIds = fields.stream().mapToInt(DataField::id).toArray();
+            this.keyExtractor = new RowElementKeyExtractor(row, fields);
+
         } else {
+            this.indexedChildFieldIds = null;
             this.keyExtractor = new ArrayElementKeyExtractor(elementType);
         }
-        this.keySerializer = KeySerializer.create(keyExtractor.keyType());
+        this.keySerializer =
+                KeySerializer.create(
+                        elementType instanceof RowType ? DataTypes.BYTES() : elementType);
         this.dictionaryBlockSize =
                 (int) options.get(MultiValueGlobalIndexOptions.DICTIONARY_BLOCK_SIZE).getBytes();
         CompressOptions compressOptions =
@@ -87,7 +119,11 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
     public MultiValueBitmapIndexWriter createWriter(GlobalIndexFileWriter fileWriter)
             throws IOException {
         return new MultiValueBitmapIndexWriter(
-                fileWriter, keySerializer, dictionaryBlockSize, compressionFactory);
+                fileWriter,
+                keySerializer,
+                dictionaryBlockSize,
+                compressionFactory,
+                indexedChildFieldIds);
     }
 
     @Override
@@ -101,31 +137,29 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
                 fileReader, files, keySerializer, totalRowCount, executor, elementType);
     }
 
-    static BinaryString fieldKey(int fieldId, KeySerializer serializer, Object value) {
+    static byte[] fieldKey(int fieldId, KeySerializer serializer, Object value) {
         byte[] bytes = serializer.serialize(value);
-        return BinaryString.fromBytes(
-                ByteBuffer.allocate(Integer.BYTES + bytes.length)
-                        .putInt(fieldId)
-                        .put(bytes)
-                        .array());
+        return ByteBuffer.allocate(Integer.BYTES + bytes.length).putInt(fieldId).put(bytes).array();
     }
 
     private static class RowElementKeyExtractor implements GlobalIndexKeyExtractor {
         private static final long serialVersionUID = 1L;
         private final RowType rowType;
+        private final List<DataField> fields;
         private transient KeySerializer[] serializers;
 
-        private RowElementKeyExtractor(RowType rowType) {
+        private RowElementKeyExtractor(RowType rowType, List<DataField> fields) {
             this.rowType = rowType;
+            this.fields = fields;
             // Reject unsupported children before building any index files.
-            for (DataField field : rowType.getFields()) {
+            for (DataField field : fields) {
                 KeySerializer.create(field.type());
             }
         }
 
         @Override
         public DataType keyType() {
-            return DataTypes.STRING();
+            return DataTypes.BYTES();
         }
 
         @Override
@@ -135,7 +169,7 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
             }
             if (serializers == null) {
                 serializers =
-                        rowType.getFields().stream()
+                        fields.stream()
                                 .map(field -> KeySerializer.create(field.type()))
                                 .toArray(KeySerializer[]::new);
             }
@@ -145,14 +179,15 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
                     continue;
                 }
                 InternalRow row = array.getRow(i, rowType.getFieldCount());
-                for (int j = 0; j < rowType.getFieldCount(); j++) {
-                    if (!row.isNullAt(j)) {
-                        DataField field = rowType.getFields().get(j);
+                for (int j = 0; j < fields.size(); j++) {
+                    int position = rowType.getFieldIndexByFieldId(fields.get(j).id());
+                    if (!row.isNullAt(position)) {
+                        DataField field = fields.get(j);
                         consumer.accept(
                                 fieldKey(
                                         field.id(),
                                         serializers[j],
-                                        InternalRowUtils.get(row, j, field.type())));
+                                        InternalRowUtils.get(row, position, field.type())));
                     }
                 }
             }

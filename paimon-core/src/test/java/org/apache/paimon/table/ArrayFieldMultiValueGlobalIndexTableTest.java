@@ -82,11 +82,84 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
                                         Arrays.asList(
                                                 new DataField(10, "key", DataTypes.INT()),
                                                 new DataField(11, "value", DataTypes.INT())))))
+                .option("multivalue-index.fields", "key,value")
                 .option("bucket", "-1")
                 .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
                 .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
                 .option(CoreOptions.GLOBAL_INDEX_ENABLED.key(), "true")
                 .build();
+    }
+
+    @Test
+    void selectedFieldFunctionsAndFallback() throws Exception {
+        createTableDefault();
+        catalog.alterTable(
+                identifier(), SchemaChange.setOption("multivalue-index.fields", "key"), false);
+        FileStoreTable table = getTableDefault();
+        write(
+                table,
+                GenericRow.of(1, array(GenericRow.of(1, 7), GenericRow.of(2, 8))),
+                GenericRow.of(2, array(GenericRow.of(2, 7))),
+                GenericRow.of(3, null));
+        buildIndex(table);
+        for (boolean deferred : new boolean[] {false, true}) {
+            FileStoreTable source =
+                    getTableDefault()
+                            .copy(
+                                    Collections.singletonMap(
+                                            CoreOptions.GLOBAL_INDEX_QUERY_IN_READER_ENABLED.key(),
+                                            Boolean.toString(deferred)));
+            PredicateBuilder builder = new PredicateBuilder(source.rowType());
+            Predicate[] predicates = {
+                builder.arrayFieldContains(1, "key", 1),
+                builder.arrayFieldOverlaps(1, "key", Arrays.asList(1, 3)),
+                builder.arrayFieldContainsAll(1, "key", Arrays.asList(1, 2)),
+                builder.arrayFieldContains(1, "value", 8),
+                PredicateBuilder.and(
+                        builder.arrayFieldContains(1, "key", 1),
+                        builder.arrayFieldContains(1, "value", 7))
+            };
+            for (Predicate predicate : predicates) {
+                ReadBuilder read =
+                        source.newReadBuilder().withFilter(predicate).withProjection(new int[] {0});
+                assertThat(projectedIds(read, read.newScan().plan())).containsExactly(1);
+            }
+            Predicate disjunction =
+                    PredicateBuilder.or(
+                            builder.arrayFieldContains(1, "key", 1),
+                            builder.arrayFieldContains(1, "value", 7));
+            ReadBuilder read =
+                    source.newReadBuilder().withFilter(disjunction).withProjection(new int[] {0});
+            assertThat(projectedIds(read, read.newScan().plan())).containsExactlyInAnyOrder(1, 2);
+        }
+    }
+
+    @Test
+    void changedIndexedChildTypeInvalidatesIndex() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        write(table, GenericRow.of(1, array(GenericRow.of(1, 7))));
+        buildIndex(table);
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.updateColumnType(
+                        new String[] {"tags", "element", "key"}, DataTypes.BIGINT(), false),
+                false);
+        table = getTableDefault();
+        org.apache.paimon.globalindex.DataEvolutionIndexSchema compatibility =
+                new org.apache.paimon.globalindex.DataEvolutionIndexSchema(table);
+        assertThat(table.store().newIndexFileHandler().scanEntries())
+                .isNotEmpty()
+                .allSatisfy(
+                        entry ->
+                                assertThat(compatibility.isCompatible(entry.indexFile()))
+                                        .isFalse());
+        assertThat(
+                        readIdsWithFallback(
+                                table,
+                                new PredicateBuilder(table.rowType())
+                                        .arrayFieldContains(1, "key", 1L)))
+                .containsExactly(1);
     }
 
     @Test
@@ -115,18 +188,16 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
         table = getTableDefault();
         Predicate oldValue = new PredicateBuilder(table.rowType()).arrayFieldContains(1, "key", 1);
         ReadBuilder read = table.newReadBuilder().withFilter(oldValue);
-        assertEvaluated(read.newScan().plan(), oldValue, false);
+
         assertThat(readIds(table, oldValue)).isEmpty();
         ReadBuilder projected =
                 table.newReadBuilder().withFilter(oldValue).withProjection(new int[] {0});
-        assertEvaluated(projected.newScan().plan(), oldValue, false);
+
         assertThat(projectedIds(projected, projected.newScan().plan())).isEmpty();
         buildIndex(table);
         table = getTableDefault();
         Predicate newValue = new PredicateBuilder(table.rowType()).arrayFieldContains(1, "key", 2);
         assertThat(readIds(table, newValue)).containsExactly(1);
-        assertEvaluated(
-                table.newReadBuilder().withFilter(newValue).newScan().plan(), newValue, true);
     }
 
     @Test
@@ -170,7 +241,7 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
     }
 
     @Test
-    public void testExactIndexSkipsOnlyItsOwnPredicate() throws Exception {
+    public void testIndexCandidatesAreRecheckedAfterSerializationAndProjection() throws Exception {
         createTableDefault();
         FileStoreTable table = getTableDefault();
         write(
@@ -184,14 +255,14 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
         Predicate keyOne = builder.arrayFieldContains(1, "key", 1);
         ReadBuilder read = table.newReadBuilder().withFilter(keyOne).withProjection(new int[] {0});
         TableScan.Plan plan = read.newScan().plan();
-        assertEvaluated(plan, keyOne, true);
+
         List<Split> restored = new ArrayList<>();
         for (Split split : plan.splits()) {
             restored.add(
                     InstantiationUtil.deserializeObject(
                             InstantiationUtil.serializeObject(split), getClass().getClassLoader()));
         }
-        assertEvaluated(() -> restored, keyOne, true);
+
         assertThat(projectedIds(read, () -> restored)).containsExactlyInAnyOrder(1, 3);
 
         TableQueryAuthResult masked =
@@ -219,7 +290,7 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
                 table.newReadBuilder().withFilter(residual).withProjection(new int[] {0});
         assertThat(projectedIds(changed, () -> restored)).containsExactly(3);
         TableScan.Plan residualPlan = changed.newScan().plan();
-        assertEvaluated(residualPlan, residual, false);
+
         assertThat(projectedIds(changed, residualPlan)).containsExactly(3);
 
         // Publicly supplied candidates carry no proof that the filter was evaluated.
@@ -229,7 +300,7 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
                                 GlobalIndexResult.fromRanges(
                                         Collections.singletonList(new Range(0, 2))))
                         .plan();
-        assertEvaluated(supplied, keyOne, false);
+
         assertThat(projectedIds(read, supplied)).containsExactlyInAnyOrder(1, 3);
 
         write(
@@ -239,19 +310,8 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
         ReadBuilder incomplete =
                 getTableDefault().newReadBuilder().withFilter(keyOne).withProjection(new int[] {0});
         TableScan.Plan incompletePlan = incomplete.newScan().plan();
-        assertEvaluated(incompletePlan, keyOne, false);
-        assertThat(projectedIds(incomplete, incompletePlan)).containsExactlyInAnyOrder(1, 3, 5);
-    }
 
-    private void assertEvaluated(TableScan.Plan plan, Predicate predicate, boolean expected) {
-        assertThat(plan.splits())
-                .isNotEmpty()
-                .allSatisfy(
-                        split -> {
-                            assertThat(split).isInstanceOf(IndexedSplit.class);
-                            assertThat(((IndexedSplit) split).evaluates(predicate))
-                                    .isEqualTo(expected);
-                        });
+        assertThat(projectedIds(incomplete, incompletePlan)).containsExactlyInAnyOrder(1, 3, 5);
     }
 
     private List<Integer> projectedIds(ReadBuilder read, TableScan.Plan plan) throws Exception {
@@ -273,6 +333,7 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
                         .column(
                                 "tags",
                                 DataTypes.ARRAY(RowType.of(new DataField(10, "value", type))))
+                        .option("multivalue-index.fields", "value")
                         .option("bucket", "-1")
                         .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
                         .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")

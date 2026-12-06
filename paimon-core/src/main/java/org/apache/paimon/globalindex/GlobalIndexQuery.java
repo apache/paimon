@@ -32,6 +32,7 @@ import org.apache.paimon.io.DataInputView;
 import org.apache.paimon.io.DataOutputView;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.And;
+import org.apache.paimon.predicate.ArrayFieldTransform;
 import org.apache.paimon.predicate.BBoxIntersects;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.FieldRef;
@@ -142,7 +143,10 @@ class GlobalIndexQuery {
             Options options) {
         if (predicate instanceof LeafPredicate) {
             LeafPredicate leaf = GlobalIndexEvaluator.indexLookup((LeafPredicate) predicate);
-            Optional<FieldRef> field = leaf.fieldRefOptional();
+            Optional<FieldRef> field =
+                    leaf.transform() instanceof ArrayFieldTransform
+                            ? Optional.of(((ArrayFieldTransform) leaf.transform()).fieldRef())
+                            : leaf.fieldRefOptional();
             if (!field.isPresent()) {
                 return null;
             }
@@ -665,6 +669,16 @@ class GlobalIndexQuery {
         }
         if (predicate instanceof LeafPredicate) {
             LeafPredicate leaf = (LeafPredicate) predicate;
+            if (leaf.transform() instanceof ArrayFieldTransform) {
+                ArrayFieldTransform transform = (ArrayFieldTransform) leaf.transform();
+                return reader ->
+                        reader.visitArrayField(
+                                transform.fieldRef(),
+                                transform.fieldId(),
+                                leaf.function(),
+                                leaf.literals());
+            }
+
             return reader ->
                     leaf.function().visit(reader, leaf.fieldRefOptional().get(), leaf.literals());
         }

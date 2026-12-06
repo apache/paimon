@@ -40,6 +40,7 @@ import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.predicate.LeafFunction;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.FileStorePathFactory;
@@ -463,11 +464,16 @@ public final class PrimaryKeySortedIndexScan {
         }
 
         @Override
-        public CompletableFuture<Optional<GlobalIndexResult>> visitArrayFieldContains(
-                FieldRef fieldRef, int fieldId, Object literal) {
+        public CompletableFuture<Optional<GlobalIndexResult>> visitArrayField(
+                FieldRef fieldRef, int fieldId, LeafFunction function, List<Object> literals) {
             return query(
-                    QueryKey.of(QueryOperation.ARRAY_FIELD_CONTAINS, fieldRef, fieldId, literal),
-                    () -> reader().visitArrayFieldContains(fieldRef, fieldId, literal));
+                    QueryKey.of(
+                            QueryOperation.ARRAY_FIELD_CONTAINS,
+                            fieldRef,
+                            fieldId,
+                            function,
+                            literals),
+                    () -> reader().visitArrayField(fieldRef, fieldId, function, literals));
         }
 
         @Override
@@ -772,9 +778,9 @@ public final class PrimaryKeySortedIndexScan {
         }
 
         @Override
-        public CompletableFuture<Optional<GlobalIndexResult>> visitArrayFieldContains(
-                FieldRef fieldRef, int fieldId, Object literal) {
-            return localize(wrapped.visitArrayFieldContains(fieldRef, fieldId, literal));
+        public CompletableFuture<Optional<GlobalIndexResult>> visitArrayField(
+                FieldRef fieldRef, int fieldId, LeafFunction function, List<Object> literals) {
+            return localize(wrapped.visitArrayField(fieldRef, fieldId, function, literals));
         }
 
         @Override

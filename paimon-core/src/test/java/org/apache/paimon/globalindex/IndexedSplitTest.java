@@ -23,13 +23,7 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFileTestUtils;
 import org.apache.paimon.io.DataInputViewStreamWrapper;
 import org.apache.paimon.io.DataOutputViewStreamWrapper;
-import org.apache.paimon.predicate.Predicate;
-import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.table.source.DataSplit;
-import org.apache.paimon.table.source.QueryAuthSplit;
-import org.apache.paimon.table.source.SplitSerializer;
-import org.apache.paimon.types.DataTypes;
-import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.Range;
 
@@ -47,51 +41,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link IndexedSplit}. */
 public class IndexedSplitTest {
-
-    @Test
-    public void testEvaluatedPredicateSerialization() throws Exception {
-        DataSplit dataSplit =
-                DataSplit.builder()
-                        .withSnapshot(1L)
-                        .withPartition(BinaryRow.EMPTY_ROW)
-                        .withBucket(0)
-                        .withBucketPath("bucket-0")
-                        .withDataFiles(
-                                Collections.singletonList(
-                                        DataFileTestUtils.newFile("file", 0, 1, 100, 1000L)))
-                        .build();
-        PredicateBuilder builder = new PredicateBuilder(RowType.of(DataTypes.INT()));
-        Predicate predicate = builder.equal(0, 1);
-        for (Predicate evaluated : Arrays.asList(null, predicate)) {
-            IndexedSplit split =
-                    new IndexedSplit(
-                            dataSplit, Collections.singletonList(new Range(0, 1)), null, evaluated);
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            split.serialize(new DataOutputViewStreamWrapper(bytes));
-            DataInputViewStreamWrapper header =
-                    new DataInputViewStreamWrapper(new ByteArrayInputStream(bytes.toByteArray()));
-            header.readLong();
-            assertThat(header.readInt()).isEqualTo(1);
-            IndexedSplit restored =
-                    IndexedSplit.deserialize(
-                            new DataInputViewStreamWrapper(
-                                    new ByteArrayInputStream(bytes.toByteArray())));
-            IndexedSplit withoutProof = new IndexedSplit(dataSplit, split.rowRanges(), null);
-            assertThat(restored).isEqualTo(withoutProof);
-            assertThat(restored.evaluates(predicate)).isFalse();
-            assertThat(SplitSerializer.serialize(split))
-                    .isEqualTo(SplitSerializer.serialize(withoutProof));
-            assertThat(SplitSerializer.serialize(new QueryAuthSplit(split, null)))
-                    .isEqualTo(SplitSerializer.serialize(new QueryAuthSplit(withoutProof, null)));
-            assertThat(restored.evaluates(builder.equal(0, 2))).isFalse();
-            assertThat(restored.evaluates(null)).isFalse();
-            IndexedSplit javaRestored =
-                    InstantiationUtil.deserializeObject(
-                            InstantiationUtil.serializeObject(split), getClass().getClassLoader());
-            assertThat(javaRestored).isEqualTo(split);
-            assertThat(javaRestored.evaluates(predicate)).isEqualTo(evaluated != null);
-        }
-    }
 
     @Test
     public void testSerializeAndDeserializeWithoutScores() throws IOException {

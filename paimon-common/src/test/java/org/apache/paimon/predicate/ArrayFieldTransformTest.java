@@ -1,0 +1,207 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.paimon.predicate;
+
+import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.Decimal;
+import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.InstantiationUtil;
+import org.apache.paimon.utils.JsonSerdeUtil;
+
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.DeserializationFeature;
+
+import org.junit.jupiter.api.Test;
+
+import java.math.BigDecimal;
+import java.util.Arrays;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class ArrayFieldTransformTest {
+    private final RowType element =
+            new RowType(
+                    Arrays.asList(
+                            new DataField(10, "id", DataTypes.INT()),
+                            new DataField(11, "value", DataTypes.STRING())));
+    private final PredicateBuilder builder =
+            new PredicateBuilder(RowType.of(DataTypes.ARRAY(element)));
+
+    @Test
+    void arrayFunctionsAndRemapping() {
+        GenericArray tags =
+                new GenericArray(
+                        new Object[] {
+                            null,
+                            GenericRow.of(1, null),
+                            GenericRow.of(2, BinaryString.fromString("kitchen"))
+                        });
+        GenericRow row = GenericRow.of(tags);
+        assertThat(builder.arrayFieldOverlaps(0, "id", Arrays.asList(null, 2, 3)).test(row))
+                .isTrue();
+        assertThat(builder.arrayFieldContainsAll(0, "id", Arrays.asList(1, 2)).test(row)).isTrue();
+        assertThat(builder.arrayFieldContainsAll(0, "id", Arrays.asList(1, 3)).test(row)).isFalse();
+        assertThat(builder.arrayFieldContainsAll(0, "id", Arrays.asList(1, null)).test(row))
+                .isFalse();
+        assertThat(
+                        builder.arrayFieldContainsAll(0, "id", java.util.Collections.emptyList())
+                                .test(row))
+                .isTrue();
+        assertThat(
+                        builder.arrayFieldContainsAll(0, "id", java.util.Collections.emptyList())
+                                .test(GenericRow.of((Object) null)))
+                .isFalse();
+        LeafPredicate predicate = (LeafPredicate) builder.arrayFieldContains(0, "id", 2);
+        assertThat(predicate.fieldRefOptional()).isEmpty();
+        Predicate projected =
+                predicate
+                        .visit(PredicateProjectionConverter.fromProjection(new int[] {1, 0}))
+                        .get();
+        assertThat(projected.test(GenericRow.of("unused", tags))).isTrue();
+        assertThat(predicate.visit(PredicateProjectionConverter.fromProjection(new int[] {1})))
+                .isEmpty();
+        RowType reordered =
+                RowType.of(
+                        new DataField(11, "value", DataTypes.STRING()),
+                        new DataField(10, "renamed", DataTypes.INT()));
+        RowType remapped =
+                RowType.of(
+                        new DataField(3, "unused", DataTypes.INT()),
+                        new DataField(0, "f0", DataTypes.ARRAY(reordered)));
+        Predicate restored = PredicateRemapper.remap(predicate, remapped);
+        assertThat(
+                        restored.test(
+                                GenericRow.of(
+                                        0,
+                                        new GenericArray(new Object[] {GenericRow.of(null, 2)}))))
+                .isTrue();
+    }
+
+    @Test
+    void matchesOnlySelectedFieldAndRoundTrips() throws Exception {
+        Predicate predicate = builder.arrayFieldContains(0, "value", BinaryString.fromString("厨房"));
+        GenericRow row =
+                GenericRow.of(
+                        new GenericArray(
+                                new Object[] {
+                                    null,
+                                    GenericRow.of(123, null),
+                                    GenericRow.of(456, BinaryString.fromString("厨房"))
+                                }));
+        assertThat(predicate.test(row)).isTrue();
+        assertThat(builder.arrayFieldContains(0, "id", 456).test(row)).isTrue();
+        assertThat(builder.arrayFieldContains(0, "id", 789).test(row)).isFalse();
+        assertThat(predicate.test(GenericRow.of((Object) null))).isFalse();
+        assertThat(predicate.test(GenericRow.of(new GenericArray(new Object[0])))).isFalse();
+        assertThat(builder.arrayFieldContains(0, "id", null).test(row)).isFalse();
+        assertThat(InstantiationUtil.clone(predicate)).isEqualTo(predicate);
+        Predicate restored =
+                JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(predicate), Predicate.class);
+        assertThat(restored).isEqualTo(predicate);
+        assertThat(restored.test(row)).isTrue();
+    }
+
+    @Test
+    void jsonFloatingPointSpecialValuesRoundTrip() throws Exception {
+        for (DataType type : new DataType[] {DataTypes.FLOAT(), DataTypes.DOUBLE()}) {
+            PredicateBuilder floatingBuilder =
+                    new PredicateBuilder(
+                            RowType.of(
+                                    DataTypes.ARRAY(RowType.of(new DataField(10, "value", type)))));
+            for (double value :
+                    new double[] {
+                        Double.NaN,
+                        Double.POSITIVE_INFINITY,
+                        Double.NEGATIVE_INFINITY,
+                        -0.0d,
+                        0.0d,
+                        0.1d,
+                        -0.1d,
+                        Float.MIN_VALUE,
+                        Float.MAX_VALUE,
+                        Double.MIN_VALUE,
+                        Double.MAX_VALUE
+                    }) {
+                Object literal;
+                if (type.equals(DataTypes.FLOAT())) {
+                    literal = (float) value;
+                } else {
+                    literal = value;
+                }
+                Predicate predicate = floatingBuilder.arrayFieldContains(0, "value", literal);
+                assertThat(
+                                JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.convertValue(
+                                        predicate, Predicate.class))
+                        .isEqualTo(predicate);
+                Predicate restored =
+                        JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(predicate), Predicate.class);
+                assertThat(restored).isEqualTo(predicate);
+                assertThat(
+                                restored.test(
+                                        GenericRow.of(
+                                                new GenericArray(
+                                                        new Object[] {GenericRow.of(literal)}))))
+                        .isTrue();
+            }
+        }
+    }
+
+    @Test
+    void ordinaryDecimalHonorsReaderConfiguration() throws Exception {
+        PredicateBuilder scalar = new PredicateBuilder(RowType.of(DataTypes.DECIMAL(10, 2)));
+        Decimal value = Decimal.fromBigDecimal(new BigDecimal("1.25"), 10, 2);
+        Predicate expected = scalar.equal(0, value);
+        String json = JsonSerdeUtil.toFlatJson(expected).replace("\"1.25\"", "1.25");
+        assertThat(json).doesNotContain("\"1.25\"");
+        Predicate restored =
+                JsonSerdeUtil.OBJECT_MAPPER_INSTANCE
+                        .readerFor(Predicate.class)
+                        .with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+                        .readValue(json);
+        assertThat(restored).isEqualTo(expected);
+        assertThat(restored.test(GenericRow.of(value))).isTrue();
+    }
+
+    @Test
+    void ordinaryFloatingPredicatesConvertValue() {
+        for (DataType type : new DataType[] {DataTypes.FLOAT(), DataTypes.DOUBLE()}) {
+            PredicateBuilder scalar = new PredicateBuilder(RowType.of(type));
+            for (double value :
+                    new double[] {
+                        Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, -0.0, 0.1
+                    }) {
+                Object literal;
+                if (type.equals(DataTypes.FLOAT())) {
+                    literal = (float) value;
+                } else {
+                    literal = value;
+                }
+                Predicate expected = scalar.equal(0, literal);
+                assertThat(
+                                JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.convertValue(
+                                        expected, Predicate.class))
+                        .isEqualTo(expected);
+            }
+        }
+    }
+}

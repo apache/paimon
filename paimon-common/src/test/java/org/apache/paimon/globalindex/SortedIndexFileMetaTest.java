@@ -45,6 +45,41 @@ class SortedIndexFileMetaTest {
     @TempDir private java.nio.file.Path tempPath;
 
     @Test
+    void testChildCoverageExtension() {
+        byte[] first = {1};
+        byte[] last = {9};
+        SortedIndexFileMeta legacy = new SortedIndexFileMeta(first, last, false);
+        assertThat(roundTrip(legacy).indexedChildFieldIds()).isNull();
+        SortedIndexFileMeta extended =
+                new SortedIndexFileMeta(first, last, false, new int[] {10, 12});
+        assertThat(roundTrip(extended).indexedChildFieldIds()).containsExactly(10, 12);
+        assertThat(java.util.Arrays.copyOf(extended.serialize(), legacy.serialize().length))
+                .isEqualTo(legacy.serialize());
+        int[] copy = extended.indexedChildFieldIds();
+        copy[0] = 99;
+        assertThat(extended.indexedChildFieldIds()).containsExactly(10, 12);
+    }
+
+    @Test
+    void testBinaryKeyOrdering() {
+        KeySerializer serializer = KeySerializer.create(org.apache.paimon.types.DataTypes.BYTES());
+        byte[] key = {0, (byte) 255, 1};
+        assertThat(
+                        (byte[])
+                                serializer.deserialize(
+                                        org.apache.paimon.memory.MemorySlice.wrap(
+                                                serializer.serialize(key))))
+                .isEqualTo(key);
+        assertThat(
+                        serializer
+                                .createComparator()
+                                .compare(
+                                        serializer.serialize(new byte[] {127}),
+                                        serializer.serialize(new byte[] {(byte) 128})))
+                .isNegative();
+    }
+
+    @Test
     void testEmptyFirstKey() {
         byte[] lastKey = new byte[] {1, 2, 3};
 

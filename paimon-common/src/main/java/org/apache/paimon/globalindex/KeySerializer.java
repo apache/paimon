@@ -25,6 +25,7 @@ import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.memory.MemorySliceInput;
 import org.apache.paimon.memory.MemorySliceOutput;
 import org.apache.paimon.types.BigIntType;
+import org.apache.paimon.types.BinaryType;
 import org.apache.paimon.types.BooleanType;
 import org.apache.paimon.types.CharType;
 import org.apache.paimon.types.DataType;
@@ -39,7 +40,9 @@ import org.apache.paimon.types.SmallIntType;
 import org.apache.paimon.types.TimeType;
 import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.TinyIntType;
+import org.apache.paimon.types.VarBinaryType;
 import org.apache.paimon.types.VarCharType;
+import org.apache.paimon.utils.SortUtil;
 
 import javax.annotation.concurrent.ThreadSafe;
 
@@ -68,6 +71,16 @@ public interface KeySerializer {
                     public KeySerializer defaultMethod(DataType dataType) {
                         throw new UnsupportedOperationException(
                                 "DataType: " + dataType + " is not supported by global index now.");
+                    }
+
+                    @Override
+                    public KeySerializer visit(BinaryType type) {
+                        return new BinarySerializer();
+                    }
+
+                    @Override
+                    public KeySerializer visit(VarBinaryType type) {
+                        return new BinarySerializer();
                     }
 
                     @Override
@@ -317,6 +330,24 @@ public interface KeySerializer {
         @Override
         public Comparator<Object> createComparator() {
             return Comparator.comparing(o -> (Decimal) o);
+        }
+    }
+
+    /** Serializer for binary keys in unsigned byte order. */
+    class BinarySerializer implements KeySerializer {
+        @Override
+        public byte[] serialize(Object key) {
+            return (byte[]) key;
+        }
+
+        @Override
+        public Object deserialize(MemorySlice data) {
+            return data.copyBytes();
+        }
+
+        @Override
+        public Comparator<Object> createComparator() {
+            return (left, right) -> SortUtil.compareBinary((byte[]) left, (byte[]) right);
         }
     }
 

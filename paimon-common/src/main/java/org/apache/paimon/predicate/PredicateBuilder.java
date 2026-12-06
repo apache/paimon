@@ -23,11 +23,15 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.geo.BoundingBox;
+import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DecimalType;
+import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Preconditions;
 
@@ -189,9 +193,54 @@ public class PredicateBuilder {
      * Tests a direct ROW field within an array. Separate predicates may match different elements.
      */
     public Predicate arrayFieldContains(int idx, String fieldName, Object literal) {
+        return arrayFieldPredicate(
+                idx, fieldName, ArrayContains.INSTANCE, Collections.singletonList(literal));
+    }
+
+    public Predicate arrayFieldOverlaps(int idx, String fieldName, List<Object> literals) {
+        return arrayFieldPredicate(idx, fieldName, ArraysOverlap.INSTANCE, literals);
+    }
+
+    public Predicate arrayFieldContainsAll(int idx, String fieldName, List<Object> literals) {
+        return arrayFieldPredicate(idx, fieldName, ArrayContainsAll.INSTANCE, literals);
+    }
+
+    private Predicate arrayFieldPredicate(
+            int idx, String fieldName, LeafFunction function, List<Object> literals) {
         DataField field = rowType.getFields().get(idx);
-        DataField child = ArrayFieldContains.elementType(field.type()).getField(fieldName);
-        return leaf(new ArrayFieldContains(child.id()), idx, literal);
+        Preconditions.checkArgument(
+                field.type() instanceof ArrayType
+                        && ((ArrayType) field.type()).getElementType() instanceof RowType,
+                "Expected ARRAY<ROW>");
+        RowType element = (RowType) ((ArrayType) field.type()).getElementType();
+        DataType childType = element.getField(fieldName).type();
+        List<Object> normalized = new ArrayList<>(literals.size());
+        for (Object literal : literals) {
+            if (literal != null && childType instanceof DecimalType) {
+                DecimalType decimalType = (DecimalType) childType;
+                BigDecimal original = ((Decimal) literal).toBigDecimal();
+                Decimal decimal =
+                        Decimal.fromBigDecimal(
+                                original, decimalType.getPrecision(), decimalType.getScale());
+                literal =
+                        decimal != null && original.compareTo(decimal.toBigDecimal()) == 0
+                                ? decimal
+                                : null;
+            } else if (literal != null
+                    && (childType instanceof TimestampType
+                            || childType instanceof LocalZonedTimestampType)
+                    && Timestamp.isCompact(DataTypeChecks.getPrecision(childType))
+                    && ((Timestamp) literal).getNanoOfMillisecond() != 0) {
+                literal = null;
+            }
+            normalized.add(literal);
+        }
+        return new LeafPredicate(
+                new ArrayFieldTransform(
+                        new FieldRef(idx, field.name(), field.type()),
+                        element.getField(fieldName).id()),
+                function,
+                normalized);
     }
 
     public Predicate arrayContains(int idx, Object elementLiteral) {

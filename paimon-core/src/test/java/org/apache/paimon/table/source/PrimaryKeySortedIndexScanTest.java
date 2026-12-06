@@ -36,6 +36,7 @@ import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.ArrayContains;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.stats.SimpleStats;
@@ -548,7 +549,11 @@ class PrimaryKeySortedIndexScanTest {
         Predicate predicate = new PredicateBuilder(rowType).arrayFieldContains(0, "value", 42);
         AtomicInteger queries = new AtomicInteger();
         GlobalIndexReader reader = mock(GlobalIndexReader.class);
-        when(reader.visitArrayFieldContains(any(), eq(10), eq(42)))
+        when(reader.visitArrayField(
+                        any(),
+                        eq(10),
+                        eq(ArrayContains.INSTANCE),
+                        eq(Collections.singletonList(42))))
                 .thenAnswer(
                         ignored -> {
                             queries.incrementAndGet();

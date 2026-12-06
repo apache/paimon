@@ -20,6 +20,7 @@ package org.apache.paimon.globalindex.bitmap;
 
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
@@ -32,12 +33,16 @@ import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.GlobalIndexerFactoryUtils;
+import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.SortedGlobalIndexer;
 import org.apache.paimon.globalindex.SortedIndexFileMeta;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.ArrayContains;
+import org.apache.paimon.predicate.ArrayContainsAll;
+import org.apache.paimon.predicate.ArraysOverlap;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
@@ -97,16 +102,151 @@ class MultiValueBitmapIndexReaderTest {
     }
 
     @Test
+    void testSelectedRowFieldsAndCoverage() throws Exception {
+        DataField field =
+                new DataField(
+                        1,
+                        "tags",
+                        DataTypes.ARRAY(
+                                RowType.of(
+                                        new DataField(10, "id", DataTypes.INT()),
+                                        new DataField(11, "other", DataTypes.INT()),
+                                        new DataField(
+                                                12, "nested", DataTypes.ARRAY(DataTypes.INT())))));
+        for (String invalid : new String[] {"", "missing", "id,id", "id,"}) {
+            assertThatThrownBy(
+                            () ->
+                                    new MultiValueGlobalIndexer(
+                                            field,
+                                            new Options(
+                                                    Collections.singletonMap(
+                                                            "multivalue-index.fields", invalid))))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        MultiValueGlobalIndexer indexer =
+                new MultiValueGlobalIndexer(
+                        field,
+                        new Options(Collections.singletonMap("multivalue-index.fields", "id")));
+        GlobalIndexKeyExtractor extractor = indexer.keyExtractor();
+        assertThat(extractor.keyType()).isEqualTo(DataTypes.BYTES());
+        List<Object> keys = new ArrayList<>();
+        extractor.extract(
+                new GenericArray(
+                        new Object[] {
+                            null,
+                            GenericRow.of(1, 99, null),
+                            GenericRow.of(2, 99, new GenericArray(new int[] {3}))
+                        }),
+                keys::add);
+        assertThat(keys).hasSize(2);
+        KeySerializer serializer = KeySerializer.create(DataTypes.BYTES());
+        keys.sort((a, b) -> serializer.createComparator().compare((byte[]) a, (byte[]) b));
+        GlobalIndexSingleColumnWriter writer = indexer.createWriter(fileWriter);
+        for (Object key : keys) {
+            writer.write(key, 0);
+        }
+        ResultEntry entry = writer.finish(2).get(0);
+        assertThat(SortedIndexFileMeta.deserialize(entry.meta()).indexedChildFieldIds())
+                .containsExactly(10);
+        Path path = new Path(entry.filePath());
+        GlobalIndexIOMeta meta =
+                new GlobalIndexIOMeta(path, fileIO.getFileSize(path), entry.meta());
+        FieldRef ref = new FieldRef(0, "tags", field.type());
+        // Reads use file coverage, not the current build configuration.
+        MultiValueGlobalIndexer readIndexer =
+                new MultiValueGlobalIndexer(field, new Options(), true);
+        try (GlobalIndexReader reader =
+                readIndexer.createReader(
+                        fileReader,
+                        Collections.singletonList(meta),
+                        2,
+                        null,
+                        newDirectExecutorService())) {
+            assertRows(
+                    reader.visitArrayField(
+                                    ref, 10, ArrayContains.INSTANCE, Collections.singletonList(1))
+                            .join(),
+                    0L);
+            assertRows(
+                    reader.visitArrayField(
+                                    ref,
+                                    10,
+                                    ArraysOverlap.INSTANCE,
+                                    java.util.Arrays.asList(null, 2, 3))
+                            .join(),
+                    0L);
+            assertRows(
+                    reader.visitArrayField(
+                                    ref,
+                                    10,
+                                    ArrayContainsAll.INSTANCE,
+                                    java.util.Arrays.asList(1, 2))
+                            .join(),
+                    0L);
+            assertRows(
+                    reader.visitArrayField(
+                                    ref,
+                                    10,
+                                    ArrayContainsAll.INSTANCE,
+                                    java.util.Arrays.asList(1, 3))
+                            .join());
+            assertThat(
+                            reader.visitArrayField(
+                                            ref,
+                                            11,
+                                            ArrayContains.INSTANCE,
+                                            Collections.singletonList(99))
+                                    .join())
+                    .isEmpty();
+        }
+        SortedIndexFileMeta bounds = SortedIndexFileMeta.deserialize(entry.meta());
+        for (int[] ids : new int[][] {null, new int[] {11}}) {
+            byte[] metadata =
+                    new SortedIndexFileMeta(bounds.getFirstKey(), bounds.getLastKey(), false, ids)
+                            .serialize();
+            GlobalIndexIOMeta missing = new GlobalIndexIOMeta(path, meta.fileSize(), metadata);
+            try (GlobalIndexReader reader =
+                    readIndexer.createReader(
+                            fileReader,
+                            java.util.Arrays.asList(meta, missing),
+                            2,
+                            null,
+                            newDirectExecutorService())) {
+                assertThat(
+                                reader.visitArrayField(
+                                                ref,
+                                                10,
+                                                ArrayContains.INSTANCE,
+                                                Collections.singletonList(1))
+                                        .join())
+                        .isEmpty();
+            }
+        }
+    }
+
+    @Test
     void testArrayFieldFallbackAndConstantCoverage() throws Exception {
         GlobalIndexReader unsupported =
                 org.mockito.Mockito.mock(
                         GlobalIndexReader.class, org.mockito.Mockito.CALLS_REAL_METHODS);
         FieldRef field = new FieldRef(0, "tags", arrayType);
-        assertThat(unsupported.visitArrayFieldContains(field, 10, 1).get()).isEmpty();
+        assertThat(
+                        unsupported
+                                .visitArrayField(
+                                        field,
+                                        10,
+                                        ArrayContains.INSTANCE,
+                                        Collections.singletonList(1))
+                                .get())
+                .isEmpty();
         GlobalIndexResult result = GlobalIndexResult.createEmpty();
         assertThat(
                         new ConstantGlobalIndexReader(result)
-                                .visitArrayFieldContains(field, 10, 1)
+                                .visitArrayField(
+                                        field,
+                                        10,
+                                        ArrayContains.INSTANCE,
+                                        Collections.singletonList(1))
                                 .get())
                 .containsSame(result);
         MultiValueGlobalIndexer indexer =
@@ -116,11 +256,18 @@ class MultiValueBitmapIndexReaderTest {
                                 "tags",
                                 DataTypes.ARRAY(
                                         RowType.of(new DataField(10, "value", DataTypes.INT())))),
-                        new Options());
+                        new Options(Collections.singletonMap("multivalue-index.fields", "value")));
         try (GlobalIndexReader reader =
                 indexer.createReader(
                         fileReader, Collections.emptyList(), 0, null, newDirectExecutorService())) {
-            assertThat(reader.visitArrayFieldContains(field, 99, 1).get()).isEmpty();
+            assertThat(
+                            reader.visitArrayField(
+                                            field,
+                                            99,
+                                            ArrayContains.INSTANCE,
+                                            Collections.singletonList(1))
+                                    .get())
+                    .isEmpty();
         }
     }
 
@@ -267,7 +414,9 @@ class MultiValueBitmapIndexReaderTest {
                                                                         DataTypes.ARRAY(
                                                                                 DataTypes
                                                                                         .INT()))))),
-                                        new Options()))
+                                        new Options(
+                                                Collections.singletonMap(
+                                                        "multivalue-index.fields", "value"))))
                 .isInstanceOf(UnsupportedOperationException.class)
                 .hasMessageContaining("not supported by global index");
     }

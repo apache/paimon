@@ -38,10 +38,6 @@ public abstract class LeafFunction implements Serializable {
 
     @JsonCreator
     public static LeafFunction fromJson(String name) throws IOException {
-        if (name.startsWith(ArrayFieldContains.PREFIX)) {
-            return new ArrayFieldContains(
-                    Integer.parseInt(name.substring(ArrayFieldContains.PREFIX.length())));
-        }
         LeafFunction function = RegistryHolder.REGISTRY.get(name);
         if (function == null) {
             throw new IllegalArgumentException("Could not resolve leaf function '" + name + "'");
@@ -101,16 +97,6 @@ public abstract class LeafFunction implements Serializable {
             List<Object> literals);
 
     public abstract Optional<LeafFunction> negate();
-
-    /** Converts JSON literals before constructing the predicate. */
-    public List<Object> deserializeLiterals(DataType fieldType, List<Object> literals) {
-        return LeafPredicate.deserializeLiterals(literalType(fieldType), literals);
-    }
-
-    /** Normalizes literals before evaluation and serialization. */
-    public List<Object> normalizeLiterals(DataType fieldType, List<Object> literals) {
-        return literals;
-    }
 
     /** Returns the type used to serialize literals for a field of the given type. */
     public DataType literalType(DataType fieldType) {

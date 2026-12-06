@@ -31,11 +31,6 @@ import org.apache.paimon.utils.StringUtils;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonCreator;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonGetter;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonProperty;
-import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.core.JsonParser;
-import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.core.JsonToken;
-import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.DeserializationContext;
-import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.JsonDeserializer;
-import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 
 import java.io.IOException;
 import java.io.ObjectInputStream;
@@ -85,7 +80,7 @@ public class LeafPredicate implements Predicate {
     public LeafPredicate(Transform transform, LeafFunction function, List<Object> literals) {
         this.transform = transform;
         this.function = function;
-        this.literals = function.normalizeLiterals(transform.outputType(), literals);
+        this.literals = literals;
     }
 
     public static LeafPredicate of(
@@ -97,72 +92,10 @@ public class LeafPredicate implements Predicate {
     protected static LeafPredicate fromJson(
             @JsonProperty(FIELD_TRANSFORM) Transform transform,
             @JsonProperty(FIELD_FUNCTION) LeafFunction function,
-            @JsonProperty(FIELD_LITERALS) @JsonDeserialize(contentUsing = LiteralDeserializer.class)
-                    List<Object> literals) {
-        if (literals != null) {
-            List<Object> decoded = new ArrayList<>(literals.size());
-            for (Object literal : literals) {
-                if (literal instanceof JsonNumber) {
-                    JsonNumber number = (JsonNumber) literal;
-                    literal =
-                            function instanceof ArrayFieldContains
-                                    ? number.forArrayField(
-                                            function.literalType(transform.outputType()))
-                                    : number.value;
-                }
-                decoded.add(literal);
-            }
-            literals = decoded;
-        }
+            @JsonProperty(FIELD_LITERALS) List<Object> literals) {
         List<Object> convertedLiterals =
-                function.deserializeLiterals(transform.outputType(), literals);
+                deserializeLiterals(function.literalType(transform.outputType()), literals);
         return new LeafPredicate(transform, function, convertedLiterals);
-    }
-
-    /** Keeps numeric spelling until the predicate function is known. */
-    public static class LiteralDeserializer extends JsonDeserializer<Object> {
-        @Override
-        public Object deserialize(JsonParser parser, DeserializationContext context)
-                throws IOException {
-            if (parser.currentToken() == JsonToken.VALUE_NUMBER_FLOAT
-                    || parser.currentToken() == JsonToken.VALUE_NUMBER_INT) {
-                String text = parser.getText();
-                boolean fractional = parser.currentToken() == JsonToken.VALUE_NUMBER_FLOAT;
-                Number value = (Number) context.readValue(parser, Object.class);
-                return new JsonNumber(text, value, fractional);
-            }
-            return context.readValue(parser, Object.class);
-        }
-    }
-
-    private static class JsonNumber {
-        private final String text;
-        private final Number value;
-        private final boolean fractional;
-
-        private JsonNumber(String text, Number value, boolean fractional) {
-            this.text = text;
-            this.value = value;
-            this.fractional = fractional;
-        }
-
-        private Object forArrayField(DataType type) {
-            if (text.equals("NaN") || text.equals("Infinity") || text.equals("-Infinity")) {
-                return text;
-            }
-            BigDecimal decimal = new BigDecimal(text);
-            switch (type.getTypeRoot()) {
-                case FLOAT:
-                case DOUBLE:
-                    if (decimal.signum() == 0 && text.startsWith("-")) {
-                        return -0.0d;
-                    }
-                    break;
-                default:
-                    break;
-            }
-            return fractional ? decimal : value;
-        }
     }
 
     public LeafPredicate copyWithNewInputs(List<Object> newInputs) {

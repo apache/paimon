@@ -23,9 +23,14 @@ import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.KeySerializer;
+import org.apache.paimon.globalindex.SortedIndexFileMeta;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.memory.MemorySlice;
+import org.apache.paimon.predicate.ArrayContains;
+import org.apache.paimon.predicate.ArrayContainsAll;
+import org.apache.paimon.predicate.ArraysOverlap;
 import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.predicate.LeafFunction;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DecimalType;
@@ -33,10 +38,13 @@ import org.apache.paimon.types.RowType;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 
@@ -47,6 +55,7 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
 
     private final KeySerializer keySerializer;
     private final DataType elementType;
+    private final Set<Integer> indexedChildren;
     private final LazyFilteredBitmapReader bitmapReader;
 
     MultiValueBitmapIndexReader(
@@ -57,6 +66,26 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
             ExecutorService executor,
             DataType elementType) {
         this.elementType = elementType;
+        Set<Integer> children = null;
+        for (GlobalIndexIOMeta file : files) {
+            int[] ids =
+                    file.metadata() == null
+                            ? null
+                            : SortedIndexFileMeta.deserialize(file.metadata())
+                                    .indexedChildFieldIds();
+            Set<Integer> current = new HashSet<>();
+            if (ids != null) {
+                for (int id : ids) {
+                    current.add(id);
+                }
+            }
+            if (children == null) {
+                children = current;
+            } else {
+                children.retainAll(current);
+            }
+        }
+        this.indexedChildren = children == null ? Collections.emptySet() : children;
         this.keySerializer = keySerializer;
         this.bitmapReader =
                 new LazyFilteredBitmapReader(
@@ -64,7 +93,48 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
     }
 
     @Override
-    public CompletableFuture<Optional<GlobalIndexResult>> visitArrayFieldContains(
+    public CompletableFuture<Optional<GlobalIndexResult>> visitArrayField(
+            FieldRef fieldRef, int fieldId, LeafFunction function, List<Object> literals) {
+        if (!(elementType instanceof RowType)
+                || !((RowType) elementType).containsField(fieldId)
+                || !indexedChildren.contains(fieldId)) {
+            return unsupported();
+        }
+        boolean all = function instanceof ArrayContainsAll;
+        if (!(function instanceof ArrayContains) && !(function instanceof ArraysOverlap) && !all) {
+            return unsupported();
+        }
+        if (literals.isEmpty()) {
+            return all
+                    ? unsupported()
+                    : CompletableFuture.completedFuture(
+                            Optional.of(GlobalIndexResult.createEmpty()));
+        }
+        List<CompletableFuture<Optional<GlobalIndexResult>>> futures = new ArrayList<>();
+        for (Object literal : literals) {
+            futures.add(queryChild(fieldRef, fieldId, literal));
+        }
+        return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
+                .thenApply(
+                        ignored -> {
+                            GlobalIndexResult result = null;
+                            for (CompletableFuture<Optional<GlobalIndexResult>> future : futures) {
+                                Optional<GlobalIndexResult> current = future.join();
+                                if (!current.isPresent()) {
+                                    return Optional.empty();
+                                }
+                                result =
+                                        result == null
+                                                ? current.get()
+                                                : all
+                                                        ? result.and(current.get())
+                                                        : result.or(current.get());
+                            }
+                            return Optional.of(result);
+                        });
+    }
+
+    private CompletableFuture<Optional<GlobalIndexResult>> queryChild(
             FieldRef fieldRef, int fieldId, Object literal) {
         if (!(elementType instanceof RowType) || !((RowType) elementType).containsField(fieldId)) {
             return unsupported();
