@@ -169,7 +169,7 @@ public final class DataEvolutionGlobalIndexRefreshPlanner {
                 continue;
             }
             boolean centroid = CentroidIndexMeta.isWrapped(indexMeta.indexMeta());
-            if (centroid && CentroidIndexMeta.isRoutingModel(indexMeta.indexMeta())) {
+            if (centroid && CentroidIndexMeta.isRoutingModel(indexEntry.indexFile())) {
                 centroidRouters.add(i);
                 continue;
             }

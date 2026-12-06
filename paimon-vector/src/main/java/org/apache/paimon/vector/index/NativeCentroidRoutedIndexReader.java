@@ -327,15 +327,15 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
         }
 
         private BatchFilter forShard(CentroidIndexFile file) {
-            long size = includeRowIds == null ? 0 : file.rowRangeSize();
-            long offset = size == 0 ? 0 : file.rowIdOffset();
+            if (includeRowIds == null) {
+                return batches.computeIfAbsent(
+                        Pair.of(0L, 0L), key -> new BatchFilter(null, limit, shardFilter != null));
+            }
             return batches.computeIfAbsent(
-                    Pair.of(offset, size),
+                    Pair.of(file.rowIdOffset(), file.rowRangeSize()),
                     key ->
                             new BatchFilter(
-                                    size == 0 ? includeRowIds : file.localRowIds(includeRowIds),
-                                    limit,
-                                    shardFilter != null));
+                                    file.localRowIds(includeRowIds), limit, shardFilter != null));
         }
     }
 

@@ -42,17 +42,6 @@ public final class CentroidIndexFile extends GlobalIndexIOMeta {
             @Nullable byte[] payload,
             boolean routingModel,
             boolean scalarIndex,
-            int countOrId) {
-        this(path, size, rows, payload, routingModel, scalarIndex, countOrId, 0, 0);
-    }
-
-    public CentroidIndexFile(
-            Path path,
-            long size,
-            long rows,
-            @Nullable byte[] payload,
-            boolean routingModel,
-            boolean scalarIndex,
             int countOrId,
             long rowIdOffset,
             long rowRangeSize) {
@@ -101,16 +90,23 @@ public final class CentroidIndexFile extends GlobalIndexIOMeta {
         return rowIdOffset;
     }
 
-    /** Size of the file's source range, or zero when it uses the whole index range. */
+    /** Size of a shard or Bitmap's source range, or zero for a router. */
     public long rowRangeSize() {
         return rowRangeSize;
     }
 
-    /** Select and translate index-relative row IDs to the file's local row IDs. */
+    /** Select and translate index-relative row IDs to a shard's local row IDs. */
     public RoaringNavigableMap64 localRowIds(RoaringNavigableMap64 rows) {
-        return rowRangeSize == 0
-                ? rows
-                : rows.relativeRange(new Range(rowIdOffset, rowIdOffset + rowRangeSize - 1));
+        if (rows.isEmpty()) {
+            return rows;
+        }
+        if (rowIdOffset == 0) {
+            long last = rows.last();
+            if (last >= 0 && last < rowRangeSize) {
+                return rows;
+            }
+        }
+        return rows.relativeRange(new Range(rowIdOffset, rowIdOffset + rowRangeSize - 1));
     }
 
     @Override

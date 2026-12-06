@@ -112,12 +112,15 @@ class CentroidVectorIndexTest extends PaimonSparkTestBase {
           .toSet == Set(0, 2))
       assert(routers.forall(
         file =>
-          new String(file.globalIndexMeta().indexMeta().drop(14), StandardCharsets.UTF_8) == "l2"))
+          new String(file.globalIndexMeta().indexMeta().drop(30), StandardCharsets.UTF_8) == "l2"))
       val shards = files.filterNot(
         file => CentroidIndexMeta.isRoutingModel(file) || CentroidIndexMeta.isScalarIndex(file))
       assert(shards.size == 1)
       assert(shards.head.rowCount() == 4)
-      assert(ByteBuffer.wrap(shards.head.globalIndexMeta().indexMeta()).getInt(14) == 1)
+      val shardDescriptor = ByteBuffer.wrap(shards.head.globalIndexMeta().indexMeta())
+      assert(shardDescriptor.getLong(14) == 0L)
+      assert(shardDescriptor.getLong(22) == shards.head.globalIndexMeta().rowRange().count())
+      assert(shardDescriptor.getInt(30) == 1)
       assert(
         files
           .filter(CentroidIndexMeta.isScalarIndex)

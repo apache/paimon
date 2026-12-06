@@ -161,25 +161,19 @@ reads, and achieved recall when comparing configurations.
 
 ### Index Manifest Metadata
 
-Each centroid file has a descriptor in `GlobalIndexMeta.indexMeta` (`_INDEX_META` in the
-index manifest). Both descriptor versions start with these fields.
+Each centroid file has a descriptor with a 30-byte header in `GlobalIndexMeta.indexMeta`
+(`_INDEX_META` in the index manifest).
 
 | Byte offset | Size in bytes | Field |
 | --- | --- | --- |
 | 0 | 8 | ASCII marker `PAIMCENT` |
-| 8 | 1 | Numeric format version `1` or `2` |
+| 8 | 1 | Numeric format version `1` |
 | 9 | 1 | ASCII role `R`, `S`, or `B` |
 | 10 | 4 | Outer `nlist` for `R`, zero-based centroid ID for `S`, or scalar field ID for `B`, stored as a big-endian `int32` |
+| 14 | 8 | Row ID offset from `_ROW_RANGE_START` to the batch's first row ID as a big-endian `int64`. Routers use zero. |
+| 22 | 8 | Source row-ID count of the batch, including null vectors, as a big-endian `int64`. Routers use zero. |
 
-Version `1` starts the payload at byte 14. Version `2` adds two big-endian `int64` fields before
-the payload for vector shards and Bitmaps.
-
-| Byte offset | Size in bytes | Field |
-| --- | --- | --- |
-| 14 | 8 | Nonnegative row ID offset from `_ROW_RANGE_START` to this batch's first row ID |
-| 22 | 8 | Size of the source row-ID range used to write the batch, including null vectors |
-
-The role determines the payload starting at byte 14 in version `1` and byte 30 in version `2`.
+The role determines the payload starting at byte 30.
 
 | Role | Payload |
 | --- | --- |
@@ -188,10 +182,10 @@ The role determines the payload starting at byte 14 in version `1` and byte 30 i
 | `B` (Bitmap) | Standard Bitmap key-bound and null metadata. |
 
 The router, vector shards, and Bitmaps all share the complete manifest range
-`[_ROW_RANGE_START, _ROW_RANGE_END]`. A version `1` shard or Bitmap uses this whole range with
-offset zero. A version `2` file uses the row IDs in its own batch, starting at
-`_ROW_RANGE_START + rowIdOffset`. Queries translate row-ID filters into each file's local IDs
-and restore global row IDs before returning results.
+`[_ROW_RANGE_START, _ROW_RANGE_END]`. Each shard and Bitmap uses the row IDs in its own batch,
+starting at `_ROW_RANGE_START + rowIdOffset`. The initial batch starts at offset zero. Queries
+translate row-ID filters into each file's local IDs and restore global row IDs before returning
+results.
 
 ### Router and Vector Shard Files
 
@@ -271,6 +265,6 @@ offset, the router and shards can be reused with the updated manifest range.
 Spark builds and Java searches require the vector plugin and a matching native
 library with centroid model APIs. PyPaimon delegates builds and searches to
 `pypaimon-rust`. See the [PyPaimon guide](../../pypaimon/multimodal-search#centroid-shards-and-bitmap-filters).
-Readers of an extended index need support for the version `2` shard and Bitmap descriptors.
+Centroid readers and writers use the 30-byte descriptor header described above.
 Tables that used an earlier centroid development format need a drop and rebuild.
 Measure model-loading cost and total index size alongside recall, latency, and file reads.

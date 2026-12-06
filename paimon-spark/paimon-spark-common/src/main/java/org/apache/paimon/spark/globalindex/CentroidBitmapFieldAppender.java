@@ -503,10 +503,7 @@ public final class CentroidBitmapFieldAppender {
             this.bucket = entry.bucket();
             this.indexRange = entry.indexFile().globalIndexMeta().rowRange();
             long firstRowId = indexRange.from + descriptor.rowIdOffset();
-            this.range =
-                    descriptor.rowRangeSize() == 0
-                            ? indexRange
-                            : new Range(firstRowId, firstRowId + descriptor.rowRangeSize() - 1);
+            this.range = new Range(firstRowId, firstRowId + descriptor.rowRangeSize() - 1);
             this.indexType = entry.indexFile().indexType();
             this.nlist = nlist;
             this.path = descriptor.filePath();
@@ -560,7 +557,7 @@ public final class CentroidBitmapFieldAppender {
                             id,
                             field,
                             range.from - indexRange.from,
-                            range.equals(indexRange) ? 0 : range.count(),
+                            range.count(),
                             Function.identity());
             checkState(
                     entries.size() == 1 && entries.get(0).rowCount() == rowCount,

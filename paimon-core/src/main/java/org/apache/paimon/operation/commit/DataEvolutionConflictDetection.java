@@ -324,7 +324,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             if (partitionUpdates == null
                     || meta == null
                     || !CentroidIndexMeta.hasBitmapFields(meta)
-                    || !CentroidIndexMeta.isRoutingModel(meta.indexMeta())
+                    || !CentroidIndexMeta.isRoutingModel(file)
                     || deletedIndexes.contains(file.fileName())) {
                 continue;
             }
@@ -733,9 +733,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
         long firstBaseline = latestSnapshot.id();
         for (IndexManifestEntry index : indexEntries) {
             IndexFileMeta file = index.indexFile();
-            if (index.kind() == FileKind.ADD
-                    && file.globalIndexMeta() != null
-                    && CentroidIndexMeta.isRoutingModel(file.globalIndexMeta().indexMeta())) {
+            if (index.kind() == FileKind.ADD && CentroidIndexMeta.isRoutingModel(file)) {
                 GlobalIndexMeta meta = file.globalIndexMeta();
                 Long previousEnd =
                         removedRouterEnds.get(

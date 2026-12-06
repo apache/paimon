@@ -747,7 +747,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                                     key,
                                     field,
                                     context.rowIdOffset(),
-                                    context.fileRangeSize(),
+                                    context.rowRange.count(),
                                     Tuple2::_2)));
         }
         while (input.hasNext()) {
@@ -765,7 +765,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                                     file,
                                     centroid,
                                     context.rowIdOffset(),
-                                    context.fileRangeSize()));
+                                    context.rowRange.count()));
                 }
                 commits.add(context.finish(files));
             } finally {
@@ -915,10 +915,6 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
 
         long rowIdOffset() {
             return rowRange.from - indexRange.from;
-        }
-
-        long fileRangeSize() {
-            return rowRange.equals(indexRange) ? 0 : rowRange.count();
         }
 
         List<DataField> extraFields() {

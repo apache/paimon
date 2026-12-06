@@ -95,7 +95,7 @@ final class CentroidBitmapFilter {
                 nlist = entry.nlist();
                 continue;
             }
-            long size = entry.rowRangeSize() == 0 ? meta.rowRange().count() : entry.rowRangeSize();
+            long size = entry.rowRangeSize();
             BitmapBatch batch =
                     batches.computeIfAbsent(entry.rowIdOffset(), offset -> new BitmapBatch(size));
             checkState(batch.size == size, "Mixed centroid bitmap range sizes.");
