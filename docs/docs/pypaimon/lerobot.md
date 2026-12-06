@@ -452,21 +452,18 @@ Dataset prefix; otherwise use another Object Table.
 
 ## Merge stored Datasets
 
-Merge stored Datasets into one new Dataset:
+Merge stored Datasets into one Dataset in a new group; sources remain unchanged.
 
 ```python
 dataset_id = conn.merge_lerobot_datasets(
     "robot_merged", "robot_data_frames",
     dataset_ids=["<dataset-a-uuid>", "<dataset-b-uuid>"],
-    dataset_name="combined", source_tag="train", tag_name="merged",
 )
 ```
 
-Omit `dataset_ids` to merge all in UUID order. Frame/Episode indices and task IDs
-are rebuilt. Output copies data to a new group; sources remain unchanged.
-FPS, robot type, feature contracts, and Dataset extension values must agree.
-Pause source writes or pass a consistent `source_tag`.
-Selected Episode metadata is sorted in temporary files with bounded memory.
+Omit `dataset_ids` to merge all in UUID order. Indices and task IDs are rebuilt.
+Source versions, FPS, robot types, features, and Dataset extensions must match.
+Pause source writes or set `source_tag`.
 
 ## Capture LeRobot frames directly into Paimon
 
