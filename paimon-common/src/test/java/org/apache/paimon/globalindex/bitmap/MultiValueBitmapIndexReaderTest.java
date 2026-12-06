@@ -19,6 +19,7 @@
 package org.apache.paimon.globalindex.bitmap;
 
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.FileIO;
@@ -44,6 +45,7 @@ import org.apache.paimon.predicate.ArrayContains;
 import org.apache.paimon.predicate.ArrayContainsAll;
 import org.apache.paimon.predicate.ArraysOverlap;
 import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.predicate.LeafFunction;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
@@ -54,15 +56,21 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 /** Tests for the bitmap-backed multivalue global index. */
 class MultiValueBitmapIndexReaderTest {
@@ -99,6 +107,181 @@ class MultiValueBitmapIndexReaderTest {
                 };
         fileReader = meta -> fileIO.newInputStream(meta.filePath());
         globalIndexer = new MultiValueGlobalIndexer(dataField, new Options(), false);
+    }
+
+    @Test
+    void testArrayFieldOverlapBatchesFilesAndDeduplicatesKeys() throws Exception {
+        for (DataType type : new DataType[] {DataTypes.INT(), DataTypes.BYTES()}) {
+            DataField field =
+                    new DataField(
+                            1,
+                            "tags",
+                            DataTypes.ARRAY(RowType.of(new DataField(10, "value", type))));
+            MultiValueGlobalIndexer indexer =
+                    new MultiValueGlobalIndexer(
+                            field,
+                            new Options(
+                                    Collections.singletonMap("multivalue-index.fields", "value")),
+                            false);
+            KeySerializer childSerializer = KeySerializer.create(type);
+            KeySerializer binarySerializer = KeySerializer.create(DataTypes.BYTES());
+            List<Object> keys = new ArrayList<>();
+            for (int value = 0; value < 32; value++) {
+                keys.add(
+                        MultiValueGlobalIndexer.fieldKey(
+                                10,
+                                childSerializer,
+                                type.equals(DataTypes.INT()) ? value : new byte[] {(byte) value}));
+            }
+            keys.sort(
+                    (a, b) -> binarySerializer.createComparator().compare((byte[]) a, (byte[]) b));
+            List<GlobalIndexIOMeta> files = new ArrayList<>();
+            for (int file = 0; file < 3; file++) {
+                GlobalIndexSingleColumnWriter writer = indexer.createWriter(fileWriter);
+                for (Object key : keys) {
+                    writer.write(key, file);
+                }
+                ResultEntry entry = writer.finish(3).get(0);
+                Path path = new Path(entry.filePath());
+                files.add(new GlobalIndexIOMeta(path, fileIO.getFileSize(path), entry.meta()));
+            }
+            AtomicInteger tasks = new AtomicInteger();
+            ExecutorService executor = countingExecutor(tasks);
+            FieldRef ref = new FieldRef(0, "tags", field.type());
+            try (GlobalIndexReader reader =
+                    indexer.createReader(fileReader, files, 3, null, executor)) {
+                for (int repeats : new int[] {1, 64}) {
+                    List<Object> literals = new ArrayList<>();
+                    for (int repeat = 0; repeat < repeats; repeat++) {
+                        for (int value = 0; value < 32; value++) {
+                            literals.add(
+                                    type.equals(DataTypes.INT())
+                                            ? value
+                                            : new byte[] {(byte) value});
+                        }
+                    }
+                    tasks.set(0);
+                    assertRows(
+                            reader.visitArrayField(ref, 10, ArraysOverlap.INSTANCE, literals)
+                                    .join(),
+                            0L,
+                            1L,
+                            2L);
+                    assertThat(tasks.get()).isEqualTo(files.size());
+                    tasks.set(0);
+                    assertRows(
+                            reader.visitArrayField(ref, 10, ArrayContainsAll.INSTANCE, literals)
+                                    .join(),
+                            0L,
+                            1L,
+                            2L);
+                    assertThat(tasks.get()).isEqualTo(32 * files.size());
+                    literals.add(null);
+                    tasks.set(0);
+                    assertRows(
+                            reader.visitArrayField(ref, 10, ArraysOverlap.INSTANCE, literals)
+                                    .join(),
+                            0L,
+                            1L,
+                            2L);
+                    assertThat(tasks.get()).isEqualTo(files.size());
+                    tasks.set(0);
+                    assertRows(
+                            reader.visitArrayField(ref, 10, ArrayContainsAll.INSTANCE, literals)
+                                    .join());
+                    assertThat(tasks.get()).isZero();
+                }
+                tasks.set(0);
+                assertRows(
+                        reader.visitArrayField(
+                                        ref,
+                                        10,
+                                        ArraysOverlap.INSTANCE,
+                                        Collections.singletonList(null))
+                                .join());
+                assertThat(
+                                reader.visitArrayField(
+                                                ref,
+                                                99,
+                                                ArraysOverlap.INSTANCE,
+                                                Collections.singletonList(1))
+                                        .join())
+                        .isEmpty();
+                assertThat(tasks.get()).isZero();
+            }
+        }
+    }
+
+    @Test
+    void testArrayFieldValidatesAllKeysBeforeReading() throws Exception {
+        DataType type = DataTypes.DECIMAL(8, 2);
+        DataField field =
+                new DataField(
+                        1, "tags", DataTypes.ARRAY(RowType.of(new DataField(10, "value", type))));
+        MultiValueGlobalIndexer indexer =
+                new MultiValueGlobalIndexer(
+                        field,
+                        new Options(Collections.singletonMap("multivalue-index.fields", "value")),
+                        false);
+        Decimal value = Decimal.fromBigDecimal(new BigDecimal("1.00"), 8, 2);
+        GlobalIndexSingleColumnWriter writer = indexer.createWriter(fileWriter);
+        writer.write(MultiValueGlobalIndexer.fieldKey(10, KeySerializer.create(type), value), 0);
+        ResultEntry entry = writer.finish(1).get(0);
+        Path path = new Path(entry.filePath());
+        GlobalIndexIOMeta file =
+                new GlobalIndexIOMeta(path, fileIO.getFileSize(path), entry.meta());
+        AtomicInteger tasks = new AtomicInteger();
+        FieldRef ref = new FieldRef(0, "tags", field.type());
+        try (GlobalIndexReader reader =
+                indexer.createReader(
+                        fileReader,
+                        Collections.singletonList(file),
+                        1,
+                        null,
+                        countingExecutor(tasks))) {
+            for (LeafFunction function :
+                    new LeafFunction[] {ArraysOverlap.INSTANCE, ArrayContainsAll.INSTANCE}) {
+                tasks.set(0);
+                assertRows(
+                        reader.visitArrayField(
+                                        ref,
+                                        10,
+                                        function,
+                                        java.util.Arrays.asList(
+                                                value,
+                                                Decimal.fromBigDecimal(
+                                                        new BigDecimal("1.0"), 8, 1)))
+                                .join(),
+                        0L);
+                assertThat(tasks.get()).isEqualTo(1);
+                tasks.set(0);
+                assertThat(
+                                reader.visitArrayField(
+                                                ref,
+                                                10,
+                                                function,
+                                                java.util.Arrays.asList(
+                                                        value,
+                                                        Decimal.fromBigDecimal(
+                                                                new BigDecimal("1.001"), 8, 3)))
+                                        .join())
+                        .isEmpty();
+                assertThat(tasks.get()).isZero();
+            }
+        }
+    }
+
+    private static ExecutorService countingExecutor(AtomicInteger tasks) {
+        ExecutorService executor = mock(ExecutorService.class);
+        doAnswer(
+                        invocation -> {
+                            tasks.incrementAndGet();
+                            ((Runnable) invocation.getArgument(0)).run();
+                            return null;
+                        })
+                .when(executor)
+                .execute(any(Runnable.class));
+        return executor;
     }
 
     @Test

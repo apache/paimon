@@ -110,9 +110,32 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
                     : CompletableFuture.completedFuture(
                             Optional.of(GlobalIndexResult.createEmpty()));
         }
-        List<CompletableFuture<Optional<GlobalIndexResult>>> futures = new ArrayList<>();
+        DataField child = ((RowType) elementType).getField(fieldId);
+        KeySerializer serializer = KeySerializer.create(child.type());
+        Map<BitmapGlobalIndexFormat.SerializedKey, Object> keys = new LinkedHashMap<>();
         for (Object literal : literals) {
-            futures.add(queryChild(fieldRef, fieldId, literal));
+            if (literal == null) {
+                if (all) {
+                    return CompletableFuture.completedFuture(
+                            Optional.of(GlobalIndexResult.createEmpty()));
+                }
+                continue;
+            }
+            Optional<byte[]> key = childKey(child, serializer, literal);
+            if (!key.isPresent()) {
+                return unsupported();
+            }
+            keys.put(new BitmapGlobalIndexFormat.SerializedKey(key.get()), key.get());
+        }
+        if (keys.isEmpty()) {
+            return CompletableFuture.completedFuture(Optional.of(GlobalIndexResult.createEmpty()));
+        }
+        if (function instanceof ArraysOverlap) {
+            return bitmapReader.visitIn(fieldRef, new ArrayList<>(keys.values()));
+        }
+        List<CompletableFuture<Optional<GlobalIndexResult>>> futures = new ArrayList<>(keys.size());
+        for (Object key : keys.values()) {
+            futures.add(bitmapReader.visitEqual(fieldRef, key));
         }
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
                 .thenApply(
@@ -134,15 +157,7 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
                         });
     }
 
-    private CompletableFuture<Optional<GlobalIndexResult>> queryChild(
-            FieldRef fieldRef, int fieldId, Object literal) {
-        if (!(elementType instanceof RowType) || !((RowType) elementType).containsField(fieldId)) {
-            return unsupported();
-        }
-        DataField child = ((RowType) elementType).getField(fieldId);
-        if (literal == null) {
-            return CompletableFuture.completedFuture(Optional.of(GlobalIndexResult.createEmpty()));
-        }
+    private Optional<byte[]> childKey(DataField child, KeySerializer serializer, Object literal) {
         Object key = literal;
         if (child.type() instanceof DecimalType) {
             DecimalType type = (DecimalType) child.type();
@@ -152,17 +167,15 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
                             type.getPrecision(),
                             type.getScale());
             if (key == null || compareLiteral(child.type(), literal, key) != 0) {
-                return unsupported();
+                return Optional.empty();
             }
         }
-        KeySerializer serializer = KeySerializer.create(child.type());
         // Only return exact matches: encoding must not truncate the query's precision.
         Object decoded = serializer.deserialize(MemorySlice.wrap(serializer.serialize(key)));
         if (compareLiteral(child.type(), literal, decoded) != 0) {
-            return unsupported();
+            return Optional.empty();
         }
-        return bitmapReader.visitEqual(
-                fieldRef, MultiValueGlobalIndexer.fieldKey(fieldId, serializer, key));
+        return Optional.of(MultiValueGlobalIndexer.fieldKey(child.id(), serializer, key));
     }
 
     @Override
