@@ -1227,6 +1227,8 @@ def _merged_source_info(sources, tasks, subtasks):
                     feature[key].pop("video.fps", None)
     if subtasks is not None:
         merged["total_subtasks"] = len(subtasks)
+    else:
+        merged.pop("total_subtasks", None)
     for key in ("total_chunks", "total_videos", "data_path", "video_path",
                 "chunks_size", "data_files_size_in_mb", "video_files_size_in_mb"):
         merged.pop(key, None)
@@ -1258,6 +1260,8 @@ def _merged_source_stats(sources, episodes_table):
         name: (decoded[0][name] if len(decoded) == 1 else
                _merge_stats([value[name] for value in decoded if name in value]))
         for name in names if name not in _CONTROLS}
+    if len(sources) == 1 and "subtask_index" not in controls and "subtask_index" in decoded[0]:
+        merged["subtask_index"] = decoded[0]["subtask_index"]
     columns = _target_schema(episodes_table).names
     if "stats" in columns:
         decoded_rows = []
@@ -1932,8 +1936,6 @@ def _attach_task_labels(rows, task_names, subtask_names):
             subtask_index = row["subtask_index"]
             row["subtask"] = (None if subtask_index is None
                               else subtask_names[operator.index(subtask_index)])
-        elif "subtask_index" in row:
-            row["subtask"] = None
 
 
 def _decode_video_windows(
@@ -2156,9 +2158,15 @@ def _collate_lerobot_batch(rows, video_windows):
                     return [values(value) for value in label]
                 return -1 if label is None else label.tolist()
 
+            def validity(label):
+                if isinstance(label, list):
+                    return [validity(value) for value in label]
+                return False if label is None else torch.ones_like(label, dtype=torch.bool).tolist()
+
             nullable["subtask_index"] = torch.tensor(
                 [values(label) for label in labels], dtype=torch.int64, device="cpu")
-            nullable[mask_name] = nullable["subtask_index"] >= 0
+            nullable[mask_name] = torch.tensor(
+                [validity(label) for label in labels], dtype=torch.bool, device="cpu")
         else:
             nullable["subtask_index"] = default_collate(labels)
             nullable[mask_name] = torch.ones_like(

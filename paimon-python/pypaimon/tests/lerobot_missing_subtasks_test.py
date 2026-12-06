@@ -23,16 +23,21 @@ import pytest
 import pypaimon.multimodal as pm
 from pypaimon.tests.lerobot_aggregate_test import rows, source
 from pypaimon.tests.lerobot_aggregate_test import ray_cluster  # noqa: F401
+from pypaimon.multimodal.lerobot.aggregate import _batch_stats
 
 
-def unresolved_source(root, video=False):
+def unresolved_source(root, video=False, indices=(17, None, 42, 17, 42)):
     uri = source(root, video=video)
     (root / "meta/subtasks.parquet").unlink()
     path = root / "data/chunk-000/file-000.parquet"
     data = pq.read_table(path)
     data = data.set_column(data.schema.get_field_index("subtask_index"),
-                           "subtask_index", pa.array([17, None, 42, 17, 42], type=pa.int64()))
+                           "subtask_index", pa.array(indices, type=pa.int64()))
     pq.write_table(data, path)
+    stats_path = root / "meta/stats.json"
+    stats = json.loads(stats_path.read_text())
+    stats["subtask_index"] = _batch_stats([value for value in indices if value is not None])
+    stats_path.write_text(json.dumps(stats))
     return uri
 
 
@@ -51,11 +56,12 @@ def test_missing_vocabulary_preserves_frames_and_reader(tmp_path, multiple, vide
                                      tag_name="train", video_backend="pyav")
     try:
         assert reader[0]["subtask_index"].item() == 17
-        assert reader[0]["subtask"] is None
+        assert "subtask" not in reader[0]
         assert reader[1]["subtask_index"] is None
-        assert reader[1]["subtask"] is None
+        assert "subtask" not in reader[1]
         assert reader.meta.subtasks is None
-        assert "subtask_index" not in reader.meta.stats
+        expected_stats = json.loads((tmp_path / "source/meta/stats.json").read_text())["subtask_index"]
+        assert {key: value.tolist() for key, value in reader.meta.stats["subtask_index"].items()} == expected_stats
         batch = next(iter(reader.to_dataloader(batch_size=2, num_workers=0)))
         assert batch["subtask_index"].tolist() == [17, -1]
         assert batch["subtask_index_is_valid"].tolist() == [True, False]
@@ -85,7 +91,7 @@ def test_partial_vocabularies_do_not_remap_unresolved_ids(tmp_path, append, miss
                     else [0, 1, 0, 1, 0] + [17, None, 42, 17, 42])
         assert [None if reader[i]["subtask_index"] is None
                 else reader[i]["subtask_index"].item() for i in range(10)] == expected
-        assert all(reader[i]["subtask"] is None for i in range(10))
+        assert all("subtask" not in reader[i] for i in range(10))
         assert reader.meta.subtasks is None
         datasets = rows(conn, "robot_datasets")
         assert sum(value is None for value in datasets["subtasks"].to_pylist()) == 1
@@ -93,6 +99,71 @@ def test_partial_vocabularies_do_not_remap_unresolved_ids(tmp_path, append, miss
             if row["subtasks"] is None:
                 assert "subtask_index" not in json.loads(row["__paimon_lerobot_read_control_stats"])
         assert "subtask_index" not in reader.meta.stats
+    finally:
+        reader.close()
+
+
+def test_unresolved_ids_support_default_torch_dataloader(tmp_path):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("datasets")
+    uri = unresolved_source(tmp_path / "source", indices=(17, 42, 17, 42, 17))
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri)
+    reader = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"))
+    try:
+        batch = next(iter(torch.utils.data.DataLoader(reader, batch_size=2, num_workers=0)))
+        assert batch["subtask_index"].tolist() == [17, 42]
+        assert "subtask" not in batch
+    finally:
+        reader.close()
+
+
+def test_unresolved_negative_ids_have_null_only_masks(tmp_path):
+    pytest.importorskip("torch")
+    pytest.importorskip("datasets")
+    uri = unresolved_source(tmp_path / "source", indices=(-1, None, -2, 17, 42))
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri)
+    reader = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"))
+    try:
+        one = next(iter(reader.to_dataloader(batch_size=1, num_workers=0)))
+        batch = next(iter(reader.to_dataloader(batch_size=5, num_workers=0)))
+        assert one["subtask_index_is_valid"].tolist() == [True]
+        assert batch["subtask_index"].tolist() == [-1, -1, -2, 17, 42]
+        assert batch["subtask_index_is_valid"].tolist() == [True, False, True, True, True]
+    finally:
+        reader.close()
+
+
+def test_nested_subtask_masks_track_nulls():
+    torch = pytest.importorskip("torch")
+    from pypaimon.multimodal.lerobot.dataset import _collate_lerobot_batch
+
+    batch = _collate_lerobot_batch([
+        {"subtask_index": [torch.tensor(-1), None]},
+        {"subtask_index": [torch.tensor(-2), torch.tensor(17)]},
+    ], {})
+    assert batch["subtask_index"].tolist() == [[-1, -1], [-2, 17]]
+    assert batch["subtask_index_is_valid"].tolist() == [[True, False], [True, True]]
+
+
+def test_unresolved_view_drops_subtask_count(tmp_path):
+    pytest.importorskip("torch")
+    pytest.importorskip("datasets")
+    known = source(tmp_path / "known")
+    unknown = unresolved_source(tmp_path / "unknown")
+    path = tmp_path / "known/meta/info.json"
+    info = json.loads(path.read_text())
+    info["total_subtasks"] = 2
+    path.write_text(json.dumps(info))
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", [known, unknown])
+    reader = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"))
+    try:
+        assert reader.meta.subtasks is None
+        assert "total_subtasks" not in reader.meta.info
+        assert any(json.loads(row["info"]).get("total_subtasks") == 2
+                   for row in rows(conn, "robot_datasets").to_pylist())
     finally:
         reader.close()
 
