@@ -18,6 +18,8 @@
 
 package org.apache.paimon.metrics;
 
+import org.apache.paimon.catalog.Identifier;
+
 import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
@@ -36,15 +38,29 @@ public class MetricGroupTest {
         group.counter("testcounter");
         group.gauge("testgauge", () -> null);
         assertThat(group.getGroupName()).isEqualTo("commit");
-        assertThat(group.getAllVariables().size()).isEqualTo(1);
+        assertThat(group.getAllVariables().size()).isEqualTo(2);
         assertThat(group.getAllVariables())
                 .containsExactlyEntriesOf(
                         new HashMap<String, String>() {
                             {
+                                put("database", Identifier.UNKNOWN_DATABASE);
                                 put("table", "myTable");
                             }
                         });
         assertThat(group.getMetrics().size()).isEqualTo(2);
+    }
+
+    @Test
+    public void testTableIdentifierVariables() {
+        MetricGroup group =
+                new TestMetricRegistry()
+                        .createTableMetricGroup(
+                                "scan", Identifier.create("myDatabase", "my.Table$branch_dev"));
+
+        assertThat(group.getAllVariables())
+                .containsEntry("database", "myDatabase")
+                .containsEntry("table", "my.Table$branch_dev")
+                .hasSize(2);
     }
 
     @Test
