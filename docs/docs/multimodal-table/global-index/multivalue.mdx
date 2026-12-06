@@ -24,45 +24,81 @@ under the License.
 
 # Multivalue Index
 
-A Multivalue bitmap index accelerates `ARRAY_CONTAINS`, `ARRAYS_OVERLAP`, and
-`ARRAY_CONTAINS_ALL` on one array column. Duplicate elements count once; null elements do not match.
-Array `IS NULL` / `IS NOT NULL` and empty contains-all queries fall back to scanning.
+A Multivalue index maps every distinct non-null element of an `ARRAY` column to a compressed
+64-bit row-id bitmap. It accelerates `ARRAY_CONTAINS`, `ARRAYS_OVERLAP`, and
+`ARRAY_CONTAINS_ALL` predicates without treating the complete array as one scalar key.
 
-## Build
+For membership lookup, the index has these semantics:
 
-For `tags ARRAY<STRING>`, Flink and Spark support:
+- Duplicate elements in one array contribute the row ID only once.
+- Null arrays, empty arrays, and null elements contribute no posting. The index does not
+  distinguish those cases and does not accelerate array `IS NULL` or `IS NOT NULL` predicates.
+- `ARRAYS_OVERLAP` unions the postings for its non-null literal elements.
+  `ARRAY_CONTAINS_ALL` intersects the postings for its distinct literal elements. A null literal
+  element cannot match; an empty contains-all literal safely falls back because the index cannot
+  distinguish a null array from a non-null array with no indexed elements.
+
+The indexed column must be an `ARRAY` whose element type is supported by the global-index key
+serializer. A Multivalue index is single-column.
+
+For shared build, refresh, and coverage behavior, see
+[Manage Global Indexes](./manage-indexes).
+
+## Build on a Data Evolution Table
+
+Create and populate the [shared example table](../global-index#prerequisites).
+Its `tags ARRAY<STRING>` column includes `blue`, `green`, and `red` values for the
+membership examples below.
+
+Flink and Spark can build the index with `create_global_index`:
 
 ```sql
 CALL sys.create_global_index(
     table => 'db.my_table',
     index_column => 'tags',
-    index_type => 'multivalue'
+    index_type => 'multivalue',
+    options => 'sorted-index.records-per-file=25000000'
 );
 ```
 
-Run again after appending data to extend coverage. Search mode `fast` returns indexed rows only.
-See [Manage Global Indexes](./manage-indexes) for refresh and coverage options.
+Arrays do not need to be ordered. Flink and Spark first assign source rows to stable row-id ranges,
+expand every non-null element into an `(element, row-id)` entry, and sort those entries with their
+spillable sort paths. The writer then streams the sorted entries into bitmap posting lists while
+retaining the original source-row count for index coverage, including ranges containing only null
+or empty arrays.
 
-## Query
+Build the procedure again after appending rows to cover newly added row-id ranges. The
+`scalar-index.search-mode` option controls whether an indexed scan includes uncovered rows:
+`fast` returns indexed coverage only, while `full` and `detail` retain their regular global-index
+coverage behavior.
+
+## Query Through Paimon Core
+
+The Core predicate API exposes single-element, any-element, and all-element membership directly:
 
 ```java
-int tags = table.rowType().getFieldIndex("tags");
+int tagsFieldIndex = table.rowType().getFieldIndex("tags");
 PredicateBuilder predicates = new PredicateBuilder(table.rowType());
-Predicate contains = predicates.arrayContains(tags, BinaryString.fromString("blue"));
+Predicate contains = predicates.arrayContains(tagsFieldIndex, BinaryString.fromString("blue"));
 Predicate overlaps = predicates.arraysOverlap(
-        tags, Arrays.asList(BinaryString.fromString("blue"), BinaryString.fromString("green")));
-Predicate all = predicates.arrayContainsAll(
-        tags, Arrays.asList(BinaryString.fromString("blue"), BinaryString.fromString("green")));
+        tagsFieldIndex,
+        Arrays.asList(BinaryString.fromString("blue"), BinaryString.fromString("green")));
+Predicate containsAll = predicates.arrayContainsAll(
+        tagsFieldIndex,
+        Arrays.asList(BinaryString.fromString("blue"), BinaryString.fromString("green")));
 
-ReadBuilder read = table.newReadBuilder().withFilter(contains);
+ReadBuilder readBuilder = table.newReadBuilder().withFilter(overlaps);
+TableScan.Plan plan = readBuilder.newScan().plan();
 ```
 
-SQL engines require connector support to translate these predicates.
+Paimon automatically uses matching Multivalue global index files and maps their row IDs to Data
+Evolution splits. SQL engines use the index after their connector translates an array-membership
+expression to Paimon's `ARRAY_CONTAINS`, `ARRAYS_OVERLAP`, or `ARRAY_CONTAINS_ALL` predicate; that
+connector translation is separate from the Core index implementation.
 
-## Array Row Fields
+## Fields of Array Elements
 
-For `tags ARRAY<ROW<tag_id BIGINT, tag_value STRING>>`, build with **Flink** and select
-scalar child fields explicitly. Spark does not support building ROW-array indexes.
+For `tags ARRAY<ROW<tag_id BIGINT, tag_value STRING>>`, use Flink and select scalar children:
 
 ```sql
 ALTER TABLE db.my_table SET ('multivalue-index.fields' = 'tag_id,tag_value');
@@ -72,21 +108,22 @@ CALL sys.create_global_index(
 ```
 
 ```java
-Predicate contains = predicates.arrayFieldContains(tags, "tag_id", 123L);
-Predicate overlaps = predicates.arrayFieldOverlaps(tags, "tag_id", Arrays.asList(123L, 456L));
-Predicate all = predicates.arrayFieldContainsAll(tags, "tag_id", Arrays.asList(123L, 456L));
+Predicate filter = predicates.arrayFieldContains(tagsFieldIndex, "tag_id", 123L);
 ```
 
-- Unselected fields are ignored; queries without complete index coverage fall back to scanning.
-- Drop and rebuild the index to add indexed child fields.
-- Each predicate matches independently: conditions on different fields may match different elements.
-  Same-element conjunctions, range queries, and full-text search are not supported.
+`arrayFieldOverlaps` and `arrayFieldContainsAll` accept a list of values.
+Unselected fields are ignored; incomplete child-field coverage falls back to scanning.
+Drop and rebuild to index additional children. Spark ROW-array builds are not supported.
+Conditions on different children may match different elements; same-element conjunctions,
+ranges, and full-text search are not supported.
 
-## Drop
+## Drop the Index
 
 ```sql
 CALL sys.drop_global_index(
-    table => 'db.my_table', index_column => 'tags', index_type => 'multivalue'
+    table => 'db.my_table',
+    index_column => 'tags',
+    index_type => 'multivalue'
 );
 ```
 
@@ -94,9 +131,13 @@ CALL sys.drop_global_index(
 
 | Option | Default | Description |
 |---|---|---|
-| `sorted-index.records-per-file` | `25000000` | Source rows per index file. |
-| `sorted-index.build.max-parallelism` | `4096` | Maximum build parallelism. |
+| `sorted-index.records-per-file` | `25000000` | Expected number of source records per generated Multivalue index file. |
+| `sorted-index.build.max-parallelism` | `4096` | Maximum Flink or Spark parallelism for building the index. |
 | `multivalue-index.fields` | empty | Required comma-separated scalar child names for `ARRAY<ROW>`. |
-| `multivalue-index.dictionary-block-size` | `16 kb` | Dictionary block size. |
-| `multivalue-index.compression` | `none` | Dictionary block compression. |
-| `multivalue-index.compression-level` | `1` | Compression level. |
+| `multivalue-index.dictionary-block-size` | `16 kb` | Target size of the block-indexed element dictionary. |
+| `multivalue-index.compression` | `none` | Compression algorithm for dictionary blocks. |
+| `multivalue-index.compression-level` | `1` | Compression level used by codecs which support levels. |
+
+The expanded entries use the engine's spillable sort, and the writer keeps only the current
+element's posting list in memory. `sorted-index.records-per-file` bounds the source-row range—and
+therefore the largest posting list—owned by one Data Evolution index file.
