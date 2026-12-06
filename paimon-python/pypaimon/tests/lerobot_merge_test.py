@@ -789,7 +789,7 @@ def test_merge_training_samples_match_source(tmp_path):
     pytest.importorskip("datasets")
     conn, _, _ = stored(tmp_path, video=True)
     conn.merge_lerobot_datasets("merged", "stored", batch_size=2)
-    source_reader = pm.PaimonLeRobotDataset(conn.get_table("stored_frames"), video_backend="pyav")
+    source_reader = pm.PaimonMultiLeRobotDataset(conn.get_table("stored_frames"), video_backend="pyav")
     result = pm.PaimonLeRobotDataset(conn.get_table("merged_frames"), video_backend="pyav")
     try:
         for index in (0, 4, 5, 9):

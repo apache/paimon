@@ -33,6 +33,7 @@ from pypaimon.multimodal.hdf5 import (
 from pypaimon.multimodal.lerobot.dataset import (
     PaimonDatasetReader,
     PaimonLeRobotDataset,
+    PaimonMultiLeRobotDataset,
 )
 from pypaimon.multimodal.rosbag import (
     RosbagLoadResult,
@@ -75,6 +76,7 @@ __all__ = [
     "ObjectInfo",
     "PaimonDatasetReader",
     "PaimonLeRobotDataset",
+    "PaimonMultiLeRobotDataset",
     "PutObjectResult",
     "RosbagLoadResult",
     "RosbagSource",

@@ -197,9 +197,9 @@ conn.load_from_lerobot(
 )
 ```
 
-Each source has one row in `_datasets`. Episode `stats` preserves the source
-values; `_datasets.__paimon_lerobot_read_control_stats` stores derived statistics for the
-training reader.
+Each source has one row in `_datasets`. Single-source readers use its original
+Dataset statistics. `PaimonMultiLeRobotDataset` provides combined metadata and
+statistics for all sources; Episode `stats` preserves the source values.
 `dataset_name` accepts a string for one source or a list/tuple with one label per
 source in input order. Omitted names are null, and duplicate labels do not merge
 sources. [Dataset fields](#dataset-fields) describes the retained source metadata.
@@ -212,17 +212,16 @@ their original names and Paimon-supported Arrow types as columns in `_episodes`;
 unsupported types are rejected before table creation.
 Training metadata reads only Episode controls; query `_episodes` for extensions.
 Episode statistics retain the original source values, including quantiles.
-Training reads use the derived control statistics when available and fall back
+Combined training reads use the derived control statistics when available and fall back
 to Episode statistics for older tables. Episode `tasks` retains its order and
 duplicates; frames may use a subset of those tasks. Repeated task/subtask text
 in a source vocabulary is rejected to avoid ambiguous frame IDs.
 
 Sources may use different robot types and frame rates. Each source retains its
-original feature definitions in `_datasets.info`. Use `PaimonLeRobotDataset`
-to train from mixed-FPS groups. Pass `dataset_index=N` to
-that reader to select the source at position `N` in UUID order; this reader
-argument is not the stored UUID. Frame-rate handling is automatic and does not
-require an import option.
+original feature definitions in `_datasets.info`. Use
+`PaimonMultiLeRobotDataset` to train from mixed-FPS groups. For one source, use
+`PaimonLeRobotDataset` with its stored `dataset_id` UUID or `dataset_index=N`
+(position in UUID order). Frame-rate handling is automatic.
 
 ### Preview an import
 
@@ -630,15 +629,20 @@ If a source feature uses the mask name, underscores are prepended until the name
 
 For map-style training, pass an image- or video-backed table group with LeRobot
 Episode and Dataset companions to `PaimonLeRobotDataset`.
+A group with multiple sources requires `dataset_id="<Dataset UUID>"` or
+`dataset_index=N`. Indices, Episode selection, and metadata stay source-local.
+Use `PaimonMultiLeRobotDataset` for combined training with global indices and
+merged metadata.
 
 ```python
-from pypaimon.multimodal import PaimonLeRobotDataset
+from pypaimon.multimodal import PaimonLeRobotDataset, PaimonMultiLeRobotDataset
 
 table = conn.get_table("robot_data_frames")
 dataset = PaimonLeRobotDataset(
     table,
     tag_name=tag,
 )
+# To combine the group: dataset = PaimonMultiLeRobotDataset(table, tag_name=tag)
 loader = dataset.to_dataloader(
     batch_size=32,
     shuffle=True,
