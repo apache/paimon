@@ -36,6 +36,8 @@ import org.apache.paimon.utils.CommonTestUtils;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.RestartStrategyOptions;
 import org.apache.flink.core.execution.JobClient;
+import org.apache.flink.core.execution.SavepointFormatType;
+import org.apache.flink.runtime.jobgraph.SavepointRestoreSettings;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -55,7 +57,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.regex.PatternSyntaxException;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.BUCKET;
@@ -737,6 +741,161 @@ public class MySqlSyncTableActionITCase extends MySqlActionITCaseBase {
                     new FileSystemSchemaManager(table.fileIO(), table.location());
             schemaManager.commitChanges(SchemaChange.dropColumn("v"));
         }
+    }
+
+    @Test
+    @Timeout(120)
+    public void testRestoreSavepointAfterAddingMissingColumnsOnStartup() throws Exception {
+        String sourceTable = "startup_add_column_restore";
+        Map<String, String> tableConfig = getBasicTableConfig();
+        Map<String, String> mySqlConfig = getBasicMySqlConfig();
+        mySqlConfig.put("database-name", DATABASE_NAME);
+        mySqlConfig.put("table-name", sourceTable);
+        mySqlConfig.put("scan.parse.online.schema.changes.enabled", "false");
+
+        try (Statement statement = getStatement()) {
+            statement.executeUpdate("USE " + DATABASE_NAME);
+            statement.executeUpdate("CREATE TABLE " + sourceTable + " (id INT PRIMARY KEY)");
+            statement.executeUpdate("INSERT INTO " + sourceTable + " VALUES (1)");
+
+            MySqlSyncTableAction initialAction =
+                    syncTableActionBuilder(mySqlConfig).withTableConfig(tableConfig).build();
+            JobClient initialClient = runActionWithDefaultEnv(initialAction);
+            FileStoreTable originalTable = getFileStoreTable();
+            List<String> primaryKeys = Collections.singletonList("id");
+            waitForResult(
+                    initialClient,
+                    Collections.singletonList("+I[1]"),
+                    originalTable,
+                    RowType.builder().field("id", DataTypes.INT().notNull()).build(),
+                    primaryKeys);
+            String savepoint =
+                    initialClient
+                            .stopWithSavepoint(
+                                    false,
+                                    temporaryFolder.toUri().toString(),
+                                    SavepointFormatType.CANONICAL)
+                            .get(45, TimeUnit.SECONDS);
+
+            replaceTableWithAddedColumn(statement, sourceTable);
+            // A fresh latest-offset startup skips the row written before resubmission.
+            statement.executeUpdate("INSERT INTO " + sourceTable + " VALUES (2, 42)");
+            statement.executeUpdate("INSERT INTO " + sourceTable + " (id) VALUES (3)");
+            mySqlConfig.put("scan.startup.mode", "latest-offset");
+
+            MySqlSyncTableAction defaultAction =
+                    syncTableActionBuilder(mySqlConfig).withTableConfig(tableConfig).build();
+            defaultAction.withStreamExecutionEnvironment(env);
+            assertThatThrownBy(defaultAction::build)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(
+                            "Paimon schema and source table schema are not compatible");
+            assertThat(getFileStoreTable().schema()).isEqualTo(originalTable.schema());
+
+            Map<String, String> invalidConfig = new HashMap<>(mySqlConfig);
+            invalidConfig.put("debezium.table.include.list", "shop.orders[");
+            MySqlSyncTableAction invalidAction =
+                    actionWithStartupSchemaRepair(invalidConfig, tableConfig);
+            invalidAction.withStreamExecutionEnvironment(env);
+            assertThatThrownBy(invalidAction::build)
+                    .isInstanceOf(PatternSyntaxException.class)
+                    .hasMessageContaining("Unclosed character class");
+            assertThat(getFileStoreTable().schema()).isEqualTo(originalTable.schema());
+
+            Map<String, String> invalidModeConfig = new HashMap<>(mySqlConfig);
+            invalidModeConfig.put("scan.startup.mode", "latset-offset");
+            MySqlSyncTableAction invalidModeAction =
+                    actionWithStartupSchemaRepair(invalidModeConfig, tableConfig);
+            invalidModeAction.withStreamExecutionEnvironment(env);
+            assertThatThrownBy(invalidModeAction::build)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Unknown scan.startup.mode='latset-offset'");
+            assertThat(getFileStoreTable().schema()).isEqualTo(originalTable.schema());
+
+            try (StreamExecutionEnvironment batchEnv =
+                    streamExecutionEnvironmentBuilder().batchMode().build()) {
+                MySqlSyncTableAction batchAction =
+                        actionWithStartupSchemaRepair(mySqlConfig, tableConfig);
+                batchAction.withStreamExecutionEnvironment(batchEnv);
+                assertThatThrownBy(batchAction::build)
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("It's only support STREAMING mode");
+            }
+            assertThat(getFileStoreTable().schema()).isEqualTo(originalTable.schema());
+
+            Configuration restoreConfig = new Configuration();
+            SavepointRestoreSettings.toConfiguration(
+                    SavepointRestoreSettings.forPath(savepoint, false), restoreConfig);
+            try (StreamExecutionEnvironment restoredEnv =
+                    streamExecutionEnvironmentBuilder()
+                            .streamingMode()
+                            .parallelism(env.getParallelism())
+                            .checkpointIntervalMs(1000)
+                            .build()) {
+                restoredEnv.configure(restoreConfig);
+                MySqlSyncTableAction restoredAction =
+                        actionWithStartupSchemaRepair(mySqlConfig, tableConfig);
+                restoredAction.withStreamExecutionEnvironment(restoredEnv).build();
+
+                FileStoreTable repairedTable = getFileStoreTable();
+                assertThat(repairedTable.schema().id()).isEqualTo(originalTable.schema().id() + 1);
+                assertThat(repairedTable.schema().fieldNames()).containsExactly("id", "v");
+                assertThat(repairedTable.schema().fields().get(1).type())
+                        .isEqualTo(DataTypes.INT());
+
+                JobClient restoredClient = restoredEnv.executeAsync();
+                RowType repairedRowType =
+                        RowType.builder()
+                                .field("id", DataTypes.INT().notNull())
+                                .field("v", DataTypes.INT())
+                                .build();
+                waitForResult(
+                        restoredClient,
+                        Arrays.asList("+I[1, NULL]", "+I[2, 42]", "+I[3, 7]"),
+                        repairedTable,
+                        repairedRowType,
+                        primaryKeys);
+            }
+        }
+    }
+
+    private MySqlSyncTableAction actionWithStartupSchemaRepair(
+            Map<String, String> mySqlConfig, Map<String, String> tableConfig) {
+        List<String> args =
+                new ArrayList<>(
+                        Arrays.asList(
+                                MySqlSyncTableActionFactory.IDENTIFIER,
+                                "--warehouse",
+                                warehouse,
+                                "--database",
+                                database,
+                                "--table",
+                                tableName,
+                                "--add_missing_columns_on_startup",
+                                "true"));
+        args.addAll(mapToArgs("--mysql_conf", mySqlConfig));
+        args.addAll(mapToArgs("--table_conf", tableConfig));
+        return createAction(MySqlSyncTableAction.class, args);
+    }
+
+    private void replaceTableWithAddedColumn(Statement statement, String sourceTable)
+            throws SQLException {
+        String shadowTable = "_" + sourceTable + "_gho";
+        String oldTable = "_" + sourceTable + "_del";
+        statement.executeUpdate("CREATE TABLE " + shadowTable + " LIKE " + sourceTable);
+        statement.executeUpdate(
+                "ALTER TABLE " + shadowTable + " ADD COLUMN v INT NOT NULL DEFAULT 7");
+        statement.executeUpdate(
+                "INSERT INTO " + shadowTable + " (id) SELECT id FROM " + sourceTable);
+        statement.executeUpdate(
+                "RENAME TABLE "
+                        + sourceTable
+                        + " TO "
+                        + oldTable
+                        + ", "
+                        + shadowTable
+                        + " TO "
+                        + sourceTable);
     }
 
     @Test

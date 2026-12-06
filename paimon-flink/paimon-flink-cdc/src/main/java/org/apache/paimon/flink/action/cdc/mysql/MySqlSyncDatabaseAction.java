@@ -96,6 +96,7 @@ public class MySqlSyncDatabaseAction extends SyncDatabaseActionBase {
     private static final Logger LOG = LoggerFactory.getLogger(MySqlSyncDatabaseAction.class);
 
     private boolean ignoreIncompatible = false;
+    private boolean addMissingColumnsOnStartup;
 
     // for test purpose
     private final List<Identifier> monitoredTables = new ArrayList<>();
@@ -112,8 +113,26 @@ public class MySqlSyncDatabaseAction extends SyncDatabaseActionBase {
         return this;
     }
 
+    public MySqlSyncDatabaseAction withAddMissingColumnsOnStartup(boolean enabled) {
+        this.addMissingColumnsOnStartup = enabled;
+        return this;
+    }
+
     @Override
     protected void beforeBuildingSourceSink() throws Exception {
+        if (addMissingColumnsOnStartup) {
+            // Validate user-supplied source options before any table changes.
+            validateRuntimeExecutionMode();
+            recordParse();
+            String sourcePattern =
+                    String.format(
+                            "(%s)\\.(%s)",
+                            cdcSourceConfig.get(MySqlSourceOptions.DATABASE_NAME), includingTables);
+            MySqlActionUtils.buildMySqlSource(cdcSourceConfig, sourcePattern, typeMapping)
+                    .getConfigFactory()
+                    .createConfig(Math.max(0, env.getParallelism() - 1));
+        }
+
         Pattern includingPattern = Pattern.compile(includingTables);
         Pattern excludingPattern =
                 excludingTables == null ? null : Pattern.compile(excludingTables);
@@ -143,13 +162,15 @@ public class MySqlSyncDatabaseAction extends SyncDatabaseActionBase {
                             database,
                             tableNameConverter.convert("", tableInfo.toPaimonTableName()));
             FileStoreTable table;
+            Map<String, String> targetOptions =
+                    tableConfig(tableInfo.identifiers().get(0).getObjectName());
             Schema fromMySql =
                     CdcActionCommonUtils.buildPaimonSchema(
                             identifier.getFullName(),
                             partitionKeys,
                             primaryKeys,
                             Collections.emptyList(),
-                            tableConfig(tableInfo.identifiers().get(0).getObjectName()),
+                            targetOptions,
                             tableInfo.schema(),
                             metadataConverters,
                             caseSensitive,
@@ -160,12 +181,28 @@ public class MySqlSyncDatabaseAction extends SyncDatabaseActionBase {
                 table = (FileStoreTable) catalog.getTable(identifier);
                 Supplier<String> errMsg =
                         incompatibleMessage(table.schema(), tableInfo, identifier);
+                if (addMissingColumnsOnStartup) {
+                    try {
+                        table =
+                                MySqlStartupSchemaEvolution.addMissingColumns(
+                                        catalog,
+                                        identifier,
+                                        table,
+                                        fromMySql,
+                                        tableInfo.schema(),
+                                        caseSensitive,
+                                        targetOptions);
+                    } catch (MySqlStartupSchemaEvolution.IncompatibleSchemaException e) {
+                        if (!ignoreIncompatible) {
+                            throw new IllegalArgumentException(errMsg.get() + e.getMessage(), e);
+                        }
+                        LOG.warn("{}{} This table will be ignored.", errMsg.get(), e.getMessage());
+                        excludedTables.addAll(tableInfo.identifiers());
+                        continue;
+                    }
+                }
                 if (shouldMonitorTable(table.schema(), fromMySql, errMsg)) {
-                    table =
-                            alterTableOptions(
-                                    identifier,
-                                    table,
-                                    tableConfig(tableInfo.identifiers().get(0).getObjectName()));
+                    table = alterTableOptions(identifier, table, targetOptions);
                     tables.add(table);
                     monitoredTables.addAll(tableInfo.identifiers());
                 } else {
