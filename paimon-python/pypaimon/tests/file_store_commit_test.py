@@ -46,6 +46,25 @@ from pypaimon.execution.python.write.file_store_commit import (
 from pypaimon.utils.file_store_path_factory import FileStorePathFactory
 
 
+def _mock_layout_table_schema(schema_id=0):
+    schema = Mock()
+    schema.id = schema_id
+    schema.options = {
+        CoreOptions.PARTITION_DEFAULT_NAME.key(): '__DEFAULT_PARTITION__',
+        CoreOptions.PARTITION_GENERATE_LEGACY_NAME.key(): 'true',
+    }
+    return schema
+
+
+def _bind_layout_schema_manager(mock_table, schema_id=7):
+    layout_schema = _mock_layout_table_schema(schema_id)
+    mock_table.schema_manager = Mock()
+    mock_table.schema_manager.latest.return_value = layout_schema
+    mock_table.schema_manager.get_schema.return_value = layout_schema
+    mock_table.table_schema = layout_schema
+    return layout_schema
+
+
 class TestRowIdCheckFromMessages(unittest.TestCase):
 
     def test_minimum_baseline_and_invalid_messages(self):
@@ -140,7 +159,10 @@ class TestFileStoreCommitRowTracking(unittest.TestCase):
         self.mock_table.table_path = '/test/table/path'
         self.mock_table.file_io = Mock()
         self.mock_table.options.manifest_target_size.return_value = 8 * 1024 * 1024
-        self.mock_snapshot_commit = Mock()
+        self.mock_snapshot_commit = MagicMock()
+        self.mock_snapshot_commit.__enter__.return_value = self.mock_snapshot_commit
+        self.mock_snapshot_commit.__exit__.return_value = False
+        _bind_layout_schema_manager(self.mock_table)
 
     def _create_file_store_commit(self):
         with patch('pypaimon.execution.python.write.file_store_commit.ManifestFileManager'), \
@@ -268,8 +290,7 @@ class TestFileStoreCommitRowTracking(unittest.TestCase):
     def _commit_row_tracking_entries(self, options):
         file_store_commit = self._create_file_store_commit()
         self.mock_table.identifier = 'default.test_table'
-        self.mock_table.table_schema = Mock()
-        self.mock_table.table_schema.id = 7
+        _bind_layout_schema_manager(self.mock_table, schema_id=7)
         self.mock_table.options = CoreOptions(Options(options))
 
         snapshot_commit = MagicMock()
@@ -368,7 +389,10 @@ class TestFileStoreCommit(unittest.TestCase):
         self.mock_table.options.manifest_target_size.return_value = 8 * 1024 * 1024
 
         # Mock snapshot commit
-        self.mock_snapshot_commit = Mock()
+        self.mock_snapshot_commit = MagicMock()
+        self.mock_snapshot_commit.__enter__.return_value = self.mock_snapshot_commit
+        self.mock_snapshot_commit.__exit__.return_value = False
+        _bind_layout_schema_manager(self.mock_table)
 
     def _create_file_store_commit(self):
         """Helper method to create FileStoreCommit instance."""
@@ -444,7 +468,7 @@ class TestFileStoreCommit(unittest.TestCase):
                                      latest_watermark=None):
         file_store_commit = self._create_file_store_commit()
         self.mock_table.identifier = 'default.test_table'
-        self.mock_table.table_schema.id = 7
+        _bind_layout_schema_manager(self.mock_table, schema_id=7)
         self.mock_table.options.row_tracking_enabled.return_value = False
 
         snapshot_commit = MagicMock()

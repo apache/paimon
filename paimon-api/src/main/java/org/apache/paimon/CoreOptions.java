@@ -670,21 +670,26 @@ public class CoreOptions implements Serializable {
                                     + " disabled, ordinary manifest compaction uses the legacy"
                                     + " full-entry merger.");
 
+    @Immutable
     public static final ConfigOption<String> PARTITION_DEFAULT_NAME =
             key("partition.default-name")
                     .stringType()
                     .defaultValue("__DEFAULT_PARTITION__")
                     .withDescription(
                             "The default partition name in case the dynamic partition"
-                                    + " column value is null/empty string.");
+                                    + " column value is null/empty string. Cannot be changed after"
+                                    + " the table has data, because existing partition directories"
+                                    + " are named with it.");
 
+    @Immutable
     public static final ConfigOption<Boolean> PARTITION_GENERATE_LEGACY_NAME =
             key("partition.legacy-name")
                     .booleanType()
                     .defaultValue(true)
                     .withDescription(
                             "The legacy partition name is using `toString` for all types. If false, using "
-                                    + "cast to string for all types.");
+                                    + "cast to string for all types. Cannot be changed after the table has"
+                                    + " data, because existing partition directories use this naming.");
 
     public static final ConfigOption<Integer> SNAPSHOT_NUM_RETAINED_MIN =
             key("snapshot.num-retained.min")

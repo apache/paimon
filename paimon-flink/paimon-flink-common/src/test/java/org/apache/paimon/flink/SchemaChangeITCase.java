@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.HashMap;
 import java.util.List;
@@ -935,6 +936,81 @@ public class SchemaChangeITCase extends CatalogITCaseBase {
                 .rootCause()
                 .isInstanceOf(UnsupportedOperationException.class)
                 .hasMessage("Change 'merge-engine' is not supported yet.");
+    }
+
+    @Test
+    public void testRejectPartitionNameChangesAfterData() throws Exception {
+        // An empty table can still choose the directory naming. Issue #11459.
+        sql("CREATE TABLE empty_t (id INT, p STRING) PARTITIONED BY (p)");
+        sql(
+                "ALTER TABLE empty_t SET ('partition.default-name' = 'null_part', 'partition.legacy-name' = 'false')");
+        assertThat(table("empty_t").getOptions())
+                .containsEntry("partition.default-name", "null_part")
+                .containsEntry("partition.legacy-name", "false");
+        sql("ALTER TABLE empty_t RESET ('partition.default-name', 'partition.legacy-name')");
+        assertThat(table("empty_t").getOptions())
+                .doesNotContainKey("partition.default-name")
+                .doesNotContainKey("partition.legacy-name");
+
+        sql("CREATE TABLE t (id INT, p STRING) PARTITIONED BY (p)");
+        sql("INSERT INTO t VALUES (1, CAST(NULL AS STRING)), (2, 'a')");
+        assertThat(queryAndSort("SELECT * FROM t"))
+                .containsExactly(Row.of(1, null), Row.of(2, "a"));
+
+        assertThatThrownBy(() -> sql("ALTER TABLE t SET ('partition.default-name' = 'null_part')"))
+                .rootCause()
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Change 'partition.default-name' is not supported yet.");
+        assertThatThrownBy(() -> sql("ALTER TABLE t RESET ('partition.default-name')"))
+                .rootCause()
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Change 'partition.default-name' is not supported yet.");
+        assertThat(table("t").getOptions()).doesNotContainKey("partition.default-name");
+        // The null partition written under the original directory name is still readable.
+        assertThat(queryAndSort("SELECT * FROM t"))
+                .containsExactly(Row.of(1, null), Row.of(2, "a"));
+        assertThat(queryAndSort("SELECT * FROM t WHERE p = 'a'")).containsExactly(Row.of(2, "a"));
+
+        sql("CREATE TABLE d (id INT, d DATE) PARTITIONED BY (d)");
+        sql("INSERT INTO d VALUES (1, DATE '2024-01-01')");
+        assertThatThrownBy(() -> sql("ALTER TABLE d SET ('partition.legacy-name' = 'false')"))
+                .rootCause()
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Change 'partition.legacy-name' is not supported yet.");
+        assertThatThrownBy(() -> sql("ALTER TABLE d RESET ('partition.legacy-name')"))
+                .rootCause()
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Change 'partition.legacy-name' is not supported yet.");
+        assertThat(queryAndSort("SELECT * FROM d"))
+                .containsExactly(Row.of(1, LocalDate.of(2024, 1, 1)));
+
+        sql(
+                "CREATE TABLE named (id INT, p STRING) PARTITIONED BY (p) WITH ('partition.default-name' = 'null_part')");
+        sql("INSERT INTO named VALUES (3, CAST(NULL AS STRING))");
+        assertThatThrownBy(() -> sql("ALTER TABLE named RESET ('partition.default-name')"))
+                .rootCause()
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Change 'partition.default-name' is not supported yet.");
+        assertThatThrownBy(() -> sql("ALTER TABLE named SET ('partition.default-name' = 'other')"))
+                .rootCause()
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Change 'partition.default-name' is not supported yet.");
+        assertThat(table("named").getOptions())
+                .containsEntry("partition.default-name", "null_part");
+        assertThat(queryAndSort("SELECT * FROM named")).containsExactly(Row.of(3, null));
+
+        sql(
+                "CREATE TABLE legacy (id INT, d DATE) PARTITIONED BY (d) WITH ('partition.legacy-name' = 'false')");
+        sql("INSERT INTO legacy VALUES (1, DATE '2024-01-01')");
+        assertThatCode(() -> sql("ALTER TABLE legacy SET ('partition.legacy-name' = 'false')"))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(() -> sql("ALTER TABLE legacy RESET ('partition.legacy-name')"))
+                .rootCause()
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Change 'partition.legacy-name' is not supported yet.");
+        assertThat(table("legacy").getOptions()).containsEntry("partition.legacy-name", "false");
+        assertThat(queryAndSort("SELECT * FROM legacy"))
+                .containsExactly(Row.of(1, LocalDate.of(2024, 1, 1)));
     }
 
     @Test

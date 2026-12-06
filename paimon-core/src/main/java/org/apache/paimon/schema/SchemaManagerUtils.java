@@ -69,6 +69,7 @@ import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.AGG_FUNCTION;
@@ -112,6 +113,16 @@ final class SchemaManagerUtils {
             LazyField<Boolean> hasSnapshots,
             LazyField<Identifier> lazyIdentifier)
             throws Catalog.ColumnAlreadyExistException, Catalog.ColumnNotExistException {
+        return generateTableSchema(oldTableSchema, changes, hasSnapshots, lazyIdentifier, null);
+    }
+
+    static TableSchema generateTableSchema(
+            TableSchema oldTableSchema,
+            List<SchemaChange> changes,
+            LazyField<Boolean> hasSnapshots,
+            LazyField<Identifier> lazyIdentifier,
+            @Nullable Predicate<Map<String, String>> filesMatchPartitionLayout)
+            throws Catalog.ColumnAlreadyExistException, Catalog.ColumnNotExistException {
         Map<String, String> oldOptions = new HashMap<>(oldTableSchema.options());
         Map<String, String> newOptions = new HashMap<>(oldTableSchema.options());
         boolean disableNullToNotNull =
@@ -141,6 +152,9 @@ final class SchemaManagerUtils {
         AtomicInteger highestFieldId = new AtomicInteger(oldTableSchema.highestFieldId());
         String newComment = oldTableSchema.comment();
         List<String> newPrimaryKeys = oldTableSchema.primaryKeys();
+        boolean allowPartitionLayoutRestore =
+                allowPartitionLayoutRestore(
+                        oldOptions, changes, hasSnapshots, filesMatchPartitionLayout);
         for (SchemaChange change : changes) {
             if (change instanceof SetOption) {
                 SetOption setOption = (SetOption) change;
@@ -155,7 +169,10 @@ final class SchemaManagerUtils {
                 if (!unchanged && CoreOptions.TYPE.key().equals(setOption.key())) {
                     throw new UnsupportedOperationException("Change 'type' is not supported yet.");
                 }
-                if (hasSnapshots.get() && !unchanged) {
+                if (hasSnapshots.get()
+                        && !unchanged
+                        && !(allowPartitionLayoutRestore
+                                && isPartitionLayoutKey(setOption.key()))) {
                     checkAlterTableOption(oldOptions, setOption.key(), oldValue, newValue);
                 }
                 if (!unchanged) {
@@ -166,7 +183,19 @@ final class SchemaManagerUtils {
                 if (CoreOptions.TYPE.key().equals(removeOption.key())) {
                     throw new UnsupportedOperationException("Change 'type' is not supported yet.");
                 }
-                if (hasSnapshots.get()) {
+                // Dropping a stored value that already equals the declared default does not
+                // rename directories. An unset key is still rejected once data exists.
+                boolean resetKeepsLayout =
+                        isPartitionLayoutKey(removeOption.key())
+                                && oldOptions.containsKey(removeOption.key())
+                                && sameEffectivePartitionOption(
+                                        removeOption.key(),
+                                        oldOptions.get(removeOption.key()),
+                                        null);
+                if (hasSnapshots.get()
+                        && !resetKeepsLayout
+                        && !(allowPartitionLayoutRestore
+                                && isPartitionLayoutKey(removeOption.key()))) {
                     checkResetTableOption(oldOptions, removeOption.key());
                 }
                 newOptions.remove(removeOption.key());
@@ -1010,10 +1039,93 @@ final class SchemaManagerUtils {
         }.updateIntermediateColumn(newFields, 0);
     }
 
+    static boolean isPartitionLayoutKey(String key) {
+        return CoreOptions.PARTITION_DEFAULT_NAME.key().equals(key)
+                || CoreOptions.PARTITION_GENERATE_LEGACY_NAME.key().equals(key);
+    }
+
+    /**
+     * True when every live data file already uses {@code proposedOptions}. A caller that cannot see
+     * files passes null, and the change stays rejected.
+     */
+    private static boolean allowPartitionLayoutRestore(
+            Map<String, String> oldOptions,
+            List<SchemaChange> changes,
+            LazyField<Boolean> hasSnapshots,
+            @Nullable Predicate<Map<String, String>> filesMatchPartitionLayout) {
+        if (filesMatchPartitionLayout == null) {
+            return false;
+        }
+        Map<String, String> proposed = new HashMap<>(oldOptions);
+        boolean layoutChanged = false;
+        for (SchemaChange change : changes) {
+            if (change instanceof SetOption) {
+                SetOption setOption = (SetOption) change;
+                if (!isPartitionLayoutKey(setOption.key())) {
+                    continue;
+                }
+                String oldValue = oldOptions.get(setOption.key());
+                if (Objects.equals(oldValue, setOption.value())
+                        || sameEffectivePartitionOption(
+                                setOption.key(), oldValue, setOption.value())) {
+                    continue;
+                }
+                proposed.put(setOption.key(), setOption.value());
+                layoutChanged = true;
+            } else if (change instanceof RemoveOption) {
+                RemoveOption removeOption = (RemoveOption) change;
+                if (!isPartitionLayoutKey(removeOption.key())
+                        || !oldOptions.containsKey(removeOption.key())) {
+                    continue;
+                }
+                String oldValue = oldOptions.get(removeOption.key());
+                if (sameEffectivePartitionOption(removeOption.key(), oldValue, null)) {
+                    continue;
+                }
+                proposed.remove(removeOption.key());
+                layoutChanged = true;
+            }
+        }
+        return layoutChanged && hasSnapshots.get() && filesMatchPartitionLayout.test(proposed);
+    }
+
+    static boolean sameEffectivePartitionOption(
+            String key, @Nullable String oldValue, @Nullable String newValue) {
+        if (CoreOptions.PARTITION_DEFAULT_NAME.key().equals(key)) {
+            return effectivePartitionDefaultName(oldValue)
+                    .equals(effectivePartitionDefaultName(newValue));
+        }
+        if (CoreOptions.PARTITION_GENERATE_LEGACY_NAME.key().equals(key)) {
+            Boolean oldLegacy = parseLegacyPartitionName(oldValue);
+            Boolean newLegacy = parseLegacyPartitionName(newValue);
+            // Unrecognized text is not the default. "TRUE" and an omitted option are.
+            return oldLegacy != null && newLegacy != null && oldLegacy.equals(newLegacy);
+        }
+        return false;
+    }
+
+    private static String effectivePartitionDefaultName(@Nullable String stored) {
+        return stored == null ? CoreOptions.PARTITION_DEFAULT_NAME.defaultValue() : stored;
+    }
+
+    @Nullable
+    private static Boolean parseLegacyPartitionName(@Nullable String stored) {
+        if (stored == null) {
+            return CoreOptions.PARTITION_GENERATE_LEGACY_NAME.defaultValue();
+        }
+        try {
+            Map<String, String> options = new HashMap<>();
+            options.put(CoreOptions.PARTITION_GENERATE_LEGACY_NAME.key(), stored);
+            return CoreOptions.fromMap(options).legacyPartitionName();
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
     /**
      * Whether an option change is a semantic no-op: 'primary-key'/'partition' are normalized into
      * dedicated schema fields (old value null), and 'type' compares case-insensitively, defaulting
-     * when unset.
+     * when unset. Partition layout options compare against the declared default when omitted.
      */
     static boolean isUnchangedNormalizedKey(
             String key,
@@ -1041,6 +1153,11 @@ final class SchemaManagerUtils {
             String effectiveOld =
                     oldValue == null ? CoreOptions.TYPE.defaultValue().toString() : oldValue;
             return newValue.equalsIgnoreCase(effectiveOld);
+        }
+        if (isPartitionLayoutKey(key)) {
+            // An omitted option is the declared default. Restating that default, including
+            // through Table.copy, does not change the directory layout.
+            return sameEffectivePartitionOption(key, oldValue, newValue);
         }
         if (oldValue != null) {
             return false;

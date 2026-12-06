@@ -24,6 +24,10 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.manifest.FileKind;
+import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.options.Options;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.SchemaModification;
 import org.apache.paimon.types.RowType;
@@ -40,7 +44,9 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -234,7 +240,11 @@ public class FileSystemSchemaManager implements SchemaManager {
                                             tableRoot.toString(), true, branch));
             TableSchema newTableSchema =
                     SchemaManager.generateTableSchema(
-                            oldTableSchema, changes, hasSnapshots, lazyIdentifier);
+                            oldTableSchema,
+                            changes,
+                            hasSnapshots,
+                            lazyIdentifier,
+                            this::liveFilesUsePartitionLayout);
             // Ignore the revision ID and timestamp without normalizing the persisted content.
             if (allowSchemaReuse
                     && oldTableSchema.version() == newTableSchema.version()
@@ -318,6 +328,51 @@ public class FileSystemSchemaManager implements SchemaManager {
         SchemaValidation.validateHistoricalIcebergTypes(
                 this::listAll, new CoreOptions(newSchema.options()));
         SchemaValidation.validateFallbackBranch(this, newSchema);
+    }
+
+    /**
+     * True when there is at least one live data file and every live file's schema uses the same
+     * partition directory layout as {@code proposedOptions}. A table with no live files stays
+     * rejected: there is nothing to prove the restored name against.
+     */
+    private boolean liveFilesUsePartitionLayout(Map<String, String> proposedOptions) {
+        SnapshotManager snapshotManager =
+                new SnapshotManager(fileIO, tableRoot, branch, null, null);
+        if (snapshotManager.latestSnapshot() == null) {
+            return false;
+        }
+        Options scanOptions = new Options();
+        scanOptions.set(CoreOptions.PATH, tableRoot.toString());
+        if (!DEFAULT_MAIN_BRANCH.equals(branch)) {
+            scanOptions.set(CoreOptions.BRANCH, branch);
+        }
+        FileStoreTable table = FileStoreTableFactory.create(fileIO, scanOptions);
+        CoreOptions proposed = CoreOptions.fromMap(proposedOptions);
+        Map<Long, TableSchema> schemas = new HashMap<>();
+        boolean sawFile = false;
+        Iterator<ManifestEntry> files = table.newSnapshotReader().readFileIterator();
+        while (files.hasNext()) {
+            ManifestEntry entry = files.next();
+            if (entry.kind() != FileKind.ADD) {
+                continue;
+            }
+            sawFile = true;
+            long schemaId = entry.file().schemaId();
+            TableSchema fileSchema = schemas.get(schemaId);
+            if (fileSchema == null) {
+                if (!schemaExists(schemaId)) {
+                    return false;
+                }
+                fileSchema = schema(schemaId);
+                schemas.put(schemaId, fileSchema);
+            }
+            CoreOptions written = CoreOptions.fromMap(fileSchema.options());
+            if (!written.partitionDefaultName().equals(proposed.partitionDefaultName())
+                    || written.legacyPartitionName() != proposed.legacyPartitionName()) {
+                return false;
+            }
+        }
+        return sawFile;
     }
 
     /** Read schema for schema id. */
