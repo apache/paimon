@@ -112,6 +112,9 @@ remote_result = conn.load_from_hdf5(
 )
 ```
 
+For this connection API, `source_options` also applies to BLOB URI references
+returned by the transform.
+
 Because native HDFS Kerberos credentials use process-global ticket state, HDF5
 sources cannot run an explicit-keytab login in a shared process. Acquire the
 ticket in a process-isolated worker, omit the source principal/keytab options,
