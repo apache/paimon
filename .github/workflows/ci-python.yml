@@ -319,12 +319,12 @@ jobs:
             torchvision: "0.21.0"
             torchcodec: "0.2.1"
           - python: "3.12"
-            lerobot: "0.6.0"
+            lerobot: "0.7.0"
             torch: "2.7.1"
             torchvision: "0.22.1"
             torchcodec: "0.3.0"
-          - python: "3.12"
-            lerobot: "0.6.1"
+          - python: "3.13"
+            lerobot: "0.7.0"
             torch: "2.7.1"
             torchvision: "0.22.1"
             torchcodec: "0.3.0"
@@ -341,20 +341,79 @@ jobs:
           python -m pip install torch==${{ matrix.torch }} torchvision==${{ matrix.torchvision }} torchcodec==${{ matrix.torchcodec }} --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -e './paimon-python[lerobot]' 'lerobot==${{ matrix.lerobot }}' --group ./paimon-python/pyproject.toml:test
           python -m pip check
-      - name: Test import, training reads and writer statistics
+      - name: Set up Python 3.10 for writer compatibility
+        if: matrix.python == '3.12' && matrix.lerobot == '0.7.0'
+        id: writer_python310
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+          update-environment: false
+      - name: Test LeRobot 0.6.1 to 0.7 writer upgrade
+        if: matrix.python == '3.12' && matrix.lerobot == '0.7.0'
+        working-directory: paimon-python
+        run: |
+          legacy_env="$RUNNER_TEMP/lerobot-061"
+          legacy_data="$RUNNER_TEMP/lerobot-061-tables"
+          python -m venv --system-site-packages "$legacy_env"
+          "$legacy_env/bin/python" -m pip install 'lerobot[dataset]==0.6.1' \
+            'torch==${{ matrix.torch }}' 'torchvision==${{ matrix.torchvision }}' 'torchcodec==${{ matrix.torchcodec }}' \
+            --extra-index-url https://download.pytorch.org/whl/cpu
+          "$legacy_env/bin/python" -m pip check
+          PYTHONPATH="$PWD" "$legacy_env/bin/python" pypaimon/tests/lerobot_writer_upgrade_test.py "$legacy_data"
+          PYPAIMON_LEROBOT_SOURCE_WAREHOUSE="$legacy_data" python -m pytest -q \
+            pypaimon/tests/lerobot_writer_upgrade_test.py --junitxml="$RUNNER_TEMP/lerobot-upgrade.xml"
+          python - <<'PYTEST_REPORT'
+          import os
+          import xml.etree.ElementTree as ET
+          cases = list(ET.parse(os.path.join(os.environ["RUNNER_TEMP"], "lerobot-upgrade.xml")).iter("testcase"))
+          assert cases, "No writer upgrade tests ran"
+          assert not any(case.find("skipped") is not None for case in cases), "Writer upgrade tests must not skip"
+          PYTEST_REPORT
+      - name: Test LeRobot 0.4.4 and 0.7 writer compatibility
+        if: matrix.python == '3.12' && matrix.lerobot == '0.7.0'
+        working-directory: paimon-python
+        run: |
+          legacy_env="$RUNNER_TEMP/lerobot-044"
+          modern_data="$RUNNER_TEMP/lerobot-07-tables"
+          legacy_data="$RUNNER_TEMP/lerobot-044-tables"
+          legacy_python='${{ steps.writer_python310.outputs.python-path }}'
+          export LD_LIBRARY_PATH="$(dirname "$legacy_python")/../lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          "$legacy_python" -m venv "$legacy_env"
+          "$legacy_env/bin/python" -m pip install --upgrade pip
+          "$legacy_env/bin/python" -m pip install torch==${{ matrix.torch }} torchvision==${{ matrix.torchvision }} torchcodec==${{ matrix.torchcodec }} --index-url https://download.pytorch.org/whl/cpu
+          "$legacy_env/bin/python" -m pip install -e '.[lerobot]' 'lerobot==0.4.4' --group ./pyproject.toml:test \
+            --extra-index-url https://download.pytorch.org/whl/cpu
+          "$legacy_env/bin/python" -m pip check
+          PYTHONPATH="$PWD" python pypaimon/tests/lerobot_writer_upgrade_test.py "$modern_data"
+          PYPAIMON_LEROBOT_SOURCE_WAREHOUSE="$modern_data" "$legacy_env/bin/python" -m pytest -q \
+            pypaimon/tests/lerobot_writer_upgrade_test.py --junitxml="$RUNNER_TEMP/lerobot-downgrade.xml"
+          PYTHONPATH="$PWD" "$legacy_env/bin/python" pypaimon/tests/lerobot_writer_upgrade_test.py "$legacy_data"
+          PYPAIMON_LEROBOT_SOURCE_WAREHOUSE="$legacy_data" python -m pytest -q \
+            pypaimon/tests/lerobot_writer_upgrade_test.py --junitxml="$RUNNER_TEMP/lerobot-04-upgrade.xml"
+          python - <<'PYTEST_REPORT'
+          import os
+          import xml.etree.ElementTree as ET
+          for report in ("lerobot-downgrade.xml", "lerobot-04-upgrade.xml"):
+              cases = list(ET.parse(os.path.join(os.environ["RUNNER_TEMP"], report)).iter("testcase"))
+              assert cases, "No writer compatibility tests ran"
+              assert not any(case.find("skipped") is not None for case in cases), "Writer compatibility tests must not skip"
+          PYTEST_REPORT
+      - name: Test LeRobot import, export, training reads and writer
         if: matrix.torchcodec != '0.2.1'
         working-directory: paimon-python
         run: |
-          python -c 'from lerobot.datasets.lerobot_dataset import LeRobotDataset'
+          python -c 'import lerobot; from lerobot.datasets.lerobot_dataset import LeRobotDataset; assert lerobot.__version__ == "${{ matrix.lerobot }}"'
           python -m pytest -q \
             pypaimon/tests/multimodal_lerobot_test.py \
             pypaimon/tests/lerobot_aggregate_test.py \
-            pypaimon/tests/lerobot_export_test.py::test_export_image_decodes_with_datasets \
-            pypaimon/tests/multimodal_lerobot_writer_test.py::PaimonLeRobotWriterTest::test_multiframe_boolean_statistics_preserve_extrema \
-            pypaimon/tests/multimodal_lerobot_writer_test.py::PaimonLeRobotWriterTest::test_multiframe_int64_statistics_preserve_extrema
+            pypaimon/tests/lerobot_export_test.py \
+            pypaimon/tests/lerobot_text_fields_test.py \
+            pypaimon/tests/lerobot_video_timestamps_test.py \
+            pypaimon/tests/lerobot_native_reader_test.py \
+            pypaimon/tests/multimodal_lerobot_writer_test.py
 
       - name: Test Ray LeRobot import
-        if: matrix.lerobot == '0.4.4' && matrix.torchcodec == '0.3.0'
+        if: (matrix.lerobot == '0.4.4' || matrix.python == '3.12') && matrix.torchcodec == '0.3.0'
         working-directory: paimon-python
         run: |
           python -m pip install 'ray==2.53.0'

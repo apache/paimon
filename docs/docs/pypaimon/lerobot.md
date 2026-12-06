@@ -166,7 +166,7 @@ components created.
 pip install 'pypaimon[lerobot]'
 ```
 
-Python 3.10–3.11 uses LeRobot 0.4.x; Python 3.12+ uses LeRobot 0.6.x.
+Python 3.10–3.11 uses LeRobot 0.4.x; Python 3.12+ uses LeRobot 0.7.x.
 
 ```python
 conn.load_from_lerobot(
@@ -504,6 +504,9 @@ episode statistics are appended to the episodes table. Image statistics use
 the encoded PNG frames and LeRobot's sampling, downsampling, CHW, and `[0,1]`
 normalization rules. Each flush aggregates the accepted episode statistics and
 replaces the Dataset row's global statistics; it does not rescan frame data.
+Resume rebuilds global statistics from stored Episode statistics and lengths,
+using the running LeRobot version's aggregation and image count rules.
+Historical Episode rows retain their original statistics.
 
 `save_episode` accepts the current episode and writes it to a long-lived Paimon
 batch writer. The default `episodes_per_commit=-1` keeps all completed episodes
@@ -523,8 +526,8 @@ The writer creates a missing table group and appends to an existing compatible
 group. Before writing, it requires the root columns, order, Arrow types,
 nullability, LeRobot feature metadata, managed options, companion schemas, and
 component counts to match. On resume, new `index` and `episode_index` values
-continue after the published metadata; task and subtask mappings and global
-statistics come from the Dataset row. The episode-local `frame_index` starts
+continue after the published metadata; task and subtask mappings come from the
+Dataset row. The episode-local `frame_index` starts
 again at zero. Snapshot properties retain only the next global frame and
 episode indices; resume does not scan frame data.
 

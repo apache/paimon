@@ -215,7 +215,7 @@ def _import_lerobot_dataset():
 
 
 def _info_dict(info):
-    # LeRobot 0.6 exposes DatasetInfo instead of a dict.
+    # LeRobot 0.7 exposes DatasetInfo; 0.4 uses a dict.
     return dict(info.to_dict() if hasattr(info, "to_dict") else info)
 
 
