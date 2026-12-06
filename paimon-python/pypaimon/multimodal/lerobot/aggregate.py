@@ -510,9 +510,6 @@ def _transform_frames(plan, batch, episode):
     for name in _CONTROLS:
         if name not in batch.column_names:
             continue
-        if name == "subtask_index" and not plan.get("subtask_index"):
-            # Keep unresolved source IDs; no vocabulary can map global statistics.
-            continue
         column = batch[name]
         if name == "index":
             offset = plan["frame_offset"]
@@ -524,8 +521,8 @@ def _transform_frames(plan, batch, episode):
             stat_column = pc.add_checked(
                 column, pa.scalar(plan["episode_offset"], type=column.type))
         else:
-            mapping = plan[name]
-            mapped = pa.array([
+            mapping = plan.get(name)
+            mapped = column if name == "subtask_index" and not mapping else pa.array([
                 None if name == "subtask_index" and value is None
                 else mapping[value]
                 for value in column.to_pylist()

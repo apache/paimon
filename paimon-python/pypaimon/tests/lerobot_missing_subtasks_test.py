@@ -16,12 +16,13 @@
 # under the License.
 
 import json
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 import pypaimon.multimodal as pm
-from pypaimon.tests.lerobot_aggregate_test import rows, source
+from pypaimon.tests.lerobot_aggregate_test import rows, source, variant_value
 from pypaimon.tests.lerobot_aggregate_test import ray_cluster  # noqa: F401
 from pypaimon.multimodal.lerobot.aggregate import _batch_stats
 
@@ -71,6 +72,52 @@ def test_missing_vocabulary_preserves_frames_and_reader(tmp_path, multiple, vide
         reader.close()
 
 
+@pytest.mark.parametrize("vocabulary", [False, True])
+@pytest.mark.parametrize("multiple", [False, True])
+@pytest.mark.parametrize("parallelism", [1, 2])
+def test_single_source_subtask_stats_without_dataset_summary(tmp_path, vocabulary, multiple, parallelism, request):
+    pytest.importorskip("torch")
+    pytest.importorskip("datasets")
+    if parallelism > 1:
+        request.getfixturevalue("ray_cluster")
+    root = tmp_path / "source"
+    uri = source(root)
+    if not vocabulary:
+        (root / "meta/subtasks.parquet").unlink()
+    indices = [0, None, 1, 0, 1]
+    path = root / "data/chunk-000/file-000.parquet"
+    data = pq.read_table(path)
+    pq.write_table(data.set_column(data.schema.get_field_index("subtask_index"),
+                                   "subtask_index", pa.array(indices, type=pa.int64())), path)
+    path = root / "meta/stats.json"
+    stats = json.loads(path.read_text())
+    del stats["subtask_index"]
+    path.write_text(json.dumps(stats))
+    path = root / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(path).to_pylist()
+    for episode in episodes:
+        values = indices[episode["dataset_from_index"]:episode["dataset_to_index"]]
+        for name, value in _batch_stats([value for value in values if value is not None]).items():
+            episode["stats/subtask_index/" + name] = value
+    pq.write_table(pa.Table.from_pylist(episodes), path)
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", [uri] if multiple else uri, batch_size=1,
+                           parallelism=parallelism)
+    assert rows(conn, "robot_frames").sort_by("index")["subtask_index"].to_pylist() == indices
+    assert "subtask_index" not in json.loads(rows(conn, "robot_datasets")["stats"][0].as_py())
+    stored = rows(conn, "robot_episodes").sort_by("episode_index")["stats"].to_pylist()
+    for original, saved in zip(episodes, stored):
+        assert variant_value(saved)["subtask_index"]["count"] == original["stats/subtask_index/count"]
+    reader = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"))
+    try:
+        expected = _batch_stats([value for value in indices if value is not None])
+        for name, value in expected.items():
+            np.testing.assert_allclose(reader.meta.stats["subtask_index"][name], value)
+    finally:
+        reader.close()
+
+
 @pytest.mark.parametrize("append", [False, True])
 @pytest.mark.parametrize("missing_first", [False, True])
 def test_partial_vocabularies_do_not_remap_unresolved_ids(tmp_path, append, missing_first):
@@ -97,7 +144,9 @@ def test_partial_vocabularies_do_not_remap_unresolved_ids(tmp_path, append, miss
         assert sum(value is None for value in datasets["subtasks"].to_pylist()) == 1
         for row in datasets.to_pylist():
             if row["subtasks"] is None:
-                assert "subtask_index" not in json.loads(row["__paimon_lerobot_read_control_stats"])
+                saved_stats = json.loads(row["__paimon_lerobot_read_control_stats"])["subtask_index"]
+                for name, value in _batch_stats([17, 42, 17, 42]).items():
+                    np.testing.assert_allclose(saved_stats[name], value)
         assert "subtask_index" not in reader.meta.stats
     finally:
         reader.close()

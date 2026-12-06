@@ -1260,8 +1260,11 @@ def _merged_source_stats(sources, episodes_table):
         name: (decoded[0][name] if len(decoded) == 1 else
                _merge_stats([value[name] for value in decoded if name in value]))
         for name in names if name not in _CONTROLS}
-    if len(sources) == 1 and "subtask_index" not in controls and "subtask_index" in decoded[0]:
-        merged["subtask_index"] = decoded[0]["subtask_index"]
+    if len(sources) == 1 and "subtask_index" not in controls:
+        if "subtask_index" in decoded[0]:
+            merged["subtask_index"] = decoded[0]["subtask_index"]
+        else:
+            controls = _CONTROLS
     columns = _target_schema(episodes_table).names
     if "stats" in columns:
         decoded_rows = []
