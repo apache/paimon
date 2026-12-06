@@ -115,6 +115,11 @@ public class LeafPredicate implements Predicate {
             }
         } else {
             convertedLiterals = deserializeLiterals(literalType, literals);
+            if (transform instanceof ArrayFieldTransform && convertedLiterals != null) {
+                convertedLiterals.replaceAll(
+                        literal ->
+                                PredicateBuilder.normalizeArrayFieldLiteral(literalType, literal));
+            }
         }
         return new LeafPredicate(transform, function, convertedLiterals);
     }

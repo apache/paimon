@@ -31,6 +31,7 @@ import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexTestUtils;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataIncrement;
+import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.NullTransform;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
@@ -418,13 +419,19 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
                 }) {
             String json = JsonSerdeUtil.toJson(predicate);
             if (replacement != null) {
-                json = json.replace("\"1.00\"", "\"" + replacement + "\"");
+                json =
+                        json.replace(
+                                JsonSerdeUtil.toJson(
+                                        ((LeafPredicate) predicate).literalsForJson().get(0)),
+                                JsonSerdeUtil.toJson(replacement));
             }
             predicates.add(JsonSerdeUtil.fromJson(json, Predicate.class));
         }
         List<Integer> expected = matches ? Collections.singletonList(1) : Collections.emptyList();
         for (Predicate predicate : predicates) {
             assertThat(readIdsWithFallback(table, predicate)).isEqualTo(expected);
+            assertThat(readIdsWithFallback(table, InstantiationUtil.clone(predicate)))
+                    .isEqualTo(expected);
         }
         buildIndex(table);
         for (boolean deferred : new boolean[] {false, true}) {
@@ -450,6 +457,36 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
         return Stream.of(
                 Arguments.of(DataTypes.DECIMAL(8, 2), decimal("1.00", 8, 2), "1.001", false),
                 Arguments.of(DataTypes.DECIMAL(8, 2), decimal("1.00", 8, 2), "1.0", true),
+                Arguments.of(
+                        DataTypes.TIMESTAMP(3),
+                        Timestamp.fromEpochMillis(10),
+                        "1970-01-01T00:00:00.010000001",
+                        false),
+                Arguments.of(
+                        DataTypes.TIMESTAMP(3),
+                        Timestamp.fromEpochMillis(10),
+                        "1970-01-01T00:00:00.010",
+                        true),
+                Arguments.of(
+                        DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3),
+                        Timestamp.fromEpochMillis(10),
+                        "1970-01-01T00:00:00.010000001Z",
+                        false),
+                Arguments.of(
+                        DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3),
+                        Timestamp.fromEpochMillis(10),
+                        "1970-01-01T00:00:00.010Z",
+                        true),
+                Arguments.of(
+                        DataTypes.TIMESTAMP(9),
+                        Timestamp.fromEpochMillis(10, 1),
+                        "1970-01-01T00:00:00.010000001",
+                        true),
+                Arguments.of(
+                        DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(9),
+                        Timestamp.fromEpochMillis(10, 1),
+                        "1970-01-01T00:00:00.010000001Z",
+                        true),
                 Arguments.of(DataTypes.BYTES(), new byte[] {0, (byte) 255, 127}, null, true),
                 Arguments.of(DataTypes.BINARY(3), new byte[] {0, (byte) 255, 127}, null, true));
     }

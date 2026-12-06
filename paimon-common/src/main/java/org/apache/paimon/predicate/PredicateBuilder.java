@@ -216,18 +216,7 @@ public class PredicateBuilder {
         DataType childType = element.getField(fieldName).type();
         List<Object> normalized = new ArrayList<>(literals.size());
         for (Object literal : literals) {
-            if (literal != null && childType instanceof DecimalType) {
-                literal =
-                        normalizeArrayFieldDecimal(
-                                (DecimalType) childType, ((Decimal) literal).toBigDecimal());
-            } else if (literal != null
-                    && (childType instanceof TimestampType
-                            || childType instanceof LocalZonedTimestampType)
-                    && Timestamp.isCompact(DataTypeChecks.getPrecision(childType))
-                    && ((Timestamp) literal).getNanoOfMillisecond() != 0) {
-                literal = null;
-            }
-            normalized.add(literal);
+            normalized.add(normalizeArrayFieldLiteral(childType, literal));
         }
         return new LeafPredicate(
                 new ArrayFieldTransform(
@@ -235,6 +224,20 @@ public class PredicateBuilder {
                         element.getField(fieldName).id()),
                 function,
                 normalized);
+    }
+
+    static Object normalizeArrayFieldLiteral(DataType type, Object literal) {
+        if (literal != null && type instanceof DecimalType) {
+            return normalizeArrayFieldDecimal(
+                    (DecimalType) type, ((Decimal) literal).toBigDecimal());
+        }
+        if (literal != null
+                && (type instanceof TimestampType || type instanceof LocalZonedTimestampType)
+                && Timestamp.isCompact(DataTypeChecks.getPrecision(type))
+                && ((Timestamp) literal).getNanoOfMillisecond() != 0) {
+            return null;
+        }
+        return literal;
     }
 
     static Decimal normalizeArrayFieldDecimal(DecimalType type, BigDecimal original) {
