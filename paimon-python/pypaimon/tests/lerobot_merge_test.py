@@ -19,7 +19,7 @@ import json
 import shutil
 import sys
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -119,6 +119,105 @@ def test_merge_subset_and_tag_isolation(tmp_path):
     assert actual["index"].to_pylist() == list(range(5))
     assert actual["observation.state"][0].as_py()[0] == 100
     assert len(rows(conn, "stored_datasets")) == 3
+
+
+def test_merge_tag_after_snapshot_files_expire(tmp_path):
+    conn, _, _ = stored(tmp_path)
+    conn.append_to_lerobot("stored", source(tmp_path / "later", value=200))
+    for component, count in (("frames", 10), ("episodes", 4), ("datasets", 2)):
+        table = conn.get_table("stored_" + component)
+        snapshot = table.raw_table.tag_manager().get("original")
+        path = table.raw_table.snapshot_manager().get_snapshot_path(snapshot.id)
+        table.raw_table.file_io.delete(path)
+        assert not table.raw_table.file_io.exists(path)
+        assert table.scan(tag_name="original").to_arrow().num_rows == count
+    conn.merge_lerobot_datasets("merged", "stored", source_tag="original", batch_size=1)
+    assert rows(conn, "stored_frames").num_rows == 15
+    assert rows(conn, "merged_frames").sort_by("index")["index"].to_pylist() == list(range(10))
+    assert rows(conn, "merged_episodes").num_rows == 4
+
+
+def replace_stored_subtasks(conn, identifiers, vocabulary, indices):
+    from pypaimon.multimodal.lerobot.aggregate import _batch_stats, _variant_value
+    from pypaimon.multimodal.lerobot.metadata import _overwrite_arrow
+
+    for component in ("frames", "episodes", "datasets"):
+        table = conn.get_table("stored_" + component)
+        data = table.scan().with_row_id().to_arrow()
+        records = data.to_pylist()
+        for row in records:
+            if row["id" if component == "datasets" else "dataset_id"] not in identifiers:
+                continue
+            if component == "frames":
+                row["subtask_index"] = indices[row["index"]]
+                continue
+            values = indices if component == "datasets" else indices[
+                row["dataset_from_index"]:row["dataset_to_index"]]
+            summary = _batch_stats([value for value in values if value is not None]) \
+                if any(value is not None for value in values) else None
+            for field in (("stats", "__paimon_lerobot_read_control_stats")
+                          if component == "datasets" else ("stats",)):
+                stats = json.loads(row[field]) if component == "datasets" else variant_value(row[field])
+                if summary is None:
+                    stats.pop("subtask_index", None)
+                else:
+                    stats["subtask_index"] = summary
+                row[field] = json.dumps(stats) if component == "datasets" else _variant_value(stats)
+            if component == "datasets":
+                row["subtasks"] = vocabulary
+                info = json.loads(row["info"])
+                info["total_subtasks"] = 2 if vocabulary is None else len(vocabulary)
+                row["info"] = json.dumps(info)
+        updated = pa.Table.from_pylist(records, schema=data.schema)
+        if component == "frames":
+            table.update_columns_by_row_id(updated, columns=["subtask_index"])
+        else:
+            _overwrite_arrow(table.raw_table, pa.Table.from_pylist(records, schema=_target_schema(table.raw_table)))
+
+
+@pytest.mark.parametrize("selection", ["single", "mixed", "all_missing"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_merge_missing_subtask_vocabulary(tmp_path, selection, reverse):
+    from pypaimon.multimodal.lerobot.aggregate import _batch_stats
+
+    conn, ids, _ = stored(tmp_path)
+    missing = ids if selection == "all_missing" else [ids[int(reverse)]]
+    replace_stored_subtasks(conn, missing, None, [17, None, 42, 17, 42])
+    selected = missing if selection == "single" else ids[::-1] if reverse else ids
+    before = {component: rows(conn, "stored_" + component)
+              for component in ("frames", "episodes", "datasets")}
+    expected = [value for identifier in selected for value in before["frames"].filter(
+        pa.compute.equal(before["frames"]["dataset_id"], identifier)).sort_by("index")
+        ["subtask_index"].to_pylist()]
+    conn.merge_lerobot_datasets("merged", "stored", dataset_ids=selected, batch_size=1)
+    actual = rows(conn, "merged_frames").sort_by("index")
+    assert actual["subtask_index"].to_pylist() == expected
+    assert actual["index"].to_pylist() == list(range(len(expected)))
+    dataset = rows(conn, "merged_datasets").to_pylist()[0]
+    assert dataset["subtasks"] is None
+    assert "total_subtasks" not in json.loads(dataset["info"])
+    for name, value in _batch_stats([value for value in expected if value is not None]).items():
+        np.testing.assert_allclose(json.loads(dataset["stats"])["subtask_index"][name], value)
+    with closing(_PaimonTableFrameReader(conn.get_table("merged_frames").raw_table,
+                                         columns=["dataset_id", "index", "subtask_index"])) as reader:
+        decoded = reader.read_keys([(dataset["id"], index) for index in range(len(expected))],
+                                   ["dataset_id", "index", "subtask_index"]).sort_by("index")
+        assert decoded["subtask_index"].to_pylist() == expected
+    for component, original in before.items():
+        assert rows(conn, "stored_" + component).equals(original)
+
+
+@pytest.mark.parametrize("all_null", [False, True])
+def test_merge_empty_subtask_vocabulary(tmp_path, all_null):
+    conn, ids, _ = stored(tmp_path)
+    replace_stored_subtasks(conn, ids[:1], [], [None] * 5 if all_null else [17] * 5)
+    if not all_null:
+        with pytest.raises(ValueError, match="subtask_index 17 outside"):
+            conn.merge_lerobot_datasets("merged", "stored", dataset_ids=ids[:1])
+        return
+    conn.merge_lerobot_datasets("merged", "stored", dataset_ids=ids[:1])
+    assert rows(conn, "merged_datasets")["subtasks"].to_pylist() == [[]]
+    assert rows(conn, "merged_frames")["subtask_index"].null_count == 5
 
 
 def test_merge_subset_filters_and_batches_episode_metadata(tmp_path):
@@ -278,6 +377,76 @@ def test_merge_training_samples_match_source(tmp_path):
     finally:
         source_reader.close()
         result.close()
+
+
+@pytest.fixture
+def merged_quantiles(tmp_path):
+    uris = [source(tmp_path / "a", frames=5), source(tmp_path / "b", frames=7, value=100)]
+    summaries = {}
+    for uri in uris:
+        root = Path(uri[7:])
+        path = root / "meta/stats.json"
+        stats = json.loads(path.read_text())
+        data = pq.read_table(root / "data/chunk-000/file-000.parquet")
+        for name in ("action", "observation.state"):
+            values = np.asarray(data[name].to_pylist())
+            for key, quantile in (("q01", .01), ("q10", .1), ("q50", .5), ("q90", .9), ("q99", .99)):
+                stats[name][key] = np.quantile(values, quantile, axis=0).tolist()
+            summaries.setdefault(name, []).append(stats[name])
+        path.write_text(json.dumps(stats))
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("stored", uris)
+    conn.merge_lerobot_datasets("merged", "stored", batch_size=2)
+    return conn, summaries
+
+
+def test_merge_preserves_weighted_quantiles(merged_quantiles):
+    conn, summaries = merged_quantiles
+    stats = json.loads(rows(conn, "merged_datasets")["stats"][0].as_py())
+    for name, parts in summaries.items():
+        for key in ("q01", "q10", "q50", "q90", "q99"):
+            expected = (np.asarray(parts[0][key]) * 5 + np.asarray(parts[1][key]) * 7) / 12
+            np.testing.assert_allclose(stats[name][key], expected)
+
+
+def test_merged_quantile_normalization(merged_quantiles):
+    processor = pytest.importorskip("lerobot.processor.normalize_processor")
+    from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature
+    from lerobot.datasets.compute_stats import aggregate_feature_stats
+
+    conn, summaries = merged_quantiles
+    TransitionKey = processor.TransitionKey
+    reader = pm.PaimonLeRobotDataset(conn.get_table("merged_frames"))
+    try:
+        for name, parts in summaries.items():
+            reference = aggregate_feature_stats([{key: np.asarray(value) for key, value in part.items()}
+                                                 for part in parts])
+            for key in ("q01", "q10", "q50", "q90", "q99"):
+                np.testing.assert_allclose(reader.meta.stats[name][key], reference[key])
+        types = {"action": FeatureType.ACTION, "observation.state": FeatureType.STATE}
+        normalizer = processor.NormalizerProcessorStep(
+            features={name: PolicyFeature(type=kind, shape=(2,)) for name, kind in types.items()},
+            norm_map={kind: NormalizationMode.QUANTILES for kind in types.values()},
+            stats=reader.meta.stats)
+        sample = reader[0]
+        output = normalizer({TransitionKey.ACTION: sample["action"],
+                             TransitionKey.OBSERVATION: {"observation.state": sample["observation.state"]}})
+        for name in summaries:
+            q01, q99 = (reader.meta.stats[name][key] for key in ("q01", "q99"))
+            expected = 2 * (sample[name].numpy() - q01) / (q99 - q01) - 1
+            actual = output[TransitionKey.ACTION] if name == "action" else output[TransitionKey.OBSERVATION][name]
+            np.testing.assert_allclose(actual.numpy(), expected, rtol=1e-5)
+    finally:
+        reader.close()
+
+
+def test_merge_integer_quantiles_do_not_overflow():
+    from pypaimon.multimodal.lerobot.aggregate import _batch_stats
+
+    parts = [dict(_batch_stats([2 ** 62] * count), q01=[2 ** 62], q99=[2 ** 62]) for count in (5, 7)]
+    sources = [{"stats": json.dumps({"action": part})} for part in parts]
+    actual = merge_module._source_stats(sources)["action"]
+    assert actual["q01"] == actual["q99"] == [2 ** 62]
 
 
 def test_merge_retains_episode_extensions_and_annotations(tmp_path):

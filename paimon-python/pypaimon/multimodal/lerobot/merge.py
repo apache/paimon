@@ -24,6 +24,7 @@ import pickle
 import sys
 from contextlib import ExitStack, closing
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -103,7 +104,9 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
                 raise ValueError("Merged Datasets must have the same %s." % key)
         if _feature_contract(info["features"]) != _feature_contract(first["features"]):
             raise ValueError("Merged Datasets must have the same feature contracts.")
-    info = _merged_source_info(selected, tasks, subtasks or None)
+    info = _merged_source_info(selected, tasks, subtasks)
+    if subtasks is None:
+        info.pop("total_subtasks", None)
     if len(selected) == 1:
         info["features"] = copy.deepcopy(first["features"])
     # Remap file coordinates for subsequent LeRobot exports.
@@ -112,7 +115,7 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
             info[key] = first[key]
     merged_id = _next_dataset_uuid(sources[-1]["id"])
     dataset = dict(selected[0], id=merged_id, name=dataset_name or str(table_name),
-                   tasks=tasks, subtasks=subtasks or None)
+                   tasks=tasks, subtasks=subtasks)
     for field in sources_table.schema.names:
         if field not in ("id", "name", "info", "tasks", "subtasks", "stats", _READ_CONTROL_STATS_COLUMN) \
                 and any(row[field] != dataset[field] for row in selected):
@@ -199,6 +202,10 @@ def _source_tables(connection, name, tag):
 
 
 def _vocabulary(sources, singular):
+    if singular == "subtask" and any(source.get("subtasks") is None for source in sources):
+        return None, [None if source.get("subtasks") is None else {
+            entry["subtask_index"]: entry["subtask_index"] for entry in source["subtasks"]
+        } for source in sources]
     rows, by_text, mappings = [], {}, []
     for source in sources:
         mapping = {}
@@ -220,8 +227,17 @@ def _source_stats(sources):
         for name, stats in json.loads(source["stats"] or "{}").items():
             if name not in _CONTROLS:
                 parts.setdefault(name, []).append(stats)
-    return {name: values[0] if len(values) == 1 else _merge_stats(values)
-            for name, values in parts.items()}
+    result = {}
+    for name, values in parts.items():
+        result[name] = values[0] if len(values) == 1 else _merge_stats(values)
+        if len(values) > 1:
+            # Match LeRobot's count-weighted quantile summaries.
+            for key in ("q01", "q10", "q50", "q90", "q99"):
+                if all(value.get(key) is not None for value in values):
+                    result[name][key] = np.average(
+                        np.asarray([value[key] for value in values], dtype=np.float64),
+                        axis=0, weights=[value["count"][0] for value in values]).tolist()
+    return result
 
 
 def _decode_variant(value):
@@ -334,8 +350,9 @@ def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schem
                         values = pc.add_checked(values, frame_offset if name == "index" else episode_offset)
                     else:
                         mapping = tasks if name == "task_index" else subtasks
-                        values = pa.array([None if value is None else mapping[value]
-                                           for value in values.to_pylist()], type=values.type)
+                        if mapping is not None:
+                            values = pa.array([None if value is None else mapping[value]
+                                               for value in values.to_pylist()], type=values.type)
                     batch = batch.set_column(batch.schema.get_field_index(name), batch.schema.field(name), values)
                     nonnull = pc.drop_null(values)
                     if len(nonnull):
@@ -379,7 +396,7 @@ def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schem
         original_stats = json.loads(sources[0]["stats"] or "{}")
         mappings = {"task_index": task_maps[0], "subtask_index": subtask_maps[0]}
         for name in _CONTROLS:
-            if name not in global_stats or any(local != merged for local, merged in mappings.get(name, {}).items()):
+            if name not in global_stats or any(local != merged for local, merged in (mappings.get(name) or {}).items()):
                 continue
             summary = original_stats.get(name) or {}
             global_stats[name].update({key: summary[key] for key in ("q01", "q10", "q50", "q90", "q99")
