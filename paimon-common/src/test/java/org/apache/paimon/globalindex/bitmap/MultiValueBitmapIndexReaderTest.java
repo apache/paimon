@@ -24,6 +24,7 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.ConstantGlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -93,6 +94,34 @@ class MultiValueBitmapIndexReaderTest {
                 };
         fileReader = meta -> fileIO.newInputStream(meta.filePath());
         globalIndexer = new MultiValueGlobalIndexer(dataField, new Options());
+    }
+
+    @Test
+    void testArrayFieldFallbackAndConstantCoverage() throws Exception {
+        GlobalIndexReader unsupported =
+                org.mockito.Mockito.mock(
+                        GlobalIndexReader.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+        FieldRef field = new FieldRef(0, "tags", arrayType);
+        assertThat(unsupported.visitArrayFieldContains(field, 10, 1).get()).isEmpty();
+        GlobalIndexResult result = GlobalIndexResult.createEmpty();
+        assertThat(
+                        new ConstantGlobalIndexReader(result)
+                                .visitArrayFieldContains(field, 10, 1)
+                                .get())
+                .containsSame(result);
+        MultiValueGlobalIndexer indexer =
+                new MultiValueGlobalIndexer(
+                        new DataField(
+                                1,
+                                "tags",
+                                DataTypes.ARRAY(
+                                        RowType.of(new DataField(10, "value", DataTypes.INT())))),
+                        new Options());
+        try (GlobalIndexReader reader =
+                indexer.createReader(
+                        fileReader, Collections.emptyList(), 0, null, newDirectExecutorService())) {
+            assertThat(reader.visitArrayFieldContains(field, 99, 1).get()).isEmpty();
+        }
     }
 
     @Test

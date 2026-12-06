@@ -23,6 +23,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
+import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexPathFactory;
@@ -481,6 +482,22 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             rows.addRange(range);
         }
         return GlobalIndexResult.create(rows);
+    }
+
+    /** Old or missing source metadata cannot prove an exact match on current column files. */
+    long earliestIndexSnapshot() {
+        long earliest = Long.MAX_VALUE;
+        for (IndexFileMeta file : indexFiles) {
+            byte[] source = file.globalIndexMeta().sourceMeta();
+            if (!DataEvolutionIndexSourceMeta.isDataEvolutionMeta(source)) {
+                return Long.MIN_VALUE;
+            }
+            earliest =
+                    Math.min(
+                            earliest,
+                            DataEvolutionIndexSourceMeta.deserialize(source).scanSnapshotId());
+        }
+        return indexFiles.isEmpty() ? Long.MIN_VALUE : earliest;
     }
 
     public GlobalIndexResult unindexedRowsForEvaluation(

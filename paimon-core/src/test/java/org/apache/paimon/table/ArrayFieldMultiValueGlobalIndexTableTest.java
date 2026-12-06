@@ -35,7 +35,10 @@ import org.apache.paimon.predicate.NullTransform;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.DataSplit;
@@ -66,7 +69,7 @@ import java.util.stream.Stream;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Tests the multivalue global index on Data Evolution tables. */
-public class ArrayFieldMultiValueGlobalIndexTableTest extends TableTestBase {
+public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestBase {
 
     @Override
     protected Schema schemaDefault() {
@@ -84,6 +87,46 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends TableTestBase {
                 .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
                 .option(CoreOptions.GLOBAL_INDEX_ENABLED.key(), "true")
                 .build();
+    }
+
+    @Test
+    void staleIndexMustRecheckUpdatedTags() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        write(table, GenericRow.of(1, array(GenericRow.of(1, 10))));
+        buildIndex(table);
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.setOption("global-index.column-update-action", "IGNORE"),
+                false);
+        table = getTableDefault();
+        BatchWriteBuilder writes = table.newBatchWriteBuilder();
+        try (BatchTableWrite writer =
+                        writes.newWrite()
+                                .withWriteType(
+                                        table.rowType()
+                                                .project(Collections.singletonList("tags")));
+                BatchTableCommit commit = writes.newCommit()) {
+            writer.write(GenericRow.of(array(GenericRow.of(2, 20))));
+            List<CommitMessage> messages = writer.prepareCommit();
+            setFirstRowId(messages, 0);
+            commit.commit(messages);
+        }
+        table = getTableDefault();
+        Predicate oldValue = new PredicateBuilder(table.rowType()).arrayFieldContains(1, "key", 1);
+        ReadBuilder read = table.newReadBuilder().withFilter(oldValue);
+        assertEvaluated(read.newScan().plan(), oldValue, false);
+        assertThat(readIds(table, oldValue)).isEmpty();
+        ReadBuilder projected =
+                table.newReadBuilder().withFilter(oldValue).withProjection(new int[] {0});
+        assertEvaluated(projected.newScan().plan(), oldValue, false);
+        assertThat(projectedIds(projected, projected.newScan().plan())).isEmpty();
+        buildIndex(table);
+        table = getTableDefault();
+        Predicate newValue = new PredicateBuilder(table.rowType()).arrayFieldContains(1, "key", 2);
+        assertThat(readIds(table, newValue)).containsExactly(1);
+        assertEvaluated(
+                table.newReadBuilder().withFilter(newValue).newScan().plan(), newValue, true);
     }
 
     @Test

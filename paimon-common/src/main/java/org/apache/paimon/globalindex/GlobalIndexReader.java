@@ -78,6 +78,12 @@ public interface GlobalIndexReader
     }
 
     @Override
+    default CompletableFuture<Optional<GlobalIndexResult>> visitArrayFieldContains(
+            FieldRef fieldRef, int fieldId, Object literal) {
+        return CompletableFuture.completedFuture(Optional.empty());
+    }
+
+    @Override
     default CompletableFuture<Optional<GlobalIndexResult>> visitArraysOverlap(
             FieldRef fieldRef, List<Object> literals) {
         return CompletableFuture.completedFuture(Optional.empty());

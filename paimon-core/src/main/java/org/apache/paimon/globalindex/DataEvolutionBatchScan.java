@@ -89,6 +89,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
 
     private Predicate filter;
     private Predicate evaluatedPredicate;
+    private long evaluatedSnapshot = Long.MIN_VALUE;
     private TopN topN;
     private Long pushDownLimit;
     // set when part of the filter reaches the reader only, so limit/TopN must not prune ahead of it
@@ -321,6 +322,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
 
     private Plan planEager() {
         evaluatedPredicate = null;
+        evaluatedSnapshot = Long.MIN_VALUE;
         RowRangeIndex rowRangeIndex = this.pushedRowRangeIndex;
         ScoreGetter scoreGetter = null;
         boolean globalIndexTopNCandidatesFound = false;
@@ -377,7 +379,8 @@ public class DataEvolutionBatchScan implements DataTableScan {
         }
 
         List<Split> splits = batchScan.withRowRangeIndex(rowRangeIndex).plan().splits();
-        return wrapToIndexSplits(splits, rowRangeIndex, scoreGetter, evaluatedPredicate);
+        return wrapToIndexSplits(
+                splits, rowRangeIndex, scoreGetter, evaluatedPredicate, evaluatedSnapshot);
     }
 
     private Plan planWithFileGroupPruning(
@@ -680,6 +683,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
                         && filter.equals(globalIndexFilter)
                         && unindexed.results().isEmpty()) {
                     evaluatedPredicate = filter;
+                    evaluatedSnapshot = scanner.earliestIndexSnapshot();
                 }
                 long coverageDuration = System.nanoTime() - coverageStart;
                 long totalDuration = System.nanoTime() - totalStart;
@@ -769,19 +773,25 @@ public class DataEvolutionBatchScan implements DataTableScan {
 
     public static Plan wrapToIndexSplits(
             List<Split> splits, RowRangeIndex rowRangeIndex, ScoreGetter scoreGetter) {
-        return wrapToIndexSplits(splits, rowRangeIndex, scoreGetter, null);
+        return wrapToIndexSplits(splits, rowRangeIndex, scoreGetter, null, Long.MIN_VALUE);
     }
 
     private static Plan wrapToIndexSplits(
             List<Split> splits,
             RowRangeIndex rowRangeIndex,
             ScoreGetter scoreGetter,
-            Predicate evaluatedPredicate) {
+            Predicate evaluatedPredicate,
+            long evaluatedSnapshot) {
         List<Split> indexedSplits = new ArrayList<>();
         Function<Split, List<Split>> process =
                 split ->
                         Collections.singletonList(
-                                wrap(split, rowRangeIndex, scoreGetter, evaluatedPredicate));
+                                wrap(
+                                        split,
+                                        rowRangeIndex,
+                                        scoreGetter,
+                                        evaluatedPredicate,
+                                        evaluatedSnapshot));
         randomlyExecuteSequentialReturn(process, splits, null).forEachRemaining(indexedSplits::add);
         return () -> indexedSplits;
     }
@@ -790,11 +800,12 @@ public class DataEvolutionBatchScan implements DataTableScan {
             Split split,
             final RowRangeIndex rowRangeIndex,
             ScoreGetter scoreGetter,
-            Predicate evaluatedPredicate) {
+            Predicate evaluatedPredicate,
+            long evaluatedSnapshot) {
         if (split instanceof QueryAuthSplit) {
             QueryAuthSplit authSplit = (QueryAuthSplit) split;
             return new QueryAuthSplit(
-                    wrap(authSplit.split(), rowRangeIndex, scoreGetter, null),
+                    wrap(authSplit.split(), rowRangeIndex, scoreGetter, null, Long.MIN_VALUE),
                     authSplit.authResult());
         }
         if (split instanceof IndexedSplit) {
@@ -833,6 +844,12 @@ public class DataEvolutionBatchScan implements DataTableScan {
             }
         }
 
+        // A newer column file may have changed the indexed value without changing row IDs.
+        // Conservatively recheck even when the newer file updates an unrelated column.
+        if (dataSplit.dataFiles().stream()
+                .anyMatch(file -> file.maxSequenceNumber() > evaluatedSnapshot)) {
+            evaluatedPredicate = null;
+        }
         return new IndexedSplit(dataSplit, expected, scores, evaluatedPredicate);
     }
 }

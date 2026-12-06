@@ -66,7 +66,7 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitArrayFieldContains(
             FieldRef fieldRef, int fieldId, Object literal) {
-        if (!(elementType instanceof RowType)) {
+        if (!(elementType instanceof RowType) || !((RowType) elementType).containsField(fieldId)) {
             return unsupported();
         }
         DataField child = ((RowType) elementType).getField(fieldId);

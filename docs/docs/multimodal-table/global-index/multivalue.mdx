@@ -98,7 +98,8 @@ connector translation is separate from the Core index implementation.
 
 ## Fields of Array Elements
 
-For `ARRAY<ROW<...>>`, build on the array column to index all direct scalar fields.
+For `ARRAY<ROW<...>>`, use Flink to build on the array column and index all direct scalar fields.
+Spark currently supports building scalar-array indexes only.
 Nested arrays, maps, and rows are not supported.
 
 ```java

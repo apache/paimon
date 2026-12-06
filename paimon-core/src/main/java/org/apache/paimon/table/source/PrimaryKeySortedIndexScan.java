@@ -463,6 +463,14 @@ public final class PrimaryKeySortedIndexScan {
         }
 
         @Override
+        public CompletableFuture<Optional<GlobalIndexResult>> visitArrayFieldContains(
+                FieldRef fieldRef, int fieldId, Object literal) {
+            return query(
+                    QueryKey.of(QueryOperation.ARRAY_FIELD_CONTAINS, fieldRef, fieldId, literal),
+                    () -> reader().visitArrayFieldContains(fieldRef, fieldId, literal));
+        }
+
+        @Override
         public CompletableFuture<Optional<GlobalIndexResult>> visitArraysOverlap(
                 FieldRef fieldRef, List<Object> literals) {
             return query(
@@ -660,6 +668,7 @@ public final class PrimaryKeySortedIndexScan {
         ENDS_WITH,
         CONTAINS,
         ARRAY_CONTAINS,
+        ARRAY_FIELD_CONTAINS,
         ARRAYS_OVERLAP,
         ARRAY_CONTAINS_ALL,
         LIKE,
@@ -760,6 +769,12 @@ public final class PrimaryKeySortedIndexScan {
         public CompletableFuture<Optional<GlobalIndexResult>> visitArrayContains(
                 FieldRef fieldRef, Object literal) {
             return localize(wrapped.visitArrayContains(fieldRef, literal));
+        }
+
+        @Override
+        public CompletableFuture<Optional<GlobalIndexResult>> visitArrayFieldContains(
+                FieldRef fieldRef, int fieldId, Object literal) {
+            return localize(wrapped.visitArrayFieldContains(fieldRef, fieldId, literal));
         }
 
         @Override
