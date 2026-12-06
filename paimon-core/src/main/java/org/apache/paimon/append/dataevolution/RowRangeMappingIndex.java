@@ -162,6 +162,22 @@ final class RowRangeMappingIndex {
         return Optional.empty();
     }
 
+    List<Range> mappedRanges(Range range) {
+        List<Range> result = new ArrayList<>();
+        for (int i = lowerBound(oldEnds, range.from);
+                i < oldStarts.length && oldStarts[i] <= range.to;
+                i++) {
+            long newStart = Math.addExact(newStarts[i], newStartOffset);
+            long from = Math.max(oldStarts[i], range.from);
+            long to = Math.min(oldEnds[i], range.to);
+            result.add(
+                    new Range(
+                            Math.addExact(newStart, Math.subtractExact(from, oldStarts[i])),
+                            Math.addExact(newStart, Math.subtractExact(to, oldStarts[i]))));
+        }
+        return result;
+    }
+
     boolean overlaps(Range oldRange) {
         checkArgument(oldRange != null, "Old row range cannot be null.");
         checkArgument(oldRange.from <= oldRange.to, "Invalid old row range %s.", oldRange);

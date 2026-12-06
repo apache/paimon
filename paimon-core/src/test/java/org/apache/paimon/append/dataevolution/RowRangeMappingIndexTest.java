@@ -86,6 +86,9 @@ public class RowRangeMappingIndexTest {
         RowRangeMappingIndex absolute = relative.shiftNewStarts(100L);
         assertThat(absolute.map(new Range(10, 14))).hasValue(new Range(100, 104));
         assertThat(absolute.map(new Range(20, 24))).hasValue(new Range(105, 109));
+        assertThat(absolute.mappedRanges(new Range(12, 22)))
+                .containsExactly(new Range(102, 104), new Range(105, 107));
+        assertThat(absolute.mappedRanges(new Range(15, 19))).isEmpty();
     }
 
     @Test
