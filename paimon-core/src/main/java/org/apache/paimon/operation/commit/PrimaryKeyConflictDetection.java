@@ -23,7 +23,6 @@ import org.apache.paimon.Snapshot.CommitKind;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.index.IndexFileHandler;
-import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.SimpleFileEntry;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.types.RowType;
@@ -88,7 +87,7 @@ public class PrimaryKeyConflictDetection extends ConflictDetection {
             Snapshot latestSnapshot,
             List<SimpleFileEntry> baseEntries,
             List<SimpleFileEntry> deltaEntries,
-            List<IndexManifestEntry> deltaIndexEntries,
+            CommitChanges changes,
             Collection<SimpleFileEntry> mergedEntries,
             @Nullable RowIdConflictChecker rowIdConflictChecker,
             CommitKind commitKind,

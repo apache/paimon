@@ -39,13 +39,23 @@ def check_centroid_deletes(survivors, deletes):
     deleted_groups = {_group_key(entry) for entry in deletes}
     deleted_groups.discard(None)
     if deleted_groups:
+        removed_routers = {_group_key(entry)[:-1] for entry in deletes
+                           if entry.index_file.global_index_meta is not None
+                           and entry.index_file.global_index_meta.is_centroid_router()}
         for entry in survivors:
-            if entry.kind == 0 and _group_key(entry) in deleted_groups:
+            key = _group_key(entry)
+            if entry.kind != 0 or key is None:
+                continue
+            if key in deleted_groups:
                 raise RuntimeError("Cannot partially delete centroid generation for '%s'"
                                    % entry.index_file.file_name)
+            offset = entry.index_file.global_index_meta.centroid_row_id_offset()
+            if offset and key[:-2] + (key[-2] - offset,) in removed_routers:
+                raise RuntimeError("Cannot remove centroid routing model while appended batches remain.")
 
 
 def centroid_routers(entries):
+    """Python builders submit complete generations. Shared-router batches can already be retained."""
     groups = defaultdict(list)
     for entry in entries:
         if entry.kind == 0:

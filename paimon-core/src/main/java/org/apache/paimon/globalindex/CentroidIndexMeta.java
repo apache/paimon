@@ -22,14 +22,24 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexPathFactory;
+import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.utils.Range;
 
 import javax.annotation.Nullable;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
+import static org.apache.paimon.utils.Preconditions.checkState;
 
 /** Core-owned indexMeta envelope. Ordinary index files keep their original opaque metadata. */
 public final class CentroidIndexMeta {
@@ -60,6 +70,37 @@ public final class CentroidIndexMeta {
 
     public static boolean isRoutingModel(@Nullable byte[] meta) {
         return isWrapped(meta) && role(meta) == ROUTER;
+    }
+
+    public static boolean isShard(@Nullable byte[] meta) {
+        return isWrapped(meta) && role(meta) == SHARD;
+    }
+
+    /** Shards store a 0- or 4-byte native payload, optionally followed by an 8-byte offset. */
+    public static long rowIdOffset(@Nullable byte[] meta) {
+        if (!isShard(meta)) {
+            return 0;
+        }
+        int size = meta.length - HEADER_SIZE;
+        checkArgument(
+                size == 0 || size == 4 || size == 8 || size == 12,
+                "Invalid centroid shard payload length.");
+        long offset =
+                size < Long.BYTES ? 0 : ByteBuffer.wrap(meta).getLong(meta.length - Long.BYTES);
+        checkArgument(offset >= 0, "Row ID offset must be nonnegative.");
+        return offset;
+    }
+
+    /** Updates an appended shard's offset after its batch and router ranges are reassigned. */
+    public static byte[] rebaseShard(byte[] descriptor, long newOffset) {
+        long oldOffset = rowIdOffset(descriptor);
+        checkArgument(oldOffset > 0 && newOffset > 0, "Expected an appended centroid shard.");
+        if (oldOffset == newOffset) {
+            return descriptor;
+        }
+        byte[] result = descriptor.clone();
+        ByteBuffer.wrap(result).putLong(result.length - Long.BYTES, newOffset);
+        return result;
     }
 
     /** Whether the router covers a range with no non-null vectors. */
@@ -106,6 +147,23 @@ public final class CentroidIndexMeta {
     }
 
     public static ResultEntry shard(ResultEntry file, int centroid) {
+        return shard(file, centroid, 0);
+    }
+
+    public static ResultEntry shard(ResultEntry file, int centroid, long rowIdOffset) {
+        checkArgument(rowIdOffset >= 0, "Row ID offset must be nonnegative.");
+        byte[] payload = file.meta();
+        int size = payload == null ? 0 : payload.length;
+        checkArgument(size == 0 || size == Integer.BYTES, "Invalid centroid shard payload length.");
+        if (rowIdOffset != 0) {
+            ByteBuffer out = ByteBuffer.allocate(size + Long.BYTES);
+            if (payload != null) {
+                out.put(payload);
+            }
+            file =
+                    new ResultEntry(
+                            file.filePath(), file.rowCount(), out.putLong(rowIdOffset).array());
+        }
         return wrap(file, SHARD, centroid);
     }
 
@@ -127,14 +185,21 @@ public final class CentroidIndexMeta {
     }
 
     public static GlobalIndexIOMeta file(IndexFileMeta file, IndexPathFactory paths) {
+        GlobalIndexMeta meta = checkNotNull(file.globalIndexMeta());
         return file(
                 paths.toPath(file),
                 file.fileSize(),
                 file.rowCount(),
-                checkNotNull(file.globalIndexMeta()).indexMeta());
+                meta.indexMeta(),
+                meta.rowRange());
     }
 
     public static GlobalIndexIOMeta file(Path path, long size, long rows, @Nullable byte[] meta) {
+        return file(path, size, rows, meta, null);
+    }
+
+    private static GlobalIndexIOMeta file(
+            Path path, long size, long rows, @Nullable byte[] meta, @Nullable Range range) {
         if (!isWrapped(meta)) {
             return new GlobalIndexIOMeta(path, size, rows, meta);
         }
@@ -143,12 +208,93 @@ public final class CentroidIndexMeta {
         in.position(MAGIC.length + 2);
         int countOrId = in.getInt();
         checkArgument(countOrId >= 0, "Invalid centroid descriptor.");
+        long offset = rowIdOffset(meta);
+        if (role == SHARD && in.remaining() >= Long.BYTES) {
+            in.limit(meta.length - Long.BYTES);
+        }
         byte[] payload = null;
         if (in.hasRemaining()) {
             payload = new byte[in.remaining()];
             in.get(payload);
         }
         return new CentroidIndexFile(
-                path, size, rows, payload, role == ROUTER, role == BITMAP, countOrId);
+                path,
+                size,
+                rows,
+                payload,
+                role == ROUTER,
+                role == BITMAP,
+                countOrId,
+                new Range(
+                        offset,
+                        range == null
+                                ? Long.MAX_VALUE
+                                : Math.addExact(offset, range.to - range.from)));
+    }
+
+    /**
+     * Complete router groups, with the router first and each file retaining its actual batch range.
+     */
+    public static List<List<IndexManifestEntry>> groups(Collection<IndexManifestEntry> entries) {
+        // Partition, bucket, type and primary field define an independent centroid index.
+        Map<List<Object>, Map<Range, List<IndexManifestEntry>>> definitions = new LinkedHashMap<>();
+        for (IndexManifestEntry entry : entries) {
+            IndexFileMeta file = entry.indexFile();
+            GlobalIndexMeta meta = file.globalIndexMeta();
+            if (meta != null && isWrapped(meta.indexMeta())) {
+                definitions
+                        .computeIfAbsent(
+                                Arrays.asList(
+                                        entry.partition(),
+                                        entry.bucket(),
+                                        file.indexType(),
+                                        meta.indexFieldId()),
+                                ignored -> new LinkedHashMap<>())
+                        .computeIfAbsent(meta.rowRange(), ignored -> new ArrayList<>())
+                        .add(entry);
+            }
+        }
+        List<List<IndexManifestEntry>> result = new ArrayList<>();
+        for (Map<Range, List<IndexManifestEntry>> batches : definitions.values()) {
+            List<Range> ranges = new ArrayList<>(batches.keySet());
+            ranges.sort(Comparator.comparingLong(range -> range.from));
+            long end = -1;
+            Map<Long, List<IndexManifestEntry>> models = new LinkedHashMap<>();
+            for (Range range : ranges) {
+                checkState(range.from > end, "Overlapping centroid batch ranges.");
+                end = range.to;
+                Long origin = null;
+                for (IndexManifestEntry entry : batches.get(range)) {
+                    byte[] descriptor = entry.indexFile().globalIndexMeta().indexMeta();
+                    if (isRoutingModel(descriptor) || isShard(descriptor)) {
+                        long candidate = range.from - rowIdOffset(descriptor);
+                        checkState(candidate >= 0, "Invalid centroid row ID offset.");
+                        checkState(
+                                origin == null || origin == candidate,
+                                "Mixed centroid batch offsets.");
+                        origin = candidate;
+                    }
+                }
+                checkState(origin != null, "Centroid bitmap batch has no vector files.");
+                models.computeIfAbsent(origin, ignored -> new ArrayList<>())
+                        .addAll(batches.get(range));
+            }
+            for (List<IndexManifestEntry> group : models.values()) {
+                int router = -1;
+                for (int i = 0; i < group.size(); i++) {
+                    if (isRoutingModel(group.get(i).indexFile())) {
+                        checkState(router == -1, "Multiple centroid routing models.");
+                        router = i;
+                    }
+                }
+                checkState(router >= 0, "Missing centroid routing model.");
+                Collections.swap(group, 0, router);
+                checkState(
+                        !isEmptyRouter(group.get(0).indexFile()) || group.size() == 1,
+                        "Empty centroid router has dependent files.");
+                result.add(group);
+            }
+        }
+        return result;
     }
 }

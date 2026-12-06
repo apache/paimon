@@ -21,7 +21,11 @@ package org.apache.paimon.operation.commit;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
 
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.NavigableMap;
+import java.util.TreeMap;
 
 /** Commit changes. */
 public class CommitChanges {
@@ -30,12 +34,38 @@ public class CommitChanges {
     public final List<ManifestEntry> changelogFiles;
     public final List<IndexManifestEntry> indexFiles;
 
+    // Coordinates of the same staged index files immediately before each reassignment.
+    final NavigableMap<Long, List<IndexManifestEntry>> indexesBeforeReassignment;
+
     public CommitChanges(
             List<ManifestEntry> tableFiles,
             List<ManifestEntry> changelogFiles,
             List<IndexManifestEntry> indexFiles) {
+        this(tableFiles, changelogFiles, indexFiles, Collections.emptyNavigableMap());
+    }
+
+    CommitChanges(
+            List<ManifestEntry> tableFiles,
+            List<ManifestEntry> changelogFiles,
+            List<IndexManifestEntry> indexFiles,
+            NavigableMap<Long, List<IndexManifestEntry>> history) {
+        this.indexesBeforeReassignment = history;
         this.tableFiles = tableFiles;
         this.changelogFiles = changelogFiles;
         this.indexFiles = indexFiles;
+    }
+
+    CommitChanges reassign(
+            long snapshot, List<ManifestEntry> files, List<IndexManifestEntry> indexes) {
+        NavigableMap<Long, List<IndexManifestEntry>> history =
+                new TreeMap<>(indexesBeforeReassignment);
+        history.put(snapshot, indexFiles);
+        return new CommitChanges(files, changelogFiles, indexes, history);
+    }
+
+    List<IndexManifestEntry> indexesAt(long snapshot) {
+        Map.Entry<Long, List<IndexManifestEntry>> next =
+                indexesBeforeReassignment.higherEntry(snapshot);
+        return next == null ? indexFiles : next.getValue();
     }
 }

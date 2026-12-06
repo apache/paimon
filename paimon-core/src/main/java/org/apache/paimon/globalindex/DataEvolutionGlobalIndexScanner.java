@@ -89,10 +89,10 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             @Nullable PartitionPredicate partitionFilter,
             GlobalIndexSearchMode searchMode,
             Collection<IndexFileMeta> coverageIndexFiles,
-            Collection<IndexFileMeta> indexFiles,
+            List<IndexFileMeta> indexFiles,
             DataEvolutionIndexSchema schema) {
         this.table = table;
-        this.indexFiles = new ArrayList<>(indexFiles);
+        this.indexFiles = indexFiles;
         this.fileIO = table.fileIO();
         this.options = table.coreOptions().toConfiguration();
         this.rowType = table.rowType();
@@ -103,7 +103,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                 new DataEvolutionGlobalIndexCoverage(
                         table, snapshot, partitionFilter, coverageIndexFiles, searchMode, schema);
         GlobalIndexFileReader indexFileReader = meta -> fileIO.newInputStream(meta.filePath());
-        Map<Integer, List<IndexMetaFileGroup>> groupsByField = groupIndexFiles(indexFiles);
+        Map<Integer, List<IndexMetaFileGroup>> groupsByField = groupIndexFiles(this.indexFiles);
         IntFunction<Collection<GlobalIndexReader>> readersFunction =
                 fId -> {
                     List<IndexMetaFileGroup> groups =
@@ -253,7 +253,9 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             GlobalIndexSearchMode searchMode,
             DataEvolutionIndexSchema schema) {
         List<IndexFileMeta> globalIndexFiles =
-                indexFiles.stream().filter(schema::isCompatible).collect(Collectors.toList());
+                indexFiles.stream()
+                        .filter(schema::isCompatibleScalarIndex)
+                        .collect(Collectors.toList());
         if (globalIndexFiles.isEmpty()) {
             return Optional.empty();
         }
@@ -399,7 +401,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                     GlobalIndexMeta globalIndex = entry.indexFile().globalIndexMeta();
                     return globalIndex != null
                             && filterFieldIds.contains(globalIndex.indexFieldId())
-                            && schema.isCompatible(entry.indexFile());
+                            && schema.isCompatibleScalarIndex(entry.indexFile());
                 };
         return indexFileFilter;
     }

@@ -134,6 +134,7 @@ public class DataEvolutionVectorScan implements VectorScan {
         List<IndexFileMeta> scalarFiles = new ArrayList<>();
         // Only the primary field serves this vector search. Each split goes to its own index type.
         Map<Pair<Range, String>, List<IndexFileMeta>> rangeGroups = new HashMap<>();
+        List<IndexManifestEntry> centroidEntries = new ArrayList<>();
         for (IndexManifestEntry entry : indexEntries) {
             IndexFileMeta file = entry.indexFile();
             GlobalIndexMeta meta = checkNotNull(file.globalIndexMeta());
@@ -141,11 +142,27 @@ public class DataEvolutionVectorScan implements VectorScan {
                 scalarFiles.add(file);
             }
             if (isPrimaryColumn(meta, vectorColumn.id())) {
-                rangeGroups
-                        .computeIfAbsent(
-                                Pair.of(meta.rowRange(), file.indexType()), k -> new ArrayList<>())
-                        .add(file);
+                if (CentroidIndexMeta.isWrapped(meta.indexMeta())) {
+                    centroidEntries.add(entry);
+                } else {
+                    rangeGroups
+                            .computeIfAbsent(
+                                    Pair.of(meta.rowRange(), file.indexType()),
+                                    k -> new ArrayList<>())
+                            .add(file);
+                }
             }
+        }
+        for (List<IndexManifestEntry> group : CentroidIndexMeta.groups(centroidEntries)) {
+            List<IndexFileMeta> files =
+                    group.stream().map(IndexManifestEntry::indexFile).collect(Collectors.toList());
+            long origin = files.get(0).globalIndexMeta().rowRangeStart();
+            long end =
+                    files.stream()
+                            .mapToLong(file -> file.globalIndexMeta().rowRangeEnd())
+                            .max()
+                            .getAsLong();
+            rangeGroups.put(Pair.of(new Range(origin, end), files.get(0).indexType()), files);
         }
 
         Map<Range, List<IndexFileMeta>> scalarFilesByRange =
@@ -166,8 +183,13 @@ public class DataEvolutionVectorScan implements VectorScan {
         for (Map.Entry<Pair<Range, String>, List<IndexFileMeta>> entry : rangeGroups.entrySet()) {
             List<IndexFileMeta> files = entry.getValue();
             GlobalIndexMeta meta = checkNotNull(files.get(0).globalIndexMeta());
+            List<Range> batchRanges =
+                    files.stream()
+                            .map(file -> file.globalIndexMeta().rowRange())
+                            .distinct()
+                            .collect(Collectors.toList());
             if (!hasExtraFields(meta) || CentroidIndexMeta.hasBitmapFields(meta)) {
-                vectorCoverage.add(meta.rowRange());
+                vectorCoverage.addAll(batchRanges);
             }
             // An all-null range still supplies coverage, but has no vectors to search or score.
             if (files.size() == 1 && CentroidIndexMeta.isEmptyRouter(files.get(0))) {
@@ -178,11 +200,9 @@ public class DataEvolutionVectorScan implements VectorScan {
                 scoringIndexType = type;
             }
             Range range = entry.getKey().getLeft();
-            indexedRanges.add(range);
-            if (!scalarFiles.isEmpty()
-                    && CentroidBitmapFilter.create(table, filter, files, bitmapBuildSchemas)
-                            != null) {
-                bitmapCoverage.add(range);
+            indexedRanges.addAll(batchRanges);
+            if (CentroidBitmapFilter.create(table, filter, files, bitmapBuildSchemas) != null) {
+                bitmapCoverage.addAll(batchRanges);
             }
             splits.add(
                     new IndexVectorSearchSplit(

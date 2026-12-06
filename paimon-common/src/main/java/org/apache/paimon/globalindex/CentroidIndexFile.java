@@ -19,17 +19,27 @@
 package org.apache.paimon.globalindex;
 
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.utils.Range;
 
 import javax.annotation.Nullable;
 
 import java.util.Objects;
 
-/** A router, vector shard or scalar bitmap file in a centroid index. */
+import static org.apache.paimon.utils.Preconditions.checkArgument;
+
+/**
+ * A router, vector shard or scalar bitmap file in a centroid index.
+ *
+ * <p>For a vector shard, {@code readerRowId = nativeRowId + rowIdOffset}. Callers must supply files
+ * belonging to the same router, with disjoint translated row IDs and sums that fit in a nonnegative
+ * long. Reader row IDs may still be offset by an enclosing table reader.
+ */
 public final class CentroidIndexFile extends GlobalIndexIOMeta {
 
     private final boolean routingModel;
     private final boolean scalarIndex;
     private final int countOrId;
+    private final Range batchRange;
 
     public CentroidIndexFile(
             Path path,
@@ -39,10 +49,43 @@ public final class CentroidIndexFile extends GlobalIndexIOMeta {
             boolean routingModel,
             boolean scalarIndex,
             int countOrId) {
+        this(
+                path,
+                size,
+                rows,
+                payload,
+                routingModel,
+                scalarIndex,
+                countOrId,
+                new Range(0, Long.MAX_VALUE));
+    }
+
+    public CentroidIndexFile(
+            Path path,
+            long size,
+            long rows,
+            @Nullable byte[] payload,
+            boolean routingModel,
+            boolean scalarIndex,
+            int countOrId,
+            Range batchRange) {
         super(path, size, rows, payload);
+        checkArgument(
+                batchRange.from >= 0 && batchRange.from <= batchRange.to,
+                "Invalid centroid batch range.");
         this.routingModel = routingModel;
         this.scalarIndex = scalarIndex;
         this.countOrId = countOrId;
+        this.batchRange = batchRange;
+    }
+
+    public long rowIdOffset() {
+        return batchRange.from;
+    }
+
+    /** Inclusive bounds in the router reader's row-ID space. */
+    public Range batchRange() {
+        return batchRange;
     }
 
     public boolean routingModel() {
@@ -85,11 +128,12 @@ public final class CentroidIndexFile extends GlobalIndexIOMeta {
         CentroidIndexFile file = (CentroidIndexFile) other;
         return routingModel == file.routingModel
                 && scalarIndex == file.scalarIndex
-                && countOrId == file.countOrId;
+                && countOrId == file.countOrId
+                && batchRange.equals(file.batchRange);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), routingModel, scalarIndex, countOrId);
+        return Objects.hash(super.hashCode(), routingModel, scalarIndex, countOrId, batchRange);
     }
 }
