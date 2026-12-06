@@ -146,18 +146,35 @@ public class BTreeIndexReader implements Closeable {
             CacheManager cacheManager,
             @Nullable RoaringNavigableMap64 rowIdFilter)
             throws IOException {
+        this(keySerializer, fileReader, globalIndexIOMeta, cacheManager, false, rowIdFilter);
+    }
+
+    /**
+     * @param sharedCache whether {@code cacheManager} is shared beyond this reader. If so, cached
+     *     blocks of this immutable file are kept on close for later readers.
+     */
+    public BTreeIndexReader(
+            KeySerializer keySerializer,
+            GlobalIndexFileReader fileReader,
+            GlobalIndexIOMeta globalIndexIOMeta,
+            CacheManager cacheManager,
+            boolean sharedCache,
+            @Nullable RoaringNavigableMap64 rowIdFilter)
+            throws IOException {
         this.keySerializer = keySerializer;
         this.comparator = keySerializer.createComparator();
         this.rowIdFilter = rowIdFilter;
         SortedIndexFileMeta indexMeta =
                 SortedIndexFileMeta.deserialize(globalIndexIOMeta.metadata());
-        this.input = fileReader.getInputStream(globalIndexIOMeta);
+        // opened on the first cache miss, so fully cached lookups do not touch the file
+        this.input =
+                new LazySeekableInputStream(() -> fileReader.getInputStream(globalIndexIOMeta));
         SstFileReader openedReader = null;
         try {
             // prepare file footer
             long fileSize = globalIndexIOMeta.fileSize();
             Path filePath = globalIndexIOMeta.filePath();
-            BlockCache blockCache = new BlockCache(filePath, input, cacheManager);
+            BlockCache blockCache = new BlockCache(filePath, input, cacheManager, !sharedCache);
             BTreeFileFooter footer = readFooter(blockCache, fileSize);
             this.fileVersion = footer.getVersion();
             Preconditions.checkArgument(
@@ -171,7 +188,11 @@ public class BTreeIndexReader implements Closeable {
                     new LazyField<>(() -> readNullBitmap(blockCache, footer.getNullBitmapHandle()));
             FileBasedBloomFilter bloomFilter =
                     FileBasedBloomFilter.create(
-                            input, filePath, cacheManager, footer.getBloomFilterHandle());
+                            input,
+                            filePath,
+                            cacheManager,
+                            footer.getBloomFilterHandle(),
+                            !sharedCache);
             this.reader =
                     new SstFileReader(
                             keySerializer.createSliceComparator(),
