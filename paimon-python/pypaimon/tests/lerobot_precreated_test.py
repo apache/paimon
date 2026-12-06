@@ -17,13 +17,16 @@
 
 import json
 import sys
+from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 import pypaimon.multimodal as pm
+from pypaimon.multimodal.lerobot import aggregate
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.multimodal.lerobot.metadata import _append_arrow, _managed_table_options
 from pypaimon.multimodal.table import _target_schema
@@ -34,7 +37,7 @@ from pypaimon.tests.lerobot_aggregate_test import ray_cluster  # noqa: F401
 pytestmark = pytest.mark.skipif(sys.version_info < (3, 10), reason="LeRobot requires Python 3.10+")
 
 
-def precreated(tmp_path, video=False, empty_snapshots=False, timestamp_type=None):
+def precreated(tmp_path, video=False, empty_snapshots=False, timestamp_type=None, video_storage=True):
     uri = source(tmp_path / "source", video=video)
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("reference", uri)
@@ -44,7 +47,7 @@ def precreated(tmp_path, video=False, empty_snapshots=False, timestamp_type=None
         options = {"bucket": "-1", "row-tracking.enabled": "true", "data-evolution.enabled": "true"}
         if component == "frames":
             options.update(_managed_table_options(conn._identifier("empty")))
-            if video:
+            if video and video_storage:
                 options["video-frame-field"] = "camera"
             if timestamp_type is not None:
                 index = schema.get_field_index("timestamp")
@@ -117,6 +120,84 @@ def test_source_validation_failure_keeps_group_empty(tmp_path):
         conn.load_from_lerobot("empty", uri, append=True)
     for component in ("frames", "episodes", "datasets"):
         assert conn.get_table("empty_" + component).raw_table.snapshot_manager().get_latest_snapshot() is None
+
+
+@pytest.mark.parametrize("empty_snapshots", [False, True])
+def test_missing_video_storage_option_is_rejected_before_writing(tmp_path, empty_snapshots):
+    conn, uri = precreated(tmp_path, video=True, video_storage=False, empty_snapshots=empty_snapshots)
+    before = {name: conn.get_table("empty_" + name).raw_table.snapshot_manager().get_latest_snapshot()
+              for name in ("frames", "episodes", "datasets")}
+    with pytest.raises(ValueError, match="video-frame-field"):
+        conn.load_from_lerobot("empty", uri, append=True, schema_evolution=False)
+    for name, snapshot in before.items():
+        table = conn.get_table("empty_" + name).raw_table
+        current = table.snapshot_manager().get_latest_snapshot()
+        assert (current.id if current else None) == (snapshot.id if snapshot else None)
+        assert table.table_schema.id == 0
+        assert rows(conn, "empty_" + name).num_rows == 0
+
+
+@pytest.mark.parametrize("failure", ["episodes", "datasets"])
+@pytest.mark.parametrize("manual", [False, True])
+@pytest.mark.parametrize("parallelism", [1, 2])
+def test_first_import_commit_failure_can_be_recovered_and_retried(tmp_path, failure, manual, parallelism, request):
+    if parallelism > 1:
+        request.getfixturevalue("ray_cluster")
+    conn, uri = precreated(tmp_path, video=True)
+    commit_messages, append_arrow = aggregate._commit_messages, aggregate._append_arrow
+    calls = 0
+
+    def fail_episodes(commit, messages):
+        nonlocal calls
+        calls += 1
+        if failure == "episodes" and calls == 2:
+            raise RuntimeError("injected initial commit failure")
+        return commit_messages(commit, messages)
+
+    def fail_datasets(table, data, **kwargs):
+        if failure == "datasets" and table.identifier.get_full_name() == conn._identifier("empty_datasets"):
+            raise RuntimeError("injected initial commit failure")
+        return append_arrow(table, data, **kwargs)
+
+    recovery = patch.object(aggregate, "_recover_incomplete_append", return_value=[]) if manual else nullcontext()
+    with patch.object(aggregate, "_commit_messages", fail_episodes), \
+            patch.object(aggregate, "_append_arrow", fail_datasets), recovery:
+        with pytest.raises(RuntimeError, match="injected initial commit failure"):
+            conn.load_from_lerobot("empty", uri, append=True, parallelism=parallelism)
+    if manual:
+        assert rows(conn, "empty_frames").num_rows == 5
+        assert "frames" in conn.recover_lerobot_append("empty")
+    for name in ("frames", "episodes", "datasets"):
+        assert rows(conn, "empty_" + name).num_rows == 0
+    assert conn.recover_lerobot_append("empty") == []
+    conn.load_from_lerobot("empty", uri, append=True, parallelism=parallelism)
+    assert rows(conn, "empty_frames").num_rows == 5
+    assert rows(conn, "empty_episodes").num_rows == 2
+    assert_dataset_uuids(conn, "empty", 1)
+    reader = pm.PaimonLeRobotDataset(conn.get_table("empty_frames"), video_backend="pyav")
+    try:
+        assert tuple(reader[0]["camera"].shape) == (3, 16, 16)
+    finally:
+        reader.close()
+
+
+def test_lost_dataset_commit_response_preserves_published_first_import(tmp_path):
+    conn, uri = precreated(tmp_path)
+    original = aggregate._append_arrow
+
+    def lose_response(table, data, **kwargs):
+        result = original(table, data, **kwargs)
+        if table.identifier.get_full_name() == conn._identifier("empty_datasets"):
+            raise OSError("injected lost Dataset response")
+        return result
+
+    with patch.object(aggregate, "_append_arrow", lose_response):
+        with pytest.raises(OSError, match="injected lost Dataset response"):
+            conn.load_from_lerobot("empty", uri, append=True)
+    assert conn.recover_lerobot_append("empty") == []
+    assert rows(conn, "empty_frames").num_rows == 5
+    assert rows(conn, "empty_episodes").num_rows == 2
+    assert_dataset_uuids(conn, "empty", 1)
 
 
 @pytest.mark.parametrize("component", ["frames", "episodes"])

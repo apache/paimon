@@ -317,7 +317,7 @@ and B, and reads their humidity values as null. New `extra_dataset_fields` colum
 are added to `_datasets` in the same way; omitted extra fields receive nulls.
 Pass `schema_evolution=False` to `append_to_lerobot` to reject new columns.
 
-After a Dataset is committed, interrupted appends can be recovered with
+Recover interrupted appends, including imports into empty groups, with
 `conn.recover_lerobot_append("robot_merged")` before retrying. This rolls
 unfinished Frame and Episode commits back to the Dataset metadata boundary.
 Nullable columns added before a failed append remain in the schema and are

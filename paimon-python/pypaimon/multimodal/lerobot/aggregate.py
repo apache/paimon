@@ -126,15 +126,14 @@ def _recover_incomplete_append(connection, table_name):
     datasets = connection.catalog.get_table(identifiers["datasets"])
     episodes = connection.catalog.get_table(identifiers["episodes"])
     source_rows = _read_arrow(datasets, ["id", "info"]).sort_by("id").to_pylist()
-    if not source_rows:
-        raise ValueError("LeRobot append recovery requires Dataset metadata.")
-    ranges = _source_dataset_ranges(source_rows)
-    expected = {"frames": ranges[-1][4], "episodes": ranges[-1][2]}
+    ranges = _source_dataset_ranges(source_rows) if source_rows else []
+    expected = {"frames": ranges[-1][4] if ranges else 0,
+                "episodes": ranges[-1][2] if ranges else 0}
     restored = []
     for name, table in (("frames", frames), ("episodes", episodes)):
         manager = table.snapshot_manager()
         latest = manager.get_latest_snapshot()
-        if latest is not None and latest.next_row_id == expected[name]:
+        if (latest.next_row_id if latest is not None else 0) == expected[name]:
             continue
         if latest is None or latest.next_row_id < expected[name]:
             raise RuntimeError(
@@ -771,6 +770,10 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                  tuple(field.name for field in _DATASETS_SCHEMA if not field.nullable)),
             ]
             video_fields = _video_feature_names(_json_table(metadata["info_table"]))
+            common_fields = set(target_schema.names) & set(_target_schema(table.raw_table).names)
+            if (set(video_fields) & common_fields) != \
+                    (table.raw_table.options.video_frame_fields() & common_fields):
+                raise ValueError("LeRobot append requires matching video-frame-field storage options.")
             changes = [_plan_schema_evolution(
                 _target_schema(component), schema, schema_evolution, required,
                 video_fields if ordinal == 0 else ())
@@ -790,7 +793,7 @@ def _import_sources(connection, table_name, sources, batch_size, options,
             metadata["datasets_table"] = pa.Table.from_pylist(
                 metadata["datasets_table"].to_pylist(),
                 schema=_target_schema(tables["datasets"]))
-        if existing is not None and source_rows:
+        if existing is not None:
             stack.enter_context(_recover_failed_append(connection, table_name))
         tables = _metadata_write_tables(tables)
         episode_schema = _target_schema(tables["episodes"])
@@ -824,6 +827,12 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                                        "merged Episodes", 0, "LeRobot")
                     episode_write.write_arrow(episodes)
                 episode_messages = episode_write.prepare_commit()
+                if existing is not None and not source_rows:
+                    # Retain an empty snapshot so the first append can roll back.
+                    for component in (table.raw_table, tables["episodes"]):
+                        if component.snapshot_manager().get_latest_snapshot() is None:
+                            _append_arrow(component, pa.Table.from_batches(
+                                [], schema=_target_schema(component)), allow_empty=True)
             except BaseException:
                 commit.abort(messages)
                 raise
