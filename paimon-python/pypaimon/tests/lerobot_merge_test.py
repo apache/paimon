@@ -34,7 +34,7 @@ import pypaimon.multimodal as pm
 from pypaimon.multimodal.lerobot.reader import _PaimonTableFrameReader
 from pypaimon.multimodal.lerobot import merge as merge_module
 from pypaimon.multimodal.table import _target_schema
-from pypaimon.tests.lerobot_aggregate_test import source, rows, variant_value
+from pypaimon.tests.lerobot_aggregate_test import add_frame_feature, source, rows, variant_value
 
 
 pytestmark = pytest.mark.skipif(sys.version_info < (3, 10), reason="LeRobot requires Python 3.10+")
@@ -121,6 +121,103 @@ def test_merge_subset_and_tag_isolation(tmp_path):
     assert len(rows(conn, "stored_datasets")) == 3
 
 
+@pytest.mark.parametrize("video", [False, True])
+def test_merge_subset_projects_selected_features(tmp_path, video):
+    conn, ids, _ = stored(tmp_path)
+    incoming = source(tmp_path / "later", video=video)
+    add_frame_feature(incoming, "pressure", "float32", [1., 2., 3., 4., 5.])
+    conn.append_to_lerobot("stored", incoming)
+    conn.merge_lerobot_datasets("merged", "stored", dataset_ids=ids)
+    dataset = rows(conn, "merged_datasets").to_pylist()[0]
+    features = json.loads(dataset["info"])["features"]
+    frames = rows(conn, "merged_frames")
+    assert set(frames.column_names) == set(features) | {"dataset_id"}
+    assert "pressure" not in frames.column_names
+    assert "camera" not in frames.column_names
+    with closing(pm.PaimonLeRobotDataset(conn.get_table("merged_frames"))) as reader:
+        assert len(reader) == 10
+        assert reader[0]["index"] == 0
+
+
+@pytest.mark.parametrize("component", ["episodes", "datasets"])
+def test_merge_checks_companions_before_creation(tmp_path, component):
+    conn, _, _ = stored(tmp_path)
+    conn.create_table("merged_" + component, schema=pa.schema([pa.field("business", pa.string())]))
+    before = set(conn.catalog.list_tables("default"))
+    with pytest.raises(ValueError, match="incomplete"):
+        conn.merge_lerobot_datasets("merged", "stored")
+    assert set(conn.catalog.list_tables("default")) == before
+
+
+@pytest.mark.parametrize("component", ["frames", "episodes"])
+def test_merge_requires_source_local_keys(tmp_path, component):
+    from pypaimon.schema.schema_change import SchemaChange
+
+    conn, _, _ = stored(tmp_path)
+    table = conn.get_table("stored_" + component).raw_table
+    if component == "frames":
+        table.drop_global_index("dataset_id")
+    conn.catalog.alter_table(table.identifier, [SchemaChange.drop_column("dataset_id")])
+    before = set(conn.catalog.list_tables("default"))
+    with pytest.raises(ValueError, match="source-local.*dataset_id"):
+        conn.merge_lerobot_datasets("merged", "stored")
+    assert set(conn.catalog.list_tables("default")) == before
+
+
+@pytest.mark.parametrize("name, expected", [(None, None), (" combined ", "combined")])
+def test_merge_dataset_name(tmp_path, name, expected):
+    conn, _, _ = stored(tmp_path)
+    conn.merge_lerobot_datasets("merged", "stored", dataset_name=name)
+    assert rows(conn, "merged_datasets")["name"].to_pylist() == [expected]
+
+
+@pytest.mark.parametrize("chunk_size", [1, 1000])
+def test_merge_remaps_episode_metadata_file_coordinates(tmp_path, chunk_size):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    uris = [source(tmp_path / name) for name in ("a", "b")]
+    for uri in uris:
+        path = Path(uri[7:]) / "meta/info.json"
+        info = json.loads(path.read_text())
+        info["chunks_size"] = chunk_size
+        path.write_text(json.dumps(info))
+        path = Path(uri[7:]) / "meta/episodes/chunk-000/file-000.parquet"
+        episodes = pq.read_table(path)
+        for name, values in (("chunk_index", [0, 0]), ("file_index", [0, 0])):
+            episodes = episodes.append_column("meta/episodes/" + name, pa.array(values))
+        episodes = episodes.append_column("meta/vendor/chunk_index", pa.array([7, None]))
+        episodes = episodes.append_column("meta/vendor/file_index", pa.array([9, None], type=pa.int64()))
+        pq.write_table(episodes, path)
+    conn.load_from_lerobot("stored", uris)
+    conn.merge_lerobot_datasets("merged", "stored")
+    metadata = [variant_value(row["meta"]) for row in rows(conn, "merged_episodes")
+                .sort_by("episode_index").to_pylist()]
+    assert [(row["episodes/chunk_index"], row["episodes/file_index"]) for row in metadata] == [
+        divmod(index, chunk_size) for index in (0, 0, 1, 1)]
+    assert [row["vendor/file_index"] for row in metadata] == [9, None, 9, None]
+
+
+def test_merge_discards_unselected_episode_rows(tmp_path):
+    from pypaimon.read.table_read import TableRead
+
+    conn, ids, _ = stored(tmp_path)
+    episodes = rows(conn, "stored_episodes")
+    episode_id = conn.get_table("stored_episodes").raw_table.identifier
+    stream = TableRead._to_managed_arrow_batch_reader
+
+    @contextmanager
+    def pruning_only(read, *args, **kwargs):
+        if read.table.identifier == episode_id:
+            yield iter(episodes.to_batches(max_chunksize=1))
+        else:
+            with stream(read, *args, **kwargs) as batches:
+                yield batches
+
+    with patch.object(TableRead, "_to_managed_arrow_batch_reader", pruning_only):
+        conn.merge_lerobot_datasets("merged", "stored", dataset_ids=ids[1:])
+    assert rows(conn, "merged_frames").num_rows == 5
+    assert rows(conn, "merged_episodes").num_rows == 2
+
+
 def test_merge_tag_after_snapshot_files_expire(tmp_path):
     conn, _, _ = stored(tmp_path)
     conn.append_to_lerobot("stored", source(tmp_path / "later", value=200))
@@ -196,8 +293,17 @@ def test_merge_missing_subtask_vocabulary(tmp_path, selection, reverse):
     dataset = rows(conn, "merged_datasets").to_pylist()[0]
     assert dataset["subtasks"] is None
     assert "total_subtasks" not in json.loads(dataset["info"])
-    for name, value in _batch_stats([value for value in expected if value is not None]).items():
-        np.testing.assert_allclose(json.loads(dataset["stats"])["subtask_index"][name], value)
+    for column in ("stats", "__paimon_lerobot_read_control_stats"):
+        stats = json.loads(dataset[column])
+        if selection == "single":
+            for name, value in _batch_stats([value for value in expected if value is not None]).items():
+                np.testing.assert_allclose(stats["subtask_index"][name], value)
+        else:
+            assert "subtask_index" not in stats
+    for episode in rows(conn, "merged_episodes").to_pylist():
+        values = expected[episode["dataset_from_index"]:episode["dataset_to_index"]]
+        summary = variant_value(episode["stats"])["subtask_index"]
+        assert summary["count"] == [sum(value is not None for value in values)]
     with closing(_PaimonTableFrameReader(conn.get_table("merged_frames").raw_table,
                                          columns=["dataset_id", "index", "subtask_index"])) as reader:
         decoded = reader.read_keys([(dataset["id"], index) for index in range(len(expected))],

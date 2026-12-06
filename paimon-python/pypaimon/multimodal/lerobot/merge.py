@@ -33,7 +33,7 @@ from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.multimodal.lerobot.aggregate import (
     _CONTROLS, _READ_CONTROL_STATS_COLUMN, _READ_CONTROL_STATS_DESCRIPTION,
     _batch_stats, _feature_contract,
-    _merge_stats, _next_dataset_uuid, _variant_value,
+    _merge_stats, _next_dataset_uuid, _resolve_import_target, _variant_value,
 )
 from pypaimon.multimodal.lerobot.api import _create_target_table
 from pypaimon.multimodal.lerobot.dataset import (
@@ -72,6 +72,7 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
             or any(not isinstance(value, str) for value in dataset_ids)
             or len(set(dataset_ids)) != len(dataset_ids)):
         raise ValueError("dataset_ids must be a non-empty list of distinct Dataset UUIDs.")
+    _resolve_import_target(connection, table_name, append=False)
     source = _source_tables(connection, source_table, source_tag)
     dataset_schema = _target_schema(source["datasets"])
     sources_table = _read_arrow(source["datasets"]).sort_by("id")
@@ -114,7 +115,7 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
         if key in first:
             info[key] = first[key]
     merged_id = _next_dataset_uuid(sources[-1]["id"])
-    dataset = dict(selected[0], id=merged_id, name=dataset_name or str(table_name),
+    dataset = dict(selected[0], id=merged_id, name=dataset_name.strip() if dataset_name is not None else None,
                    tasks=tasks, subtasks=subtasks)
     for field in sources_table.schema.names:
         if field not in ("id", "name", "info", "tasks", "subtasks", "stats", _READ_CONTROL_STATS_COLUMN) \
@@ -124,7 +125,12 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
     global_stats = _source_stats(selected)
     if TimeTravelUtil.resolve_snapshot(source["episodes"]).total_record_count != ranges[-1][2]:
         raise ValueError("Source Episodes and Dataset metadata disagree.")
-    frame_schema = _target_schema(source["frames"])
+    source_schema = _target_schema(source["frames"])
+    frame_fields = set(info["features"]) | {"dataset_id"}
+    if not frame_fields.issubset(source_schema.names):
+        raise ValueError("Source frame schema is missing selected Dataset features.")
+    frame_schema = pa.schema([field for field in source_schema if field.name in frame_fields],
+                             metadata=source_schema.metadata)
     episode_schema = _target_schema(source["episodes"])
     metadata = {"episodes_schema": episode_schema,
                 "datasets_table": pa.Table.from_pylist([dataset], schema=dataset_schema)}
@@ -193,6 +199,8 @@ def _source_tables(connection, name, tag):
     pinned = {}
     for key, table in tables.items():
         table = _component_table(connection.catalog, table, tag)
+        if key in ("frames", "episodes") and "dataset_id" not in _target_schema(table).names:
+            raise ValueError("LeRobot merge requires a source-local table group with dataset_id.")
         snapshot = TimeTravelUtil.resolve_snapshot(table)
         if snapshot is None:
             raise ValueError("Source LeRobot %s table has no snapshot." % key)
@@ -248,7 +256,7 @@ def _file_coordinates(value, mappings, source_id, chunk_size, prefixes):
     value = copy.deepcopy(value)
     for prefix in prefixes:
         key, file_key = prefix + "chunk_index", prefix + "file_index"
-        if key not in value or file_key not in value:
+        if value.get(key) is None or value.get(file_key) is None:
             continue
         indices = mappings.setdefault(prefix, {})
         source_key = (source_id, value[key], value[file_key])
@@ -286,7 +294,8 @@ def _prepare_episodes(table, sources, batch_size, stack):
                     database.executemany("INSERT INTO episodes VALUES (?, ?, ?, ?, ?, ?)", (
                         (ordinals[row["dataset_id"]], row["episode_index"], row["dataset_from_index"],
                          row["dataset_to_index"], row["length"], pickle.dumps(row, protocol=pickle.HIGHEST_PROTOCOL))
-                        for row in batch.slice(offset, batch_size).to_pylist()))
+                        for row in batch.slice(offset, batch_size).to_pylist()
+                        if row["dataset_id"] in ordinals))
     except sqlite3.IntegrityError as error:
         raise ValueError("Source Episodes have missing or duplicated keys or ranges.") from error
     groups = []
@@ -321,7 +330,8 @@ def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schem
                  sources, episode_groups, task_maps, subtask_maps, merged_id,
                  batch_size, global_stats):
     frame_offset = episode_offset = 0
-    files = {"data": {}, "videos": {}}
+    files = {"meta": {}, "data": {}, "videos": {}}
+    shared_subtask_ids = len(sources) == 1 or all(mapping is not None for mapping in subtask_maps)
     chunk_size = int(json.loads(sources[0]["info"]).get("chunks_size", 1000))
     if chunk_size <= 0:
         raise ValueError("chunks_size must be positive.")
@@ -370,8 +380,8 @@ def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schem
             for group in files:
                 if group not in original:
                     continue
-                prefixes = ("",) if group == "data" else tuple(
-                    name + "/" for name in _video_feature_names(source_info))
+                prefixes = (("episodes/",) if group == "meta" else ("",) if group == "data" else tuple(
+                    name + "/" for name in _video_feature_names(source_info)))
                 episode[group] = _variant_value(_file_coordinates(
                     _decode_variant(original[group]), files[group], source["id"], chunk_size, prefixes))
             if "stats" in original:
@@ -387,6 +397,8 @@ def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schem
                             episode[column] = value
             episode_write.write_arrow(pa.Table.from_pylist([episode], schema=episode_schema))
             for name, stats in control_stats.items():
+                if name == "subtask_index" and not shared_subtask_ids:
+                    continue
                 global_stats[name] = (_merge_stats([global_stats[name], stats])
                                       if name in global_stats else stats)
         frame_offset += source_info["total_frames"]
