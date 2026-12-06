@@ -26,6 +26,7 @@ import org.apache.paimon.data.serializer.NullableSerializer;
 import org.apache.paimon.io.DataInputViewStreamWrapper;
 import org.apache.paimon.io.DataOutputViewStreamWrapper;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.utils.StringUtils;
 
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonCreator;
@@ -41,11 +42,13 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
 import static org.apache.paimon.utils.InternalRowUtils.get;
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Leaf node of a {@link Predicate} tree. Compares a field in the row with literals. */
 public class LeafPredicate implements Predicate {
@@ -93,8 +96,26 @@ public class LeafPredicate implements Predicate {
             @JsonProperty(FIELD_TRANSFORM) Transform transform,
             @JsonProperty(FIELD_FUNCTION) LeafFunction function,
             @JsonProperty(FIELD_LITERALS) List<Object> literals) {
-        List<Object> convertedLiterals =
-                deserializeLiterals(function.literalType(transform.outputType()), literals);
+        DataType literalType = function.literalType(transform.outputType());
+        List<Object> convertedLiterals;
+        if (transform instanceof ArrayFieldTransform
+                && literalType instanceof DecimalType
+                && literals != null) {
+            convertedLiterals = new ArrayList<>(literals.size());
+            for (Object literal : literals) {
+                checkArgument(
+                        literal == null || literal instanceof String,
+                        "ARRAY_FIELD Decimal JSON literal must be a string");
+                convertedLiterals.add(
+                        literal == null
+                                ? null
+                                : PredicateBuilder.normalizeArrayFieldDecimal(
+                                        (DecimalType) literalType,
+                                        new BigDecimal((String) literal)));
+            }
+        } else {
+            convertedLiterals = deserializeLiterals(literalType, literals);
+        }
         return new LeafPredicate(transform, function, convertedLiterals);
     }
 
@@ -271,7 +292,12 @@ public class LeafPredicate implements Predicate {
         }
         List<Object> serialized = new ArrayList<>(literals.size());
         for (Object lit : literals) {
-            serialized.add(toJsonFriendly(PredicateBuilder.convertToJavaObject(type, lit)));
+            serialized.add(
+                    isBinary(type)
+                            ? (lit == null
+                                    ? null
+                                    : Base64.getEncoder().encodeToString((byte[]) lit))
+                            : toJsonFriendly(PredicateBuilder.convertToJavaObject(type, lit)));
         }
         return serialized;
     }
@@ -305,10 +331,28 @@ public class LeafPredicate implements Predicate {
                 converted.add(literal);
                 continue;
             }
-            converted.add(
-                    PredicateBuilder.convertJavaObject(type, parseJsonLiteral(type, literal)));
+            if (isBinary(type)) {
+                checkArgument(
+                        literal == null || literal instanceof String,
+                        "Binary JSON literal must be a Base64 string");
+                converted.add(
+                        literal == null ? null : Base64.getDecoder().decode((String) literal));
+            } else {
+                converted.add(
+                        PredicateBuilder.convertJavaObject(type, parseJsonLiteral(type, literal)));
+            }
         }
         return converted;
+    }
+
+    private static boolean isBinary(DataType type) {
+        switch (type.getTypeRoot()) {
+            case BINARY:
+            case VARBINARY:
+                return true;
+            default:
+                return false;
+        }
     }
 
     /**

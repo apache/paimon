@@ -37,6 +37,7 @@ import java.math.BigDecimal;
 import java.util.Arrays;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ArrayFieldTransformTest {
     private final RowType element =
@@ -46,6 +47,98 @@ class ArrayFieldTransformTest {
                             new DataField(11, "value", DataTypes.STRING())));
     private final PredicateBuilder builder =
             new PredicateBuilder(RowType.of(DataTypes.ARRAY(element)));
+
+    @Test
+    void decimalJsonPreservesEqualityAndRejectsNumbers() throws Exception {
+        for (int precision : new int[] {8, 20}) {
+            PredicateBuilder builder =
+                    new PredicateBuilder(
+                            RowType.of(
+                                    DataTypes.ARRAY(
+                                            RowType.of(
+                                                    new DataField(
+                                                            10,
+                                                            "value",
+                                                            DataTypes.DECIMAL(precision, 2))))));
+            Decimal one = Decimal.fromBigDecimal(new BigDecimal("1.00"), precision, 2);
+            GenericRow row = GenericRow.of(new GenericArray(new Object[] {GenericRow.of(one)}));
+            for (Predicate predicate :
+                    new Predicate[] {
+                        builder.arrayFieldContains(0, "value", one),
+                        builder.arrayFieldOverlaps(0, "value", Arrays.asList(one, null)),
+                        builder.arrayFieldContainsAll(0, "value", Arrays.asList(one))
+                    }) {
+                String json = JsonSerdeUtil.toFlatJson(predicate);
+                for (String value :
+                        new String[] {"1.0", "1.001", "0.999", "100000000000000000000"}) {
+                    Predicate restored =
+                            JsonSerdeUtil.fromJson(
+                                    json.replace("\"1.00\"", "\"" + value + "\""), Predicate.class);
+                    boolean matches = value.equals("1.0");
+                    assertThat(restored.test(row)).isEqualTo(matches);
+                    assertThat(InstantiationUtil.clone(restored).test(row)).isEqualTo(matches);
+                }
+                for (String number : new String[] {"1.001", "9007199254740993.00", "1"}) {
+                    assertThatThrownBy(
+                                    () ->
+                                            JsonSerdeUtil.fromJson(
+                                                    json.replace("\"1.00\"", number),
+                                                    Predicate.class))
+                            .hasStackTraceContaining(
+                                    "ARRAY_FIELD Decimal JSON literal must be a string");
+                }
+            }
+        }
+    }
+
+    @Test
+    void binaryJsonRoundTrips() throws Exception {
+        for (DataType type : new DataType[] {DataTypes.BYTES(), DataTypes.BINARY(3)}) {
+            PredicateBuilder builder =
+                    new PredicateBuilder(
+                            RowType.of(
+                                    DataTypes.ARRAY(RowType.of(new DataField(10, "value", type)))));
+            byte[] value = {0, (byte) 255, 127};
+            GenericRow row =
+                    GenericRow.of(new GenericArray(new Object[] {null, GenericRow.of(value)}));
+            for (Predicate predicate :
+                    new Predicate[] {
+                        builder.arrayFieldContains(0, "value", value),
+                        builder.arrayFieldOverlaps(
+                                0, "value", Arrays.asList(new byte[] {1}, value, null)),
+                        builder.arrayFieldContainsAll(0, "value", Arrays.asList(value))
+                    }) {
+                String json = JsonSerdeUtil.toFlatJson(predicate);
+                assertThat(json).contains("AP9/");
+                Predicate restored = JsonSerdeUtil.fromJson(json, Predicate.class);
+                assertThat(restored.test(row)).isTrue();
+                assertThat(
+                                restored.test(
+                                        GenericRow.of(
+                                                new GenericArray(
+                                                        new Object[] {
+                                                            GenericRow.of(new byte[] {1, 2, 3})
+                                                        }))))
+                        .isFalse();
+                assertThat(InstantiationUtil.clone(restored).test(row)).isTrue();
+                assertThat(
+                                JsonSerdeUtil.OBJECT_MAPPER_INSTANCE
+                                        .convertValue(predicate, Predicate.class)
+                                        .test(row))
+                        .isTrue();
+            }
+            Predicate empty = builder.arrayFieldContains(0, "value", new byte[0]);
+            assertThat(
+                            JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(empty), Predicate.class)
+                                    .test(
+                                            GenericRow.of(
+                                                    new GenericArray(
+                                                            new Object[] {
+                                                                GenericRow.of(new byte[0])
+                                                            }))))
+                    .isTrue();
+        }
+    }
 
     @Test
     void arrayFunctionsAndRemapping() {

@@ -389,6 +389,71 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
         }
     }
 
+    @ParameterizedTest
+    @MethodSource("jsonLiteralCases")
+    public void testJsonBeforeAndAfterIndex(
+            DataType type, Object stored, String replacement, boolean matches) throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column(
+                                "tags",
+                                DataTypes.ARRAY(RowType.of(new DataField(10, "value", type))))
+                        .option("multivalue-index.fields", "value")
+                        .option("bucket", "-1")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.GLOBAL_INDEX_ENABLED.key(), "true")
+                        .build();
+        catalog.createTable(identifier(), schema, false);
+        FileStoreTable table = getTableDefault();
+        write(table, GenericRow.of(1, array(GenericRow.of(stored))), GenericRow.of(2, null));
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        List<Predicate> predicates = new ArrayList<>();
+        for (Predicate predicate :
+                new Predicate[] {
+                    builder.arrayFieldContains(1, "value", stored),
+                    builder.arrayFieldOverlaps(1, "value", Collections.singletonList(stored)),
+                    builder.arrayFieldContainsAll(1, "value", Collections.singletonList(stored))
+                }) {
+            String json = JsonSerdeUtil.toJson(predicate);
+            if (replacement != null) {
+                json = json.replace("\"1.00\"", "\"" + replacement + "\"");
+            }
+            predicates.add(JsonSerdeUtil.fromJson(json, Predicate.class));
+        }
+        List<Integer> expected = matches ? Collections.singletonList(1) : Collections.emptyList();
+        for (Predicate predicate : predicates) {
+            assertThat(readIdsWithFallback(table, predicate)).isEqualTo(expected);
+        }
+        buildIndex(table);
+        for (boolean deferred : new boolean[] {false, true}) {
+            FileStoreTable source =
+                    getTableDefault()
+                            .copy(
+                                    Collections.singletonMap(
+                                            CoreOptions.GLOBAL_INDEX_QUERY_IN_READER_ENABLED.key(),
+                                            String.valueOf(deferred)));
+            for (Predicate predicate : predicates) {
+                ReadBuilder read =
+                        source.newReadBuilder().withFilter(predicate).withProjection(new int[] {0});
+                List<Split> splits = new ArrayList<>();
+                for (Split split : read.newScan().plan().splits()) {
+                    splits.add(InstantiationUtil.clone(split));
+                }
+                assertThat(projectedIds(read, () -> splits)).isEqualTo(expected);
+            }
+        }
+    }
+
+    private static Stream<Arguments> jsonLiteralCases() {
+        return Stream.of(
+                Arguments.of(DataTypes.DECIMAL(8, 2), decimal("1.00", 8, 2), "1.001", false),
+                Arguments.of(DataTypes.DECIMAL(8, 2), decimal("1.00", 8, 2), "1.0", true),
+                Arguments.of(DataTypes.BYTES(), new byte[] {0, (byte) 255, 127}, null, true),
+                Arguments.of(DataTypes.BINARY(3), new byte[] {0, (byte) 255, 127}, null, true));
+    }
+
     private static Stream<Arguments> literalEqualityCases() {
         return Stream.of(
                 Arguments.of(

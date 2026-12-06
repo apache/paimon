@@ -217,15 +217,9 @@ public class PredicateBuilder {
         List<Object> normalized = new ArrayList<>(literals.size());
         for (Object literal : literals) {
             if (literal != null && childType instanceof DecimalType) {
-                DecimalType decimalType = (DecimalType) childType;
-                BigDecimal original = ((Decimal) literal).toBigDecimal();
-                Decimal decimal =
-                        Decimal.fromBigDecimal(
-                                original, decimalType.getPrecision(), decimalType.getScale());
                 literal =
-                        decimal != null && original.compareTo(decimal.toBigDecimal()) == 0
-                                ? decimal
-                                : null;
+                        normalizeArrayFieldDecimal(
+                                (DecimalType) childType, ((Decimal) literal).toBigDecimal());
             } else if (literal != null
                     && (childType instanceof TimestampType
                             || childType instanceof LocalZonedTimestampType)
@@ -241,6 +235,11 @@ public class PredicateBuilder {
                         element.getField(fieldName).id()),
                 function,
                 normalized);
+    }
+
+    static Decimal normalizeArrayFieldDecimal(DecimalType type, BigDecimal original) {
+        Decimal decimal = Decimal.fromBigDecimal(original, type.getPrecision(), type.getScale());
+        return decimal != null && original.compareTo(decimal.toBigDecimal()) == 0 ? decimal : null;
     }
 
     public Predicate arrayContains(int idx, Object elementLiteral) {
