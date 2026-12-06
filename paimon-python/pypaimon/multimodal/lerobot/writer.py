@@ -113,6 +113,11 @@ def _lerobot_stats_functions():
             compute_episode_stats, get_feature_stats, sample_indices)
 
 
+def _lerobot_version():
+    from lerobot import __version__
+    return Version(__version__)
+
+
 def _nested_list_type(value_type, depth):
     for _ in range(depth):
         value_type = pa.list_(value_type)
@@ -165,9 +170,8 @@ def _image_stats(values):
         images.append(downsample(np.transpose(array, (2, 0, 1))))
     stats = get_feature_stats(
         np.stack(images), axis=(0, 2, 3), keepdims=True)
-    from lerobot import __version__ as lerobot_version
     # LeRobot 0.7 weights sampled image estimates by the full episode length.
-    if Version(lerobot_version) >= Version("0.7"):
+    if _lerobot_version() >= Version("0.7"):
         stats["count"] = np.array([len(values)])
     return {
         name: value if name == "count" else np.squeeze(
@@ -513,8 +517,41 @@ class PaimonLeRobotWriter:
                 or numpy_stats["index"]["count"].tolist() != [next_index]:
             raise ValueError(
                 "Existing LeRobot stats metadata is inconsistent.")
+        if _lerobot_version() >= Version("0.7"):
+            # Old Dataset aggregates lose both image weights and quantile bounds.
+            numpy_stats = self._restore_episode_stats()
+            if numpy_stats["index"]["count"].tolist() != [next_index]:
+                raise ValueError("Existing LeRobot episode statistics are inconsistent.")
         return (next_index, len(episode_rows), task_indices, numpy_stats,
                 subtasks, source_id)
+
+    def _restore_episode_stats(self):
+        features = {name: feature for name, feature in self.features.items()
+                    if feature.get("dtype") != "string"}
+        columns = ["length"] + [
+            "stats/%s/%s" % (name, stat)
+            for name in features for stat in _STAT_NAMES
+        ]
+        builder = self._metadata_tables["episodes"].new_read_builder().with_projection(columns)
+        stats = None
+        with builder.new_read()._to_managed_arrow_batch_reader(
+                builder.new_scan().plan().splits(), parallelism=1) as reader:
+            for batch in reader:
+                for offset in range(0, len(batch), 64):
+                    for row in batch.slice(offset, 64).to_pylist():
+                        episode_stats = {
+                            name: {stat: np.asarray(row["stats/%s/%s" % (name, stat)])
+                                   for stat in _STAT_NAMES}
+                            for name in features
+                        }
+                        for name, feature in features.items():
+                            if feature.get("dtype") == "image":
+                                episode_stats[name]["count"] = np.array([row["length"]])
+                        stats = (_aggregate_stats([stats, episode_stats], self.features)
+                                 if stats is not None else episode_stats)
+        if stats is None:
+            raise ValueError("Existing LeRobot episode statistics are empty.")
+        return stats
 
     @staticmethod
     def _state_from_snapshot_properties(properties):
