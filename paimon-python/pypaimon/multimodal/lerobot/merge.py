@@ -37,7 +37,7 @@ from pypaimon.multimodal.lerobot.aggregate import (
 )
 from pypaimon.multimodal.lerobot.api import _create_target_table
 from pypaimon.multimodal.lerobot.dataset import (
-    _component_table, _merged_source_info, _read_arrow, _source_dataset_ranges,
+    _component_table, _merged_source_info, _read_arrow, _source_dataset_ranges, _source_vocabulary,
 )
 from pypaimon.multimodal.lerobot.loader import _commit_messages, _validate_frame_controls
 from pypaimon.multimodal.lerobot.metadata import (
@@ -50,6 +50,9 @@ from pypaimon.multimodal.lerobot.schema import _video_feature_names
 from pypaimon.multimodal.table import _target_schema
 from pypaimon.read.read_support import _ParquetRowGroupCacheRequest
 from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+
+
+_QUANTILES = ("q01", "q10", "q50", "q90", "q99")
 
 
 def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=None,
@@ -210,21 +213,12 @@ def _source_tables(connection, name, tag):
 
 
 def _vocabulary(sources, singular):
+    vocabulary, mappings = _source_vocabulary(sources, singular)
     if singular == "subtask" and any(source.get("subtasks") is None for source in sources):
         return None, [None if source.get("subtasks") is None else {
             entry["subtask_index"]: entry["subtask_index"] for entry in source["subtasks"]
         } for source in sources]
-    rows, by_text, mappings = [], {}, []
-    for source in sources:
-        mapping = {}
-        for entry in sorted(source.get(singular + "s") or (), key=lambda row: row[singular + "_index"]):
-            text = entry[singular]
-            if text not in by_text:
-                by_text[text] = len(rows)
-                rows.append({singular + "_index": len(rows), singular: text})
-            mapping[entry[singular + "_index"]] = by_text[text]
-        mappings.append(mapping)
-    return rows, mappings
+    return vocabulary.reset_index().to_dict("records"), [dict(enumerate(mapping)) for mapping in mappings]
 
 
 def _source_stats(sources):
@@ -239,8 +233,8 @@ def _source_stats(sources):
     for name, values in parts.items():
         result[name] = values[0] if len(values) == 1 else _merge_stats(values)
         if len(values) > 1:
-            # Match LeRobot's count-weighted quantile summaries.
-            for key in ("q01", "q10", "q50", "q90", "q99"):
+            # Keep count-weighted summaries independent of the installed LeRobot version.
+            for key in _QUANTILES:
                 if all(value.get(key) is not None for value in values):
                     result[name][key] = np.average(
                         np.asarray([value[key] for value in values], dtype=np.float64),
@@ -326,6 +320,20 @@ def _episode_rows(database, ordinal, batch_size):
                 yield pickle.loads(payload)
 
 
+def _quantiles_from_counts(counts):
+    if not counts:
+        return {}
+    values = sorted(counts)
+    ends = np.cumsum([counts[value] for value in values])
+    result = {}
+    for name in _QUANTILES:
+        rank = (ends[-1] - 1) * (int(name[1:]) / 100)
+        lower, upper = int(np.floor(rank)), int(np.ceil(rank))
+        left, right = (values[np.searchsorted(ends, position, side="right")] for position in (lower, upper))
+        result[name] = [left + (right - left) * (rank - lower)]
+    return result
+
+
 def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schema,
                  sources, episode_groups, task_maps, subtask_maps, merged_id,
                  batch_size, global_stats):
@@ -341,6 +349,9 @@ def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schem
         for original in episodes:
             episode = dict(original)
             control_stats = {}
+            quantile_counts = {name: {} for name, mapping in (("task_index", tasks), ("subtask_index", subtasks))
+                               if mapping is not None and any(local != merged for local, merged in mapping.items())
+                               and any("stats/%s/%s" % (name, quantile) in original for quantile in _QUANTILES)}
             allowed_tasks = _episode_task_indices(original["tasks"], task_indices,
                                                   original["episode_index"])
             frame_write.roll_before_group_if_needed(original["length"])
@@ -366,6 +377,11 @@ def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schem
                     batch = batch.set_column(batch.schema.get_field_index(name), batch.schema.field(name), values)
                     nonnull = pc.drop_null(values)
                     if len(nonnull):
+                        if name in quantile_counts:
+                            counts = quantile_counts[name]
+                            for entry in pc.value_counts(nonnull).to_pylist():
+                                key = entry["values"]
+                                counts[key] = counts.get(key, 0) + entry["counts"]
                         stats = _batch_stats(nonnull.to_numpy())
                         control_stats[name] = (_merge_stats([control_stats[name], stats])
                                                if name in control_stats else stats)
@@ -391,10 +407,20 @@ def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schem
                 episode["stats"] = _variant_value(stats)
             else:
                 for name, summary in control_stats.items():
+                    quantiles = _quantiles_from_counts(quantile_counts.get(name))
                     for stat, value in summary.items():
                         column = "stats/%s/%s" % (name, stat)
                         if column in episode:
                             episode[column] = value
+                    for quantile in _QUANTILES:
+                        column = "stats/%s/%s" % (name, quantile)
+                        if column not in episode:
+                            continue
+                        if quantile in quantiles:
+                            episode[column] = quantiles[quantile]
+                        elif name in ("index", "episode_index") and episode[column] is not None:
+                            offset = frame_offset if name == "index" else episode_offset
+                            episode[column] = (np.asarray(episode[column], dtype=np.float64) + offset).tolist()
             episode_write.write_arrow(pa.Table.from_pylist([episode], schema=episode_schema))
             for name, stats in control_stats.items():
                 if name == "subtask_index" and not shared_subtask_ids:
@@ -411,5 +437,5 @@ def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schem
             if name not in global_stats or any(local != merged for local, merged in (mappings.get(name) or {}).items()):
                 continue
             summary = original_stats.get(name) or {}
-            global_stats[name].update({key: summary[key] for key in ("q01", "q10", "q50", "q90", "q99")
+            global_stats[name].update({key: summary[key] for key in _QUANTILES
                                        if key in summary})

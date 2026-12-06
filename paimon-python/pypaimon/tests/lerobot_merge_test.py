@@ -122,7 +122,10 @@ def test_merge_subset_and_tag_isolation(tmp_path):
 
 
 @pytest.mark.parametrize("video", [False, True])
-def test_merge_subset_projects_selected_features(tmp_path, video):
+@pytest.mark.parametrize("readback", [False, True])
+def test_merge_subset_projects_selected_features(tmp_path, video, readback):
+    if readback:
+        pytest.importorskip("datasets")
     conn, ids, _ = stored(tmp_path)
     incoming = source(tmp_path / "later", video=video)
     add_frame_feature(incoming, "pressure", "float32", [1., 2., 3., 4., 5.])
@@ -134,9 +137,10 @@ def test_merge_subset_projects_selected_features(tmp_path, video):
     assert set(frames.column_names) == set(features) | {"dataset_id"}
     assert "pressure" not in frames.column_names
     assert "camera" not in frames.column_names
-    with closing(pm.PaimonLeRobotDataset(conn.get_table("merged_frames"))) as reader:
-        assert len(reader) == 10
-        assert reader[0]["index"] == 0
+    if readback:
+        with closing(pm.PaimonLeRobotDataset(conn.get_table("merged_frames"))) as reader:
+            assert len(reader) == 10
+            assert reader[0]["index"] == 0
 
 
 @pytest.mark.parametrize("component", ["episodes", "datasets"])
@@ -632,6 +636,106 @@ def test_merge_rejects_unowned_control_stats_column(tmp_path):
     with pytest.raises(ValueError, match="conflicts with internal control statistics"):
         conn.merge_lerobot_datasets("invalid", "stored")
     assert not any("invalid" in str(name) for name in conn.catalog.list_tables("default"))
+
+
+@pytest.mark.parametrize("kind,invalid", [
+    (kind, invalid) for kind in ("task", "subtask")
+    for invalid in ("empty", "sparse", "duplicate_id", "duplicate_label", "blank_label")
+    if (kind, invalid) != ("subtask", "empty")])
+def test_merge_rejects_invalid_vocabulary_before_creation(tmp_path, kind, invalid):
+    from pypaimon.multimodal.lerobot.metadata import _overwrite_arrow
+
+    conn, _, _ = stored(tmp_path)
+    metadata = rows(conn, "stored_datasets").sort_by("id").to_pylist()
+    entries = [{kind + "_index": 0, kind: "first"}, {kind + "_index": 1, kind: "second"}]
+    if invalid == "empty":
+        entries = []
+    elif invalid in ("sparse", "duplicate_id"):
+        entries[1][kind + "_index"] = {"sparse": 3, "duplicate_id": 0}[invalid]
+    else:
+        entries[1][kind] = {"duplicate_label": "first", "blank_label": "  "}[invalid]
+    metadata[0][kind + "s"] = entries
+    if kind == "subtask":
+        metadata[1]["subtasks"] = None
+    table = conn.get_table("stored_datasets").raw_table
+    _overwrite_arrow(table, pa.Table.from_pylist(metadata, schema=_target_schema(table)))
+    before = set(conn.catalog.list_tables("default"))
+    with pytest.raises(ValueError, match="invalid.*%ss metadata" % kind):
+        conn.merge_lerobot_datasets("invalid", "stored")
+    assert set(conn.catalog.list_tables("default")) == before
+
+
+@pytest.mark.parametrize("kind,invalid", [
+    ("task", "missing"), ("task", "null_label"), ("task", "null_id"),
+    ("subtask", "null_label"), ("subtask", "null_id")])
+def test_merge_vocabulary_rejects_missing_values(kind, invalid):
+    entry = {kind + "_index": 0, kind: "first"}
+    if invalid == "null_label":
+        entry[kind] = None
+    elif invalid == "null_id":
+        entry[kind + "_index"] = None
+    sources = [{kind + "s": None if invalid == "missing" else [entry]}]
+    with pytest.raises(ValueError, match="invalid.*%ss metadata" % kind):
+        merge_module._vocabulary(sources, kind)
+
+
+def test_merge_zero_count_statistics_are_rejected_before_creation(tmp_path):
+    from pypaimon.multimodal.lerobot.metadata import _overwrite_arrow
+
+    conn, _, _ = stored(tmp_path)
+    table = conn.get_table("stored_datasets").raw_table
+    metadata = rows(conn, "stored_datasets").to_pylist()
+    for row in metadata:
+        stats = json.loads(row["stats"])
+        stats["action"]["count"] = [0]
+        row["stats"] = json.dumps(stats)
+    _overwrite_arrow(table, pa.Table.from_pylist(metadata, schema=_target_schema(table)))
+    before = set(conn.catalog.list_tables("default"))
+    with pytest.raises(ValueError, match="count must be one positive integer"):
+        conn.merge_lerobot_datasets("invalid", "stored")
+    assert set(conn.catalog.list_tables("default")) == before
+
+
+def test_merge_recorded_sources_remaps_flat_control_quantiles(tmp_path):
+    pytest.importorskip("lerobot")
+    from pypaimon.multimodal.lerobot import PaimonLeRobotWriter
+    from pypaimon.multimodal.lerobot.metadata import _append_arrow
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    features = {"action": {"dtype": "float32", "shape": (1,), "names": None},
+                "subtask_index": {"dtype": "int64", "shape": (1,), "names": None}}
+    for name, tasks, subtasks in (
+            ("recorded", ["pick"] * 5 + ["place"] * 3, ["reach", "grasp"]),
+            ("other", ["place"] * 6 + ["pick", "stack"], ["grasp", "reach"])):
+        writer = PaimonLeRobotWriter(conn, name, fps=10, features=features, subtasks=subtasks)
+        for index, task in enumerate(tasks):
+            writer.add_frame({"action": np.array([index], dtype=np.float32), "task": task,
+                              "subtask_index": np.array([int(index >= 6)], dtype=np.int64)})
+        writer.save_episode()
+        writer.finalize()
+    original = rows(conn, "other_episodes").to_pylist()[0]
+    for component in ("frames", "episodes", "datasets"):
+        suffix = "" if component == "frames" else "_" + component
+        table = conn.get_table("recorded" + suffix).raw_table
+        _append_arrow(table, rows(conn, "other" + suffix).cast(_target_schema(table)))
+    for column in ("dataset_id", "index"):
+        conn.get_table("recorded").raw_table.create_global_index(column, index_type="btree")
+    conn.merge_lerobot_datasets("merged", "recorded", batch_size=2)
+    frames = rows(conn, "merged_frames").sort_by("index")
+    episodes = rows(conn, "merged_episodes").sort_by("episode_index").to_pylist()
+    for episode in episodes:
+        if episode["episode_index"] == 0:
+            continue
+        values = frames.slice(episode["dataset_from_index"], episode["length"])
+        for name in ("index", "episode_index", "task_index", "subtask_index"):
+            for quantile in ("q01", "q10", "q50", "q90", "q99"):
+                column = "stats/%s/%s" % (name, quantile)
+                if name in ("index", "episode_index"):
+                    offset = episode["dataset_from_index"] if name == "index" else episode["episode_index"]
+                    expected = np.asarray(original[column]) + offset
+                else:
+                    expected = [np.quantile(values[name].to_numpy(), int(quantile[1:]) / 100)]
+                np.testing.assert_allclose(episode[column], expected)
 
 
 @pytest.mark.parametrize("episode_frames", [1, 3])

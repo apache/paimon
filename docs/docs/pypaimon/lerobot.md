@@ -466,6 +466,7 @@ Source versions, FPS, robot types, features, and Dataset extensions must match.
 Pause source writes or set `source_tag`.
 If any subtask vocabulary is missing, subtask IDs stay source-local and the
 result has no subtask vocabulary.
+Feature quantiles use count-weighted source summaries.
 
 ## Capture LeRobot frames directly into Paimon
 
