@@ -18,7 +18,11 @@
 
 package org.apache.paimon.table.source;
 
+import org.apache.paimon.CoreOptions;
+import org.apache.paimon.bucket.BucketFunction;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.IndexedSplit;
@@ -68,6 +72,7 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -665,6 +670,77 @@ class PrimaryKeySortedIndexScanTest {
         assertThat(evaluated.files()).hasSize(2);
         assertThat(evaluated.files().get(0).result()).isEmpty();
         assertThat(evaluated.files().get(1).result()).isEmpty();
+    }
+
+    @Test
+    void testBucketRouterProbesOnlyKeysOfEachBucket() {
+        DataSplit bucket0 = dataSplit(11, 0, dataFile("data-0", 4));
+        DataSplit bucket1 = dataSplit(11, 1, dataFile("data-1", 4));
+        PrimaryKeyIndexDefinition definition =
+                definition(
+                        7,
+                        BTreeGlobalIndexerFactory.IDENTIFIER,
+                        PrimaryKeyIndexDefinition.Family.BTREE);
+        List<PrimaryKeyIndexDefinition> definitions = Collections.singletonList(definition);
+        PrimaryKeySortedIndexScan.Plan plan =
+                PrimaryKeySortedIndexScan.plan(
+                        11,
+                        Arrays.asList(bucket0, bucket1),
+                        definitions,
+                        Arrays.asList(
+                                payloadEntry(0, payload("btree-0", "data-0", 4, "btree", 7, 4)),
+                                payloadEntry(1, payload("btree-1", "data-1", 4, "btree", 7, 4))));
+        RowType rowType = RowType.of(new DataField(7, "f7", DataTypes.INT()));
+        CoreOptions options = new CoreOptions(new Options());
+        PrimaryKeySortedIndexBucketRouter router =
+                new PrimaryKeySortedIndexBucketRouter(options, rowType, rowType);
+        BucketFunction bucketFunction = BucketFunction.create(options, rowType);
+        InternalRowSerializer serializer = new InternalRowSerializer(rowType);
+        int[] keys = new int[2];
+        for (int key = 0, found = 0; found < 2; key++) {
+            int bucket = bucketFunction.bucket(serializer.toBinaryRow(GenericRow.of(key)), 2);
+            if (found == bucket) {
+                keys[found++] = key;
+            }
+        }
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        GlobalIndexReader reader0 = readerWithPositions(1);
+        GlobalIndexReader reader1 = readerWithPositions(2);
+
+        PrimaryKeySortedIndexScan.EvaluatedPlan evaluated =
+                PrimaryKeySortedIndexScan.evaluate(
+                        plan,
+                        rowType,
+                        builder.in(0, Arrays.asList(keys[0], keys[1])),
+                        definitions,
+                        (file, ignoredDefinition, ignoredPayloads, ignoredTotalRowCount) ->
+                                file.sourceSplit().bucket() == 0 ? reader0 : reader1,
+                        router);
+
+        verify(reader0).visitEqual(any(), eq(keys[0]));
+        verify(reader0, never()).visitEqual(any(), eq(keys[1]));
+        verify(reader1).visitEqual(any(), eq(keys[1]));
+        verify(reader1, never()).visitEqual(any(), eq(keys[0]));
+        assertThat(evaluated.files().get(0).result().get().results()).containsExactly(1L);
+        assertThat(evaluated.files().get(1).result().get().results()).containsExactly(2L);
+
+        // a bucket that no key hashes to is answered without opening its index
+        AtomicInteger readersCreated = new AtomicInteger();
+        PrimaryKeySortedIndexScan.EvaluatedPlan onlyBucket0 =
+                PrimaryKeySortedIndexScan.evaluate(
+                        plan,
+                        rowType,
+                        builder.equal(0, keys[0]),
+                        definitions,
+                        (file, ignoredDefinition, ignoredPayloads, ignoredTotalRowCount) -> {
+                            readersCreated.incrementAndGet();
+                            return readerWithPositions(1);
+                        },
+                        router);
+
+        assertThat(readersCreated).hasValue(1);
+        assertThat(onlyBucket0.files().get(0).result().get().results()).containsExactly(1L);
+        assertThat(onlyBucket0.files().get(1).result().get().results().isEmpty()).isTrue();
     }
 
     private static PrimaryKeyIndexDefinition definition(

@@ -29,6 +29,7 @@ import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateProjectionConverter;
+import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.DataField;
@@ -51,6 +52,8 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
     private final Set<Integer> definitionFieldIds;
     private final PredicateProjectionConverter indexPredicateExtractor;
     private final @Nullable PrimaryKeySortedIndexScan.ReaderFactory readerFactory;
+    // non-null when rows are bucketed by one key column, the same case BucketSelector prunes
+    private final @Nullable RowType routableBucketKeyType;
 
     @Nullable private Predicate filter;
     @Nullable private GlobalIndexSplitResult globalIndexSplitResult;
@@ -88,6 +91,13 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
         }
         this.indexPredicateExtractor = PredicateProjectionConverter.fromMapping(indexFieldMapping);
         this.readerFactory = readerFactory;
+        BucketMode bucketMode = table.bucketMode();
+        RowType bucketKeyType = table.schema().logicalBucketKeyType();
+        this.routableBucketKeyType =
+                (bucketMode == BucketMode.HASH_FIXED || bucketMode == BucketMode.POSTPONE_MODE)
+                                && bucketKeyType.getFieldCount() == 1
+                        ? bucketKeyType
+                        : null;
     }
 
     @Override
@@ -192,9 +202,14 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
                                 rowType,
                                 options().toConfiguration())
                         : readerFactory;
+        PrimaryKeySortedIndexBucketRouter bucketRouter =
+                routableBucketKeyType == null
+                        ? null
+                        : new PrimaryKeySortedIndexBucketRouter(
+                                options(), rowType, routableBucketKeyType);
         PrimaryKeySortedIndexScan.EvaluatedPlan evaluated =
                 PrimaryKeySortedIndexScan.evaluate(
-                        indexPlan, rowType, indexFilter, definitions, factory);
+                        indexPlan, rowType, indexFilter, definitions, factory, bucketRouter);
         PrimaryKeySortedIndexResult result = new PrimaryKeySortedIndexResult(evaluated);
         return new PlanImpl(
                 snapshotPlan.watermark(),
