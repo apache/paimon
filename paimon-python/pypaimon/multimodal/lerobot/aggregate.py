@@ -474,6 +474,8 @@ def _plan_merge(plans, extra_dataset_fields=None, schema_evolution=True,
                     feature[key].pop("video.fps", None)
     if metadata["subtasks_table"] is not None:
         info["total_subtasks"] = metadata["subtasks_table"].num_rows
+    else:
+        info.pop("total_subtasks", None)
     for key in ("total_chunks", "total_videos", "data_path", "video_path",
                 "chunks_size", "data_files_size_in_mb", "video_files_size_in_mb"):
         info.pop(key, None)

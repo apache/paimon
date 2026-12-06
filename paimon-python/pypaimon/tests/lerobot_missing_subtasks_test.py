@@ -196,6 +196,30 @@ def test_nested_subtask_masks_track_nulls():
     assert batch["subtask_index_is_valid"].tolist() == [[True, False], [True, True]]
 
 
+def test_unresolved_subtask_time_windows_preserve_null_only_masks(tmp_path):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("datasets")
+    uri = unresolved_source(tmp_path / "source", indices=(17, None, -1, -2, 42))
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri)
+    reader = pm.PaimonLeRobotDataset(
+        conn.get_table("robot_frames"), delta_timestamps={"subtask_index": [0, 0.1]})
+    try:
+        nullable, complete = reader.get_items([0, 2])
+        assert isinstance(nullable["subtask_index"], list)
+        assert nullable["subtask_index"][1] is None
+        assert torch.is_tensor(complete["subtask_index"])
+        assert complete["subtask_index"].tolist() == [-1, -2]
+        batch = next(iter(reader.to_dataloader(batch_size=5, num_workers=0)))
+        assert batch["subtask_index"].tolist() == [
+            [17, -1], [-1, -1], [-1, -2], [-2, 42], [42, 42]]
+        assert batch["subtask_index_is_valid"].tolist() == [
+            [True, False], [False, False], [True, True], [True, True], [True, True]]
+        assert "subtask" not in batch
+    finally:
+        reader.close()
+
+
 def test_unresolved_view_drops_subtask_count(tmp_path):
     pytest.importorskip("torch")
     pytest.importorskip("datasets")
