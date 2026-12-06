@@ -166,7 +166,7 @@ components created.
 pip install 'pypaimon[lerobot]'
 ```
 
-Python 3.10–3.11 uses LeRobot 0.4.x; Python 3.12+ uses LeRobot 0.6.x.
+Python 3.10–3.11 uses LeRobot 0.4.x; Python 3.12+ uses LeRobot 0.7.x.
 
 ```python
 conn.load_from_lerobot(
@@ -504,6 +504,7 @@ episode statistics are appended to the episodes table. Image statistics use
 the encoded PNG frames and LeRobot's sampling, downsampling, CHW, and `[0,1]`
 normalization rules. Each flush aggregates the accepted episode statistics and
 replaces the Dataset row's global statistics; it does not rescan frame data.
+LeRobot 0.7 weights sampled image statistics by the full Episode length.
 
 `save_episode` accepts the current episode and writes it to a long-lived Paimon
 batch writer. The default `episodes_per_commit=-1` keeps all completed episodes

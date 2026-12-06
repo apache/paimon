@@ -804,6 +804,39 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
         )
 
     @unittest.skipUnless(Image is not None, "Pillow is required for image tests")
+    def test_sampled_image_statistics_match_native_episode_weights(self):
+        from lerobot.datasets.compute_stats import aggregate_stats, compute_episode_stats
+
+        features = {
+            "observation.image": {
+                "dtype": "image", "shape": (4, 5, 3),
+                "names": ["height", "width", "channels"],
+            },
+        }
+        writer = PaimonLeRobotWriter(
+            self.connection, "sampled_images", fps=30, features=features)
+        expected = []
+        for length, value in ((128, 32), (256, 192)):
+            pixels = np.full((4, 5, 3), value, dtype=np.uint8)
+            image_path = self.temp_dir / ("image_%d.png" % value)
+            Image.fromarray(pixels).save(image_path)
+            expected.append(compute_episode_stats(
+                {"observation.image": [str(image_path)] * length}, features))
+            for _ in range(length):
+                writer.add_frame({"observation.image": pixels, "task": "inspect"})
+            writer.save_episode()
+        writer.finalize()
+
+        episodes = sorted(_catalog_rows(self.connection, "sampled_images_episodes"),
+                          key=lambda row: row["episode_index"])
+        for episode, stats in zip(episodes, expected):
+            for name, value in stats["observation.image"].items():
+                np.testing.assert_allclose(episode["stats/observation.image/" + name], value)
+        actual = json.loads(_dataset_row(self.connection, "sampled_images")["stats"])
+        for name, value in aggregate_stats(expected)["observation.image"].items():
+            np.testing.assert_allclose(actual["observation.image"][name], value)
+
+    @unittest.skipUnless(Image is not None, "Pillow is required for image tests")
     def test_writes_raw_image_frame_as_png_blob(self):
         writer = PaimonLeRobotWriter(
             self.connection,

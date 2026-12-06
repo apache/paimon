@@ -25,6 +25,7 @@ from typing import Mapping, Optional, Sequence
 
 import numpy as np
 import pyarrow as pa
+from packaging.version import Version
 
 from pypaimon.catalog.catalog_exception import (
     DatabaseNotExistException,
@@ -164,6 +165,10 @@ def _image_stats(values):
         images.append(downsample(np.transpose(array, (2, 0, 1))))
     stats = get_feature_stats(
         np.stack(images), axis=(0, 2, 3), keepdims=True)
+    from lerobot import __version__ as lerobot_version
+    # LeRobot 0.7 weights sampled image estimates by the full episode length.
+    if Version(lerobot_version) >= Version("0.7"):
+        stats["count"] = np.array([len(values)])
     return {
         name: value if name == "count" else np.squeeze(
             value / 255.0, axis=0)
