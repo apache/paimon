@@ -460,11 +460,23 @@ class PaimonOptionTest extends PaimonSparkTestBase {
       sql("INSERT INTO t VALUES (1)")
       sql("INSERT INTO `t$branch_dev` VALUES (2)")
       sql("INSERT INTO `t$branch_dev` VALUES (3)")
+      sql(s"CALL paimon.sys.create_tag('$dbName0.`t$$branch_dev`', 'second_snapshot')")
+      val secondCommitMillis =
+        loadTable("t$branch_dev").snapshotManager().latestSnapshot().timeMillis()
+      sql("INSERT INTO `t$branch_dev` VALUES (4)")
 
       val tableOptions = s"spark.paimon.paimon.$dbName0.t"
       withSparkSQLConf(s"$tableOptions.branch" -> "dev") {
-        checkAnswer(sql("SELECT id FROM t"), Seq(Row(2), Row(3)))
+        checkAnswer(sql("SELECT id FROM t"), Seq(Row(2), Row(3), Row(4)))
         withSparkSQLConf(s"$tableOptions.scan.snapshot-id" -> "1") {
+          if (gteqSpark3_3) {
+            checkAnswer(
+              sql("SELECT id FROM t VERSION AS OF 'second_snapshot'"),
+              Seq(Row(2), Row(3)))
+            checkAnswer(
+              sql(s"SELECT id FROM t TIMESTAMP AS OF timestamp_millis($secondCommitMillis)"),
+              Seq(Row(2), Row(3)))
+          }
           checkAnswer(sql("SELECT id FROM t"), Row(2))
         }
       }
