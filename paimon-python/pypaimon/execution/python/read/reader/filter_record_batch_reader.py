@@ -16,6 +16,7 @@
 # under the License.
 
 import logging
+from functools import reduce
 from typing import Callable, List, Optional
 
 import pyarrow as pa
@@ -24,7 +25,7 @@ import pyarrow.dataset as ds
 import polars
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.push_down_utils import predicate_supports_arrow_filter
+from pypaimon.read.push_down_utils import has_array_predicate, predicate_supports_arrow_filter
 from pypaimon.read.reader.iface.record_batch_reader import (
     InternalRowWrapperIterator,
     RecordBatchReader,
@@ -99,6 +100,7 @@ class FilterRecordBatchReader(RecordBatchReader):
         self.predicate = predicate
         self.field_names = field_names
         self.schema_fields = schema_fields
+        self._has_array_predicate = has_array_predicate(predicate)
         # The predicate tests this view; rows are taken from the original batch.
         self._filter_view = filter_view
         comparison_fields = _comparison_fields(predicate)
@@ -124,6 +126,8 @@ class FilterRecordBatchReader(RecordBatchReader):
     def _filter_batch(self, batch: pa.RecordBatch) -> Optional[pa.RecordBatch]:
         view = batch if self._filter_view is None else self._filter_view(batch)
         filter_batch = self._coerce_comparison_types(view, batch)
+        if self._has_array_predicate:
+            return batch.filter(self._membership_mask(self.predicate, filter_batch))
         if not self._use_arrow_filter:
             return self._filter_batch_by_row(batch, filter_batch)
         expr = self.predicate.to_arrow(filter_batch.schema)
@@ -154,6 +158,20 @@ class FilterRecordBatchReader(RecordBatchReader):
             [result.column(i) for i in range(result.num_columns)],
             schema=result.schema,
         )
+
+    def _membership_mask(self, predicate, batch):
+        if predicate_supports_arrow_filter(predicate):
+            # Preserve Arrow comparisons for scalar conditions combined with array membership.
+            expr = predicate.to_arrow(batch.schema)
+            if expr is not None:
+                dataset = ds.InMemoryDataset(pa.Table.from_batches([batch]))
+                return dataset.to_table(columns={'match': expr}).column(0).combine_chunks()
+        if predicate.method in ('and', 'or'):
+            combine = pc.and_kleene if predicate.method == 'and' else pc.or_kleene
+            return reduce(combine, (self._membership_mask(child, batch) for child in predicate.literals))
+        tester = Predicate.testers[predicate.method]
+        return pa.array([tester.test_by_value(value.as_py(), predicate.literals)
+                         for value in batch.column(predicate.field)], type=pa.bool_())
 
     def _coerce_comparison_types(self, view, batch):
         # Cast columns a mask retyped, for the filter only; the output is unchanged.
