@@ -65,6 +65,7 @@ import org.apache.paimon.utils.RoaringNavigableMap64;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
@@ -1055,8 +1056,69 @@ public class FullTextSearchBuilderTest extends TableTestBase {
         for (int limit : new int[] {1, 10}) {
             assertThat(searchWithFilter(table, filter, limit).results()).containsExactly(1L);
         }
+        buildArrayIndex(table, tags, children, 0);
+        for (int limit : new int[] {1, 10}) {
+            RoaringNavigableMap64 rows = searchWithFilter(table, filter, limit).results();
+            if (refine || children.contains("value")) {
+                assertThat(rows).containsExactly(1L);
+            } else {
+                assertThat(rows).isEmpty();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    void testMixedArrayChildCoverage(String mode) throws Exception {
+        Identifier identifier = identifier("mixed_array_coverage");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column(TEXT_FIELD_NAME, DataTypes.STRING())
+                        .column(
+                                "tags",
+                                DataTypes.ARRAY(
+                                        RowType.of(
+                                                new DataField(10, "key", DataTypes.INT()),
+                                                new DataField(11, "value", DataTypes.INT()))))
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), mode)
+                        .option(CoreOptions.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA.key(), "false")
+                        .build(),
+                false);
+        FileStoreTable table = getTable(identifier);
+        String[] documents = {"paimon alpha", "paimon beta"};
+        GenericArray tags = new GenericArray(new Object[] {GenericRow.of(1, 7)});
+        write(
+                table,
+                GenericRow.of(0, BinaryString.fromString(documents[0]), tags),
+                GenericRow.of(1, BinaryString.fromString(documents[1]), tags));
+        buildAndCommitIndex(table, documents);
+        buildArrayIndex(table, new GenericArray[] {tags}, "key", 0);
+        buildArrayIndex(table, new GenericArray[] {tags}, "key,value", 1);
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate value = builder.arrayContains("tags.value", 7);
+        for (Predicate filter :
+                new Predicate[] {
+                    value, PredicateBuilder.and(builder.arrayContains("tags.key", 1), value)
+                }) {
+            if (mode.equals("fast")) {
+                assertThat(searchWithFilter(table, filter, 10).results()).containsExactly(1L);
+            } else {
+                assertThat(searchWithFilter(table, filter, 10).results()).containsExactly(0L, 1L);
+            }
+        }
+    }
+
+    private void buildArrayIndex(
+            FileStoreTable table, GenericArray[] tags, String children, long firstRow)
+            throws Exception {
         DataField tagsField = table.rowType().getField("tags");
         Options options = table.coreOptions().toConfiguration();
+        options.setString("fields.tags.index-options", "{\"fields\":\"" + children + "\"}");
         MultiValueGlobalIndexer indexer = new MultiValueGlobalIndexer(tagsField, options, false);
         List<Map.Entry<Object, Long>> keys = new ArrayList<>();
         for (int i = 0; i < tags.length; i++) {
@@ -1081,10 +1143,10 @@ public class FullTextSearchBuilderTest extends TableTestBase {
                 GlobalIndexBuilderUtils.toIndexFileMetas(
                         table.fileIO(),
                         table.coreOptions(),
-                        new Range(0, 1),
+                        new Range(firstRow, firstRow + tags.length - 1),
                         tagsField.id(),
                         "multivalue",
-                        writer.finish(2));
+                        writer.finish(tags.length));
         try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
             commit.commit(
                     Collections.singletonList(
@@ -1094,14 +1156,6 @@ public class FullTextSearchBuilderTest extends TableTestBase {
                                     null,
                                     DataIncrement.indexIncrement(indexFiles),
                                     CompactIncrement.emptyIncrement())));
-        }
-        for (int limit : new int[] {1, 10}) {
-            RoaringNavigableMap64 rows = searchWithFilter(table, filter, limit).results();
-            if (refine || children.contains("value")) {
-                assertThat(rows).containsExactly(1L);
-            } else {
-                assertThat(rows).isEmpty();
-            }
         }
     }
 
