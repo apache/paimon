@@ -290,7 +290,8 @@ class CompositeBTreePredicateTest {
                                         GenericRow.of(BinaryString.fromString(first), firstNumber)),
                                 serializer.serialize(
                                         GenericRow.of(BinaryString.fromString(last), lastNumber)),
-                                false)
+                                false,
+                                null)
                         .serialize();
         return new GlobalIndexIOMeta(new Path(name), 1, metadata);
     }

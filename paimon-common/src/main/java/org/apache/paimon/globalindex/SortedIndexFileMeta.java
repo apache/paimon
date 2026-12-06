@@ -40,29 +40,19 @@ public class SortedIndexFileMeta {
     private final boolean ambiguousNullBounds;
 
     public SortedIndexFileMeta(
-            @Nullable byte[] firstKey, @Nullable byte[] lastKey, boolean hasNulls) {
-        this(firstKey, lastKey, hasNulls, false);
+            @Nullable byte[] firstKey,
+            @Nullable byte[] lastKey,
+            boolean hasNulls,
+            @Nullable int[] indexedChildFieldIds) {
+        this(firstKey, lastKey, hasNulls, false, indexedChildFieldIds);
     }
 
     private SortedIndexFileMeta(
             @Nullable byte[] firstKey,
             @Nullable byte[] lastKey,
             boolean hasNulls,
-            boolean ambiguousNullBounds) {
-        this(firstKey, lastKey, hasNulls, ambiguousNullBounds, null);
-    }
-
-    public SortedIndexFileMeta(
-            byte[] firstKey, byte[] lastKey, boolean hasNulls, int[] indexedChildFieldIds) {
-        this(firstKey, lastKey, hasNulls, false, indexedChildFieldIds);
-    }
-
-    private SortedIndexFileMeta(
-            byte[] firstKey,
-            byte[] lastKey,
-            boolean hasNulls,
             boolean ambiguousNullBounds,
-            int[] indexedChildFieldIds) {
+            @Nullable int[] indexedChildFieldIds) {
         this.indexedChildFieldIds =
                 indexedChildFieldIds == null ? null : indexedChildFieldIds.clone();
         this.ambiguousNullBounds = ambiguousNullBounds;
@@ -167,7 +157,7 @@ public class SortedIndexFileMeta {
         } else if (firstKeyLength == 0 && lastKeyLength == 0 && hasNulls) {
             // These bytes also represent empty non-null keys together with nulls. Readers must
             // inspect the index file instead of treating this metadata as proof of all-null data.
-            return new SortedIndexFileMeta(null, null, true, true);
+            return new SortedIndexFileMeta(null, null, true, true, null);
         }
         int[] children = null;
         if (sliceInput.available() > 0) {

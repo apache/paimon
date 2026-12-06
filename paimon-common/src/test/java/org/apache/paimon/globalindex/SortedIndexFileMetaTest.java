@@ -48,7 +48,7 @@ class SortedIndexFileMetaTest {
     void testChildCoverageExtension() {
         byte[] first = {1};
         byte[] last = {9};
-        SortedIndexFileMeta legacy = new SortedIndexFileMeta(first, last, false);
+        SortedIndexFileMeta legacy = new SortedIndexFileMeta(first, last, false, null);
         assertThat(roundTrip(legacy).indexedChildFieldIds()).isNull();
         SortedIndexFileMeta extended =
                 new SortedIndexFileMeta(first, last, false, new int[] {10, 12});
@@ -83,7 +83,8 @@ class SortedIndexFileMetaTest {
     void testEmptyFirstKey() {
         byte[] lastKey = new byte[] {1, 2, 3};
 
-        SortedIndexFileMeta meta = roundTrip(new SortedIndexFileMeta(new byte[0], lastKey, false));
+        SortedIndexFileMeta meta =
+                roundTrip(new SortedIndexFileMeta(new byte[0], lastKey, false, null));
 
         assertThat(meta.getFirstKey()).isEmpty();
         assertThat(meta.getLastKey()).containsExactly(lastKey);
@@ -94,7 +95,7 @@ class SortedIndexFileMetaTest {
     @Test
     void testEmptyFirstAndLastKeyWithNulls() {
         SortedIndexFileMeta meta =
-                roundTrip(new SortedIndexFileMeta(new byte[0], new byte[0], true));
+                roundTrip(new SortedIndexFileMeta(new byte[0], new byte[0], true, null));
 
         assertThat(meta.getFirstKey()).isEmpty();
         assertThat(meta.getLastKey()).isEmpty();
@@ -104,7 +105,7 @@ class SortedIndexFileMetaTest {
 
     @Test
     void testOnlyNulls() {
-        SortedIndexFileMeta meta = roundTrip(new SortedIndexFileMeta(null, null, true));
+        SortedIndexFileMeta meta = roundTrip(new SortedIndexFileMeta(null, null, true, null));
 
         assertThat(meta.getFirstKey()).isNull();
         assertThat(meta.getLastKey()).isNull();

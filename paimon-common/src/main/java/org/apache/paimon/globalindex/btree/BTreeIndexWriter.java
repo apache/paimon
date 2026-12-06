@@ -228,7 +228,8 @@ public class BTreeIndexWriter implements GlobalIndexSingleColumnWriter, Closeabl
                 new SortedIndexFileMeta(
                                 firstKey == null ? null : keySerializer.serialize(firstKey),
                                 lastKey == null ? null : keySerializer.serialize(lastKey),
-                                nullBitmap.initialized())
+                                nullBitmap.initialized(),
+                                null)
                         .serialize();
         return Collections.singletonList(new ResultEntry(filePath, rowCount, metaBytes));
     }

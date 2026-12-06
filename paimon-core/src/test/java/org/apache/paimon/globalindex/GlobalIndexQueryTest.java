@@ -207,7 +207,7 @@ class GlobalIndexQueryTest {
                                     99,
                                     0,
                                     null,
-                                    new SortedIndexFileMeta(first, last, false).serialize()),
+                                    new SortedIndexFileMeta(first, last, false, null).serialize()),
                             null));
         }
         IndexPathFactory paths = mock(IndexPathFactory.class);
@@ -784,7 +784,7 @@ class GlobalIndexQueryTest {
                                 99,
                                 0,
                                 null,
-                                new SortedIndexFileMeta(key, key, false).serialize()),
+                                new SortedIndexFileMeta(key, key, false, null).serialize()),
                         null);
         IndexFileMeta otherType = indexFile("custom-index", "single", 0, 99, 1, null);
         IndexPathFactory paths = mock(IndexPathFactory.class);
@@ -982,7 +982,7 @@ class GlobalIndexQueryTest {
                                 lastRow,
                                 0,
                                 null,
-                                new SortedIndexFileMeta(key, key, false).serialize()),
+                                new SortedIndexFileMeta(key, key, false, null).serialize()),
                         null);
         IndexPathFactory paths =
                 new IndexPathFactory() {

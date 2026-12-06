@@ -203,7 +203,7 @@ public class BTreeTopNIndexFileSelectorTest {
     private IndexFileMeta file(
             String fileName, Integer firstKey, Integer lastKey, boolean hasNulls, long rowCount) {
         SortedIndexFileMeta sortedMeta =
-                new SortedIndexFileMeta(serialize(firstKey), serialize(lastKey), hasNulls);
+                new SortedIndexFileMeta(serialize(firstKey), serialize(lastKey), hasNulls, null);
         return new IndexFileMeta(
                 "btree",
                 fileName,
