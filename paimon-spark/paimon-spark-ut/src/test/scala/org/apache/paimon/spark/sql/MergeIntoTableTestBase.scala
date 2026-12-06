@@ -1893,6 +1893,34 @@ trait MergeIntoAppendTableTest extends PaimonSparkTestBase with PaimonAppendTabl
     }
   }
 
+  test("Paimon MergeInto: rewriting files of a fixed-bucket append table does not compact them") {
+    for (fullCompaction <- Seq(false, true)) {
+      withTable("t") {
+        val props = if (fullCompaction) ", 'full-compaction.delta-commits' = '1'" else ""
+        sql(
+          s"CREATE TABLE t (id INT, v STRING) TBLPROPERTIES ('bucket' = '1', 'bucket-key' = 'id'$props)")
+        sql("INSERT INTO t VALUES (1, 'a'), (5, 'e')")
+        // With the rewritten file the bucket holds 5 files, the default compaction.min.file-num.
+        Seq(2, 3, 4).foreach(i => sql(s"INSERT INTO t VALUES ($i, 'v$i')"))
+        val table = loadTable("t")
+        val before = table.latestSnapshot().get().id
+
+        sql("""
+              |MERGE INTO t
+              |USING (SELECT 1 AS id) s
+              |ON t.id = s.id
+              |WHEN MATCHED THEN UPDATE SET v = 'x'
+              |""".stripMargin)
+        checkAnswer(
+          sql("SELECT * FROM t ORDER BY id"),
+          Seq(Row(1, "x"), Row(2, "v2"), Row(3, "v3"), Row(4, "v4"), Row(5, "e")))
+        val latestSnapshot = table.latestSnapshot().get()
+        assert(latestSnapshot.id == before + 1)
+        assert(latestSnapshot.commitKind.equals(Snapshot.CommitKind.OVERWRITE))
+      }
+    }
+  }
+
   test("Paimon MergeInto: concurrent merge and compact") {
     for (dvEnabled <- Seq("true", "false")) {
       val className = getClass.getSimpleName
