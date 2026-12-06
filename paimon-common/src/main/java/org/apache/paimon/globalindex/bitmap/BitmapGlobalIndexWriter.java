@@ -117,7 +117,8 @@ public class BitmapGlobalIndexWriter implements GlobalIndexSingleColumnWriter, C
                 new SortedIndexFileMeta(
                                 firstKey == null ? null : keySerializer.serialize(firstKey),
                                 lastKey == null ? null : keySerializer.serialize(lastKey),
-                                !nullRows.isEmpty())
+                                !nullRows.isEmpty(),
+                                null)
                         .serialize();
         return Collections.singletonList(new ResultEntry(filePath, rowCount, meta));
     }

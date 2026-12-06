@@ -190,7 +190,9 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
                                 snapshotReader.snapshotManager().fileIO(),
                                 snapshotReader.pathFactory(),
                                 rowType,
-                                options().toConfiguration())
+                                options().toConfiguration(),
+                                schemaManager,
+                                dataSplits)
                         : readerFactory;
         PrimaryKeySortedIndexScan.EvaluatedPlan evaluated =
                 PrimaryKeySortedIndexScan.evaluate(

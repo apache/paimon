@@ -46,17 +46,21 @@ public class SortedFileMetaSelectorTest {
         MemorySliceOutput sliceOutput = new MemorySliceOutput(4);
 
         SortedIndexFileMeta meta1 =
-                new SortedIndexFileMeta(writeInt(1, sliceOutput), writeInt(10, sliceOutput), true);
+                new SortedIndexFileMeta(
+                        writeInt(1, sliceOutput), writeInt(10, sliceOutput), true, null);
         SortedIndexFileMeta meta2 =
                 new SortedIndexFileMeta(
-                        writeInt(15, sliceOutput), writeInt(20, sliceOutput), false);
+                        writeInt(15, sliceOutput), writeInt(20, sliceOutput), false, null);
         SortedIndexFileMeta meta3 =
-                new SortedIndexFileMeta(writeInt(21, sliceOutput), writeInt(30, sliceOutput), true);
+                new SortedIndexFileMeta(
+                        writeInt(21, sliceOutput), writeInt(30, sliceOutput), true, null);
         SortedIndexFileMeta meta4 =
-                new SortedIndexFileMeta(writeInt(1, sliceOutput), writeInt(5, sliceOutput), false);
+                new SortedIndexFileMeta(
+                        writeInt(1, sliceOutput), writeInt(5, sliceOutput), false, null);
         SortedIndexFileMeta meta5 =
-                new SortedIndexFileMeta(writeInt(19, sliceOutput), writeInt(25, sliceOutput), true);
-        SortedIndexFileMeta meta6 = new SortedIndexFileMeta(null, null, true);
+                new SortedIndexFileMeta(
+                        writeInt(19, sliceOutput), writeInt(25, sliceOutput), true, null);
+        SortedIndexFileMeta meta6 = new SortedIndexFileMeta(null, null, true, null);
 
         files =
                 Arrays.asList(
@@ -273,7 +277,7 @@ public class SortedFileMetaSelectorTest {
                         new GlobalIndexIOMeta(
                                 new Path("file4"),
                                 1,
-                                new SortedIndexFileMeta(null, null, true).serialize()));
+                                new SortedIndexFileMeta(null, null, true, null).serialize()));
         SortedFileMetaSelector selector = new SortedFileMetaSelector(stringFiles, serializer);
 
         Optional<List<GlobalIndexIOMeta>> result;
@@ -340,7 +344,8 @@ public class SortedFileMetaSelectorTest {
                 new SortedIndexFileMeta(
                         serializer.serialize(str(firstKey)),
                         serializer.serialize(str(lastKey)),
-                        hasNulls);
+                        hasNulls,
+                        null);
         return new GlobalIndexIOMeta(new Path(fileName), 1, meta.serialize());
     }
 
@@ -357,13 +362,14 @@ public class SortedFileMetaSelectorTest {
         byte[] normalKey = serializer.serialize(BinaryString.fromString("www.example.com"));
 
         SortedIndexFileMeta metaWithEmptyFirstKey =
-                new SortedIndexFileMeta(emptyKey, normalKey, false);
+                new SortedIndexFileMeta(emptyKey, normalKey, false, null);
         SortedIndexFileMeta metaWithNormalKeys =
                 new SortedIndexFileMeta(
                         serializer.serialize(BinaryString.fromString("aaa.com")),
                         serializer.serialize(BinaryString.fromString("zzz.com")),
-                        false);
-        SortedIndexFileMeta metaOnlyNulls = new SortedIndexFileMeta(null, null, true);
+                        false,
+                        null);
+        SortedIndexFileMeta metaOnlyNulls = new SortedIndexFileMeta(null, null, true, null);
 
         List<GlobalIndexIOMeta> testFiles =
                 Arrays.asList(

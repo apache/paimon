@@ -96,6 +96,36 @@ Evolution splits. SQL engines use the index after their connector translates an 
 expression to Paimon's `ARRAY_CONTAINS`, `ARRAYS_OVERLAP`, or `ARRAY_CONTAINS_ALL` predicate; that
 connector translation is separate from the Core index implementation.
 
+## Fields of Array Elements
+
+For `tags ARRAY<ROW<tag_id BIGINT, tag_value STRING>>`, use Flink and select scalar children:
+
+```sql
+ALTER TABLE db.my_table SET (
+    'fields.tags.index-options' = '{"fields":"tag_id,tag_value"}'
+);
+CALL sys.create_global_index(
+    table => 'db.my_table', index_column => 'tags', index_type => 'multivalue'
+);
+```
+
+```java
+Transform tagIds = predicates.arrayField(tagsFieldIndex, "tag_id");
+Predicate filter = predicates.arrayContains(tagIds, 123L);
+```
+
+`arraysOverlap` and `arrayContainsAll` reuse the same projection.
+`arrayContains("tags.tag_id", 123L)` is a shorthand. Configure each array column separately with
+`fields.<column>.index-options`; its `fields` entry selects the indexed children.
+In predicate JSON, use strings for Decimal and floating-point literals, integer tokens for integers,
+and Base64 strings for binary literals. Out-of-range integers and floating-point values, and
+sub-millisecond TIME literals, are rejected. Decimal literals not exactly representable by the
+field type match no elements.
+Unselected fields are ignored; incomplete child-field coverage falls back to scanning.
+Drop and rebuild to index additional children. Spark ROW-array builds are not supported.
+Conditions on different children may match different elements; same-element conjunctions,
+ranges, and full-text search are not supported.
+
 ## Drop the Index
 
 ```sql

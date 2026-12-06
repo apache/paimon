@@ -132,7 +132,8 @@ final class ContainsRefinementEvaluator {
                                                     new GlobalIndexEvaluator.Evaluation(
                                                             GlobalIndexResult.createEmpty(),
                                                             emptyResultFields,
-                                                            null)));
+                                                            null,
+                                                            true)));
                                 }
                             }
                             List<ContainsGroup> groupedContains = new ArrayList<>(groups.values());
@@ -171,7 +172,8 @@ final class ContainsRefinementEvaluator {
                                                                                 GlobalIndexResult
                                                                                         .createEmpty(),
                                                                                 emptyResultFields,
-                                                                                null)));
+                                                                                null,
+                                                                                true)));
                                                     }
                                                 }
 
@@ -201,8 +203,7 @@ final class ContainsRefinementEvaluator {
                                                                                             exactFutures
                                                                                                             .size()
                                                                                                     + 1);
-                                                                    if (remainingEvaluation
-                                                                            .isPresent()) {
+                                                                    if (!remaining.isEmpty()) {
                                                                         results.add(
                                                                                 remainingEvaluation);
                                                                     }
@@ -272,7 +273,8 @@ final class ContainsRefinementEvaluator {
                                                 new GlobalIndexEvaluator.Evaluation(
                                                         value,
                                                         Collections.singleton(group.fieldId),
-                                                        null)));
+                                                        null,
+                                                        true)));
     }
 
     private CompletableFuture<Optional<GlobalIndexResult>> intersectReaderResults(

@@ -29,6 +29,9 @@ import org.apache.paimon.index.IndexPathFactory;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.predicate.ArrayFieldTransform;
+import org.apache.paimon.predicate.CompoundPredicate;
+import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.table.FileStoreTable;
@@ -420,15 +423,18 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
     }
 
     public Optional<GlobalIndexEvaluator.Evaluation> scanWithCoverage(Predicate predicate) {
+        boolean arrayField = hasArrayFieldPredicate(predicate);
         GlobalIndexQuery query =
                 predicate == null
-                                || indexFiles.stream()
-                                        .noneMatch(
-                                                DataEvolutionGlobalIndexScanner::isMultiFieldIndex)
+                                || (!arrayField
+                                        && indexFiles.stream()
+                                                .noneMatch(
+                                                        DataEvolutionGlobalIndexScanner
+                                                                ::isMultiFieldIndex))
                         ? null
                         : GlobalIndexQuery.create(
                                 rowType, predicate, indexFiles, indexPathFactory, options);
-        if (query != null && query.hasCompositeQuery()) {
+        if (query != null && (arrayField || query.hasCompositeQuery())) {
             try {
                 return query.evaluateWithCoverage(
                         fileIO,
@@ -441,6 +447,16 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             }
         }
         return globalIndexEvaluator.evaluateWithContributingFields(predicate);
+    }
+
+    public static boolean hasArrayFieldPredicate(Predicate predicate) {
+        if (predicate instanceof LeafPredicate) {
+            return ((LeafPredicate) predicate).transform() instanceof ArrayFieldTransform;
+        }
+        return predicate instanceof CompoundPredicate
+                && ((CompoundPredicate) predicate)
+                        .children().stream()
+                                .anyMatch(DataEvolutionGlobalIndexScanner::hasArrayFieldPredicate);
     }
 
     public Optional<GlobalIndexResult> scan(TopN topN) {
@@ -464,7 +480,8 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                         ? null
                         : GlobalIndexQuery.create(
                                 rowType, predicate, indexFiles, indexPathFactory, options);
-        if (query != null && query.hasCompositeQuery() && query.hasScalarQuery()) {
+        if (hasArrayFieldPredicate(predicate)
+                || (query != null && query.hasCompositeQuery() && query.hasScalarQuery())) {
             // Scalar shards can decline a predicate at runtime, so the legacy API must use
             // evaluated coverage as well. Internal callers retain the evaluation directly.
             Optional<GlobalIndexEvaluator.Evaluation> evaluation = scanWithCoverage(predicate);

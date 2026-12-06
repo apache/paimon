@@ -38,6 +38,7 @@ import java.util.Collections;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link SortedIndexFileMeta}. */
 class SortedIndexFileMetaTest {
@@ -45,10 +46,61 @@ class SortedIndexFileMetaTest {
     @TempDir private java.nio.file.Path tempPath;
 
     @Test
+    void testChildCoverageExtension() {
+        byte[] first = {1};
+        byte[] last = {9};
+        SortedIndexFileMeta legacy = new SortedIndexFileMeta(first, last, false, null);
+        assertThat(roundTrip(legacy).indexedChildFieldIds()).isNull();
+        SortedIndexFileMeta extended =
+                new SortedIndexFileMeta(first, last, false, new int[] {10, 12});
+        assertThat(roundTrip(extended).indexedChildFieldIds()).containsExactly(10, 12);
+        assertThat(java.util.Arrays.copyOf(extended.serialize(), legacy.serialize().length))
+                .isEqualTo(legacy.serialize());
+        int[] copy = extended.indexedChildFieldIds();
+        copy[0] = 99;
+        assertThat(extended.indexedChildFieldIds()).containsExactly(10, 12);
+    }
+
+    @Test
+    void testTruncatedChildCoverageHeader() {
+        byte[] base =
+                new SortedIndexFileMeta(new byte[] {1}, new byte[] {9}, false, null).serialize();
+        byte[] extended =
+                new SortedIndexFileMeta(new byte[] {1}, new byte[] {9}, false, new int[] {10})
+                        .serialize();
+        for (int remaining = 1; remaining < 8; remaining++) {
+            byte[] truncated = java.util.Arrays.copyOf(extended, base.length + remaining);
+            assertThatThrownBy(() -> SortedIndexFileMeta.deserialize(truncated))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Truncated multivalue child metadata header");
+        }
+    }
+
+    @Test
+    void testBinaryKeyOrdering() {
+        KeySerializer serializer = KeySerializer.create(org.apache.paimon.types.DataTypes.BYTES());
+        byte[] key = {0, (byte) 255, 1};
+        assertThat(
+                        (byte[])
+                                serializer.deserialize(
+                                        org.apache.paimon.memory.MemorySlice.wrap(
+                                                serializer.serialize(key))))
+                .isEqualTo(key);
+        assertThat(
+                        serializer
+                                .createComparator()
+                                .compare(
+                                        serializer.serialize(new byte[] {127}),
+                                        serializer.serialize(new byte[] {(byte) 128})))
+                .isNegative();
+    }
+
+    @Test
     void testEmptyFirstKey() {
         byte[] lastKey = new byte[] {1, 2, 3};
 
-        SortedIndexFileMeta meta = roundTrip(new SortedIndexFileMeta(new byte[0], lastKey, false));
+        SortedIndexFileMeta meta =
+                roundTrip(new SortedIndexFileMeta(new byte[0], lastKey, false, null));
 
         assertThat(meta.getFirstKey()).isEmpty();
         assertThat(meta.getLastKey()).containsExactly(lastKey);
@@ -59,7 +111,7 @@ class SortedIndexFileMetaTest {
     @Test
     void testEmptyFirstAndLastKeyWithNulls() {
         SortedIndexFileMeta meta =
-                roundTrip(new SortedIndexFileMeta(new byte[0], new byte[0], true));
+                roundTrip(new SortedIndexFileMeta(new byte[0], new byte[0], true, null));
 
         assertThat(meta.getFirstKey()).isEmpty();
         assertThat(meta.getLastKey()).isEmpty();
@@ -69,7 +121,7 @@ class SortedIndexFileMetaTest {
 
     @Test
     void testOnlyNulls() {
-        SortedIndexFileMeta meta = roundTrip(new SortedIndexFileMeta(null, null, true));
+        SortedIndexFileMeta meta = roundTrip(new SortedIndexFileMeta(null, null, true, null));
 
         assertThat(meta.getFirstKey()).isNull();
         assertThat(meta.getLastKey()).isNull();

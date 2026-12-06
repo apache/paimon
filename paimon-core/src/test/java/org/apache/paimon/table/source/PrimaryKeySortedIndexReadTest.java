@@ -311,6 +311,54 @@ class PrimaryKeySortedIndexReadTest extends TableTestBase {
     }
 
     @Test
+    void testArrayChildWideningFallsBackToData() throws Exception {
+        catalog.createTable(
+                identifier(),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column(
+                                "tags",
+                                DataTypes.ARRAY(
+                                        DataTypes.ROW(
+                                                DataTypes.FIELD(2, "tag_id", DataTypes.INT()))))
+                        .primaryKey("id")
+                        .option(CoreOptions.BUCKET.key(), "1")
+                        .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true")
+                        .option(CoreOptions.GLOBAL_INDEX_MULTIVALUE_INDEX_COLUMNS.key(), "tags")
+                        .option("fields.tags.index-options", "{\"fields\":\"tag_id\"}")
+                        .build(),
+                false);
+        FileStoreTable table = getTableDefault();
+        write(
+                table,
+                ioManager,
+                GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(7)})));
+        write(
+                table,
+                ioManager,
+                GenericRow.of(2, new GenericArray(new Object[] {GenericRow.of(8)})));
+        compact(table, BinaryRow.EMPTY_ROW, 0, ioManager, true);
+        assertThat(sourcePayloads(table)).isNotEmpty();
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.updateColumnType(
+                        new String[] {"tags", "element", "tag_id"}, DataTypes.BIGINT(), false),
+                false);
+        table = getTableDefault();
+        ReadBuilder read =
+                table.newReadBuilder()
+                        .withFilter(
+                                new PredicateBuilder(table.rowType())
+                                        .arrayContains("tags.tag_id", 7L));
+        List<Integer> ids = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                read.newRead().executeFilter().createReader(read.newScan().plan())) {
+            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+        }
+        assertThat(ids).containsExactly(1);
+    }
+
+    @Test
     void testReadWithMultiValueIndex() throws Exception {
         Schema schema =
                 Schema.newBuilder()

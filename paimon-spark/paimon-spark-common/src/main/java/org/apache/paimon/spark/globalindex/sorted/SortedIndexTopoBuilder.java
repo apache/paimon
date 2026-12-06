@@ -130,6 +130,13 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
             List<DataField> extraFields,
             Options options)
             throws IOException {
+        if ("multivalue".equals(indexType)
+                && indexField.type() instanceof org.apache.paimon.types.ArrayType
+                && ((org.apache.paimon.types.ArrayType) indexField.type()).getElementType()
+                        instanceof RowType) {
+            throw new UnsupportedOperationException(
+                    "Spark does not yet build ARRAY<ROW> multivalue indexes; use Flink.");
+        }
         extraFields = extraFields == null ? Collections.emptyList() : extraFields;
         List<DataField> indexFields = new ArrayList<>();
         indexFields.add(indexField);

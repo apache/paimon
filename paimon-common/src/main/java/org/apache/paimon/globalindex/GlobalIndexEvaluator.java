@@ -19,6 +19,7 @@
 package org.apache.paimon.globalindex;
 
 import org.apache.paimon.predicate.And;
+import org.apache.paimon.predicate.ArrayFieldTransform;
 import org.apache.paimon.predicate.BBoxIntersects;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.Equal;
@@ -148,6 +149,17 @@ public class GlobalIndexEvaluator implements Closeable {
 
     private CompletableFuture<Optional<Evaluation>> visitLeafAsync(LeafPredicate predicate) {
         LeafPredicate lookup = indexLookup(predicate);
+        if (lookup.transform() instanceof ArrayFieldTransform) {
+            ArrayFieldTransform transform = (ArrayFieldTransform) lookup.transform();
+            return visitFieldAsync(
+                    transform.fieldRef(),
+                    reader ->
+                            reader.visitArrayField(
+                                    transform.fieldRef(),
+                                    transform.fieldId(),
+                                    lookup.function(),
+                                    lookup.literals()));
+        }
         Optional<FieldRef> fieldRefOptional = lookup.fieldRefOptional();
         if (!fieldRefOptional.isPresent()) {
             return CompletableFuture.completedFuture(Optional.empty());
@@ -202,7 +214,10 @@ public class GlobalIndexEvaluator implements Closeable {
                             return compoundResult.map(
                                     result ->
                                             new Evaluation(
-                                                    result, Collections.singleton(fieldId), null));
+                                                    result,
+                                                    Collections.singleton(fieldId),
+                                                    null,
+                                                    true));
                         });
     }
 
@@ -283,6 +298,7 @@ public class GlobalIndexEvaluator implements Closeable {
     private Optional<Evaluation> combineResults(
             List<Optional<Evaluation>> results, CompoundPredicate predicate) {
         Set<Integer> contributingFieldIds = new HashSet<>();
+        boolean allPredicatesEvaluated = true;
         if (predicate.function() instanceof Or) {
             GlobalIndexResult compoundResult = GlobalIndexResult.createEmpty();
             for (Optional<Evaluation> child : results) {
@@ -291,8 +307,11 @@ public class GlobalIndexEvaluator implements Closeable {
                 }
                 compoundResult = compoundResult.or(child.get().result());
                 contributingFieldIds.addAll(child.get().contributingFieldIds());
+                allPredicatesEvaluated &= child.get().allPredicatesEvaluated();
             }
-            return Optional.of(new Evaluation(compoundResult, contributingFieldIds, null));
+            return Optional.of(
+                    new Evaluation(
+                            compoundResult, contributingFieldIds, null, allPredicatesEvaluated));
         } else {
             Optional<GlobalIndexResult> compoundResult = Optional.empty();
             for (Optional<Evaluation> child : results) {
@@ -304,12 +323,18 @@ public class GlobalIndexEvaluator implements Closeable {
                         compoundResult = Optional.of(child.get().result());
                     }
                     contributingFieldIds.addAll(child.get().contributingFieldIds());
+                    allPredicatesEvaluated &= child.get().allPredicatesEvaluated();
+                } else {
+                    allPredicatesEvaluated = false;
                 }
                 if (compoundResult.isPresent() && compoundResult.get().results().isEmpty()) {
+                    // An empty intersection decides this branch regardless of later conjuncts.
                     break;
                 }
             }
-            return compoundResult.map(result -> new Evaluation(result, contributingFieldIds, null));
+            final boolean complete = allPredicatesEvaluated;
+            return compoundResult.map(
+                    result -> new Evaluation(result, contributingFieldIds, null, complete));
         }
     }
 
@@ -321,12 +346,15 @@ public class GlobalIndexEvaluator implements Closeable {
         private final GlobalIndexResult result;
         private final Set<Integer> contributingFieldIds;
         @Nullable private final List<Range> coveredRanges;
+        private final boolean allPredicatesEvaluated;
 
         Evaluation(
                 GlobalIndexResult result,
                 Collection<Integer> contributingFieldIds,
-                @Nullable List<Range> coveredRanges) {
+                @Nullable List<Range> coveredRanges,
+                boolean allPredicatesEvaluated) {
             this.result = result;
+            this.allPredicatesEvaluated = allPredicatesEvaluated;
             this.coveredRanges =
                     coveredRanges == null
                             ? null
@@ -342,6 +370,13 @@ public class GlobalIndexEvaluator implements Closeable {
         @Nullable
         public List<Range> coveredRanges() {
             return coveredRanges;
+        }
+
+        /**
+         * Whether evaluation retained every condition; this does not guarantee exact index matches.
+         */
+        public boolean allPredicatesEvaluated() {
+            return allPredicatesEvaluated;
         }
 
         public Set<Integer> contributingFieldIds() {

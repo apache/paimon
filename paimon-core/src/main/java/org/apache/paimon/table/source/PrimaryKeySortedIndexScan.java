@@ -32,6 +32,7 @@ import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexPathFactory;
 import org.apache.paimon.index.pk.PrimaryKeyIndexDefinition;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourceFile;
+import org.apache.paimon.index.pk.PrimaryKeyIndexSourceMeta;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourcePolicy;
 import org.apache.paimon.index.pksorted.PkSortedBucketIndexState;
 import org.apache.paimon.index.pksorted.PkSortedIndexGroup;
@@ -40,7 +41,9 @@ import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.predicate.LeafFunction;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.FileStorePathFactory;
 import org.apache.paimon.utils.FutureUtils;
@@ -94,12 +97,41 @@ public final class PrimaryKeySortedIndexScan {
     }
 
     static ReaderFactory readerFactory(
-            FileIO fileIO, FileStorePathFactory pathFactory, RowType rowType, Options options) {
+            FileIO fileIO,
+            FileStorePathFactory pathFactory,
+            RowType rowType,
+            Options options,
+            SchemaManager schemaManager,
+            List<DataSplit> dataSplits) {
+        Map<String, DataFileMeta> sources = new HashMap<>();
+        Map<Long, RowType> schemas = new ConcurrentHashMap<>();
+        for (DataSplit split : dataSplits) {
+            for (DataFileMeta source : split.dataFiles()) {
+                sources.put(source.fileName(), source);
+            }
+        }
         IndexFilePathFactories pathFactories = new IndexFilePathFactories(pathFactory);
         ExecutorService executor =
                 GlobalIndexReadThreadPool.getExecutorService(options.get(GLOBAL_INDEX_THREAD_NUM));
         GlobalIndexFileReader fileReader = meta -> fileIO.newInputStream(meta.filePath());
         return (file, definition, payloads, totalRowCount) -> {
+            // A source group can span several schemas. Never encode a lookup using a widened
+            // type against an index whose source type differs; the caller falls back to data.
+            for (IndexFileMeta payload : payloads) {
+                for (PrimaryKeyIndexSourceFile source :
+                        PrimaryKeyIndexSourceMeta.fromIndexFile(payload).sourceFiles()) {
+                    DataFileMeta sourceFile = checkNotNull(sources.get(source.fileName()));
+                    checkArgument(
+                            schemas.computeIfAbsent(
+                                            sourceFile.schemaId(),
+                                            id -> schemaManager.schema(id).logicalRowType())
+                                    .getField(definition.fieldId())
+                                    .type()
+                                    .equals(rowType.getField(definition.fieldId()).type()),
+                            "Index source field type changed for %s",
+                            source.fileName());
+                }
+            }
             IndexPathFactory indexPathFactory =
                     pathFactories.get(file.sourceSplit().partition(), file.sourceSplit().bucket());
             List<GlobalIndexIOMeta> ioMetas = new ArrayList<>(payloads.size());
@@ -463,6 +495,14 @@ public final class PrimaryKeySortedIndexScan {
         }
 
         @Override
+        public CompletableFuture<Optional<GlobalIndexResult>> visitArrayField(
+                FieldRef fieldRef, int fieldId, LeafFunction function, List<Object> literals) {
+            return query(
+                    QueryKey.of(QueryOperation.ARRAY_FIELD, fieldRef, fieldId, function, literals),
+                    () -> reader().visitArrayField(fieldRef, fieldId, function, literals));
+        }
+
+        @Override
         public CompletableFuture<Optional<GlobalIndexResult>> visitArraysOverlap(
                 FieldRef fieldRef, List<Object> literals) {
             return query(
@@ -660,6 +700,7 @@ public final class PrimaryKeySortedIndexScan {
         ENDS_WITH,
         CONTAINS,
         ARRAY_CONTAINS,
+        ARRAY_FIELD,
         ARRAYS_OVERLAP,
         ARRAY_CONTAINS_ALL,
         LIKE,
@@ -760,6 +801,12 @@ public final class PrimaryKeySortedIndexScan {
         public CompletableFuture<Optional<GlobalIndexResult>> visitArrayContains(
                 FieldRef fieldRef, Object literal) {
             return localize(wrapped.visitArrayContains(fieldRef, literal));
+        }
+
+        @Override
+        public CompletableFuture<Optional<GlobalIndexResult>> visitArrayField(
+                FieldRef fieldRef, int fieldId, LeafFunction function, List<Object> literals) {
+            return localize(wrapped.visitArrayField(fieldRef, fieldId, function, literals));
         }
 
         @Override

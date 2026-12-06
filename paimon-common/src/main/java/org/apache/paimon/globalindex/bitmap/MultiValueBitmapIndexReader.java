@@ -18,26 +18,44 @@
 
 package org.apache.paimon.globalindex.bitmap;
 
+import org.apache.paimon.data.Decimal;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.KeySerializer;
+import org.apache.paimon.globalindex.SortedIndexFileMeta;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
+import org.apache.paimon.memory.MemorySlice;
+import org.apache.paimon.predicate.ArrayContains;
+import org.apache.paimon.predicate.ArrayContainsAll;
+import org.apache.paimon.predicate.ArraysOverlap;
 import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.predicate.LeafFunction;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DecimalType;
+import org.apache.paimon.types.RowType;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
+
+import static org.apache.paimon.predicate.CompareUtils.compareLiteral;
 
 /** Exposes array-element membership over the bitmap global index format. */
 public class MultiValueBitmapIndexReader implements GlobalIndexReader {
 
     private final KeySerializer keySerializer;
+    private final DataType elementType;
+    private final Set<Integer> indexedChildren;
     private final LazyFilteredBitmapReader bitmapReader;
 
     MultiValueBitmapIndexReader(
@@ -45,11 +63,119 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
             List<GlobalIndexIOMeta> files,
             KeySerializer keySerializer,
             long totalRowCount,
-            ExecutorService executor) {
+            ExecutorService executor,
+            DataType elementType) {
+        this.elementType = elementType;
+        Set<Integer> children = null;
+        for (GlobalIndexIOMeta file : files) {
+            int[] ids =
+                    file.metadata() == null
+                            ? null
+                            : SortedIndexFileMeta.deserialize(file.metadata())
+                                    .indexedChildFieldIds();
+            Set<Integer> current = new HashSet<>();
+            if (ids != null) {
+                for (int id : ids) {
+                    current.add(id);
+                }
+            }
+            if (children == null) {
+                children = current;
+            } else {
+                children.retainAll(current);
+            }
+        }
+        this.indexedChildren = children == null ? Collections.emptySet() : children;
         this.keySerializer = keySerializer;
         this.bitmapReader =
                 new LazyFilteredBitmapReader(
                         fileReader, files, keySerializer, 0, totalRowCount, executor);
+    }
+
+    @Override
+    public CompletableFuture<Optional<GlobalIndexResult>> visitArrayField(
+            FieldRef fieldRef, int fieldId, LeafFunction function, List<Object> literals) {
+        if (!(elementType instanceof RowType)
+                || !((RowType) elementType).containsField(fieldId)
+                || !indexedChildren.contains(fieldId)) {
+            return unsupported();
+        }
+        boolean all = function instanceof ArrayContainsAll;
+        if (!(function instanceof ArrayContains) && !(function instanceof ArraysOverlap) && !all) {
+            return unsupported();
+        }
+        if (literals.isEmpty()) {
+            return all
+                    ? unsupported()
+                    : CompletableFuture.completedFuture(
+                            Optional.of(GlobalIndexResult.createEmpty()));
+        }
+        DataField child = ((RowType) elementType).getField(fieldId);
+        KeySerializer serializer = KeySerializer.create(child.type());
+        Map<BitmapGlobalIndexFormat.SerializedKey, Object> keys = new LinkedHashMap<>();
+        for (Object literal : literals) {
+            if (literal == null) {
+                if (all) {
+                    return CompletableFuture.completedFuture(
+                            Optional.of(GlobalIndexResult.createEmpty()));
+                }
+                continue;
+            }
+            Optional<byte[]> key = childKey(child, serializer, literal);
+            if (!key.isPresent()) {
+                return unsupported();
+            }
+            keys.put(new BitmapGlobalIndexFormat.SerializedKey(key.get()), key.get());
+        }
+        if (keys.isEmpty()) {
+            return CompletableFuture.completedFuture(Optional.of(GlobalIndexResult.createEmpty()));
+        }
+        if (function instanceof ArraysOverlap) {
+            return bitmapReader.visitIn(fieldRef, new ArrayList<>(keys.values()));
+        }
+        List<CompletableFuture<Optional<GlobalIndexResult>>> futures = new ArrayList<>(keys.size());
+        for (Object key : keys.values()) {
+            futures.add(bitmapReader.visitEqual(fieldRef, key));
+        }
+        return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
+                .thenApply(
+                        ignored -> {
+                            GlobalIndexResult result = null;
+                            for (CompletableFuture<Optional<GlobalIndexResult>> future : futures) {
+                                Optional<GlobalIndexResult> current = future.join();
+                                if (!current.isPresent()) {
+                                    return Optional.empty();
+                                }
+                                result =
+                                        result == null
+                                                ? current.get()
+                                                : all
+                                                        ? result.and(current.get())
+                                                        : result.or(current.get());
+                            }
+                            return Optional.of(result);
+                        });
+    }
+
+    private Optional<byte[]> childKey(DataField child, KeySerializer serializer, Object literal) {
+        Object key = literal;
+        if (child.type() instanceof DecimalType) {
+            DecimalType type = (DecimalType) child.type();
+            key =
+                    Decimal.fromBigDecimal(
+                            ((Decimal) literal).toBigDecimal(),
+                            type.getPrecision(),
+                            type.getScale());
+            if (key == null || compareLiteral(child.type(), literal, key) != 0) {
+                return Optional.empty();
+            }
+        }
+        // Only return exact matches: encoding must not truncate the query's precision.
+        Object decoded = serializer.deserialize(MemorySlice.wrap(serializer.serialize(key)));
+        if (compareLiteral(child.type(), literal, decoded) != 0) {
+            return Optional.empty();
+        }
+        return Optional.of(MultiValueGlobalIndexer.fieldKey(child.id(), serializer, key));
     }
 
     @Override
@@ -65,18 +191,27 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitArrayContains(
             FieldRef fieldRef, Object literal) {
+        if (elementType instanceof RowType) {
+            return unsupported();
+        }
         return bitmapReader.visitEqual(fieldRef, literal);
     }
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitArraysOverlap(
             FieldRef fieldRef, List<Object> literals) {
+        if (elementType instanceof RowType) {
+            return unsupported();
+        }
         return bitmapReader.visitIn(fieldRef, literals);
     }
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitArrayContainsAll(
             FieldRef fieldRef, List<Object> literals) {
+        if (elementType instanceof RowType) {
+            return unsupported();
+        }
         if (literals.isEmpty()) {
             return unsupported();
         }

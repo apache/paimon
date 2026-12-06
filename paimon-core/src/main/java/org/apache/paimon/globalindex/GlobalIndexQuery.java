@@ -32,6 +32,7 @@ import org.apache.paimon.io.DataInputView;
 import org.apache.paimon.io.DataOutputView;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.And;
+import org.apache.paimon.predicate.ArrayFieldTransform;
 import org.apache.paimon.predicate.BBoxIntersects;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.FieldRef;
@@ -94,17 +95,22 @@ class GlobalIndexQuery {
     /** A query's index groups; empty when none overlap this data split. */
     private final List<IndexGroup> groups;
 
+    /** Whether planning retained every condition. */
+    private final boolean complete;
+
     @Nullable private volatile GroupRangeLookup rangeLookup;
 
     private GlobalIndexQuery(
             @Nullable Predicate predicate,
             boolean union,
             List<GlobalIndexQuery> children,
-            List<IndexGroup> groups) {
+            List<IndexGroup> groups,
+            boolean complete) {
         this.predicate = predicate;
         this.union = union;
         this.children = children;
         this.groups = groups;
+        this.complete = complete;
     }
 
     @Nullable
@@ -142,7 +148,10 @@ class GlobalIndexQuery {
             Options options) {
         if (predicate instanceof LeafPredicate) {
             LeafPredicate leaf = GlobalIndexEvaluator.indexLookup((LeafPredicate) predicate);
-            Optional<FieldRef> field = leaf.fieldRefOptional();
+            Optional<FieldRef> field =
+                    leaf.transform() instanceof ArrayFieldTransform
+                            ? Optional.of(((ArrayFieldTransform) leaf.transform()).fieldRef())
+                            : leaf.fieldRefOptional();
             if (!field.isPresent()) {
                 return null;
             }
@@ -161,6 +170,7 @@ class GlobalIndexQuery {
         }
         List<GlobalIndexQuery> children = new ArrayList<>();
         List<Predicate> predicates = GlobalIndexEvaluator.normalizedChildren(compound);
+        boolean complete = true;
         if (!union) {
             while (!predicates.isEmpty()) {
                 CompositeCandidate selected =
@@ -175,12 +185,14 @@ class GlobalIndexQuery {
                         selected.group.indexFields().stream()
                                 .map(DataField::id)
                                 .collect(Collectors.toSet());
-                predicates.removeIf(
+                if (predicates.removeIf(
                         child -> {
                             Set<Integer> residualFields = collectFieldIds(rowType, child);
                             return !residualFields.isEmpty()
                                     && keyFields.containsAll(residualFields);
-                        });
+                        })) {
+                    complete = false;
+                }
             }
         }
 
@@ -220,13 +232,14 @@ class GlobalIndexQuery {
                 if (union) {
                     return null;
                 }
+                complete = false;
             } else {
                 children.add(query);
             }
         }
         return children.isEmpty()
                 ? null
-                : new GlobalIndexQuery(null, union, children, Collections.emptyList());
+                : new GlobalIndexQuery(null, union, children, Collections.emptyList(), complete);
     }
 
     @Nullable
@@ -324,7 +337,8 @@ class GlobalIndexQuery {
                     PredicateBuilder.and(plan.predicates()),
                     false,
                     Collections.emptyList(),
-                    groups);
+                    groups,
+                    true);
         }
     }
 
@@ -350,7 +364,8 @@ class GlobalIndexQuery {
         if (selectedGroups.isEmpty()) {
             return null;
         }
-        return new GlobalIndexQuery(predicate, false, Collections.emptyList(), selectedGroups);
+        return new GlobalIndexQuery(
+                predicate, false, Collections.emptyList(), selectedGroups, true);
     }
 
     /** Only prune when metadata proves no match throughout the requested row ranges. */
@@ -446,7 +461,7 @@ class GlobalIndexQuery {
             selectedChildren.add(child.forRanges(ranges));
         }
         // Keep children without local groups so readers can retain their uncertain candidates.
-        return new GlobalIndexQuery(predicate, union, selectedChildren, selected);
+        return new GlobalIndexQuery(predicate, union, selectedChildren, selected, complete);
     }
 
     /** Range routing keeps the original group order, including overlapping index definitions. */
@@ -585,6 +600,7 @@ class GlobalIndexQuery {
             GlobalIndexResult result = null;
             Set<Integer> fields = new HashSet<>();
             List<Range> coverage = null;
+            boolean complete = this.complete;
             for (GlobalIndexQuery child : children) {
                 Optional<Evaluation> evaluation =
                         child.evaluateWithExecutor(
@@ -593,8 +609,10 @@ class GlobalIndexQuery {
                     if (union) {
                         return Optional.empty();
                     }
+                    complete = false;
                     continue;
                 }
+                complete &= evaluation.get().allPredicatesEvaluated();
                 GlobalIndexResult matches = evaluation.get().result();
                 result =
                         result == null ? matches : union ? result.or(matches) : result.and(matches);
@@ -604,7 +622,7 @@ class GlobalIndexQuery {
             }
             return result == null
                     ? Optional.empty()
-                    : Optional.of(new Evaluation(result, fields, coverage));
+                    : Optional.of(new Evaluation(result, fields, coverage, complete));
         }
         GlobalIndexResult result = GlobalIndexResult.createEmpty();
         Set<Integer> fields = new HashSet<>();
@@ -654,7 +672,11 @@ class GlobalIndexQuery {
         }
         return supported
                 ? Optional.of(
-                        new Evaluation(result, fields, Range.sortAndMergeOverlap(coverage, true)))
+                        new Evaluation(
+                                result,
+                                fields,
+                                Range.sortAndMergeOverlap(coverage, true),
+                                complete))
                 : Optional.empty();
     }
 
@@ -665,6 +687,16 @@ class GlobalIndexQuery {
         }
         if (predicate instanceof LeafPredicate) {
             LeafPredicate leaf = (LeafPredicate) predicate;
+            if (leaf.transform() instanceof ArrayFieldTransform) {
+                ArrayFieldTransform transform = (ArrayFieldTransform) leaf.transform();
+                return reader ->
+                        reader.visitArrayField(
+                                transform.fieldRef(),
+                                transform.fieldId(),
+                                leaf.function(),
+                                leaf.literals());
+            }
+
             return reader ->
                     leaf.function().visit(reader, leaf.fieldRefOptional().get(), leaf.literals());
         }
@@ -763,7 +795,7 @@ class GlobalIndexQuery {
                 }
                 groups.add(new IndexGroup(indexType, field, extraFields, range, files));
             }
-            return new GlobalIndexQuery(predicate, false, Collections.emptyList(), groups);
+            return new GlobalIndexQuery(predicate, false, Collections.emptyList(), groups, true);
         }
         if (type != 1 && type != 2) {
             throw new IOException("Unknown index query node: " + type);
@@ -773,7 +805,8 @@ class GlobalIndexQuery {
         for (int i = 0; i < size; i++) {
             children.add(deserialize(in));
         }
-        return new GlobalIndexQuery(null, type == 2, children, Collections.emptyList());
+        // The v1 format does not retain planning completeness; require data verification.
+        return new GlobalIndexQuery(null, type == 2, children, Collections.emptyList(), false);
     }
 
     static void writeString(DataOutputView out, String value) throws IOException {
