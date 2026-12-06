@@ -50,6 +50,6 @@ public class MultiValueGlobalIndexerFactory implements GlobalIndexerFactory {
                     "Index type '" + identifier() + "' requires exactly one index field.");
         }
         DataField indexField = indexFields.get(0);
-        return new MultiValueGlobalIndexer(indexField, options);
+        return new MultiValueGlobalIndexer(indexField, options, false);
     }
 }

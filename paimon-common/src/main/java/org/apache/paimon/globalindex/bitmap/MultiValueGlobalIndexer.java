@@ -59,11 +59,7 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
     private final int dictionaryBlockSize;
     @Nullable private final BlockCompressionFactory compressionFactory;
 
-    public MultiValueGlobalIndexer(DataField dataField, Options options) {
-        this(dataField, options, false);
-    }
-
-    MultiValueGlobalIndexer(DataField dataField, Options options, boolean forRead) {
+    public MultiValueGlobalIndexer(DataField dataField, Options options, boolean forRead) {
         Preconditions.checkArgument(
                 dataField.type() instanceof ArrayType,
                 "Multivalue index requires an ARRAY column, but column '%s' has type %s.",

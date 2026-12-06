@@ -98,7 +98,7 @@ class MultiValueBitmapIndexReaderTest {
                     }
                 };
         fileReader = meta -> fileIO.newInputStream(meta.filePath());
-        globalIndexer = new MultiValueGlobalIndexer(dataField, new Options());
+        globalIndexer = new MultiValueGlobalIndexer(dataField, new Options(), false);
     }
 
     @Test
@@ -120,13 +120,15 @@ class MultiValueBitmapIndexReaderTest {
                                             field,
                                             new Options(
                                                     Collections.singletonMap(
-                                                            "multivalue-index.fields", invalid))))
+                                                            "multivalue-index.fields", invalid)),
+                                            false))
                     .isInstanceOf(IllegalArgumentException.class);
         }
         MultiValueGlobalIndexer indexer =
                 new MultiValueGlobalIndexer(
                         field,
-                        new Options(Collections.singletonMap("multivalue-index.fields", "id")));
+                        new Options(Collections.singletonMap("multivalue-index.fields", "id")),
+                        false);
         GlobalIndexKeyExtractor extractor = indexer.keyExtractor();
         assertThat(extractor.keyType()).isEqualTo(DataTypes.BYTES());
         List<Object> keys = new ArrayList<>();
@@ -256,7 +258,8 @@ class MultiValueBitmapIndexReaderTest {
                                 "tags",
                                 DataTypes.ARRAY(
                                         RowType.of(new DataField(10, "value", DataTypes.INT())))),
-                        new Options(Collections.singletonMap("multivalue-index.fields", "value")));
+                        new Options(Collections.singletonMap("multivalue-index.fields", "value")),
+                        false);
         try (GlobalIndexReader reader =
                 indexer.createReader(
                         fileReader, Collections.emptyList(), 0, null, newDirectExecutorService())) {
@@ -360,7 +363,7 @@ class MultiValueBitmapIndexReaderTest {
         DataType intArrayType = DataTypes.ARRAY(DataTypes.INT());
         DataField intField = new DataField(2, "numbers", intArrayType);
         FieldRef intFieldRef = new FieldRef(2, "numbers", intArrayType);
-        GlobalIndexer intIndexer = new MultiValueGlobalIndexer(intField, new Options());
+        GlobalIndexer intIndexer = new MultiValueGlobalIndexer(intField, new Options(), false);
         GlobalIndexSingleColumnWriter writer =
                 (GlobalIndexSingleColumnWriter) intIndexer.createWriter(fileWriter);
         writer.write(-1, 0);
@@ -397,7 +400,9 @@ class MultiValueBitmapIndexReaderTest {
         assertThatThrownBy(
                         () ->
                                 new MultiValueGlobalIndexer(
-                                        new DataField(2, "scalar", DataTypes.INT()), new Options()))
+                                        new DataField(2, "scalar", DataTypes.INT()),
+                                        new Options(),
+                                        false))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("ARRAY");
         assertThatThrownBy(
@@ -416,7 +421,8 @@ class MultiValueBitmapIndexReaderTest {
                                                                                         .INT()))))),
                                         new Options(
                                                 Collections.singletonMap(
-                                                        "multivalue-index.fields", "value"))))
+                                                        "multivalue-index.fields", "value")),
+                                        false))
                 .isInstanceOf(UnsupportedOperationException.class)
                 .hasMessageContaining("not supported by global index");
     }
