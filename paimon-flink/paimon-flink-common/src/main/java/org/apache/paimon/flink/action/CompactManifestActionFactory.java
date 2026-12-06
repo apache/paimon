@@ -27,6 +27,7 @@ public class CompactManifestActionFactory implements ActionFactory {
 
     private static final String OPTIONS = "options";
     private static final String DRY_RUN = "dry_run";
+    private static final String DROP_STATS_COLUMNS = "drop_stats_columns";
     private static final String MANIFEST_SORT_ENABLED = "manifest_sort.enabled";
     private static final String MANIFEST_SORT_PARTITION_FIELD = "manifest_sort.partition_field";
     private static final String MANIFEST_SORT_MAX_REWRITE_SIZE = "manifest_sort.max_rewrite_size";
@@ -47,7 +48,8 @@ public class CompactManifestActionFactory implements ActionFactory {
                         params.getBoolean(DRY_RUN, false),
                         params.getBoolean(MANIFEST_SORT_ENABLED, null),
                         params.get(MANIFEST_SORT_PARTITION_FIELD),
-                        params.get(MANIFEST_SORT_MAX_REWRITE_SIZE));
+                        params.get(MANIFEST_SORT_MAX_REWRITE_SIZE),
+                        params.get(DROP_STATS_COLUMNS));
         return Optional.of(action);
     }
 
@@ -67,7 +69,8 @@ public class CompactManifestActionFactory implements ActionFactory {
                         + "[--dry_run <true|false>] \\\n"
                         + "[--manifest-sort.enabled <true|false>] \\\n"
                         + "[--manifest-sort.partition-field <partition_field>] \\\n"
-                        + "[--manifest-sort.max-rewrite-size <memory_size>]");
+                        + "[--manifest-sort.max-rewrite-size <memory_size>] \\\n"
+                        + "[--drop-stats-columns <column1,column2>]");
         System.out.println();
 
         System.out.println("Example:");

@@ -176,9 +176,33 @@ Compact manifest files.
 - `manifest_sort_enabled` (`BOOLEAN`, optional): whether to use manifest sort rewrite for this invocation.
 - `manifest_sort_partition_field` (`STRING`, optional): partition field used to sort manifest entries. Defaults to the first partition field.
 - `manifest_sort_max_rewrite_size` (`STRING`, optional): maximum manifest size rewritten by one sort pass.
+- `drop_stats_columns` (`STRING`, optional): comma-separated top-level column names whose value statistics
+  should be removed from the new snapshot's manifests. Supported for append tables, including Data
+  Evolution tables. Column names are resolved against the current schema and matched by field ID in older files.
+
 When manifest sort is enabled, `compact_manifest` performs a full sort using the layout selected
-from the table options. The existing `manifest_sort_max_rewrite_size` limit still controls the
-amount of manifest data rewritten in one invocation.
+from the table options. `manifest_sort_max_rewrite_size` limits only the sorting stage. Ordinary
+manifest cleanup and `drop_stats_columns` rewrites can exceed this limit; it does not cap the total
+manifest data read or written by the invocation.
+
+Removing column statistics rewrites every affected manifest, including manifests otherwise retained
+by compaction or the sort rewrite limit. Selecting a partition column removes its value statistics
+while preserving its manifest-list partition statistics.
+Rewritten entries also omit statistics for internal row-tracking columns for reader compatibility.
+Data files, historical snapshots, and tags are unchanged. Old manifests can only be reclaimed after
+all snapshots and tags referencing them expire. Queries may read more data files after statistics
+are removed. This parameter does not change statistics collection for future writes.
+
+```sql
+CALL sys.compact_manifest(
+  table => 'default.T',
+  drop_stats_columns => 'payload,raw_text');
+```
+
+To stop collecting these statistics for future writes, separately configure
+`fields.payload.stats-mode` and `fields.raw_text.stats-mode` to `none`.
+With `dry_run => true`, the procedure validates the selected columns and reports them without
+rewriting manifests or creating a snapshot; it does not estimate the space saving.
 
 ```sql
 CALL sys.compact_manifest(`table` => 'default.T');

@@ -29,12 +29,33 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.RowType;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 /** Dry run for manifest compaction. Reads only existing metadata, never writes files. */
 public class ManifestCompactDryRun {
 
     public static String execute(FileStoreTable table) {
+        return execute(table, Collections.emptyList());
+    }
+
+    public static String execute(FileStoreTable table, List<String> dropStatsColumns) {
+        if (!dropStatsColumns.isEmpty()) {
+            new ManifestStatsRewriter(
+                    table.schemaManager().latestOrThrow("Cannot get latest table schema."),
+                    dropStatsColumns,
+                    table.schemaManager()::schema);
+        }
+        String summary = executeInternal(table);
+        return dropStatsColumns.isEmpty()
+                ? summary
+                : summary
+                        + " Value statistics to drop: "
+                        + dropStatsColumns
+                        + ". Affected manifests will be fully rewritten.";
+    }
+
+    private static String executeInternal(FileStoreTable table) {
         CoreOptions options = new CoreOptions(table.options());
         Snapshot latestSnapshot = table.store().snapshotManager().latestSnapshot();
         if (latestSnapshot == null) {

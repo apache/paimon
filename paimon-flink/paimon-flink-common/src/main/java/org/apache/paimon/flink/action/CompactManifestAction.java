@@ -37,6 +37,7 @@ public class CompactManifestAction extends ActionBase implements LocalAction {
     private final Boolean manifestSortEnabled;
     private final String manifestSortPartitionField;
     private final String manifestSortMaxRewriteSize;
+    private final String dropStatsColumns;
 
     public CompactManifestAction(
             String database,
@@ -46,7 +47,8 @@ public class CompactManifestAction extends ActionBase implements LocalAction {
             Boolean dryRun,
             Boolean manifestSortEnabled,
             String manifestSortPartitionField,
-            String manifestSortMaxRewriteSize) {
+            String manifestSortMaxRewriteSize,
+            String dropStatsColumns) {
         super(catalogConfig);
         this.database = database;
         this.table = table;
@@ -55,6 +57,7 @@ public class CompactManifestAction extends ActionBase implements LocalAction {
         this.manifestSortEnabled = manifestSortEnabled;
         this.manifestSortPartitionField = manifestSortPartitionField;
         this.manifestSortMaxRewriteSize = manifestSortMaxRewriteSize;
+        this.dropStatsColumns = dropStatsColumns;
     }
 
     @Override
@@ -69,7 +72,8 @@ public class CompactManifestAction extends ActionBase implements LocalAction {
                         dryRun,
                         manifestSortEnabled,
                         manifestSortPartitionField,
-                        manifestSortMaxRewriteSize);
+                        manifestSortMaxRewriteSize,
+                        dropStatsColumns);
         for (String result : results) {
             LOG.info(result);
         }

@@ -37,7 +37,7 @@ from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField,
-                                        MapType, PyarrowFieldParser)
+                                        MapType, PyarrowFieldParser, RowType)
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.row.generic_row import GenericRow, GenericRowDeserializer
@@ -612,6 +612,47 @@ class ReaderBasicTest(unittest.TestCase):
                              ['id', 'name'])
             self.assertEqual(stats.min_values.get_field(1), 'apple')
             self.assertEqual(stats.max_values.get_field(1), 'zebra')
+
+    @parameterized.expand([
+        (None, ['id', 'payload', '_ROW_ID', '_SEQUENCE_NUMBER']),
+        (['id', '_SEQUENCE_NUMBER', '_ROW_ID'], ['id', '_SEQUENCE_NUMBER', '_ROW_ID']),
+        ([], []),
+    ])
+    def test_value_stats_fields_for_compacted_row_tracking_file(self, stats_cols, expected_names):
+        manager = ManifestFileManager(self.table)
+        schema_fields = [DataField(0, 'id', AtomicType('INT')),
+                         DataField(1, 'payload', AtomicType('STRING'))]
+        fields = manager._get_value_stats_fields({
+            '_WRITE_COLS': ['id', 'payload', '_ROW_ID', '_SEQUENCE_NUMBER'],
+            '_VALUE_STATS_COLS': stats_cols,
+        }, schema_fields)
+
+        self.assertEqual([field.name for field in fields], expected_names)
+        self.assertTrue(all(field.type.type == 'BIGINT' for field in fields
+                            if field.name.startswith('_')))
+
+    def test_value_stats_fields_for_nested_data_evolution_file(self):
+        a = DataField(1, 'a', AtomicType('INT'))
+        b = DataField(2, 'b', AtomicType('STRING'))
+        nest = DataField(3, 'nest', RowType(False, [a, b]))
+        payload = DataField(4, 'payload', AtomicType('STRING'))
+        dotted = DataField(5, 'nest.b', AtomicType('BIGINT'))
+        file_schema = TableSchema(fields=[nest, payload, dotted])
+        manager = ManifestFileManager(self.table)
+
+        fields = manager._get_value_stats_fields({
+            '_WRITE_COLS': ['payload', 'nest.a', 'nest.b'],
+            '_VALUE_STATS_COLS': ['nest.b', 'nest'],
+        }, file_schema)
+
+        self.assertEqual(fields, [dotted, DataField(nest.id, 'nest', RowType(False, [a]))])
+
+        fields = manager._get_value_stats_fields({
+            '_WRITE_COLS': ['payload', 'nest.a', 'nest'],
+            '_VALUE_STATS_COLS': None,
+        }, file_schema)
+
+        self.assertEqual(fields, [payload, nest])
 
     def test_primary_key_value_stats_excludes_system_fields(self):
         catalog = CatalogFactory.create({

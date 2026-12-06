@@ -23,8 +23,48 @@ import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.spark.sql.streaming.StreamTest
 import org.assertj.core.api.Assertions
 
+import scala.collection.JavaConverters._
+
 /** Test compact manifest procedure. See [[CompactManifestProcedure]]. */
 class CompactManifestProcedureTest extends PaimonSparkTestBase with StreamTest {
+
+  test("Paimon Procedure: drop selected manifest stats") {
+    sql(
+      "CREATE TABLE T_DROP (id INT, payload STRING, retained STRING) " +
+        "TBLPROPERTIES ('bucket'='-1', 'write-only'='true', 'metadata.stats-mode'='full')")
+    sql("INSERT INTO T_DROP VALUES (1, 'one', 'keep'), (2, NULL, 'keep')")
+    val table = loadTable("T_DROP")
+    val before = table.snapshotManager().latestSnapshot().id()
+    sql(
+      "CALL sys.compact_manifest(table => 'T_DROP', " +
+        "drop_stats_columns => 'payload, retained', dry_run => true)")
+    assert(table.snapshotManager().latestSnapshot().id() == before)
+
+    sql(
+      "CALL sys.compact_manifest(table => 'T_DROP', " +
+        "drop_stats_columns => 'payload, retained')")
+    val manifest = table
+      .store()
+      .manifestListFactory()
+      .create()
+      .readDataManifests(table.snapshotManager().latestSnapshot())
+      .get(0)
+    val file = table.store().manifestFileFactory().create().read(manifest.fileName()).get(0).file()
+    assert(file.valueStatsCols().asScala.toSeq == Seq("id"))
+    checkAnswer(
+      sql("SELECT id FROM T_DROP WHERE payload = 'one'"),
+      Seq(org.apache.spark.sql.Row(1)))
+    checkAnswer(
+      sql("SELECT id FROM T_DROP WHERE payload IS NULL"),
+      Seq(org.apache.spark.sql.Row(2)))
+    Assertions
+      .assertThatThrownBy(
+        () =>
+          sql(
+            "CALL sys.compact_manifest(" +
+              "table => 'T_DROP', drop_stats_columns => 'missing')"))
+      .hasStackTraceContaining("Unknown stats column 'missing'")
+  }
 
   test("Paimon Procedure: compact manifest") {
     spark.sql(s"""

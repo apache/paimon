@@ -35,7 +35,10 @@ import org.apache.spark.sql.types.StructType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 
 import static org.apache.spark.sql.types.DataTypes.BooleanType;
 import static org.apache.spark.sql.types.DataTypes.StringType;
@@ -59,7 +62,8 @@ public class CompactManifestProcedure extends BaseProcedure {
                 ProcedureParameter.optional("dry_run", BooleanType),
                 ProcedureParameter.optional("manifest_sort_enabled", BooleanType),
                 ProcedureParameter.optional("manifest_sort_partition_field", StringType),
-                ProcedureParameter.optional("manifest_sort_max_rewrite_size", StringType)
+                ProcedureParameter.optional("manifest_sort_max_rewrite_size", StringType),
+                ProcedureParameter.optional("drop_stats_columns", StringType)
             };
 
     private static final StructType OUTPUT_TYPE =
@@ -91,6 +95,11 @@ public class CompactManifestProcedure extends BaseProcedure {
         Boolean manifestSortEnabled = args.isNullAt(3) ? null : args.getBoolean(3);
         String manifestSortPartitionField = args.isNullAt(4) ? null : args.getString(4);
         String manifestSortMaxRewriteSize = args.isNullAt(5) ? null : args.getString(5);
+        String dropStatsColumns = args.isNullAt(6) ? null : args.getString(6);
+        List<String> columns =
+                dropStatsColumns == null
+                        ? Collections.emptyList()
+                        : Arrays.asList(dropStatsColumns.split(",", -1));
 
         Table table = loadSparkTable(tableIdent).getTable();
         HashMap<String, String> dynamicOptions = new HashMap<>();
@@ -110,13 +119,13 @@ public class CompactManifestProcedure extends BaseProcedure {
         table = table.copy(dynamicOptions);
 
         if (dryRun) {
-            String message = ManifestCompactDryRun.execute((FileStoreTable) table);
+            String message = ManifestCompactDryRun.execute((FileStoreTable) table, columns);
             LOG.info(message);
             return new InternalRow[] {newInternalRow(true)};
         }
 
         try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
-            commit.compactManifests();
+            commit.compactManifests(columns);
         } catch (Exception e) {
             throw new RuntimeException(e);
         }

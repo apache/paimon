@@ -2119,14 +2119,25 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     }
 
     public void compactManifest() {
+        compactManifest(emptyList());
+    }
+
+    @Override
+    public void compactManifest(List<String> dropStatsColumns) {
+        ManifestStatsRewriter statsRewriter =
+                dropStatsColumns.isEmpty()
+                        ? null
+                        : new ManifestStatsRewriter(
+                                schemaManager.latestOrThrow("Cannot get latest table schema."),
+                                dropStatsColumns,
+                                schemaManager::schema);
         int retryCount = 0;
         long startMillis = System.currentTimeMillis();
         while (true) {
             boolean success =
                     compactManifestOnce(
-                            retryCount == 0
-                                    ? AcquireMode.OPTIMISTIC_ALLOWED
-                                    : AcquireMode.REQUIRED);
+                            retryCount == 0 ? AcquireMode.OPTIMISTIC_ALLOWED : AcquireMode.REQUIRED,
+                            statsRewriter);
             if (success) {
                 break;
             }
@@ -2144,11 +2155,12 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         }
     }
 
-    private boolean compactManifestOnce(AcquireMode mode) {
-        return runWithLock(this::compactManifestOnceWithoutLock, mode);
+    private boolean compactManifestOnce(
+            AcquireMode mode, @Nullable ManifestStatsRewriter statsRewriter) {
+        return runWithLock(() -> compactManifestOnceWithoutLock(statsRewriter), mode);
     }
 
-    private boolean compactManifestOnceWithoutLock() {
+    private boolean compactManifestOnceWithoutLock(@Nullable ManifestStatsRewriter statsRewriter) {
         Snapshot latestSnapshot = snapshotManager.latestSnapshot();
 
         if (latestSnapshot == null) {
@@ -2166,44 +2178,81 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         partitionType,
                         manifestCompactionOptions(options),
                         ioManager,
-                        true);
+                        true,
+                        statsRewriter);
 
         if (new HashSet<>(mergeBeforeManifests).equals(new HashSet<>(mergeAfterManifests))) {
             // no need to commit this snapshot, because no compact were happened
             return true;
         }
 
-        Pair<String, Long> baseManifestList = manifestList.write(mergeAfterManifests);
-        Pair<String, Long> deltaManifestList = manifestList.write(emptyList());
+        Pair<String, Long> baseManifestList = null;
+        Pair<String, Long> deltaManifestList = null;
+        Snapshot newSnapshot;
+        try {
+            baseManifestList = manifestList.write(mergeAfterManifests);
+            deltaManifestList = manifestList.write(emptyList());
+            newSnapshot =
+                    new Snapshot(
+                            latestSnapshot.id() + 1,
+                            latestSnapshot.schemaId(),
+                            baseManifestList.getLeft(),
+                            baseManifestList.getRight(),
+                            deltaManifestList.getLeft(),
+                            deltaManifestList.getRight(),
+                            null,
+                            null,
+                            latestSnapshot.indexManifest(),
+                            commitUser,
+                            CoreFullVersion.get(),
+                            Long.MAX_VALUE,
+                            CommitKind.COMPACT,
+                            System.currentTimeMillis(),
+                            latestSnapshot.totalRecordCount(),
+                            0L,
+                            null,
+                            latestSnapshot.watermark(),
+                            latestSnapshot.statistics(),
+                            latestSnapshot.properties(),
+                            latestSnapshot.nextRowId(),
+                            null,
+                            latestSnapshot.refreshState());
+        } catch (Throwable failure) {
+            if (statsRewriter != null) {
+                try {
+                    cleanUpManifestCompaction(
+                            baseManifestList,
+                            deltaManifestList,
+                            mergeBeforeManifests,
+                            mergeAfterManifests);
+                } catch (Throwable cleanupFailure) {
+                    ExceptionUtils.firstOrSuppressed(cleanupFailure, failure);
+                }
+            }
+            throw failure;
+        }
 
-        // prepare snapshot file
-        Snapshot newSnapshot =
-                new Snapshot(
-                        latestSnapshot.id() + 1,
-                        latestSnapshot.schemaId(),
-                        baseManifestList.getLeft(),
-                        baseManifestList.getRight(),
-                        deltaManifestList.getLeft(),
-                        deltaManifestList.getRight(),
-                        null,
-                        null,
-                        latestSnapshot.indexManifest(),
-                        commitUser,
-                        CoreFullVersion.get(),
-                        Long.MAX_VALUE,
-                        CommitKind.COMPACT,
-                        System.currentTimeMillis(),
-                        latestSnapshot.totalRecordCount(),
-                        0L,
-                        null,
-                        latestSnapshot.watermark(),
-                        latestSnapshot.statistics(),
-                        latestSnapshot.properties(),
-                        latestSnapshot.nextRowId(),
-                        null,
-                        latestSnapshot.refreshState());
+        // This call covers both lease validation and publication. The caller cannot distinguish
+        // a failed lease check from an uncertain publication result, so exceptions must retain
+        // these files in case the snapshot already references them.
+        boolean success = commitSnapshotImpl(latestSnapshot, newSnapshot, emptyList());
+        if (!success && statsRewriter != null) {
+            cleanUpManifestCompaction(
+                    baseManifestList, deltaManifestList, mergeBeforeManifests, mergeAfterManifests);
+        }
+        return success;
+    }
 
-        return commitSnapshotImpl(latestSnapshot, newSnapshot, emptyList());
+    private void cleanUpManifestCompaction(
+            @Nullable Pair<String, Long> baseManifestList,
+            @Nullable Pair<String, Long> deltaManifestList,
+            List<ManifestFileMeta> mergeBeforeManifests,
+            List<ManifestFileMeta> mergeAfterManifests) {
+        if (deltaManifestList != null) {
+            manifestList.delete(deltaManifestList.getLeft());
+        }
+        commitCleaner.cleanUpNoReuseTmpManifests(
+                baseManifestList, mergeBeforeManifests, mergeAfterManifests);
     }
 
     static CoreOptions manifestCompactionOptions(CoreOptions options) {

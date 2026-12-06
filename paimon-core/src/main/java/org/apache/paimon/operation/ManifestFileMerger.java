@@ -30,8 +30,11 @@ import org.apache.paimon.utils.ExceptionUtils;
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.apache.paimon.manifest.ManifestFileMeta.allContainsRowId;
 
@@ -68,29 +71,59 @@ public class ManifestFileMerger {
             CoreOptions options,
             @Nullable IOManager ioManager,
             boolean fullCompaction) {
+        return merge(input, manifestFile, partitionType, options, ioManager, fullCompaction, null);
+    }
+
+    static List<ManifestFileMeta> merge(
+            List<ManifestFileMeta> input,
+            ManifestFile manifestFile,
+            RowType partitionType,
+            CoreOptions options,
+            @Nullable IOManager ioManager,
+            boolean fullCompaction,
+            @Nullable ManifestStatsRewriter statsRewriter) {
         // these are the newly created manifest files, clean them up if exception occurs
         List<ManifestFileMeta> newFilesForAbort = new ArrayList<>();
 
         try {
             // Bucketed tables and data evolution tables with complete RowID ranges do not require
             // partition fields for manifest sort rewrite.
+            List<ManifestFileMeta> result;
             if (canUseManifestSort(input, partitionType, options)) {
-                return ManifestFileSorter.trySortCompaction(
-                        input,
-                        newFilesForAbort,
-                        manifestFile,
-                        partitionType,
-                        options,
-                        ioManager,
-                        fullCompaction);
+                result =
+                        ManifestFileSorter.trySortCompaction(
+                                input,
+                                newFilesForAbort,
+                                manifestFile,
+                                partitionType,
+                                options,
+                                ioManager,
+                                fullCompaction);
+            } else if (options.manifestMergeOptimizeEnabled()) {
+                result =
+                        ManifestFileBlockMerger.merge(
+                                input, newFilesForAbort, manifestFile, partitionType, options);
+            } else {
+                result =
+                        ManifestFileLegacyMerger.merge(
+                                input, newFilesForAbort, manifestFile, partitionType, options);
             }
 
-            if (options.manifestMergeOptimizeEnabled()) {
-                return ManifestFileBlockMerger.merge(
-                        input, newFilesForAbort, manifestFile, partitionType, options);
+            if (statsRewriter != null) {
+                result = statsRewriter.rewrite(result, manifestFile, newFilesForAbort);
+                // Compaction may have written intermediate manifests. Only the final rewrite is
+                // referenced by the new snapshot; never delete manifests from the input snapshot.
+                Set<ManifestFileMeta> retained = new HashSet<>(result);
+                Iterator<ManifestFileMeta> intermediateFiles = newFilesForAbort.iterator();
+                while (intermediateFiles.hasNext()) {
+                    ManifestFileMeta intermediate = intermediateFiles.next();
+                    if (!retained.contains(intermediate)) {
+                        manifestFile.delete(intermediate);
+                        intermediateFiles.remove();
+                    }
+                }
             }
-            return ManifestFileLegacyMerger.merge(
-                    input, newFilesForAbort, manifestFile, partitionType, options);
+            return result;
         } catch (Throwable primaryFailure) {
             // exception occurs, clean up and rethrow
             for (ManifestFileMeta manifest : newFilesForAbort) {

@@ -34,6 +34,50 @@ import java.util.regex.Pattern;
 public class CompactManifestProcedureITCase extends CatalogITCaseBase {
 
     @Test
+    public void testDropStatsColumns() throws Exception {
+        sql(
+                "CREATE TABLE T_DROP (id INT, payload STRING, retained STRING) WITH ("
+                        + "'bucket'='-1', 'write-only'='true', 'metadata.stats-mode'='full')");
+        sql("INSERT INTO T_DROP VALUES (1, 'one', 'keep'), (2, CAST(NULL AS STRING), 'keep')");
+        FileStoreTable table = paimonTable("T_DROP");
+        long before = table.snapshotManager().latestSnapshot().id();
+        sql(
+                "CALL sys.compact_manifest(`table` => 'default.T_DROP', "
+                        + "`drop_stats_columns` => 'payload, retained', `dry_run` => true)");
+        Assertions.assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(before);
+
+        sql(
+                "CALL sys.compact_manifest(`table` => 'default.T_DROP', "
+                        + "`drop_stats_columns` => 'payload, retained')");
+        Assertions.assertThat(
+                        table.store()
+                                .manifestFileFactory()
+                                .create()
+                                .read(
+                                        table.store()
+                                                .manifestListFactory()
+                                                .create()
+                                                .readDataManifests(
+                                                        table.snapshotManager().latestSnapshot())
+                                                .get(0)
+                                                .fileName())
+                                .get(0)
+                                .file()
+                                .valueStatsCols())
+                .containsExactly("id");
+        Assertions.assertThat(sql("SELECT id FROM T_DROP WHERE payload = 'one'").toString())
+                .isEqualTo("[+I[1]]");
+        Assertions.assertThat(sql("SELECT id FROM T_DROP WHERE payload IS NULL").toString())
+                .isEqualTo("[+I[2]]");
+        Assertions.assertThatThrownBy(
+                        () ->
+                                sql(
+                                        "CALL sys.compact_manifest("
+                                                + "`table` => 'default.T_DROP', `drop_stats_columns` => 'missing')"))
+                .hasStackTraceContaining("Unknown stats column 'missing'");
+    }
+
+    @Test
     public void testManifestCompactProcedure() {
         sql(
                 "CREATE TABLE T ("
