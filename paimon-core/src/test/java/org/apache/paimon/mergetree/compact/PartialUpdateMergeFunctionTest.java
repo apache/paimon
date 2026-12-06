@@ -1589,6 +1589,26 @@ public class PartialUpdateMergeFunctionTest {
         validate(function, 1, 20);
     }
 
+    @Test
+    public void testRemoveRecordOnDeleteStartsANewRowAfterDelete() {
+        Options options = new Options();
+        options.set("partial-update.remove-record-on-delete", "true");
+        MergeFunction<KeyValue> function =
+                PartialUpdateMergeFunction.factory(
+                                options,
+                                RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT()),
+                                ImmutableList.of("f0"))
+                        .create();
+        function.reset();
+        add(function, 1, 10, 100);
+        add(function, RowKind.DELETE, 1, 10, 100);
+        add(function, 1, null, 200);
+        validate(function, 1, null, 200);
+
+        add(function, RowKind.UPDATE_AFTER, 1, 30, null);
+        validate(function, 1, 30, 200);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"", "otherValue,id"})
     public void testSequenceGroupDeleteStateWithProjectedCompositeSequence(String selectedFields) {
