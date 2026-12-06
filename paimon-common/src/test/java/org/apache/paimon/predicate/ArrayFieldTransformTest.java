@@ -49,6 +49,64 @@ class ArrayFieldTransformTest {
             new PredicateBuilder(RowType.of(DataTypes.ARRAY(element)));
 
     @Test
+    void fieldPathsResolveArraysAndRejectInvalidChildren() {
+        PredicateBuilder b =
+                new PredicateBuilder(
+                        RowType.of(
+                                new DataField(1, "tags", DataTypes.ARRAY(element)),
+                                new DataField(2, "ids", DataTypes.ARRAY(DataTypes.INT())),
+                                new DataField(3, "scalar", DataTypes.INT()),
+                                new DataField(4, "literal.dot", DataTypes.ARRAY(DataTypes.INT()))));
+        assertThat(b.arrayContains("tags.id", 7))
+                .isEqualTo(
+                        b.arrayContains(
+                                new ArrayFieldTransform(
+                                        new FieldRef(0, "tags", b.rowType().getTypeAt(0)), 10),
+                                7));
+        assertThat(b.arrayContains("ids", 7)).isEqualTo(b.arrayContains(1, 7));
+        assertThat(b.arraysOverlap("ids", Arrays.asList(7, 8)))
+                .isEqualTo(b.arraysOverlap(1, Arrays.asList(7, 8)));
+        assertThat(b.arrayContainsAll("ids", Arrays.asList(7, 8)))
+                .isEqualTo(b.arrayContainsAll(1, Arrays.asList(7, 8)));
+        assertThat(b.arrayContains("literal.dot", 7)).isEqualTo(b.arrayContains(3, 7));
+        for (String path :
+                new String[] {
+                    null,
+                    "",
+                    "missing",
+                    ".id",
+                    "tags.",
+                    "tags.missing",
+                    "tags.id.more",
+                    "scalar.id",
+                    "ids.id",
+                    "scalar"
+                }) {
+            assertThatThrownBy(() -> b.arrayContains(path, 7))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
+    void genericArrayTransformNormalizesMembershipLiterals() throws Exception {
+        DataType type =
+                DataTypes.ARRAY(RowType.of(new DataField(10, "value", DataTypes.DECIMAL(10, 2))));
+        PredicateBuilder b = new PredicateBuilder(RowType.of(new DataField(0, "tags", type)));
+        Transform transform = b.arrayField(0, "value");
+        Decimal literal = Decimal.fromBigDecimal(new BigDecimal("1.200"), 10, 3);
+        Decimal stored = Decimal.fromBigDecimal(new BigDecimal("1.20"), 10, 2);
+        GenericRow row = GenericRow.of(new GenericArray(new Object[] {GenericRow.of(stored)}));
+        for (Predicate predicate :
+                Arrays.asList(
+                        b.arrayContains(transform, literal),
+                        b.arraysOverlap(transform, Arrays.asList(literal)),
+                        b.arrayContainsAll(transform, Arrays.asList(literal)))) {
+            assertThat(((LeafPredicate) predicate).literals()).containsExactly(stored);
+            assertThat(InstantiationUtil.clone(predicate).test(row)).isTrue();
+        }
+    }
+
+    @Test
     void decimalJsonPreservesEqualityAndRejectsNumbers() throws Exception {
         for (int precision : new int[] {8, 20}) {
             PredicateBuilder builder =
@@ -64,9 +122,9 @@ class ArrayFieldTransformTest {
             GenericRow row = GenericRow.of(new GenericArray(new Object[] {GenericRow.of(one)}));
             for (Predicate predicate :
                     new Predicate[] {
-                        builder.arrayFieldContains(0, "value", one),
-                        builder.arrayFieldOverlaps(0, "value", Arrays.asList(one, null)),
-                        builder.arrayFieldContainsAll(0, "value", Arrays.asList(one))
+                        builder.arrayContains("f0.value", one),
+                        builder.arraysOverlap("f0.value", Arrays.asList(one, null)),
+                        builder.arrayContainsAll("f0.value", Arrays.asList(one))
                     }) {
                 String json = JsonSerdeUtil.toFlatJson(predicate);
                 for (String value :
@@ -103,10 +161,10 @@ class ArrayFieldTransformTest {
                     GenericRow.of(new GenericArray(new Object[] {null, GenericRow.of(value)}));
             for (Predicate predicate :
                     new Predicate[] {
-                        builder.arrayFieldContains(0, "value", value),
-                        builder.arrayFieldOverlaps(
-                                0, "value", Arrays.asList(new byte[] {1}, value, null)),
-                        builder.arrayFieldContainsAll(0, "value", Arrays.asList(value))
+                        builder.arrayContains("f0.value", value),
+                        builder.arraysOverlap(
+                                "f0.value", Arrays.asList(new byte[] {1}, value, null)),
+                        builder.arrayContainsAll("f0.value", Arrays.asList(value))
                     }) {
                 String json = JsonSerdeUtil.toFlatJson(predicate);
                 assertThat(json).contains("AP9/");
@@ -127,7 +185,7 @@ class ArrayFieldTransformTest {
                                         .test(row))
                         .isTrue();
             }
-            Predicate empty = builder.arrayFieldContains(0, "value", new byte[0]);
+            Predicate empty = builder.arrayContains("f0.value", new byte[0]);
             assertThat(
                             JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(empty), Predicate.class)
                                     .test(
@@ -154,7 +212,7 @@ class ArrayFieldTransformTest {
                                             DataTypes.ARRAY(
                                                     RowType.of(
                                                             new DataField(10, "value", type))))));
-            String json = JsonSerdeUtil.toFlatJson(b.arrayFieldContains(0, "value", null));
+            String json = JsonSerdeUtil.toFlatJson(b.arrayContains("tags.value", null));
             String[] invalid =
                     bool
                             ? new String[] {"\"true\"", "1", "[]", "{}"}
@@ -168,7 +226,7 @@ class ArrayFieldTransformTest {
                         .hasRootCauseInstanceOf(IllegalArgumentException.class);
             }
             Object value = bool ? true : BinaryString.fromString("true");
-            Predicate expected = b.arrayFieldContains(0, "value", value);
+            Predicate expected = b.arrayContains("tags.value", value);
             Predicate restored =
                     JsonSerdeUtil.fromJson(JsonSerdeUtil.toFlatJson(expected), Predicate.class);
             assertThat(restored).isEqualTo(expected);
@@ -178,7 +236,7 @@ class ArrayFieldTransformTest {
                                             new GenericArray(new Object[] {GenericRow.of(value)}))))
                     .isTrue();
             assertThat(JsonSerdeUtil.fromJson(json, Predicate.class))
-                    .isEqualTo(b.arrayFieldContains(0, "value", null));
+                    .isEqualTo(b.arrayContains("tags.value", null));
             assertThat(((LeafPredicate) expected).transform().toString())
                     .isEqualTo("ARRAY_FIELD(tags, fieldId=10)");
         }
@@ -197,7 +255,7 @@ class ArrayFieldTransformTest {
                     new PredicateBuilder(
                             RowType.of(
                                     DataTypes.ARRAY(RowType.of(new DataField(10, "value", type)))));
-            String json = JsonSerdeUtil.toFlatJson(b.arrayFieldContains(0, "value", null));
+            String json = JsonSerdeUtil.toFlatJson(b.arrayContains("f0.value", null));
             for (String literal : new String[] {"123", "true", "[]", "{}"}) {
                 assertThatThrownBy(
                                 () ->
@@ -233,7 +291,7 @@ class ArrayFieldTransformTest {
                                     DataTypes.ARRAY(
                                             RowType.of(new DataField(10, "value", types[i])))));
             String json =
-                    JsonSerdeUtil.toFlatJson(b.arrayFieldContains(0, "value", null))
+                    JsonSerdeUtil.toFlatJson(b.arrayContains("f0.value", null))
                             .replace("[null]", "[" + literals[i] + "]");
             assertThatThrownBy(() -> JsonSerdeUtil.fromJson(json, Predicate.class))
                     .hasStackTraceContaining(
@@ -251,21 +309,17 @@ class ArrayFieldTransformTest {
                             GenericRow.of(2, BinaryString.fromString("kitchen"))
                         });
         GenericRow row = GenericRow.of(tags);
-        assertThat(builder.arrayFieldOverlaps(0, "id", Arrays.asList(null, 2, 3)).test(row))
-                .isTrue();
-        assertThat(builder.arrayFieldContainsAll(0, "id", Arrays.asList(1, 2)).test(row)).isTrue();
-        assertThat(builder.arrayFieldContainsAll(0, "id", Arrays.asList(1, 3)).test(row)).isFalse();
-        assertThat(builder.arrayFieldContainsAll(0, "id", Arrays.asList(1, null)).test(row))
-                .isFalse();
-        assertThat(
-                        builder.arrayFieldContainsAll(0, "id", java.util.Collections.emptyList())
-                                .test(row))
+        assertThat(builder.arraysOverlap("f0.id", Arrays.asList(null, 2, 3)).test(row)).isTrue();
+        assertThat(builder.arrayContainsAll("f0.id", Arrays.asList(1, 2)).test(row)).isTrue();
+        assertThat(builder.arrayContainsAll("f0.id", Arrays.asList(1, 3)).test(row)).isFalse();
+        assertThat(builder.arrayContainsAll("f0.id", Arrays.asList(1, null)).test(row)).isFalse();
+        assertThat(builder.arrayContainsAll("f0.id", java.util.Collections.emptyList()).test(row))
                 .isTrue();
         assertThat(
-                        builder.arrayFieldContainsAll(0, "id", java.util.Collections.emptyList())
+                        builder.arrayContainsAll("f0.id", java.util.Collections.emptyList())
                                 .test(GenericRow.of((Object) null)))
                 .isFalse();
-        LeafPredicate predicate = (LeafPredicate) builder.arrayFieldContains(0, "id", 2);
+        LeafPredicate predicate = (LeafPredicate) builder.arrayContains("f0.id", 2);
         assertThat(predicate.fieldRefOptional()).isEmpty();
         Predicate projected =
                 predicate
@@ -293,7 +347,7 @@ class ArrayFieldTransformTest {
 
     @Test
     void matchesOnlySelectedFieldAndRoundTrips() throws Exception {
-        Predicate predicate = builder.arrayFieldContains(0, "value", BinaryString.fromString("厨房"));
+        Predicate predicate = builder.arrayContains("f0.value", BinaryString.fromString("厨房"));
         GenericRow row =
                 GenericRow.of(
                         new GenericArray(
@@ -303,11 +357,11 @@ class ArrayFieldTransformTest {
                                     GenericRow.of(456, BinaryString.fromString("厨房"))
                                 }));
         assertThat(predicate.test(row)).isTrue();
-        assertThat(builder.arrayFieldContains(0, "id", 456).test(row)).isTrue();
-        assertThat(builder.arrayFieldContains(0, "id", 789).test(row)).isFalse();
+        assertThat(builder.arrayContains("f0.id", 456).test(row)).isTrue();
+        assertThat(builder.arrayContains("f0.id", 789).test(row)).isFalse();
         assertThat(predicate.test(GenericRow.of((Object) null))).isFalse();
         assertThat(predicate.test(GenericRow.of(new GenericArray(new Object[0])))).isFalse();
-        assertThat(builder.arrayFieldContains(0, "id", null).test(row)).isFalse();
+        assertThat(builder.arrayContains("f0.id", null).test(row)).isFalse();
         assertThat(InstantiationUtil.clone(predicate)).isEqualTo(predicate);
         Predicate restored =
                 JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(predicate), Predicate.class);
@@ -342,7 +396,7 @@ class ArrayFieldTransformTest {
                 } else {
                     literal = value;
                 }
-                Predicate predicate = floatingBuilder.arrayFieldContains(0, "value", literal);
+                Predicate predicate = floatingBuilder.arrayContains("f0.value", literal);
                 assertThat(
                                 JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.convertValue(
                                         predicate, Predicate.class))

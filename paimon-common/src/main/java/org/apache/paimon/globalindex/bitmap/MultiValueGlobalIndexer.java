@@ -18,6 +18,7 @@
 
 package org.apache.paimon.globalindex.bitmap;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.compression.BlockCompressionFactory;
 import org.apache.paimon.compression.CompressOptions;
 import org.apache.paimon.data.InternalArray;
@@ -73,10 +74,20 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
             RowType row = (RowType) elementType;
             List<DataField> fields = new ArrayList<>();
             Set<Integer> ids = new HashSet<>();
-            String configured = options.get(MultiValueGlobalIndexOptions.FIELDS);
+            String optionKey = "fields." + dataField.name() + ".index-options";
+            Options childOptions = new Options();
+            if (options.get(optionKey) != null) {
+                childOptions.setString(optionKey, options.get(optionKey));
+            }
+            String configured =
+                    new CoreOptions(childOptions)
+                            .globalIndexOptions(
+                                    MultiValueGlobalIndexerFactory.IDENTIFIER, dataField.name())
+                            .get(MultiValueGlobalIndexOptions.FIELDS);
             Preconditions.checkArgument(
                     !configured.trim().isEmpty(),
-                    "multivalue-index.fields is required for ARRAY<ROW>");
+                    "%s must select fields for ARRAY<ROW>",
+                    optionKey);
             for (String name : configured.split(",", -1)) {
                 name = name.trim();
                 Preconditions.checkArgument(

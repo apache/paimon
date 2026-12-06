@@ -31,6 +31,8 @@ import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexTestUtils;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataIncrement;
+import org.apache.paimon.predicate.ArrayFieldTransform;
+import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.NullTransform;
 import org.apache.paimon.predicate.Predicate;
@@ -47,6 +49,7 @@ import org.apache.paimon.table.source.QueryAuthSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableScan;
+import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
@@ -84,7 +87,7 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
                                         Arrays.asList(
                                                 new DataField(10, "key", DataTypes.INT()),
                                                 new DataField(11, "value", DataTypes.INT())))))
-                .option("multivalue-index.fields", "key,value")
+                .option("fields.tags.index-options", "{\"fields\":\"key,value\"}")
                 .option("bucket", "-1")
                 .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
                 .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
@@ -93,10 +96,53 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
     }
 
     @Test
+    void childSelectionIsColumnScopedAcrossIncrementalBuilds() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column(
+                                "tags",
+                                DataTypes.ARRAY(
+                                        RowType.of(new DataField(10, "tag_id", DataTypes.INT()))))
+                        .column(
+                                "actors",
+                                DataTypes.ARRAY(
+                                        RowType.of(new DataField(20, "role", DataTypes.INT()))))
+                        .option("fields.tags.index-options", "{\"fields\":\"tag_id\"}")
+                        .option("fields.actors.index-options", "{\"fields\":\"role\"}")
+                        .option("bucket", "-1")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.GLOBAL_INDEX_ENABLED.key(), "true")
+                        .build();
+        catalog.createTable(identifier(), schema, false);
+        for (int round = 0; round < 2; round++) {
+            FileStoreTable table = getTableDefault();
+            write(
+                    table,
+                    GenericRow.of(
+                            round,
+                            array(GenericRow.of(7 + round)),
+                            array(GenericRow.of(20 + round))));
+            buildIndex(getTableDefault(), "tags", "actors");
+            table = getTableDefault();
+            PredicateBuilder b = new PredicateBuilder(table.rowType());
+            for (int id = 0; id <= round; id++) {
+                assertThat(readIds(table, b.arrayContains(b.arrayField(1, "tag_id"), 7 + id)))
+                        .containsExactly(id);
+                assertThat(readIds(table, b.arrayContains(b.arrayField(2, "role"), 20 + id)))
+                        .containsExactly(id);
+            }
+        }
+    }
+
+    @Test
     void selectedFieldFunctionsAndFallback() throws Exception {
         createTableDefault();
         catalog.alterTable(
-                identifier(), SchemaChange.setOption("multivalue-index.fields", "key"), false);
+                identifier(),
+                SchemaChange.setOption("fields.tags.index-options", "{\"fields\":\"key\"}"),
+                false);
         FileStoreTable table = getTableDefault();
         write(
                 table,
@@ -113,13 +159,13 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
                                             Boolean.toString(deferred)));
             PredicateBuilder builder = new PredicateBuilder(source.rowType());
             Predicate[] predicates = {
-                builder.arrayFieldContains(1, "key", 1),
-                builder.arrayFieldOverlaps(1, "key", Arrays.asList(1, 3)),
-                builder.arrayFieldContainsAll(1, "key", Arrays.asList(1, 2)),
-                builder.arrayFieldContains(1, "value", 8),
+                builder.arrayContains("tags.key", 1),
+                builder.arraysOverlap("tags.key", Arrays.asList(1, 3)),
+                builder.arrayContainsAll("tags.key", Arrays.asList(1, 2)),
+                builder.arrayContains("tags.value", 8),
                 PredicateBuilder.and(
-                        builder.arrayFieldContains(1, "key", 1),
-                        builder.arrayFieldContains(1, "value", 7))
+                        builder.arrayContains("tags.key", 1),
+                        builder.arrayContains("tags.value", 7))
             };
             for (Predicate predicate : predicates) {
                 ReadBuilder read =
@@ -128,8 +174,8 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
             }
             Predicate disjunction =
                     PredicateBuilder.or(
-                            builder.arrayFieldContains(1, "key", 1),
-                            builder.arrayFieldContains(1, "value", 7));
+                            builder.arrayContains("tags.key", 1),
+                            builder.arrayContains("tags.value", 7));
             ReadBuilder read =
                     source.newReadBuilder().withFilter(disjunction).withProjection(new int[] {0});
             assertThat(projectedIds(read, read.newScan().plan())).containsExactlyInAnyOrder(1, 2);
@@ -160,7 +206,7 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
                         readIdsWithFallback(
                                 table,
                                 new PredicateBuilder(table.rowType())
-                                        .arrayFieldContains(1, "key", 1L)))
+                                        .arrayContains("tags.key", 1L)))
                 .containsExactly(1);
     }
 
@@ -188,7 +234,7 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
             commit.commit(messages);
         }
         table = getTableDefault();
-        Predicate oldValue = new PredicateBuilder(table.rowType()).arrayFieldContains(1, "key", 1);
+        Predicate oldValue = new PredicateBuilder(table.rowType()).arrayContains("tags.key", 1);
         ReadBuilder read = table.newReadBuilder().withFilter(oldValue);
 
         assertThat(readIds(table, oldValue)).isEmpty();
@@ -198,7 +244,7 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
         assertThat(projectedIds(projected, projected.newScan().plan())).isEmpty();
         buildIndex(table);
         table = getTableDefault();
-        Predicate newValue = new PredicateBuilder(table.rowType()).arrayFieldContains(1, "key", 2);
+        Predicate newValue = new PredicateBuilder(table.rowType()).arrayContains("tags.key", 2);
         assertThat(readIds(table, newValue)).containsExactly(1);
     }
 
@@ -214,14 +260,14 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
                 GenericRow.of(4, array()),
                 GenericRow.of(5, array(null, GenericRow.of(null, 1), GenericRow.of(null, 1))));
         PredicateBuilder builder = new PredicateBuilder(table.rowType());
-        Predicate keyOne = builder.arrayFieldContains(1, "key", 1);
-        Predicate valueOne = builder.arrayFieldContains(1, "value", 1);
+        Predicate keyOne = builder.arrayContains("tags.key", 1);
+        Predicate valueOne = builder.arrayContains("tags.value", 1);
         assertThat(readIdsWithFallback(table, keyOne)).containsExactlyInAnyOrder(1, 2);
         buildIndex(table);
         table = getTableDefault();
         assertThat(readIds(table, keyOne)).containsExactlyInAnyOrder(1, 2);
         assertThat(readIds(table, valueOne)).containsExactlyInAnyOrder(1, 2, 5);
-        assertThat(readIds(table, builder.arrayFieldContains(1, "key", 2))).containsExactly(1);
+        assertThat(readIds(table, builder.arrayContains("tags.key", 2))).containsExactly(1);
         // Independent existential predicates may match different elements.
         assertThat(readIds(table, PredicateBuilder.and(keyOne, valueOne)))
                 .containsExactlyInAnyOrder(1, 2);
@@ -254,7 +300,7 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
         buildIndex(table);
         table = getTableDefault();
         PredicateBuilder builder = new PredicateBuilder(table.rowType());
-        Predicate keyOne = builder.arrayFieldContains(1, "key", 1);
+        Predicate keyOne = builder.arrayContains("tags.key", 1);
         ReadBuilder read = table.newReadBuilder().withFilter(keyOne).withProjection(new int[] {0});
         TableScan.Plan plan = read.newScan().plan();
 
@@ -335,7 +381,7 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
                         .column(
                                 "tags",
                                 DataTypes.ARRAY(RowType.of(new DataField(10, "value", type))))
-                        .option("multivalue-index.fields", "value")
+                        .option("fields.tags.index-options", "{\"fields\":\"value\"}")
                         .option("bucket", "-1")
                         .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
                         .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
@@ -345,7 +391,16 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
         FileStoreTable table = getTableDefault();
         write(table, GenericRow.of(1, array(GenericRow.of(stored))), GenericRow.of(2, null));
         Predicate predicate =
-                new PredicateBuilder(table.rowType()).arrayFieldContains(1, "value", literal);
+                new PredicateBuilder(table.rowType())
+                        .arrayContains(
+                                new ArrayFieldTransform(
+                                        new FieldRef(1, "tags", table.rowType().getTypeAt(1)),
+                                        ((RowType)
+                                                        ((ArrayType) table.rowType().getTypeAt(1))
+                                                                .getElementType())
+                                                .getField("value")
+                                                .id()),
+                                literal);
         List<Integer> expected = matches ? Collections.singletonList(1) : Collections.emptyList();
         assertThat(readIdsWithFallback(table, predicate)).isEqualTo(expected);
         buildIndex(table);
@@ -383,7 +438,7 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
             if (type instanceof org.apache.paimon.types.DecimalType && matches) {
                 Predicate different =
                         new PredicateBuilder(source.rowType())
-                                .arrayFieldContains(1, "value", decimal("0.10", 8, 2));
+                                .arrayContains("tags.value", decimal("0.10", 8, 2));
                 ReadBuilder differentRead =
                         source.newReadBuilder().withFilter(different).withProjection(new int[] {0});
                 assertThat(projectedIds(differentRead, () -> restoredSplits)).isEmpty();
@@ -401,7 +456,7 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
                         .column(
                                 "tags",
                                 DataTypes.ARRAY(RowType.of(new DataField(10, "value", type))))
-                        .option("multivalue-index.fields", "value")
+                        .option("fields.tags.index-options", "{\"fields\":\"value\"}")
                         .option("bucket", "-1")
                         .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
                         .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
@@ -414,9 +469,9 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
         List<Predicate> predicates = new ArrayList<>();
         for (Predicate predicate :
                 new Predicate[] {
-                    builder.arrayFieldContains(1, "value", stored),
-                    builder.arrayFieldOverlaps(1, "value", Collections.singletonList(stored)),
-                    builder.arrayFieldContainsAll(1, "value", Collections.singletonList(stored))
+                    builder.arrayContains("tags.value", stored),
+                    builder.arraysOverlap("tags.value", Collections.singletonList(stored)),
+                    builder.arrayContainsAll("tags.value", Collections.singletonList(stored))
                 }) {
             String json = JsonSerdeUtil.toJson(predicate);
             if (replacement != null) {
@@ -464,7 +519,7 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
                         .column(
                                 "tags",
                                 DataTypes.ARRAY(RowType.of(new DataField(10, "value", type))))
-                        .option("multivalue-index.fields", "value")
+                        .option("fields.tags.index-options", "{\"fields\":\"value\"}")
                         .option("bucket", "-1")
                         .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
                         .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
@@ -480,9 +535,9 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
             }
             for (Predicate predicate :
                     new Predicate[] {
-                        builder.arrayFieldContains(1, "value", stored),
-                        builder.arrayFieldOverlaps(1, "value", Collections.singletonList(stored)),
-                        builder.arrayFieldContainsAll(1, "value", Collections.singletonList(stored))
+                        builder.arrayContains("tags.value", stored),
+                        builder.arraysOverlap("tags.value", Collections.singletonList(stored)),
+                        builder.arrayContainsAll("tags.value", Collections.singletonList(stored))
                     }) {
                 String json = JsonSerdeUtil.toJson(predicate);
                 Predicate restored = JsonSerdeUtil.fromJson(json, Predicate.class);
@@ -614,37 +669,39 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
         return Decimal.fromBigDecimal(new BigDecimal(value), precision, scale);
     }
 
-    private void buildIndex(FileStoreTable table) throws Exception {
-        SortedGlobalIndexScanner scanner =
-                new SortedGlobalIndexScanner(table, "multivalue")
-                        .withIndexFields(Collections.singletonList("tags"));
-        ScanResult<DataSplit> scanResult =
-                scanner.incrementalScan()
-                        .orElseThrow(
-                                () ->
-                                        new IllegalStateException(
-                                                "Expected data to build multivalue index."));
-        List<CommitMessage> messages = new ArrayList<>();
-        for (DataSplit split : scanResult.entries()) {
-            messages.addAll(
-                    SortedGlobalIndexTestUtils.buildIndex(
-                            table, "multivalue", "tags", split, scanResult.scanSnapshotId()));
-        }
-        scanResult
-                .deletedIndexEntries()
-                .forEach(
-                        entry ->
-                                messages.add(
-                                        new CommitMessageImpl(
-                                                entry.partition(),
-                                                entry.bucket(),
-                                                null,
-                                                DataIncrement.deleteIndexIncrement(
-                                                        Collections.singletonList(
-                                                                entry.indexFile())),
-                                                CompactIncrement.emptyIncrement())));
-        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
-            commit.commit(messages);
+    private void buildIndex(FileStoreTable table, String... columns) throws Exception {
+        for (String column : columns.length == 0 ? new String[] {"tags"} : columns) {
+            SortedGlobalIndexScanner scanner =
+                    new SortedGlobalIndexScanner(table, "multivalue")
+                            .withIndexFields(Collections.singletonList(column));
+            ScanResult<DataSplit> scanResult =
+                    scanner.incrementalScan()
+                            .orElseThrow(
+                                    () ->
+                                            new IllegalStateException(
+                                                    "Expected data to build multivalue index."));
+            List<CommitMessage> messages = new ArrayList<>();
+            for (DataSplit split : scanResult.entries()) {
+                messages.addAll(
+                        SortedGlobalIndexTestUtils.buildIndex(
+                                table, "multivalue", column, split, scanResult.scanSnapshotId()));
+            }
+            scanResult
+                    .deletedIndexEntries()
+                    .forEach(
+                            entry ->
+                                    messages.add(
+                                            new CommitMessageImpl(
+                                                    entry.partition(),
+                                                    entry.bucket(),
+                                                    null,
+                                                    DataIncrement.deleteIndexIncrement(
+                                                            Collections.singletonList(
+                                                                    entry.indexFile())),
+                                                    CompactIncrement.emptyIncrement())));
+            try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+                commit.commit(messages);
+            }
         }
     }
 

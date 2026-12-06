@@ -76,7 +76,9 @@ public class ClipMetaMultiValueGlobalIndexTableTest extends TableTestBase {
                                                         16,
                                                         "tagger_version",
                                                         DataTypes.STRING())))))
-                .option("multivalue-index.fields", "id,key,value,trigger,timestamp_ns")
+                .option(
+                        "fields.collection_tag_details.index-options",
+                        "{\"fields\":\"id,key,value,trigger,timestamp_ns\"}")
                 .option("bucket", "-1")
                 .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
                 .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
@@ -101,12 +103,13 @@ public class ClipMetaMultiValueGlobalIndexTableTest extends TableTestBase {
         PredicateBuilder builder = new PredicateBuilder(table.rowType());
         List<Predicate> predicates =
                 Arrays.asList(
-                        builder.arrayFieldContains(3, "id", 123L),
-                        builder.arrayFieldContains(3, "key", str("场景")),
-                        builder.arrayFieldContains(3, "value", str("厨房")),
-                        builder.arrayFieldContains(3, "trigger", str("采集结束")),
-                        builder.arrayFieldContains(3, "timestamp_ns", 1796000000000000000L),
-                        builder.arrayFieldContains(3, "value", str("不存在")));
+                        builder.arrayContains("collection_tag_details.id", 123L),
+                        builder.arrayContains("collection_tag_details.key", str("场景")),
+                        builder.arrayContains("collection_tag_details.value", str("厨房")),
+                        builder.arrayContains("collection_tag_details.trigger", str("采集结束")),
+                        builder.arrayContains(
+                                "collection_tag_details.timestamp_ns", 1796000000000000000L),
+                        builder.arrayContains("collection_tag_details.value", str("不存在")));
         List<List<String>> baseline = new ArrayList<>();
         for (Predicate predicate : predicates) {
             baseline.add(readIdsWithFallback(table, predicate));
@@ -152,11 +155,11 @@ public class ClipMetaMultiValueGlobalIndexTableTest extends TableTestBase {
         PredicateBuilder builder = new PredicateBuilder(table.rowType());
         List<Predicate> predicates =
                 Arrays.asList(
-                        builder.arrayFieldContains(3, "id", 9999L),
-                        builder.arrayFieldContains(3, "id", 5L),
-                        builder.arrayFieldContains(3, "key", str("场景")),
+                        builder.arrayContains("collection_tag_details.id", 9999L),
+                        builder.arrayContains("collection_tag_details.id", 5L),
+                        builder.arrayContains("collection_tag_details.key", str("场景")),
                         PredicateBuilder.and(
-                                builder.arrayFieldContains(3, "value", str("厨房")),
+                                builder.arrayContains("collection_tag_details.value", str("厨房")),
                                 builder.equal(1, 2L)));
         List<List<String>> baseline = new ArrayList<>();
         for (Predicate predicate : predicates) {

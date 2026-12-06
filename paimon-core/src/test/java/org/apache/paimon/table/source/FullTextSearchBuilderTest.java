@@ -1033,7 +1033,7 @@ public class FullTextSearchBuilderTest extends TableTestBase {
                         .option(
                                 CoreOptions.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA.key(),
                                 Boolean.toString(refine))
-                        .option("multivalue-index.fields", children)
+                        .option("fields.tags.index-options", "{\"fields\":\"" + children + "\"}")
                         .build(),
                 false);
         FileStoreTable table = getTable(identifier);
@@ -1050,8 +1050,8 @@ public class FullTextSearchBuilderTest extends TableTestBase {
         PredicateBuilder builder = new PredicateBuilder(table.rowType());
         Predicate filter =
                 PredicateBuilder.and(
-                        builder.arrayFieldContains(2, "key", 1),
-                        builder.arrayFieldContains(2, "value", 7));
+                        builder.arrayContains("tags.key", 1),
+                        builder.arrayContains("tags.value", 7));
         for (int limit : new int[] {1, 10}) {
             assertThat(searchWithFilter(table, filter, limit).results()).containsExactly(1L);
         }

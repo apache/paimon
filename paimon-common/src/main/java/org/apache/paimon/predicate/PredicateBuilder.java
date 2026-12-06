@@ -189,40 +189,47 @@ public class PredicateBuilder {
         return leaf(Contains.INSTANCE, transform, patternLiteral);
     }
 
-    /**
-     * Tests a direct ROW field within an array. Separate predicates may match different elements.
-     */
-    public Predicate arrayFieldContains(int idx, String fieldName, Object literal) {
-        return arrayFieldPredicate(
-                idx, fieldName, ArrayContains.INSTANCE, Collections.singletonList(literal));
+    /** Tests array membership; {@code tags.id} projects a direct ROW child from each element. */
+    public Predicate arrayContains(String fieldPath, Object literal) {
+        return arrayContains(arrayFieldTransform(fieldPath), literal);
     }
 
-    public Predicate arrayFieldOverlaps(int idx, String fieldName, List<Object> literals) {
-        return arrayFieldPredicate(idx, fieldName, ArraysOverlap.INSTANCE, literals);
+    public Predicate arraysOverlap(String fieldPath, List<?> literals) {
+        return arraysOverlap(arrayFieldTransform(fieldPath), literals);
     }
 
-    public Predicate arrayFieldContainsAll(int idx, String fieldName, List<Object> literals) {
-        return arrayFieldPredicate(idx, fieldName, ArrayContainsAll.INSTANCE, literals);
+    public Predicate arrayContainsAll(String fieldPath, List<?> literals) {
+        return arrayContainsAll(arrayFieldTransform(fieldPath), literals);
     }
 
-    private Predicate arrayFieldPredicate(
-            int idx, String fieldName, LeafFunction function, List<Object> literals) {
-        DataField field = rowType.getFields().get(idx);
+    private Transform arrayFieldTransform(String fieldPath) {
+        Preconditions.checkArgument(fieldPath != null && !fieldPath.isEmpty(), "Empty field path");
+        int idx = indexOf(fieldPath);
+        if (idx >= 0) {
+            DataField field = rowType.getFields().get(idx);
+            return new FieldTransform(new FieldRef(idx, field.name(), field.type()));
+        }
+        int separator = fieldPath.indexOf('.');
+        Preconditions.checkArgument(separator > 0, "Unknown array field '%s'", fieldPath);
+        idx = indexOf(fieldPath.substring(0, separator));
+        Preconditions.checkArgument(idx >= 0, "Unknown array field '%s'", fieldPath);
+        return arrayField(idx, fieldPath.substring(separator + 1));
+    }
+
+    /** Projects a direct ROW child; separate predicates may match different array elements. */
+    public Transform arrayField(int arrayIndex, String childName) {
+        DataField field = rowType.getFields().get(arrayIndex);
         Preconditions.checkArgument(
                 field.type() instanceof ArrayType
                         && ((ArrayType) field.type()).getElementType() instanceof RowType,
-                "Expected ARRAY<ROW>");
+                "Expected ARRAY<ROW> for '%s'",
+                field.name());
         RowType element = (RowType) ((ArrayType) field.type()).getElementType();
-        DataField child = element.getField(fieldName);
-        DataType childType = child.type();
-        List<Object> normalized = new ArrayList<>(literals.size());
-        for (Object literal : literals) {
-            normalized.add(normalizeArrayFieldLiteral(childType, literal));
-        }
-        return new LeafPredicate(
-                new ArrayFieldTransform(new FieldRef(idx, field.name(), field.type()), child.id()),
-                function,
-                normalized);
+        Preconditions.checkArgument(
+                element.containsField(childName), "Unknown array child '%s'", childName);
+        return new ArrayFieldTransform(
+                new FieldRef(arrayIndex, field.name(), field.type()),
+                element.getField(childName).id());
     }
 
     static Object normalizeArrayFieldLiteral(DataType type, Object literal) {

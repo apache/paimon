@@ -653,7 +653,7 @@ public class SortedGlobalIndexITCase extends CatalogITCaseBase {
         tEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, true);
         sql(
                 "CREATE TABLE T_ROW_MULTIVALUE (id INT, tags ARRAY<ROW<tag_id INT, tag_value STRING, ignored ARRAY<INT>>>) WITH ("
-                        + "'bucket'='-1', 'global-index.enabled'='true', 'row-tracking.enabled'='true', 'data-evolution.enabled'='true', 'multivalue-index.fields'='tag_id,tag_value')");
+                        + "'bucket'='-1', 'global-index.enabled'='true', 'row-tracking.enabled'='true', 'data-evolution.enabled'='true', 'fields.tags.index-options'='{\"fields\":\"tag_id,tag_value\"}')");
         sql(
                 "INSERT INTO T_ROW_MULTIVALUE VALUES (1, ARRAY[ROW(10, 'kitchen', ARRAY[1]), ROW(20, 'office', ARRAY[2])]), (2, ARRAY[ROW(20, 'kitchen', ARRAY[3])])");
         sql(
@@ -662,9 +662,9 @@ public class SortedGlobalIndexITCase extends CatalogITCaseBase {
         PredicateBuilder builder = new PredicateBuilder(table.rowType());
         for (Predicate predicate :
                 new Predicate[] {
-                    builder.arrayFieldContains(1, "tag_id", 10),
-                    builder.arrayFieldOverlaps(1, "tag_id", java.util.Arrays.asList(10, 30)),
-                    builder.arrayFieldContainsAll(1, "tag_id", java.util.Arrays.asList(10, 20))
+                    builder.arrayContains("tags.tag_id", 10),
+                    builder.arraysOverlap("tags.tag_id", java.util.Arrays.asList(10, 30)),
+                    builder.arrayContainsAll("tags.tag_id", java.util.Arrays.asList(10, 20))
                 }) {
             ReadBuilder read = table.newReadBuilder().withFilter(predicate);
             TableScan.Plan plan = read.newScan().plan();

@@ -122,7 +122,8 @@ class MultiValueBitmapIndexReaderTest {
                                 new DataField(1, "tags", DataTypes.ARRAY(rowType)),
                                 new Options(
                                         Collections.singletonMap(
-                                                "multivalue-index.fields", "name,id")),
+                                                "fields.tags.index-options",
+                                                "{\"fields\":\"name,id\"}")),
                                 false)
                         .keyExtractor();
         GenericArray values =
@@ -171,7 +172,8 @@ class MultiValueBitmapIndexReaderTest {
                     new MultiValueGlobalIndexer(
                             field,
                             new Options(
-                                    Collections.singletonMap("multivalue-index.fields", "value")),
+                                    Collections.singletonMap(
+                                            "fields.tags.index-options", "{\"fields\":\"value\"}")),
                             false);
             KeySerializer childSerializer = KeySerializer.create(type);
             KeySerializer binarySerializer = KeySerializer.create(DataTypes.BYTES());
@@ -271,7 +273,9 @@ class MultiValueBitmapIndexReaderTest {
         MultiValueGlobalIndexer indexer =
                 new MultiValueGlobalIndexer(
                         field,
-                        new Options(Collections.singletonMap("multivalue-index.fields", "value")),
+                        new Options(
+                                Collections.singletonMap(
+                                        "fields.tags.index-options", "{\"fields\":\"value\"}")),
                         false);
         Decimal value = Decimal.fromBigDecimal(new BigDecimal("1.00"), 8, 2);
         GlobalIndexSingleColumnWriter writer = indexer.createWriter(fileWriter);
@@ -353,14 +357,17 @@ class MultiValueBitmapIndexReaderTest {
                                             field,
                                             new Options(
                                                     Collections.singletonMap(
-                                                            "multivalue-index.fields", invalid)),
+                                                            "fields.tags.index-options",
+                                                            "{\"fields\":\"" + invalid + "\"}")),
                                             false))
                     .isInstanceOf(IllegalArgumentException.class);
         }
         MultiValueGlobalIndexer indexer =
                 new MultiValueGlobalIndexer(
                         field,
-                        new Options(Collections.singletonMap("multivalue-index.fields", "id")),
+                        new Options(
+                                Collections.singletonMap(
+                                        "fields.tags.index-options", "{\"fields\":\"id\"}")),
                         false);
         GlobalIndexKeyExtractor extractor = indexer.keyExtractor();
         assertThat(extractor.keyType()).isEqualTo(DataTypes.BYTES());
@@ -491,7 +498,9 @@ class MultiValueBitmapIndexReaderTest {
                                 "tags",
                                 DataTypes.ARRAY(
                                         RowType.of(new DataField(10, "value", DataTypes.INT())))),
-                        new Options(Collections.singletonMap("multivalue-index.fields", "value")),
+                        new Options(
+                                Collections.singletonMap(
+                                        "fields.tags.index-options", "{\"fields\":\"value\"}")),
                         false);
         try (GlobalIndexReader reader =
                 indexer.createReader(
@@ -654,7 +663,8 @@ class MultiValueBitmapIndexReaderTest {
                                                                                         .INT()))))),
                                         new Options(
                                                 Collections.singletonMap(
-                                                        "multivalue-index.fields", "value")),
+                                                        "fields.nested.index-options",
+                                                        "{\"fields\":\"value\"}")),
                                         false))
                 .isInstanceOf(UnsupportedOperationException.class)
                 .hasMessageContaining("not supported by global index");

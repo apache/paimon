@@ -115,9 +115,9 @@ class GlobalIndexEvaluatorTest {
                     }
                 };
         PredicateBuilder builder = new PredicateBuilder(type);
-        Predicate key = builder.arrayFieldContains(0, "key", 1);
-        Predicate missing = builder.arrayFieldContains(0, "value", 7);
-        Predicate supported = builder.arrayFieldContains(0, "value", 8);
+        Predicate key = builder.arrayContains("tags.key", 1);
+        Predicate missing = builder.arrayContains("tags.value", 7);
+        Predicate supported = builder.arrayContains("tags.value", 8);
         try (GlobalIndexEvaluator evaluator =
                 new GlobalIndexEvaluator(type, id -> Collections.singletonList(reader))) {
             for (Predicate filter :

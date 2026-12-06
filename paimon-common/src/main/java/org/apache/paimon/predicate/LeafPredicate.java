@@ -86,7 +86,16 @@ public class LeafPredicate implements Predicate {
     public LeafPredicate(Transform transform, LeafFunction function, List<Object> literals) {
         this.transform = transform;
         this.function = function;
-        this.literals = literals;
+        if (transform instanceof ArrayFieldTransform && literals != null) {
+            DataType literalType = function.literalType(transform.outputType());
+            this.literals = new ArrayList<>(literals.size());
+            for (Object literal : literals) {
+                this.literals.add(
+                        PredicateBuilder.normalizeArrayFieldLiteral(literalType, literal));
+            }
+        } else {
+            this.literals = literals;
+        }
     }
 
     public static LeafPredicate of(

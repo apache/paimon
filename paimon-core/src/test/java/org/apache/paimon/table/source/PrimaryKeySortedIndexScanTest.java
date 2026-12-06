@@ -546,7 +546,7 @@ class PrimaryKeySortedIndexScanTest {
                                 "tags",
                                 DataTypes.ARRAY(
                                         RowType.of(new DataField(10, "value", DataTypes.INT())))));
-        Predicate predicate = new PredicateBuilder(rowType).arrayFieldContains(0, "value", 42);
+        Predicate predicate = new PredicateBuilder(rowType).arrayContains("tags.value", 42);
         AtomicInteger queries = new AtomicInteger();
         GlobalIndexReader reader = mock(GlobalIndexReader.class);
         when(reader.visitArrayField(
