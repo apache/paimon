@@ -306,17 +306,19 @@ conn.load_from_lerobot("robot_merged", ["/data/source_a", "/data/source_b"])
 conn.append_to_lerobot("robot_merged", "/data/source_c", tag_name="after-append")
 ```
 
-The target must be a complete LeRobot table group. Table options are set during
-creation. Serialize imports to the same table group because its three component
-tables commit separately. Pass a source list to prepare multiple sources in a
-single call with Ray.
+The target must be a complete LeRobot table group. Empty precreated groups with
+compatible schemas and companion-table options accept
+`load_from_lerobot(..., append=True)`. Table options are set during creation.
+All three tables require `row-tracking.enabled=true`.
+Serialize writes to a group because its three tables commit separately.
+Pass a source list to prepare multiple sources in one Ray call.
 
 If source C adds `humidity`, the append adds that column to `_frames`, keeps A
 and B, and reads their humidity values as null. New `extra_dataset_fields` columns
 are added to `_datasets` in the same way; omitted extra fields receive nulls.
 Pass `schema_evolution=False` to `append_to_lerobot` to reject new columns.
 
-If the sole writer stops between component commits, call
+Recover interrupted appends, including imports into empty groups, with
 `conn.recover_lerobot_append("robot_merged")` before retrying. This rolls
 unfinished Frame and Episode commits back to the Dataset metadata boundary.
 Nullable columns added before a failed append remain in the schema and are
