@@ -192,9 +192,9 @@ conn.load_from_lerobot(
 )
 ```
 
-Each source has one row in `_datasets`. Episode `stats` preserves the source
-values; `_datasets.__paimon_lerobot_read_control_stats` stores derived statistics for the
-combined training reader.
+Each source has one row in `_datasets`. Single-source readers use its original
+Dataset statistics. `PaimonMultiLeRobotDataset` provides combined metadata and
+statistics for all sources; Episode `stats` preserves the source values.
 `dataset_name` accepts a string for one source or a list/tuple with one label per
 source in input order. Omitted names are null, and duplicate labels do not merge
 sources. [Dataset fields](#dataset-fields) describes the retained source metadata.
@@ -213,10 +213,9 @@ a source vocabulary is rejected to avoid ambiguous frame IDs.
 
 Sources must share robot type and compatible definitions for common features. Each source retains its own
 FPS from `info`; different source frame rates are handled automatically. Use
-`PaimonLeRobotDataset` to train from mixed-FPS groups. Pass `dataset_index=N` to
-that reader to select the source at position `N` in UUID order; this reader
-argument is not the stored UUID. Frame-rate handling is automatic and does not
-require an import option.
+`PaimonMultiLeRobotDataset` to train from mixed-FPS groups. For one source, use
+`PaimonLeRobotDataset` with its stored `dataset_id` UUID or `dataset_index=N`
+(position in UUID order). Frame-rate handling is automatic.
 
 ### Schema evolution
 
@@ -545,15 +544,20 @@ If a source feature uses the mask name, underscores are prepended until the name
 
 For map-style training, pass an image- or video-backed table group with LeRobot
 Episode and Dataset companions to `PaimonLeRobotDataset`.
+A group with multiple sources requires `dataset_id="<Dataset UUID>"` or
+`dataset_index=N`. Indices, Episode selection, and metadata stay source-local.
+Use `PaimonMultiLeRobotDataset` for combined training with global indices and
+merged metadata.
 
 ```python
-from pypaimon.multimodal import PaimonLeRobotDataset
+from pypaimon.multimodal import PaimonLeRobotDataset, PaimonMultiLeRobotDataset
 
 table = conn.get_table("robot_data_frames")
 dataset = PaimonLeRobotDataset(
     table,
     tag_name=tag,
 )
+# To combine the group: dataset = PaimonMultiLeRobotDataset(table, tag_name=tag)
 loader = dataset.to_dataloader(
     batch_size=32,
     shuffle=True,
