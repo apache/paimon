@@ -19,7 +19,9 @@
 package org.apache.paimon.globalindex;
 
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
+import org.apache.paimon.index.IndexFileMeta;
 
 import org.apache.paimon.shade.guava30.com.google.common.io.BaseEncoding;
 
@@ -45,7 +47,7 @@ class CentroidIndexMetaTest {
     }
 
     @Test
-    void writesTheSingleVersionWithFixedWidthFields() {
+    void writesLegacyMetadataForFilesUsingTheWholeRange() {
         ResultEntry shard =
                 CentroidIndexMeta.shard(new ResultEntry("shard", 7, new byte[] {42}), 4);
         assertThat(shard.meta())
@@ -73,6 +75,8 @@ class CentroidIndexMetaTest {
             assertThat(decoded.centroid()).isEqualTo(4);
             assertThat(decoded.rowCount()).isEqualTo(7);
             assertThat(decoded.metadata()).isEqualTo(payload);
+            assertThat(decoded.rowIdOffset()).isZero();
+            assertThat(decoded.rowRangeSize()).isZero();
             assertThat(
                             ((CentroidIndexFile)
                                             CentroidIndexMeta.file(path, 100, 0, router.meta()))
@@ -82,11 +86,51 @@ class CentroidIndexMetaTest {
     }
 
     @Test
+    void extendsCoverageWithoutChangingFileRelativeIdsOrBitmapEncoding() {
+        ResultEntry original =
+                CentroidIndexMeta.scalarIndex(new ResultEntry("bitmap", 3, new byte[] {9}), 4);
+        ResultEntry appended =
+                CentroidIndexMeta.scalarIndex(
+                        new ResultEntry("new-bitmap", 4, new byte[] {8}), 4, 5, 6);
+        byte[] source = new DataEvolutionIndexSourceMeta(1, 2).serialize();
+        IndexFileMeta originalFile =
+                new IndexFileMeta(
+                        "ivf-flat",
+                        "bitmap",
+                        100,
+                        3,
+                        new GlobalIndexMeta(10, 14, 1, new int[] {4}, original.meta(), source),
+                        null);
+        IndexFileMeta extended = CentroidIndexMeta.extendRange(originalFile, 20);
+        IndexFileMeta extendedAgain = CentroidIndexMeta.extendRange(extended, 23);
+        assertThat(extendedAgain.fileName()).isEqualTo(originalFile.fileName());
+        assertThat(extendedAgain.globalIndexMeta().rowRangeStart()).isEqualTo(10);
+        assertThat(extendedAgain.globalIndexMeta().rowRangeEnd()).isEqualTo(23);
+        assertThat(DataEvolutionIndexSourceMeta.fromIndexFile(extendedAgain).sourceSchemaId())
+                .isEqualTo(2);
+        assertThat(DataEvolutionIndexSourceMeta.fromIndexFile(extendedAgain).scanSnapshotId())
+                .isEqualTo(1);
+        CentroidIndexFile oldBitmap =
+                (CentroidIndexFile)
+                        CentroidIndexMeta.file(
+                                path, 100, 3, extendedAgain.globalIndexMeta().indexMeta());
+        CentroidIndexFile newBitmap =
+                (CentroidIndexFile) CentroidIndexMeta.file(path, 100, 4, appended.meta());
+        assertThat(oldBitmap.rowIdOffset()).isZero();
+        assertThat(oldBitmap.rowRangeSize()).isEqualTo(5);
+        assertThat(oldBitmap.metadata()).containsExactly(9);
+        assertThat(newBitmap.fieldId()).isEqualTo(4);
+        assertThat(newBitmap.rowIdOffset()).isEqualTo(5);
+        assertThat(newBitmap.rowRangeSize()).isEqualTo(6);
+        assertThat(newBitmap.metadata()).containsExactly(8);
+    }
+
+    @Test
     void rejectsInvalidWrappedMetadata() {
         byte[] meta = CentroidIndexMeta.shard(new ResultEntry("f", 1, new byte[] {42}), 3).meta();
         assertThatThrownBy(() -> CentroidIndexMeta.file(path, 10, 1, Arrays.copyOf(meta, 13)))
                 .hasMessageContaining("Truncated");
-        meta[8] = 2;
+        meta[8] = 3;
         assertThatThrownBy(() -> CentroidIndexMeta.file(path, 10, 1, meta))
                 .hasMessageContaining("version");
         meta[8] = 1;

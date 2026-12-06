@@ -19,6 +19,8 @@
 package org.apache.paimon.globalindex;
 
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import javax.annotation.Nullable;
 
@@ -30,6 +32,8 @@ public final class CentroidIndexFile extends GlobalIndexIOMeta {
     private final boolean routingModel;
     private final boolean scalarIndex;
     private final int countOrId;
+    private final long rowIdOffset;
+    private final long rowRangeSize;
 
     public CentroidIndexFile(
             Path path,
@@ -39,10 +43,25 @@ public final class CentroidIndexFile extends GlobalIndexIOMeta {
             boolean routingModel,
             boolean scalarIndex,
             int countOrId) {
+        this(path, size, rows, payload, routingModel, scalarIndex, countOrId, 0, 0);
+    }
+
+    public CentroidIndexFile(
+            Path path,
+            long size,
+            long rows,
+            @Nullable byte[] payload,
+            boolean routingModel,
+            boolean scalarIndex,
+            int countOrId,
+            long rowIdOffset,
+            long rowRangeSize) {
         super(path, size, rows, payload);
         this.routingModel = routingModel;
         this.scalarIndex = scalarIndex;
         this.countOrId = countOrId;
+        this.rowIdOffset = rowIdOffset;
+        this.rowRangeSize = rowRangeSize;
     }
 
     public boolean routingModel() {
@@ -77,6 +96,23 @@ public final class CentroidIndexFile extends GlobalIndexIOMeta {
         return countOrId;
     }
 
+    /** Offset of the file's first row ID from the start of the index's range. */
+    public long rowIdOffset() {
+        return rowIdOffset;
+    }
+
+    /** Size of the file's source range, or zero when it uses the whole index range. */
+    public long rowRangeSize() {
+        return rowRangeSize;
+    }
+
+    /** Select and translate index-relative row IDs to the file's local row IDs. */
+    public RoaringNavigableMap64 localRowIds(RoaringNavigableMap64 rows) {
+        return rowRangeSize == 0
+                ? rows
+                : rows.relativeRange(new Range(rowIdOffset, rowIdOffset + rowRangeSize - 1));
+    }
+
     @Override
     public boolean equals(Object other) {
         if (!super.equals(other)) {
@@ -85,11 +121,14 @@ public final class CentroidIndexFile extends GlobalIndexIOMeta {
         CentroidIndexFile file = (CentroidIndexFile) other;
         return routingModel == file.routingModel
                 && scalarIndex == file.scalarIndex
-                && countOrId == file.countOrId;
+                && countOrId == file.countOrId
+                && rowIdOffset == file.rowIdOffset
+                && rowRangeSize == file.rowRangeSize;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), routingModel, scalarIndex, countOrId);
+        return Objects.hash(
+                super.hashCode(), routingModel, scalarIndex, countOrId, rowIdOffset, rowRangeSize);
     }
 }

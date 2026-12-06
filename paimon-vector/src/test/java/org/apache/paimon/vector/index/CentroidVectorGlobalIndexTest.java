@@ -115,7 +115,7 @@ class CentroidVectorGlobalIndexTest {
                 ScoredGlobalIndexResult result =
                         ScoredGlobalIndexResult.create(rows, row -> row % 5);
                 shards.add(result);
-                merges.add(CompletableFuture.runAsync(() -> matches.add(result), workers));
+                merges.add(CompletableFuture.runAsync(() -> matches.add(result, 0), workers));
             }
             CompletableFuture.allOf(merges.toArray(new CompletableFuture[0]))
                     .get(30, TimeUnit.SECONDS);
@@ -261,6 +261,94 @@ class CentroidVectorGlobalIndexTest {
                 CentroidRouter expected = CentroidRouter.fromTraining(coarse)) {
             assertThat(actual.nlist()).isEqualTo(16);
             assertThat(actual.serialize()).isEqualTo(expected.serialize());
+        }
+    }
+
+    @Test
+    void reusesTheRowIdFilterAcrossCentroidsInTheSameBatch() throws Exception {
+        FileIO io = new LocalFileIO();
+        Path directory = new Path(temp.toString());
+        GlobalIndexFileWriter files = fileWriter(io, directory);
+        Map<String, String> options = new HashMap<>();
+        options.put("dimension", "2");
+        options.put("index.type", "ivf_flat");
+        options.put("metric", "l2");
+        options.put("centroid.nlist", "2");
+        options.put("nlist", "1");
+        NativeCentroidVectorGlobalIndexer indexer =
+                new NativeCentroidVectorGlobalIndexer(
+                        new ArrayType(new FloatType()), options, "ivf-flat", 1);
+        List<GlobalIndexIOMeta> metas = new ArrayList<>();
+        float[][] vectors = {{0, 0}, {100, 0}};
+        try (VectorTrainingModel model =
+                indexer.trainGlobalModel(
+                        2,
+                        Collections.singletonList(new TrainingBatch(new float[] {0, 0, 100, 0}, 2))
+                                .iterator())) {
+            ResultEntry routing =
+                    indexer.writeRoutingModel(
+                            files, files.newFilePath("router"), model.serialize());
+            metas.add(toIOMeta(io, directory, CentroidIndexMeta.router(routing, model.nlist())));
+            assertThat(model.assignCentroid(vectors[0]))
+                    .isNotEqualTo(model.assignCentroid(vectors[1]));
+            for (int i = 0; i < vectors.length; i++) {
+                GlobalIndexSingleColumnWriter writer = indexer.createCentroidWriter(files);
+                try (Closeable ignored = (Closeable) writer) {
+                    writer.write(vectors[i], i);
+                    ResultEntry shard =
+                            CentroidIndexMeta.shard(
+                                    writer.finish().get(0),
+                                    model.assignCentroid(vectors[i]),
+                                    BASE,
+                                    2);
+                    metas.add(toIOMeta(io, directory, shard));
+                }
+            }
+        }
+
+        AtomicInteger clips = new AtomicInteger();
+        AtomicInteger serializations = new AtomicInteger();
+        RoaringNavigableMap64 include =
+                new RoaringNavigableMap64() {
+                    @Override
+                    public RoaringNavigableMap64 relativeRange(Range range) {
+                        clips.incrementAndGet();
+                        RoaringNavigableMap64 clipped =
+                                new RoaringNavigableMap64() {
+                                    @Override
+                                    public byte[] serialize() throws IOException {
+                                        serializations.incrementAndGet();
+                                        return super.serialize();
+                                    }
+                                };
+                        clipped.or(super.relativeRange(range));
+                        return clipped;
+                    }
+                };
+        include.addRange(new Range(BASE, BASE + 1));
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try (GlobalIndexReader reader =
+                indexer.createReader(
+                        file -> io.newInputStream(file.filePath()),
+                        metas,
+                        BASE + 2,
+                        null,
+                        executor)) {
+            BatchVectorSearch query =
+                    new BatchVectorSearch(
+                                    vectors,
+                                    1,
+                                    "v",
+                                    Collections.singletonMap("centroid.nprobe", "2"))
+                            .withIncludeRowIds(include);
+            List<Optional<ScoredGlobalIndexResult>> found =
+                    reader.visitBatchVectorSearch(query).get(30, TimeUnit.SECONDS);
+            assertThat(found.get(0).get().results()).containsExactly(BASE);
+            assertThat(found.get(1).get().results()).containsExactly(BASE + 1);
+            assertThat(clips.get()).isEqualTo(1);
+            assertThat(serializations.get()).isEqualTo(1);
+        } finally {
+            executor.shutdownNow();
         }
     }
 

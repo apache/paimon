@@ -175,9 +175,7 @@ public final class CentroidBitmapFieldAppender {
             int[] extraFieldIds = fields.stream().skip(1).mapToInt(DataField::id).toArray();
             List<IndexFileMeta> replaced = new ArrayList<>(group.size());
             List<IndexFileMeta> retained = new ArrayList<>(group.size());
-            Map<Integer, CentroidIndexFile> bitmaps = new HashMap<>();
-            long vectorCount = 0;
-            long bitmapSchemaId = -1;
+            Map<Long, BitmapBatch> batches = new HashMap<>();
             int nlist = -1;
             for (IndexManifestEntry entry : group) {
                 IndexFileMeta file = entry.indexFile();
@@ -191,42 +189,47 @@ public final class CentroidBitmapFieldAppender {
                 if (descriptor.routingModel()) {
                     checkState(nlist == -1, "Duplicate centroid router.");
                     nlist = descriptor.nlist();
-                } else if (descriptor.scalarIndex()) {
-                    int fieldId = descriptor.fieldId();
-                    checkState(
-                            Arrays.stream(oldFieldIds).anyMatch(id -> id == fieldId)
-                                    && bitmaps.put(fieldId, descriptor) == null,
-                            "Unexpected centroid Bitmap file for field %s.",
-                            fieldId);
-                    long schemaId =
-                            checkBitmapFieldType(
-                                    table, buildSchemas, file, rowType.getField(fieldId));
-                    checkState(
-                            bitmapSchemaId == -1 || bitmapSchemaId == schemaId,
-                            "Mixed centroid Bitmap schemas.");
-                    bitmapSchemaId = schemaId;
                 } else {
-                    vectorCount = Math.addExact(vectorCount, file.rowCount());
+                    BitmapBatch batch =
+                            batches.computeIfAbsent(
+                                    descriptor.rowIdOffset(), ignored -> new BitmapBatch());
+                    if (descriptor.scalarIndex()) {
+                        int fieldId = descriptor.fieldId();
+                        checkState(
+                                Arrays.stream(oldFieldIds).anyMatch(id -> id == fieldId)
+                                        && batch.bitmaps.put(fieldId, descriptor) == null,
+                                "Unexpected centroid Bitmap file for field %s.",
+                                fieldId);
+                        long schemaId =
+                                checkBitmapFieldType(
+                                        table, buildSchemas, file, rowType.getField(fieldId));
+                        checkState(
+                                batch.schemaId == -1 || batch.schemaId == schemaId,
+                                "Mixed centroid Bitmap schemas.");
+                        batch.schemaId = schemaId;
+                    } else {
+                        batch.vectorCount = Math.addExact(batch.vectorCount, file.rowCount());
+                    }
                 }
                 retained.add(withExtraFields(file, extraFieldIds, sourceMeta));
             }
             IndexManifestEntry first = group.get(0);
             checkState(nlist >= 0, "Missing centroid routing model.");
-            if (vectorCount == 0) {
-                checkState(bitmaps.isEmpty(), "Unexpected Bitmap for an empty centroid range.");
-            } else {
+            for (BitmapBatch batch : batches.values()) {
                 checkState(
-                        nlist > 0 && bitmaps.size() == oldFieldIds.length,
+                        batch.vectorCount > 0
+                                && nlist > 0
+                                && batch.bitmaps.size() == oldFieldIds.length,
                         "Centroid Bitmap files do not cover the range's fields.");
-                for (CentroidIndexFile bitmap : bitmaps.values()) {
+                for (CentroidIndexFile bitmap : batch.bitmaps.values()) {
                     checkState(
-                            bitmap.rowCount() == vectorCount,
-                            "Centroid Bitmap row count differs from the total vector count.");
+                            bitmap.rowCount() == batch.vectorCount,
+                            "Centroid Bitmap row count differs from the batch vector count.");
                 }
                 ranges.add(
                         new BitmapRange(
                                 first,
-                                bitmaps.get(oldFieldIds[0]),
+                                batch.bitmaps.get(oldFieldIds[0]),
                                 fields,
                                 oldFieldIds.length,
                                 nlist,
@@ -272,6 +275,12 @@ public final class CentroidBitmapFieldAppender {
                             new RowType(new ArrayList<>(projectedFields))));
         }
         return messages;
+    }
+
+    private static final class BitmapBatch {
+        final Map<Integer, CentroidIndexFile> bitmaps = new HashMap<>();
+        long vectorCount;
+        long schemaId = -1;
     }
 
     private static long checkBitmapFieldType(
@@ -472,6 +481,7 @@ public final class CentroidBitmapFieldAppender {
         private final BinaryRow partition;
         private final int bucket;
         private final Range range;
+        private final Range indexRange;
         private final String indexType;
         private final int nlist;
         private final Path path;
@@ -491,7 +501,12 @@ public final class CentroidBitmapFieldAppender {
                 int firstOutputId) {
             this.partition = entry.partition();
             this.bucket = entry.bucket();
-            this.range = entry.indexFile().globalIndexMeta().rowRange();
+            this.indexRange = entry.indexFile().globalIndexMeta().rowRange();
+            long firstRowId = indexRange.from + descriptor.rowIdOffset();
+            this.range =
+                    descriptor.rowRangeSize() == 0
+                            ? indexRange
+                            : new Range(firstRowId, firstRowId + descriptor.rowRangeSize() - 1);
             this.indexType = entry.indexFile().indexType();
             this.nlist = nlist;
             this.path = descriptor.filePath();
@@ -539,7 +554,14 @@ public final class CentroidBitmapFieldAppender {
             DataField field = addedFields().get(id - firstOutputId);
             List<ResultEntry> entries =
                     CentroidGlobalIndexTopoBuilder.writeBitmap(
-                            table.coreOptions(), files, rows, id, field, Function.identity());
+                            table.coreOptions(),
+                            files,
+                            rows,
+                            id,
+                            field,
+                            range.from - indexRange.from,
+                            range.equals(indexRange) ? 0 : range.count(),
+                            Function.identity());
             checkState(
                     entries.size() == 1 && entries.get(0).rowCount() == rowCount,
                     "Source rows do not cover the centroid Bitmap for field '%s'.",
@@ -548,7 +570,7 @@ public final class CentroidBitmapFieldAppender {
                     GlobalIndexBuilderUtils.toIndexFileMetas(
                             table.fileIO(),
                             table.coreOptions(),
-                            range,
+                            indexRange,
                             fields,
                             indexType,
                             entries,
