@@ -22,14 +22,17 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
+import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
+import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexer;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.fmindex.FMGlobalIndexerFactory;
 import org.apache.paimon.globalindex.testfulltext.TestFullTextGlobalIndexReader;
@@ -69,10 +72,12 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 import static org.apache.paimon.table.source.DeletionVectorTestUtils.commitDeletionVectors;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -999,6 +1004,101 @@ public class FullTextSearchBuilderTest extends TableTestBase {
             if (refine || scalarMode.equals("full")) {
                 // full mode decides rows whose filter column is unindexed from the data anyway
                 assertThat(rows).containsExactly(5L);
+            } else {
+                assertThat(rows).isEmpty();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"key,true", "key,false", "'key,value',true", "'key,value',false"})
+    public void testArrayFieldPartialIndexFiltersBeforeRanking(String children, boolean refine)
+            throws Exception {
+        Identifier identifier = identifier("array_field_ranked");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column(TEXT_FIELD_NAME, DataTypes.STRING())
+                        .column(
+                                "tags",
+                                DataTypes.ARRAY(
+                                        RowType.of(
+                                                new DataField(10, "key", DataTypes.INT()),
+                                                new DataField(11, "value", DataTypes.INT()))))
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), "full")
+                        .option(
+                                CoreOptions.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA.key(),
+                                Boolean.toString(refine))
+                        .option("multivalue-index.fields", children)
+                        .build(),
+                false);
+        FileStoreTable table = getTable(identifier);
+        String[] documents = {"paimon alpha", "paimon beta"};
+        GenericArray[] tags = {
+            new GenericArray(new Object[] {GenericRow.of(1, 8)}),
+            new GenericArray(new Object[] {GenericRow.of(1, 7)})
+        };
+        write(
+                table,
+                GenericRow.of(0, BinaryString.fromString(documents[0]), tags[0]),
+                GenericRow.of(1, BinaryString.fromString(documents[1]), tags[1]));
+        buildAndCommitIndex(table, documents);
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate filter =
+                PredicateBuilder.and(
+                        builder.arrayFieldContains(2, "key", 1),
+                        builder.arrayFieldContains(2, "value", 7));
+        for (int limit : new int[] {1, 10}) {
+            assertThat(searchWithFilter(table, filter, limit).results()).containsExactly(1L);
+        }
+        DataField tagsField = table.rowType().getField("tags");
+        Options options = table.coreOptions().toConfiguration();
+        MultiValueGlobalIndexer indexer = new MultiValueGlobalIndexer(tagsField, options, false);
+        List<Map.Entry<Object, Long>> keys = new ArrayList<>();
+        for (int i = 0; i < tags.length; i++) {
+            final long rowId = i;
+            indexer.keyExtractor()
+                    .extract(tags[i], key -> keys.add(new AbstractMap.SimpleEntry<>(key, rowId)));
+        }
+        KeySerializer serializer = KeySerializer.create(DataTypes.BYTES());
+        keys.sort(
+                (a, b) ->
+                        serializer
+                                .createComparator()
+                                .compare((byte[]) a.getKey(), (byte[]) b.getKey()));
+        GlobalIndexSingleColumnWriter writer =
+                (GlobalIndexSingleColumnWriter)
+                        GlobalIndexBuilderUtils.createIndexWriter(
+                                table, "multivalue", Collections.singletonList(tagsField), options);
+        for (Map.Entry<Object, Long> key : keys) {
+            writer.write(key.getKey(), key.getValue());
+        }
+        List<IndexFileMeta> indexFiles =
+                GlobalIndexBuilderUtils.toIndexFileMetas(
+                        table.fileIO(),
+                        table.coreOptions(),
+                        new Range(0, 1),
+                        tagsField.id(),
+                        "multivalue",
+                        writer.finish(2));
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(
+                    Collections.singletonList(
+                            new CommitMessageImpl(
+                                    BinaryRow.EMPTY_ROW,
+                                    0,
+                                    null,
+                                    DataIncrement.indexIncrement(indexFiles),
+                                    CompactIncrement.emptyIncrement())));
+        }
+        for (int limit : new int[] {1, 10}) {
+            RoaringNavigableMap64 rows = searchWithFilter(table, filter, limit).results();
+            if (refine || children.contains("value")) {
+                assertThat(rows).containsExactly(1L);
             } else {
                 assertThat(rows).isEmpty();
             }

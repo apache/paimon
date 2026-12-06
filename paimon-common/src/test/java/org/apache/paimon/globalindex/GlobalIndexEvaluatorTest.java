@@ -22,6 +22,7 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.predicate.And;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.predicate.LeafFunction;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.TopN;
@@ -86,6 +87,64 @@ class GlobalIndexEvaluatorTest {
 
     private static GlobalIndexReader readerReturning(GlobalIndexResult result) {
         return new StubGlobalIndexReader(result);
+    }
+
+    @Test
+    void testArrayFieldCompletenessTracksSkippedLeavesThroughAndOr() {
+        RowType type =
+                RowType.of(
+                        new DataField(
+                                0,
+                                "tags",
+                                DataTypes.ARRAY(
+                                        RowType.of(
+                                                new DataField(10, "key", DataTypes.INT()),
+                                                new DataField(11, "value", DataTypes.INT())))));
+        GlobalIndexReader reader =
+                new StubGlobalIndexReader(null) {
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitArrayField(
+                            FieldRef field,
+                            int fieldId,
+                            LeafFunction function,
+                            List<Object> literals) {
+                        return CompletableFuture.completedFuture(
+                                fieldId == 11 && literals.contains(7)
+                                        ? Optional.empty()
+                                        : Optional.of(resultOf(0, 1)));
+                    }
+                };
+        PredicateBuilder builder = new PredicateBuilder(type);
+        Predicate key = builder.arrayFieldContains(0, "key", 1);
+        Predicate missing = builder.arrayFieldContains(0, "value", 7);
+        Predicate supported = builder.arrayFieldContains(0, "value", 8);
+        try (GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(type, id -> Collections.singletonList(reader))) {
+            for (Predicate filter :
+                    Arrays.asList(
+                            key,
+                            PredicateBuilder.and(key, supported),
+                            PredicateBuilder.or(key, supported))) {
+                assertThat(
+                                evaluator
+                                        .evaluateWithContributingFields(filter)
+                                        .get()
+                                        .allPredicatesEvaluated())
+                        .isTrue();
+            }
+            for (Predicate filter :
+                    Arrays.asList(
+                            PredicateBuilder.and(key, missing),
+                            PredicateBuilder.and(missing, key),
+                            PredicateBuilder.or(PredicateBuilder.and(key, missing), supported))) {
+                GlobalIndexEvaluator.Evaluation evaluation =
+                        evaluator.evaluateWithContributingFields(filter).get();
+                assertThat(evaluation.contributingFieldIds()).containsExactly(0);
+                assertThat(evaluation.allPredicatesEvaluated()).isFalse();
+            }
+            assertThat(evaluator.evaluateWithContributingFields(PredicateBuilder.or(key, missing)))
+                    .isEmpty();
+        }
     }
 
     @Test

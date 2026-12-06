@@ -589,6 +589,7 @@ class GlobalIndexQuery {
             GlobalIndexResult result = null;
             Set<Integer> fields = new HashSet<>();
             List<Range> coverage = null;
+            boolean complete = true;
             for (GlobalIndexQuery child : children) {
                 Optional<Evaluation> evaluation =
                         child.evaluateWithExecutor(
@@ -597,8 +598,10 @@ class GlobalIndexQuery {
                     if (union) {
                         return Optional.empty();
                     }
+                    complete = false;
                     continue;
                 }
+                complete &= evaluation.get().allPredicatesEvaluated();
                 GlobalIndexResult matches = evaluation.get().result();
                 result =
                         result == null ? matches : union ? result.or(matches) : result.and(matches);
@@ -608,7 +611,7 @@ class GlobalIndexQuery {
             }
             return result == null
                     ? Optional.empty()
-                    : Optional.of(new Evaluation(result, fields, coverage));
+                    : Optional.of(new Evaluation(result, fields, coverage, complete));
         }
         GlobalIndexResult result = GlobalIndexResult.createEmpty();
         Set<Integer> fields = new HashSet<>();
@@ -658,7 +661,8 @@ class GlobalIndexQuery {
         }
         return supported
                 ? Optional.of(
-                        new Evaluation(result, fields, Range.sortAndMergeOverlap(coverage, true)))
+                        new Evaluation(
+                                result, fields, Range.sortAndMergeOverlap(coverage, true), true))
                 : Optional.empty();
     }
 

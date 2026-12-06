@@ -93,7 +93,8 @@ class FilteredRowIdReader {
             GlobalIndexEvaluator.Evaluation evaluation,
             Set<IndexFileMeta> indexFiles) {
         Set<Integer> filterFieldIds = collectFieldIds(rowType, filter);
-        if (!evaluation.contributingFieldIds().containsAll(filterFieldIds)) {
+        if (!evaluation.allPredicatesEvaluated()
+                || !evaluation.contributingFieldIds().containsAll(filterFieldIds)) {
             return false;
         }
         Set<Integer> rtreeFields =
