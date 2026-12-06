@@ -23,6 +23,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.format.FormatMetadataUtils;
 import org.apache.paimon.format.FormatWriter;
 import org.apache.paimon.format.SupportsWriterMetadata;
+import org.apache.paimon.format.orc.OrcTimestampUtil;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.options.MemorySize;
 
@@ -86,6 +87,9 @@ public class OrcBulkWriter implements FormatWriter, SupportsWriterMetadata {
 
     private void flush() throws IOException {
         if (rowBatch.size != 0) {
+            // The writer footer is proleptic. Mark vectors the same way so ORC does not convert
+            // epoch days or timestamps that are already proleptic.
+            OrcTimestampUtil.markProleptic(rowBatch);
             writer.addRowBatch(rowBatch);
             rowBatch.reset();
             currentBatchMemoryUsage = 0;

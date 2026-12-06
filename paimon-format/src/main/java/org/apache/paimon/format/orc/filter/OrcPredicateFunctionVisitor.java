@@ -20,10 +20,12 @@ package org.apache.paimon.format.orc.filter;
 
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.format.orc.OrcTimestampUtil;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.FunctionVisitor;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeRoot;
 
 import org.apache.hadoop.hive.ql.io.sarg.PredicateLeaf;
 
@@ -32,6 +34,7 @@ import javax.annotation.Nullable;
 import java.io.Serializable;
 import java.sql.Date;
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
@@ -149,6 +152,9 @@ public class OrcPredicateFunctionVisitor
 
     @Override
     public Optional<OrcFilters.Predicate> visitNotEqual(FieldRef fieldRef, Object literal) {
+        if (isTimestampWithoutZone(fieldRef, literal)) {
+            return timestampEquality(fieldRef, (Timestamp) literal, true);
+        }
         return convertBinary(
                 fieldRef,
                 literal,
@@ -164,6 +170,9 @@ public class OrcPredicateFunctionVisitor
 
     @Override
     public Optional<OrcFilters.Predicate> visitEqual(FieldRef fieldRef, Object literal) {
+        if (isTimestampWithoutZone(fieldRef, literal)) {
+            return timestampEquality(fieldRef, (Timestamp) literal, false);
+        }
         return convertBinary(fieldRef, literal, OrcFilters.Equals::new);
     }
 
@@ -197,17 +206,23 @@ public class OrcPredicateFunctionVisitor
             }
         }
 
-        Object[] orcLiterals = new Object[literals.size()];
+        List<Object> orcLiterals = new ArrayList<>();
         for (int i = 0; i < literals.size(); i++) {
-            Object orcLiteral = toOrcObject(colType, literals.get(i));
+            if (fieldRef.type().getTypeRoot() == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
+                    && literals.get(i) instanceof Timestamp) {
+                orcLiterals.addAll(timestampLiterals((Timestamp) literals.get(i)));
+                continue;
+            }
+            Object orcLiteral = toOrcObject(fieldRef.type(), colType, literals.get(i));
             if (orcLiteral == null && literals.get(i) != null) {
                 // If conversion fails for non-null value, skip this predicate
                 return Optional.empty();
             }
-            orcLiterals[i] = orcLiteral;
+            orcLiterals.add(orcLiteral);
         }
 
-        return Optional.of(new OrcFilters.In(fieldRef.name(), colType, orcLiterals));
+        return Optional.of(
+                new OrcFilters.In(fieldRef.name(), colType, orcLiterals.toArray(new Object[0])));
     }
 
     @Override
@@ -244,6 +259,51 @@ public class OrcPredicateFunctionVisitor
         return c2.map(value -> new OrcFilters.Or(c1.get(), value));
     }
 
+    /**
+     * Equality has to match both the wall-clock literal and the value ORC stores in statistics. ORC
+     * subtracts one second for a negative fractional timestamp, so a single literal prunes a file
+     * that still contains the original value.
+     */
+    private static Optional<OrcFilters.Predicate> timestampEquality(
+            FieldRef fieldRef, Timestamp literal, boolean negate) {
+        List<java.sql.Timestamp> literals = timestampLiterals(literal);
+        OrcFilters.Predicate predicate;
+        if (literals.size() == 1) {
+            predicate =
+                    new OrcFilters.Equals(
+                            fieldRef.name(), PredicateLeaf.Type.TIMESTAMP, literals.get(0));
+        } else {
+            predicate =
+                    new OrcFilters.Or(
+                            new OrcFilters.Equals(
+                                    fieldRef.name(), PredicateLeaf.Type.TIMESTAMP, literals.get(0)),
+                            new OrcFilters.Equals(
+                                    fieldRef.name(),
+                                    PredicateLeaf.Type.TIMESTAMP,
+                                    literals.get(1)));
+        }
+        if (negate) {
+            predicate = new OrcFilters.Not(predicate);
+        }
+        return Optional.of(predicate);
+    }
+
+    private static boolean isTimestampWithoutZone(FieldRef fieldRef, Object literal) {
+        return fieldRef.type().getTypeRoot() == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
+                && literal instanceof Timestamp;
+    }
+
+    private static List<java.sql.Timestamp> timestampLiterals(Timestamp timestamp) {
+        java.sql.Timestamp logical = OrcTimestampUtil.toSqlTimestamp(timestamp);
+        java.sql.Timestamp stored = OrcTimestampUtil.toStatisticsTimestamp(timestamp);
+        List<java.sql.Timestamp> literals = new ArrayList<>();
+        literals.add(logical);
+        if (logical.compareTo(stored) != 0) {
+            literals.add(stored);
+        }
+        return literals;
+    }
+
     private Optional<OrcFilters.Predicate> convertBinary(
             FieldRef fieldRef,
             Object literal,
@@ -253,7 +313,7 @@ public class OrcPredicateFunctionVisitor
             return Optional.empty();
         }
         // fetch literal and ensure it is serializable
-        Object orcObj = toOrcObject(litType, literal);
+        Object orcObj = toOrcObject(fieldRef.type(), litType, literal);
         // validate that literal is serializable
         return orcObj instanceof Serializable
                 ? Optional.of(func.apply(fieldRef.name(), litType, (Serializable) orcObj))
@@ -282,7 +342,8 @@ public class OrcPredicateFunctionVisitor
     }
 
     @Nullable
-    private static Object toOrcObject(PredicateLeaf.Type litType, Object literalObj) {
+    private static Object toOrcObject(
+            DataType dataType, PredicateLeaf.Type litType, Object literalObj) {
         if (literalObj == null) {
             return null;
         }
@@ -295,7 +356,11 @@ public class OrcPredicateFunctionVisitor
             case DATE:
                 return Date.valueOf(LocalDate.ofEpochDay(((Number) literalObj).longValue()));
             case TIMESTAMP:
-                return ((Timestamp) literalObj).toSQLTimestamp();
+                Timestamp timestamp = (Timestamp) literalObj;
+                if (dataType.getTypeRoot() == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE) {
+                    return OrcTimestampUtil.toSqlTimestamp(timestamp);
+                }
+                return timestamp.toSQLTimestamp();
             default:
                 return literalObj;
         }
