@@ -221,12 +221,14 @@ public class DataEvolutionCompactCoordinatorTest {
                         makeEntryWithSize("large-update.parquet", 20L, 10L, 1, threshold + 1),
                         makeEntryWithSize("version1.parquet", 30L, 10L, 0, versionSize),
                         makeEntryWithSize("version2.parquet", 30L, 10L, 1, versionSize),
+                        makeEntryWithSize("large.parquet", 40L, 10L, 0, threshold + 1),
                         makeBlobEntry("large.blob", 0L, 10L, 1000L),
                         makeVectorStoreEntry("large.vector.lance", 10L, 10L, 1000L));
         DataEvolutionCompactCoordinator.CompactPlanner planner =
                 new DataEvolutionCompactCoordinator.CompactPlanner(
                         false,
                         false,
+                        true,
                         largeFileThreshold(100L, ratio),
                         100L,
                         100L,
@@ -240,9 +242,12 @@ public class DataEvolutionCompactCoordinatorTest {
 
         List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
 
-        assertThat(tasks).hasSize(1);
+        assertThat(tasks).hasSize(3);
         assertThat(tasks.get(0).compactBefore())
                 .containsExactly(entries.get(2).file(), entries.get(3).file());
+        assertThat(tasks.get(1).compactBefore())
+                .containsExactly(entries.get(4).file(), entries.get(5).file());
+        assertThat(tasks.get(2).compactBefore()).containsExactly(entries.get(6).file());
     }
 
     @Test
@@ -259,6 +264,323 @@ public class DataEvolutionCompactCoordinatorTest {
         assertThat(tasks).isEmpty();
     }
 
+    @ParameterizedTest
+    @CsvSource({
+        "false,false,false",
+        "false,false,true",
+        "false,true,false",
+        "false,true,true",
+        "true,false,false",
+        "true,false,true",
+        "true,true,false",
+        "true,true,true"
+    })
+    public void testCompactPlannerSizeTriggerBelowMinimumFileCount(
+            boolean incremental, boolean columnUpdates, boolean splitLargeFiles) {
+        long fileSize = columnUpdates ? 300L : 225L;
+        List<ManifestEntry> entries =
+                new ArrayList<>(
+                        Arrays.asList(
+                                makeEntryWithSize("first.parquet", 0L, 10L, 0, fileSize),
+                                makeEntryWithSize(
+                                        "second.parquet",
+                                        columnUpdates ? 0L : 10L,
+                                        10L,
+                                        1,
+                                        fileSize)));
+        if (columnUpdates) {
+            // Merging versions is useful even when a retained BLOB forbids splitting the range.
+            entries.add(makeBlobEntry("whole.blob", 0L, 10L, 1000L));
+        }
+        DataEvolutionIncrementalCompactPlanner incrementalPlanner =
+                incremental
+                        ? new DataEvolutionIncrementalCompactPlanner(
+                                new CoreOptions(new Options()),
+                                file -> Collections.singleton(0),
+                                file -> true,
+                                files -> true)
+                        : null;
+        DataEvolutionCompactCoordinator.CompactPlanner planner =
+                new DataEvolutionCompactCoordinator.CompactPlanner(
+                        false,
+                        false,
+                        splitLargeFiles,
+                        Long.MAX_VALUE,
+                        512L,
+                        512L,
+                        300L,
+                        5L,
+                        schemaId -> null,
+                        null,
+                        512L,
+                        null,
+                        incrementalPlanner);
+
+        List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
+
+        assertThat(tasks).hasSize(1);
+        assertThat(tasks.get(0)).isInstanceOf(DataEvolutionNormalCompactTask.class);
+        assertThat(tasks.get(0).compactBefore())
+                .containsExactlyInAnyOrder(entries.get(0).file(), entries.get(1).file());
+        assertThat(((DataEvolutionNormalCompactTask) tasks.get(0)).partialRewrite()).isFalse();
+        if (splitLargeFiles) {
+            assertThat(((DataEvolutionNormalCompactTask) tasks.get(0)).planOutputRanges(512L))
+                    .containsExactly(new Range(0, columnUpdates ? 9 : 19));
+        }
+    }
+
+    @Test
+    public void testSizeTriggerConsolidatesVersionsWithAdjacentRange() {
+        ManifestEntry base = makeEntryWithSize("base.parquet", 0L, 2L, 0, 55L);
+        ManifestEntry update = makeEntryWithSize("update.parquet", 0L, 2L, 1, 30L);
+        ManifestEntry adjacent = makeEntryWithSize("adjacent.parquet", 2L, 1L, 0, 90L);
+        DataEvolutionCompactCoordinator.CompactPlanner planner =
+                new DataEvolutionCompactCoordinator.CompactPlanner(
+                        false,
+                        false,
+                        true,
+                        200L,
+                        100L,
+                        100L,
+                        1L,
+                        5L,
+                        schemaId -> null,
+                        null,
+                        100L,
+                        null,
+                        null);
+
+        List<DataEvolutionCompactTask> tasks =
+                planner.compactPlan(Arrays.asList(base, update, adjacent));
+
+        assertThat(tasks).hasSize(1);
+        assertThat(tasks.get(0)).isInstanceOf(DataEvolutionNormalCompactTask.class);
+        DataEvolutionNormalCompactTask task = (DataEvolutionNormalCompactTask) tasks.get(0);
+        // Consolidating the column versions is useful even when the file count stays the same.
+        assertThat(task.compactBefore())
+                .containsExactlyInAnyOrder(base.file(), update.file(), adjacent.file());
+        assertThat(task.partialRewrite()).isFalse();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"100,2.0,true", "10,2.0,false", "100,1.0,false"})
+    public void testSizeTriggerUsesFinalDedicatedOutputRanges(
+            long blobTargetFileSize, double largeFileRatio, boolean mergeAcrossNormalRanges) {
+        RowType rowType = rowType(new DataField(1, "blob", DataTypes.BLOB()));
+        List<ManifestEntry> entries =
+                Arrays.asList(
+                        makeEntryWithSize("first.avro", 0L, 1L, 0, 228L),
+                        makeEntryWithSize("second.avro", 1L, 1L, 0, 228L),
+                        makeBlobEntry("first-old.blob", 0L, 1L, 6L, "blob"),
+                        makeBlobEntry("first-new.blob", 0L, 1L, 6L, "blob"),
+                        makeBlobEntry("second-old.blob", 1L, 1L, 6L, "blob"),
+                        makeBlobEntry("second-new.blob", 1L, 1L, 6L, "blob"));
+        DataEvolutionCompactCoordinator.CompactPlanner planner =
+                new DataEvolutionCompactCoordinator.CompactPlanner(
+                        true,
+                        false,
+                        true,
+                        largeFileThreshold(342L, largeFileRatio),
+                        342L,
+                        blobTargetFileSize,
+                        1L,
+                        5L,
+                        schemaId -> rowType,
+                        fieldIds(rowType),
+                        342L,
+                        null,
+                        null);
+
+        List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
+
+        if (mergeAcrossNormalRanges) {
+            assertThat(tasks)
+                    .extracting(DataEvolutionCompactTask::type)
+                    .containsExactly(
+                            DataEvolutionCompactTask.TaskType.NORMAL,
+                            DataEvolutionCompactTask.TaskType.BLOB);
+            assertThat(((DataEvolutionNormalCompactTask) tasks.get(0)).planOutputRanges(342L))
+                    .containsExactly(new Range(0, 1));
+            assertThat(tasks.get(1).compactBefore()).hasSize(4);
+        } else {
+            assertThat(tasks)
+                    .extracting(DataEvolutionCompactTask::type)
+                    .containsExactly(
+                            DataEvolutionCompactTask.TaskType.BLOB,
+                            DataEvolutionCompactTask.TaskType.BLOB);
+            assertThat(tasks.get(0).compactBefore())
+                    .containsExactly(entries.get(2).file(), entries.get(3).file());
+            assertThat(tasks.get(1).compactBefore())
+                    .containsExactly(entries.get(4).file(), entries.get(5).file());
+        }
+    }
+
+    @Test
+    public void testCountTriggerMergesVectorCompactionAcrossNormalRanges() {
+        List<ManifestEntry> entries =
+                Arrays.asList(
+                        makeEntryWithSize("first.parquet", 0L, 1L, 0, 228L),
+                        makeEntryWithSize("second.parquet", 1L, 1L, 0, 228L),
+                        makeVectorStoreEntry(
+                                "first-old.vector.json",
+                                0L,
+                                1L,
+                                1L,
+                                6L,
+                                Collections.singletonList("vec")),
+                        makeVectorStoreEntry(
+                                "first-new.vector.json",
+                                0L,
+                                1L,
+                                2L,
+                                6L,
+                                Collections.singletonList("vec")),
+                        makeVectorStoreEntry(
+                                "second-old.vector.json",
+                                1L,
+                                1L,
+                                1L,
+                                6L,
+                                Collections.singletonList("vec")),
+                        makeVectorStoreEntry(
+                                "second-new.vector.json",
+                                1L,
+                                1L,
+                                2L,
+                                6L,
+                                Collections.singletonList("vec")));
+        DataEvolutionCompactCoordinator.CompactPlanner planner =
+                new DataEvolutionCompactCoordinator.CompactPlanner(
+                        false,
+                        true,
+                        true,
+                        342L,
+                        342L,
+                        342L,
+                        1L,
+                        2L,
+                        schemaId ->
+                                new RowType(
+                                        Arrays.asList(
+                                                new DataField(0, "id", DataTypes.INT()),
+                                                new DataField(
+                                                        1,
+                                                        "vec",
+                                                        DataTypes.VECTOR(2, DataTypes.FLOAT())))),
+                        null,
+                        100L,
+                        Collections.singleton(1),
+                        null);
+
+        List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
+
+        // A file-count trigger keeps the existing cross-range dedicated compaction.
+        assertThat(tasks)
+                .extracting(DataEvolutionCompactTask::type)
+                .containsExactly(
+                        DataEvolutionCompactTask.TaskType.NORMAL,
+                        DataEvolutionCompactTask.TaskType.VECTOR);
+        assertThat(tasks.get(1).compactBefore())
+                .containsExactlyInAnyOrder(
+                        entries.get(2).file(),
+                        entries.get(3).file(),
+                        entries.get(4).file(),
+                        entries.get(5).file());
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {1L, 10L})
+    public void testFileCountTriggerKeepsRewrite(long rowsPerFile) {
+        // File-count triggers keep their existing behavior: the rewrite is planned even if the
+        // output layout does not reduce the number of files.
+        List<ManifestEntry> entries =
+                Arrays.asList(
+                        makeEntryWithSize("first.avro", 0L, rowsPerFile, 0, 228L),
+                        makeEntryWithSize("second.avro", rowsPerFile, rowsPerFile, 0, 228L));
+        DataEvolutionCompactCoordinator.CompactPlanner planner =
+                new DataEvolutionCompactCoordinator.CompactPlanner(
+                        false,
+                        false,
+                        true,
+                        largeFileThreshold(342L, 2.0d),
+                        342L,
+                        342L,
+                        1L,
+                        2L,
+                        schemaId -> null,
+                        null,
+                        342L,
+                        null,
+                        null);
+
+        assertThat(planner.compactPlan(entries)).hasSize(1);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"50,50,true", "50,51,false"})
+    public void testSizeTriggerAcceptsOutputAtThresholdAndSkipsAbove(
+            long firstFileSize, long secondFileSize, boolean expectCompaction) {
+        List<ManifestEntry> entries =
+                Arrays.asList(
+                        makeEntryWithSize("first.parquet", 0L, 1L, 0, firstFileSize),
+                        makeEntryWithSize("second.parquet", 1L, 1L, 0, secondFileSize),
+                        makeEntryWithSize("third.parquet", 2L, 1L, 0, 10L));
+        DataEvolutionCompactCoordinator.CompactPlanner planner =
+                new DataEvolutionCompactCoordinator.CompactPlanner(
+                        false,
+                        false,
+                        true,
+                        100L,
+                        100L,
+                        100L,
+                        1L,
+                        3L,
+                        schemaId -> null,
+                        null,
+                        100L,
+                        null,
+                        null);
+
+        List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
+
+        if (expectCompaction) {
+            assertThat(tasks).hasSize(1);
+            assertThat(tasks.get(0).compactBefore())
+                    .containsExactlyInAnyOrder(
+                            entries.get(0).file(), entries.get(1).file(), entries.get(2).file());
+        } else {
+            assertThat(tasks).isEmpty();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {4, 6})
+    public void testNormalSizeTriggerPreservesVectorMinimumFileCount(int vectorFileCount) {
+        List<ManifestEntry> entries = new ArrayList<>();
+        entries.add(makeEntryWithSize("first.parquet", 0L, 30L, 0, 300L));
+        entries.add(makeEntryWithSize("second.parquet", 30L, 30L, 0, 300L));
+        int rowCount = 60 / vectorFileCount;
+        for (int i = 0; i < vectorFileCount; i++) {
+            entries.add(
+                    makeVectorStoreEntry(
+                            "v" + i + ".vector.json", i * (long) rowCount, rowCount, 10L));
+        }
+
+        List<DataEvolutionCompactTask> tasks =
+                vectorStorePlanner(512L, 1L, 5L).compactPlan(entries);
+
+        assertThat(tasks).hasSize(vectorFileCount >= 5 ? 2 : 1);
+        assertThat(tasks.get(0).type()).isEqualTo(DataEvolutionCompactTask.TaskType.NORMAL);
+        assertThat(tasks.get(0).compactBefore())
+                .containsExactly(entries.get(0).file(), entries.get(1).file());
+        if (vectorFileCount >= 5) {
+            assertThat(tasks.get(1).type()).isEqualTo(DataEvolutionCompactTask.TaskType.VECTOR);
+            assertThat(tasks.get(1).compactBefore()).hasSize(vectorFileCount);
+            assertThat(((DataEvolutionNormalCompactTask) tasks.get(0)).protectedRanges())
+                    .contains(new Range(0, 59));
+        }
+    }
+
     @Test
     public void testSplitLargeFilesUsesPhysicalSizeAndIncludesColumnUpdates() {
         List<ManifestEntry> entries =
@@ -266,12 +588,14 @@ public class DataEvolutionCompactCoordinatorTest {
                         makeEntryWithSize("below.parquet", 0L, 10L, 0, 199L),
                         makeEntryWithSize("boundary.parquet", 10L, 10L, 0, 200L),
                         makeEntryWithSize("large.parquet", 20L, 10L, 0, 201L),
-                        makeEntryWithSize("update.parquet", 20L, 10L, 1, 10L));
+                        makeEntryWithSize("update.parquet", 20L, 10L, 1, 10L),
+                        makeEntryWithSize("single-large.parquet", 30L, 10L, 0, 201L));
         for (boolean enabled : new boolean[] {false, true}) {
             DataEvolutionCompactCoordinator.CompactPlanner planner =
                     new DataEvolutionCompactCoordinator.CompactPlanner(
                             false,
                             false,
+                            enabled,
                             enabled ? 200L : Long.MAX_VALUE,
                             100L,
                             100L,
@@ -283,12 +607,13 @@ public class DataEvolutionCompactCoordinatorTest {
                             null,
                             null);
             List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
+            assertThat(tasks.get(0).compactBefore())
+                    .containsExactly(entries.get(2).file(), entries.get(3).file());
             if (enabled) {
-                assertThat(tasks).hasSize(1);
-                assertThat(tasks.get(0).compactBefore())
-                        .containsExactly(entries.get(2).file(), entries.get(3).file());
+                assertThat(tasks).hasSize(2);
+                assertThat(tasks.get(1).compactBefore()).containsExactly(entries.get(4).file());
             } else {
-                assertThat(tasks).isEmpty();
+                assertThat(tasks).hasSize(1);
             }
         }
     }
@@ -306,6 +631,7 @@ public class DataEvolutionCompactCoordinatorTest {
                 new DataEvolutionCompactCoordinator.CompactPlanner(
                         false,
                         false,
+                        true,
                         200L,
                         100L,
                         100L,
@@ -321,6 +647,35 @@ public class DataEvolutionCompactCoordinatorTest {
     }
 
     @Test
+    public void testSplitTriggerKeepsProtectedTailRewrite() {
+        // The 101 MiB file exceeds the 100 MiB threshold, but its only estimated cut
+        // (row 98) falls inside the protected BLOB range [80, 99], so the plan snaps
+        // back to the whole input range. The layout check only covers the size trigger,
+        // so the split trigger still plans its existing rewrite.
+        List<ManifestEntry> entries =
+                Arrays.asList(
+                        makeEntryWithSize("large.parquet", 0L, 100L, 0, 101L),
+                        makeBlobEntry("tail.blob", 80L, 20L, 10L));
+        DataEvolutionCompactCoordinator.CompactPlanner planner =
+                new DataEvolutionCompactCoordinator.CompactPlanner(
+                        false,
+                        false,
+                        true,
+                        largeFileThreshold(100L, 1.0d),
+                        100L,
+                        100L,
+                        1L,
+                        5L,
+                        schemaId -> null,
+                        null,
+                        100L,
+                        null,
+                        null);
+
+        assertThat(planner.compactPlan(entries)).hasSize(1);
+    }
+
+    @Test
     public void testSplitLargeFilesAndMergeSmallFilesKeepDedicatedFiles() {
         List<ManifestEntry> entries =
                 Arrays.asList(
@@ -333,6 +688,7 @@ public class DataEvolutionCompactCoordinatorTest {
                 new DataEvolutionCompactCoordinator.CompactPlanner(
                         false,
                         false,
+                        true,
                         200L,
                         100L,
                         100L,
@@ -586,13 +942,13 @@ public class DataEvolutionCompactCoordinatorTest {
         entries.add(makeBlobEntry("file2.blob", 100L, 100L, 100, "pic"));
 
         DataEvolutionCompactCoordinator.CompactPlanner planner =
-                blobPlanner(1024, 1024, 100, rowType(new DataField(1, "pic", DataTypes.BLOB())));
+                blobPlanner(1024, 1, 100, rowType(new DataField(1, "pic", DataTypes.BLOB())));
 
         List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
 
         assertThat(tasks).isEmpty();
 
-        planner = blobPlanner(1024, 1024, 2, rowType(new DataField(1, "pic", DataTypes.BLOB())));
+        planner = blobPlanner(1024, 1, 2, rowType(new DataField(1, "pic", DataTypes.BLOB())));
         tasks = planner.compactPlan(entries);
 
         assertThat(tasks).hasSize(2);
@@ -610,14 +966,13 @@ public class DataEvolutionCompactCoordinatorTest {
         entries.add(makeEntry("file2.parquet", 100L, 100L, 100));
         entries.add(makeVectorStoreEntry("file2.vector.json", 100L, 100L, 100));
 
-        DataEvolutionCompactCoordinator.CompactPlanner planner =
-                vectorStorePlanner(1024, 1024, 100);
+        DataEvolutionCompactCoordinator.CompactPlanner planner = vectorStorePlanner(1024, 1, 100);
 
         List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
 
         assertThat(tasks).isEmpty();
 
-        planner = vectorStorePlanner(1024, 1024, 2);
+        planner = vectorStorePlanner(1024, 1, 2);
         tasks = planner.compactPlan(entries);
 
         assertThat(tasks).hasSize(2);
@@ -1242,6 +1597,7 @@ public class DataEvolutionCompactCoordinatorTest {
         return new DataEvolutionCompactCoordinator.CompactPlanner(
                 compactBlob,
                 compactVector,
+                false,
                 Long.MAX_VALUE,
                 targetFileSize,
                 targetFileSize,
@@ -1272,6 +1628,7 @@ public class DataEvolutionCompactCoordinatorTest {
         return new DataEvolutionCompactCoordinator.CompactPlanner(
                 true,
                 false,
+                false,
                 Long.MAX_VALUE,
                 targetFileSize,
                 targetFileSize,
@@ -1297,6 +1654,7 @@ public class DataEvolutionCompactCoordinatorTest {
         return new DataEvolutionCompactCoordinator.CompactPlanner(
                 false,
                 true,
+                false,
                 Long.MAX_VALUE,
                 targetFileSize,
                 targetFileSize,

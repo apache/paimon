@@ -161,6 +161,7 @@ public class DataEvolutionCompactCoordinator {
                 new CompactPlanner(
                         compactBlob,
                         compactVector,
+                        options.dataEvolutionCompactionSplitLargeFiles(),
                         largeFileThreshold,
                         targetFileSize,
                         options.blobTargetFileSize(),
@@ -292,6 +293,7 @@ public class DataEvolutionCompactCoordinator {
 
         private final boolean compactBlob;
         private final boolean compactVector;
+        private final boolean splitLargeFiles;
         private final long largeFileThreshold;
         private final long targetFileSize;
         private final long blobTargetFileSize;
@@ -308,6 +310,7 @@ public class DataEvolutionCompactCoordinator {
         CompactPlanner(
                 boolean compactBlob,
                 boolean compactVector,
+                boolean splitLargeFiles,
                 long largeFileThreshold,
                 long targetFileSize,
                 long blobTargetFileSize,
@@ -320,6 +323,7 @@ public class DataEvolutionCompactCoordinator {
                 @Nullable DataEvolutionIncrementalCompactPlanner incrementalPlanner) {
             this.compactBlob = compactBlob;
             this.compactVector = compactVector;
+            this.splitLargeFiles = splitLargeFiles;
             this.largeFileThreshold = largeFileThreshold;
             this.targetFileSize = targetFileSize;
             this.blobTargetFileSize = blobTargetFileSize;
@@ -478,7 +482,6 @@ public class DataEvolutionCompactCoordinator {
             }
 
             List<DataFileMeta> dataFiles = compactBin.files();
-            List<DataEvolutionCompactTask> tasks = new ArrayList<>();
             List<Range> protectedRanges = new ArrayList<>();
             for (DataFileMeta dataFile : dataFiles) {
                 dataFileToBlobFiles
@@ -500,12 +503,66 @@ public class DataEvolutionCompactCoordinator {
                                                     file.fileSize() > largeFileThreshold
                                                             && !completedNormalFiles.contains(
                                                                     file.fileName()));
-            boolean triggerNormalFile =
-                    hasUncompactedFiles
-                            && (dataFiles.size() >= compactMinFileNum || splitLargeFile);
+            boolean mergeNormalFiles =
+                    dataFiles.size() >= compactMinFileNum
+                            || (dataFiles.size() > 1 && compactBin.enoughContent());
+            boolean triggerNormalFile = hasUncompactedFiles && (mergeNormalFiles || splitLargeFile);
 
+            boolean mergeDedicatedAcrossRanges = triggerNormalFile && mergeNormalFiles;
+            List<DataEvolutionCompactTask> tasks =
+                    planDedicatedTasks(
+                            dataFiles,
+                            partition,
+                            dataFileToBlobFiles,
+                            dataFileToVectorStoreFiles,
+                            mergeDedicatedAcrossRanges);
+            if (!triggerNormalFile) {
+                return tasks;
+            }
+
+            DataEvolutionNormalCompactTask normalTask =
+                    planNormalTask(
+                            dataFiles,
+                            partition,
+                            normalRange,
+                            protectedRanges,
+                            tasks,
+                            mergeNormalFiles,
+                            splitLargeFile);
+            if (normalTask == null && mergeDedicatedAcrossRanges && !tasks.isEmpty()) {
+                // Without a normal rewrite, dedicated outputs must fit the existing normal files.
+                tasks =
+                        planDedicatedTasks(
+                                dataFiles,
+                                partition,
+                                dataFileToBlobFiles,
+                                dataFileToVectorStoreFiles,
+                                false);
+                normalTask =
+                        planNormalTask(
+                                dataFiles,
+                                partition,
+                                normalRange,
+                                protectedRanges,
+                                tasks,
+                                mergeNormalFiles,
+                                splitLargeFile);
+            }
+            if (normalTask != null) {
+                tasks.add(0, normalTask);
+            }
+            return tasks;
+        }
+
+        private List<DataEvolutionCompactTask> planDedicatedTasks(
+                List<DataFileMeta> dataFiles,
+                BinaryRow partition,
+                Map<DataFileMeta, List<DataFileMeta>> dataFileToBlobFiles,
+                Map<DataFileMeta, List<DataFileMeta>> dataFileToVectorStoreFiles,
+                boolean mergeAcrossRanges) {
+            List<DataEvolutionCompactTask> tasks = new ArrayList<>();
             if (compactBlob) {
-                if (triggerNormalFile) {
+                if (mergeAcrossRanges) {
                     List<DataFileMeta> blobFiles = new ArrayList<>();
                     for (DataFileMeta dataFile : dataFiles) {
                         blobFiles.addAll(
@@ -531,17 +588,16 @@ public class DataEvolutionCompactCoordinator {
             }
 
             if (compactVector) {
-                List<DataFileMeta> binVectorStoreFiles = new ArrayList<>();
-                for (DataFileMeta dataFile : dataFiles) {
-                    binVectorStoreFiles.addAll(
-                            dataFileToVectorStoreFiles.getOrDefault(
-                                    dataFile, Collections.emptyList()));
+                List<DataFileMeta> selectedVectorFiles = Collections.emptyList();
+                if (mergeAcrossRanges) {
+                    List<DataFileMeta> binVectorStoreFiles = new ArrayList<>();
+                    for (DataFileMeta dataFile : dataFiles) {
+                        binVectorStoreFiles.addAll(
+                                dataFileToVectorStoreFiles.getOrDefault(
+                                        dataFile, Collections.emptyList()));
+                    }
+                    selectedVectorFiles = vectorStoreFilesToCompact(binVectorStoreFiles);
                 }
-                // Output may span several normal files only when they are merged in this batch.
-                List<DataFileMeta> selectedVectorFiles =
-                        triggerNormalFile && dataFiles.size() >= compactMinFileNum
-                                ? vectorStoreFilesToCompact(binVectorStoreFiles)
-                                : Collections.emptyList();
                 if (!selectedVectorFiles.isEmpty()) {
                     tasks.add(new DataEvolutionVectorCompactTask(partition, selectedVectorFiles));
                 } else {
@@ -558,37 +614,84 @@ public class DataEvolutionCompactCoordinator {
                     }
                 }
             }
-            if (triggerNormalFile) {
-                // Dedicated compaction in the same batch may combine existing file ranges.
-                // Its outputs must also fit inside a single normal output file.
-                for (DataEvolutionCompactTask task : tasks) {
-                    protectedRanges.add(checkContiguousRowRange(task.compactBefore()));
-                }
-                if (dataFiles.size() >= compactMinFileNum
-                        || canSplit(normalRange, protectedRanges)) {
-                    List<DataFileMeta> selected =
-                            incrementalPlanner == null
-                                            || (splitLargeFile
-                                                    && canSplit(normalRange, protectedRanges))
-                                    ? dataFiles
-                                    : incrementalPlanner.selectFiles(dataFiles, compactMinFileNum);
-                    if (!selected.isEmpty()
-                            && selected.stream()
-                                    .anyMatch(
-                                            file ->
-                                                    !completedNormalFiles.contains(
-                                                            file.fileName()))) {
-                        tasks.add(
-                                0,
-                                new DataEvolutionNormalCompactTask(
-                                        partition,
-                                        selected,
-                                        protectedRanges,
-                                        selected.size() < dataFiles.size()));
+            return tasks;
+        }
+
+        @Nullable
+        private DataEvolutionNormalCompactTask planNormalTask(
+                List<DataFileMeta> dataFiles,
+                BinaryRow partition,
+                Range normalRange,
+                List<Range> retainedRanges,
+                List<DataEvolutionCompactTask> dedicatedTasks,
+                boolean mergeNormalFiles,
+                boolean splitLargeFile) {
+            // Dedicated compaction may combine ranges and constrain normal output boundaries.
+            List<Range> protectedRanges = new ArrayList<>(retainedRanges);
+            for (DataEvolutionCompactTask task : dedicatedTasks) {
+                protectedRanges.add(checkContiguousRowRange(task.compactBefore()));
+            }
+            boolean split = splitLargeFile && canSplit(normalRange, protectedRanges);
+            if (!mergeNormalFiles && !split) {
+                return null;
+            }
+
+            // Size-triggered bins honor the incremental size-ratio and amplification checks.
+            long minFileNum = dataFiles.size() < compactMinFileNum ? 2L : compactMinFileNum;
+            List<DataFileMeta> selected =
+                    incrementalPlanner == null || split
+                            ? dataFiles
+                            : incrementalPlanner.selectFiles(dataFiles, minFileNum);
+            if (selected.stream()
+                    .allMatch(file -> completedNormalFiles.contains(file.fileName()))) {
+                return null;
+            }
+
+            DataEvolutionNormalCompactTask task =
+                    new DataEvolutionNormalCompactTask(
+                            partition,
+                            selected,
+                            protectedRanges,
+                            selected.size() < dataFiles.size());
+            // Only the size trigger added below compaction.min.file-num needs the layout check.
+            // Count and split triggers keep their existing rewrite behavior.
+            boolean sizeOnlyTrigger = dataFiles.size() < compactMinFileNum && !split;
+            return normalFilesNeedRewrite(task, sizeOnlyTrigger) ? task : null;
+        }
+
+        private boolean normalFilesNeedRewrite(
+                DataEvolutionNormalCompactTask task, boolean sizeOnlyTrigger) {
+            if (!splitLargeFiles || task.partialRewrite() || !sizeOnlyTrigger) {
+                return true;
+            }
+            List<DataFileMeta> inputs = task.compactBefore();
+            // Overlapping normal ranges are identical. Consolidating their column versions
+            // improves the layout even if the total file count does not decrease.
+            if (inputs.stream().mapToLong(DataFileMeta::nonNullFirstRowId).distinct().count()
+                    < inputs.size()) {
+                return true;
+            }
+
+            // Merging adjacent ranges must save at least one file and avoid recreating an oversized
+            // file that the split trigger would select on a later invocation.
+            List<Range> outputs = task.planOutputRanges(targetFileSize, inputs.size());
+            if (outputs.size() >= inputs.size()) {
+                return false;
+            }
+            for (Range output : outputs) {
+                double estimatedSize = 0;
+                for (DataFileMeta input : inputs) {
+                    Range overlap = Range.intersection(output, input.nonNullRowIdRange());
+                    if (overlap != null) {
+                        estimatedSize +=
+                                input.fileSize() * ((double) overlap.count() / input.rowCount());
                     }
                 }
+                if (estimatedSize > largeFileThreshold) {
+                    return false;
+                }
             }
-            return tasks;
+            return true;
         }
 
         private List<DataFileMeta> vectorStoreFilesToCompact(List<DataFileMeta> vectorStoreFiles) {
