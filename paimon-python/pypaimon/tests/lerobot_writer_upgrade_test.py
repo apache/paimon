@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Run as a script with 0.6.1 to prepare tables, then test their upgrade with 0.7."""
+"""Prepare tables with one LeRobot version, then test resume with another."""
 
 import json
 import os
@@ -57,8 +57,9 @@ def _write_episodes(writer, case, values):
         writer.save_episode()
 
 
-def _legacy_tables(root):
-    assert lerobot.__version__ == "0.6.1", "Prepare the upgrade input with real LeRobot 0.6.1"
+def _source_tables(root):
+    version = Version(lerobot.__version__)
+    assert version in (Version("0.4.4"), Version("0.6.1")) or Version("0.7") <= version < Version("0.8")
     conn = connect(options={"warehouse": str(root)})
     for case, values in (("images", [0]), ("numeric", [0, 10])):
         writer = PaimonLeRobotWriter(conn, case, fps=10, features=_features(case))
@@ -68,26 +69,32 @@ def _legacy_tables(root):
 
 
 @pytest.fixture
-def legacy_connection(tmp_path):
-    root = os.environ.get("PYPAIMON_LEROBOT_LEGACY_WAREHOUSE")
-    if root is None or Version(lerobot.__version__) < Version("0.7"):
-        pytest.skip("Requires tables prepared with 0.6.1 and a 0.7 runtime")
-    assert json.loads((Path(root) / "lerobot-version.json").read_text()) == "0.6.1"
+def source_connection(tmp_path):
+    root = os.environ.get("PYPAIMON_LEROBOT_SOURCE_WAREHOUSE")
+    if root is None:
+        pytest.skip("Requires tables prepared with another LeRobot version")
+    source_version = Version(json.loads((Path(root) / "lerobot-version.json").read_text()))
+    current_version = Version(lerobot.__version__)
+    assert ((source_version < Version("0.7") <= current_version)
+            or (current_version < Version("0.5") and source_version >= Version("0.7")))
     target = tmp_path / "warehouse"
     shutil.copytree(root, target)
-    return connect(options={"warehouse": str(target)})
+    return connect(options={"warehouse": str(target)}), source_version
 
 
 @pytest.mark.parametrize("case, old_values, new_value", [
     ("images", [0], 255),
     ("numeric", [0, 10], 20),
 ])
-def test_resume_061_with_07_matches_fresh_statistics(legacy_connection, case, old_values, new_value):
-    conn = legacy_connection
+def test_resume_across_versions_matches_current_statistics(source_connection, case, old_values, new_value):
+    conn, source_version = source_connection
+    current_version = Version(lerobot.__version__)
     before = _dataset_row(conn, case)
     old_stats = json.loads(before["stats"])
     if case == "images":
-        assert old_stats["camera"]["count"] == [100]
+        assert old_stats["camera"]["count"] == [256 if source_version >= Version("0.7") else 100]
+    elif source_version >= Version("0.7"):
+        np.testing.assert_allclose(old_stats["action"]["q50"], 0, atol=1e-9)
     else:
         assert 4 < old_stats["action"]["q50"][0] < 6
     episodes_before = _catalog_rows(conn, case + "_episodes")
@@ -117,9 +124,10 @@ def test_resume_061_with_07_matches_fresh_statistics(legacy_connection, case, ol
             np.testing.assert_allclose(actual[feature][name], value, atol=1e-9)
     if case == "images":
         np.testing.assert_allclose(actual["camera"]["mean"], 0.5)
-        assert actual["camera"]["count"] == [512]
+        assert actual["camera"]["count"] == [512 if current_version >= Version("0.7") else 200]
     else:
-        np.testing.assert_allclose(actual["action"]["q50"], 0, atol=1e-9)
+        np.testing.assert_allclose(actual["action"]["q50"],
+                                   0 if current_version >= Version("0.7") else 10, atol=1e-9)
     episodes_after = sorted(_catalog_rows(conn, case + "_episodes"), key=lambda row: row["episode_index"])
     assert episodes_after[:len(episodes_before)] == sorted(episodes_before, key=lambda row: row["episode_index"])
     snapshot_id = frames.snapshot_manager().get_latest_snapshot().id
@@ -128,8 +136,8 @@ def test_resume_061_with_07_matches_fresh_statistics(legacy_connection, case, ol
     assert frames.snapshot_manager().get_latest_snapshot().id == snapshot_id
 
 
-def test_upgrade_preserves_dataset_consistency_check(legacy_connection):
-    conn = legacy_connection
+def test_resume_preserves_dataset_consistency_check(source_connection):
+    conn, _ = source_connection
     datasets = conn.get_table("numeric_datasets").raw_table
     row = _dataset_row(conn, "numeric")
     stats = json.loads(row["stats"])
@@ -141,4 +149,4 @@ def test_upgrade_preserves_dataset_consistency_check(legacy_connection):
 
 
 if __name__ == "__main__":
-    _legacy_tables(Path(sys.argv[1]))
+    _source_tables(Path(sys.argv[1]))

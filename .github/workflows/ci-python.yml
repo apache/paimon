@@ -341,6 +341,13 @@ jobs:
           python -m pip install torch==${{ matrix.torch }} torchvision==${{ matrix.torchvision }} torchcodec==${{ matrix.torchcodec }} --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -e './paimon-python[lerobot]' 'lerobot==${{ matrix.lerobot }}' --group ./paimon-python/pyproject.toml:test
           python -m pip check
+      - name: Set up Python 3.10 for writer compatibility
+        if: matrix.python == '3.12' && matrix.lerobot == '0.7.0'
+        id: writer_python310
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+          update-environment: false
       - name: Test LeRobot 0.6.1 to 0.7 writer upgrade
         if: matrix.python == '3.12' && matrix.lerobot == '0.7.0'
         working-directory: paimon-python
@@ -352,13 +359,40 @@ jobs:
             'torch==${{ matrix.torch }}' 'torchvision==${{ matrix.torchvision }}' 'torchcodec==${{ matrix.torchcodec }}'
           "$legacy_env/bin/python" -m pip check
           PYTHONPATH="$PWD" "$legacy_env/bin/python" pypaimon/tests/lerobot_writer_upgrade_test.py "$legacy_data"
-          PYPAIMON_LEROBOT_LEGACY_WAREHOUSE="$legacy_data" python -m pytest -q \
+          PYPAIMON_LEROBOT_SOURCE_WAREHOUSE="$legacy_data" python -m pytest -q \
             pypaimon/tests/lerobot_writer_upgrade_test.py --junitxml=lerobot-upgrade.xml
           python - <<'PYTEST_REPORT'
           import xml.etree.ElementTree as ET
           cases = list(ET.parse("lerobot-upgrade.xml").iter("testcase"))
           assert cases, "No writer upgrade tests ran"
           assert not any(case.find("skipped") is not None for case in cases), "Writer upgrade tests must not skip"
+          PYTEST_REPORT
+      - name: Test LeRobot 0.4.4 and 0.7 writer compatibility
+        if: matrix.python == '3.12' && matrix.lerobot == '0.7.0'
+        working-directory: paimon-python
+        run: |
+          legacy_env="$RUNNER_TEMP/lerobot-044"
+          modern_data="$RUNNER_TEMP/lerobot-07-tables"
+          legacy_data="$RUNNER_TEMP/lerobot-044-tables"
+          legacy_python='${{ steps.writer_python310.outputs.python-path }}'
+          export LD_LIBRARY_PATH="$(dirname "$legacy_python")/../lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          "$legacy_python" -m venv "$legacy_env"
+          "$legacy_env/bin/python" -m pip install --upgrade pip
+          "$legacy_env/bin/python" -m pip install torch==${{ matrix.torch }} torchvision==${{ matrix.torchvision }} torchcodec==${{ matrix.torchcodec }} --index-url https://download.pytorch.org/whl/cpu
+          "$legacy_env/bin/python" -m pip install -e '.[lerobot]' 'lerobot==0.4.4' --group ./pyproject.toml:test
+          "$legacy_env/bin/python" -m pip check
+          PYTHONPATH="$PWD" python pypaimon/tests/lerobot_writer_upgrade_test.py "$modern_data"
+          PYPAIMON_LEROBOT_SOURCE_WAREHOUSE="$modern_data" "$legacy_env/bin/python" -m pytest -q \
+            pypaimon/tests/lerobot_writer_upgrade_test.py --junitxml=lerobot-downgrade.xml
+          PYTHONPATH="$PWD" "$legacy_env/bin/python" pypaimon/tests/lerobot_writer_upgrade_test.py "$legacy_data"
+          PYPAIMON_LEROBOT_SOURCE_WAREHOUSE="$legacy_data" python -m pytest -q \
+            pypaimon/tests/lerobot_writer_upgrade_test.py --junitxml=lerobot-04-upgrade.xml
+          python - <<'PYTEST_REPORT'
+          import xml.etree.ElementTree as ET
+          for report in ("lerobot-downgrade.xml", "lerobot-04-upgrade.xml"):
+              cases = list(ET.parse(report).iter("testcase"))
+              assert cases, "No writer compatibility tests ran"
+              assert not any(case.find("skipped") is not None for case in cases), "Writer compatibility tests must not skip"
           PYTEST_REPORT
       - name: Test LeRobot import, export, training reads and writer
         if: matrix.torchcodec != '0.2.1'

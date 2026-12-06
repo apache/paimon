@@ -517,11 +517,10 @@ class PaimonLeRobotWriter:
                 or numpy_stats["index"]["count"].tolist() != [next_index]:
             raise ValueError(
                 "Existing LeRobot stats metadata is inconsistent.")
-        if _lerobot_version() >= Version("0.7"):
-            # Old Dataset aggregates lose both image weights and quantile bounds.
-            numpy_stats = self._restore_episode_stats()
-            if numpy_stats["index"]["count"].tolist() != [next_index]:
-                raise ValueError("Existing LeRobot episode statistics are inconsistent.")
+        # Dataset aggregates can use another version's image weights and quantiles.
+        numpy_stats = self._restore_episode_stats()
+        if numpy_stats["index"]["count"].tolist() != [next_index]:
+            raise ValueError("Existing LeRobot episode statistics are inconsistent.")
         return (next_index, len(episode_rows), task_indices, numpy_stats,
                 subtasks, source_id)
 
@@ -533,6 +532,8 @@ class PaimonLeRobotWriter:
             for name in features for stat in _STAT_NAMES
         ]
         builder = self._metadata_tables["episodes"].new_read_builder().with_projection(columns)
+        sample_indices = _lerobot_stats_functions()[4]
+        use_episode_length = _lerobot_version() >= Version("0.7")
         stats = None
         with builder.new_read()._to_managed_arrow_batch_reader(
                 builder.new_scan().plan().splits(), parallelism=1) as reader:
@@ -546,7 +547,9 @@ class PaimonLeRobotWriter:
                         }
                         for name, feature in features.items():
                             if feature.get("dtype") == "image":
-                                episode_stats[name]["count"] = np.array([row["length"]])
+                                count = (row["length"] if use_episode_length
+                                         else len(sample_indices(row["length"])))
+                                episode_stats[name]["count"] = np.array([count])
                         stats = (_aggregate_stats([stats, episode_stats], self.features)
                                  if stats is not None else episode_stats)
         if stats is None:
