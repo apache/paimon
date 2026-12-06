@@ -28,6 +28,7 @@ import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.operation.WriteRestore;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.sink.PartitionBucketMapping;
 
 import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Cache;
 import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caffeine;
@@ -36,6 +37,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -68,10 +70,7 @@ public class TableWriteCoordinator {
         this.table = table;
         checkNotNull(table.getManifestCache());
         this.latestCommittedIdentifiers = new ConcurrentHashMap<>();
-        this.scan = table.store().newScan();
-        if (table.coreOptions().manifestDeleteFileDropStats()) {
-            scan.dropStats();
-        }
+        this.scan = newScan();
         this.indexFileHandler = table.store().newIndexFileHandler();
         this.pageSize =
                 (int)
@@ -106,11 +105,7 @@ public class TableWriteCoordinator {
             // warm bytes instead of each performing a cold manifest read. A fresh scan is
             // used so the shared request `scan`'s bucket/partition state never narrows the
             // warm-up.
-            FileStoreScan prefetchScan = table.store().newScan().withSnapshot(snapshot);
-            if (table.coreOptions().manifestDeleteFileDropStats()) {
-                prefetchScan.dropStats();
-            }
-            prefetchScan.plan();
+            newScan().withSnapshot(snapshot).plan();
         }
     }
 
@@ -168,12 +163,15 @@ public class TableWriteCoordinator {
         BinaryRow partition = deserializeBinaryRow(request.partition());
         int bucket = request.bucket();
 
+        PartitionBucketMapping mapping = singlePartitionBucketMapping(partition);
         List<DataFileMeta> restoreFiles = new ArrayList<>();
-        Integer totalBuckets = null;
+        Integer totalBuckets =
+                partition.getFieldCount() > 0 ? mapping.getNumBucketsOverride(partition) : null;
         if (request.scanDataFileMetas()) {
             List<ManifestEntry> entries =
                     scan.withPartitionBucket(partition, bucket).plan().files();
-            totalBuckets = WriteRestore.extractDataFiles(entries, restoreFiles);
+            WriteRestore.extractDataFiles(entries, restoreFiles);
+            totalBuckets = WriteRestore.extractTotalBuckets(entries, partition, mapping);
         }
 
         IndexFileMeta dynamicBucketIndex = null;
@@ -225,6 +223,28 @@ public class TableWriteCoordinator {
         refresh();
         // refresh latest committed identifiers for all users
         latestCommittedIdentifiers.clear();
+    }
+
+    private PartitionBucketMapping singlePartitionBucketMapping(BinaryRow partition) {
+        int defaultBuckets = table.schema().numBuckets();
+        if (!table.coreOptions().bucketPerPartitionCountEnabled()) {
+            return PartitionBucketMapping.defaultBuckets(defaultBuckets);
+        }
+
+        FileStoreScan partitionScan =
+                newScan()
+                        .withSnapshot(snapshot)
+                        .withPartitionFilter(Collections.singletonList(partition));
+
+        return PartitionBucketMapping.loadFromScan(partitionScan, defaultBuckets, true);
+    }
+
+    private FileStoreScan newScan() {
+        FileStoreScan newScan = table.store().newScan();
+        if (table.coreOptions().manifestDeleteFileDropStats()) {
+            newScan.dropStats();
+        }
+        return newScan;
     }
 
     private static class CoordinationKey {
