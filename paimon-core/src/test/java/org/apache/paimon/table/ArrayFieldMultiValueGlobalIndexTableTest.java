@@ -68,6 +68,7 @@ import java.util.List;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests the multivalue global index on Data Evolution tables. */
 public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestBase {
@@ -451,6 +452,81 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
                 assertThat(projectedIds(read, () -> splits)).isEqualTo(expected);
             }
         }
+    }
+
+    @ParameterizedTest
+    @MethodSource("invalidJsonLiteralCases")
+    public void testInvalidJsonBeforeAndAfterIndex(DataType type, Object stored, String rawJson)
+            throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column(
+                                "tags",
+                                DataTypes.ARRAY(RowType.of(new DataField(10, "value", type))))
+                        .option("multivalue-index.fields", "value")
+                        .option("bucket", "-1")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.GLOBAL_INDEX_ENABLED.key(), "true")
+                        .build();
+        catalog.createTable(identifier(), schema, false);
+        FileStoreTable table = getTableDefault();
+        write(table, GenericRow.of(1, array(GenericRow.of(stored))));
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        for (boolean indexed : new boolean[] {false, true}) {
+            if (indexed) {
+                buildIndex(table);
+            }
+            for (Predicate predicate :
+                    new Predicate[] {
+                        builder.arrayFieldContains(1, "value", stored),
+                        builder.arrayFieldOverlaps(1, "value", Collections.singletonList(stored)),
+                        builder.arrayFieldContainsAll(1, "value", Collections.singletonList(stored))
+                    }) {
+                String json = JsonSerdeUtil.toJson(predicate);
+                Predicate restored = JsonSerdeUtil.fromJson(json, Predicate.class);
+                ReadBuilder read =
+                        getTableDefault()
+                                .newReadBuilder()
+                                .withFilter(InstantiationUtil.clone(restored))
+                                .withProjection(new int[] {0});
+                assertThat(projectedIds(read, read.newScan().plan())).containsExactly(1);
+                String invalid =
+                        json.replace(
+                                JsonSerdeUtil.toJson(
+                                        ((LeafPredicate) predicate).literalsForJson().get(0)),
+                                rawJson);
+                assertThatThrownBy(() -> JsonSerdeUtil.fromJson(invalid, Predicate.class))
+                        .isInstanceOf(RuntimeException.class);
+            }
+        }
+    }
+
+    private static Stream<Arguments> invalidJsonLiteralCases() {
+        return Stream.of(
+                Arguments.of(DataTypes.TINYINT(), (byte) 1, "257"),
+                Arguments.of(DataTypes.TINYINT(), Byte.MIN_VALUE, "-129"),
+                Arguments.of(DataTypes.SMALLINT(), Short.MAX_VALUE, "32768"),
+                Arguments.of(DataTypes.INT(), Integer.MAX_VALUE, "2147483648"),
+                Arguments.of(DataTypes.BIGINT(), Long.MAX_VALUE, "9223372036854775808"),
+                Arguments.of(DataTypes.SMALLINT(), (short) 1, "65537"),
+                Arguments.of(DataTypes.INT(), 1, "1.9"),
+                Arguments.of(DataTypes.BIGINT(), 1L, "18446744073709551617"),
+                Arguments.of(DataTypes.INT(), 0, "1e-400"),
+                Arguments.of(DataTypes.FLOAT(), Float.POSITIVE_INFINITY, "\"1e39\""),
+                Arguments.of(DataTypes.DOUBLE(), 0.0d, "\"1e-400\""),
+                Arguments.of(DataTypes.DOUBLE(), 0.0d, "1e-400"),
+                Arguments.of(DataTypes.TIME(3), 43200123, "\"12:00:00.1239\""),
+                Arguments.of(DataTypes.DATE(), 0, "\"+999999999-01-01\""),
+                Arguments.of(
+                        DataTypes.TIMESTAMP(3),
+                        Timestamp.fromEpochMillis(0),
+                        "\"+999999999-01-01T00:00:00\""),
+                Arguments.of(
+                        DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3),
+                        Timestamp.fromEpochMillis(0),
+                        "\"+999999999-01-01T00:00:00Z\""));
     }
 
     private static Stream<Arguments> jsonLiteralCases() {

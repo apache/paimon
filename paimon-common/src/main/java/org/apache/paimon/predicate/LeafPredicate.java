@@ -37,12 +37,15 @@ import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -98,28 +101,13 @@ public class LeafPredicate implements Predicate {
             @JsonProperty(FIELD_LITERALS) List<Object> literals) {
         DataType literalType = function.literalType(transform.outputType());
         List<Object> convertedLiterals;
-        if (transform instanceof ArrayFieldTransform
-                && literalType instanceof DecimalType
-                && literals != null) {
+        if (transform instanceof ArrayFieldTransform && literals != null) {
             convertedLiterals = new ArrayList<>(literals.size());
             for (Object literal : literals) {
-                checkArgument(
-                        literal == null || literal instanceof String,
-                        "ARRAY_FIELD Decimal JSON literal must be a string");
-                convertedLiterals.add(
-                        literal == null
-                                ? null
-                                : PredicateBuilder.normalizeArrayFieldDecimal(
-                                        (DecimalType) literalType,
-                                        new BigDecimal((String) literal)));
+                convertedLiterals.add(deserializeArrayFieldLiteral(literalType, literal));
             }
         } else {
             convertedLiterals = deserializeLiterals(literalType, literals);
-            if (transform instanceof ArrayFieldTransform && convertedLiterals != null) {
-                convertedLiterals.replaceAll(
-                        literal ->
-                                PredicateBuilder.normalizeArrayFieldLiteral(literalType, literal));
-            }
         }
         return new LeafPredicate(transform, function, convertedLiterals);
     }
@@ -140,7 +128,16 @@ public class LeafPredicate implements Predicate {
 
     @JsonGetter(FIELD_LITERALS)
     public List<Object> literalsForJson() {
-        return serializeLiterals(function.literalType(transform.outputType()), literals);
+        List<Object> serialized =
+                serializeLiterals(function.literalType(transform.outputType()), literals);
+        if (transform instanceof ArrayFieldTransform && serialized != null) {
+            serialized.replaceAll(
+                    literal ->
+                            literal instanceof Float || literal instanceof Double
+                                    ? literal.toString()
+                                    : literal);
+        }
+        return serialized;
     }
 
     public List<String> fieldNames() {
@@ -348,6 +345,78 @@ public class LeafPredicate implements Predicate {
             }
         }
         return converted;
+    }
+
+    private static Object deserializeArrayFieldLiteral(DataType type, Object literal) {
+        if (literal == null) {
+            return null;
+        }
+        switch (type.getTypeRoot()) {
+            case DECIMAL:
+                checkArgument(
+                        literal instanceof String,
+                        "ARRAY_FIELD Decimal JSON literal must be a string");
+                return PredicateBuilder.normalizeArrayFieldDecimal(
+                        (DecimalType) type, new BigDecimal((String) literal));
+            case TINYINT:
+            case SMALLINT:
+            case INTEGER:
+            case BIGINT:
+                checkArgument(
+                        literal instanceof Byte
+                                || literal instanceof Short
+                                || literal instanceof Integer
+                                || literal instanceof Long
+                                || literal instanceof BigInteger,
+                        "ARRAY_FIELD integer JSON literal must be an integer token");
+                BigDecimal integer = new BigDecimal(literal.toString());
+                switch (type.getTypeRoot()) {
+                    case TINYINT:
+                        return integer.byteValueExact();
+                    case SMALLINT:
+                        return integer.shortValueExact();
+                    case INTEGER:
+                        return integer.intValueExact();
+                    default:
+                        return integer.longValueExact();
+                }
+            case FLOAT:
+            case DOUBLE:
+                checkArgument(
+                        literal instanceof String,
+                        "ARRAY_FIELD floating-point JSON literal must be a string");
+                String text = (String) literal;
+                Object floating = parseJsonLiteral(type, text);
+                if (!text.equals("NaN") && !text.equals("Infinity") && !text.equals("-Infinity")) {
+                    double value = ((Number) floating).doubleValue();
+                    checkArgument(
+                            Double.isFinite(value)
+                                    && (value != 0 || new BigDecimal(text).signum() == 0),
+                            "ARRAY_FIELD floating-point JSON literal is out of range");
+                }
+                return floating;
+            case TIME_WITHOUT_TIME_ZONE:
+                LocalTime time = (LocalTime) parseJsonLiteral(type, literal);
+                checkArgument(
+                        time.getNano() % 1_000_000 == 0,
+                        "ARRAY_FIELD TIME JSON literal must have millisecond precision");
+                return PredicateBuilder.convertJavaObject(type, time);
+            case DATE:
+                return Math.toIntExact(((LocalDate) parseJsonLiteral(type, literal)).toEpochDay());
+            case TIMESTAMP_WITHOUT_TIME_ZONE:
+                // Check the epoch range before Timestamp's millisecond conversion can overflow.
+                ((LocalDateTime) parseJsonLiteral(type, literal))
+                        .toInstant(ZoneOffset.UTC)
+                        .toEpochMilli();
+                break;
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+                ((Instant) parseJsonLiteral(type, literal)).toEpochMilli();
+                break;
+            default:
+                break;
+        }
+        return PredicateBuilder.normalizeArrayFieldLiteral(
+                type, deserializeLiterals(type, Collections.singletonList(literal)).get(0));
     }
 
     private static boolean isBinary(DataType type) {
