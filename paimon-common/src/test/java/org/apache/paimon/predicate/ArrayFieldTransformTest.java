@@ -141,6 +141,63 @@ class ArrayFieldTransformTest {
     }
 
     @Test
+    void invalidTemporalJsonHasAnArgumentError() {
+        for (DataType type :
+                new DataType[] {
+                    DataTypes.TIME(3),
+                    DataTypes.DATE(),
+                    DataTypes.TIMESTAMP(3),
+                    DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3)
+                }) {
+            PredicateBuilder b =
+                    new PredicateBuilder(
+                            RowType.of(
+                                    DataTypes.ARRAY(RowType.of(new DataField(10, "value", type)))));
+            String json = JsonSerdeUtil.toFlatJson(b.arrayFieldContains(0, "value", null));
+            for (String literal : new String[] {"123", "true", "[]", "{}"}) {
+                assertThatThrownBy(
+                                () ->
+                                        JsonSerdeUtil.fromJson(
+                                                json.replace("[null]", "[" + literal + "]"),
+                                                Predicate.class))
+                        .hasRootCauseInstanceOf(IllegalArgumentException.class)
+                        .hasStackTraceContaining("JSON literal must be a string");
+            }
+        }
+    }
+
+    @Test
+    void overflowingJsonHasAnArgumentError() {
+        DataType[] types = {
+            DataTypes.TINYINT(),
+            DataTypes.INT(),
+            DataTypes.DATE(),
+            DataTypes.TIMESTAMP(3),
+            DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3)
+        };
+        String[] literals = {
+            "257",
+            "2147483648",
+            "\"+999999999-01-01\"",
+            "\"+999999999-01-01T00:00:00\"",
+            "\"+999999999-01-01T00:00:00Z\""
+        };
+        for (int i = 0; i < types.length; i++) {
+            PredicateBuilder b =
+                    new PredicateBuilder(
+                            RowType.of(
+                                    DataTypes.ARRAY(
+                                            RowType.of(new DataField(10, "value", types[i])))));
+            String json =
+                    JsonSerdeUtil.toFlatJson(b.arrayFieldContains(0, "value", null))
+                            .replace("[null]", "[" + literals[i] + "]");
+            assertThatThrownBy(() -> JsonSerdeUtil.fromJson(json, Predicate.class))
+                    .hasStackTraceContaining(
+                            "IllegalArgumentException: ARRAY_FIELD JSON literal is out of range");
+        }
+    }
+
+    @Test
     void arrayFunctionsAndRemapping() {
         GenericArray tags =
                 new GenericArray(

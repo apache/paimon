@@ -104,7 +104,12 @@ public class LeafPredicate implements Predicate {
         if (transform instanceof ArrayFieldTransform && literals != null) {
             convertedLiterals = new ArrayList<>(literals.size());
             for (Object literal : literals) {
-                convertedLiterals.add(deserializeArrayFieldLiteral(literalType, literal));
+                try {
+                    convertedLiterals.add(deserializeArrayFieldLiteral(literalType, literal));
+                } catch (ArithmeticException e) {
+                    throw new IllegalArgumentException(
+                            "ARRAY_FIELD JSON literal is out of range for " + literalType, e);
+                }
             }
         } else {
             convertedLiterals = deserializeLiterals(literalType, literals);
@@ -396,20 +401,32 @@ public class LeafPredicate implements Predicate {
                 }
                 return floating;
             case TIME_WITHOUT_TIME_ZONE:
+                checkArgument(
+                        literal instanceof String,
+                        "ARRAY_FIELD temporal JSON literal must be a string");
                 LocalTime time = (LocalTime) parseJsonLiteral(type, literal);
                 checkArgument(
                         time.getNano() % 1_000_000 == 0,
                         "ARRAY_FIELD TIME JSON literal must have millisecond precision");
                 return PredicateBuilder.convertJavaObject(type, time);
             case DATE:
+                checkArgument(
+                        literal instanceof String,
+                        "ARRAY_FIELD temporal JSON literal must be a string");
                 return Math.toIntExact(((LocalDate) parseJsonLiteral(type, literal)).toEpochDay());
             case TIMESTAMP_WITHOUT_TIME_ZONE:
+                checkArgument(
+                        literal instanceof String,
+                        "ARRAY_FIELD temporal JSON literal must be a string");
                 // Check the epoch range before Timestamp's millisecond conversion can overflow.
                 ((LocalDateTime) parseJsonLiteral(type, literal))
                         .toInstant(ZoneOffset.UTC)
                         .toEpochMilli();
                 break;
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+                checkArgument(
+                        literal instanceof String,
+                        "ARRAY_FIELD temporal JSON literal must be a string");
                 ((Instant) parseJsonLiteral(type, literal)).toEpochMilli();
                 break;
             default:

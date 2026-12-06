@@ -31,6 +31,7 @@ import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexPathFactory;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataInputDeserializer;
 import org.apache.paimon.io.DataOutputSerializer;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
@@ -122,6 +123,57 @@ class GlobalIndexQueryTest {
         assertThat(query.hasCompositeQuery()).isTrue();
         assertThat(query.hasScalarQuery()).isFalse();
         assertThat(query.contributingFieldIds(rowType)).containsExactly(1);
+    }
+
+    @Test
+    void testPlanningDropsAreNotReportedAsComplete() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataField(0, "number", DataTypes.INT()),
+                        new DataField(1, "category", DataTypes.STRING()),
+                        new DataField(2, "other", DataTypes.INT()));
+        PredicateBuilder b = new PredicateBuilder(rowType);
+        List<IndexFileMeta> files =
+                Collections.singletonList(indexFile("btree", "composite", 0, 99, 1, new int[] {0}));
+        IndexPathFactory paths = mock(IndexPathFactory.class);
+        when(paths.toPath(any(IndexFileMeta.class))).thenReturn(new Path("index"));
+        GlobalIndexReader reader = mock(GlobalIndexReader.class);
+        when(reader.visitComposite(any()))
+                .thenReturn(
+                        CompletableFuture.completedFuture(
+                                Optional.of(GlobalIndexResult.fromRange(new Range(0, 99)))));
+        GlobalIndexer indexer = mock(GlobalIndexer.class);
+        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any()))
+                .thenReturn(reader);
+        GlobalIndexerFactory factory = mock(GlobalIndexerFactory.class);
+        when(factory.createForRead(anyList(), any(Options.class))).thenReturn(indexer);
+        try (MockedStatic<GlobalIndexerFactoryUtils> factories =
+                mockStatic(GlobalIndexerFactoryUtils.class)) {
+            factories.when(() -> GlobalIndexerFactoryUtils.load("btree")).thenReturn(factory);
+            for (Predicate filter :
+                    Arrays.asList(
+                            PredicateBuilder.and(b.isNotNull(1), b.in(0, Arrays.asList(7, 8))),
+                            PredicateBuilder.and(b.isNotNull(1), b.equal(2, 7)))) {
+                GlobalIndexQuery query =
+                        GlobalIndexQuery.create(rowType, filter, files, paths, new Options());
+                assertThat(query.hasCompositeQuery()).isTrue();
+                List<Range> ranges = Collections.singletonList(new Range(0, 99));
+                DataOutputSerializer out = new DataOutputSerializer(256);
+                query.serialize(out);
+                GlobalIndexQuery restored =
+                        GlobalIndexQuery.deserialize(
+                                new DataInputDeserializer(out.getCopyOfBuffer()));
+                for (GlobalIndexQuery plan :
+                        Arrays.asList(query, query.forRanges(ranges), restored)) {
+                    assertThat(
+                                    plan.evaluateWithCoverage(
+                                                    mock(FileIO.class), new Options(), ranges)
+                                            .get()
+                                            .allPredicatesEvaluated())
+                            .isFalse();
+                }
+            }
+        }
     }
 
     @TempDir java.nio.file.Path tempDir;

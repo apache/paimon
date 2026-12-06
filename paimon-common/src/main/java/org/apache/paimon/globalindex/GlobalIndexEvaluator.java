@@ -328,6 +328,7 @@ public class GlobalIndexEvaluator implements Closeable {
                     allPredicatesEvaluated = false;
                 }
                 if (compoundResult.isPresent() && compoundResult.get().results().isEmpty()) {
+                    // An empty intersection decides this branch regardless of later conjuncts.
                     break;
                 }
             }

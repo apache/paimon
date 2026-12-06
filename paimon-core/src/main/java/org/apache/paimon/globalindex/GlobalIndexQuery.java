@@ -95,17 +95,22 @@ class GlobalIndexQuery {
     /** A query's index groups; empty when none overlap this data split. */
     private final List<IndexGroup> groups;
 
+    /** Whether planning retained every condition. */
+    private final boolean complete;
+
     @Nullable private volatile GroupRangeLookup rangeLookup;
 
     private GlobalIndexQuery(
             @Nullable Predicate predicate,
             boolean union,
             List<GlobalIndexQuery> children,
-            List<IndexGroup> groups) {
+            List<IndexGroup> groups,
+            boolean complete) {
         this.predicate = predicate;
         this.union = union;
         this.children = children;
         this.groups = groups;
+        this.complete = complete;
     }
 
     @Nullable
@@ -165,6 +170,7 @@ class GlobalIndexQuery {
         }
         List<GlobalIndexQuery> children = new ArrayList<>();
         List<Predicate> predicates = GlobalIndexEvaluator.normalizedChildren(compound);
+        boolean complete = true;
         if (!union) {
             while (!predicates.isEmpty()) {
                 CompositeCandidate selected =
@@ -179,12 +185,14 @@ class GlobalIndexQuery {
                         selected.group.indexFields().stream()
                                 .map(DataField::id)
                                 .collect(Collectors.toSet());
-                predicates.removeIf(
+                if (predicates.removeIf(
                         child -> {
                             Set<Integer> residualFields = collectFieldIds(rowType, child);
                             return !residualFields.isEmpty()
                                     && keyFields.containsAll(residualFields);
-                        });
+                        })) {
+                    complete = false;
+                }
             }
         }
 
@@ -224,13 +232,14 @@ class GlobalIndexQuery {
                 if (union) {
                     return null;
                 }
+                complete = false;
             } else {
                 children.add(query);
             }
         }
         return children.isEmpty()
                 ? null
-                : new GlobalIndexQuery(null, union, children, Collections.emptyList());
+                : new GlobalIndexQuery(null, union, children, Collections.emptyList(), complete);
     }
 
     @Nullable
@@ -328,7 +337,8 @@ class GlobalIndexQuery {
                     PredicateBuilder.and(plan.predicates()),
                     false,
                     Collections.emptyList(),
-                    groups);
+                    groups,
+                    true);
         }
     }
 
@@ -354,7 +364,8 @@ class GlobalIndexQuery {
         if (selectedGroups.isEmpty()) {
             return null;
         }
-        return new GlobalIndexQuery(predicate, false, Collections.emptyList(), selectedGroups);
+        return new GlobalIndexQuery(
+                predicate, false, Collections.emptyList(), selectedGroups, true);
     }
 
     /** Only prune when metadata proves no match throughout the requested row ranges. */
@@ -450,7 +461,7 @@ class GlobalIndexQuery {
             selectedChildren.add(child.forRanges(ranges));
         }
         // Keep children without local groups so readers can retain their uncertain candidates.
-        return new GlobalIndexQuery(predicate, union, selectedChildren, selected);
+        return new GlobalIndexQuery(predicate, union, selectedChildren, selected, complete);
     }
 
     /** Range routing keeps the original group order, including overlapping index definitions. */
@@ -589,7 +600,7 @@ class GlobalIndexQuery {
             GlobalIndexResult result = null;
             Set<Integer> fields = new HashSet<>();
             List<Range> coverage = null;
-            boolean complete = true;
+            boolean complete = this.complete;
             for (GlobalIndexQuery child : children) {
                 Optional<Evaluation> evaluation =
                         child.evaluateWithExecutor(
@@ -662,7 +673,10 @@ class GlobalIndexQuery {
         return supported
                 ? Optional.of(
                         new Evaluation(
-                                result, fields, Range.sortAndMergeOverlap(coverage, true), true))
+                                result,
+                                fields,
+                                Range.sortAndMergeOverlap(coverage, true),
+                                complete))
                 : Optional.empty();
     }
 
@@ -781,7 +795,7 @@ class GlobalIndexQuery {
                 }
                 groups.add(new IndexGroup(indexType, field, extraFields, range, files));
             }
-            return new GlobalIndexQuery(predicate, false, Collections.emptyList(), groups);
+            return new GlobalIndexQuery(predicate, false, Collections.emptyList(), groups, true);
         }
         if (type != 1 && type != 2) {
             throw new IOException("Unknown index query node: " + type);
@@ -791,7 +805,8 @@ class GlobalIndexQuery {
         for (int i = 0; i < size; i++) {
             children.add(deserialize(in));
         }
-        return new GlobalIndexQuery(null, type == 2, children, Collections.emptyList());
+        // The v1 format does not retain planning completeness; require data verification.
+        return new GlobalIndexQuery(null, type == 2, children, Collections.emptyList(), false);
     }
 
     static void writeString(DataOutputView out, String value) throws IOException {
