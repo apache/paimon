@@ -113,7 +113,9 @@ Predicate filter = predicates.arrayFieldContains(tagsFieldIndex, "tag_id", 123L)
 
 `arrayFieldOverlaps` and `arrayFieldContainsAll` accept a list of values.
 In predicate JSON, use strings for Decimal and floating-point literals, integer tokens for integers,
-and Base64 strings for binary literals. Out-of-range numbers and sub-millisecond TIME literals are rejected.
+and Base64 strings for binary literals. Out-of-range integers and floating-point values, and
+sub-millisecond TIME literals, are rejected. Decimal literals not exactly representable by the
+field type match no elements.
 Unselected fields are ignored; incomplete child-field coverage falls back to scanning.
 Drop and rebuild to index additional children. Spark ROW-array builds are not supported.
 Conditions on different children may match different elements; same-element conjunctions,
