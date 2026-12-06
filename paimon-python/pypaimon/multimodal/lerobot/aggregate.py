@@ -617,6 +617,10 @@ def _resolve_import_target(connection, table_name, append):
             if Identifier.from_string(identifiers[name]) != Identifier.from_string(expected):
                 raise ValueError("LeRobot target %s has an invalid %s companion: expected %s, found %s."
                                  % (prefix, name, expected, identifiers[name]))
+        components = [table.raw_table] + [connection.catalog.get_table(value) for value in identifiers.values()]
+        for component in components:
+            if not component.options.row_tracking_enabled():
+                raise ValueError("LeRobot table %s requires row-tracking.enabled=true." % component.identifier)
         return table
     if _table_exists(connection.catalog, frames_name):
         raise ValueError("LeRobot target %s already exists; use a new target table." % frames_name)

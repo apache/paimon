@@ -27,6 +27,7 @@ import pyarrow.parquet as pq
 import pytest
 
 import pypaimon.multimodal as pm
+from pypaimon import Schema as PaimonSchema
 from pypaimon.multimodal.lerobot import aggregate
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.multimodal.lerobot.metadata import (
@@ -158,6 +159,68 @@ def test_equivalent_quoted_companions_are_accepted(tmp_path):
     conn.load_from_lerobot("default.empty", uri, append=True, schema_evolution=False)
     assert rows(conn, "empty_frames").num_rows == 5
     assert_dataset_uuids(conn, "empty", 1)
+
+
+@pytest.mark.parametrize("component", ["episodes", "datasets"])
+@pytest.mark.parametrize("tracking", [None, "false"])
+@pytest.mark.parametrize("entrypoint", ["load", "append", "recover"])
+def test_untracked_companion_is_rejected_before_writing(tmp_path, component, tracking, entrypoint):
+    conn, uri = precreated(tmp_path)
+    name = "default.empty_" + component
+    schema = _target_schema(conn.catalog.get_table(name))
+    conn.catalog.drop_table(name, False)
+    options = {"bucket": "-1"}
+    if tracking is not None:
+        options["row-tracking.enabled"] = tracking
+    conn.catalog.create_table(name, PaimonSchema.from_pyarrow_schema(schema, options=options), False)
+    before = {key: conn.catalog.get_table("default.empty_" + key).table_schema
+              for key in ("frames", "episodes", "datasets")}
+    with pytest.raises(ValueError, match="row-tracking.enabled"):
+        if entrypoint == "load":
+            conn.load_from_lerobot("empty", uri, append=True)
+        elif entrypoint == "append":
+            conn.append_to_lerobot("empty", uri)
+        else:
+            conn.recover_lerobot_append("empty")
+    for key, original in before.items():
+        table = conn.catalog.get_table("default.empty_" + key)
+        assert table.table_schema == original
+        assert table.snapshot_manager().get_latest_snapshot() is None
+
+
+def test_row_tracked_append_only_companions_accept_later_appends(tmp_path):
+    from pypaimon.multimodal.lerobot.dataset import _read_arrow
+
+    conn, uri = precreated(tmp_path)
+    for component in ("episodes", "datasets"):
+        name = "default.empty_" + component
+        schema = _target_schema(conn.catalog.get_table(name))
+        conn.catalog.drop_table(name, False)
+        conn.catalog.create_table(name, PaimonSchema.from_pyarrow_schema(
+            schema, options={"bucket": "-1", "row-tracking.enabled": "true"}), False)
+    conn.load_from_lerobot("empty", uri, append=True)
+    conn.append_to_lerobot("empty", source(tmp_path / "later"))
+    assert rows(conn, "empty_frames").num_rows == 10
+    for component, count in (("episodes", 4), ("datasets", 2)):
+        table = conn.catalog.get_table("default.empty_" + component)
+        assert _read_arrow(table).num_rows == count
+    assert conn.recover_lerobot_append("empty") == []
+
+
+def test_frame_row_tracking_is_checked_before_writing(tmp_path):
+    conn, uri = precreated(tmp_path)
+    get_table = conn.get_table
+    table = get_table("empty_frames")
+    untracked = table.copy({"row-tracking.enabled": "false"})
+
+    def resolve(name):
+        return untracked if conn._identifier(name) == table.identifier else get_table(name)
+
+    with patch.object(conn, "get_table", side_effect=resolve):
+        with pytest.raises(ValueError, match="empty_frames.*row-tracking.enabled"):
+            conn.load_from_lerobot("empty", uri, append=True)
+    for component in ("frames", "episodes", "datasets"):
+        assert get_table("empty_" + component).raw_table.snapshot_manager().get_latest_snapshot() is None
 
 
 def test_source_validation_failure_keeps_group_empty(tmp_path):

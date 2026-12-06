@@ -309,6 +309,7 @@ conn.append_to_lerobot("robot_merged", "/data/source_c", tag_name="after-append"
 The target must be a complete LeRobot table group. Empty precreated groups with
 compatible schemas and companion-table options accept
 `load_from_lerobot(..., append=True)`. Table options are set during creation.
+All three tables require `row-tracking.enabled=true`.
 Serialize writes to a group because its three tables commit separately.
 Pass a source list to prepare multiple sources in one Ray call.
 
