@@ -474,6 +474,8 @@ def _plan_merge(plans, extra_dataset_fields=None, schema_evolution=True,
                     feature[key].pop("video.fps", None)
     if metadata["subtasks_table"] is not None:
         info["total_subtasks"] = metadata["subtasks_table"].num_rows
+    else:
+        info.pop("total_subtasks", None)
     for key in ("total_chunks", "total_videos", "data_path", "video_path",
                 "chunks_size", "data_files_size_in_mb", "video_files_size_in_mb"):
         info.pop(key, None)
@@ -521,8 +523,8 @@ def _transform_frames(plan, batch, episode):
             stat_column = pc.add_checked(
                 column, pa.scalar(plan["episode_offset"], type=column.type))
         else:
-            mapping = plan[name]
-            mapped = pa.array([
+            mapping = plan.get(name)
+            mapped = column if name == "subtask_index" and not mapping else pa.array([
                 None if name == "subtask_index" and value is None
                 else mapping[value]
                 for value in column.to_pylist()

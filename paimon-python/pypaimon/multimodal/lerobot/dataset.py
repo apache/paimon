@@ -1152,6 +1152,9 @@ def _source_vocabulary(sources, singular):
     values = [source.get(field) for source in sources]
     if all(value is None for value in values) and singular == "subtask":
         return None, None
+    unresolved = singular == "subtask" and any(
+        value is None and index in json.loads(source["info"])["features"]
+        for source, value in zip(sources, values))
     if singular == "subtask":
         values = [value if value is not None else [] for value in values]
     elif any(value is None for value in values):
@@ -1175,6 +1178,10 @@ def _source_vocabulary(sources, singular):
                 rows.append({index: len(rows), singular: label})
             mapping[local] = by_text[label]
         maps.append(mapping)
+    if unresolved:
+        # A partial vocabulary cannot assign global IDs to unresolved sources.
+        # Validate known dictionaries, but preserve physical IDs for this view.
+        return None, None
     frame = pd.DataFrame(rows, columns=[index, singular]).set_index(singular)
     return frame, maps
 
@@ -1220,6 +1227,8 @@ def _merged_source_info(sources, tasks, subtasks):
                     feature[key].pop("video.fps", None)
     if subtasks is not None:
         merged["total_subtasks"] = len(subtasks)
+    else:
+        merged.pop("total_subtasks", None)
     for key in ("total_chunks", "total_videos", "data_path", "video_path",
                 "chunks_size", "data_files_size_in_mb", "video_files_size_in_mb"):
         merged.pop(key, None)
@@ -1236,6 +1245,10 @@ def _merged_source_info(sources, tasks, subtasks):
 
 
 def _merged_source_stats(sources, episodes_table):
+    controls = tuple(name for name in _CONTROLS if name != "subtask_index"
+                     or all(source.get("subtasks") is not None
+                            or name not in json.loads(source["info"])["features"]
+                            for source in sources))
     values = [source.get("stats") for source in sources]
     if all(value is None for value in values):
         return None
@@ -1247,6 +1260,11 @@ def _merged_source_stats(sources, episodes_table):
         name: (decoded[0][name] if len(decoded) == 1 else
                _merge_stats([value[name] for value in decoded if name in value]))
         for name in names if name not in _CONTROLS}
+    if len(sources) == 1 and "subtask_index" not in controls:
+        if "subtask_index" in decoded[0]:
+            merged["subtask_index"] = decoded[0]["subtask_index"]
+        else:
+            controls = _CONTROLS
     columns = _target_schema(episodes_table).names
     if "stats" in columns:
         decoded_rows = []
@@ -1276,14 +1294,14 @@ def _merged_source_stats(sources, episodes_table):
                                 episode[name] = [value + episode_offset
                                                  for value in episode[name]]
                     decoded_rows.append(stats)
-        for name in _CONTROLS:
+        for name in controls:
             parts = [row[name] for row in decoded_rows if name in row
                      and row[name].get("count") is not None]
             if parts:
                 merged[name] = _merge_stats(parts)
         return _numpy_stats(merged)
     fields_by_name = {}
-    for name in _CONTROLS:
+    for name in controls:
         fields = ["stats/%s/%s" % (name, stat)
                   for stat in ("min", "max", "mean", "std", "count")]
         if all(field in columns for field in fields):
@@ -1538,7 +1556,7 @@ def _validate_component_metadata(features, total_tasks, tasks, subtasks):
             % (task_count, total_tasks))
     has_subtasks = subtasks is not None
     has_subtask_feature = "subtask_index" in features
-    if has_subtasks != has_subtask_feature:
+    if has_subtasks and not has_subtask_feature:
         raise ValueError(
             "Paimon LeRobot subtask metadata does not match the "
             "subtask_index feature.")
@@ -2143,9 +2161,15 @@ def _collate_lerobot_batch(rows, video_windows):
                     return [values(value) for value in label]
                 return -1 if label is None else label.tolist()
 
+            def validity(label):
+                if isinstance(label, list):
+                    return [validity(value) for value in label]
+                return False if label is None else torch.ones_like(label, dtype=torch.bool).tolist()
+
             nullable["subtask_index"] = torch.tensor(
                 [values(label) for label in labels], dtype=torch.int64, device="cpu")
-            nullable[mask_name] = nullable["subtask_index"] >= 0
+            nullable[mask_name] = torch.tensor(
+                [validity(label) for label in labels], dtype=torch.bool, device="cpu")
         else:
             nullable["subtask_index"] = default_collate(labels)
             nullable[mask_name] = torch.ones_like(

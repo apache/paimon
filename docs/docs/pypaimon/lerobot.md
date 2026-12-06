@@ -155,9 +155,13 @@ repository into the [three-table model](#data-model) above.
 `timestamp` accepts `float32` or `float64` with shape `[1]` and retains its
 source dtype; sources in the same table group must use the same dtype.
 
-Frames with a null `subtask_index` are imported. `PaimonLeRobotDataset[index]`
-returns `None` for `subtask_index` and `subtask`. DataLoader batches use a
-validity mask for missing indices (see training below).
+Frames with a null `subtask_index` are imported. Readers preserve null indices;
+DataLoader batches use a validity mask for missing indices (see training below).
+
+`meta/subtasks.parquet` is optional. Without it, numeric IDs are preserved and
+samples omit `subtask`. Single-source subtask statistics are retained;
+multi-source views with unresolved IDs omit the global subtask vocabulary and
+statistics.
 
 The frame table's `pypaimon.lerobot.<component>-table` options identify the
 components created.
@@ -540,7 +544,7 @@ pin one named snapshot on every component.
 For datasets with `subtask_index`, `to_dataloader()` always returns integer
 `subtask_index` tensors and matching boolean `subtask_index_is_valid` masks,
 including time windows. Missing labels use `-1` with a false mask; individual
-sample reads retain `None`.
+sample reads retain `None`. Only nulls are marked missing.
 If a source feature uses the mask name, underscores are prepended until the name is unused.
 
 For map-style training, pass an image- or video-backed table group with LeRobot
