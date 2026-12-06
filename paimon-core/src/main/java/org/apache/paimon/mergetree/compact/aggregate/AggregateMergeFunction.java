@@ -119,6 +119,19 @@ public class AggregateMergeFunction implements MergeFunction<KeyValue> {
     }
 
     @Override
+    public void validateRetract(KeyValue kv) {
+        // Mirrors add() without computing a merged result
+        if (removeRecordOnDelete && kv.valueKind() == RowKind.DELETE) {
+            initRow(new GenericRow(getters.length), kv.value());
+            return;
+        }
+        for (int i = 0; i < getters.length; i++) {
+            // add() retracts from the empty row of a fresh merge
+            aggregators[i].validateRetract(null, getters[i].getFieldOrNull(kv.value()));
+        }
+    }
+
+    @Override
     public KeyValue getResult() {
         checkNotNull(
                 latestKv,
