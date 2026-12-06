@@ -18,6 +18,7 @@
 import unittest
 
 from pypaimon.common.predicate import Predicate
+from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.manifest.simple_stats_evolutions import SimpleStatsEvolutions
 from pypaimon.schema.data_types import DataField, AtomicType
 from pypaimon.manifest.schema.simple_stats import SimpleStats
@@ -56,6 +57,29 @@ class SimpleStatsEvolutionsTest(unittest.TestCase):
         disjunction = Predicate('or', None, None, [narrowed, unchanged])
         self.assertIsNone(evolutions.filter_unsafe_filter(0, disjunction))
         self.assertIs(evolutions.filter_unsafe_filter(1, narrowed), narrowed)
+
+    def test_constant_filters_survive_schema_evolution(self):
+        source = self._make_fields([(0, 'id', 'INT')])
+        target = self._make_fields([(0, 'id', 'INT'), (1, 'extra', 'INT')])
+        schemas = {0: source, 1: target}
+        evolutions = SimpleStatsEvolutions(lambda sid: schemas[sid], 1)
+        builder = PredicateBuilder(target)
+        matching = builder.equal('id', 2)
+        stats = self._make_stats([(0, 'id', 'INT')], [1], [3], [0])
+        cases = [
+            (builder.always_true(), True),
+            (builder.always_false(), False),
+            (builder.and_predicates([matching, builder.always_false()]), False),
+            (builder.or_predicates([matching, builder.always_true()]), True),
+            (Predicate('and', None, None, [matching, builder.always_false()]), False),
+            (Predicate('or', None, None, [matching, builder.always_false()]), True),
+        ]
+        for schema_id in (0, 1):
+            for predicate, expected in cases:
+                with self.subTest(schema_id=schema_id, predicate=predicate):
+                    filtered = evolutions.filter_unsafe_filter(schema_id, predicate)
+                    self.assertIsNotNone(filtered)
+                    self.assertIs(filtered.test_by_simple_stats(stats, 3), expected)
 
     def test_integer_widening_only_keeps_representable_literals(self):
         source = self._make_fields([(0, 'v', 'TINYINT')])

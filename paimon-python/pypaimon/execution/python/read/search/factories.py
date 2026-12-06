@@ -20,6 +20,7 @@
 from typing import NamedTuple
 
 from pypaimon.globalindex.vindex_options import is_multi_vector_type
+from pypaimon.read.push_down_utils import simplify_filter
 
 
 class _VectorSearchTypes(NamedTuple):
@@ -49,7 +50,7 @@ def new_vector_scan(request):
     return _vector_search_types(request).scan(
         request._table,
         request._vector_column,
-        filter_=request._filter,
+        filter_=simplify_filter(request._filter),
         partition_filter=request._partition_filter,
         options=request._options,
     )
@@ -69,7 +70,7 @@ def _new_vector_reader(request, read_class, queries):
         request._limit,
         request._vector_column,
         queries,
-        filter_=request._filter,
+        filter_=simplify_filter(request._filter),
         partition_filter=request._partition_filter,
         options=request._options,
     )
@@ -86,7 +87,7 @@ def new_full_text_scan(request):
         request._table,
         request._text_columns(),
         partition_filter=request._partition_filter,
-        filter_=request._filter,
+        filter_=simplify_filter(request._filter),
     )
 
 
@@ -104,5 +105,5 @@ def new_full_text_read(request):
         request._text_columns(),
         request._query,
         partition_filter=request._partition_filter,
-        filter_=request._filter,
+        filter_=simplify_filter(request._filter),
     )

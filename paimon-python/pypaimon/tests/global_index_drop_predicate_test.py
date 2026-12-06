@@ -157,3 +157,44 @@ def test_build_uses_the_same_partition_layout_normalization(tmp_path):
     assert count == len(entries) > 0
     assert all(_partition_matches(table, entry, True) for entry in entries)
     assert selection == original
+
+
+@pytest.mark.parametrize('kind', ['btree', 'bitmap'])
+@pytest.mark.parametrize('operation', ['build', 'drop'])
+@pytest.mark.parametrize('selection,expected', [
+    ('true', {'x', 'y'}), ('false', set()),
+    ('true_and', {'x'}), ('false_or', {'x'}),
+    ('false_and', set()), ('true_or', {'x', 'y'}),
+])
+def test_constant_index_partition_filter(native_rest_catalog, kind, operation, selection, expected):
+    table = _table(native_rest_catalog, multipartition=True)
+    pb = table.new_read_builder().new_predicate_builder()
+    partition = pb.equal('second', 'x')
+    predicate = {
+        'true': pb.always_true(), 'false': pb.always_false(),
+        'true_and': pb.and_predicates([pb.always_true(), partition]),
+        'false_or': pb.or_predicates([pb.always_false(), partition]),
+        'false_and': pb.and_predicates([pb.always_false(), partition]),
+        'true_or': pb.or_predicates([pb.always_true(), partition]),
+    }[selection]
+    original = deepcopy(predicate)
+    if operation == 'drop':
+        assert table.create_global_index('id', index_type=kind) > 0
+    before = table.snapshot_manager().get_latest_snapshot().id
+    entries = IndexFileHandler(table).scan(None)
+    expected_files = {entry.index_file.file_name for entry in entries if entry.partition.values[0] in expected}
+    if operation == 'build':
+        count = table.create_global_index('id', index_type=kind, partition_filter=predicate)
+        after = IndexFileHandler(table).scan(None)
+        assert count == len(after)
+        assert {entry.partition.values[0] for entry in after} == expected
+    else:
+        assert table.drop_global_index('id', index_type=kind, partition_filter=predicate,
+                                       dry_run=True) == len(expected_files)
+        assert table.snapshot_manager().get_latest_snapshot().id == before
+        count = table.drop_global_index('id', index_type=kind, partition_filter=predicate)
+        assert count == len(expected_files)
+        assert {entry.index_file.file_name for entry in IndexFileHandler(table).scan(None)} == {
+            entry.index_file.file_name for entry in entries} - expected_files
+    assert predicate == original
+    assert table.snapshot_manager().get_latest_snapshot().id == before + bool(expected)

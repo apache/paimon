@@ -395,8 +395,6 @@ class PythonTableUpdate:
         if predicate is None or not context.table.partition_keys:
             return None
         fields = predicate_fields(predicate)
-        if not fields:
-            return None
         partition_keys = set(context.table.partition_keys)
         if not fields.issubset(partition_keys):
             return None
@@ -412,6 +410,8 @@ class PythonTableUpdate:
             predicate: Predicate,
             partition_index: Mapping[str, int],
     ) -> Predicate:
+        if predicate.constant_value() is not None:
+            return predicate
         if predicate.method in ('and', 'or'):
             return predicate.new_literals([
                 self._rewrite_predicate_to_partition_indices(

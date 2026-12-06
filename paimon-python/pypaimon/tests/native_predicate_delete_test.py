@@ -16,6 +16,7 @@
 # under the License.
 
 from contextlib import ExitStack
+from copy import deepcopy
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -121,6 +122,47 @@ def test_rest_predicate_delete_matches_python_without_python_planning(native_res
     else:
         assert sum(len(message.deleted_files) for message in messages) == 0
         assert sum(len(message.index_adds) for message in messages) > 0
+
+
+@pytest.mark.parametrize('native', [False, True])
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('mode', ['append', 'pk', 'de'])
+@pytest.mark.parametrize('selection,expected', [
+    ('true', []), ('false', [0, 1, 2, 3]),
+    ('true_and', [2, 3]), ('false_or', [2, 3]),
+    ('false_and', [0, 1, 2, 3]), ('true_or', []),
+])
+def test_constant_partition_delete_without_deletion_vectors(
+        native_rest_catalog, native, stream, mode, selection, expected):
+    table = _table(native_rest_catalog, {'deletion-vectors.enabled': 'false'}, mode)
+    table = table.copy({'write.native.enabled': str(native).lower()})
+    pb = table.new_read_builder().new_predicate_builder()
+    partition = pb.equal('p', 'a')
+    predicate = {
+        'true': pb.always_true(), 'false': pb.always_false(),
+        'true_and': pb.and_predicates([pb.always_true(), partition]),
+        'false_or': pb.or_predicates([pb.always_false(), partition]),
+        'false_and': pb.and_predicates([pb.always_false(), partition]),
+        'true_or': pb.or_predicates([pb.always_true(), partition]),
+    }[selection]
+    original = deepcopy(predicate)
+    before = table.snapshot_manager().get_latest_snapshot().id
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    update = builder.new_update()
+    messages = update.delete_by_predicate(predicate, 7) if stream else update.delete_by_predicate(predicate)
+    commit = builder.new_commit()
+    try:
+        commit.commit(messages, 7) if stream else commit.commit(messages)
+    finally:
+        commit.close()
+    assert _ids(table) == expected
+    assert predicate == original
+    assert all(not message.new_files and not message.index_adds for message in messages)
+    if len(expected) == 4:
+        assert messages == []
+        assert table.snapshot_manager().get_latest_snapshot().id == before
+    else:
+        assert sum(len(message.deleted_files) for message in messages) > 0
 
 
 @pytest.mark.parametrize('stream', [False, True])

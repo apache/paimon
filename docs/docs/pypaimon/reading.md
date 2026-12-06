@@ -426,6 +426,8 @@ paimon -c paimon.yaml table explain default.events --format json
 
 | Predicate kind        | Predicate method                              |
 |:----------------------|:----------------------------------------------|
+| TRUE                  | PredicateBuilder.always_true()                |
+| FALSE                 | PredicateBuilder.always_false()               |
 | p1 and p2             | PredicateBuilder.and_predicates([p1, p2])     |
 | p1 or p2              | PredicateBuilder.or_predicates([p1, p2])      |
 | f = literal           | PredicateBuilder.equal(f, literal)            |

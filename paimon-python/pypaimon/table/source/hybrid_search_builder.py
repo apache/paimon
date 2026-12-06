@@ -398,6 +398,8 @@ class HybridSearchBuilderImpl(HybridSearchBuilder):
 
     @classmethod
     def _rebuild_leaf_indices_by_name(cls, predicate, name_to_idx):
+        if predicate.constant_value() is not None:
+            return predicate
         if predicate.method in ('and', 'or'):
             return predicate.new_literals(
                 [cls._rebuild_leaf_indices_by_name(c, name_to_idx)
