@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import io
 import json
 import sys
 from contextlib import nullcontext
@@ -28,8 +29,12 @@ import pytest
 import pypaimon.multimodal as pm
 from pypaimon.multimodal.lerobot import aggregate
 from pypaimon.catalog.catalog_exception import TableNotExistException
-from pypaimon.multimodal.lerobot.metadata import _append_arrow, _managed_table_options
+from pypaimon.multimodal.lerobot.metadata import (
+    _COMPANION_OPTION_KEYS, _append_arrow, _managed_table_options,
+)
 from pypaimon.multimodal.table import _target_schema
+from pypaimon.schema.schema_change import SchemaChange
+from pypaimon.table.row.blob import Blob
 from pypaimon.tests.lerobot_aggregate_test import assert_dataset_uuids, rows, source
 from pypaimon.tests.lerobot_aggregate_test import ray_cluster  # noqa: F401
 
@@ -110,6 +115,51 @@ def test_module_load_accepts_empty_group(tmp_path):
     assert_dataset_uuids(conn, "empty", 1)
 
 
+@pytest.mark.parametrize("components", [("episodes",), ("datasets",), ("episodes", "datasets")])
+@pytest.mark.parametrize("other_database", [False, True])
+@pytest.mark.parametrize("entrypoint", ["load", "append", "recover"])
+def test_misdirected_companions_do_not_modify_either_group(tmp_path, components, other_database, entrypoint):
+    conn, uri = precreated(tmp_path)
+    foreign = "other.empty" if other_database else "victim"
+    for component in ("frames", "episodes", "datasets"):
+        original = conn.get_table("empty_" + component).raw_table
+        options = dict(original.table_schema.options)
+        if component == "frames":
+            options.update(_managed_table_options(conn._identifier(foreign)))
+        conn.create_table(foreign + "_" + component, schema=_target_schema(original), options=options)
+    conn.catalog.alter_table("default.empty_frames", [SchemaChange.set_option(
+        _COMPANION_OPTION_KEYS[component], conn._identifier(foreign + "_" + component))
+        for component in components])
+    names = [prefix + "_" + component for prefix in ("empty", foreign)
+             for component in ("frames", "episodes", "datasets")]
+    before = {name: (conn.get_table(name).raw_table.table_schema, rows(conn, name)) for name in names}
+    with pytest.raises(ValueError, match="companion"):
+        if entrypoint == "load":
+            conn.load_from_lerobot("empty", uri, append=True)
+        elif entrypoint == "append":
+            conn.append_to_lerobot("empty", uri)
+        else:
+            conn.recover_lerobot_append("empty")
+    for name, (schema, data) in before.items():
+        table = conn.get_table(name).raw_table
+        assert table.table_schema == schema
+        assert table.snapshot_manager().get_latest_snapshot() is None
+        assert rows(conn, name).equals(data)
+    conn.load_from_lerobot(foreign, uri, append=True, schema_evolution=False)
+    assert rows(conn, foreign + "_frames").num_rows == 5
+    assert rows(conn, foreign + "_episodes").num_rows == 2
+    assert_dataset_uuids(conn, foreign, 1)
+
+
+def test_equivalent_quoted_companions_are_accepted(tmp_path):
+    conn, uri = precreated(tmp_path)
+    conn.catalog.alter_table("default.empty_frames", [SchemaChange.set_option(
+        key, "`default`.`empty_%s`" % component) for component, key in _COMPANION_OPTION_KEYS.items()])
+    conn.load_from_lerobot("default.empty", uri, append=True, schema_evolution=False)
+    assert rows(conn, "empty_frames").num_rows == 5
+    assert_dataset_uuids(conn, "empty", 1)
+
+
 def test_source_validation_failure_keeps_group_empty(tmp_path):
     conn, uri = precreated(tmp_path)
     path = Path(uri[7:]) / "data/chunk-000/file-000.parquet"
@@ -174,11 +224,12 @@ def test_first_import_commit_failure_can_be_recovered_and_retried(tmp_path, fail
     assert rows(conn, "empty_frames").num_rows == 5
     assert rows(conn, "empty_episodes").num_rows == 2
     assert_dataset_uuids(conn, "empty", 1)
-    reader = pm.PaimonLeRobotDataset(conn.get_table("empty_frames"), video_backend="pyav")
-    try:
-        assert tuple(reader[0]["camera"].shape) == (3, 16, 16)
-    finally:
-        reader.close()
+    descriptor = rows(conn, "empty_frames").sort_by("index")["camera"][0].as_py()
+    payload = Blob.from_descriptor_bytes(
+        descriptor, file_io=conn.get_table("empty_frames").raw_table.file_io).to_data()
+    with pytest.importorskip("av").open(io.BytesIO(payload)) as container:
+        frame = next(container.decode(video=0))
+        assert (frame.width, frame.height) == (16, 16)
 
 
 def test_lost_dataset_commit_response_preserves_published_first_import(tmp_path):

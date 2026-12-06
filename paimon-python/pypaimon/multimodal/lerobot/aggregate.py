@@ -29,6 +29,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pypaimon import Schema as PaimonSchema
+from pypaimon.common.identifier import Identifier
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.multimodal.arrow_utils import strict_arrow_table
 from pypaimon.multimodal.lerobot.loader import (
@@ -119,9 +120,7 @@ def _recover_incomplete_append(connection, table_name):
         _read_arrow, _source_dataset_ranges,
     )
 
-    frames_name = _companion_identifier(
-        connection._identifier(table_name), "_frames")
-    frames = connection.get_table(frames_name).raw_table
+    frames = _resolve_import_target(connection, table_name, append=True).raw_table
     identifiers = _companion_table_identifiers(frames)
     datasets = connection.catalog.get_table(identifiers["datasets"])
     episodes = connection.catalog.get_table(identifiers["episodes"])
@@ -611,7 +610,14 @@ def _resolve_import_target(connection, table_name, append):
     prefix = connection._identifier(table_name)
     frames_name = _companion_identifier(prefix, "_frames")
     if append:
-        return connection.get_table(frames_name)
+        table = connection.get_table(frames_name)
+        identifiers = _companion_table_identifiers(table.raw_table)
+        for name, suffix in _TABLE_SUFFIXES.items():
+            expected = _companion_identifier(prefix, suffix)
+            if Identifier.from_string(identifiers[name]) != Identifier.from_string(expected):
+                raise ValueError("LeRobot target %s has an invalid %s companion: expected %s, found %s."
+                                 % (prefix, name, expected, identifiers[name]))
+        return table
     if _table_exists(connection.catalog, frames_name):
         raise ValueError("LeRobot target %s already exists; use a new target table." % frames_name)
 
