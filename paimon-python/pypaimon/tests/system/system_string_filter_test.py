@@ -71,15 +71,28 @@ def test_string_predicates_and_combinations(table, method, pattern, expected, co
     assert result.column("id").to_pylist() == expected
 
 
+@pytest.mark.parametrize("method", ["equal", "like"])
+@pytest.mark.parametrize("leaf_count", [256, 257, 1024])
+def test_large_exact_string_filters(table, method, leaf_count):
+    builder = table.new_read_builder()
+    pb = builder.new_predicate_builder()
+    leaves = [getattr(pb, method)("name", "missing-" + str(i)) for i in range(leaf_count - 1)]
+    leaves.append(getattr(pb, method)("name", "data-1.parquet"))
+    builder.with_filter(pb.or_predicates(leaves)).with_projection(["id"])
+    assert _read(builder).to_pydict() == {"id": [2]}
+
+
 @pytest.mark.parametrize("method", [
     "equal", "not_equal", "less_than", "less_or_equal", "greater_than", "greater_or_equal",
 ])
 @pytest.mark.parametrize("field", ["id", "name"])
 @pytest.mark.parametrize("combination", ["and", "or"])
-def test_mixed_null_comparisons_preserve_arrow_semantics(table, method, field, combination):
+@pytest.mark.parametrize("leaf_count", [1, 257])
+def test_mixed_null_comparisons_preserve_arrow_semantics(table, method, field, combination, leaf_count):
     builder = table.new_read_builder()
     pb = builder.new_predicate_builder()
     comparison = getattr(pb, method)(field, None)
+    comparison = pb.or_predicates([comparison] * leaf_count)
     assert _read(builder.with_filter(comparison)).num_rows == 0
     predicate = getattr(pb, combination + "_predicates")([
         comparison, pb.contains("name", "parquet"),
@@ -100,10 +113,12 @@ def test_mixed_null_comparisons_preserve_arrow_semantics(table, method, field, c
     ("is_not_in", [[None, 2]], []),
 ])
 @pytest.mark.parametrize("combination", ["and", "or"])
-def test_mixed_null_range_and_set_comparisons(table, method, literals, expected, combination):
+@pytest.mark.parametrize("leaf_count", [1, 257])
+def test_mixed_null_range_and_set_comparisons(table, method, literals, expected, combination, leaf_count):
     builder = table.new_read_builder()
     pb = builder.new_predicate_builder()
     comparison = getattr(pb, method)("id", *literals)
+    comparison = pb.or_predicates([comparison] * leaf_count)
     assert _read(builder.with_filter(comparison)).column("id").to_pylist() == expected
     predicate = getattr(pb, combination + "_predicates")([
         comparison, pb.contains("name", "parquet"),
@@ -196,6 +211,27 @@ def test_projected_predicate_indices_are_rebound_without_mutation(table):
     assert string_predicate.index == 0
 
 
+def test_large_projected_predicate_indices_are_rebound_without_mutation(table):
+    builder = table.new_read_builder().with_projection(["name", "id"])
+    pb = builder.new_predicate_builder()
+    leaf = pb.equal("name", "data-2.orc")
+    predicate = pb.and_predicates([leaf] * 256 + [pb.equal("id", 3)])
+    assert _read(builder.with_filter(predicate)).to_pydict() == {"name": ["data-2.orc"], "id": [3]}
+    assert leaf.index == 0
+
+
+@pytest.mark.parametrize("empty_splits", [False, True])
+def test_large_filter_on_empty_input_keeps_projected_schema(table, empty_splits):
+    builder = table.new_read_builder()
+    pb = builder.new_predicate_builder()
+    predicate = pb.or_predicates([pb.equal("name", "data-1.parquet") for _ in range(257)])
+    builder.with_filter(predicate).with_projection(["id"])
+    splits = [] if empty_splits else [SystemSplit(table._build_arrow_table().slice(0, 0))]
+    result = builder.new_read().to_arrow(splits)
+    assert result.num_rows == 0
+    assert result.schema == pa.schema([pa.field("id", pa.int32(), nullable=False)])
+
+
 @pytest.mark.parametrize("empty_splits", [False, True])
 def test_string_filter_on_empty_input_keeps_projected_schema(table, empty_splits):
     builder = table.new_read_builder()
@@ -250,6 +286,21 @@ def test_unknown_predicate_is_rejected_in_unused_branch(table):
     ])
     with pytest.raises(ValueError, match="Unsupported predicate method"):
         _read(builder.with_filter(predicate))
+
+
+@pytest.mark.parametrize("empty_splits", [False, True])
+@pytest.mark.parametrize("method", ["unknown", "equal"])
+def test_large_filter_validates_unused_branch(method, empty_splits):
+    builder = _ArraySystemTable(_fake_base()).new_read_builder()
+    pb = builder.new_predicate_builder()
+    invalid = Predicate("unknown", 0, "id", []) if method == "unknown" else pb.equal("tags", ["a"])
+    predicate = pb.or_predicates([pb.is_not_null("id") for _ in range(256)] + [invalid])
+    builder.with_filter(predicate)
+    splits = [] if empty_splits else builder.new_scan().plan().splits()
+    error = ValueError if method == "unknown" else NotImplementedError
+    message = "Unsupported predicate method" if method == "unknown" else "non-scalar"
+    with pytest.raises(error, match=message):
+        builder.new_read().to_arrow(splits)
 
 
 @pytest.mark.parametrize("output", ["to_arrow", "to_pandas", "to_iterator", "to_record_batch_iterator"])
