@@ -41,7 +41,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.time.LocalDate;
-import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -78,12 +78,37 @@ public class OrcDatePredicateTest {
     }
 
     @Test
+    public void testPushdownIsDeclinedOnlyBeforeTheSwitchover() {
+        // 1582-10-14 does not exist in ORC's proleptic Gregorian calendar, 1582-10-15 does.
+        assertThat(equal(LocalDate.of(1582, 10, 14)).visit(OrcPredicateFunctionVisitor.VISITOR))
+                .isEmpty();
+        assertThat(equal(LocalDate.of(1582, 10, 15)).visit(OrcPredicateFunctionVisitor.VISITOR))
+                .isPresent();
+    }
+
+    @Test
     public void testInListWithDateBeforeGregorianSwitchover() throws Exception {
         LocalDate ancient = LocalDate.of(1200, 6, 15);
-        Predicate predicate =
-                new PredicateBuilder(ROW_TYPE)
-                        .in(1, Arrays.asList((int) ancient.toEpochDay(), 20000));
-        assertThat(readMatching(predicate, ancient)).isEqualTo(1);
+        LocalDate recent = LocalDate.ofEpochDay(20000);
+
+        // PredicateBuilder#in rewrites a list of at most 20 literals into an OR chain of equals,
+        // which never reaches visitIn, so the list has to stay above that limit.
+        List<Object> recentOnly = new ArrayList<>();
+        for (int day = 20000; day <= 20020; day++) {
+            recentOnly.add(day);
+        }
+
+        Predicate inRecentOnly = builder().in(1, recentOnly);
+        assertThat(inRecentOnly.visit(OrcPredicateFunctionVisitor.VISITOR))
+                .hasValueSatisfying(p -> assertThat(p).isInstanceOf(OrcFilters.In.class));
+        assertThat(readMatching(inRecentOnly, ancient, recent)).isEqualTo(1);
+
+        List<Object> withAncient = new ArrayList<>(recentOnly);
+        withAncient.add((int) ancient.toEpochDay());
+        Predicate inWithAncient = builder().in(1, withAncient);
+        // The whole pushdown is declined, so the reader must still return every matching row.
+        assertThat(inWithAncient.visit(OrcPredicateFunctionVisitor.VISITOR)).isEmpty();
+        assertThat(readMatching(inWithAncient, ancient, recent)).isEqualTo(2);
     }
 
     /**
