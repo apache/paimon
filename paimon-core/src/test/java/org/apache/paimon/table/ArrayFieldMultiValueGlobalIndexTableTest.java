@@ -24,6 +24,7 @@ import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.globalindex.ScanResult;
@@ -61,6 +62,7 @@ import org.apache.paimon.utils.Range;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.math.BigDecimal;
@@ -132,6 +134,48 @@ public class ArrayFieldMultiValueGlobalIndexTableTest extends DataEvolutionTestB
                         .containsExactly(id);
                 assertThat(readIds(table, b.arrayContains(b.arrayField(2, "role"), 20 + id)))
                         .containsExactly(id);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"fast,1", "full,1", "detail,1", "fast,2", "full,2", "detail,2"})
+    void publicScannerFallbackUsesChildCoverage(String mode, int batches) throws Exception {
+        createTableDefault();
+        for (int batch = 0; batch < batches; batch++) {
+            String children = batch == 0 ? "key" : "key,value";
+            catalog.alterTable(
+                    identifier(),
+                    SchemaChange.setOption(
+                            "fields.tags.index-options", "{\"fields\":\"" + children + "\"}"),
+                    false);
+            FileStoreTable table = getTableDefault();
+            write(table, GenericRow.of(batch, array(GenericRow.of(1, 7))));
+            buildIndex(table);
+        }
+        FileStoreTable table =
+                getTableDefault()
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), mode));
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate predicate = builder.arrayContains("tags.value", 7);
+        try (DataEvolutionGlobalIndexScanner scanner =
+                DataEvolutionGlobalIndexScanner.create(table, null, predicate).get()) {
+            GlobalIndexResult result =
+                    scanner.scan(predicate)
+                            .orElseGet(GlobalIndexResult::createEmpty)
+                            .or(scanner.unindexedRows(predicate));
+            if (mode.equals("fast")) {
+                if (batches == 1) {
+                    assertThat(result.results()).isEmpty();
+                } else {
+                    assertThat(result.results()).containsExactly(1L);
+                }
+            } else if (batches == 1) {
+                assertThat(result.results()).containsExactly(0L);
+            } else {
+                assertThat(result.results()).containsExactly(0L, 1L);
             }
         }
     }
