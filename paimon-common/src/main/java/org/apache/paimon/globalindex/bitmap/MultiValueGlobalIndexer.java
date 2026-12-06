@@ -143,14 +143,11 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
         private final RowType rowType;
         private final List<DataField> fields;
         private transient KeySerializer[] serializers;
+        private transient int[] positions;
 
         private RowElementKeyExtractor(RowType rowType, List<DataField> fields) {
             this.rowType = rowType;
             this.fields = fields;
-            // Reject unsupported children before building any index files.
-            for (DataField field : fields) {
-                KeySerializer.create(field.type());
-            }
         }
 
         @Override
@@ -164,6 +161,10 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
                 return;
             }
             if (serializers == null) {
+                positions =
+                        fields.stream()
+                                .mapToInt(field -> rowType.getFieldIndexByFieldId(field.id()))
+                                .toArray();
                 serializers =
                         fields.stream()
                                 .map(field -> KeySerializer.create(field.type()))
@@ -176,7 +177,7 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
                 }
                 InternalRow row = array.getRow(i, rowType.getFieldCount());
                 for (int j = 0; j < fields.size(); j++) {
-                    int position = rowType.getFieldIndexByFieldId(fields.get(j).id());
+                    int position = positions[j];
                     if (!row.isNullAt(position)) {
                         DataField field = fields.get(j);
                         consumer.accept(

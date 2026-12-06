@@ -50,6 +50,7 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.InstantiationUtil;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -107,6 +108,55 @@ class MultiValueBitmapIndexReaderTest {
                 };
         fileReader = meta -> fileIO.newInputStream(meta.filePath());
         globalIndexer = new MultiValueGlobalIndexer(dataField, new Options(), false);
+    }
+
+    @Test
+    void rowExtractorPreservesFieldPositionsAfterSerialization() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataField(20, "unused", DataTypes.INT()),
+                        new DataField(5, "id", DataTypes.INT()),
+                        new DataField(42, "name", DataTypes.STRING()));
+        GlobalIndexKeyExtractor extractor =
+                new MultiValueGlobalIndexer(
+                                new DataField(1, "tags", DataTypes.ARRAY(rowType)),
+                                new Options(
+                                        Collections.singletonMap(
+                                                "multivalue-index.fields", "name,id")),
+                                false)
+                        .keyExtractor();
+        GenericArray values =
+                new GenericArray(
+                        new Object[] {
+                            null,
+                            GenericRow.of(99, 7, str("kitchen")),
+                            GenericRow.of(88, null, str("room"))
+                        });
+        List<Object> expected =
+                java.util.Arrays.asList(
+                        MultiValueGlobalIndexer.fieldKey(
+                                42, KeySerializer.create(DataTypes.STRING()), str("kitchen")),
+                        MultiValueGlobalIndexer.fieldKey(
+                                5, KeySerializer.create(DataTypes.INT()), 7),
+                        MultiValueGlobalIndexer.fieldKey(
+                                42, KeySerializer.create(DataTypes.STRING()), str("room")));
+        GlobalIndexKeyExtractor coldCopy = InstantiationUtil.clone(extractor);
+        for (GlobalIndexKeyExtractor candidate : java.util.Arrays.asList(extractor, coldCopy)) {
+            for (int i = 0; i < 2; i++) {
+                List<Object> keys = new ArrayList<>();
+                candidate.extract(values, keys::add);
+                assertThat(keys).hasSize(expected.size());
+                for (int j = 0; j < keys.size(); j++) {
+                    assertThat((byte[]) keys.get(j)).isEqualTo((byte[]) expected.get(j));
+                }
+            }
+        }
+        List<Object> restoredKeys = new ArrayList<>();
+        InstantiationUtil.clone(extractor).extract(values, restoredKeys::add);
+        assertThat(restoredKeys).hasSize(expected.size());
+        for (int i = 0; i < restoredKeys.size(); i++) {
+            assertThat((byte[]) restoredKeys.get(i)).isEqualTo((byte[]) expected.get(i));
+        }
     }
 
     @Test
