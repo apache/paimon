@@ -28,13 +28,9 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.utils.Range;
 
-import javax.annotation.Nullable;
-
 import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
-
-import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Lumina vector global indexer. */
 public class LuminaVectorGlobalIndexer implements VectorGlobalIndexer {
@@ -47,45 +43,8 @@ public class LuminaVectorGlobalIndexer implements VectorGlobalIndexer {
     private boolean persistedMetricConflict;
 
     public LuminaVectorGlobalIndexer(DataType fieldType, Options options) {
-        this(fieldType, new LuminaVectorIndexOptions(options));
-    }
-
-    private LuminaVectorGlobalIndexer(DataType fieldType, LuminaVectorIndexOptions options) {
         this.fieldType = fieldType;
-        this.options = options;
-    }
-
-    @Override
-    @Nullable
-    public String metadataMetric(List<GlobalIndexIOMeta> files) {
-        return files.isEmpty() ? null : forRead(null, files).metric();
-    }
-
-    @Override
-    public LuminaVectorGlobalIndexer forRead(
-            GlobalIndexFileReader reader, List<GlobalIndexIOMeta> files) {
-        if (files.isEmpty()) {
-            return this;
-        }
-        String metric = null;
-        for (GlobalIndexIOMeta file : files) {
-            String stored;
-            try {
-                stored = readMetric(file.metadata());
-            } catch (IOException | IllegalArgumentException e) {
-                throw new IllegalArgumentException(
-                        "Cannot read the persisted Lumina metric for " + file.filePath(), e);
-            }
-            checkArgument(
-                    metric == null || metric.equals(stored),
-                    "Lumina index shards have conflicting metrics %s and %s.",
-                    metric,
-                    stored);
-            metric = stored;
-        }
-        LuminaVectorGlobalIndexer bound = new LuminaVectorGlobalIndexer(fieldType, options);
-        bound.persistedMetric = metric;
-        return bound;
+        this.options = new LuminaVectorIndexOptions(options);
     }
 
     @Override
@@ -107,8 +66,9 @@ public class LuminaVectorGlobalIndexer implements VectorGlobalIndexer {
     }
 
     /**
-     * Returns the metric bound from index metadata by {@link #forRead} or recorded when readers are
-     * created. Without a bound or recorded metric, returns the configured one.
+     * Returns the metric persisted in the index files read so far, so that raw search and
+     * refinement score rows in the same metric as the index. Falls back to the configured metric
+     * before any reader is created.
      */
     @Override
     public String metric() {
@@ -122,7 +82,7 @@ public class LuminaVectorGlobalIndexer implements VectorGlobalIndexer {
         }
         String metric;
         try {
-            metric = readMetric(metadata);
+            metric = LuminaIndexMeta.deserialize(metadata).metric().getLuminaName();
         } catch (IOException | IllegalArgumentException e) {
             // The reader reports invalid metadata when it loads the index.
             return;
@@ -135,9 +95,5 @@ public class LuminaVectorGlobalIndexer implements VectorGlobalIndexer {
             persistedMetricConflict = true;
             persistedMetric = null;
         }
-    }
-
-    private static String readMetric(byte[] metadata) throws IOException {
-        return LuminaIndexMeta.deserialize(metadata).metric().getLuminaName();
     }
 }

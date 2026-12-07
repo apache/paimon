@@ -103,15 +103,12 @@ public class DataEvolutionVectorScan implements VectorScan {
         checkArgument(
                 table.coreOptions().startupMode() != CoreOptions.StartupMode.LATEST_DELTA,
                 "Data Evolution vector search does not support scan.mode 'latest-delta'.");
-        return scanWithIndexFiles(
-                pinnedSnapshot != null ? pinnedSnapshot : TimeTravelUtil.tryTravelOrLatest(table));
-    }
-
-    ScanPlan scanWithIndexFiles(@Nullable Snapshot snapshot) {
         Objects.requireNonNull(vectorColumn, "Vector column must be set");
 
-        CoreOptions effectiveOptions = effectiveCoreOptions();
         Set<Integer> filterFieldIds = collectFieldIds(table.rowType(), filter);
+        @Nullable
+        Snapshot snapshot =
+                pinnedSnapshot != null ? pinnedSnapshot : TimeTravelUtil.tryTravelOrLatest(table);
         IndexFileHandler indexFileHandler = table.store().newIndexFileHandler();
         Filter<IndexManifestEntry> indexFileFilter =
                 entry -> {
@@ -172,7 +169,7 @@ public class DataEvolutionVectorScan implements VectorScan {
             if (!hasExtraFields(meta) || CentroidIndexMeta.hasBitmapFields(meta)) {
                 vectorCoverage.add(meta.rowRange());
             }
-            // An all-null range contributes coverage and metric metadata without a search split.
+            // An all-null range still supplies coverage, but has no vectors to search or score.
             if (files.size() == 1 && CentroidIndexMeta.isEmptyRouter(files.get(0))) {
                 continue;
             }
@@ -194,6 +191,7 @@ public class DataEvolutionVectorScan implements VectorScan {
                             files,
                             scalarFilesByRange.getOrDefault(range, Collections.emptyList())));
         }
+        CoreOptions effectiveOptions = effectiveCoreOptions();
         GlobalIndexSearchMode vectorSearchMode = effectiveOptions.vectorIndexSearchMode();
         List<Range> rawRowRanges =
                 new DataEvolutionGlobalIndexCoverage(
@@ -249,37 +247,18 @@ public class DataEvolutionVectorScan implements VectorScan {
                                     : scoringIndexType));
         }
 
-        return new ScanPlan(splits, snapshot, rangeGroups);
-    }
+        @Nullable Snapshot planSnapshot = snapshot;
+        return new Plan() {
+            @Override
+            public List<VectorSearchSplit> splits() {
+                return splits;
+            }
 
-    static final class ScanPlan implements Plan {
-        private final List<VectorSearchSplit> splits;
-        @Nullable private final Snapshot snapshot;
-        private final Map<Pair<Range, String>, List<IndexFileMeta>> indexGroups;
-
-        private ScanPlan(
-                List<VectorSearchSplit> splits,
-                @Nullable Snapshot snapshot,
-                Map<Pair<Range, String>, List<IndexFileMeta>> indexGroups) {
-            this.splits = splits;
-            this.snapshot = snapshot;
-            this.indexGroups = indexGroups;
-        }
-
-        @Override
-        public List<VectorSearchSplit> splits() {
-            return splits;
-        }
-
-        @Override
-        @Nullable
-        public Snapshot snapshot() {
-            return snapshot;
-        }
-
-        Map<Pair<Range, String>, List<IndexFileMeta>> indexGroups() {
-            return indexGroups;
-        }
+            @Override
+            public Snapshot snapshot() {
+                return planSnapshot;
+            }
+        };
     }
 
     private List<Range> scalarUnindexedRanges(

@@ -1069,12 +1069,6 @@ public class NativeVectorGlobalIndexTest {
         List<GlobalIndexIOMeta> metas = toIOMetas(results);
 
         GlobalIndexFileReader fileReader = createFileReader();
-        NativeVectorGlobalIndexer changedMetric =
-                new NativeVectorGlobalIndexer(
-                        vectorType,
-                        Collections.singletonMap("metric", "cosine"),
-                        IVF_PQ_IDENTIFIER);
-        assertThat(changedMetric.forRead(fileReader, metas).metric()).isEqualTo("l2");
         try (NativeVectorGlobalIndexReader reader =
                 (NativeVectorGlobalIndexReader)
                         indexer.createReader(fileReader, metas, vectors.length, null, executor)) {

@@ -45,7 +45,6 @@ import org.apache.paimon.utils.InstantiationUtil;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -91,7 +90,7 @@ class LuminaVectorRangeReadTest {
         GlobalIndexMeta meta =
                 new GlobalIndexMeta(
                         0,
-                        0,
+                        1,
                         table.rowType().getField("vec").id(),
                         null,
                         new LuminaIndexMeta(metadata).serialize());
@@ -100,7 +99,7 @@ class LuminaVectorRangeReadTest {
                         LuminaVectorGlobalIndexerFactory.IDENTIFIER,
                         "lumina.index",
                         0,
-                        1,
+                        2,
                         meta,
                         null);
         try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
@@ -119,11 +118,7 @@ class LuminaVectorRangeReadTest {
                         .withVectorColumn("vec")
                         .newVectorRangeRead(atMost(0.25));
         List<VectorRangeRead.Task> tasks = read.plan();
-        assertThat(tasks).hasSize(2);
-        byte[] rawTask = InstantiationUtil.serializeObject(tasks.get(1));
-        assertThat(new String(rawTask, StandardCharsets.ISO_8859_1).contains(file.fileName()))
-                .as("raw task contains the index file descriptor")
-                .isFalse();
+        assertThat(tasks).hasSize(1);
         List<Long> hits = new ArrayList<>();
         for (VectorRangeRead.Task task : tasks) {
             VectorRangeRead worker = InstantiationUtil.clone(read);
@@ -132,7 +127,7 @@ class LuminaVectorRangeReadTest {
                     new float[][] {{1, 0}, {2, 0}},
                     (query, ids, scores) -> {
                         assertThat(query).isEqualTo(1);
-                        assertThat(scores).containsExactly(1.0F);
+                        assertThat(scores).containsExactly(1.0F, 1.0F);
                         for (long id : ids) {
                             hits.add(id);
                         }

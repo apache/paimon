@@ -29,13 +29,11 @@ import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for Lumina global indexer factory identifiers and the indexer metric. */
 public class LuminaVectorGlobalIndexerFactoryTest {
@@ -66,31 +64,6 @@ public class LuminaVectorGlobalIndexerFactoryTest {
         LuminaVectorGlobalIndexer indexer = newIndexer();
         readShard(indexer, metaBytes(LuminaVectorMetric.L2));
         assertThat(indexer.metric()).isEqualTo(LuminaVectorMetric.L2.getLuminaName());
-    }
-
-    @Test
-    public void testMetricBindingRejectsInvalidOrConflictingMetadata() throws Exception {
-        LuminaVectorGlobalIndexer indexer = newIndexer();
-        GlobalIndexFileReader fileReader =
-                meta -> {
-                    throw new AssertionError("Index file should not be opened");
-                };
-        GlobalIndexIOMeta l2 =
-                new GlobalIndexIOMeta(new Path("/l2.index"), 1L, metaBytes(LuminaVectorMetric.L2));
-        GlobalIndexIOMeta cosine =
-                new GlobalIndexIOMeta(
-                        new Path("/cosine.index"), 1L, metaBytes(LuminaVectorMetric.COSINE));
-        GlobalIndexIOMeta corrupt =
-                new GlobalIndexIOMeta(
-                        new Path("/corrupt.index"),
-                        1L,
-                        "not json".getBytes(StandardCharsets.UTF_8));
-        assertThatThrownBy(() -> indexer.forRead(fileReader, Arrays.asList(l2, cosine)))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("conflicting");
-        assertThatThrownBy(() -> indexer.forRead(fileReader, Collections.singletonList(corrupt)))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("corrupt.index");
     }
 
     @Test

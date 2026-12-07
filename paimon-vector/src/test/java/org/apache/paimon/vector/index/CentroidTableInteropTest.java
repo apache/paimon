@@ -226,7 +226,7 @@ class CentroidTableInteropTest {
                         .option(CoreOptions.BUCKET.key(), "-1")
                         .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
                         .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
-                        .option("ivf-flat.metric", "l2")
+                        .option("ivf-flat.metric", "cosine")
                         .build();
         FileStoreTable table =
                 FileStoreTableFactory.create(
@@ -265,20 +265,6 @@ class CentroidTableInteropTest {
                     });
         }
         assertThat(hits).containsExactlyInAnyOrder(0L, 1L);
-
-        commitNativeIndex(table, stored, 1, "l2");
-        List<VectorRangeRead.Task> mixed = read.plan();
-        assertThat(mixed).hasSize(2);
-        assertThatThrownBy(
-                        () ->
-                                read.searchBatch(
-                                        mixed.get(1),
-                                        new float[][] {{1, 0}},
-                                        (query, ids, scores) -> {
-                                            throw new AssertionError("Mixed metrics emitted hits.");
-                                        }))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("conflicting index metrics");
     }
 
     @Test
