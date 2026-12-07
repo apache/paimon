@@ -41,7 +41,7 @@ public interface SortedIndexTopoSink {
     void validateTable(FileStoreTable table);
 
     /** Returns the new index files as committables for the shared index committer. */
-    Optional<DataStream<Committable>> build(
+    Optional<DataStream<Committable>> sink(
             StreamExecutionEnvironment env,
             FileStoreTable table,
             Map<BinaryRow, Map<Range, List<Split>>> partitionRangeSplits,

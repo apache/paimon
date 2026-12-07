@@ -195,7 +195,7 @@ public class SortedIndexTopoBuilder {
             DataStream<Committable> commitMessages;
             if (topoSink != null) {
                 Optional<DataStream<Committable>> written =
-                        topoSink.build(
+                        topoSink.sink(
                                 env,
                                 table,
                                 partitionRangeSplits,

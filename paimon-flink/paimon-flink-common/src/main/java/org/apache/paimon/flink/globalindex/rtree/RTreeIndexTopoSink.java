@@ -58,7 +58,7 @@ public final class RTreeIndexTopoSink implements SortedIndexTopoSink {
     }
 
     @Override
-    public Optional<DataStream<Committable>> build(
+    public Optional<DataStream<Committable>> sink(
             StreamExecutionEnvironment env,
             FileStoreTable table,
             Map<BinaryRow, Map<Range, List<Split>>> partitionRangeSplits,
