@@ -21,6 +21,7 @@ package org.apache.paimon.flink.globalindex.rtree;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.disk.IOManager;
+import org.apache.paimon.flink.globalindex.SortedIndexTopoSink;
 import org.apache.paimon.flink.sink.Committable;
 import org.apache.paimon.flink.sink.CommittableTypeInfo;
 import org.apache.paimon.flink.utils.BoundedOneInputOperator;
@@ -48,16 +49,16 @@ import java.util.Optional;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Builds R-tree shards in Flink with local Hilbert sorting. */
-public final class RTreeIndexTopoBuilder {
+public final class RTreeIndexTopoSink implements SortedIndexTopoSink {
 
-    private RTreeIndexTopoBuilder() {}
-
-    public static void validateTable(FileStoreTable table) {
+    @Override
+    public void validateTable(FileStoreTable table) {
         checkArgument(
                 table.coreOptions().dataEvolutionEnabled(), "R-tree requires Data Evolution.");
     }
 
-    public static Optional<DataStream<Committable>> buildShards(
+    @Override
+    public Optional<DataStream<Committable>> build(
             StreamExecutionEnvironment env,
             FileStoreTable table,
             Map<BinaryRow, Map<Range, List<Split>>> partitionRangeSplits,

@@ -27,7 +27,7 @@ import org.apache.paimon.data.serializer.BinaryRowSerializer;
 import org.apache.paimon.flink.FlinkRowData;
 import org.apache.paimon.flink.FlinkRowWrapper;
 import org.apache.paimon.flink.LogicalTypeConversion;
-import org.apache.paimon.flink.globalindex.rtree.RTreeIndexTopoBuilder;
+import org.apache.paimon.flink.globalindex.rtree.RTreeIndexTopoSink;
 import org.apache.paimon.flink.sink.Committable;
 import org.apache.paimon.flink.sink.CommittableTypeInfo;
 import org.apache.paimon.flink.sink.CommitterOperatorFactory;
@@ -105,13 +105,14 @@ public class SortedIndexTopoBuilder {
     private static final int BUILD_TASK_ID_FIELD_ID = -1;
     static final Partitioner<Integer> BUILD_TASK_PARTITIONER =
             (taskId, numPartitions) -> Math.floorMod(taskId, numPartitions);
-    private static final HashSet<String> SUPPORTED_INDEX_TYPES =
-            new HashSet<>(
-                    Arrays.asList(
-                            "btree", "bitmap", "multivalue", RTreeGlobalIndexerFactory.IDENTIFIER));
+    private static final HashSet<String> DEFAULT_INDEX_TYPES =
+            new HashSet<>(Arrays.asList("btree", "bitmap", "multivalue"));
+    private static final Map<String, SortedIndexTopoSink> TOPO_SINKS =
+            Collections.singletonMap(
+                    RTreeGlobalIndexerFactory.IDENTIFIER, new RTreeIndexTopoSink());
 
     public static boolean supports(String indexType) {
-        return SUPPORTED_INDEX_TYPES.contains(indexType);
+        return DEFAULT_INDEX_TYPES.contains(indexType) || TOPO_SINKS.containsKey(indexType);
     }
 
     /** Builds independent indexes, each defined by its ordered columns. */
@@ -156,6 +157,7 @@ public class SortedIndexTopoBuilder {
             PartitionPredicate partitionPredicate,
             Options userOptions)
             throws Exception {
+        SortedIndexTopoSink topoSink = TOPO_SINKS.get(indexType);
         List<DataStream<Committable>> allStreams = new ArrayList<>();
         for (List<String> indexColumns : definitions) {
             if (indexColumns.isEmpty()) {
@@ -191,9 +193,9 @@ public class SortedIndexTopoBuilder {
                             .withIndexFields(indexColumns);
             ReadBuilder readBuilder = table.newReadBuilder().withReadType(dataReadType);
             DataStream<Committable> commitMessages;
-            if (RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType)) {
+            if (topoSink != null) {
                 Optional<DataStream<Committable>> written =
-                        RTreeIndexTopoBuilder.buildShards(
+                        topoSink.build(
                                 env,
                                 table,
                                 partitionRangeSplits,
@@ -329,6 +331,10 @@ public class SortedIndexTopoBuilder {
             PartitionPredicate partitionPredicate,
             Options userOptions)
             throws Exception {
+        SortedIndexTopoSink topoSink = TOPO_SINKS.get(indexType);
+        if (topoSink != null) {
+            topoSink.validateTable(table);
+        }
         Snapshot buildSnapshot = table.snapshotManager().latestSnapshot();
         if (buildSnapshot == null
                 || buildSnapshot.nextRowId() == null

@@ -20,9 +20,7 @@ package org.apache.paimon.flink.procedure;
 
 import org.apache.paimon.flink.globalindex.GenericIndexTopoBuilder;
 import org.apache.paimon.flink.globalindex.SortedIndexTopoBuilder;
-import org.apache.paimon.flink.globalindex.rtree.RTreeIndexTopoBuilder;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
-import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
@@ -123,9 +121,6 @@ public class CreateGlobalIndexProcedure extends ProcedureBase {
                 indexColumns.stream().map(rowType::getField).collect(Collectors.toList());
         GlobalIndexBuilderUtils.validateIndexFields(indexType, indexFields, userOptions);
         try {
-            if (RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType)) {
-                RTreeIndexTopoBuilder.validateTable(table);
-            }
             if (SortedIndexTopoBuilder.supports(indexType)) {
                 SortedIndexTopoBuilder.buildIndexAndExecute(
                         procedureContext.getExecutionEnvironment(),
