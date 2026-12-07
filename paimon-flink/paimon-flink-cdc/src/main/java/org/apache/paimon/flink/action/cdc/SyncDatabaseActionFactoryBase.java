@@ -92,11 +92,15 @@ public abstract class SyncDatabaseActionFactoryBase<T extends SyncDatabaseAction
                     new ArrayList<>(params.getMultiParameter(COMPUTED_COLUMN)));
         }
 
+        // Parse metadata columns for every *_sync_database action. Previously only the MySQL
+        // factory handled these options, so computed columns in other database actions could not
+        // reference metadata columns.
         if (params.has(METADATA_COLUMN)) {
             if (params.has(METADATA_COLUMN_PREFIX)) {
                 action.withMetadataColumnPrefix(params.get(METADATA_COLUMN_PREFIX));
             }
 
+            // Accept both repeated options and a single comma-separated value.
             List<String> metadataColumns =
                     new ArrayList<>(params.getMultiParameter(METADATA_COLUMN));
             if (metadataColumns.size() == 1) {

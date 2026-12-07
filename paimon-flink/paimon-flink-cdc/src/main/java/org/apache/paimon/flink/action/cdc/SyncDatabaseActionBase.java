@@ -181,6 +181,9 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
     }
 
     public SyncDatabaseActionBase withComputedColumnArgs(List<String> computedColumnArgs) {
+        // Defer building the computed columns: when synchronizing a whole database the physical
+        // fields are unknown at configuration time. They are built in recordParse(), where the
+        // metadata converters are available, so expressions can reference metadata columns.
         this.computedColumnArgs = new ArrayList<>(computedColumnArgs);
         return this;
     }
@@ -188,7 +191,9 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
     @Override
     protected FlatMapFunction<CdcSourceRecord, RichCdcMultiplexRecord> recordParse() {
         // Physical fields are unknown when synchronizing a whole database, but metadata columns
-        // are available here, so computed columns referencing them can be resolved.
+        // are available here, so computed columns referencing them can be resolved. The empty
+        // physical field list is intentional: referenced fields are validated against metadata
+        // columns and previously defined computed columns only.
         this.computedColumns =
                 buildComputedColumns(
                         computedColumnArgs,

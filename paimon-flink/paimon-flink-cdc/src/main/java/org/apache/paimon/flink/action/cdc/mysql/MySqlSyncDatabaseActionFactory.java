@@ -51,6 +51,7 @@ public class MySqlSyncDatabaseActionFactory
 
     @Override
     protected void withParams(MultipleParameterToolAdapter params, MySqlSyncDatabaseAction action) {
+        // --metadata_column and --metadata_column_prefix are handled by the base class.
         super.withParams(params, action);
         action.ignoreIncompatible(Boolean.parseBoolean(params.get(IGNORE_INCOMPATIBLE)))
                 .mergeShards(
