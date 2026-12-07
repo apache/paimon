@@ -1349,6 +1349,7 @@ class SchemaManager:
         if sequence_field in new_options:
             sequence_fields = new_options[sequence_field].split(",")
             parsed_names = CoreOptions.from_dict(new_options).sequence_field()
+            original_names = {field.name for field in sequence_option_fields}
             final_names = {field.id: field.name for field in new_fields}
             sequence_names = {
                 field.name: final_names[field.id] for field in sequence_option_fields
@@ -1372,6 +1373,13 @@ class SchemaManager:
                         raise ValueError(
                             f"Cannot preserve Java sequence.field binding for {java_name!r} "
                             f"after rename to {java_final_name!r}"
+                        )
+                    # The final name of the original Python field follows its ID.
+                    if (old_name in original_names
+                            and java_final_name.strip() != sequence_names.get(old_name)):
+                        raise ValueError(
+                            f"Ambiguous sequence.field rename from {java_name!r} to {java_final_name!r} "
+                            f"would change the existing Python binding for {old_name!r}"
                         )
                     sequence_fields[i] = java_final_name
                     continue

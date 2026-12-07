@@ -359,6 +359,38 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
         self.assertEqual(table.table_schema.options['sequence.field'], 'stamp,')
         self.assertEqual(table.options.sequence_field(), ['stamp'])
 
+    def test_pk_rename_rejects_conflicting_sequence_field_bindings(self):
+        nbsp_ts = '\u00a0ts'
+        schema = pa.schema([self._pk('id', pa.int64(), nullable=False),
+                            ('t0', pa.int64()), (nbsp_ts, pa.int64()),
+                            ('ts', pa.int64()), ('amount', pa.int64())])
+        sequence_field = 't0, ' + nbsp_ts
+        for case, new_name in [('plain', 'stamp'), ('nbsp', '\u00a0stamp')]:
+            with self.subTest(new_name=new_name):
+                name = 'pk_rename_conflicting_sequence_' + case
+                table = self._create(name, schema, 'partial-update', extra={
+                    'sequence.field': sequence_field,
+                    'scan.native-plan.enabled': 'false',
+                    'read.native.enabled': 'false',
+                    'write.native.enabled': 'false',
+                    'commit.native.enabled': 'false',
+                })
+                for java_ts, python_ts, amount in [(10, 1, 100), (9, 99, 900)]:
+                    self._write(table, pa.Table.from_pydict({
+                        'id': [1], 't0': [5], nbsp_ts: [java_ts], 'ts': [python_ts], 'amount': [amount],
+                    }, schema=schema))
+
+                expected = [{'id': 1, 't0': 5, nbsp_ts: 9, 'ts': 99, 'amount': 900}]
+                self.assertEqual(self._read_sorted(table), expected)
+                schema_id = table.table_schema.id
+                with self.assertRaisesRegex(RuntimeError, 'Ambiguous sequence.field rename'):
+                    self.catalog.alter_table('default.' + name, [SchemaChange.rename_column(nbsp_ts, new_name)])
+
+                table = self.catalog.get_table('default.' + name)
+                self.assertEqual(table.table_schema.id, schema_id)
+                self.assertEqual(table.table_schema.options['sequence.field'], sequence_field)
+                self.assertEqual(self._read_sorted(table), expected)
+
     def test_pk_rename_to_empty_sequence_field_name(self):
         schema = pa.schema([self._pk('id', pa.int64(), nullable=False), ('t0', pa.int64()),
                             ('ts', pa.int64()), ('v', pa.string())])

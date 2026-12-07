@@ -214,7 +214,12 @@ class JavaPyReadWriteTest(unittest.TestCase):
             pa.field('id', pa.int32(), nullable=False),
             ('t0', pa.int32()), (nbsp_ts, pa.int32()), ('ts', pa.int32()), ('amount', pa.int32()),
         ])
-        for case, column in [('bound', nbsp_ts), ('other', 'ts')]:
+        for case, changes in [
+            # Rename both fields so Python still resolves the stripped name to its original field.
+            ('bound', [SchemaChange.rename_column(nbsp_ts, '\u00a0stamp'),
+                       SchemaChange.rename_column('ts', 'stamp')]),
+            ('other', [SchemaChange.rename_column('ts', 'stamp')]),
+        ]:
             table_name = 'default.renamed_sequence_field_' + case
             self.catalog.drop_table(table_name, True)
             self.catalog.create_table(table_name, Schema.from_pyarrow_schema(
@@ -236,7 +241,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
                 finally:
                     writer.close()
                     commit.close()
-            self.catalog.alter_table(table_name, [SchemaChange.rename_column(column, 'stamp')])
+            self.catalog.alter_table(table_name, changes)
 
     def test_py_write_column_default_values(self):
         # Java testReadPythonColumnDefaultValues opens a writer on this schema,
