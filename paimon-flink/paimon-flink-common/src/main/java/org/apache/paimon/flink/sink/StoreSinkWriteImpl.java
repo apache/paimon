@@ -63,6 +63,7 @@ public class StoreSinkWriteImpl implements StoreSinkWrite {
 
     @Nullable private UriReaderFactory blobDescriptorReaderFactory;
     @Nullable private ProjectedRow sparseUpdateProjection;
+    @Nullable private RowType sparseUpdateWriteType;
 
     protected TableWriteImpl<?> write;
 
@@ -123,6 +124,9 @@ public class StoreSinkWriteImpl implements StoreSinkWrite {
         if (metricGroup != null) {
             tableWrite.withMetricRegistry(new FlinkMetricRegistry(metricGroup));
         }
+        if (sparseUpdateWriteType != null) {
+            tableWrite.withWriteType(sparseUpdateWriteType);
+        }
         return tableWrite;
     }
 
@@ -141,7 +145,9 @@ public class StoreSinkWriteImpl implements StoreSinkWrite {
     }
 
     void setSparseUpdateColumns(RowType inputType, int[] columns) {
-        write.withWriteType(inputType.project(columns));
+        RowType writeType = inputType.project(columns);
+        write.withWriteType(writeType);
+        sparseUpdateWriteType = writeType;
         sparseUpdateProjection = ProjectedRow.from(columns);
     }
 

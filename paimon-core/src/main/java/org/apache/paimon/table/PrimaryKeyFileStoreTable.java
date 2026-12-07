@@ -109,7 +109,9 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
 
         MergeFunctionFactory<KeyValue> mfFactory =
                 PrimaryKeyTableUtils.createMergeFunctionFactory(runtimeSchema);
-        if (options.needLookup()) {
+        if (sparseUpdate
+                ? SparseUpdateMergeFunction.usesLookupCompaction(options)
+                : options.needLookup()) {
             mfFactory = LookupMergeFunction.wrap(mfFactory, options, keyType, valueType);
         }
 
@@ -126,6 +128,16 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
                 mfFactory,
                 identifier(),
                 catalogEnvironment);
+    }
+
+    @Override
+    public FileStoreTable copy(TableSchema newTableSchema) {
+        CoreOptions options = coreOptions();
+        if (options.mergeEngine() == CoreOptions.MergeEngine.SPARSE_UPDATE) {
+            SparseUpdateMergeFunction.validateLookupTransition(
+                    options, CoreOptions.fromMap(newTableSchema.options()), () -> true);
+        }
+        return super.copy(newTableSchema);
     }
 
     @Override

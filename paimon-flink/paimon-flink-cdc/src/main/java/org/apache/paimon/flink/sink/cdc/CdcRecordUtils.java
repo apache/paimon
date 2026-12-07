@@ -19,7 +19,10 @@
 package org.apache.paimon.flink.sink.cdc;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.CatalogUtils;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
@@ -46,11 +49,17 @@ public class CdcRecordUtils {
 
     private static final Logger LOG = LoggerFactory.getLogger(CdcRecordUtils.class);
 
-    static void validateMergeEngine(CoreOptions options) {
+    public static void validateMergeEngine(CoreOptions options) {
         if (options.mergeEngine() == SPARSE_UPDATE) {
             throw new UnsupportedOperationException(
                     "Flink CDC does not support 'merge-engine' = 'sparse-update'.");
         }
+    }
+
+    public static CoreOptions targetOptions(Catalog catalog, Schema schema) {
+        Map<String, String> options = CatalogUtils.tableDefaultOptions(catalog.options());
+        options.putAll(schema.options());
+        return CoreOptions.fromMap(options);
     }
 
     static Optional<GenericRow> toGenericRow(

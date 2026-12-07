@@ -22,11 +22,13 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.KeyValue;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
-import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.schema.KeyValueFieldsExtractor;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.PrimaryKeyTableUtils.PrimaryKeyFieldsExtractor;
+import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.IncrementalSplit;
+import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
@@ -41,6 +43,7 @@ import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 
 import static org.apache.paimon.CoreOptions.ChangelogProducer.FULL_COMPACTION;
 import static org.apache.paimon.CoreOptions.ChangelogProducer.LOOKUP;
@@ -239,13 +242,50 @@ public class SparseUpdateMergeFunction implements MergeFunction<KeyValue> {
                 UPDATE_COLUMNS.name());
     }
 
-    public static void validateIncrementalRead(CoreOptions options, List<DataFileMeta> files) {
+    public static void validateIncrementalRead(CoreOptions options, Split split) {
+        if (split instanceof IncrementalSplit) {
+            if (!((IncrementalSplit) split).isStreaming()) {
+                // A snapshot diff drops shared files that can contain omitted values.
+                throw new UnsupportedOperationException(
+                        "Sparse update does not support snapshot diff reads.");
+            }
+            if (options.toConfiguration().get(CoreOptions.STREAM_SCAN_MODE)
+                    == CoreOptions.StreamScanMode.FILE_MONITOR) {
+                throw new UnsupportedOperationException(
+                        "Sparse update does not support reading file changes as rows.");
+            }
+        }
+        if (!(split instanceof DataSplit) || !((DataSplit) split).isStreaming()) {
+            return;
+        }
         CoreOptions.ChangelogProducer producer = options.changelogProducer();
         // L0 append and input changelog files can contain raw patches from earlier commits.
         if ((producer != LOOKUP && producer != FULL_COMPACTION)
-                || files.stream().anyMatch(file -> file.level() == 0)) {
+                || ((DataSplit) split).dataFiles().stream().anyMatch(file -> file.level() == 0)) {
             throw new UnsupportedOperationException(
                     "Sparse update incremental reads require changelog files produced by 'lookup' or 'full-compaction'.");
+        }
+    }
+
+    public static void validatePointQuery(CoreOptions options) {
+        if (options.mergeEngine() == CoreOptions.MergeEngine.SPARSE_UPDATE) {
+            throw new UnsupportedOperationException(
+                    "Point queries do not support 'merge-engine' = 'sparse-update'.");
+        }
+    }
+
+    public static boolean usesLookupCompaction(CoreOptions options) {
+        return options.needLookup() && options.changelogProducer() != FULL_COMPACTION;
+    }
+
+    public static void validateLookupTransition(
+            CoreOptions previous, CoreOptions next, BooleanSupplier hasData) {
+        if (previous.mergeEngine() == CoreOptions.MergeEngine.SPARSE_UPDATE
+                && usesLookupCompaction(previous) != usesLookupCompaction(next)
+                && hasData.getAsBoolean()) {
+            // Lookup compaction assumes the nearest compacted row contains all earlier values.
+            throw new UnsupportedOperationException(
+                    "Cannot change the lookup compaction mode of an existing sparse-update table.");
         }
     }
 

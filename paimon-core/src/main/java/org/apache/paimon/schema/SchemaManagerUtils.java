@@ -24,6 +24,7 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.mergetree.compact.SparseUpdateMergeFunction;
 import org.apache.paimon.options.VectorIndexOptions;
 import org.apache.paimon.schema.ColumnDirectiveUtils.ConvertedColumn;
 import org.apache.paimon.schema.SchemaChange.AddColumn;
@@ -476,6 +477,10 @@ final class SchemaManagerUtils {
         String strategy = DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();
         SchemaValidation.validateExternalPathStrategyChange(
                 oldOptions.get(strategy), newTableSchema.options().get(strategy));
+        SparseUpdateMergeFunction.validateLookupTransition(
+                CoreOptions.fromMap(oldOptions),
+                CoreOptions.fromMap(newTableSchema.options()),
+                hasSnapshots::get);
         SchemaValidation.validateGeneratedColumnEvolution(oldTableSchema, newTableSchema);
         SchemaValidation.validateTableSchema(newTableSchema);
         return newTableSchema;

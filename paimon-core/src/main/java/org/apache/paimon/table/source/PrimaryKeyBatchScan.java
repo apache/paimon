@@ -27,6 +27,7 @@ import org.apache.paimon.index.pk.PrimaryKeyIndexDefinition;
 import org.apache.paimon.index.pk.PrimaryKeyIndexDefinitions;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.mergetree.compact.SparseUpdateMergeFunction;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateProjectionConverter;
 import org.apache.paimon.table.FileStoreTable;
@@ -42,6 +43,8 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+
+import static org.apache.paimon.CoreOptions.MergeEngine.SPARSE_UPDATE;
 
 /** Batch scan for primary-key tables and indexes. */
 public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
@@ -131,6 +134,12 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
 
     @Override
     protected Plan postProcessPlan(Plan dataPlan) {
+        if (options().mergeEngine() == SPARSE_UPDATE) {
+            // Engines can consume raw files from the plan without constructing a Paimon reader.
+            for (Split split : dataPlan.splits()) {
+                SparseUpdateMergeFunction.validateIncrementalRead(options(), split);
+            }
+        }
         if (globalIndexSplitResult != null || !(dataPlan instanceof SnapshotReader.Plan)) {
             return dataPlan;
         }

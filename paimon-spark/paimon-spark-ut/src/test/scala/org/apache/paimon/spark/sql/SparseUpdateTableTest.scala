@@ -85,6 +85,32 @@ class SparseUpdateTableTest extends PaimonSparkTestBase {
     }
   }
 
+  test("sparse path appends resolve column names and nested fields by name") {
+    withSparkSQLConf("spark.sql.caseSensitive" -> "false") {
+      withTable("t") {
+        sql("""
+              |CREATE TABLE t (`key.id` INT, amount INT, payload STRUCT<x: INT, y: INT>)
+              |TBLPROPERTIES ('primary-key' = 'key.id', 'merge-engine' = 'sparse-update',
+              |               'bucket' = '2')
+              |""".stripMargin)
+        sql("INSERT INTO t VALUES (1, 41, named_struct('x', 1, 'y', 2))")
+        val path = loadTable("t").location().toString
+        sql("SELECT named_struct('y', 20, 'x', 10) AS PAYLOAD, 1 AS `KEY.ID`").write
+          .format("paimon")
+          .mode("append")
+          .save(path)
+        checkAnswer(sql("SELECT * FROM t"), Row(1, 41, Row(10, 20)))
+
+        sql(
+          "SELECT 1 AS `key.id`, 99 AS _bucket_, 50 AS amount, named_struct('x', 3, 'y', 4) AS payload").write
+          .format("paimon")
+          .mode("append")
+          .save(path)
+        checkAnswer(sql("SELECT * FROM t"), Row(1, 50, Row(3, 4)))
+      }
+    }
+  }
+
   test("sparse V1 writes reject collisions with internal column names") {
     withSparkSQLConf(
       "spark.paimon.write.use-v2-write" -> "false",

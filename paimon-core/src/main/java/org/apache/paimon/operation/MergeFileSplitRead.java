@@ -261,8 +261,8 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
     }
 
     public RecordReader<KeyValue> createReader(DataSplit split) throws IOException {
-        if (split.isStreaming() && options.mergeEngine() == SPARSE_UPDATE) {
-            SparseUpdateMergeFunction.validateIncrementalRead(options, split.dataFiles());
+        if (options.mergeEngine() == SPARSE_UPDATE) {
+            SparseUpdateMergeFunction.validateIncrementalRead(options, split);
         }
         if (split.isStreaming() || split.bucket() == BucketMode.POSTPONE_BUCKET) {
             return createNoMergeReader(

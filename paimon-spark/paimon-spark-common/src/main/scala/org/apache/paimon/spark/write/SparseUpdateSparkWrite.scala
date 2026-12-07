@@ -19,12 +19,13 @@
 package org.apache.paimon.spark.write
 
 import org.apache.paimon.CoreOptions.MergeEngine.SPARSE_UPDATE
-import org.apache.paimon.spark.SparkTable
+import org.apache.paimon.spark.{SparkTable, SparkTypeUtils}
+import org.apache.paimon.spark.catalyst.analysis.PaimonOutputResolver
 import org.apache.paimon.spark.schema.SparkSystemColumns.SPARK_SYSTEM_COLUMNS_NAME
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.types.RowType
 
-import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.{DataFrame, PaimonUtils}
 import org.apache.spark.sql.catalyst.analysis.Resolver
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.types.StructType
@@ -61,17 +62,34 @@ private[spark] object SparseUpdateSparkWrite {
     }
   }
 
-  def v1InputType(table: FileStoreTable, data: DataFrame): Option[RowType] = {
-    inputType(table, data.schema).map {
-      writeType =>
-        val resolver = data.sparkSession.sessionState.conf.resolver
-        val conflicts = table.rowType().getFieldNames.asScala.filter {
-          name => SPARK_SYSTEM_COLUMNS_NAME.exists(resolver(name, _))
-        }
-        require(
-          conflicts.isEmpty,
-          s"Spark V1 sparse updates reserve internal column names: ${conflicts.mkString(", ")}")
-        writeType
+  def prepareV1Input(table: FileStoreTable, data: DataFrame): (DataFrame, Option[RowType]) = {
+    if (table.coreOptions().mergeEngine() != SPARSE_UPDATE) {
+      return (data, None)
     }
+
+    val tableType = table.rowType()
+    val resolver = data.sparkSession.sessionState.conf.resolver
+    val conflicts = tableType.getFieldNames.asScala.filter {
+      name => SPARK_SYSTEM_COLUMNS_NAME.exists(resolver(name, _))
+    }
+    require(
+      conflicts.isEmpty,
+      s"Spark V1 sparse updates reserve internal column names: ${conflicts.mkString(", ")}")
+
+    val input = data.queryExecution.analyzed
+    val tableColumns = PaimonUtils.toAttributes(SparkTypeUtils.fromPaimonRowType(tableType))
+    val systemColumns = input.output.filter(attr => SPARK_SYSTEM_COLUMNS_NAME.contains(attr.name))
+    val supplied =
+      tableColumns.filter(target => input.output.exists(a => resolver(a.name, target.name)))
+    val sparseWriteType = Some(tableType.project(supplied.map(_.name): _*)).filter(_ != tableType)
+
+    // Route by the full table schema, while passing only supplied fields to the sparse writer.
+    val aligned = PaimonOutputResolver.resolveOutputColumns(
+      table.name(),
+      tableColumns ++ systemColumns,
+      input,
+      byName = true,
+      mergeSchemaEnabled = false)
+    (PaimonUtils.createDataset(data.sparkSession, aligned), sparseWriteType)
   }
 }

@@ -164,7 +164,7 @@ public abstract class SyncTableActionBase extends SynchronizationActionBase {
                             caseSensitive);
             Schema paimonSchema = buildPaimonSchema(retrievedSchema);
             validateMetadataComputedColumns(paimonSchema.primaryKeys(), retrievedSchema.fields());
-            catalog.createTable(identifier, paimonSchema, false);
+            createTargetTable(identifier, paimonSchema);
             fileStoreTable = (FileStoreTable) catalog.getTable(identifier);
         }
     }

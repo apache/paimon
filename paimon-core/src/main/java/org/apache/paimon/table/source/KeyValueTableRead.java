@@ -24,6 +24,7 @@ import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
+import org.apache.paimon.mergetree.compact.SparseUpdateMergeFunction;
 import org.apache.paimon.operation.MergeFileSplitRead;
 import org.apache.paimon.operation.RawFileSplitRead;
 import org.apache.paimon.operation.SplitRead;
@@ -243,6 +244,10 @@ public final class KeyValueTableRead extends AbstractDataTableRead {
 
     @Override
     public RecordReader<InternalRow> reader(Split split) throws IOException {
+        if (options.mergeEngine() == CoreOptions.MergeEngine.SPARSE_UPDATE
+                && split instanceof IncrementalSplit) {
+            SparseUpdateMergeFunction.validateIncrementalRead(options, split);
+        }
         return readProvider(split).get().get().createReader(split);
     }
 

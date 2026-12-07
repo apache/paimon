@@ -26,9 +26,11 @@ import org.apache.paimon.flink.action.Action;
 import org.apache.paimon.flink.action.ActionBase;
 import org.apache.paimon.flink.action.cdc.watermark.CdcTimestampExtractor;
 import org.apache.paimon.flink.action.cdc.watermark.CdcWatermarkStrategy;
+import org.apache.paimon.flink.sink.cdc.CdcRecordUtils;
 import org.apache.paimon.flink.sink.cdc.EventParser;
 import org.apache.paimon.flink.sink.cdc.RichCdcMultiplexRecord;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
 
@@ -213,12 +215,18 @@ public abstract class SynchronizationActionBase extends ActionBase {
             DataStream<RichCdcMultiplexRecord> input,
             EventParser.Factory<RichCdcMultiplexRecord> parserFactory);
 
+    protected void createTargetTable(Identifier identifier, Schema schema) throws Exception {
+        CdcRecordUtils.validateMergeEngine(CdcRecordUtils.targetOptions(catalog, schema));
+        catalog.createTable(identifier, schema, false);
+    }
+
     protected FileStoreTable alterTableOptions(Identifier identifier, FileStoreTable table) {
         return alterTableOptions(identifier, table, tableConfig);
     }
 
     protected FileStoreTable alterTableOptions(
             Identifier identifier, FileStoreTable table, Map<String, String> options) {
+        CdcRecordUtils.validateMergeEngine(table.coreOptions());
         // doesn't support altering bucket here
         Map<String, String> dynamicOptions = new HashMap<>(options);
         dynamicOptions.remove(CoreOptions.BUCKET.key());

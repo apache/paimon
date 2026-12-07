@@ -30,10 +30,10 @@ import org.apache.paimon.fs.Path
 import org.apache.paimon.index.{BucketAssigner, SimpleHashBucketAssigner}
 import org.apache.paimon.io.{CompactIncrement, DataIncrement}
 import org.apache.paimon.manifest.FileKind
-import org.apache.paimon.spark.{SparkPostponeStagedCommitter, SparkRow, SparkTypeUtils}
+import org.apache.paimon.spark.{SparkPostponeStagedCommitter, SparkRow}
 import org.apache.paimon.spark.catalog.functions.BucketFunction
 import org.apache.paimon.spark.metric.SparkMetricRegistry
-import org.apache.paimon.spark.schema.SparkSystemColumns.{BUCKET_COL, ROW_KIND_COL, SPARK_SYSTEM_COLUMNS_NAME}
+import org.apache.paimon.spark.schema.SparkSystemColumns.{BUCKET_COL, ROW_KIND_COL}
 import org.apache.paimon.spark.sort.TableSorter
 import org.apache.paimon.spark.util.OptionUtils.paimonExtensionEnabled
 import org.apache.paimon.spark.util.SparkRowUtils
@@ -131,22 +131,7 @@ case class PaimonSparkWriter(
     val uriReaderFactory = uriReaderFactoryForBlobDescriptor
     import sparkSession.implicits._
 
-    val sparseWriteType =
-      SparseUpdateSparkWrite.v1InputType(table, inputData).filter(_ != writeType)
-    val data = if (sparseWriteType.isDefined) {
-      // The V1 bucket assigners use table ordinals. Restore the table shape for routing and
-      // project back to the supplied columns before handing the row to the table writer.
-      val inputNames = inputData.schema.fieldNames.toSet
-      val tableColumns = SparkTypeUtils.fromPaimonRowType(writeType).fields.map {
-        field =>
-          if (inputNames.contains(field.name)) col(BucketExpression.quote(field.name))
-          else lit(null).cast(field.dataType).as(field.name)
-      }
-      val systemColumns = SPARK_SYSTEM_COLUMNS_NAME.filter(inputNames.contains).map(col)
-      inputData.select((tableColumns.toSeq ++ systemColumns): _*)
-    } else {
-      inputData
-    }
+    val (data, sparseWriteType) = SparseUpdateSparkWrite.prepareV1Input(table, inputData)
 
     val directPostponeBucketNum =
       if (
@@ -384,7 +369,7 @@ case class PaimonSparkWriter(
             .bucketKeys()
             .asScala
             .map(tableSchema.fieldNames().indexOf(_))
-            .map(x => col(data.schema.fieldNames(x)))
+            .map(x => col(BucketExpression.quote(data.schema.fieldNames(x))))
             .toSeq
           val args = Seq(
             lit(new CoreOptions(tableSchema.options()).bucketFunctionType().toString),
@@ -606,7 +591,7 @@ case class PaimonSparkWriter(
       .partitionKeys()
       .asScala
       .map(tableSchema.fieldNames().indexOf(_))
-      .map(x => col(inputSchema.fieldNames(x)))
+      .map(x => col(BucketExpression.quote(inputSchema.fieldNames(x))))
       .toSeq
   }
 
