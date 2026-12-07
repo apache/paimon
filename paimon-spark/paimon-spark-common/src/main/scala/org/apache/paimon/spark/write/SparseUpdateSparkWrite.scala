@@ -19,13 +19,30 @@
 package org.apache.paimon.spark.write
 
 import org.apache.paimon.CoreOptions.MergeEngine.SPARSE_UPDATE
+import org.apache.paimon.spark.SparkTable
 import org.apache.paimon.spark.schema.SparkSystemColumns
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.types.RowType
 
+import org.apache.spark.sql.catalyst.analysis.Resolver
+import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.types.StructType
 
 private[spark] object SparseUpdateSparkWrite {
+
+  def expectedOutput(
+      table: SparkTable,
+      dataSchema: StructType,
+      expected: Seq[Attribute],
+      resolver: Resolver): Seq[Attribute] = {
+    if (table.coreOptions.mergeEngine() == SPARSE_UPDATE) {
+      // Align the supplied columns without turning omitted columns into explicit NULLs.
+      val inputColumns = dataSchema.fieldNames
+      expected.filter(target => inputColumns.exists(input => resolver(input, target.name)))
+    } else {
+      expected
+    }
+  }
 
   def inputType(table: FileStoreTable, dataSchema: StructType): Option[RowType] = {
     if (table.coreOptions().mergeEngine() != SPARSE_UPDATE) {
