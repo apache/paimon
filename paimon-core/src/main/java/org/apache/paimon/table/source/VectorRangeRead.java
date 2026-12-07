@@ -22,16 +22,24 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.globalindex.CentroidIndexFile;
+import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.globalindex.DataEvolutionBatchScan;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
+import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReadThreadPool;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
+import org.apache.paimon.globalindex.VectorGlobalIndexer;
 import org.apache.paimon.globalindex.VectorSearchMetric;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
+import org.apache.paimon.index.IndexFileMetaSerializer;
+import org.apache.paimon.index.IndexPathFactory;
+import org.apache.paimon.io.DataInputViewStreamWrapper;
+import org.apache.paimon.io.DataOutputViewStreamWrapper;
 import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.options.ConfigOption;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.BatchVectorRangeSearch;
@@ -40,6 +48,7 @@ import org.apache.paimon.predicate.VectorDistanceRange;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.reader.ScoreRecordIterator;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.tag.BatchReadTagCreator;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
@@ -53,6 +62,8 @@ import org.apache.paimon.utils.RowRangeIndex;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.io.Serializable;
 import java.io.UncheckedIOException;
 import java.time.Duration;
@@ -61,8 +72,10 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -73,6 +86,10 @@ import static org.apache.paimon.utils.Preconditions.checkNotNull;
 /**
  * Plans snapshot-scoped range searches and opens one search and row reader per task. Engines can
  * distribute the tasks before any index results have been produced.
+ *
+ * <p>When {@link CoreOptions#SCAN_PLAN_AUTO_TAG_FOR_READ_TIME_RETAINED} is configured, {@link
+ * #plan()} automatically creates a temporary tag protecting the planned snapshot before returning
+ * tasks; {@link #readProtectionTagName()} returns the created tag name if any.
  *
  * <p>Scalar predicates use a compatible centroid bitmap when available. Other predicates are
  * evaluated from table data at the task's snapshot.
@@ -92,8 +109,7 @@ public final class VectorRangeRead implements Serializable {
     @Nullable private final PartitionPredicate partitionFilter;
     @Nullable private final Predicate filter;
     @Nullable private final Snapshot snapshot;
-    @Nullable private transient String cachedMetric;
-    @Nullable private transient Snapshot cachedMetricSnapshot;
+    @Nullable private String readProtectionTagName;
 
     VectorRangeRead(
             FileStoreTable table,
@@ -104,6 +120,7 @@ public final class VectorRangeRead implements Serializable {
             @Nullable PartitionPredicate partitionFilter,
             @Nullable Predicate filter,
             @Nullable Snapshot snapshot) {
+        validateScanOptions(table, options, snapshot);
         this.table = table;
         this.vectorColumn = vectorColumn;
         this.vector = vector == null ? null : vector.clone();
@@ -123,8 +140,81 @@ public final class VectorRangeRead implements Serializable {
         this.snapshot = snapshot;
     }
 
+    static void validateScanOptions(
+            FileStoreTable table,
+            @Nullable Map<String, String> queryOptions,
+            @Nullable Snapshot pinnedSnapshot) {
+        if (pinnedSnapshot != null) {
+            return;
+        }
+        Map<String, String> merged = new HashMap<>(table.options());
+        if (queryOptions != null) {
+            merged.putAll(queryOptions);
+        }
+        Options effective = Options.fromMap(merged);
+        for (ConfigOption<?> unsupported :
+                Arrays.<ConfigOption<?>>asList(
+                        CoreOptions.INCREMENTAL_BETWEEN,
+                        CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP,
+                        CoreOptions.INCREMENTAL_TO_AUTO_TAG,
+                        CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS,
+                        CoreOptions.SCAN_CREATION_TIME_MILLIS,
+                        CoreOptions.SCAN_BOUNDED_WATERMARK,
+                        CoreOptions.SCAN_BUCKET)) {
+            checkArgument(
+                    !effective.contains(unsupported),
+                    "Vector range search does not support '%s'.",
+                    unsupported.key());
+        }
+        checkArgument(
+                !effective.get(CoreOptions.INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT),
+                "Vector range search does not support '%s'.",
+                CoreOptions.INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT.key());
+        CoreOptions.BatchScanMode batchMode = effective.get(CoreOptions.BATCH_SCAN_MODE);
+        checkArgument(
+                batchMode == CoreOptions.BatchScanMode.NONE,
+                "Vector range search does not support '%s'='%s'.",
+                CoreOptions.BATCH_SCAN_MODE.key(),
+                batchMode);
+        CoreOptions.StreamScanMode streamMode = effective.get(CoreOptions.STREAM_SCAN_MODE);
+        checkArgument(
+                streamMode == CoreOptions.StreamScanMode.NONE
+                        || streamMode == CoreOptions.StreamScanMode.FILE_MONITOR,
+                "Vector range search does not support '%s'='%s'.",
+                CoreOptions.STREAM_SCAN_MODE.key(),
+                streamMode);
+        CoreOptions coreOptions = new CoreOptions(effective);
+        CoreOptions.StartupMode startupMode = coreOptions.startupMode();
+        switch (startupMode) {
+            case LATEST_FULL:
+            case LATEST:
+                break;
+            case FROM_SNAPSHOT:
+                checkArgument(
+                        TimeTravelUtil.hasTimeTravelOptions(effective),
+                        "scan.snapshot-id, scan.tag-name, scan.watermark, or scan.version must be set when scan.mode is 'from-snapshot'.");
+                break;
+            case FROM_SNAPSHOT_FULL:
+                checkArgument(
+                        effective.contains(CoreOptions.SCAN_SNAPSHOT_ID),
+                        "scan.snapshot-id must be set when scan.mode is 'from-snapshot-full'.");
+                break;
+            case FROM_TIMESTAMP:
+                checkArgument(
+                        effective.contains(CoreOptions.SCAN_TIMESTAMP)
+                                || effective.contains(CoreOptions.SCAN_TIMESTAMP_MILLIS),
+                        "scan.timestamp or scan.timestamp-millis must be set when scan.mode is 'from-timestamp'.");
+                break;
+            default:
+                throw new IllegalArgumentException(
+                        "Vector range search does not support scan.mode '" + startupMode + "'.");
+        }
+    }
+
     /** Plans independent tasks from table metadata. Index files are opened during execution. */
     public List<Task> plan() {
+        validateScanOptions(table, options, snapshot);
+        this.readProtectionTagName = null;
         DataEvolutionVectorScan.ScanPlan plan =
                 new DataEvolutionVectorScan(
                                 table, partitionFilter, null, vectorColumn, options, snapshot)
@@ -132,7 +222,6 @@ public final class VectorRangeRead implements Serializable {
         if (plan.splits().isEmpty()) {
             return Collections.emptyList();
         }
-        int indexedTasks = 0;
         List<Source> sources = new ArrayList<>();
         for (VectorSearchSplit split : plan.splits()) {
             if (split instanceof IndexVectorSearchSplit) {
@@ -151,6 +240,10 @@ public final class VectorRangeRead implements Serializable {
         }
         sources.sort(Comparator.comparingLong(source -> source.range.from));
         List<Task> tasks = new ArrayList<>();
+        Set<Pair<Range, String>> indexedTaskGroups = new HashSet<>();
+        List<Range> pendingRawRanges = new ArrayList<>();
+        long pendingRawRows = 0;
+        String pendingRawIndexType = null;
         for (int i = 0; i < sources.size(); ) {
             Source first = sources.get(i++);
             long end = first.range.to;
@@ -161,45 +254,167 @@ public final class VectorRangeRead implements Serializable {
             }
             if (!overlaps && first.indexed != null) {
                 tasks.add(new Task(plan.snapshot(), first.indexed));
-                indexedTasks++;
+                indexedTaskGroups.add(Pair.of(first.range, first.indexType));
                 continue;
             }
-            // Overlapping indexes can both emit a row ID. Score their union once from the data.
+            if (pendingRawIndexType == null && first.indexType != null) {
+                pendingRawIndexType = first.indexType;
+            }
+            // Overlapping indexes can both emit a row ID. Score their union once from the data,
+            // and pack non-overlapping raw gaps up to RAW_TASK_ROWS per task.
             for (long from = first.range.from; ; ) {
-                long to = from + Math.min(RAW_TASK_ROWS - 1, end - from);
-                tasks.add(
-                        new Task(
-                                plan.snapshot(),
-                                new RawVectorSearchSplit(
-                                        Collections.singletonList(new Range(from, to)),
-                                        Collections.emptyList(),
-                                        first.indexType)));
+                long budget = RAW_TASK_ROWS - pendingRawRows;
+                long to = from + Math.min(budget - 1, end - from);
+                Range slice = new Range(from, to);
+                pendingRawRanges.add(slice);
+                pendingRawRows += slice.count();
+                if (pendingRawRows == RAW_TASK_ROWS) {
+                    tasks.add(
+                            new Task(
+                                    plan.snapshot(),
+                                    new RawVectorSearchSplit(
+                                            new ArrayList<>(pendingRawRanges),
+                                            Collections.emptyList(),
+                                            pendingRawIndexType)));
+                    pendingRawRanges.clear();
+                    pendingRawRows = 0;
+                }
                 if (to == end) {
                     break;
                 }
                 from = to + 1;
             }
         }
-        if (indexedTasks > 0 && indexedTasks == plan.indexGroupCount()) {
-            // Every group has a task to validate it. Carry just the reference group's manifest key.
-            Source firstIndex =
-                    sources.stream().filter(source -> source.indexed != null).findFirst().get();
-            Pair<Range, String> reference = Pair.of(firstIndex.range, firstIndex.indexType);
-            tasks.forEach(task -> task.metricReference = reference);
+        if (!pendingRawRanges.isEmpty()) {
+            tasks.add(
+                    new Task(
+                            plan.snapshot(),
+                            new RawVectorSearchSplit(
+                                    new ArrayList<>(pendingRawRanges),
+                                    Collections.emptyList(),
+                                    pendingRawIndexType)));
+        }
+
+        Map<Pair<Range, String>, List<IndexFileMeta>> metricGroups = plan.indexGroups();
+        if (metricGroups.isEmpty() && partitionFilter != null && plan.snapshot() != null) {
+            // A partition with only raw rows still uses the indexed field's persisted metric.
+            metricGroups = scanAllPartitionIndexGroups(plan.snapshot());
+        }
+        MetricPlan metricPlan = planMetric(metricGroups, indexedTaskGroups);
+        for (Task task : tasks) {
+            task.metricPlan = metricPlan;
+        }
+
+        Duration retained = effectiveCoreOptions().scanPlanAutoTagTimeRetained();
+        if (retained != null && !tasks.isEmpty() && plan.snapshot() != null) {
+            this.readProtectionTagName =
+                    new BatchReadTagCreator(table.tagManager(), table.snapshotManager(), retained)
+                            .createReadTag(plan.snapshot());
         }
         return tasks;
     }
 
-    private static Pair<Range, String> groupKey(IndexFileMeta file) {
-        return Pair.of(checkNotNull(file.globalIndexMeta()).rowRange(), file.indexType());
+    /**
+     * Returns the read-protection tag automatically created during the latest {@link #plan()} when
+     * {@link CoreOptions#SCAN_PLAN_AUTO_TAG_FOR_READ_TIME_RETAINED} is configured, or {@code null}.
+     */
+    @Nullable
+    public String readProtectionTagName() {
+        return readProtectionTagName;
     }
 
-    private synchronized String referenceMetric(Snapshot snapshot, Supplier<String> resolve) {
-        if (!snapshot.equals(cachedMetricSnapshot)) {
-            cachedMetric = resolve.get();
-            cachedMetricSnapshot = snapshot;
+    private CoreOptions effectiveCoreOptions() {
+        Map<String, String> merged = new HashMap<>(table.options());
+        merged.putAll(options);
+        return CoreOptions.fromMap(merged);
+    }
+
+    private Map<Pair<Range, String>, List<IndexFileMeta>> scanAllPartitionIndexGroups(
+            Snapshot planSnapshot) {
+        List<IndexManifestEntry> entries =
+                table.store()
+                        .newIndexFileHandler()
+                        .scan(
+                                planSnapshot,
+                                entry -> {
+                                    GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
+                                    return meta != null && meta.indexFieldId() == vectorColumn.id();
+                                });
+        Map<Pair<Range, String>, List<IndexFileMeta>> groups = new HashMap<>();
+        for (IndexManifestEntry entry : entries) {
+            IndexFileMeta file = entry.indexFile();
+            GlobalIndexMeta meta = checkNotNull(file.globalIndexMeta());
+            groups.computeIfAbsent(
+                            Pair.of(meta.rowRange(), file.indexType()), k -> new ArrayList<>())
+                    .add(file);
         }
-        return cachedMetric;
+        return groups;
+    }
+
+    private MetricPlan planMetric(
+            Map<Pair<Range, String>, List<IndexFileMeta>> metricGroups,
+            Set<Pair<Range, String>> indexedTaskGroups) {
+        IndexPathFactory paths = table.store().pathFactory().globalIndexFileFactory();
+        String resolved = null;
+        IndexFileMeta legacyReference = null;
+        List<IndexFileMeta> extraLegacy = new ArrayList<>();
+        List<Map.Entry<Pair<Range, String>, List<IndexFileMeta>>> orderedGroups =
+                new ArrayList<>(metricGroups.entrySet());
+        orderedGroups.sort(
+                Comparator.comparing(
+                                (Map.Entry<Pair<Range, String>, List<IndexFileMeta>> entry) ->
+                                        !indexedTaskGroups.contains(entry.getKey()))
+                        .thenComparingLong(entry -> entry.getKey().getLeft().from)
+                        .thenComparingLong(entry -> entry.getKey().getLeft().to)
+                        .thenComparing(entry -> entry.getKey().getRight()));
+        for (Map.Entry<Pair<Range, String>, List<IndexFileMeta>> entry : orderedGroups) {
+            List<IndexFileMeta> files = entry.getValue();
+            String metadataMetric = metadataMetric(files, paths);
+            if (metadataMetric != null) {
+                String normalized = VectorSearchMetric.normalize(metadataMetric);
+                if (resolved != null) {
+                    checkMetric(resolved, normalized);
+                }
+                resolved = normalized;
+            } else {
+                IndexFileMeta sample = files.get(0);
+                if (legacyReference == null) {
+                    legacyReference = sample;
+                } else if (!indexedTaskGroups.contains(entry.getKey())) {
+                    extraLegacy.add(sample);
+                }
+            }
+        }
+        return new MetricPlan(resolved, legacyReference, extraLegacy);
+    }
+
+    @Nullable
+    private String metadataMetric(List<IndexFileMeta> files, IndexPathFactory paths) {
+        IndexFileMeta first = files.get(0);
+        GlobalIndexMeta meta = checkNotNull(first.globalIndexMeta());
+        List<DataField> fields =
+                meta.extraFieldIds() == null || CentroidIndexMeta.hasBitmapFields(meta)
+                        ? Collections.singletonList(vectorColumn)
+                        : meta.getIndexedFields(table.rowType());
+        GlobalIndexer indexer =
+                GlobalIndexer.createForRead(
+                        first.indexType(), fields, table.coreOptions().toConfiguration());
+        if (!(indexer instanceof VectorGlobalIndexer)) {
+            return null;
+        }
+        List<GlobalIndexIOMeta> ioMetas = new ArrayList<>(files.size());
+        for (IndexFileMeta file : files) {
+            ioMetas.add(CentroidIndexMeta.file(file, paths));
+        }
+        return ((VectorGlobalIndexer) indexer).metadataMetric(ioMetas);
+    }
+
+    private static void checkMetric(String expected, String actual) {
+        checkArgument(
+                expected.equals(actual),
+                "Vector range search found conflicting index metrics %s and %s.",
+                expected,
+                actual);
     }
 
     /**
@@ -207,15 +422,64 @@ public final class VectorRangeRead implements Serializable {
      * {@link ScoreRecordIterator}. Result order is unspecified.
      */
     public RecordReader<InternalRow> createReader(Task task, RowType readType) throws IOException {
+        return createReader(task, readType, null);
+    }
+
+    RecordReader<InternalRow> createReader(
+            Task task, RowType readType, @Nullable RangeChunkReader.ProducerPool pool) {
         float[] query = checkNotNull(vector, "Use searchBatch for a query batch.");
-        return new RangeChunkReader<HitChunk>(
-                consumer ->
+        validateQuery(query);
+        float[][] singleBatch = new float[][] {query};
+        RoaringNavigableMap64 emittedRows = new RoaringNavigableMap64();
+        RangeChunkReader.Producer<HitChunk> producer =
+                consumer -> {
+                    if (emittedRows.isEmpty()) {
                         searchBatch(
                                 task,
-                                new float[][] {query},
+                                singleBatch,
                                 (ordinal, ids, scores) ->
-                                        consumer.accept(new HitChunk(ids, scores))),
-                chunk -> createBatchReader(task, chunk.ids, chunk.scores, readType));
+                                        consumer.accept(new HitChunk(ids, scores)));
+                        return;
+                    }
+                    long[] bufIds = new long[BatchVectorRangeSearch.CHUNK_SIZE];
+                    float[] bufScores = new float[BatchVectorRangeSearch.CHUNK_SIZE];
+                    int[] count = new int[1];
+                    searchBatch(
+                            task,
+                            singleBatch,
+                            (ordinal, ids, scores) -> {
+                                for (int i = 0; i < ids.length; i++) {
+                                    if (!emittedRows.contains(ids[i])) {
+                                        bufIds[count[0]] = ids[i];
+                                        bufScores[count[0]++] = scores[i];
+                                        if (count[0] == bufIds.length) {
+                                            consumer.accept(
+                                                    new HitChunk(
+                                                            Arrays.copyOf(bufIds, count[0]),
+                                                            Arrays.copyOf(bufScores, count[0])));
+                                            count[0] = 0;
+                                        }
+                                    }
+                                }
+                            });
+                    if (count[0] > 0) {
+                        consumer.accept(
+                                new HitChunk(
+                                        Arrays.copyOf(bufIds, count[0]),
+                                        Arrays.copyOf(bufScores, count[0])));
+                    }
+                };
+        java.util.function.Consumer<HitChunk> onQueued =
+                chunk -> {
+                    for (long id : chunk.ids) {
+                        emittedRows.add(id);
+                    }
+                };
+        IOFunction<HitChunk, RecordReader<InternalRow>> openChunk =
+                chunk -> createBatchReader(task, chunk.ids, chunk.scores, readType);
+        return pool == null
+                ? new RangeChunkReader<>(producer, onQueued, openChunk)
+                : new RangeChunkReader<>(producer, onQueued, openChunk, pool);
     }
 
     private static final class HitChunk {
@@ -241,22 +505,6 @@ public final class VectorRangeRead implements Serializable {
             checkArgument(query.length == queries[0].length, "Query vector dimensions must match.");
         }
         new EvolutionRead(task).searchBatch(task, queries, consumer);
-    }
-
-    /** Protects all tasks in one batch plan. The caller owns cleanup of the returned tag. */
-    @Nullable
-    public String createReadProtectionTag(List<Task> tasks) {
-        Duration retained = table.coreOptions().scanPlanAutoTagTimeRetained();
-        if (retained == null || tasks.isEmpty() || tasks.get(0).snapshot == null) {
-            return null;
-        }
-        String tag =
-                new BatchReadTagCreator(table.tagManager(), table.snapshotManager(), retained)
-                        .createReadTag(tasks.get(0).snapshot);
-        if (tag != null) {
-            tasks.forEach(task -> task.protectedByCaller = true);
-        }
-        return tag;
     }
 
     /** Reads the live rows selected by one batch range result chunk at the task's snapshot. */
@@ -293,6 +541,86 @@ public final class VectorRangeRead implements Serializable {
         return ScoredGlobalIndexResult.create(bitmap, scoresById::get);
     }
 
+    private static final class MetricPlan implements Serializable {
+
+        private static final long serialVersionUID = 1L;
+        private static final int VERSION = 1;
+        private static final ThreadLocal<IndexFileMetaSerializer> INDEX_SERIALIZER =
+                ThreadLocal.withInitial(IndexFileMetaSerializer::new);
+
+        @Nullable private final String resolvedMetric;
+        @Nullable private transient IndexFileMeta legacyReference;
+        private transient List<IndexFileMeta> extraLegacyFiles;
+        @Nullable private transient String cachedBaseMetric;
+
+        private MetricPlan(
+                @Nullable String resolvedMetric,
+                @Nullable IndexFileMeta legacyReference,
+                List<IndexFileMeta> extraLegacyFiles) {
+            this.resolvedMetric = resolvedMetric;
+            this.legacyReference = legacyReference;
+            this.extraLegacyFiles =
+                    extraLegacyFiles.isEmpty()
+                            ? Collections.emptyList()
+                            : new ArrayList<>(extraLegacyFiles);
+        }
+
+        private void writeObject(ObjectOutputStream out) throws IOException {
+            out.defaultWriteObject();
+            out.writeInt(VERSION);
+            IndexFileMetaSerializer serializer = INDEX_SERIALIZER.get();
+            DataOutputViewStreamWrapper view = new DataOutputViewStreamWrapper(out);
+            view.writeBoolean(legacyReference != null);
+            if (legacyReference != null) {
+                serializer.serialize(legacyReference, view);
+            }
+            serializer.serializeList(extraLegacyFiles, view);
+        }
+
+        private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+            in.defaultReadObject();
+            int version = in.readInt();
+            if (version != VERSION) {
+                throw new IOException("Unsupported MetricPlan version: " + version);
+            }
+            IndexFileMetaSerializer serializer = INDEX_SERIALIZER.get();
+            DataInputViewStreamWrapper view = new DataInputViewStreamWrapper(in);
+            this.legacyReference = view.readBoolean() ? serializer.deserialize(view) : null;
+            this.extraLegacyFiles = serializer.deserializeList(view);
+        }
+
+        private synchronized String resolveBase(
+                EvolutionRead read, VectorSearchSplit fallbackSplit) {
+            if (cachedBaseMetric != null) {
+                return cachedBaseMetric;
+            }
+            String metric = resolvedMetric;
+            if (legacyReference != null) {
+                String ref = read.storedMetric(Collections.singletonList(legacyReference));
+                if (metric != null) {
+                    checkMetric(metric, ref);
+                }
+                metric = ref;
+            }
+            for (IndexFileMeta extra : extraLegacyFiles) {
+                String stored = read.storedMetric(Collections.singletonList(extra));
+                if (metric != null) {
+                    checkMetric(metric, stored);
+                }
+                metric = stored;
+            }
+            if (metric == null) {
+                List<RawVectorSearchSplit> rawSplits =
+                        fallbackSplit instanceof RawVectorSearchSplit
+                                ? Collections.singletonList((RawVectorSearchSplit) fallbackSplit)
+                                : Collections.emptyList();
+                metric = read.rawSearchMetric(read.rawSearchIndexer(rawSplits, null));
+            }
+            cachedBaseMetric = metric;
+            return metric;
+        }
+    }
+
     /** A work item with its original snapshot and metadata, ready for executor serialization. */
     public static final class Task implements Serializable {
 
@@ -300,9 +628,8 @@ public final class VectorRangeRead implements Serializable {
 
         @Nullable private final Snapshot snapshot;
         private final VectorSearchSplit split;
-        @Nullable private Pair<Range, String> metricReference;
+        @Nullable private MetricPlan metricPlan;
         @Nullable private transient String metric;
-        private boolean protectedByCaller;
         @Nullable private transient List<FileGroup> fileGroups;
         @Nullable private transient IndexCandidates indexCandidates;
 
@@ -371,8 +698,8 @@ public final class VectorRangeRead implements Serializable {
                     .splits();
         }
 
-        private FileStoreTable readTable(FileStoreTable table) {
-            return protectedByCaller
+        private static FileStoreTable readTable(FileStoreTable table) {
+            return table.coreOptions().scanPlanAutoTagTimeRetained() != null
                     ? table.copyWithoutTimeTravel(
                             Collections.singletonMap(
                                     CoreOptions.SCAN_PLAN_AUTO_TAG_FOR_READ_TIME_RETAINED.key(),
@@ -425,7 +752,7 @@ public final class VectorRangeRead implements Serializable {
 
         private EvolutionRead(Task task) {
             super(
-                    task.readTable(VectorRangeRead.this.table),
+                    Task.readTable(VectorRangeRead.this.table),
                     VectorRangeRead.this.partitionFilter,
                     VectorRangeRead.this.filter,
                     0,
@@ -435,79 +762,25 @@ public final class VectorRangeRead implements Serializable {
         }
 
         private String resolveMetric(Task task) {
-            Pair<Range, String> reference = task.metricReference;
-            List<IndexFileMeta> local =
-                    task.split instanceof IndexVectorSearchSplit
-                            ? ((IndexVectorSearchSplit) task.split).vectorIndexFiles()
-                            : Collections.emptyList();
-            boolean ownsReference = !local.isEmpty() && groupKey(local.get(0)).equals(reference);
-            String metric =
-                    referenceMetric(
-                            checkNotNull(planSnapshot),
-                            () -> ownsReference ? storedMetric(local) : manifestMetric(task));
-            if (reference != null && !ownsReference && !local.isEmpty()) {
-                checkMetric(metric, storedMetric(local));
-            }
-            return metric;
-        }
-
-        private String manifestMetric(Task task) {
-            // Overlaps and empty routers can leave groups without an index task. Validate those
-            // plans against the snapshot here, independently of which task the engine runs first.
-            List<IndexManifestEntry> entries = metricEntries(task.metricReference, partitionFilter);
-            if (entries.isEmpty() && partitionFilter != null && task.metricReference == null) {
-                // A partition with only raw rows still uses the indexed field's persisted metric.
-                entries = metricEntries(null, null);
-            }
-            Map<Pair<Range, String>, List<IndexFileMeta>> groups = new HashMap<>();
-            for (IndexManifestEntry entry : entries) {
-                IndexFileMeta file = entry.indexFile();
-                groups.computeIfAbsent(groupKey(file), key -> new ArrayList<>()).add(file);
-            }
-            String metric = null;
-            for (List<IndexFileMeta> files : groups.values()) {
-                String stored = storedMetric(files);
-                if (metric != null) {
-                    checkMetric(metric, stored);
+            MetricPlan plan = checkNotNull(task.metricPlan, "Missing vector range metric plan.");
+            String base = plan.resolveBase(this, task.split);
+            if (task.split instanceof IndexVectorSearchSplit) {
+                List<IndexFileMeta> local =
+                        ((IndexVectorSearchSplit) task.split).vectorIndexFiles();
+                IndexPathFactory paths = table.store().pathFactory().globalIndexFileFactory();
+                if (metadataMetric(local, paths) == null
+                        && (plan.legacyReference == null
+                                || !local.get(0)
+                                        .fileName()
+                                        .equals(plan.legacyReference.fileName()))) {
+                    checkMetric(base, storedMetric(local));
                 }
-                metric = stored;
             }
-            if (metric != null) {
-                return metric;
-            }
-            checkArgument(task.metricReference == null, "Missing vector range metric reference.");
-            return rawSearchMetric(
-                    rawSearchIndexer(
-                            Collections.singletonList((RawVectorSearchSplit) task.split), null));
-        }
-
-        private List<IndexManifestEntry> metricEntries(
-                @Nullable Pair<Range, String> reference, @Nullable PartitionPredicate partitions) {
-            return table.store()
-                    .newIndexFileHandler()
-                    .scan(
-                            planSnapshot,
-                            entry -> {
-                                IndexFileMeta file = entry.indexFile();
-                                GlobalIndexMeta meta = file.globalIndexMeta();
-                                return meta != null
-                                        && meta.indexFieldId() == vectorColumn.id()
-                                        && (partitions == null
-                                                || partitions.test(entry.partition()))
-                                        && (reference == null || reference.equals(groupKey(file)));
-                            });
+            return base;
         }
 
         private String storedMetric(List<IndexFileMeta> files) {
             return rawSearchMetric(createMetricIndexer(files));
-        }
-
-        private void checkMetric(String metric, String stored) {
-            checkArgument(
-                    metric.equals(stored),
-                    "Vector range search found conflicting index metrics %s and %s.",
-                    metric,
-                    stored);
         }
 
         private void searchBatch(
@@ -612,13 +885,12 @@ public final class VectorRangeRead implements Serializable {
             for (int query = 0; query < queries.length; query++) {
                 int size = 0;
                 for (int i = 0; i < vectors.size(); i++) {
-                    float[] stored = vectors.get(i);
-                    float distance =
-                            VectorSearchMetric.computeDistance(queries[query], stored, metric);
-                    if (distanceRange.contains(distance)) {
+                    float score =
+                            VectorSearchMetric.evaluateRangeScore(
+                                    queries[query], vectors.get(i), metric, distanceRange, ids[i]);
+                    if (!Float.isNaN(score)) {
                         hitIds[size] = ids[i];
-                        scores[size++] =
-                                VectorSearchMetric.computeScore(queries[query], stored, metric);
+                        scores[size++] = score;
                     }
                 }
                 if (size > 0) {

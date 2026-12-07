@@ -20,10 +20,18 @@ package org.apache.paimon.globalindex;
 
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 
+import javax.annotation.Nullable;
+
 import java.util.List;
 
 /** A {@link GlobalIndexer} that supports vector similarity search. */
 public interface VectorGlobalIndexer extends GlobalIndexer {
+
+    /** Returns the persisted metric from manifest metadata without opening index files, or null. */
+    @Nullable
+    default String metadataMetric(List<GlobalIndexIOMeta> files) {
+        return null;
+    }
 
     /** Bind exact scoring to the persisted metric of a routed index. */
     default VectorGlobalIndexer forRead(

@@ -27,10 +27,15 @@ import org.junit.jupiter.api.Timeout;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -185,5 +190,82 @@ class RangeChunkReaderTest {
             reader.close();
             assertThat(reader.readBatch()).isNull();
         }
+    }
+
+    @Test
+    @Timeout(15)
+    @SuppressWarnings("unchecked")
+    void boundsConcurrentProducersAndOpenResourcesAcrossInterleavedReaders() throws Exception {
+        int readerCount = 48;
+        int chunksPerReader = 5;
+        int maxProducers = 2;
+        RangeChunkReader.ProducerPool pool = new RangeChunkReader.ProducerPool(maxProducers);
+        AtomicInteger openSearchHandles = new AtomicInteger();
+        AtomicInteger peakOpenSearchHandles = new AtomicInteger();
+        List<RangeChunkReader<Integer>> readers = new ArrayList<>(readerCount);
+        List<List<Integer>> delivered = new ArrayList<>(readerCount);
+        try {
+            for (int r = 0; r < readerCount; r++) {
+                Set<Integer> emitted = new HashSet<>();
+                List<Integer> received = new ArrayList<>();
+                delivered.add(received);
+                readers.add(
+                        new RangeChunkReader<>(
+                                consumer -> {
+                                    int live = openSearchHandles.incrementAndGet();
+                                    peakOpenSearchHandles.accumulateAndGet(live, Math::max);
+                                    try {
+                                        for (int c = 0; c < chunksPerReader; c++) {
+                                            if (!emitted.contains(c)) {
+                                                consumer.accept(c);
+                                            }
+                                        }
+                                    } finally {
+                                        openSearchHandles.decrementAndGet();
+                                    }
+                                },
+                                emitted::add,
+                                chunk -> {
+                                    ScoreRecordReader<InternalRow> chunkReader =
+                                            mock(ScoreRecordReader.class);
+                                    ScoreRecordIterator<InternalRow> batch =
+                                            mock(ScoreRecordIterator.class);
+                                    when(chunkReader.readBatch())
+                                            .thenAnswer(
+                                                    inv -> {
+                                                        received.add(chunk);
+                                                        return batch;
+                                                    })
+                                            .thenReturn(null);
+                                    return chunkReader;
+                                },
+                                pool));
+            }
+
+            // Interleave one batch at a time across all 48 readers until all complete.
+            for (int round = 0; round <= chunksPerReader; round++) {
+                for (int r = 0; r < readerCount; r++) {
+                    ScoreRecordIterator<InternalRow> batch = readers.get(r).readBatch();
+                    if (round < chunksPerReader) {
+                        assertThat(batch).isNotNull();
+                    } else {
+                        assertThat(batch).isNull();
+                    }
+                    assertThat(pool.liveThreadCount()).isLessThanOrEqualTo(maxProducers);
+                    assertThat(openSearchHandles.get()).isLessThanOrEqualTo(maxProducers);
+                }
+            }
+
+            assertThat(peakOpenSearchHandles.get()).isLessThanOrEqualTo(maxProducers);
+            for (int r = 0; r < readerCount; r++) {
+                assertThat(delivered.get(r)).containsExactly(0, 1, 2, 3, 4);
+            }
+        } finally {
+            for (RangeChunkReader<Integer> reader : readers) {
+                reader.close();
+            }
+            pool.shutdown();
+        }
+        assertThat(openSearchHandles.get()).isZero();
     }
 }

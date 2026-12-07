@@ -268,6 +268,99 @@ public class VectorSearchBuilderTest extends TableTestBase {
     }
 
     @Test
+    public void testRangeRejectsIncrementalAndNonFullSnapshotScanModes() throws Exception {
+        catalog.createTable(identifier(), schemaDefault(), false);
+        FileStoreTable table = getTableDefault();
+        write(table, GenericRow.of(0, new GenericArray(new float[] {0, 0})));
+        write(table, GenericRow.of(1, new GenericArray(new float[] {0, 0})));
+        write(table, GenericRow.of(2, new GenericArray(new float[] {0, 0})));
+
+        Map<String, String> unsupportedCases = new HashMap<>();
+        unsupportedCases.put(CoreOptions.INCREMENTAL_BETWEEN.key(), "1,2");
+        unsupportedCases.put(CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(), "0,1000");
+        unsupportedCases.put(CoreOptions.INCREMENTAL_TO_AUTO_TAG.key(), "tag1");
+        unsupportedCases.put(CoreOptions.INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT.key(), "true");
+        unsupportedCases.put(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(), "100");
+        unsupportedCases.put(CoreOptions.SCAN_CREATION_TIME_MILLIS.key(), "100");
+        unsupportedCases.put(CoreOptions.SCAN_BOUNDED_WATERMARK.key(), "100");
+        unsupportedCases.put(CoreOptions.SCAN_BUCKET.key(), "0");
+        unsupportedCases.put(CoreOptions.SCAN_MODE.key(), "latest-delta");
+
+        for (Map.Entry<String, String> entry : unsupportedCases.entrySet()) {
+            Map<String, String> opt = Collections.singletonMap(entry.getKey(), entry.getValue());
+            FileStoreTable configured = table.copy(opt);
+            VectorSearchBuilder fromTable =
+                    configured
+                            .newVectorSearchBuilder()
+                            .withVectorColumn(VECTOR_FIELD_NAME)
+                            .withVector(new float[] {0, 0});
+            assertThatThrownBy(() -> fromTable.newVectorRangeRead(atMost(1.0)))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> fromTable.newBatchVectorRangeRead(atMost(1.0)))
+                    .isInstanceOf(IllegalArgumentException.class);
+
+            VectorSearchBuilder fromQuery =
+                    table.newVectorSearchBuilder()
+                            .withVectorColumn(VECTOR_FIELD_NAME)
+                            .withVector(new float[] {0, 0})
+                            .withOptions(opt);
+            assertThatThrownBy(() -> fromQuery.newVectorRangeRead(atMost(1.0)))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> fromQuery.newBatchVectorRangeRead(atMost(1.0)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+
+        for (String unsupportedMode :
+                Arrays.asList(
+                        "incremental",
+                        "compacted-full",
+                        "from-file-creation-time",
+                        "from-creation-timestamp")) {
+            VectorSearchBuilder builder =
+                    table.copy(
+                                    Collections.singletonMap(
+                                            CoreOptions.SCAN_MODE.key(), unsupportedMode))
+                            .newVectorSearchBuilder()
+                            .withVectorColumn(VECTOR_FIELD_NAME)
+                            .withVector(new float[] {0, 0});
+            assertThatThrownBy(() -> builder.newVectorRangeRead(atMost(1.0)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("scan.mode");
+            assertThatThrownBy(() -> builder.newBatchVectorRangeRead(atMost(1.0)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("scan.mode");
+        }
+    }
+
+    @Test
+    public void testPlanPacksAdjacentDisjointRawGapsUnderRowBudget() throws Exception {
+        catalog.createTable(identifier(), schemaDefault(), false);
+        FileStoreTable table = getTableDefault();
+        float[][] rows = new float[10][2];
+        writeVectors(table, rows);
+        // Index only odd rows [1..1], [3..3], [5..5], [7..7], leaving 5 small raw gaps.
+        for (int odd = 1; odd < 9; odd += 2) {
+            buildAndCommitVectorIndex(table, new float[][] {rows[odd]}, new Range(odd, odd));
+        }
+        VectorRangeRead read =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .withVector(new float[] {0, 0})
+                        .newVectorRangeRead(atMost(0.5));
+        List<VectorRangeRead.Task> tasks = read.plan();
+        // 4 indexed tasks + 1 packed raw task covering all 5 unindexed gaps.
+        assertThat(tasks).hasSize(5);
+        List<Integer> matchedIds = new ArrayList<>();
+        RowType idProjection = table.rowType().project(Collections.singletonList("id"));
+        for (VectorRangeRead.Task task : tasks) {
+            try (RecordReader<InternalRow> reader = read.createReader(task, idProjection)) {
+                reader.forEachRemaining(row -> matchedIds.add(row.getInt(0)));
+            }
+        }
+        assertThat(matchedIds).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
+    }
+
+    @Test
     public void testBatchRangeUsesOneReadProtectionTagAcrossHitChunks() throws Exception {
         catalog.createTable(identifier(), schemaDefault(), false);
         FileStoreTable table = getTableDefault();
@@ -282,10 +375,10 @@ public class VectorSearchBuilderTest extends TableTestBase {
                         .newVectorSearchBuilder()
                         .withVectorColumn(VECTOR_FIELD_NAME)
                         .newBatchVectorRangeRead(atMost(0.5));
-        List<VectorRangeRead.Task> tasks = read.plan();
         long originalTagCount = table.tagManager().tagCount();
-        String readTag = read.createReadProtectionTag(tasks);
-        assertThat(readTag).isNotNull();
+        List<VectorRangeRead.Task> tasks = read.plan();
+        assertThat(read.readProtectionTagName()).isNotNull();
+        assertThat(table.tagManager().tagCount()).isEqualTo(originalTagCount + 1);
         AtomicInteger rows = new AtomicInteger();
         AtomicInteger chunks = new AtomicInteger();
         for (VectorRangeRead.Task task : tasks) {
@@ -310,10 +403,11 @@ public class VectorSearchBuilderTest extends TableTestBase {
     }
 
     @Test
-    public void testSingleRangeUsesOneReadProtectionTagAcrossHitChunks() throws Exception {
+    public void testSingleRangeAutoProtectsPlannedSnapshotAcrossExpirationBeforeWorkerStart()
+            throws Exception {
         catalog.createTable(identifier(), schemaDefault(), false);
         FileStoreTable table = getTableDefault();
-        writeVectors(table, new float[4100][2]);
+        write(table, GenericRow.of(7, new GenericArray(new float[] {0, 0})));
         FileStoreTable protectedTable =
                 table.copy(
                         Collections.singletonMap(
@@ -325,16 +419,91 @@ public class VectorSearchBuilderTest extends TableTestBase {
                         .withVectorColumn(VECTOR_FIELD_NAME)
                         .withVector(new float[] {0, 0})
                         .newVectorRangeRead(atMost(0.25));
+        long tagsBefore = table.tagManager().tagCount();
         List<VectorRangeRead.Task> tasks = read.plan();
         assertThat(tasks).hasSize(1);
-        long tagsBefore = table.tagManager().tagCount();
-        assertThat(read.createReadProtectionTag(tasks)).isNotNull();
-        AtomicInteger rows = new AtomicInteger();
-        try (RecordReader<InternalRow> reader = read.createReader(tasks.get(0), table.rowType())) {
-            reader.forEachRemaining(row -> rows.incrementAndGet());
-        }
-        assertThat(rows.get()).isEqualTo(4100);
+        assertThat(read.readProtectionTagName()).isNotNull();
         assertThat(table.tagManager().tagCount()).isEqualTo(tagsBefore + 1);
+
+        // Overwrite with new snapshots and expire older snapshots before starting the worker.
+        BatchWriteBuilder overwriteBuilder = table.newBatchWriteBuilder().withOverwrite();
+        try (BatchTableWrite write = overwriteBuilder.newWrite();
+                BatchTableCommit commit = overwriteBuilder.newCommit()) {
+            write.write(GenericRow.of(99, new GenericArray(new float[] {0, 0})));
+            commit.commit(write.prepareCommit());
+        }
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMin(1).snapshotRetainMax(1).build())
+                .expire();
+
+        List<Integer> ids = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                read.createReader(
+                        InstantiationUtil.clone(tasks.get(0)),
+                        table.rowType().project(Collections.singletonList("id")))) {
+            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+        }
+        assertThat(ids).containsExactly(7);
+        assertThat(table.tagManager().tagCount()).isEqualTo(tagsBefore + 1);
+    }
+
+    @Test
+    public void testInterleavedPullReadersBoundThreadsAndDeliverAllRows() throws Exception {
+        catalog.createTable(identifier(), schemaDefault(), false);
+        FileStoreTable table = getTableDefault();
+        // 8,500 matching rows produce 3 hit chunks (4096 + 4096 + 308) per reader.
+        int totalRows = 8500;
+        writeVectors(table, new float[totalRows][2]);
+        VectorRangeRead read =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .withVector(new float[] {0, 0})
+                        .newVectorRangeRead(atMost(0.5));
+        List<VectorRangeRead.Task> tasks = read.plan();
+        assertThat(tasks).hasSize(1);
+        RowType projection = table.rowType().project(Collections.singletonList("id"));
+
+        int readerCount = 48;
+        int maxProducers = 3;
+        RangeChunkReader.ProducerPool pool = new RangeChunkReader.ProducerPool(maxProducers);
+        List<RecordReader<InternalRow>> readers = new ArrayList<>(readerCount);
+        List<RoaringNavigableMap64> seenByReader = new ArrayList<>(readerCount);
+        try {
+            for (int i = 0; i < readerCount; i++) {
+                readers.add(
+                        read.createReader(InstantiationUtil.clone(tasks.get(0)), projection, pool));
+                seenByReader.add(new RoaringNavigableMap64());
+            }
+            boolean anyActive = true;
+            while (anyActive) {
+                anyActive = false;
+                for (int i = 0; i < readerCount; i++) {
+                    RecordReader.RecordIterator<InternalRow> batch = readers.get(i).readBatch();
+                    assertThat(pool.liveThreadCount()).isLessThanOrEqualTo(maxProducers);
+                    if (batch != null) {
+                        anyActive = true;
+                        try {
+                            InternalRow row;
+                            while ((row = batch.next()) != null) {
+                                long id = row.getInt(0);
+                                assertThat(seenByReader.get(i).contains(id)).isFalse();
+                                seenByReader.get(i).add(id);
+                            }
+                        } finally {
+                            batch.releaseBatch();
+                        }
+                    }
+                }
+            }
+            for (RoaringNavigableMap64 seen : seenByReader) {
+                assertThat(seen.getLongCardinality()).isEqualTo(totalRows);
+            }
+        } finally {
+            for (RecordReader<InternalRow> reader : readers) {
+                reader.close();
+            }
+            pool.shutdown();
+        }
     }
 
     @Test

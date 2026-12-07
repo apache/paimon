@@ -109,10 +109,17 @@ public class DataEvolutionVectorScan implements VectorScan {
                 "Data Evolution vector search does not support scan.mode 'latest-delta'.");
         Objects.requireNonNull(vectorColumn, "Vector column must be set");
 
+        CoreOptions effectiveOptions = effectiveCoreOptions();
         Set<Integer> filterFieldIds = collectFieldIds(table.rowType(), filter);
         @Nullable
         Snapshot snapshot =
-                pinnedSnapshot != null ? pinnedSnapshot : TimeTravelUtil.tryTravelOrLatest(table);
+                pinnedSnapshot != null
+                        ? pinnedSnapshot
+                        : TimeTravelUtil.tryTravelToSnapshot(
+                                        effectiveOptions.toConfiguration(),
+                                        table.snapshotManager(),
+                                        table.tagManager())
+                                .orElseGet(() -> table.latestSnapshot().orElse(null));
         IndexFileHandler indexFileHandler = table.store().newIndexFileHandler();
         Filter<IndexManifestEntry> indexFileFilter =
                 entry -> {
@@ -195,7 +202,6 @@ public class DataEvolutionVectorScan implements VectorScan {
                             files,
                             scalarFilesByRange.getOrDefault(range, Collections.emptyList())));
         }
-        CoreOptions effectiveOptions = effectiveCoreOptions();
         GlobalIndexSearchMode vectorSearchMode = effectiveOptions.vectorIndexSearchMode();
         List<Range> rawRowRanges =
                 new DataEvolutionGlobalIndexCoverage(
@@ -251,19 +257,21 @@ public class DataEvolutionVectorScan implements VectorScan {
                                     : scoringIndexType));
         }
 
-        return new ScanPlan(splits, snapshot, rangeGroups.size());
+        return new ScanPlan(splits, snapshot, rangeGroups);
     }
 
     static final class ScanPlan implements Plan {
         private final List<VectorSearchSplit> splits;
         @Nullable private final Snapshot snapshot;
-        private final int indexGroupCount;
+        private final Map<Pair<Range, String>, List<IndexFileMeta>> indexGroups;
 
         private ScanPlan(
-                List<VectorSearchSplit> splits, @Nullable Snapshot snapshot, int indexGroupCount) {
+                List<VectorSearchSplit> splits,
+                @Nullable Snapshot snapshot,
+                Map<Pair<Range, String>, List<IndexFileMeta>> indexGroups) {
             this.splits = splits;
             this.snapshot = snapshot;
-            this.indexGroupCount = indexGroupCount;
+            this.indexGroups = indexGroups;
         }
 
         @Override
@@ -277,8 +285,8 @@ public class DataEvolutionVectorScan implements VectorScan {
             return snapshot;
         }
 
-        int indexGroupCount() {
-            return indexGroupCount;
+        Map<Pair<Range, String>, List<IndexFileMeta>> indexGroups() {
+            return indexGroups;
         }
     }
 

@@ -77,6 +77,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
+import static org.apache.paimon.predicate.VectorDistanceRange.atLeast;
 import static org.apache.paimon.predicate.VectorDistanceRange.atMost;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -278,6 +279,128 @@ class CentroidTableInteropTest {
                                         }))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("conflicting index metrics");
+    }
+
+    @Test
+    void alignsNonFiniteDistanceOverflowBetweenRawAndIndexedRangeReads() throws Exception {
+        for (String metric : Arrays.asList("l2", "inner_product")) {
+            Path location = tablePath("overflow_" + metric);
+            Schema schema =
+                    Schema.newBuilder()
+                            .column("vec", DataTypes.ARRAY(DataTypes.FLOAT()))
+                            .option(CoreOptions.BUCKET.key(), "-1")
+                            .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                            .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                            .option("ivf-flat.metric", metric)
+                            .build();
+            FileStoreTable table =
+                    FileStoreTableFactory.create(
+                            fileIO,
+                            location,
+                            new FileSystemSchemaManager(fileIO, location).createTable(schema));
+            float[] row0 = "l2".equals(metric) ? new float[] {0, 0} : new float[] {1e20F, 0};
+            float[] row1 = "l2".equals(metric) ? new float[] {1, 0} : new float[] {-1e20F, 0};
+            BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write = writeBuilder.newWrite();
+                    BatchTableCommit commit = writeBuilder.newCommit()) {
+                write.write(GenericRow.of(new GenericArray(row0)));
+                write.write(GenericRow.of(new GenericArray(row1)));
+                commit.commit(write.prepareCommit());
+            }
+
+            // Before indexing: raw scan must apply the same overflow policy as after indexing.
+            assertRangeOverflowPolicy(table, metric);
+
+            // Index both rows in one unquantized IVF-flat list and verify identical behavior.
+            DataField field = table.rowType().getField("vec");
+            Options options = new Options();
+            options.setInteger("ivf-flat.dimension", 2);
+            options.setInteger("ivf-flat.nlist", 1);
+            options.setString("ivf-flat.metric", metric);
+            List<ResultEntry> entries;
+            try (NativeVectorGlobalIndexWriter writer =
+                    new NativeVectorGlobalIndexWriter(
+                            GlobalIndexBuilderUtils.createGlobalIndexFileReadWrite(table),
+                            field.type(),
+                            NativeVectorGlobalIndexerFactory.nativeOptions(
+                                    field.type(), options, "ivf-flat", field.name()),
+                            "ivf-flat")) {
+                writer.write(row0, 0);
+                writer.write(row1, 1);
+                entries = writer.finish();
+            }
+            List<IndexFileMeta> files =
+                    GlobalIndexBuilderUtils.toIndexFileMetas(
+                            fileIO,
+                            table.coreOptions(),
+                            new Range(0, 1),
+                            field.id(),
+                            "ivf-flat",
+                            entries);
+            try (TableCommitImpl commit = table.newCommit("overflow-index-" + metric)) {
+                commit.commit(
+                        Collections.singletonList(
+                                new CommitMessageImpl(
+                                        BinaryRow.EMPTY_ROW,
+                                        0,
+                                        null,
+                                        DataIncrement.indexIncrement(files),
+                                        CompactIncrement.emptyIncrement())));
+            }
+
+            assertRangeOverflowPolicy(table, metric);
+        }
+    }
+
+    private static void assertRangeOverflowPolicy(FileStoreTable table, String metric)
+            throws IOException {
+        float[][] extreme = {{1e20F, 0}};
+        VectorRangeRead unboundedAbove =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn("vec")
+                        .newBatchVectorRangeRead(atLeast(0));
+        List<VectorRangeRead.Task> unboundedTasks = unboundedAbove.plan();
+        assertThat(unboundedTasks).hasSize(1);
+        assertThatThrownBy(
+                        () ->
+                                unboundedAbove.searchBatch(
+                                        unboundedTasks.get(0),
+                                        extreme,
+                                        (q, ids, scores) -> {
+                                            throw new AssertionError("Overflow emitted hits.");
+                                        }))
+                .isInstanceOf(IOException.class)
+                .hasMessageFindingMatch("(?i)non-finite");
+
+        VectorRangeRead finiteUpper =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn("vec")
+                        .newBatchVectorRangeRead(atMost(10.0));
+        List<VectorRangeRead.Task> finiteTasks = finiteUpper.plan();
+        assertThat(finiteTasks).hasSize(1);
+        if ("l2".equals(metric)) {
+            List<Long> matched = new ArrayList<>();
+            finiteUpper.searchBatch(
+                    finiteTasks.get(0),
+                    extreme,
+                    (q, ids, scores) -> {
+                        for (long id : ids) {
+                            matched.add(id);
+                        }
+                    });
+            assertThat(matched).isEmpty();
+        } else {
+            assertThatThrownBy(
+                            () ->
+                                    finiteUpper.searchBatch(
+                                            finiteTasks.get(0),
+                                            extreme,
+                                            (q, ids, scores) -> {
+                                                throw new AssertionError("Overflow emitted hits.");
+                                            }))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageFindingMatch("(?i)non-finite");
+        }
     }
 
     private IndexFileMeta commitLegacyIndex(

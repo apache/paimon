@@ -28,6 +28,8 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.utils.Range;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -51,6 +53,12 @@ public class LuminaVectorGlobalIndexer implements VectorGlobalIndexer {
     private LuminaVectorGlobalIndexer(DataType fieldType, LuminaVectorIndexOptions options) {
         this.fieldType = fieldType;
         this.options = options;
+    }
+
+    @Override
+    @Nullable
+    public String metadataMetric(List<GlobalIndexIOMeta> files) {
+        return files.isEmpty() ? null : forRead(null, files).metric();
     }
 
     @Override

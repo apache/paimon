@@ -411,8 +411,12 @@ single-vector column. The bounds are finite and inclusive.
 | `VectorDistanceRange.closed(min, max)` | `min <= distance <= max` |
 
 Results are uncapped and their order is unspecified. Calling `withLimit(k)` before either
-range read method is an error. Range search requires a single branch and rejects branch
-fallback reads.
+range read method is an error. Range search reads a single snapshot (or time-travel target) on a
+single branch; it rejects branch fallback reads and incremental or file-subset scan modes.
+
+When `scan.plan-auto-tag-for-read.time-retained` is configured on the table, `plan()` creates a
+temporary read-protection tag for the planned snapshot before returning tasks, and
+`readProtectionTagName()` exposes the tag name for optional early deletion after workers finish.
 
 Use the distance units of the index metric.
 

@@ -200,6 +200,7 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
         checkArgument(
                 !(table instanceof FallbackReadFileStoreTable),
                 "Vector range search does not support branch fallback reads.");
+        VectorRangeRead.validateScanOptions(table, options, pinnedSnapshot);
         return new VectorRangeRead(
                 table,
                 vectorColumn,

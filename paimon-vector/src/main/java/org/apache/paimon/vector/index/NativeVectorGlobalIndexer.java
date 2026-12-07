@@ -30,6 +30,8 @@ import org.apache.paimon.index.vector.VectorIndexReader;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.utils.Range;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.LinkedHashMap;
@@ -143,28 +145,35 @@ public class NativeVectorGlobalIndexer implements VectorGlobalIndexer {
     }
 
     @Override
+    @Nullable
+    public String metadataMetric(List<GlobalIndexIOMeta> files) {
+        if (files.isEmpty()) {
+            return null;
+        }
+        GlobalIndexIOMeta first = files.get(0);
+        if (first instanceof CentroidIndexFile) {
+            return NativeCentroidVectorGlobalIndexer.storedMetric(files);
+        }
+        return VectorIndexMeta.read(first.metadata()).metric();
+    }
+
+    @Override
     public NativeVectorGlobalIndexer forRead(
             GlobalIndexFileReader reader, List<GlobalIndexIOMeta> files) {
         if (files.isEmpty()) {
             return this;
         }
-        String metric;
-        GlobalIndexIOMeta first = files.get(0);
-        if (first instanceof CentroidIndexFile) {
-            metric = NativeCentroidVectorGlobalIndexer.storedMetric(files);
-        } else {
-            metric = VectorIndexMeta.read(first.metadata()).metric();
-            if (metric == null) {
-                try (SeekableInputStream in = reader.getInputStream(first);
-                        VectorIndexReader nativeReader =
-                                new VectorIndexReader(
-                                        new NativeVectorGlobalIndexReader
-                                                .SeekableStreamVectorIndexInput(in))) {
-                    metric = nativeReader.metadata().metric();
-                } catch (IOException e) {
-                    throw new UncheckedIOException(
-                            "Failed to read metric from " + first.filePath(), e);
-                }
+        String metric = metadataMetric(files);
+        if (metric == null) {
+            GlobalIndexIOMeta first = files.get(0);
+            try (SeekableInputStream in = reader.getInputStream(first);
+                    VectorIndexReader nativeReader =
+                            new VectorIndexReader(
+                                    new NativeVectorGlobalIndexReader
+                                            .SeekableStreamVectorIndexInput(in))) {
+                metric = nativeReader.metadata().metric();
+            } catch (IOException e) {
+                throw new UncheckedIOException("Failed to read metric from " + first.filePath(), e);
             }
         }
         Map<String, String> bound = new LinkedHashMap<>(options);
