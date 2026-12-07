@@ -43,6 +43,33 @@ under the License.
 
     <build>
         <plugins>
+            <!-- Parquet writes in the tests use Hadoop's Configuration from hadoop-common
+                 (${hadoop.version}, as paimon-format's tests do). The Hadoop 3 client jars carry the
+                 same classes but need their shaded runtime: mixed in, the first Parquet write fails
+                 with NoClassDefFoundError. Fail the build instead. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>one-hadoop-on-the-test-classpath</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <bannedDependencies>
+                                    <excludes>
+                                        <exclude>org.apache.hadoop:hadoop-client-api</exclude>
+                                        <exclude>org.apache.hadoop:hadoop-client-runtime</exclude>
+                                    </excludes>
+                                    <message>paimon-gpu's tests use Hadoop ${hadoop.version} (hadoop-common); the shaded Hadoop 3 client jars must not be mixed in.</message>
+                                </bannedDependencies>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>

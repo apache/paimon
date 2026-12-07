@@ -43,7 +43,6 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -62,9 +61,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
- * Compacts two copies of one table, one with Paimon's rewriter and one on the device, and requires
- * the same rows and the same data-file metadata after every step. Runs only in a TornadoVM JVM with
- * the cuDF Parquet tasks (see the module's pom); skipped otherwise.
+ * Compacts two copies of one table, one with Paimon's rewriter and one through {@link
+ * GpuCompactRewriterFactory}, and requires the same rows and the same data-file metadata after
+ * every step. The device cases run only in a TornadoVM JVM with the cuDF Parquet tasks (see the
+ * module's pom) and are skipped otherwise; the CPU cases write and compact real Parquet files on
+ * every host, so the module's Hadoop and Parquet test classpath is always exercised.
  */
 public class GpuCompactionITCase {
 
@@ -75,8 +76,7 @@ public class GpuCompactionITCase {
 
     private long commitId;
 
-    @BeforeEach
-    public void deviceMustBeAvailable() {
+    private static void assumeDevice() {
         boolean available;
         try {
             available =
@@ -90,8 +90,57 @@ public class GpuCompactionITCase {
         assumeTrue(available, "no TornadoVM device with the cuDF Parquet tasks");
     }
 
+    /**
+     * Closing the factory before the first bucket opens is terminal: Paimon's rewriter compacts
+     * every bucket and no device plan is allocated. Needs no device.
+     */
+    @Test
+    public void testClosedFactoryCompactsOnTheCpu() throws Exception {
+        java.nio.file.Path cpuDir = tempDir.resolve("cpu");
+        java.nio.file.Path gpuDir = tempDir.resolve("gpu");
+        FileStoreTable cpu = createTable(cpuDir);
+        SplittableRandom random = new SplittableRandom(7);
+        write(cpu, true, random, 1.0, 0);
+        write(cpu, false, random, 0.3, 1);
+        copy(cpuDir, gpuDir);
+        FileStoreTable gpu = load(gpuDir);
+
+        GpuCompactRewriterFactory factory = new GpuCompactRewriterFactory(gpu);
+        factory.close();
+        compact(cpu, null, true);
+        compact(gpu, factory, true);
+        assertSame(cpu, gpu);
+        assertThat(factory.stats())
+                .startsWith("device batches=0 ")
+                .contains("cpu compactions=" + BUCKETS + " [factory closed, factory closed]");
+    }
+
+    /**
+     * A table the device does not handle (here a sequence field) is compacted by Paimon's rewriter
+     * through the factory, with real Parquet files. Needs no device.
+     */
+    @Test
+    public void testUnsupportedTableCompactsOnTheCpu() throws Exception {
+        java.nio.file.Path cpuDir = tempDir.resolve("cpu");
+        java.nio.file.Path gpuDir = tempDir.resolve("gpu");
+        FileStoreTable cpu = createTable(cpuDir, Collections.singletonMap("sequence.field", "ts"));
+        SplittableRandom random = new SplittableRandom(11);
+        write(cpu, true, random, 1.0, 0);
+        write(cpu, false, random, 0.3, 1);
+        copy(cpuDir, gpuDir);
+        FileStoreTable gpu = load(gpuDir);
+
+        try (GpuCompactRewriterFactory factory = new GpuCompactRewriterFactory(gpu)) {
+            compact(cpu, null, true);
+            compact(gpu, factory, true);
+            assertSame(cpu, gpu);
+            assertThat(factory.stats()).startsWith("device batches=0 ").contains("sequence.field");
+        }
+    }
+
     @Test
     public void testDeviceCompactionsMatchPaimons() throws Exception {
+        assumeDevice();
         java.nio.file.Path cpuDir = tempDir.resolve("cpu");
         java.nio.file.Path gpuDir = tempDir.resolve("gpu");
         FileStoreTable cpu = createTable(cpuDir);
@@ -134,16 +183,19 @@ public class GpuCompactionITCase {
      */
     @Test
     public void testEqualSequenceNumbersKeepTheInsertBeforeADelete() throws Exception {
+        assumeDevice();
         assertEqualSequenceNumbersKeepTheAddition(RowKind.INSERT, RowKind.DELETE);
     }
 
     @Test
     public void testEqualSequenceNumbersKeepTheInsertAfterADelete() throws Exception {
+        assumeDevice();
         assertEqualSequenceNumbersKeepTheAddition(RowKind.DELETE, RowKind.INSERT);
     }
 
     @Test
     public void testEqualSequenceNumbersKeepTheUpdateAfter() throws Exception {
+        assumeDevice();
         assertEqualSequenceNumbersKeepTheAddition(RowKind.UPDATE_BEFORE, RowKind.UPDATE_AFTER);
     }
 
@@ -176,6 +228,7 @@ public class GpuCompactionITCase {
      */
     @Test
     public void testEqualSequenceNumbersAndKindsRunOnTheCpu() throws Exception {
+        assumeDevice();
         java.nio.file.Path cpuDir = tempDir.resolve("cpu");
         java.nio.file.Path gpuDir = tempDir.resolve("gpu");
         FileStoreTable cpu = createTable(cpuDir, Collections.emptyMap());
@@ -202,6 +255,7 @@ public class GpuCompactionITCase {
      */
     @Test
     public void testSnapshotSequenceOrderingRunsOnTheCpu() throws Exception {
+        assumeDevice();
         java.nio.file.Path cpuDir = tempDir.resolve("cpu");
         java.nio.file.Path gpuDir = tempDir.resolve("gpu");
         FileStoreTable cpu =

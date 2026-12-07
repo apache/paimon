@@ -65,6 +65,8 @@ public final class GpuCompactRewriterFactory implements CompactRewriterFactory, 
     private KvLayout layout;
     private Optional<SimpleStatsExtractor> extractor;
     private boolean checked;
+    /** Set by {@link #close()}, and never cleared: a closed factory opens no device plan. */
+    private boolean closed;
 
     public GpuCompactRewriterFactory(FileStoreTable table) {
         this.table = table;
@@ -79,6 +81,10 @@ public final class GpuCompactRewriterFactory implements CompactRewriterFactory, 
             BinaryRow partition, int bucket, CompactRewriter defaultRewriter) {
         if (defaultRewriter.getClass() != MergeTreeCompactRewriter.class) {
             stats.cpu("rewriter " + defaultRewriter.getClass().getSimpleName());
+            return defaultRewriter;
+        }
+        if (closed) {
+            stats.cpu("factory closed");
             return defaultRewriter;
         }
         KeyValueFileWriterFactory writerFactory =
@@ -103,8 +109,8 @@ public final class GpuCompactRewriterFactory implements CompactRewriterFactory, 
                 device = new DeviceCompactor(layout);
             }
         }
-        if (layout == null || device == null) {
-            // Unsupported table, or the factory is closed.
+        if (layout == null) {
+            // Unsupported table.
             return defaultRewriter;
         }
         return new GpuMergeTreeCompactRewriter(
@@ -124,8 +130,13 @@ public final class GpuCompactRewriterFactory implements CompactRewriterFactory, 
         return stats.toString();
     }
 
+    /**
+     * Releases the device plan. Closing is terminal, also before the first bucket is opened: every
+     * later {@link #create} returns Paimon's rewriter and allocates nothing on the device.
+     */
     @Override
     public synchronized void close() {
+        closed = true;
         if (device != null) {
             device.close();
             device = null;
