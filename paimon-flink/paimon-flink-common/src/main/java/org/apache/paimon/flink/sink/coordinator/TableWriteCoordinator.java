@@ -78,7 +78,7 @@ public class TableWriteCoordinator implements AutoCloseable {
         checkNotNull(table.getManifestCache());
         this.latestCommittedIdentifiers = new ConcurrentHashMap<>();
         this.scanMetrics =
-                metricRegistry == null ? null : new ScanMetrics(metricRegistry, table.name());
+                metricRegistry == null ? null : new ScanMetrics(metricRegistry, table.identifier());
         this.scan = table.store().newScan();
         if (scanMetrics != null) {
             scan.withMetrics(scanMetrics);

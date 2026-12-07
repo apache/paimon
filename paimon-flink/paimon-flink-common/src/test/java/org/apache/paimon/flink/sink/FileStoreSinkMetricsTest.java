@@ -19,6 +19,7 @@
 package org.apache.paimon.flink.sink;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.flink.metrics.FlinkMetricRegistry;
 import org.apache.paimon.memory.HeapMemorySegmentPool;
@@ -78,12 +79,7 @@ class FileStoreSinkMetricsTest extends TableTestBase {
 
                 // Schema and configuration changes replace the writer under the same metric group.
                 writer.replace(table);
-                replacementScanGroup =
-                        (AbstractMetricGroup<?>)
-                                metrics.getMetricGroup()
-                                        .addGroup("paimon")
-                                        .addGroup("table", table.name())
-                                        .addGroup("scan");
+                replacementScanGroup = scanMetricGroup(metrics, table);
                 Histogram replacementDuration = scanDuration(metrics, table);
                 assertThat(replacementDuration).isNotSameAs(originalDuration);
                 assertThat(replacementDuration.getCount()).isZero();
@@ -106,6 +102,52 @@ class FileStoreSinkMetricsTest extends TableTestBase {
             }
         }
         assertThat(replacementScanGroup.isClosed()).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testSameNamedTablesHaveIndependentRestoreScanMetrics(boolean primaryKey) throws Exception {
+        FileStoreTable firstTable = createTable(Identifier.create("db1", "events"), primaryKey);
+        FileStoreTable secondTable = createTable(Identifier.create("db2", "events"), primaryKey);
+        write(firstTable, GenericRow.of(1, 10));
+        write(secondTable, GenericRow.of(1, 10));
+        write(secondTable, GenericRow.of(2, 20));
+
+        MetricListener metrics = new MetricListener();
+        FlinkMetricRegistry registry = new FlinkMetricRegistry(metrics.getMetricGroup());
+        AbstractMetricGroup<?> firstScanGroup;
+        try (TableWriteImpl<?> firstWriter = firstTable.newWrite("metrics")) {
+            firstWriter.withIOManager(ioManager);
+            firstWriter.withMetricRegistry(registry);
+            firstScanGroup = scanMetricGroup(metrics, firstTable);
+            Histogram firstDuration = scanDuration(metrics, firstTable);
+            AbstractMetricGroup<?> secondScanGroup;
+            try (TableWriteImpl<?> secondWriter = secondTable.newWrite("metrics")) {
+                secondWriter.withIOManager(ioManager);
+                secondWriter.withMetricRegistry(registry);
+                secondScanGroup = scanMetricGroup(metrics, secondTable);
+                assertThat(secondScanGroup).isNotSameAs(firstScanGroup);
+
+                firstWriter.write(GenericRow.of(1, 11));
+                secondWriter.write(GenericRow.of(1, 11));
+                assertThat(scanGauge(metrics, firstTable, "lastScannedSnapshotId").getValue())
+                        .isEqualTo(1L);
+                assertThat(scanGauge(metrics, secondTable, "lastScannedSnapshotId").getValue())
+                        .isEqualTo(2L);
+                assertThat(firstDuration.getCount()).isEqualTo(1L);
+                assertThat(scanDuration(metrics, secondTable).getCount()).isEqualTo(1L);
+            }
+
+            assertThat(secondScanGroup.isClosed()).isTrue();
+            assertThat(firstScanGroup.isClosed()).isFalse();
+            write(firstTable, GenericRow.of(2, 20));
+            firstWriter.write(GenericRow.of(2, 21));
+            assertThat(scanDuration(metrics, firstTable)).isSameAs(firstDuration);
+            assertThat(firstDuration.getCount()).isEqualTo(2L);
+            assertThat(scanGauge(metrics, firstTable, "lastScannedSnapshotId").getValue())
+                    .isEqualTo(2L);
+        }
+        assertThat(firstScanGroup.isClosed()).isTrue();
     }
 
     @ParameterizedTest
@@ -172,6 +214,10 @@ class FileStoreSinkMetricsTest extends TableTestBase {
     }
 
     private FileStoreTable createTable(boolean primaryKey) throws Exception {
+        return createTable(identifier(), primaryKey);
+    }
+
+    private FileStoreTable createTable(Identifier identifier, boolean primaryKey) throws Exception {
         Schema.Builder schema =
                 Schema.newBuilder()
                         .column("pt", DataTypes.INT())
@@ -183,17 +229,41 @@ class FileStoreSinkMetricsTest extends TableTestBase {
         if (primaryKey) {
             schema.primaryKey("pt", "id");
         }
-        catalog.createTable(identifier(), schema.build(), false);
-        return getTableDefault();
+        catalog.createDatabase(identifier.getDatabaseName(), true);
+        catalog.createTable(identifier, schema.build(), false);
+        return getTable(identifier);
+    }
+
+    private AbstractMetricGroup<?> scanMetricGroup(MetricListener metrics, FileStoreTable table) {
+        return (AbstractMetricGroup<?>)
+                metrics.getMetricGroup()
+                        .addGroup("paimon")
+                        .addGroup("database", table.identifier().getDatabaseName())
+                        .addGroup("table", table.name())
+                        .addGroup("scan");
     }
 
     private Gauge<Long> scanGauge(MetricListener metrics, FileStoreTable table, String name) {
-        return metrics.<Long>getGauge("paimon", "table", table.name(), "scan", name)
+        return metrics.<Long>getGauge(
+                        "paimon",
+                        "database",
+                        table.identifier().getDatabaseName(),
+                        "table",
+                        table.name(),
+                        "scan",
+                        name)
                 .orElseThrow(AssertionError::new);
     }
 
     private Histogram scanDuration(MetricListener metrics, FileStoreTable table) {
-        return metrics.getHistogram("paimon", "table", table.name(), "scan", "scanDuration")
+        return metrics.getHistogram(
+                        "paimon",
+                        "database",
+                        table.identifier().getDatabaseName(),
+                        "table",
+                        table.name(),
+                        "scan",
+                        "scanDuration")
                 .orElseThrow(AssertionError::new);
     }
 }

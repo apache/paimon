@@ -20,6 +20,7 @@ package org.apache.paimon.flink.sink.coordinator;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.flink.FlinkConnectorOptions;
@@ -37,6 +38,7 @@ import org.apache.flink.metrics.Histogram;
 import org.apache.flink.metrics.groups.OperatorCoordinatorMetricGroup;
 import org.apache.flink.metrics.testutils.MetricListener;
 import org.apache.flink.runtime.jobgraph.OperatorID;
+import org.apache.flink.runtime.metrics.groups.AbstractMetricGroup;
 import org.apache.flink.runtime.operators.coordination.CoordinationRequest;
 import org.apache.flink.runtime.operators.coordination.CoordinationResponse;
 import org.apache.flink.runtime.operators.coordination.OperatorCoordinator;
@@ -119,9 +121,7 @@ class WriteOperatorCoordinatorTest extends TableTestBase {
                         new WriteOperatorCoordinator.Provider(new OperatorID(), table)
                                 .create(context)) {
             coordinator.start();
-            Histogram duration =
-                    metrics.getHistogram("paimon", "table", table.name(), "scan", "scanDuration")
-                            .orElseThrow(AssertionError::new);
+            Histogram duration = scanDuration(metrics, table);
             assertThat(duration.getCount()).isEqualTo(prefetch ? 1 : 0);
             if (prefetch) {
                 assertThat(scanGauge(metrics, table, "lastScanResultedTableFiles")).isEqualTo(2L);
@@ -142,6 +142,45 @@ class WriteOperatorCoordinatorTest extends TableTestBase {
     }
 
     @Test
+    void testSameNamedTablesHaveIndependentCoordinatorScanMetrics() throws Exception {
+        FileStoreTable firstTable = createTable(Identifier.create("db1", "events"), 1024 * 1024);
+        FileStoreTable secondTable = createTable(Identifier.create("db2", "events"), 1024 * 1024);
+        commit(firstTable, 1, GenericRow.of(1L, 3));
+        commit(secondTable, 1, GenericRow.of(1L, 3));
+        commit(secondTable, 2, GenericRow.of(2L, 4));
+
+        MetricListener metrics = new MetricListener();
+        FlinkMetricRegistry registry = new FlinkMetricRegistry(metrics.getMetricGroup());
+        try (WriteOperatorCoordinator first = new WriteOperatorCoordinator(firstTable, registry)) {
+            first.start();
+            assertThat(scan(first).snapshot().id()).isEqualTo(1L);
+            AbstractMetricGroup<?> firstScanGroup =
+                    (AbstractMetricGroup<?>)
+                            metrics.getMetricGroup()
+                                    .addGroup("paimon")
+                                    .addGroup("database", firstTable.identifier().getDatabaseName())
+                                    .addGroup("table", firstTable.name())
+                                    .addGroup("scan");
+            try (WriteOperatorCoordinator second =
+                    new WriteOperatorCoordinator(secondTable, registry)) {
+                second.start();
+                assertThat(scan(second).snapshot().id()).isEqualTo(2L);
+                assertThat(scanGauge(metrics, firstTable, "lastScannedSnapshotId")).isEqualTo(1L);
+                assertThat(scanGauge(metrics, secondTable, "lastScannedSnapshotId")).isEqualTo(2L);
+                assertThat(scanDuration(metrics, firstTable).getCount()).isEqualTo(1L);
+                assertThat(scanDuration(metrics, secondTable).getCount()).isEqualTo(1L);
+            }
+
+            assertThat(firstScanGroup.isClosed()).isFalse();
+            commit(firstTable, 2, GenericRow.of(2L, 4));
+            first.subtaskReset(0, 1);
+            assertThat(scan(first).snapshot().id()).isEqualTo(2L);
+            assertThat(scanGauge(metrics, firstTable, "lastScannedSnapshotId")).isEqualTo(2L);
+            assertThat(scanDuration(metrics, firstTable).getCount()).isEqualTo(2L);
+        }
+    }
+
+    @Test
     void testScanMetricsAreRecreatedAfterCoordinatorClose() throws Exception {
         FileStoreTable table = createTable(1024 * 1024);
         commit(table, 1, GenericRow.of(1L, 3));
@@ -154,9 +193,7 @@ class WriteOperatorCoordinatorTest extends TableTestBase {
             assertThat(scan(coordinator).snapshot().id()).isEqualTo(1L);
             scan(coordinator);
             assertThat(scanGauge(metrics, table, "lastScannedSnapshotId")).isEqualTo(1L);
-            firstDuration =
-                    metrics.getHistogram("paimon", "table", table.name(), "scan", "scanDuration")
-                            .orElseThrow(AssertionError::new);
+            firstDuration = scanDuration(metrics, table);
             assertThat(firstDuration.getCount()).isEqualTo(2L);
         }
 
@@ -167,9 +204,7 @@ class WriteOperatorCoordinatorTest extends TableTestBase {
             coordinator.start();
             assertThat(scan(coordinator).snapshot().id()).isEqualTo(2L);
             assertThat(scanGauge(metrics, table, "lastScannedSnapshotId")).isEqualTo(2L);
-            Histogram duration =
-                    metrics.getHistogram("paimon", "table", table.name(), "scan", "scanDuration")
-                            .orElseThrow(AssertionError::new);
+            Histogram duration = scanDuration(metrics, table);
             assertThat(duration).isNotSameAs(firstDuration);
             assertThat(duration.getCount()).isEqualTo(1L);
         }
@@ -327,12 +362,35 @@ class WriteOperatorCoordinatorTest extends TableTestBase {
     }
 
     private long scanGauge(MetricListener metrics, FileStoreTable table, String name) {
-        return metrics.<Long>getGauge("paimon", "table", table.name(), "scan", name)
+        return metrics.<Long>getGauge(
+                        "paimon",
+                        "database",
+                        table.identifier().getDatabaseName(),
+                        "table",
+                        table.name(),
+                        "scan",
+                        name)
                 .orElseThrow(AssertionError::new)
                 .getValue();
     }
 
+    private Histogram scanDuration(MetricListener metrics, FileStoreTable table) {
+        return metrics.getHistogram(
+                        "paimon",
+                        "database",
+                        table.identifier().getDatabaseName(),
+                        "table",
+                        table.name(),
+                        "scan",
+                        "scanDuration")
+                .orElseThrow(AssertionError::new);
+    }
+
     private FileStoreTable createTable(int pageSize) throws Exception {
+        return createTable(identifier(), pageSize);
+    }
+
+    private FileStoreTable createTable(Identifier identifier, int pageSize) throws Exception {
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.BIGINT())
@@ -343,8 +401,9 @@ class WriteOperatorCoordinatorTest extends TableTestBase {
                         .option(CoreOptions.WRITE_ONLY.key(), "true")
                         .option(SINK_WRITER_COORDINATOR_PAGE_SIZE.key(), pageSize + " b")
                         .build();
-        catalog.createTable(identifier(), schema, false);
-        return getTableDefault();
+        catalog.createDatabase(identifier.getDatabaseName(), true);
+        catalog.createTable(identifier, schema, false);
+        return getTable(identifier);
     }
 
     private void commit(FileStoreTable table, long identifier, InternalRow... rows)

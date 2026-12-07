@@ -141,7 +141,13 @@ class TableWriteCoordinatorTest extends TableTestBase {
         verify(scan, times(scanDataFileMetas ? 1 : 0)).plan();
         assertThat(
                         metrics.getHistogram(
-                                        "paimon", "table", table.name(), "scan", "scanDuration")
+                                        "paimon",
+                                        "database",
+                                        table.identifier().getDatabaseName(),
+                                        "table",
+                                        table.name(),
+                                        "scan",
+                                        "scanDuration")
                                 .orElseThrow(AssertionError::new)
                                 .getCount())
                 .isEqualTo(scanDataFileMetas ? 1 : 0);

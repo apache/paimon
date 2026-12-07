@@ -339,12 +339,26 @@ public class FileStoreSourceMetricsTest {
     }
 
     private Gauge<Long> scanGauge(MetricListener metrics, String name) {
-        return metrics.<Long>getGauge("paimon", "table", table.name(), "scan", name)
+        return metrics.<Long>getGauge(
+                        "paimon",
+                        "database",
+                        table.identifier().getDatabaseName(),
+                        "table",
+                        table.name(),
+                        "scan",
+                        name)
                 .orElseThrow(AssertionError::new);
     }
 
     private Histogram scanDuration(MetricListener metrics) {
-        return metrics.getHistogram("paimon", "table", table.name(), "scan", "scanDuration")
+        return metrics.getHistogram(
+                        "paimon",
+                        "database",
+                        table.identifier().getDatabaseName(),
+                        "table",
+                        table.name(),
+                        "scan",
+                        "scanDuration")
                 .orElseThrow(AssertionError::new);
     }
 
