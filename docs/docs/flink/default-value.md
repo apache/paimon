@@ -27,9 +27,8 @@ under the License.
 Paimon allows specifying default values for columns. When users write to these tables without explicitly providing
 values for certain columns, Paimon automatically generates default values for these columns.
 
-Standard writes also replace an explicit `NULL` with the configured default.
-[Sparse Update](../primary-key-table/merge-engine/#sparse-update) upserts preserve explicit
-`NULL` and apply defaults to omitted columns when creating a new row. See
+An explicit `NULL` is also replaced by the configured default for supported writes. Do not use
+this feature when `NULL` must remain distinct from an omitted value. See
 [alter_column_default_value](./procedures/table-operations#alter_column_default_value) for the procedure signature.
 
 ## Create Table
@@ -63,7 +62,8 @@ CALL sys.alter_column_default_value('default.my_table', 'nested', '{42, default_
 
 ## Insert Table
 
-In standard SQL table writes, an input `NULL` is replaced by the column's configured default.
+For SQL commands that execute table writes, such as the `INSERT`, `UPDATE`, and `MERGE` commands, `NULL` value is
+parsed into the default value specified for the corresponding column.
 
 For example:
 

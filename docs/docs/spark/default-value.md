@@ -33,9 +33,6 @@ This applies to writes from SQL and the DataFrame API. `NOT NULL` constraints ar
 Paimon's write-time default substitution, so a null value in a `NOT NULL` column is rejected even
 if the column has a default.
 
-[Sparse Update](../primary-key-table/merge-engine/#sparse-update) upserts preserve explicit
-`NULL`. They apply defaults to omitted columns when a key is first written.
-
 ## Create Table
 
 Defaults can be scalar values or values of complex types:
