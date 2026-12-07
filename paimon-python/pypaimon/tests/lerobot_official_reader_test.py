@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import io
 import json
 import pickle
 import shutil
@@ -23,6 +24,9 @@ from contextlib import closing
 from unittest.mock import patch
 
 import pytest
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 if sys.version_info < (3, 12):
     pytest.skip("Official Dataset reader integration requires LeRobot 0.7.", allow_module_level=True)
@@ -125,3 +129,127 @@ def test_official_info_preserves_source_extensions_and_defaults(tmp_path):
         exported["vendor_extra"]["labels"].append("copy")
         assert info.vendor_extra == original["vendor_extra"]
     assert json.loads(rows(conn, "robot_datasets")["info"][0].as_py()) == original
+
+
+def _depth_source(root, unit):
+    image = pytest.importorskip("PIL.Image")
+    uri = source(root)
+    scale = 1000 if unit == "mm" else 1
+    payloads = []
+    for value in range(1, 6):
+        output = io.BytesIO()
+        image.fromarray(np.full((2, 3), value * scale, dtype=np.uint16)).save(output, format="PNG")
+        payloads.append({"bytes": output.getvalue(), "path": None})
+    path = root / "data/chunk-000/file-000.parquet"
+    data = pq.read_table(path)
+    data = data.append_column("depth", pa.array(payloads, type=pa.struct([
+        ("bytes", pa.binary()), ("path", pa.string())])))
+    pq.write_table(data, path)
+    path = root / "meta/info.json"
+    info = json.loads(path.read_text())
+    info["features"]["depth"] = {
+        "dtype": "image", "shape": [2, 3, 1], "names": ["height", "width", "channels"],
+        "info": {"is_depth_map": True, "depth_unit": unit},
+    }
+    path.write_text(json.dumps(info))
+    path = root / "meta/stats.json"
+    stats = json.loads(path.read_text())
+    stats["depth"] = {name: [[[value * scale]]] for name, value in (
+        ("min", 1), ("max", 5), ("mean", 3), ("std", np.sqrt(2)), ("q50", 3))}
+    stats["depth"]["count"] = [5]
+    path.write_text(json.dumps(stats))
+    return uri
+
+
+@pytest.mark.parametrize("combined", [False, True])
+@pytest.mark.parametrize("stored_unit", ["m", "mm"])
+@pytest.mark.parametrize("output_unit", [None, "m", "mm"])
+def test_official_depth_units_match_pixels_and_statistics(tmp_path, combined, stored_unit, output_unit):
+    import torch
+
+    inputs = [_depth_source(tmp_path / name, stored_unit) for name in ("a", "b")]
+    options = {} if output_unit is None else {"depth_output_unit": output_unit}
+    reference = LeRobotDataset("depth", root=tmp_path / "a", video_backend="pyav", **options)
+    expected = reference[0]["depth"]
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", inputs)
+    stored_stats = rows(conn, "robot_datasets")["stats"].to_pylist()
+    dataset_type = pm.PaimonMultiLeRobotDataset if combined else pm.PaimonLeRobotDataset
+    selection = {} if combined else {"dataset_index": 1}
+    with closing(dataset_type(conn.get_table("robot_frames"), **selection, **options)) as dataset:
+        assert dataset.depth_output_unit == reference.depth_output_unit
+        torch.testing.assert_close(dataset[0]["depth"], expected)
+        for item in dataset.__getitems__([0, 6 if combined else 1, 0]):
+            torch.testing.assert_close(item["depth"], reference[int(item["frame_index"])]["depth"])
+        for batch in (next(iter(DataLoader(dataset, batch_size=2))),
+                      next(iter(dataset.to_dataloader(batch_size=2)))):
+            torch.testing.assert_close(batch["depth"][0], expected)
+        stats = dataset.meta.stats["depth"]
+        assert dataset.meta.stats["depth"] is stats
+        names = ("min", "max", "mean", "std", "count") if combined else reference.meta.stats["depth"]
+        for name in names:
+            value = reference.meta.stats["depth"][name]
+            expected_stat = value * (2 if combined and name == "count" else 1)
+            np.testing.assert_allclose(stats[name], expected_stat)
+        with closing(pickle.loads(pickle.dumps(dataset))) as restored:
+            torch.testing.assert_close(restored[0]["depth"], expected)
+            np.testing.assert_allclose(restored.meta.stats["depth"]["mean"], stats["mean"])
+        wrapped = pm.PaimonLeRobotDataset(dataset.reader, **options)
+        assert wrapped.meta is dataset.meta
+        torch.testing.assert_close(wrapped[0]["depth"], expected)
+        np.testing.assert_allclose(wrapped.meta.stats["depth"]["mean"], stats["mean"])
+        other_unit = "m" if dataset.depth_output_unit == "mm" else "mm"
+        with pytest.raises(ValueError, match="Create a separate reader"):
+            pm.PaimonLeRobotDataset(dataset.reader, depth_output_unit=other_unit)
+    assert rows(conn, "robot_datasets")["stats"].to_pylist() == stored_stats
+
+
+def _reject_depth_rgb_transform(frame):
+    raise AssertionError("RGB transform applied to depth")
+
+
+@pytest.mark.parametrize("combined", [False, True])
+def test_official_depth_windows_skip_rgb_transforms(tmp_path, combined):
+    import torch
+
+    uri = _depth_source(tmp_path / "input", "m")
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri)
+    dataset_type = pm.PaimonMultiLeRobotDataset if combined else pm.PaimonLeRobotDataset
+    with closing(dataset_type(conn.get_table("robot_frames"), image_transforms=_reject_depth_rgb_transform,
+                              delta_timestamps={"depth": [-0.1, 0.0, 0.1]})) as dataset:
+        expected = torch.tensor([1000., 1000., 2000.]).view(3, 1, 1, 1).expand(3, 1, 2, 3)
+        torch.testing.assert_close(dataset[0]["depth"], expected)
+        with closing(pickle.loads(pickle.dumps(dataset))) as restored:
+            np.testing.assert_allclose(restored.meta.stats["depth"]["mean"], [[[3000.]]])
+        batches = list(dataset.to_dataloader(
+            batch_size=2, num_workers=2, multiprocessing_context="spawn"))
+        torch.testing.assert_close(batches[0]["depth"][0], expected)
+        assert sum(len(batch["depth"]) for batch in batches) == len(dataset)
+
+
+@pytest.mark.parametrize("combined", [False, True])
+def test_official_depth_without_dataset_statistics(tmp_path, combined):
+    uri = _depth_source(tmp_path / "input", "m")
+    (tmp_path / "input/meta/stats.json").unlink()
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri)
+    dataset_type = pm.PaimonMultiLeRobotDataset if combined else pm.PaimonLeRobotDataset
+    with closing(dataset_type(conn.get_table("robot_frames"))) as dataset:
+        assert dataset.meta.stats is None
+        assert dataset[0]["depth"].flatten().tolist() == [1000.] * 6
+
+
+def test_official_combined_depth_rejects_mixed_source_units(tmp_path):
+    inputs = [_depth_source(tmp_path / unit, unit) for unit in ("m", "mm")]
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", inputs)
+    with pytest.raises(ValueError, match="Depth feature depth has different units"):
+        pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))
+    with closing(pm.PaimonLeRobotDataset(conn.get_table("robot_frames"), dataset_index=1)) as dataset:
+        assert dataset[0]["depth"].flatten().tolist() == [1000.] * 6
+
+
+def test_official_depth_rejects_invalid_output_unit():
+    with pytest.raises(ValueError, match="depth_output_unit must be"):
+        pm.PaimonLeRobotDataset(None, depth_output_unit="cm")

@@ -18,12 +18,14 @@
 """LeRobot 0.7 Dataset facades for Paimon readers; imported on demand."""
 
 from dataclasses import MISSING, fields
+import json
 
-from lerobot.configs import DEFAULT_DEPTH_UNIT
+from lerobot.configs import DEFAULT_DEPTH_UNIT, DEPTH_METER_UNIT, DEPTH_MILLIMETER_UNIT, is_depth_map
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.dataset_reader import BaseDatasetReader
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.utils import DatasetInfo
+from lerobot.datasets.video_utils import image_depth_units
 
 from pypaimon.multimodal.lerobot.dataset import (
     PaimonDatasetReader,
@@ -59,26 +61,60 @@ class _DatasetInfo(dict):
 
 
 class _DatasetMetadata(_PaimonLeRobotMetadata, LeRobotDatasetMetadata):
-    def __init__(self, metadata):
+    def __init__(self, metadata, depth_output_unit):
         self.__dict__.update(metadata.__dict__)
         self.info = _DatasetInfo(metadata.info)
         self.root = None
+        self._depth_output_unit = depth_output_unit
+        self._depth_stats_pending = bool(self.depth_keys)
+        if self._depth_stats_pending:
+            units = {}
+            for source in self.datasets or ():
+                for key, feature in json.loads(source["info"])["features"].items():
+                    if is_depth_map(feature):
+                        unit = (feature.get("info") or {}).get("depth_unit")
+                        if units.setdefault(key, unit) != unit:
+                            raise ValueError(
+                                "Depth feature %s has different units across Datasets. "
+                                "Read each source separately." % key)
+
+    @_PaimonLeRobotMetadata.stats.getter
+    def stats(self):
+        stats = _PaimonLeRobotMetadata.stats.fget(self)
+        if self.__dict__.pop("_depth_stats_pending", False):
+            self.stats = None if stats is None else dict(stats)
+            self.rescale_depth_stats(self._depth_output_unit)
+        return self.__dict__["stats"]
 
 
 class _PaimonDatasetInit:
     """Bind an opened Paimon reader instead of loading file-based metadata."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, depth_output_unit=DEFAULT_DEPTH_UNIT, **kwargs):
+        if depth_output_unit not in (DEPTH_METER_UNIT, DEPTH_MILLIMETER_UNIT):
+            raise ValueError("depth_output_unit must be 'm' or 'mm'.")
         self._paimon_init(*args, **kwargs)
-        self.meta = _DatasetMetadata(self.reader.meta)
+        if isinstance(self.reader.meta, _DatasetMetadata):
+            if self.reader.meta._depth_output_unit != depth_output_unit:
+                raise ValueError("Create a separate reader to change depth_output_unit.")
+            self.meta = self.reader.meta
+        else:
+            try:
+                self.meta = _DatasetMetadata(self.reader.meta, depth_output_unit)
+            except BaseException:
+                self.reader.close()
+                raise
         self.reader.meta = self.meta
+        self.reader._depth_keys = self.meta.depth_keys
+        self.reader._image_depth_units = image_depth_units(self.meta)
+        self.reader._depth_output_unit = depth_output_unit
         self.repo_id = self.reader.repo_id
         self.revision = self.meta.revision
         self.episodes = self.reader.episodes
         self.root = None
         self.writer = None
         self._is_finalized = False
-        self._depth_output_unit = DEFAULT_DEPTH_UNIT
+        self._depth_output_unit = depth_output_unit
 
     @classmethod
     def create(cls, *args, **kwargs):

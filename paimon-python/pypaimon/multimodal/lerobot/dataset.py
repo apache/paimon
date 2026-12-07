@@ -559,6 +559,9 @@ class PaimonDatasetReader(ABC):
         ) if self.image_transforms is None and plans[0]["windows"] else {}
         visual_windows.update(video_windows)
         duplicates = _duplicate_indices(plans)
+        depth_units = getattr(self, "_image_depth_units", {})
+        if depth_units:
+            from lerobot.datasets.video_utils import convert_image_depth_units
         result = []
         for offset, plan in enumerate(plans):
             item = dict(converted[plan["index"]])
@@ -580,8 +583,12 @@ class PaimonDatasetReader(ABC):
             item.update(plan["padding"])
             if self.image_transforms is not None:
                 for key in self._visual_keys:
-                    if item[key] is not None:
+                    if item[key] is not None and key not in getattr(self, "_depth_keys", ()):
                         item[key] = self.image_transforms(item[key])
+            if depth_units:
+                convert_image_depth_units(
+                    item, {key: unit for key, unit in depth_units.items() if item.get(key) is not None},
+                    self._depth_output_unit)
             result.append(item)
         if return_batch:
             return _collate_lerobot_batch(result, video_windows)
