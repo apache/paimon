@@ -383,16 +383,16 @@ explicit retention period. `IF NOT EXISTS` leaves an existing tag unchanged; `RE
 updates an existing tag.
 
 ```sql
--- create a tag based on the latest snapshot and no retention.
+-- create a tag based on the latest snapshot without an explicit retention (uses tag.default-time-retained if set).
 ALTER TABLE T CREATE TAG `TAG-1`;
 
--- create a tag based on the latest snapshot and no retention if it doesn't exist.
+-- create a tag based on the latest snapshot if it doesn't exist, without an explicit retention (uses tag.default-time-retained if set).
 ALTER TABLE T CREATE TAG IF NOT EXISTS `TAG-1`;
 
 -- create a tag based on the latest snapshot and retain it for 7 day.
 ALTER TABLE T CREATE TAG `TAG-2` RETAIN 7 DAYS;
 
--- create a tag based on snapshot-1 and no retention.
+-- create a tag based on snapshot-1 without an explicit retention (uses tag.default-time-retained if set).
 ALTER TABLE T CREATE TAG `TAG-3` AS OF VERSION 1;
 
 -- create a tag based on snapshot-2 and retain it for 12 hour.
