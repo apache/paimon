@@ -255,7 +255,7 @@ def metadata(conn, suffix):
     if suffix == "info":
         return _merged_source_info(sources, tasks, subtasks)
     if suffix == "stats":
-        return _merged_source_stats(sources, conn.get_table("merged_episodes").raw_table)
+        return _merged_source_stats(sources, conn.get_table("merged_frames").raw_table)
     return {"tasks": tasks, "subtasks": subtasks}[suffix]
 
 
@@ -573,31 +573,131 @@ def test_append_preserves_source_episode_stats(setup):
         dataset.close()
 
 
-def test_legacy_user_read_control_stats_remains_text(setup, monkeypatch):
+@pytest.mark.parametrize("has_stats", [False, True])
+@pytest.mark.parametrize("tag_name", [None, "train"])
+def test_single_source_uses_stored_stats_without_frame_scan(setup, monkeypatch, has_stats, tag_name):
+    pytest.importorskip("datasets")
+    pytest.importorskip("torch")
+    import pickle
+    from pypaimon.multimodal.lerobot import dataset as dataset_module
+
+    conn, sources = setup
+    stats_path = Path(sources[0][7:]) / "meta/stats.json"
+    expected = json.loads(stats_path.read_text()) if has_stats else None
+    if has_stats:
+        expected["index"]["q50"] = [2.]
+        stats_path.write_text(json.dumps(expected))
+    else:
+        stats_path.unlink()
+    conn.load_from_lerobot("robot", sources[0], tag_name="train")
+
+    def unexpected_scan(*args):
+        raise AssertionError("Single-source statistics must not scan frames")
+
+    monkeypatch.setattr(dataset_module, "_frame_control_stats", unexpected_scan)
+    reader = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"), tag_name=tag_name)
+    try:
+        assert int(reader[0]["index"]) == 0
+        assert reader.meta._stats_loader is None
+        for actual in (reader.meta.stats, pickle.loads(pickle.dumps(reader.meta)).stats):
+            if expected is None:
+                assert actual is None
+            else:
+                assert actual.keys() == expected.keys()
+                for name, stats in expected.items():
+                    assert actual[name].keys() == stats.keys()
+                    for key, value in stats.items():
+                        np.testing.assert_allclose(actual[name][key], value)
+    finally:
+        reader.close()
+
+
+def test_reader_control_stats_are_lazy_cached_and_snapshot_bound(setup, monkeypatch, tmp_path):
+    pytest.importorskip("datasets")
+    pytest.importorskip("torch")
+    from pypaimon.multimodal.lerobot import dataset as dataset_module
+
+    conn, sources = setup
+    conn.load_from_lerobot("robot", sources, tag_name="before")
+    original = dataset_module._frame_control_stats
+    scans = []
+
+    def control_stats(*args):
+        scans.append(args[1])
+        return original(*args)
+
+    monkeypatch.setattr(dataset_module, "_frame_control_stats", control_stats)
+    reader = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"))
+    try:
+        assert scans == []
+        assert int(reader[0]["index"]) == 0
+        assert scans == []
+        conn.append_to_lerobot("robot", source(tmp_path / "third"), tag_name="after")
+        stats = reader.meta.stats
+        assert stats["index"]["mean"] == pytest.approx([4.5])
+        assert stats["index"]["count"].tolist() == [10]
+        assert reader.meta.stats is stats
+        assert len(scans) == 1
+        assert reader.meta.__getstate__()["_stats_loader"] is None
+        assert len(scans) == 1
+    finally:
+        reader.close()
+
+    for tag, mean in (("before", 4.5), ("after", 7), (None, 7)):
+        reader = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"), tag_name=tag)
+        try:
+            assert reader.meta.stats["index"]["mean"] == pytest.approx([mean])
+        finally:
+            reader.close()
+
+
+def test_legacy_internal_cache_is_ignored_and_append_keeps_schema(setup, monkeypatch):
+    pytest.importorskip("datasets")
+    pytest.importorskip("torch")
+    conn, sources = setup
+    name = aggregate._READ_CONTROL_STATS_COLUMN
+    plan_merge = aggregate._plan_merge
+
+    def legacy_plan(*args, **kwargs):
+        metadata, stats = plan_merge(*args, **kwargs)
+        table = metadata["datasets_table"]
+        metadata["datasets_table"] = table.set_column(
+            table.schema.get_field_index(name), table.schema.field(name),
+            pa.array(["invalid legacy cache"] * table.num_rows))
+        return metadata, stats
+
+    with monkeypatch.context() as old_writer:
+        old_writer.setattr(aggregate, "_DATASETS_SCHEMA", aggregate._DATASETS_SCHEMA.append(
+            pa.field(name, pa.string(), metadata={b"description":
+                     aggregate._READ_CONTROL_STATS_DESCRIPTION.encode("utf-8")})))
+        old_writer.setattr(aggregate, "_plan_merge", legacy_plan)
+        conn.load_from_lerobot("robot", sources[0], tag_name="before")
+
+    conn.append_to_lerobot("robot", sources[1], tag_name="after")
+    datasets = rows(conn, "robot_datasets").sort_by("id")
+    assert datasets[name].to_pylist() == ["invalid legacy cache", None]
+    assert len(datasets.column_names) == 7
+    for tag, mean in (("before", 2), ("after", 4.5)):
+        reader = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"), tag_name=tag)
+        try:
+            assert reader.meta.stats["index"]["mean"] == pytest.approx([mean])
+        finally:
+            reader.close()
+
+
+def test_user_read_control_stats_remains_text(setup):
     pytest.importorskip("datasets")
     pytest.importorskip("torch")
     conn, sources = setup
     for uri in sources:
         (Path(uri[7:]) / "notes.txt").write_text("ordinary text")
     extra = {"read_control_stats": "notes.txt"}
-    with monkeypatch.context() as old_writer:
-        schema = aggregate._DATASETS_SCHEMA
-        old_writer.setattr(aggregate, "_DATASETS_SCHEMA", schema.remove(
-            schema.get_field_index(aggregate._READ_CONTROL_STATS_COLUMN)))
-        old_writer.setattr(aggregate, "_store_read_control_stats", lambda metadata, plans: None)
-        conn.load_from_lerobot("robot", sources[0], extra_dataset_fields=extra)
+    conn.load_from_lerobot("robot", sources[0], extra_dataset_fields=extra)
 
     conn.append_to_lerobot("robot", sources[1], extra_dataset_fields=extra)
     datasets = rows(conn, "robot_datasets")
     assert datasets["read_control_stats"].to_pylist() == ["ordinary text"] * 2
-    assert aggregate._READ_CONTROL_STATS_COLUMN in datasets.column_names
-    assert sum(value is not None for value in
-               datasets[aggregate._READ_CONTROL_STATS_COLUMN].to_pylist()) == 1
-    from pypaimon.multimodal.table import _target_schema
-    field = _target_schema(conn.get_table("robot_datasets").raw_table).field(
-        aggregate._READ_CONTROL_STATS_COLUMN)
-    assert (field.metadata or {}).get(b"description") == \
-        aggregate._READ_CONTROL_STATS_DESCRIPTION.encode("utf-8")
+    assert aggregate._READ_CONTROL_STATS_COLUMN not in datasets.column_names
     reader = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"))
     try:
         assert reader.reader.meta.stats["index"]["mean"] == pytest.approx([4.5])
@@ -606,17 +706,12 @@ def test_legacy_user_read_control_stats_remains_text(setup, monkeypatch):
         reader.close()
 
 
-def test_append_rejects_legacy_user_column_named_internal_stats(setup, monkeypatch):
+def test_append_rejects_legacy_user_column_named_internal_stats(setup):
     conn, sources = setup
     path = Path(sources[0][7:]) / "notes.txt"
     path.write_text("ordinary text")
     name = aggregate._READ_CONTROL_STATS_COLUMN
-    with monkeypatch.context() as old_writer:
-        schema = aggregate._DATASETS_SCHEMA
-        old_writer.setattr(aggregate, "_DATASETS_SCHEMA", schema.remove(
-            schema.get_field_index(name)))
-        old_writer.setattr(aggregate, "_store_read_control_stats", lambda metadata, plans: None)
-        conn.load_from_lerobot("robot", sources[0], extra_dataset_fields={name: "notes.txt"})
+    conn.load_from_lerobot("robot", sources[0], extra_dataset_fields={name: "notes.txt"})
 
     with pytest.raises(ValueError, match="existing column is user-defined"):
         conn.append_to_lerobot("robot", sources[1])
@@ -793,8 +888,7 @@ def test_merge_numbering_stats_and_training(setup, import_parallelism):
     assert "source_frame_to_index" not in episodes.column_names
     datasets = rows(conn, "merged_datasets").sort_by("id")
     assert datasets.column_names == [
-        "id", "name", "info", "tasks", "subtasks", "stats",
-        aggregate._READ_CONTROL_STATS_COLUMN]
+        "id", "name", "info", "tasks", "subtasks", "stats"]
     assert datasets["name"].to_pylist() == [None, None]
     assert "fps" not in datasets.column_names
     assert [json.loads(value)["fps"] for value in datasets["info"].to_pylist()] == [10, 10]
@@ -891,7 +985,7 @@ def test_merge_keeps_source_specific_episode_statistics_in_variant(setup):
     from pypaimon.multimodal.lerobot.dataset import _merged_source_stats
     merged_stats = _merged_source_stats(
         rows(conn, "merged_datasets").to_pylist(),
-        conn.get_table("merged_episodes").raw_table)
+        conn.get_table("merged_frames").raw_table)
     np.testing.assert_allclose(merged_stats["index"]["mean"], [4.5])
 
 

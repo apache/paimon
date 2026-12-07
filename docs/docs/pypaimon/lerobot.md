@@ -192,9 +192,10 @@ conn.load_from_lerobot(
 )
 ```
 
-Each source has one row in `_datasets`. Episode `stats` preserves the source
-values; `_datasets.__paimon_lerobot_read_control_stats` stores derived statistics for the
-combined training reader.
+Each source has one row in `_datasets`; Dataset and Episode `stats` retain their
+source values. For a group with one source, `meta.stats` uses the stored Dataset
+statistics directly. For multiple sources, remapped index statistics are computed
+on first access and cached in memory.
 `dataset_name` accepts a string for one source or a list/tuple with one label per
 source in input order. Omitted names are null, and duplicate labels do not merge
 sources. [Dataset fields](#dataset-fields) describes the retained source metadata.
