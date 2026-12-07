@@ -21,6 +21,7 @@ package org.apache.paimon.operation;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.CoreOptions.DataEvolutionMetadataMemoryMode;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.catalog.TableQueryAuthResult;
 import org.apache.paimon.data.BinaryArray;
 import org.apache.paimon.data.BinaryArrayWriter;
@@ -101,6 +102,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Real-manifest semantic checks for incremental DE group production, not SQL capacity tests. */
 class DataEvolutionIncrementalScanTest {
+
+    private static final Identifier TABLE_IDENTIFIER =
+            Identifier.create("default", "incremental-fixture");
 
     @TempDir Path directory;
 
@@ -581,7 +585,7 @@ class DataEvolutionIncrementalScanTest {
         assertThat(fixture.manifests).extracting(ManifestFileMeta::maxRowId).containsOnly(127L);
         CapturingRegistry metrics = new CapturingRegistry();
         DataEvolutionFileStoreScan scan = fixture.scan(true);
-        scan.withMetrics(new ScanMetrics(metrics, "fixture"));
+        scan.withMetrics(new ScanMetrics(metrics, TABLE_IDENTIFIER));
         Path metadata = Files.createDirectory(directory.resolve("limit-prefix-metadata"));
         try (ObservedIOManager io = fixture.io();
                 DataFileMetaStore store =
@@ -789,12 +793,12 @@ class DataEvolutionIncrementalScanTest {
                 entry("skip.parquet", 10L, 2, 2, "a", 2, 1, 1, 0, 0));
         CapturingRegistry originalMetrics = new CapturingRegistry();
         DataEvolutionFileStoreScan original = fixture.scan();
-        original.withMetrics(new ScanMetrics(originalMetrics, "fixture"));
+        original.withMetrics(new ScanMetrics(originalMetrics, TABLE_IDENTIFIER));
         original.withDataFileNameFilter(name -> name.startsWith("keep"));
         original.plan();
         CapturingRegistry incrementalMetrics = new CapturingRegistry();
         DataEvolutionFileStoreScan incremental = fixture.scan();
-        incremental.withMetrics(new ScanMetrics(incrementalMetrics, "fixture"));
+        incremental.withMetrics(new ScanMetrics(incrementalMetrics, TABLE_IDENTIFIER));
         incremental.withDataFileNameFilter(name -> name.startsWith("keep"));
         try (ObservedIOManager io = fixture.io()) {
             List<List<String>> accepted = new ArrayList<>();
@@ -1204,7 +1208,7 @@ class DataEvolutionIncrementalScanTest {
                     (target, predicate) ->
                             ((DataEvolutionFileStoreScan) target).withFilter(predicate),
                     paths,
-                    "incremental-fixture",
+                    TABLE_IDENTIFIER,
                     null,
                     null);
         }
