@@ -28,6 +28,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.statistics.SimpleColStatsCollector;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.RowType;
@@ -44,6 +45,7 @@ import org.apache.parquet.column.statistics.LongStatistics;
 import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
+import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Type;
@@ -53,10 +55,11 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.stream.Collectors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 
 import static org.apache.paimon.format.parquet.ParquetUtil.assertStatsClass;
@@ -107,15 +110,48 @@ public class ParquetSimpleStatsExtractor implements SimpleStatsExtractor {
     }
 
     @Override
-    public Optional<List<String>> physicalFieldNames(FileIO fileIO, Path path, long length)
+    public Optional<RowType> physicalRowType(FileIO fileIO, Path path, long length)
             throws IOException {
+        List<Type> columns;
         try (ParquetFileReader reader =
                 ParquetUtil.getParquetReader(fileIO, path, length, options)) {
-            return Optional.of(
-                    reader.getFooter().getFileMetaData().getSchema().getFields().stream()
-                            .map(Type::getName)
-                            .collect(Collectors.toList()));
+            columns = reader.getFooter().getFileMetaData().getSchema().getFields();
         }
+        List<DataField> fields = new ArrayList<>();
+        for (Type column : columns) {
+            fields.add(skeleton(column));
+        }
+        try {
+            return Optional.of(new RowType(fields));
+        } catch (IllegalArgumentException e) {
+            // the names do not form a row type, e.g. a name is duplicated
+            return Optional.empty();
+        }
+    }
+
+    private static DataField skeleton(Type column) {
+        try {
+            return ParquetSchemaConverter.convertToPaimonField(
+                    withFieldIds(column, new AtomicInteger()));
+        } catch (RuntimeException e) {
+            // the column has a type or a layout which Paimon does not convert, so only its name
+            // is checked
+            return new DataField(0, column.getName(), DataTypes.STRING());
+        }
+    }
+
+    /** The converter needs field ids, which the files of other systems do not have. */
+    private static Type withFieldIds(Type type, AtomicInteger fieldIds) {
+        int id = fieldIds.getAndIncrement();
+        if (type.isPrimitive()) {
+            return type.withId(id);
+        }
+        GroupType group = type.asGroupType();
+        List<Type> fields = new ArrayList<>();
+        for (Type field : group.getFields()) {
+            fields.add(withFieldIds(field, fieldIds));
+        }
+        return group.withNewFields(fields).withId(id);
     }
 
     @Override

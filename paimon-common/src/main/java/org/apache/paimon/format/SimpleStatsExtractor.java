@@ -20,12 +20,12 @@ package org.apache.paimon.format;
 
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Pair;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
-import java.util.List;
 import java.util.Optional;
 
 /** Extracts statistics directly from file. */
@@ -55,11 +55,13 @@ public interface SimpleStatsExtractor {
             throws IOException;
 
     /**
-     * Returns the names of the top level columns which the file itself stores, or empty if the
-     * format does not store them. A file written by another system can store other names than the
-     * table, which Paimon would read as null because it reads the columns by name.
+     * Returns the structure which the file itself stores, or empty if the format does not store the
+     * names or they can not be told. A file written by another system can store other field names
+     * than the table, which Paimon would read as null because it reads the fields by name. Only the
+     * names and the nesting of rows, arrays and maps are meaningful, the other types are
+     * placeholders.
      */
-    default Optional<List<String>> physicalFieldNames(FileIO fileIO, Path path, long length)
+    default Optional<RowType> physicalRowType(FileIO fileIO, Path path, long length)
             throws IOException {
         return Optional.empty();
     }

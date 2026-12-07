@@ -29,12 +29,19 @@ class CloneProcedureTest extends CloneProcedureTestBase {
    * Replaces the data file of a table by a file with one row written by Spark, so that the file has
    * other column names than the table.
    */
-  private def replaceDataFile(table: String, format: String, selectExpr: String): Unit = {
+  private def replaceDataFile(table: String, format: String, selectExprs: String*): Unit = {
     val dir = partitionDir(table, "")
+    Files.createDirectories(dir.toPath)
     withTempDir {
       tmp =>
         val written = new File(tmp, "written")
-        spark.range(1).selectExpr(selectExpr).coalesce(1).write.format(format).save(written.getPath)
+        spark
+          .range(1)
+          .selectExpr(selectExprs: _*)
+          .coalesce(1)
+          .write
+          .format(format)
+          .save(written.getPath)
         dir.listFiles().filter(_.getName.startsWith("part-")).foreach(f => Files.delete(f.toPath))
         val file = written.listFiles().filter(_.getName.startsWith("part-")).head
         Files.copy(file.toPath, new File(dir, file.getName).toPath)
@@ -218,51 +225,127 @@ class CloneProcedureTest extends CloneProcedureTestBase {
     }
   }
 
-  test("Clone procedure: a file with columns which Paimon would read as null is rejected") {
-    // Spark and Hive read the columns of these files as the column id, by position or ignoring
-    // the case, but Paimon reads the columns by name
-    Seq("orc" -> "_col0", "parquet" -> "ID").foreach {
-      case (format, physicalColumn) =>
-        val name = s"clone_unreadable_$format"
+  /**
+   * A file which Spark and Hive read as the columns of the table, by position or ignoring the case,
+   * but which Paimon would read as null because it reads the columns by name.
+   *
+   * @param what
+   *   the unreadable column
+   * @param columns
+   *   the columns of the table
+   * @param written
+   *   the expressions of the columns of the file
+   * @param targetRow
+   *   the row of the target, which must survive the failed clone
+   * @param name
+   *   the name of the column in the message
+   */
+  private case class UnreadableFile(
+      format: String,
+      what: String,
+      columns: String,
+      written: Seq[String],
+      targetRow: String,
+      name: String)
+
+  private val unreadableFiles: Seq[UnreadableFile] =
+    Seq(
+      UnreadableFile(
+        "orc",
+        "positional column",
+        "id INT",
+        Seq("CAST(42 AS INT) AS `_col0`"),
+        "99",
+        "_col0"),
+      UnreadableFile(
+        "parquet",
+        "column which differs by case",
+        "id INT",
+        Seq("CAST(42 AS INT) AS `ID`"),
+        "99",
+        "ID")
+    ) ++ Seq("orc", "parquet").flatMap {
+      format =>
+        Seq(
+          UnreadableFile(
+            format,
+            "struct field which differs by case",
+            "id INT, s STRUCT<a: INT>",
+            Seq("CAST(42 AS INT) AS id", "named_struct('A', CAST(7 AS INT)) AS s"),
+            "99, NULL",
+            "s.A"
+          ),
+          UnreadableFile(
+            format,
+            "struct field in an array which differs by case",
+            "id INT, s ARRAY<STRUCT<a: INT>>",
+            Seq("CAST(42 AS INT) AS id", "array(named_struct('A', CAST(7 AS INT))) AS s"),
+            "99, NULL",
+            "s.element.A"
+          ),
+          UnreadableFile(
+            format,
+            "struct field in a map which differs by case",
+            "id INT, s MAP<STRING, STRUCT<a: INT>>",
+            Seq("CAST(42 AS INT) AS id", "map('k', named_struct('A', CAST(7 AS INT))) AS s"),
+            "99, NULL",
+            "s.value.A"
+          )
+        )
+    }
+
+  unreadableFiles.zipWithIndex.foreach {
+    case (file, i) =>
+      test(s"Clone procedure: a file with a ${file.what} is rejected (${file.format})") {
+        val name = s"clone_unreadable_$i"
         val source = s"$sparkCatalogName.$hiveDbName.${name}_src"
         val target = s"paimon.$dbName0.${name}_dst"
         withTable(source, target) {
-          sql(s"CREATE TABLE $source (id INT) USING $format")
-          sql(s"INSERT INTO $source VALUES (1)")
-          replaceDataFile(source, format, s"CAST(42 AS INT) AS `$physicalColumn`")
+          sql(s"CREATE TABLE $source (${file.columns}) USING ${file.format}")
+          replaceDataFile(source, file.format, file.written: _*)
           checkAnswer(sql(s"SELECT id FROM $source"), Row(42) :: Nil)
           sql(s"""
-                 |CREATE TABLE $target (id INT)
-                 |TBLPROPERTIES ('bucket' = '-1', 'file.format' = '$format')
+                 |CREATE TABLE $target (${file.columns})
+                 |TBLPROPERTIES ('bucket' = '-1', 'file.format' = '${file.format}')
                  |""".stripMargin)
-          sql(s"INSERT INTO $target VALUES (99)")
+          sql(s"INSERT INTO $target SELECT ${file.targetRow}")
           val filesBefore = dataFiles(tableDir(s"${name}_dst"))
 
           val e = intercept[Exception](clone(s"${name}_src", s"${name}_dst", "copy_files => true"))
 
-          assert(e.getMessage.contains(physicalColumn))
+          assert(e.getMessage.contains(file.name))
           // the data of the target is not overwritten and no copied file is left
           checkAnswer(sql(s"SELECT id FROM $target"), Row(99) :: Nil)
           assert(dataFiles(tableDir(s"${name}_dst")) == filesBefore)
         }
-    }
+      }
   }
 
-  test("Clone procedure: a column which a file does not have is read as null") {
-    val source = s"$sparkCatalogName.$hiveDbName.clone_src_absent"
-    val target = s"paimon.$dbName0.clone_dst_absent"
-    withTable(source, target) {
-      sql(s"CREATE TABLE $source (id INT, extra STRING) USING parquet")
-      sql(s"INSERT INTO $source VALUES (1, 'x')")
-      // a file which was written before the column extra was added
-      replaceDataFile(source, "parquet", "CAST(42 AS INT) AS id")
-      checkAnswer(sql(s"SELECT id, extra FROM $source"), Row(42, null) :: Nil)
+  Seq("orc", "parquet").foreach {
+    format =>
+      test(
+        s"Clone procedure: a column or a field which a file does not have is read as null ($format)") {
+        val source = s"$sparkCatalogName.$hiveDbName.clone_src_absent_$format"
+        val target = s"paimon.$dbName0.clone_dst_absent_$format"
+        withTable(source, target) {
+          sql(
+            s"CREATE TABLE $source (id INT, extra STRING, s STRUCT<a: INT, b: INT>) USING $format")
+          // A file which was written before the column extra and the field b were added, and which
+          // has a field zz that the table does not have
+          replaceDataFile(
+            source,
+            format,
+            "CAST(42 AS INT) AS id",
+            "named_struct('a', CAST(7 AS INT), 'zz', CAST(9 AS INT)) AS s")
+          val expected = Row(42, null, 7, null) :: Nil
+          checkAnswer(sql(s"SELECT id, extra, s.a, s.b FROM $source"), expected)
 
-      checkAnswer(
-        clone("clone_src_absent", "clone_dst_absent", "copy_files => true"),
-        Row(true) :: Nil)
+          checkAnswer(
+            clone(s"clone_src_absent_$format", s"clone_dst_absent_$format", "copy_files => true"),
+            Row(true) :: Nil)
 
-      checkAnswer(sql(s"SELECT id, extra FROM $target"), Row(42, null) :: Nil)
-    }
+          checkAnswer(sql(s"SELECT id, extra, s.a, s.b FROM $target"), expected)
+        }
+      }
   }
 }
