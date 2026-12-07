@@ -197,9 +197,7 @@ conn.load_from_lerobot(
 )
 ```
 
-Each source has one row in `_datasets`. Single-source readers use its original
-Dataset statistics. `PaimonMultiLeRobotDataset` provides combined metadata and
-statistics for all sources; Episode `stats` preserves the source values.
+Each source retains its own `_datasets` row and original Episode statistics.
 `dataset_name` accepts a string for one source or a list/tuple with one label per
 source in input order. Omitted names are null, and duplicate labels do not merge
 sources. [Dataset fields](#dataset-fields) describes the retained source metadata.
@@ -218,10 +216,8 @@ duplicates; frames may use a subset of those tasks. Repeated task/subtask text
 in a source vocabulary is rejected to avoid ambiguous frame IDs.
 
 Sources may use different robot types and frame rates. Each source retains its
-original feature definitions in `_datasets.info`. Use
-`PaimonMultiLeRobotDataset` to train from mixed-FPS groups. For one source, use
-`PaimonLeRobotDataset` with its stored `dataset_id` UUID or `dataset_index=N`
-(position in UUID order). Frame-rate handling is automatic.
+original feature definitions in `_datasets.info`. See
+[training](#train-with-paimon-lerobot-data) for source selection and combined reads.
 
 ### Preview an import
 
@@ -627,24 +623,18 @@ including time windows. Missing labels use `-1` with a false mask; individual
 sample reads retain `None`. Only nulls are marked missing.
 If a source feature uses the mask name, underscores are prepended until the name is unused.
 
-For map-style training, pass an image- or video-backed table group with LeRobot
-Episode and Dataset companions to `PaimonLeRobotDataset`.
-A group with multiple sources requires `dataset_id="<Dataset UUID>"` or
-`dataset_index=N`. Indices, Episode selection, and metadata stay source-local.
-Use `PaimonMultiLeRobotDataset` for combined training with global indices and
-merged metadata.
-With LeRobot 0.7, both use the official `LeRobotDataset` API and Paimon readers
-implementing `BaseDatasetReader`. LeRobot 0.4 keeps the existing facade.
+`PaimonLeRobotDataset` reads one source with local indices and metadata. For a
+multi-source group, select `dataset_id` (stored UUID) or `dataset_index` (position
+in UUID order). `PaimonMultiLeRobotDataset` combines sources with global indices
+and merged metadata. Both inherit the official `LeRobotDataset` on LeRobot 0.7;
+LeRobot 0.4 keeps the existing facade.
 
 ```python
 from pypaimon.multimodal import PaimonLeRobotDataset, PaimonMultiLeRobotDataset
 
 table = conn.get_table("robot_data_frames")
-dataset = PaimonLeRobotDataset(
-    table,
-    tag_name=tag,
-)
-# To combine the group: dataset = PaimonMultiLeRobotDataset(table, tag_name=tag)
+dataset = PaimonLeRobotDataset(table, dataset_index=0, tag_name=tag)
+# Combined view: dataset = PaimonMultiLeRobotDataset(table, tag_name=tag)
 loader = dataset.to_dataloader(
     batch_size=32,
     shuffle=True,
@@ -655,18 +645,11 @@ loader = dataset.to_dataloader(
 `to_dataloader` writes decoded video windows directly into shared worker
 batches, avoiding a second full-resolution copy during collation.
 
-Pass `dataset_index` to read one source. Its feature statistics come from
-`meta/stats.json`, and its control statistics reflect the group-wide frame,
-Episode, task, and subtask indices emitted by the reader. A source without
-statistics returns `None` for `dataset.meta.stats`. Check the relevant feature
-statistics before using a normalizer such as `MEAN_STD`.
-
-For whole-group reads, accessing `dataset.meta.stats` merges the Dataset
-summaries. This requires compatible `min`, `max`, `mean`, `std`, and positive
-integer `count` values for each feature being merged. An incomplete or invalid
-summary raises an error that identifies the source and feature. If every
-Dataset lacks statistics, `dataset.meta.stats` is `None`. Frame reads can run
-without accessing statistics.
+Single-source `meta.stats` uses source-local statistics; it is `None` if the
+source has no Dataset statistics. Combined reads merge summaries on first access,
+requiring compatible `min`, `max`, `mean`, `std`, and positive integer `count` for
+merged features. Errors identify the source and feature. If all sources lack
+statistics, `meta.stats` is `None`. Frame reads remain available without statistics.
 
 Without `tag_name`, the latest snapshots are used. Frame lookups use the BTree
 on `index`; payloads remain lazy. Ordinary MP4 sample tables locate target frames and GOPs; other videos use the
