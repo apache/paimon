@@ -194,8 +194,10 @@ from the manifest counts.
 
 All integers and IEEE 754 doubles use big-endian byte order. The file starts with
 tree pages and ends with a 104-byte footer after the row-ID bitmap blocks. The
-writer appends full pages as they form and keeps one pending page per level.
-It also stores the footer bytes in `GlobalIndexIOMeta.metadata` for file pruning.
+writer appends full leaf pages as they form and keeps their bounding boxes and
+page IDs in memory. It writes the final leaf page and then packs the summaries
+one level at a time, ending with the root. It also stores the footer bytes in
+`GlobalIndexIOMeta.metadata` for file pruning.
 A manifest entry records the number of source rows in that physical file,
 including null and empty geometries.
 

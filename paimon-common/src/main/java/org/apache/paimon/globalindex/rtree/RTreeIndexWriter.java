@@ -56,13 +56,9 @@ import static org.apache.paimon.utils.Preconditions.checkState;
  *        +--------------------------+
  *        | P6      Root page        |----> Spatial lookup starts here
  *        +--------------------------+----+
- *        | P5      Branch page      |    |
+ *        | P5, P4  Branch pages     |    +--> Follow intersecting child boxes
  *        +--------------------------+    |
- *        | P4, P3  Leaf pages       |    +--> Follow intersecting child boxes
- *        +--------------------------+    |
- *        | P2      Branch page      |    |
- *        +--------------------------+    |
- *        | P1, P0  Leaf pages       |    |
+ *        | P3..P0  Leaf pages       |    |
  * Byte 0 +--------------------------+----+
  * </pre>
  *
@@ -81,20 +77,20 @@ import static org.apache.paimon.utils.Preconditions.checkState;
  *
  *                        P6 (root)
  *                       /         \
- *                 P2 (branch)   P5 (branch)      entry = (child bbox, child page ID)
+ *                 P4 (branch)   P5 (branch)      entry = (child bbox, child page ID)
  *                  /     \       /     \
- *                P0      P1    P3      P4        entry = (geometry bbox, relative row ID)
+ *                P0      P1    P2      P3        entry = (geometry bbox, relative row ID)
  * </pre>
  *
- * <p><b>Write.</b> The caller supplies envelopes in Hilbert order. Once P0 and P1 have been
- * written, their bounding boxes and page IDs fill P2, so P2 is appended before P3. Only one
- * unfinished page per level is needed during packing. {@link #finish()} flushes partial pages, then
- * writes the two row-ID bitmaps and the footer. A NULL geometry contributes only to the NULL
- * bitmap, and an empty geometry contributes only to the non-NULL bitmap.
+ * <p><b>Write.</b> The caller supplies envelopes in Hilbert order. The writer appends each full
+ * leaf page and keeps its bounding box and page ID in memory. {@link #finish()} writes the final
+ * leaf page, if any, and packs the leaf summaries into P4 and P5. Their summaries form P6, the
+ * root. The writer then appends the row-ID bitmaps and the footer. A NULL geometry contributes only
+ * to the NULL bitmap, and an empty geometry contributes only to the non-NULL bitmap.
  *
  * <p><b>Read.</b> The manifest holds a copy of the footer so the reader can prune files by bounding
  * box. On opening a file it checks the footer at EOF. The last page of a non-empty tree is its
- * root. A query intersecting only P2's branch descends from P6 to P2, then tests the child boxes
+ * root. A query intersecting only P4's branch descends from P6 to P4, then tests the child boxes
  * there before reading P0 or P1. Each page starts at {@code pageId * (12 + 40 * pageCapacity)}. For
  * a null predicate the footer's bitmap lengths let the reader go straight to the requested bitmap.
  */
@@ -103,7 +99,8 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
     private final String filePath;
     private final PositionOutputStream out;
     private final int pageSize;
-    private final List<List<Entry>> pending = new ArrayList<>();
+    private final List<Entry> leafEntries = new ArrayList<>();
+    private final List<Entry> leafPages = new ArrayList<>();
     private final RoaringNavigableMap64 nulls = new RoaringNavigableMap64();
     private final RoaringNavigableMap64 nonNulls = new RoaringNavigableMap64();
 
@@ -144,8 +141,11 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
 
         items++;
         bounds = bounds.union(envelope);
+        leafEntries.add(new Entry(envelope, relativeRowId));
         try {
-            addEntry(0, new Entry(envelope, relativeRowId));
+            if (leafEntries.size() == pageSize) {
+                flushLeafPage();
+            }
         } catch (IOException e) {
             try {
                 close();
@@ -184,32 +184,31 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
         }
     }
 
-    private void addEntry(int level, Entry entry) throws IOException {
-        if (pending.size() == level) {
-            pending.add(new ArrayList<>());
-        }
-        List<Entry> page = pending.get(level);
-        page.add(entry);
-        if (page.size() == pageSize) {
-            flushPage(level, page);
-        }
+    private void flushLeafPage() throws IOException {
+        leafPages.add(writePage(0, leafEntries));
+        leafEntries.clear();
     }
 
     private void finishPages() throws IOException {
-        for (int level = 0; level < pending.size(); level++) {
-            List<Entry> page = pending.get(level);
-            if (page.isEmpty()) {
-                continue;
+        if (!leafEntries.isEmpty()) {
+            flushLeafPage();
+        }
+
+        List<Entry> children = leafPages;
+        for (int level = 1; children.size() > 1; level++) {
+            List<Entry> parents = new ArrayList<>();
+            int start = 0;
+            while (start < children.size()) {
+                int end = start + Math.min(pageSize, children.size() - start);
+                parents.add(writePage(level, children.subList(start, end)));
+                start = end;
             }
-            if (level > 0 && level == pending.size() - 1 && page.size() == 1) {
-                // The single summary points to the root page already written.
-                break;
-            }
-            flushPage(level, page);
+            children.clear();
+            children = parents;
         }
     }
 
-    private void flushPage(int level, List<Entry> page) throws IOException {
+    private Entry writePage(int level, List<Entry> page) throws IOException {
         byte[] bytes = new byte[RTreeIndexFile.pageBytes(pageSize)];
         ByteBuffer buffer = ByteBuffer.wrap(bytes);
         buffer.putInt(page.size()).putInt(level);
@@ -221,8 +220,7 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
         }
         RTreeIndexFile.checksum(bytes);
         out.write(bytes);
-        page.clear();
-        addEntry(level + 1, new Entry(pageBounds, nextPageId++));
+        return new Entry(pageBounds, nextPageId++);
     }
 
     private int writeBitmap(RoaringNavigableMap64 bitmap) throws IOException {
@@ -242,7 +240,8 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
     public void close() throws IOException {
         if (!closed) {
             closed = true;
-            pending.clear();
+            leafEntries.clear();
+            leafPages.clear();
             nulls.clear();
             nonNulls.clear();
             out.close();

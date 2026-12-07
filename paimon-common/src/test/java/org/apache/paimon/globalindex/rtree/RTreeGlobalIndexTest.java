@@ -1055,6 +1055,26 @@ class RTreeGlobalIndexTest {
     }
 
     @Test
+    void testWriterWritesPagesLevelByLevel() throws Exception {
+        RTreeGlobalIndexer indexer = indexer(2, 0);
+        List<byte[]> points = new ArrayList<>();
+        for (int i = 0; i < 9; i++) {
+            points.add(point(i, 0));
+        }
+        GlobalIndexIOMeta file = write(indexer, points).get(0);
+        RTreeIndexFile.Metadata metadata = RTreeIndexFile.Metadata.read(file, points.size());
+        assertThat(metadata.pages).isEqualTo(11);
+        byte[] fileBytes = Files.readAllBytes(java.nio.file.Paths.get(file.filePath().toUri()));
+        ByteBuffer bytes = ByteBuffer.wrap(fileBytes);
+        int pageBytes = RTreeIndexFile.pageBytes(metadata.pageSize);
+        List<Integer> levels = new ArrayList<>();
+        for (int pageId = 0; pageId < metadata.pages; pageId++) {
+            levels.add(bytes.getInt(pageId * pageBytes + Integer.BYTES));
+        }
+        assertThat(levels).containsExactly(0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 3);
+    }
+
+    @Test
     void testVisitsSiblingPagesInFileOrder() throws Exception {
         int pageBytes = RTreeIndexFile.pageBytes(2);
         byte[] bytes = fixture("interleaved-v1");
