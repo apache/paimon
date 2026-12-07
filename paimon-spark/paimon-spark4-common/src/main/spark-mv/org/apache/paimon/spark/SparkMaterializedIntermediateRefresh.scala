@@ -32,6 +32,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.optimizer.{ColumnPruning, InferFiltersFromConstraints, PushDownPredicates}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, GlobalLimit, Join, LocalRelation, LogicalPlan, Project, Window}
+import org.apache.spark.sql.catalyst.util.QuotingUtils.quoteNameParts
 import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, Table, TableCatalog, TableChange}
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
@@ -130,7 +131,19 @@ private[spark] object SparkMaterializedIntermediateRefresh {
                 .create(SparkTable(intermediate), None, None)
                 .copy(output = output)
               val refreshConsumer = SparkMaterializedQueryRefresh.bind(spark, consumer(relation))
-              refreshIntermediate(intermediate)
+
+              def refreshCache(): Unit = {
+                if (!creating) {
+                  val nameParts = (catalog.name() +: stage.namespace().toSeq) :+ stage.name()
+                  spark.catalog.refreshTable(quoteNameParts(nameParts))
+                }
+              }
+
+              // The intermediate snapshot is published independently of the consumer.
+              PaimonUtils.withFailureCleanup {
+                refreshIntermediate(intermediate)
+              }(refreshCache())
+              refreshCache()
               refreshConsumer(target)
             }
 

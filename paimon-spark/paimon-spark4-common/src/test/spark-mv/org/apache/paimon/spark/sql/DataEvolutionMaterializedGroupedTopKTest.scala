@@ -95,6 +95,53 @@ class DataEvolutionMaterializedGroupedTopKTest extends DataEvolutionMaterialized
     }
   }
 
+  Seq(false, true).foreach {
+    failFinal =>
+      test(s"refresh cached intermediate rows when the final commit fails = $failFinal") {
+        withTable("events", "pose_mv", stageName) {
+          sql(s"CREATE TABLE events (g INT) TBLPROPERTIES ($dataEvolutionOptions)")
+          insertEvents("(1), (1), (2)")
+          createView("SELECT g, COUNT(*) AS n FROM events GROUP BY g ORDER BY n DESC, g LIMIT 1")
+          if (failFinal) {
+            sql(
+              "ALTER TABLE pose_mv SET TBLPROPERTIES ('commit.callbacks'='example.AbsentCommitCallback')")
+          }
+          val stage = table(stageName)
+          val initialStage = snapshot(stage)
+          val initialTarget = targetSnapshot
+          def countFromStage(): Long =
+            sql(s"SELECT n FROM $stageName WHERE g = 2").head().getLong(0)
+
+          val cachedWithRowId = sql(s"SELECT _ROW_ID, n FROM $stageName WHERE g = 2").cache()
+          val cachedCounts =
+            try {
+              assert(cachedWithRowId.head().getLong(1) == 1L)
+              sql(s"CACHE TABLE $stageName")
+              assert(countFromStage() == 1L)
+              insertEvents("(2), (2)")
+              if (failFinal) {
+                val error = intercept[Exception](sql("REFRESH MATERIALIZED VIEW pose_mv"))
+                assert(
+                  ExceptionUtils.findThrowable(error, classOf[ClassNotFoundException]).isPresent)
+                assert(targetSnapshot.id() == initialTarget.id())
+                checkAnswer(sql("SELECT * FROM pose_mv"), Row(1, 2L))
+              } else {
+                sql("REFRESH MATERIALIZED VIEW pose_mv")
+                assert(targetSnapshot.id() == initialTarget.id() + 1L)
+                checkAnswer(sql("SELECT * FROM pose_mv"), Row(2, 3L))
+              }
+              assert(snapshot(stage).id() == initialStage.id() + 1L)
+              (countFromStage(), cachedWithRowId.head().getLong(1))
+            } finally {
+              cachedWithRowId.unpersist()
+              sql(s"UNCACHE TABLE IF EXISTS $stageName")
+            }
+          assert(countFromStage() == 3L)
+          assert(cachedCounts == (3L, 3L))
+        }
+      }
+  }
+
   test("retry the terminal refresh from the committed intermediate snapshot") {
     withTable("events", "pose_mv", stageName) {
       sql(s"CREATE TABLE events (g INT) TBLPROPERTIES ($dataEvolutionOptions)")
