@@ -462,13 +462,10 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
                 }
             }
         } else {
-            boolean cosine = "cosine".equals(metric);
-            float[][] routedVectors =
-                    cosine ? NativeVectorGlobalIndexer.prescaleCosineQueries(vectors) : vectors;
             Map<Integer, List<Integer>> queriesByCenter = new LinkedHashMap<>();
-            for (int i = 0; i < routedVectors.length; i++) {
+            for (int i = 0; i < vectors.length; i++) {
                 checkRangeInterrupted();
-                for (int center : model().findNearestCentroids(routedVectors[i], probes)) {
+                for (int center : model().findNearestCentroids(vectors[i], probes)) {
                     if (shards.containsKey(center)) {
                         queriesByCenter
                                 .computeIfAbsent(center, ignored -> new ArrayList<>())
@@ -481,9 +478,9 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
                 List<Integer> queryIndices = group.getValue();
                 float[][] batch = new float[queryIndices.size()][];
                 for (int i = 0; i < batch.length; i++) {
-                    batch[i] = routedVectors[queryIndices.get(i)];
+                    batch[i] = vectors[queryIndices.get(i)];
                 }
-                RangeQueries queries = new RangeQueries(batch, cosine);
+                RangeQueries queries = new RangeQueries(batch);
                 BatchVectorRangeSearch.Consumer mapped =
                         (i, rows, scores) -> delivery.accept(queryIndices.get(i), rows, scores);
                 for (CentroidIndexFile shard : shards.get(center)) {

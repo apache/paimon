@@ -84,39 +84,6 @@ public class NativeVectorGlobalIndexer implements VectorGlobalIndexer {
         }
     }
 
-    static float[][] prescaleCosineQueries(float[][] vectors) {
-        float[][] prepared = new float[vectors.length][];
-        for (int i = 0; i < vectors.length; i++) {
-            prepared[i] = prescaleCosineQuery(vectors[i]);
-        }
-        return prepared;
-    }
-
-    static float[] prescaleCosineQuery(float[] vector) {
-        double squaredNorm = 0;
-        for (float coordinate : vector) {
-            squaredNorm += (double) coordinate * coordinate;
-        }
-        if (squaredNorm == 0 || !Double.isFinite(squaredNorm)) {
-            return vector;
-        }
-
-        // Leave room for rounding when the SDK accumulates the squared norm in float.
-        double maxSafeSquaredNorm =
-                Float.MAX_VALUE / (1.0 + (vector.length + 1.0) * Math.ulp(1.0F));
-        if (squaredNorm >= Float.MIN_NORMAL && squaredNorm <= maxSafeSquaredNorm) {
-            return vector;
-        }
-
-        // A power-of-two scale puts the squared norm in [1, 4). The SDK normalizes the result.
-        int shift = -Math.floorDiv(Math.getExponent(squaredNorm), 2);
-        float[] scaled = new float[vector.length];
-        for (int i = 0; i < vector.length; i++) {
-            scaled[i] = Math.scalb(vector[i], shift);
-        }
-        return scaled;
-    }
-
     @Override
     public GlobalIndexWriter createWriter(GlobalIndexFileWriter fileWriter) {
         return new NativeVectorGlobalIndexWriter(

@@ -71,9 +71,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
@@ -183,38 +181,6 @@ class CentroidTableInteropTest {
                             }
                         });
         assertThat(search(table, column, null, 8)).containsExactly(expected);
-    }
-
-    @Test
-    void cosineRangePrescalesExtremeQueriesBeforeRouting() throws IOException {
-        FileStoreTable table = FileStoreTableFactory.create(fileIO, tablePath("centroid_metrics"));
-        IndexFileMeta router =
-                indexFiles(table, "cos", "ivf-flat").stream()
-                        .filter(CentroidIndexMeta::isRoutingModel)
-                        .findFirst()
-                        .get();
-        assertThat(ByteBuffer.wrap(descriptor(router)).getInt(10)).isGreaterThan(1);
-        VectorRangeRead read =
-                table.newVectorSearchBuilder()
-                        .withVectorColumn("cos")
-                        .withOption("centroid.nprobe", "1")
-                        .newVectorRangeRead(atMost(0.1));
-        Map<Integer, List<Long>> hits = new HashMap<>();
-        for (VectorRangeRead.Task task : read.plan()) {
-            read.searchBatch(
-                    task,
-                    new float[][] {{1, 0}, {1e-25F, 0}, {1e20F, 0}},
-                    (query, ids, scores) -> {
-                        List<Long> rows = hits.computeIfAbsent(query, ignored -> new ArrayList<>());
-                        for (long id : ids) {
-                            rows.add(id);
-                        }
-                    });
-        }
-        assertThat(hits).containsOnlyKeys(0, 1, 2);
-        assertThat(hits.get(0)).contains(0L);
-        assertThat(hits.get(1)).containsExactlyInAnyOrderElementsOf(hits.get(0));
-        assertThat(hits.get(2)).containsExactlyInAnyOrderElementsOf(hits.get(0));
     }
 
     @Test

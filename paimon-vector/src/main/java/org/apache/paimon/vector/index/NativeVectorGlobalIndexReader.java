@@ -550,35 +550,24 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
     /** Batch input shared by all shards that use the same queries. */
     static final class RangeQueries {
         private final float[][] vectors;
-        private final boolean cosinePrepared;
         private float[] packed;
         private int dimension;
 
         RangeQueries(float[][] vectors) {
-            this(vectors, false);
-        }
-
-        RangeQueries(float[][] vectors, boolean cosinePrepared) {
             this.vectors = vectors;
-            this.cosinePrepared = cosinePrepared;
         }
 
         float[][] vectors() {
             return vectors;
         }
 
-        private synchronized float[] pack(NativeVectorGlobalIndexReader reader) {
+        private float[] pack(NativeVectorGlobalIndexReader reader) {
             int shardDimension = reader.nativeMeta.dimension();
             if (packed == null) {
                 float[] buffer = new float[Math.multiplyExact(vectors.length, shardDimension)];
-                boolean prescaleCosine =
-                        !cosinePrepared && "cosine".equals(reader.nativeMeta.metric());
                 for (int i = 0; i < vectors.length; i++) {
                     float[] vector = vectors[i];
                     reader.validateSearchVector(vector);
-                    if (prescaleCosine) {
-                        vector = NativeVectorGlobalIndexer.prescaleCosineQuery(vector);
-                    }
                     System.arraycopy(vector, 0, buffer, i * shardDimension, shardDimension);
                 }
                 dimension = shardDimension;
