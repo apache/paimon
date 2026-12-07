@@ -627,7 +627,8 @@ If a source feature uses the mask name, underscores are prepended until the name
 multi-source group, select `dataset_id` (stored UUID) or `dataset_index` (position
 in UUID order). On LeRobot 0.7, it uses the official `LeRobotDataset`;
 `PaimonMultiLeRobotDataset` uses the official `MultiLeRobotDataset`. Multi reads
-keep source-local IDs, add `dataset_index`, and emit only common features.
+keep source-local IDs, add `dataset_index`, and emit only common features with
+matching data types and shapes.
 `repo_id_to_index` maps stored Dataset UUIDs to these positions. LeRobot 0.4
 retains its legacy combined view.
 

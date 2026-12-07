@@ -67,7 +67,8 @@ def test_official_dataset_reads_stored_sources(tmp_path, combined, video):
             assert not child.meta.has_language_columns
             assert child.meta.tools
         official = MultiLeRobotDataset if combined else LeRobotDataset
-        assert dataset.__getitem__.__func__ is official.__getitem__
+        if not combined:
+            assert dataset.__getitem__.__func__ is official.__getitem__
         assert dataset.__len__.__func__ is official.__len__
         if combined:
             assert type(dataset).camera_keys.fget is MultiLeRobotDataset.camera_keys.fget
@@ -339,7 +340,9 @@ def test_official_multi_common_features_and_metadata_reads(tmp_path):
         assert "temperature" not in dataset.features
         assert "temperature" not in dataset[5]
         assert "temperature" in dataset._datasets[1].features
-        expected = aggregate_stats([child.meta.stats for child in dataset._datasets])
+        expected = aggregate_stats([
+            {name: value for name, value in child.meta.stats.items()
+             if name not in dataset.disabled_features} for child in dataset._datasets])
         for name, summary in expected.items():
             for metric, values in summary.items():
                 np.testing.assert_allclose(dataset.stats[name][metric], values)
@@ -460,3 +463,54 @@ def test_official_multi_rejects_a_source_dataset_index_feature(tmp_path):
         pm.PaimonMultiLeRobotDataset(table)
     with closing(pm.PaimonLeRobotDataset(table)) as dataset:
         assert dataset[0]["dataset_index"].item() == 99
+
+
+def test_official_multi_negative_indices(tmp_path):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", [source(tmp_path / "a"), source(tmp_path / "b")])
+    with closing(pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))) as dataset:
+        for index in range(len(dataset)):
+            positive, negative = dataset[index], dataset[index - len(dataset)]
+            assert positive["dataset_index"].item() == negative["dataset_index"].item()
+            assert positive["index"].item() == negative["index"].item()
+        assert dataset.get_items([-1])[0]["dataset_index"].item() == 1
+        for index in (-len(dataset) - 1, len(dataset)):
+            with pytest.raises(IndexError):
+                dataset[index]
+
+
+def test_official_multi_disables_incompatible_shapes(tmp_path):
+    from pypaimon.tests.lerobot_aggregate_test import add_frame_feature
+
+    inputs = [source(tmp_path / "a"), source(tmp_path / "b")]
+    for uri, size in zip(inputs, (2, 3)):
+        add_frame_feature(uri, "joints", "float32", [[1.] * size] * 5, shape=(size,))
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", inputs)
+    with closing(pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))) as dataset:
+        assert "joints" in dataset.disabled_features
+        assert "joints" not in dataset.features
+        batch = next(iter(DataLoader(dataset, batch_size=10)))
+        assert "joints" not in batch
+        assert batch["dataset_index"].tolist() == [0] * 5 + [1] * 5
+        for child, size in zip(dataset._datasets, (2, 3)):
+            assert child[0]["joints"].shape == (size,)
+
+
+def test_official_multi_reads_legacy_episode_table(tmp_path):
+    from pathlib import Path
+
+    uri = source(tmp_path / "a", frames=8)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri)
+    data = pq.read_table(Path(uri[7:]) / "meta/episodes/chunk-000/file-000.parquet")
+    conn.create_table("legacy_episodes", data=data, options={
+        "row-tracking.enabled": "true", "data-evolution.enabled": "true", "bucket": "-1"})
+    table = conn.get_table("robot_frames").copy({
+        "pypaimon.lerobot.episodes-table": "default.legacy_episodes"})
+    with closing(pm.PaimonMultiLeRobotDataset(table)) as dataset, \
+            closing(pm.PaimonLeRobotDataset(table)) as single:
+        assert len(dataset) == len(single) == 8
+        for index in range(len(single)):
+            assert dataset[index]["index"].item() == single[index]["index"].item()
+            assert dataset[index]["dataset_index"].item() == 0

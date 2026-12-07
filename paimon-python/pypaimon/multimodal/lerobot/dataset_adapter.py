@@ -22,6 +22,7 @@ from contextlib import ExitStack
 from dataclasses import MISSING, fields
 from functools import partial
 import json
+import operator
 
 import pyarrow as pa
 
@@ -44,6 +45,7 @@ from pypaimon.multimodal.lerobot.dataset import (
     _collate_lerobot_batch,
     _load_source_group,
     _read_arrow,
+    _target_schema,
 )
 
 
@@ -180,15 +182,20 @@ class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
         self._depth_output_unit = depth_output_unit
         self._datasets = []
         episodes_table = group[1]
-        episode_data = _read_arrow(episodes_table, _EPISODE_CONTROL_COLUMNS + ["dataset_id"])
-        episode_data = episode_data.sort_by([("dataset_id", "ascending"), ("episode_index", "ascending")])
+        source_local = "dataset_id" in _target_schema(episodes_table).names
+        projection = _EPISODE_CONTROL_COLUMNS + (["dataset_id"] if source_local else [])
+        episode_data = _read_arrow(episodes_table, projection)
+        ordering = [("dataset_id", "ascending")] if source_local else []
+        episode_data = episode_data.sort_by(ordering + [("episode_index", "ascending")])
         if episode_data.num_rows != group[3][-1][2]:
             raise ValueError("LeRobot Episodes and Dataset metadata disagree.")
         with ExitStack() as resources:
             for index, identifier in enumerate(self.repo_ids):
                 _, begin, end, _, _ = group[3][index]
-                source_episodes = episode_data.slice(begin, end - begin).take(pa.array(
-                    range(end - begin), type=pa.int64()))
+                source_episodes = episode_data
+                if source_local:
+                    source_episodes = episode_data.slice(begin, end - begin).take(pa.array(
+                        range(end - begin), type=pa.int64()))
                 reader = _PaimonTableDatasetReader(
                     table, tag_name=tag_name, dataset_index=index,
                     episodes=episodes[identifier] if episodes is not None else None,
@@ -202,6 +209,13 @@ class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
             common = set(self._datasets[0].features)
             for child in self._datasets:
                 common.intersection_update(child.features)
+            for name in tuple(common):
+                definitions = [child.meta.features.get(name) for child in self._datasets]
+                if all(definition is not None for definition in definitions):
+                    contracts = {(definition["dtype"], tuple(definition["shape"]))
+                                 for definition in definitions}
+                    if len(contracts) != 1:
+                        common.remove(name)
             if any("dataset_index" in child.features for child in self._datasets):
                 raise ValueError("dataset_index is reserved by MultiLeRobotDataset; read sources separately.")
             self.disabled_features = {name for child in self._datasets for name in child.features if name not in common}
@@ -230,7 +244,9 @@ class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
             elif any(summary is None for summary in summaries):
                 raise ValueError("Some Datasets have no statistics; read sources separately.")
             else:
-                self._stats = aggregate_stats(summaries)
+                self._stats = aggregate_stats([
+                    {name: value for name, value in summary.items()
+                     if name not in self.disabled_features} for summary in summaries])
         return self._stats
 
     @property
@@ -245,6 +261,14 @@ class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
     def return_uint8(self, value):
         for child in self._datasets:
             child.return_uint8 = value
+
+    def __getitem__(self, index):
+        index = operator.index(index)
+        if index < 0:
+            index += len(self)
+        if index < 0 or index >= len(self):
+            raise IndexError("Index out of bounds.")
+        return super().__getitem__(index)
 
     def get_items(self, indices):
         return [self[index] for index in indices]
