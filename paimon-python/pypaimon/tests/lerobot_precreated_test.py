@@ -181,6 +181,23 @@ def test_equivalent_quoted_companions_are_accepted(tmp_path):
 
 
 @pytest.mark.parametrize("component", ["episodes", "datasets"])
+@pytest.mark.parametrize("entrypoint", ["load", "append", "recover"])
+def test_initialized_group_accepts_renamed_companions(tmp_path, component, entrypoint):
+    conn, uri = precreated(tmp_path)
+    renamed = "reference_labels" if component == "episodes" else "reference_sources"
+    conn.catalog.rename_table("default.reference_" + component, "default." + renamed)
+    conn.catalog.alter_table("default.reference_frames", [SchemaChange.set_option(
+        _COMPANION_OPTION_KEYS[component], conn._identifier(renamed))])
+    if entrypoint == "load":
+        conn.load_from_lerobot("reference", uri, append=True)
+    elif entrypoint == "append":
+        conn.append_to_lerobot("reference", uri)
+    else:
+        assert conn.recover_lerobot_append("reference") == []
+    assert rows(conn, "reference_frames").num_rows == (5 if entrypoint == "recover" else 10)
+
+
+@pytest.mark.parametrize("component", ["episodes", "datasets"])
 @pytest.mark.parametrize("tracking", [None, "false"])
 @pytest.mark.parametrize("entrypoint", ["load", "append", "recover"])
 def test_untracked_companion_is_rejected_before_writing(tmp_path, component, tracking, entrypoint):
@@ -279,12 +296,12 @@ def test_first_import_commit_failure_can_be_recovered_and_retried(tmp_path, fail
     commit_messages, append_arrow = aggregate._commit_messages, aggregate._append_arrow
     calls = 0
 
-    def fail_episodes(commit, messages):
+    def fail_episodes(commit, messages, **kwargs):
         nonlocal calls
         calls += 1
         if failure == "episodes" and calls == 2:
             raise RuntimeError("injected initial commit failure")
-        return commit_messages(commit, messages)
+        return commit_messages(commit, messages, **kwargs)
 
     def fail_datasets(table, data, **kwargs):
         if failure == "datasets" and table.identifier.get_full_name() == conn._identifier("empty_datasets"):
@@ -334,12 +351,92 @@ def test_lost_dataset_commit_response_preserves_published_first_import(tmp_path)
 
 
 @pytest.mark.parametrize("component", ["frames", "episodes"])
+def test_first_import_lost_component_response_can_be_recovered(tmp_path, component):
+    conn, uri = precreated(tmp_path)
+    commit_messages = aggregate._commit_messages
+
+    def lose_response(commit, messages, **kwargs):
+        result = commit_messages(commit, messages, **kwargs)
+        if commit.table.identifier.get_full_name() == conn._identifier("empty_" + component):
+            raise OSError("injected lost component response")
+        return result
+
+    with patch.object(aggregate, "_commit_messages", lose_response):
+        with pytest.raises(OSError, match="injected lost component response"):
+            conn.load_from_lerobot("empty", uri, append=True)
+    assert conn.recover_lerobot_append("empty") == []
+    for name in ("frames", "episodes", "datasets"):
+        assert rows(conn, "empty_" + name).num_rows == 0
+    conn.load_from_lerobot("empty", uri, append=True)
+    assert rows(conn, "empty_frames").num_rows == 5
+    assert_dataset_uuids(conn, "empty", 1)
+
+
+def test_initial_recovery_rejects_expired_boundary(tmp_path):
+    conn, uri = precreated(tmp_path)
+    commit_messages = aggregate._commit_messages
+
+    def fail_episodes(commit, messages, **kwargs):
+        if commit.table.identifier.get_full_name() == conn._identifier("empty_episodes"):
+            raise OSError("injected Episode failure")
+        return commit_messages(commit, messages, **kwargs)
+
+    with patch.object(aggregate, "_commit_messages", fail_episodes), \
+            patch.object(aggregate, "_recover_incomplete_append", return_value=[]):
+        with pytest.raises(OSError, match="injected Episode failure"):
+            conn.load_from_lerobot("empty", uri, append=True)
+    table = conn.get_table("empty_frames").raw_table
+    boundary = json.loads(table.snapshot_manager().get_latest_snapshot().properties[
+        aggregate._INITIAL_APPEND_PROPERTY])["snapshots"]["frames"]
+    table.file_io.delete(table.snapshot_manager().get_snapshot_path(boundary["id"]))
+    before = rows(conn, "empty_frames")
+    with pytest.raises(RuntimeError, match="initial import boundary"):
+        conn.recover_lerobot_append("empty")
+    assert rows(conn, "empty_frames").equals(before)
+
+
+@pytest.mark.parametrize("component", ["frames", "episodes"])
 def test_nonempty_components_without_datasets_are_rejected(tmp_path, component):
     conn, uri = precreated(tmp_path)
     conn.get_table("empty_" + component).add(rows(conn, "reference_" + component).slice(0, 1))
     before = {name: rows(conn, "empty_" + name) for name in ("frames", "episodes", "datasets")}
     with pytest.raises(ValueError, match="incomplete " + component):
         conn.load_from_lerobot("empty", uri, append=True)
+    for name, original in before.items():
+        assert rows(conn, "empty_" + name).equals(original)
+
+
+@pytest.mark.parametrize("component", ["frames", "episodes"])
+def test_initial_recovery_preserves_independent_writes(tmp_path, component):
+    conn, uri = precreated(tmp_path, empty_snapshots=True)
+    conn.get_table("empty_" + component).add(rows(conn, "reference_" + component).slice(0, 1))
+    before = {name: rows(conn, "empty_" + name) for name in ("frames", "episodes", "datasets")}
+    with pytest.raises(ValueError, match="incomplete " + component):
+        conn.load_from_lerobot("empty", uri, append=True)
+    with pytest.raises(RuntimeError, match="initial import boundary"):
+        conn.recover_lerobot_append("empty")
+    for name, original in before.items():
+        assert rows(conn, "empty_" + name).equals(original)
+
+
+@pytest.mark.parametrize("component", ["frames", "episodes"])
+def test_initial_recovery_validates_all_components_before_rollback(tmp_path, component):
+    conn, uri = precreated(tmp_path)
+    append_arrow = aggregate._append_arrow
+
+    def fail_datasets(table, data, **kwargs):
+        if table.identifier.get_full_name() == conn._identifier("empty_datasets"):
+            raise OSError("injected Dataset failure")
+        return append_arrow(table, data, **kwargs)
+
+    with patch.object(aggregate, "_append_arrow", fail_datasets), \
+            patch.object(aggregate, "_recover_incomplete_append", return_value=[]):
+        with pytest.raises(OSError, match="injected Dataset failure"):
+            conn.load_from_lerobot("empty", uri, append=True)
+    conn.get_table("empty_" + component).add(rows(conn, "reference_" + component).slice(0, 1))
+    before = {name: rows(conn, "empty_" + name) for name in ("frames", "episodes", "datasets")}
+    with pytest.raises(RuntimeError, match="initial import boundary"):
+        conn.recover_lerobot_append("empty")
     for name, original in before.items():
         assert rows(conn, "empty_" + name).equals(original)
 

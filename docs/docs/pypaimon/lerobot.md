@@ -376,6 +376,8 @@ the original snapshot or a Tag created before the append.
 Recover interrupted appends, including imports into empty groups, with
 `conn.recover_lerobot_append("robot_merged")` before retrying. This rolls
 unfinished Frame and Episode commits back to the Dataset metadata boundary.
+Pause group writes before recovery. For an empty group, only the recorded
+initial import can be rolled back.
 Nullable columns and widened physical types published before a failed append
 remain in the live schema and are reused on retry. Widening preserves existing
 feature comments, and a pre-append Tag still uses its historical schema.

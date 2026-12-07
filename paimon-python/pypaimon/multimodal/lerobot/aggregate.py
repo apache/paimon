@@ -22,7 +22,7 @@ import time
 import uuid
 from decimal import Decimal
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from functools import partial
 
 import numpy as np
@@ -66,6 +66,7 @@ _MAX_PREFLIGHT_WORKERS = 8
 _STATS = ("min", "max", "mean", "std", "count")
 _QUANTILES = {"q01", "q10", "q50", "q90", "q99"}
 _DATASET_ID_COLUMN = "dataset_id"
+_INITIAL_APPEND_PROPERTY = "pypaimon.lerobot.initial-append"
 _READ_CONTROL_STATS_COLUMN = "__paimon_lerobot_read_control_stats"
 _READ_CONTROL_STATS_DESCRIPTION = "pypaimon.lerobot.read-control-stats"
 _EPISODE_VARIANT_GROUPS = ("meta", "data", "videos", "stats")
@@ -115,6 +116,11 @@ def _recover_incomplete_append(connection, table_name):
     datasets = connection.catalog.get_table(identifiers["datasets"])
     episodes = connection.catalog.get_table(identifiers["episodes"])
     source_rows = _read_arrow(datasets, ["id", "info"]).sort_by("id").to_pylist()
+    if not source_rows:
+        rollbacks = _initial_append_rollbacks(frames, episodes)
+        for _, table, snapshot_id in rollbacks:
+            table.rollback_to(snapshot_id)
+        return [name for name, _, _ in rollbacks]
     ranges = _source_dataset_ranges(source_rows) if source_rows else []
     expected = {"frames": ranges[-1][4] if ranges else 0,
                 "episodes": ranges[-1][2] if ranges else 0}
@@ -137,6 +143,39 @@ def _recover_incomplete_append(connection, table_name):
         table.rollback_to(previous.id)
         restored.append(name)
     return restored
+
+
+def _initial_append_rollbacks(frames, episodes):
+    components = [(name, table, table.snapshot_manager().get_latest_snapshot())
+                  for name, table in (("frames", frames), ("episodes", episodes))]
+    active = [snapshot for _, _, snapshot in components
+              if snapshot is not None and snapshot.next_row_id != 0]
+    if not active:
+        return []
+    marker = (active[0].properties or {}).get(_INITIAL_APPEND_PROPERTY)
+    rollbacks = []
+    try:
+        boundary = json.loads(marker)
+        if boundary["group"] != frames.table_path:
+            raise ValueError("Different table group.")
+        for name, table, latest in components:
+            recorded = boundary["snapshots"][name]
+            manager = table.snapshot_manager()
+            baseline = manager.get_snapshot_by_id(recorded["id"])
+            if baseline is None or baseline.uuid != recorded["uuid"] or baseline.next_row_id != 0 \
+                    or latest is None or latest.id < baseline.id:
+                raise ValueError("Missing empty snapshot.")
+            for snapshot_id in range(baseline.id + 1, latest.id + 1):
+                snapshot = manager.get_snapshot_by_id(snapshot_id)
+                if snapshot is None or (snapshot.properties or {}).get(_INITIAL_APPEND_PROPERTY) != marker:
+                    raise ValueError("Independent or expired commit.")
+            if latest.id != baseline.id:
+                rollbacks.append((name, table, baseline.id))
+    except (KeyError, TypeError, ValueError) as error:
+        raise RuntimeError(
+            "LeRobot cannot recover without a valid initial import boundary; "
+            "independent writes and retained data must be inspected manually.") from error
+    return rollbacks
 
 
 @contextmanager
@@ -578,15 +617,17 @@ def _resolve_import_target(connection, table_name, append):
     if append:
         table = connection.get_table(frames_name)
         identifiers = _companion_table_identifiers(table.raw_table)
-        for name, suffix in _TABLE_SUFFIXES.items():
-            expected = _companion_identifier(prefix, suffix)
-            if Identifier.from_string(identifiers[name]) != Identifier.from_string(expected):
-                raise ValueError("LeRobot target %s has an invalid %s companion: expected %s, found %s."
-                                 % (prefix, name, expected, identifiers[name]))
-        components = [table.raw_table] + [connection.catalog.get_table(value) for value in identifiers.values()]
-        for component in components:
+        components = {name: connection.catalog.get_table(value) for name, value in identifiers.items()}
+        for component in [table.raw_table, *components.values()]:
             if not component.options.row_tracking_enabled():
                 raise ValueError("LeRobot table %s requires row-tracking.enabled=true." % component.identifier)
+        snapshot = components["datasets"].snapshot_manager().get_latest_snapshot()
+        if snapshot is None or snapshot.next_row_id == 0:
+            for name, suffix in _TABLE_SUFFIXES.items():
+                expected = _companion_identifier(prefix, suffix)
+                if Identifier.from_string(identifiers[name]) != Identifier.from_string(expected):
+                    raise ValueError("LeRobot target %s has an invalid %s companion: expected %s, found %s."
+                                     % (prefix, name, expected, identifiers[name]))
         return table
     if _table_exists(connection.catalog, frames_name):
         raise ValueError("LeRobot target %s already exists; use a new target table." % frames_name)
@@ -836,6 +877,7 @@ def _import_sources(connection, table_name, sources, batch_size, options,
         stack.callback(episode_write.close)
         episode_commit_started = False
         episode_messages = None
+        initial_properties = None
         try:
             messages = []
             try:
@@ -859,16 +901,26 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                 episode_messages = episode_write.prepare_commit()
                 if append and not source_rows:
                     # Retain an empty snapshot so the first append can roll back.
-                    for component in (table.raw_table, tables["episodes"]):
-                        if component.snapshot_manager().get_latest_snapshot() is None:
+                    snapshots = {}
+                    for name, component in (("frames", table.raw_table), ("episodes", tables["episodes"])):
+                        snapshot = component.snapshot_manager().get_latest_snapshot()
+                        if snapshot is None:
                             _append_arrow(component, pa.Table.from_batches(
                                 [], schema=_target_schema(component)), allow_empty=True)
+                            snapshot = component.snapshot_manager().get_latest_snapshot()
+                        if snapshot is None or snapshot.next_row_id != 0:
+                            raise RuntimeError("LeRobot first import requires empty component snapshots.")
+                        snapshots[name] = {"id": snapshot.id, "uuid": snapshot.uuid}
+                    initial_properties = {_INITIAL_APPEND_PROPERTY: json.dumps({
+                        "group": table.raw_table.table_path, "id": str(uuid.uuid4()), "snapshots": snapshots})}
             except BaseException:
                 commit.abort(messages)
                 raise
-            frames_snapshot = _commit_messages(commit, messages)
+            commit_messages = (partial(_commit_messages, snapshot_properties=initial_properties)
+                               if initial_properties is not None else _commit_messages)
+            frames_snapshot = commit_messages(commit, messages)
             episode_commit_started = True
-            episodes_snapshot = _commit_messages(episode_commit, episode_messages)
+            episodes_snapshot = commit_messages(episode_commit, episode_messages)
         finally:
             if not episode_commit_started:
                 if episode_messages is None:
@@ -880,9 +932,17 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                              frames_snapshot, episodes_snapshot)
         else:
             for column in ("dataset_id", "index"):
-                if table.raw_table.create_global_index(column, index_type="btree") <= 0:
-                    raise RuntimeError("LeRobot append did not refresh %s index."
-                                       % column)
+                if initial_properties is None:
+                    if table.raw_table.create_global_index(column, index_type="btree") <= 0:
+                        raise RuntimeError("LeRobot append did not refresh %s index." % column)
+                else:
+                    from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
+
+                    index_messages = GlobalIndexBuilder(table.raw_table, column).build()
+                    if not index_messages:
+                        raise RuntimeError("LeRobot append did not refresh %s index." % column)
+                    with closing(table.raw_table.new_batch_write_builder().new_commit()) as index_commit:
+                        _commit_messages(index_commit, index_messages, snapshot_properties=initial_properties)
             if _append_arrow(tables["datasets"], metadata["datasets_table"]) is None:
                 raise RuntimeError("LeRobot append did not commit Dataset metadata.")
             if tag_name is not None:
