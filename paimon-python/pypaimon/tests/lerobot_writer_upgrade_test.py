@@ -17,7 +17,6 @@
 
 """Prepare tables with one LeRobot version, then test resume with another."""
 
-import importlib.util
 import json
 import os
 import shutil
@@ -188,51 +187,75 @@ def _fail_upgrade(root, component):
     _write_episodes(writer, "images", [255])
     write_type = type(writer._table_write)
     prepare = write_type.prepare_commit
-    target = conn.get_table(component).raw_table.table_path
+    target = conn.get_table(component).raw_table.table_path if component != "alter" else None
 
     def fail_prepare(table_write):
         if table_write.table.table_path == target:
-            raise OSError("injected prepare failure")
+            raise OSError("injected upgrade failure")
         return prepare(table_write)
 
-    with patch.object(write_type, "prepare_commit", fail_prepare):
-        with pytest.raises(OSError, match="injected prepare failure"):
+    failure = (patch.object(conn.catalog, "alter_table", side_effect=PermissionError("injected upgrade failure"))
+               if component == "alter" else patch.object(write_type, "prepare_commit", fail_prepare))
+    with failure:
+        with pytest.raises(OSError, match="injected upgrade failure"):
             writer.finalize()
 
 
-def _check_previous_writer(root, previous_source, modern_python):
+def _previous_writer_action(root, action):
+    import pypaimon
+
     assert Version(lerobot.__version__) == Version("0.6.1")
-    spec = importlib.util.spec_from_file_location("previous_pypaimon_writer", previous_source)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    previous_writer = module.PaimonLeRobotWriter
+    assert Path(pypaimon.__file__).resolve().parent == Path(os.environ["PYTHONPATH"]).resolve() / "pypaimon"
+    conn = connect(options={"warehouse": str(root)})
+    if action == "reject":
+        for case in ("images", "numeric", "textured_images"):
+            with pytest.raises(ValueError, match="datasets companion schema"):
+                PaimonLeRobotWriter(conn, case, fps=10, features=_features(case))
+    else:
+        assert action in ("create", "append")
+        writer = PaimonLeRobotWriter(conn, "images", fps=10, features=_features("images"))
+        _write_episodes(writer, "images", [0 if action == "create" else 255])
+        writer.finalize()
+        if action == "append":
+            stats = json.loads(_dataset_row(conn, "images")["stats"])["camera"]
+            assert stats["count"] == [200]
+            np.testing.assert_allclose(stats["mean"], 0.5)
+
+
+def _check_previous_writer(root, previous_package, legacy_python):
+    assert Version(lerobot.__version__) >= Version("0.7")
+    previous_env = dict(os.environ, PYTHONPATH=str(previous_package))
+
+    def previous_writer(warehouse, action):
+        subprocess.run([legacy_python, __file__, "--previous-writer", str(warehouse), action],
+                       env=previous_env, check=True, timeout=120)
+
     with tempfile.TemporaryDirectory() as warehouse:
         protected = Path(warehouse) / "protected"
         shutil.copytree(root, protected)
         conn = connect(options={"warehouse": str(protected)})
-        for case in ("images", "numeric", "textured_images"):
-            tables = [conn.get_table(case + suffix).raw_table for suffix in ("", "_episodes", "_datasets")]
-            for maintenance in (None, (tables[0], "task_index"), (tables[2], "id")):
-                if maintenance is not None:
-                    table, column = maintenance
+        tables = [conn.get_table(case + suffix).raw_table
+                  for case in ("images", "numeric", "textured_images")
+                  for suffix in ("", "_episodes", "_datasets")]
+        for maintenance in (None, 0, 2):
+            if maintenance is not None:
+                for table in tables[maintenance::3]:
+                    column = "task_index" if maintenance == 0 else "id"
                     assert table.create_global_index(column) > 0
                     assert table.snapshot_manager().get_latest_snapshot().properties is None
-                snapshots = [table.snapshot_manager().get_latest_snapshot().id for table in tables]
-                with pytest.raises(ValueError, match="datasets companion schema"):
-                    previous_writer(conn, case, fps=10, features=_features(case))
-                assert [table.snapshot_manager().get_latest_snapshot().id for table in tables] == snapshots
+            snapshots = [table.snapshot_manager().get_latest_snapshot().id for table in tables]
+            previous_writer(protected, "reject")
+            assert [table.snapshot_manager().get_latest_snapshot().id for table in tables] == snapshots
+        for case, datasets in zip(("images", "numeric", "textured_images"), tables[2::3]):
             row = _dataset_row(conn, case)
             row["writer_format_version"] = 3
-            _overwrite_arrow(tables[2], pa.Table.from_pylist([row], schema=_target_schema(tables[2])))
+            _overwrite_arrow(datasets, pa.Table.from_pylist([row], schema=_target_schema(datasets)))
             with pytest.raises(ValueError, match="Unsupported LeRobot writer format version 3"):
                 PaimonLeRobotWriter(conn, case, fps=10, features=_features(case))
 
     with tempfile.TemporaryDirectory() as warehouse:
-        conn = connect(options={"warehouse": warehouse})
-        writer = previous_writer(conn, "images", fps=10, features=_features("images"))
-        _write_episodes(writer, "images", [0])
-        writer.finalize()
-        for component in ("images", "images_episodes"):
+        previous_writer(warehouse, "create")
+        for component in ("images", "images_episodes", "alter"):
             with tempfile.TemporaryDirectory() as failed_root:
                 target = Path(failed_root) / "warehouse"
                 shutil.copytree(warehouse, target)
@@ -241,30 +264,31 @@ def _check_previous_writer(root, previous_source, modern_python):
                           for suffix in ("", "_episodes", "_datasets")]
                 before = [(table.snapshot_manager().get_latest_snapshot().id, table.table_schema.id)
                           for table in tables]
-                subprocess.run([modern_python, __file__, "--fail-upgrade", str(target), component],
-                               check=True, timeout=120)
+                _fail_upgrade(target, component)
                 tables = [failed_conn.catalog.get_table(table.identifier) for table in tables]
                 assert [(table.snapshot_manager().get_latest_snapshot().id, table.table_schema.id)
-                        for table in tables] == before
-                resumed = previous_writer(failed_conn, "images", fps=10, features=_features("images"))
-                _write_episodes(resumed, "images", [255])
-                resumed.finalize()
-                stats = json.loads(_dataset_row(failed_conn, "images")["stats"])["camera"]
-                assert stats["count"] == [200]
-                np.testing.assert_allclose(stats["mean"], 0.5)
-        writer = PaimonLeRobotWriter(conn, "images", fps=10, features=_features("images"))
-        _write_episodes(writer, "images", [255])
-        writer.finalize()
-        stats = json.loads(_dataset_row(conn, "images")["stats"])["camera"]
-        assert stats["count"] == [200]
-        np.testing.assert_allclose(stats["mean"], 0.5)
+                        for table in tables] == before, component
+                with tempfile.TemporaryDirectory() as retry_root:
+                    retry = Path(retry_root) / "warehouse"
+                    shutil.copytree(target, retry)
+                    retry_conn = connect(options={"warehouse": str(retry)})
+                    resumed = PaimonLeRobotWriter(retry_conn, "images", fps=10, features=_features("images"))
+                    _write_episodes(resumed, "images", [255])
+                    resumed.finalize()
+                    stats = json.loads(_dataset_row(retry_conn, "images")["stats"])["camera"]
+                    assert stats["count"] == [512]
+                    np.testing.assert_allclose(stats["mean"], 0.5)
+                previous_writer(target, "append")
+        with tempfile.TemporaryDirectory() as compatible:
+            subprocess.run([legacy_python, __file__, compatible], check=True, timeout=120)
+            previous_writer(compatible, "append")
     print("Previous writer maintenance and failed-upgrade checks passed; legacy continuation passed")
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "--check-previous-writer":
         _check_previous_writer(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
-    elif sys.argv[1] == "--fail-upgrade":
-        _fail_upgrade(Path(sys.argv[2]), sys.argv[3])
+    elif sys.argv[1] == "--previous-writer":
+        _previous_writer_action(Path(sys.argv[2]), sys.argv[3])
     else:
         _source_tables(Path(sys.argv[1]))

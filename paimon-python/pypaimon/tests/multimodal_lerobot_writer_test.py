@@ -679,6 +679,26 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
         self.assertEqual(2, info["total_tasks"])
         self.assertEqual({"train": "0:2"}, info["splits"])
 
+    def test_lost_episode_commit_response_preserves_episode_files(self):
+        features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
+        writer = PaimonLeRobotWriter(self.connection, "lost_episode", fps=10, features=features)
+        writer.add_frame({"action": np.array([1], np.float32), "task": "pick"})
+        writer.save_episode()
+        commit = table_commit_module.BatchTableCommit.commit
+
+        def lose_response(owner, *args, **kwargs):
+            result = commit(owner, *args, **kwargs)
+            if owner.table.identifier.get_object_name() == "lost_episode_episodes":
+                raise OSError("injected lost Episode response")
+            return result
+
+        with patch.object(table_commit_module.BatchTableCommit, "commit", lose_response):
+            with self.assertRaisesRegex(OSError, "injected lost Episode response"):
+                writer.finalize()
+        episodes = _catalog_rows(self.connection, "lost_episode_episodes")
+        self.assertEqual(1, len(episodes))
+        self.assertEqual([1], episodes[0]["stats/action/mean"])
+
     def test_persists_native_episode_and_global_stats(self):
         from lerobot.datasets.compute_stats import (
             aggregate_stats,

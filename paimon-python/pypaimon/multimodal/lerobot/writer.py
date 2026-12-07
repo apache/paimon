@@ -21,6 +21,7 @@ import copy
 import io
 import json
 import uuid
+from contextlib import ExitStack
 from typing import Mapping, Optional, Sequence
 
 import numpy as np
@@ -41,7 +42,6 @@ from pypaimon.multimodal.lerobot.aggregate import (
 from pypaimon.multimodal.lerobot.metadata import (
     _COMPANION_OPTION_KEYS,
     _EMPTY_EPISODES_SCHEMA,
-    _append_arrow,
     _companion_table_identifiers,
     _managed_table_options,
     _metadata_write_tables,
@@ -755,15 +755,22 @@ class PaimonLeRobotWriter:
         if self.pending_episodes == 0:
             return None
         commit_started = False
+        resources = ExitStack()
+        episode_write = None
+        episode_messages = None
+        episode_commit_started = False
         try:
             messages = self._table_write.prepare_commit()
-            _append_arrow(
-                self._metadata_tables["episodes"],
-                pa.Table.from_pylist(
-                    self._pending_episode_rows,
-                    schema=self._episodes_schema,
-                ),
-            )
+            episode_builder = self._metadata_tables["episodes"].new_batch_write_builder()
+            episode_commit = episode_builder.new_commit()
+            resources.callback(episode_commit.close)
+            episode_recorder = _SnapshotRecorder()
+            episode_commit.add_commit_callback(episode_recorder)
+            episode_write = episode_builder.new_write()
+            resources.callback(episode_write.close)
+            episode_write.write_arrow(pa.Table.from_pylist(
+                self._pending_episode_rows, schema=self._episodes_schema))
+            episode_messages = episode_write.prepare_commit()
             info = {
                 "codebase_version": "v3.0",
                 "fps": self.fps,
@@ -795,8 +802,8 @@ class PaimonLeRobotWriter:
                 from pypaimon.schema.data_types import AtomicType
                 from pypaimon.schema.schema_change import SchemaChange
 
-                # Failed preparation must leave legacy writers able to resume.
-                # Install the durable boundary only after Episode publication.
+                # Prepare both components before upgrading; a rejected ALTER must
+                # leave the published group unchanged and resumable.
                 self._table.catalog.alter_table(datasets.identifier, [SchemaChange.add_column(
                     _WRITER_FORMAT_COLUMN, AtomicType("INT"), comment=_WRITER_FORMAT_DESCRIPTION)])
                 datasets = _metadata_write_tables({
@@ -805,6 +812,11 @@ class PaimonLeRobotWriter:
             dataset_schema = _target_schema(datasets)
             if _WRITER_FORMAT_COLUMN in dataset_schema.names:
                 dataset_row[_WRITER_FORMAT_COLUMN] = 2
+            episode_commit_started = True
+            episode_commit.commit(episode_messages)
+            if episode_recorder.snapshot_id is None:
+                raise RuntimeError("LeRobot metadata commit has no snapshot id.")
+            resources.close()
             _overwrite_arrow(
                 datasets,
                 pa.Table.from_pylist([dataset_row], schema=dataset_schema),
@@ -824,6 +836,15 @@ class PaimonLeRobotWriter:
         except BaseException:
             self._fail_batch(abort=not commit_started)
             raise
+        finally:
+            try:
+                if episode_write is not None and not episode_commit_started:
+                    if episode_messages is None:
+                        episode_write.abort()
+                    else:
+                        episode_commit.abort(episode_messages)
+            finally:
+                resources.close()
         self.pending_episodes = 0
         self._pending_episode_rows = []
         return None
