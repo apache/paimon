@@ -54,6 +54,7 @@ import org.apache.paimon.predicate.VectorSearch;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
+import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypeRoot;
@@ -63,6 +64,7 @@ import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
+import org.apache.paimon.utils.RowRangeIndex;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -823,19 +825,30 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             List<Range> rawRowRanges,
             @Nullable RoaringNavigableMap64 candidates,
             boolean includeFilter,
-            @Nullable Snapshot snapshot,
+            @Nullable SnapshotReader snapshotReader,
             RawVectorConsumer consumer) {
         if (rawRowRanges.isEmpty()) {
             return;
         }
-        FileStoreTable readTable = snapshot == null ? rawReadTable() : table;
+        FileStoreTable readTable = snapshotReader == null ? rawReadTable() : table;
         RowType readType = rawSearchReadType(includeFilter);
-        TableScan scan =
-                newRawReadBuilder(readTable, readType, false).withRowRanges(rawRowRanges).newScan();
-        if (snapshot != null) {
-            ((DataEvolutionBatchScan) scan).withSnapshot(snapshot);
+        TableScan.Plan plan;
+        if (snapshotReader == null) {
+            plan =
+                    newRawReadBuilder(readTable, readType, false)
+                            .withRowRanges(rawRowRanges)
+                            .newScan()
+                            .plan();
+        } else {
+            RowRangeIndex rowRangeIndex = RowRangeIndex.create(rawRowRanges);
+            List<Split> fileSplits =
+                    snapshotReader
+                            .withReadType(readType)
+                            .withRowRangeIndex(rowRangeIndex)
+                            .read()
+                            .splits();
+            plan = DataEvolutionBatchScan.wrapToIndexSplits(fileSplits, rowRangeIndex, null);
         }
-        TableScan.Plan plan = scan.plan();
         ReadBuilder readBuilder = newRawReadBuilder(readTable, readType, includeFilter);
         int vectorIndex = readType.getFieldIndex(vectorColumn.name());
         int rowIdIndex = readType.getFieldIndex(SpecialFields.ROW_ID.name());

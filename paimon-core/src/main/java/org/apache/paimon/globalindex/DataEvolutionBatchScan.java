@@ -296,20 +296,11 @@ public class DataEvolutionBatchScan implements DataTableScan {
         Preconditions.checkArgument(
                 table.coreOptions().startupMode() != CoreOptions.StartupMode.INCREMENTAL,
                 "A single-snapshot global-index result cannot replace an incremental scan.");
-        return withGlobalIndexResult(globalIndexResult).withSnapshot(snapshot);
-    }
-
-    /** Pins planning to a resolved snapshot, including one retained by a tag. */
-    public DataEvolutionBatchScan withSnapshot(@Nullable Snapshot snapshot) {
+        withGlobalIndexResult(globalIndexResult);
         if (snapshot != null) {
             batchScan.withStartingSnapshot(snapshot);
         }
         return this;
-    }
-
-    /** Plans data files for a known row span without adding a per-result index selection. */
-    public Plan planFileGroups(List<Range> rowRanges) {
-        return batchScan.withRowRangeIndex(RowRangeIndex.create(rowRanges)).plan();
     }
 
     @Override

@@ -48,8 +48,8 @@ import org.apache.paimon.predicate.VectorDistanceRange;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.reader.ScoreRecordIterator;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
-import org.apache.paimon.tag.BatchReadTagCreator;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VectorType;
@@ -66,7 +66,6 @@ import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.Serializable;
 import java.io.UncheckedIOException;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -87,10 +86,6 @@ import static org.apache.paimon.utils.Preconditions.checkNotNull;
  * Plans snapshot-scoped range searches and opens one search and row reader per task. Engines can
  * distribute the tasks before any index results have been produced.
  *
- * <p>When {@link CoreOptions#SCAN_PLAN_AUTO_TAG_FOR_READ_TIME_RETAINED} is configured, {@link
- * #plan()} automatically creates a temporary tag protecting the planned snapshot before returning
- * tasks; {@link #readProtectionTagName()} returns the created tag name if any.
- *
  * <p>Scalar predicates use a compatible centroid bitmap when available. Other predicates are
  * evaluated from table data at the task's snapshot.
  */
@@ -109,7 +104,6 @@ public final class VectorRangeRead implements Serializable {
     @Nullable private final PartitionPredicate partitionFilter;
     @Nullable private final Predicate filter;
     @Nullable private final Snapshot snapshot;
-    @Nullable private String readProtectionTagName;
 
     VectorRangeRead(
             FileStoreTable table,
@@ -140,17 +134,15 @@ public final class VectorRangeRead implements Serializable {
         this.snapshot = snapshot;
     }
 
-    static void validateScanOptions(
+    private static void validateScanOptions(
             FileStoreTable table,
-            @Nullable Map<String, String> queryOptions,
+            Map<String, String> queryOptions,
             @Nullable Snapshot pinnedSnapshot) {
         if (pinnedSnapshot != null) {
             return;
         }
         Map<String, String> merged = new HashMap<>(table.options());
-        if (queryOptions != null) {
-            merged.putAll(queryOptions);
-        }
+        merged.putAll(queryOptions);
         Options effective = Options.fromMap(merged);
         for (ConfigOption<?> unsupported :
                 Arrays.<ConfigOption<?>>asList(
@@ -214,7 +206,6 @@ public final class VectorRangeRead implements Serializable {
     /** Plans independent tasks from table metadata. Index files are opened during execution. */
     public List<Task> plan() {
         validateScanOptions(table, options, snapshot);
-        this.readProtectionTagName = null;
         DataEvolutionVectorScan.ScanPlan plan =
                 new DataEvolutionVectorScan(
                                 table, partitionFilter, null, vectorColumn, options, snapshot)
@@ -222,6 +213,7 @@ public final class VectorRangeRead implements Serializable {
         if (plan.splits().isEmpty()) {
             return Collections.emptyList();
         }
+        Snapshot plannedSnapshot = checkNotNull(plan.snapshot(), "Missing vector range snapshot.");
         List<Source> sources = new ArrayList<>();
         for (VectorSearchSplit split : plan.splits()) {
             if (split instanceof IndexVectorSearchSplit) {
@@ -253,7 +245,7 @@ public final class VectorRangeRead implements Serializable {
                 end = Math.max(end, sources.get(i++).range.to);
             }
             if (!overlaps && first.indexed != null) {
-                tasks.add(new Task(plan.snapshot(), first.indexed));
+                tasks.add(new Task(plannedSnapshot, first.indexed));
                 indexedTaskGroups.add(Pair.of(first.range, first.indexType));
                 continue;
             }
@@ -271,7 +263,7 @@ public final class VectorRangeRead implements Serializable {
                 if (pendingRawRows == RAW_TASK_ROWS) {
                     tasks.add(
                             new Task(
-                                    plan.snapshot(),
+                                    plannedSnapshot,
                                     new RawVectorSearchSplit(
                                             new ArrayList<>(pendingRawRanges),
                                             Collections.emptyList(),
@@ -288,7 +280,7 @@ public final class VectorRangeRead implements Serializable {
         if (!pendingRawRanges.isEmpty()) {
             tasks.add(
                     new Task(
-                            plan.snapshot(),
+                            plannedSnapshot,
                             new RawVectorSearchSplit(
                                     new ArrayList<>(pendingRawRanges),
                                     Collections.emptyList(),
@@ -296,37 +288,27 @@ public final class VectorRangeRead implements Serializable {
         }
 
         Map<Pair<Range, String>, List<IndexFileMeta>> metricGroups = plan.indexGroups();
-        if (metricGroups.isEmpty() && partitionFilter != null && plan.snapshot() != null) {
+        if (metricGroups.isEmpty() && partitionFilter != null) {
             // A partition with only raw rows still uses the indexed field's persisted metric.
-            metricGroups = scanAllPartitionIndexGroups(plan.snapshot());
+            metricGroups = scanAllPartitionIndexGroups(plannedSnapshot);
         }
         MetricPlan metricPlan = planMetric(metricGroups, indexedTaskGroups);
         for (Task task : tasks) {
             task.metricPlan = metricPlan;
         }
 
-        Duration retained = effectiveCoreOptions().scanPlanAutoTagTimeRetained();
-        if (retained != null && !tasks.isEmpty() && plan.snapshot() != null) {
-            this.readProtectionTagName =
-                    new BatchReadTagCreator(table.tagManager(), table.snapshotManager(), retained)
-                            .createReadTag(plan.snapshot());
-        }
         return tasks;
     }
 
-    /**
-     * Returns the read-protection tag automatically created during the latest {@link #plan()} when
-     * {@link CoreOptions#SCAN_PLAN_AUTO_TAG_FOR_READ_TIME_RETAINED} is configured, or {@code null}.
-     */
-    @Nullable
-    public String readProtectionTagName() {
-        return readProtectionTagName;
-    }
-
-    private CoreOptions effectiveCoreOptions() {
-        Map<String, String> merged = new HashMap<>(table.options());
-        merged.putAll(options);
-        return CoreOptions.fromMap(merged);
+    private static SnapshotReader snapshotReader(
+            FileStoreTable table, Snapshot snapshot, @Nullable PartitionPredicate partitionFilter) {
+        SnapshotReader reader =
+                table.newSnapshotReader()
+                        .withSnapshot(snapshot)
+                        .withMode(ScanMode.ALL)
+                        .withPartitionFilter(partitionFilter);
+        Integer bucket = table.coreOptions().scanBucket();
+        return bucket == null ? reader : reader.withBucket(bucket);
     }
 
     private Map<Pair<Range, String>, List<IndexFileMeta>> scanAllPartitionIndexGroups(
@@ -626,14 +608,14 @@ public final class VectorRangeRead implements Serializable {
 
         private static final long serialVersionUID = 1L;
 
-        @Nullable private final Snapshot snapshot;
+        private final Snapshot snapshot;
         private final VectorSearchSplit split;
         @Nullable private MetricPlan metricPlan;
         @Nullable private transient String metric;
         @Nullable private transient List<FileGroup> fileGroups;
         @Nullable private transient IndexCandidates indexCandidates;
 
-        private Task(@Nullable Snapshot snapshot, VectorSearchSplit split) {
+        private Task(Snapshot snapshot, VectorSearchSplit split) {
             this.snapshot = snapshot;
             this.split = split;
         }
@@ -648,10 +630,6 @@ public final class VectorRangeRead implements Serializable {
         private synchronized List<FileGroup> fileGroups(
                 FileStoreTable table, @Nullable PartitionPredicate partitionFilter) {
             if (fileGroups == null) {
-                DataEvolutionBatchScan scan = (DataEvolutionBatchScan) readTable(table).newScan();
-                if (partitionFilter != null) {
-                    scan.withPartitionFilter(partitionFilter);
-                }
                 List<Range> rowRanges;
                 if (split instanceof IndexVectorSearchSplit) {
                     IndexVectorSearchSplit index = (IndexVectorSearchSplit) split;
@@ -663,7 +641,10 @@ public final class VectorRangeRead implements Serializable {
                 }
                 List<FileGroup> planned = new ArrayList<>();
                 for (Split fileSplit :
-                        scan.withSnapshot(snapshot).planFileGroups(rowRanges).splits()) {
+                        snapshotReader(table, snapshot, partitionFilter)
+                                .withRowRanges(rowRanges)
+                                .read()
+                                .splits()) {
                     planned.add(new FileGroup(fileSplit));
                 }
                 fileGroups = planned;
@@ -696,15 +677,6 @@ public final class VectorRangeRead implements Serializable {
             return DataEvolutionBatchScan.wrapToIndexSplits(
                             matched, selection, result.scoreGetter())
                     .splits();
-        }
-
-        private static FileStoreTable readTable(FileStoreTable table) {
-            return table.coreOptions().scanPlanAutoTagTimeRetained() != null
-                    ? table.copyWithoutTimeTravel(
-                            Collections.singletonMap(
-                                    CoreOptions.SCAN_PLAN_AUTO_TAG_FOR_READ_TIME_RETAINED.key(),
-                                    null))
-                    : table;
         }
     }
 
@@ -752,7 +724,7 @@ public final class VectorRangeRead implements Serializable {
 
         private EvolutionRead(Task task) {
             super(
-                    Task.readTable(VectorRangeRead.this.table),
+                    VectorRangeRead.this.table,
                     VectorRangeRead.this.partitionFilter,
                     VectorRangeRead.this.filter,
                     0,
@@ -804,10 +776,10 @@ public final class VectorRangeRead implements Serializable {
                         return;
                     }
                 }
-                scanBatch(ranges, metric, queries, consumer);
+                scanBatch(task.snapshot, ranges, metric, queries, consumer);
             } else {
                 RawVectorSearchSplit raw = (RawVectorSearchSplit) split;
-                scanBatch(raw.rowRanges(), metric, queries, consumer);
+                scanBatch(task.snapshot, raw.rowRanges(), metric, queries, consumer);
             }
         }
 
@@ -838,6 +810,7 @@ public final class VectorRangeRead implements Serializable {
         }
 
         private void scanBatch(
+                Snapshot snapshot,
                 List<Range> ranges,
                 String metric,
                 float[][] queries,
@@ -850,7 +823,7 @@ public final class VectorRangeRead implements Serializable {
                         ranges,
                         null,
                         true,
-                        planSnapshot,
+                        snapshotReader(table, snapshot, partitionFilter),
                         (id, row, index) -> {
                             float[] stored = getVector(row, index);
                             checkVectorDimension(queries[0], stored);
