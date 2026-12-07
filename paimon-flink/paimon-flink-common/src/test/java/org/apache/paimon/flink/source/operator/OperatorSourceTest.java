@@ -39,6 +39,7 @@ import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.connector.source.SourceReader;
 import org.apache.flink.connector.testutils.source.reader.TestingReaderOutput;
 import org.apache.flink.core.io.InputStatus;
+import org.apache.flink.core.testutils.ManuallyTriggeredScheduledExecutorService;
 import org.apache.flink.metrics.MetricGroup;
 import org.apache.flink.runtime.checkpoint.OperatorSubtaskState;
 import org.apache.flink.runtime.event.WatermarkEvent;
@@ -67,10 +68,13 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -315,6 +319,112 @@ public class OperatorSourceTest {
         assertThat(output.getEmittedRecords()).hasSize(1);
         assertThat(readSplit(output.getEmittedRecords().get(0)))
                 .containsExactlyInAnyOrder(Arrays.asList(2, 2, 2));
+    }
+
+    @Test
+    public void testEmptyScanSchedulesWakeUpOnTimer() throws Exception {
+        ManuallyTriggeredScheduledExecutorService timer =
+                new ManuallyTriggeredScheduledExecutorService();
+        MonitorSource source = new MonitorSource(table.newReadBuilder(), 10, false, false);
+        SourceReader<Split, SimpleSourceSplit> reader = source.createReaderWithTimer(timer);
+        try {
+            assertThat(reader.pollNext(new TestingReaderOutput<>()))
+                    .isEqualTo(InputStatus.NOTHING_AVAILABLE);
+
+            // the wait is a queued timer task, not a common-pool worker sleeping through it
+            assertThat(reader.isAvailable()).isNotDone();
+            List<ScheduledFuture<?>> wakeUps = timer.getAllNonPeriodicScheduledTask();
+            assertThat(wakeUps).hasSize(1);
+            assertThat(wakeUps.get(0).getDelay(TimeUnit.MILLISECONDS)).isEqualTo(10L);
+
+            timer.triggerNonPeriodicScheduledTasks();
+
+            assertThat(reader.isAvailable()).isDone();
+        } finally {
+            reader.close();
+        }
+    }
+
+    @Test
+    public void testCloseCancelsPendingWakeUpAndCompletesAvailability() throws Exception {
+        ManuallyTriggeredScheduledExecutorService timer =
+                new ManuallyTriggeredScheduledExecutorService();
+        MonitorSource source = new MonitorSource(table.newReadBuilder(), 10, false, false);
+        SourceReader<Split, SimpleSourceSplit> reader = source.createReaderWithTimer(timer);
+
+        assertThat(reader.pollNext(new TestingReaderOutput<>()))
+                .isEqualTo(InputStatus.NOTHING_AVAILABLE);
+        ScheduledFuture<?> wakeUp = timer.getAllNonPeriodicScheduledTask().get(0);
+
+        reader.close();
+
+        assertThat(wakeUp.isCancelled()).isTrue();
+        assertThat(reader.isAvailable()).isDone();
+    }
+
+    @Test
+    public void testCloseReleasesSnapshotLimit() throws Exception {
+        MonitorSource source = new MonitorSource(table.newReadBuilder(), 10, false, false, 1);
+        SourceReader<Split, SimpleSourceSplit> reader =
+                source.createReaderWithTimer(new ManuallyTriggeredScheduledExecutorService());
+
+        writeToTable(1, 1, 1);
+        assertThat(reader.pollNext(new TestingReaderOutput<>()))
+                .isEqualTo(InputStatus.NOTHING_AVAILABLE);
+        assertThat(reader.isAvailable()).isNotDone();
+
+        reader.close();
+
+        assertThat(reader.isAvailable()).isDone();
+    }
+
+    @Test
+    public void testStaleWakeUpDoesNotReleaseSnapshotLimit() throws Exception {
+        ManuallyTriggeredScheduledExecutorService timer =
+                new ManuallyTriggeredScheduledExecutorService();
+        MonitorSource source = new MonitorSource(table.newReadBuilder(), 10, false, false, 1);
+        SourceReader<Split, SimpleSourceSplit> reader = source.createReaderWithTimer(timer);
+        try {
+            TestingReaderOutput<Split> output = new TestingReaderOutput<>();
+
+            // an empty scan starts a timed wait
+            assertThat(reader.pollNext(output)).isEqualTo(InputStatus.NOTHING_AVAILABLE);
+            assertThat(timer.getAllNonPeriodicScheduledTask()).hasSize(1);
+
+            // a restore ends the wait early, so the timer task is now stale
+            reader.addSplits(Collections.emptyList());
+            assertThat(reader.isAvailable()).isDone();
+
+            // the next snapshot reaches the limit and blocks the reader
+            writeToTable(1, 1, 1);
+            assertThat(reader.pollNext(output)).isEqualTo(InputStatus.NOTHING_AVAILABLE);
+            assertThat(output.getEmittedRecords()).hasSize(1);
+            assertThat(reader.isAvailable()).isNotDone();
+
+            // the stale timer must not release the snapshot limit
+            timer.triggerNonPeriodicScheduledTasks();
+            assertThat(reader.isAvailable()).isNotDone();
+
+            // only a completed checkpoint does
+            reader.snapshotState(1L);
+            reader.notifyCheckpointComplete(1L);
+            assertThat(reader.isAvailable()).isDone();
+        } finally {
+            reader.close();
+        }
+    }
+
+    @Test
+    public void testEmptyScanWakesUpWithOwnTimer() throws Exception {
+        MonitorSource source = new MonitorSource(table.newReadBuilder(), 10, false, false);
+        SourceReader<Split, SimpleSourceSplit> reader = source.createReader(null);
+        try {
+            assertThat(reader.pollNext(new TestingReaderOutput<>()))
+                    .isEqualTo(InputStatus.NOTHING_AVAILABLE);
+            assertThat(reader.isAvailable()).succeedsWithin(Duration.ofSeconds(10));
+        } finally {
+            reader.close();
+        }
     }
 
     @Test

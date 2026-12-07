@@ -18,10 +18,12 @@
 
 package org.apache.paimon.flink.source.operator;
 
+import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.flink.FlinkConnectorOptions;
 import org.apache.paimon.flink.NestedProjectedRowData;
 import org.apache.paimon.flink.source.AbstractNonCoordinatedSource;
 import org.apache.paimon.flink.source.AbstractNonCoordinatedSourceReader;
+import org.apache.paimon.flink.source.DelayedAvailability;
 import org.apache.paimon.flink.source.NoOpEnumState;
 import org.apache.paimon.flink.source.PaimonDataStreamSource;
 import org.apache.paimon.flink.source.SimpleSourceSplit;
@@ -68,6 +70,7 @@ import java.util.NavigableMap;
 import java.util.OptionalLong;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledExecutorService;
 
 /**
  * This is the single (non-parallel) monitoring task, it is responsible for:
@@ -133,7 +136,12 @@ public class MonitorSource extends AbstractNonCoordinatedSource<Split> {
     @Override
     public SourceReader<Split, SimpleSourceSplit> createReader(
             SourceReaderContext sourceReaderContext) throws Exception {
-        return new Reader();
+        return new Reader(new DelayedAvailability("monitor-source-timer"));
+    }
+
+    @VisibleForTesting
+    SourceReader<Split, SimpleSourceSplit> createReaderWithTimer(ScheduledExecutorService timer) {
+        return new Reader(new DelayedAvailability(timer));
     }
 
     private class Reader extends AbstractNonCoordinatedSourceReader<Split> {
@@ -155,6 +163,12 @@ public class MonitorSource extends AbstractNonCoordinatedSource<Split> {
         private final TreeMap<Long, Long> nextSnapshotPerCheckpoint = new TreeMap<>();
         private final Deque<Long> inFlightNextSnapshots = new ArrayDeque<>();
         private CompletableFuture<Void> availableFuture = CompletableFuture.completedFuture(null);
+
+        private final DelayedAvailability availability;
+
+        private Reader(DelayedAvailability availability) {
+            this.availability = availability;
+        }
 
         @Override
         public void notifyCheckpointComplete(long checkpointId) {
@@ -261,14 +275,8 @@ public class MonitorSource extends AbstractNonCoordinatedSource<Split> {
             }
 
             if (isEmpty) {
-                availableFuture =
-                        CompletableFuture.runAsync(
-                                () -> {
-                                    try {
-                                        Thread.sleep(monitorInterval);
-                                    } catch (InterruptedException ignored) {
-                                    }
-                                });
+                availability.delay(monitorInterval);
+                availableFuture = availability.future();
                 return InputStatus.NOTHING_AVAILABLE;
             }
             if (snapshotLimitReached()) {
@@ -276,6 +284,13 @@ public class MonitorSource extends AbstractNonCoordinatedSource<Split> {
                 return InputStatus.NOTHING_AVAILABLE;
             }
             return InputStatus.MORE_AVAILABLE;
+        }
+
+        @Override
+        public void close() throws Exception {
+            availability.close();
+            availableFuture.complete(null);
+            super.close();
         }
 
         private boolean snapshotLimitReached() {
