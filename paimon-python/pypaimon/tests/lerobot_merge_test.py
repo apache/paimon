@@ -449,6 +449,71 @@ def test_merge_rejects_mixed_fps_before_creating_tables(tmp_path):
     assert not any("invalid" in str(name) for name in conn.catalog.list_tables("default"))
 
 
+def test_merge_rejects_partial_feature_statistics_before_creation(tmp_path):
+    from pypaimon.multimodal.lerobot.metadata import _overwrite_arrow
+
+    conn, _, _ = stored(tmp_path)
+    table = conn.get_table("stored_datasets").raw_table
+    datasets = rows(conn, "stored_datasets").sort_by("id").to_pylist()
+    stats = json.loads(datasets[1]["stats"])
+    del stats["observation.state"]
+    datasets[1]["stats"] = json.dumps(stats)
+    _overwrite_arrow(table, pa.Table.from_pylist(datasets, schema=_target_schema(table)))
+    before = set(conn.catalog.list_tables("default"))
+    with pytest.raises(ValueError, match="observation.state.*missing statistics"):
+        conn.merge_lerobot_datasets("merged", "stored")
+    assert set(conn.catalog.list_tables("default")) == before
+
+
+@pytest.mark.parametrize("group", ["meta", "data", "videos"])
+def test_merge_preserves_uint64_episode_extensions(tmp_path, group):
+    uri = source(tmp_path / "source")
+    path = Path(uri[7:]) / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(path).append_column(
+        group + "/vendor_id", pa.array([2 ** 64 - 1, 2 ** 63], type=pa.uint64()))
+    pq.write_table(episodes, path)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("stored", uri)
+    conn.merge_lerobot_datasets("merged", "stored")
+    actual = rows(conn, "merged_episodes").sort_by("episode_index")[group].to_pylist()
+    assert [variant_value(value)["vendor_id"] for value in actual] == [2 ** 64 - 1, 2 ** 63]
+
+
+def test_merge_group_prefix_can_coexist_with_ordinary_table(tmp_path):
+    from pypaimon import Schema
+
+    conn, _, _ = stored(tmp_path)
+    schema = Schema.from_pyarrow_schema(pa.schema([pa.field("business", pa.int64())]),
+                                        options={"bucket": "-1"})
+    conn.catalog.create_table(conn._identifier("stored"), schema, False)
+    before = conn.catalog.get_table(conn._identifier("stored")).table_schema
+    conn.merge_lerobot_datasets("merged", "stored")
+    assert rows(conn, "merged_frames").num_rows == 10
+    assert conn.catalog.get_table(conn._identifier("stored")).table_schema == before
+
+
+@pytest.mark.parametrize("multiple", [False, True])
+def test_merge_preserves_variant_control_quantiles(tmp_path, multiple):
+    conn, ids, _ = stored(tmp_path)
+    before = rows(conn, "stored_episodes").sort_by([("dataset_id", "ascending"),
+                                                    ("episode_index", "ascending")]).to_pylist()
+    conn.merge_lerobot_datasets("merged", "stored", dataset_ids=ids if multiple else ids[:1], batch_size=1)
+    frames = rows(conn, "merged_frames").sort_by("index")
+    episodes = rows(conn, "merged_episodes").sort_by("episode_index").to_pylist()
+    for index, episode in enumerate(episodes):
+        original = variant_value(before[index]["stats"])
+        actual = variant_value(episode["stats"])
+        for name in ("index", "episode_index", "task_index", "subtask_index"):
+            if index < 2:
+                expected = original[name]["q50"]
+            elif name in ("index", "episode_index"):
+                expected = [original[name]["q50"][0] + (5 if name == "index" else 2)]
+            else:
+                values = frames.slice(episode["dataset_from_index"], episode["length"])[name].to_numpy()
+                expected = [np.quantile(values, .5)]
+            np.testing.assert_allclose(actual[name]["q50"], expected)
+
+
 @pytest.mark.python_write
 def test_merge_aborts_prepared_files_after_read_failure(tmp_path):
     conn, ids, _ = stored(tmp_path)
@@ -468,10 +533,56 @@ def test_merge_aborts_prepared_files_after_read_failure(tmp_path):
             conn.merge_lerobot_datasets("failed", "stored", batch_size=1,
                                         options={"target-file-row-num": "1"})
     assert not list(tmp_path.glob("paimon_lerobot_merge_*"))
-    for name in ("frames", "episodes", "datasets"):
-        table = conn.get_table("failed_" + name).raw_table
-        assert table.snapshot_manager().get_latest_snapshot() is None
-        assert not list(Path(table.table_path.removeprefix("file://")).rglob("*.parquet"))
+    assert not any(str(name).startswith("failed_") for name in conn.catalog.list_tables("default"))
+    conn.merge_lerobot_datasets("failed", "stored", batch_size=1)
+    assert rows(conn, "failed_frames").num_rows == 10
+
+
+def test_merge_preserves_tables_after_uncertain_commit(tmp_path):
+    conn, _, _ = stored(tmp_path)
+    commit = merge_module._commit_messages
+
+    def lost_response(*args):
+        commit(*args)
+        raise OSError("lost commit response")
+
+    with patch.object(merge_module, "_commit_messages", side_effect=lost_response):
+        with pytest.raises(OSError, match="lost commit response"):
+            conn.merge_lerobot_datasets("merged", "stored")
+    assert rows(conn, "merged_frames").num_rows == 10
+    assert all("merged_" + name in conn.catalog.list_tables("default")
+               for name in ("frames", "episodes", "datasets"))
+
+
+def test_merge_cleans_tables_after_partial_creation_failure(tmp_path):
+    conn, _, _ = stored(tmp_path)
+    prepare = merge_module._prepare_metadata_tables
+
+    def fail_dataset(connection, schemas):
+        if "datasets" in schemas:
+            raise OSError("injected companion creation failure")
+        return prepare(connection, schemas)
+
+    with patch.object(merge_module, "_prepare_metadata_tables", side_effect=fail_dataset):
+        with pytest.raises(OSError, match="companion creation failure"):
+            conn.merge_lerobot_datasets("failed", "stored")
+    assert not any(str(name).startswith("failed_") for name in conn.catalog.list_tables("default"))
+    conn.merge_lerobot_datasets("failed", "stored")
+    assert rows(conn, "failed_frames").num_rows == 10
+
+
+def test_merge_cleanup_preserves_replaced_table(tmp_path):
+    conn, _, _ = stored(tmp_path)
+
+    def replace(*args):
+        conn.drop_table("failed_datasets")
+        conn.create_table("failed_datasets", data=pa.table({"business": [99]}))
+        raise OSError("injected replacement")
+
+    with patch.object(merge_module, "_copy_frames", side_effect=replace):
+        with pytest.raises(OSError, match="injected replacement"):
+            conn.merge_lerobot_datasets("failed", "stored")
+    assert rows(conn, "failed_datasets")["business"].to_pylist() == [99]
 
 
 def test_merge_training_samples_match_source(tmp_path):
@@ -947,8 +1058,6 @@ def test_merge_reuses_decoded_parquet_row_groups(tmp_path, wide):
                                       values.ravel())
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_read
 def test_merge_checks_readable_index_before_creating_tables(tmp_path):
     conn, _, _ = stored(tmp_path)
     frames = conn.get_table("stored_frames").raw_table

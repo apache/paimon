@@ -19,6 +19,7 @@
 
 import copy
 import json
+import logging
 import os
 import pickle
 import sys
@@ -33,7 +34,7 @@ from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.multimodal.lerobot.aggregate import (
     _CONTROLS, _READ_CONTROL_STATS_COLUMN, _READ_CONTROL_STATS_DESCRIPTION,
     _batch_stats,
-    _merge_stats, _next_dataset_uuid, _resolve_import_target, _variant_value,
+    _merge_stats, _next_dataset_uuid, _resolve_import_target,
 )
 from pypaimon.multimodal.lerobot.api import _create_target_table, _plan_target_table
 from pypaimon.multimodal.lerobot.dataset import (
@@ -42,7 +43,7 @@ from pypaimon.multimodal.lerobot.dataset import (
 from pypaimon.multimodal.lerobot.loader import _commit_messages, _validate_frame_controls
 from pypaimon.multimodal.lerobot.metadata import (
     _commit_metadata, _companion_identifier, _companion_table_identifiers, _dataset_fps,
-    _episode_task_indices,
+    _COMPANION_OPTION_KEYS, _episode_task_indices,
     _metadata_write_tables, _plan_metadata_tables, _prepare_metadata_tables, _validate_tag_name,
 )
 from pypaimon.multimodal.lerobot.reader import _PaimonTableFrameReader
@@ -53,6 +54,7 @@ from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 
 
 _QUANTILES = ("q01", "q10", "q50", "q90", "q99")
+logger = logging.getLogger(__name__)
 
 
 def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=None,
@@ -144,15 +146,26 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
     with ExitStack() as stack:
         episode_groups = _prepare_episodes(source["episodes"], selected, batch_size, stack)
         reader = _PaimonTableFrameReader(source["frames"], columns=frame_schema.names,
-                                         row_group_cache=_ParquetRowGroupCacheRequest(64 * 1024 * 1024))
+                                         row_group_cache=_ParquetRowGroupCacheRequest(64 * 1024 * 1024),
+                                         require_index=True)
         stack.callback(reader.close)
-        for selected_source in selected:
-            _read_frames(reader, [(selected_source["id"], 0)], frame_schema.names)
+        for ordinal, selected_source in enumerate(selected):
+            columns = frame_schema.names if ordinal == 0 else ["dataset_id", "index"]
+            _read_frames(reader, [(selected_source["id"], 0)], columns)
         frames_name, frames_schema = _plan_target_table(
             connection, table_name, frame_schema, options, _video_feature_names(info))
         companions = _plan_metadata_tables(metadata, frames_schema)
+        created = []
+        commit_started = [False, False]
+        stack.callback(_cleanup_uncommitted_tables, connection, created, commit_started)
         frames = _create_target_table(connection, frames_name, frames_schema)
-        tables = _metadata_write_tables(_prepare_metadata_tables(connection, companions))
+        created.append(frames.raw_table)
+        tables = {}
+        for name, definition in companions.items():
+            table = _prepare_metadata_tables(connection, {name: definition})[name]
+            created.append(table)
+            tables[name] = table
+        tables = _metadata_write_tables(tables)
         frame_builder = frames.raw_table.new_batch_write_builder()
         episode_builder = tables["episodes"].new_batch_write_builder()
         frame_commit = frame_builder.new_commit()
@@ -165,7 +178,6 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
         stack.callback(episode_write.close)
         frame_write.with_blob_uri_reader_factory(source["frames"].file_io.uri_reader_factory)
         messages = [None, None]
-        commit_started = [False, False]
         try:
             _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schema,
                          selected, episode_groups, task_maps, subtask_maps, merged_id,
@@ -196,10 +208,36 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
     return merged_id
 
 
+def _cleanup_uncommitted_tables(connection, tables, commit_started):
+    if any(commit_started):
+        return  # A commit exception may have lost a successful response.
+    try:
+        owned = []
+        for table in tables:
+            try:
+                current = connection.catalog.get_table(table.identifier)
+            except TableNotExistException:
+                continue
+            if (current.table_path != table.table_path or current.table_schema != table.table_schema
+                    or TimeTravelUtil.resolve_snapshot(current) is not None):
+                return
+            owned.append(current)
+        for table in reversed(owned):
+            connection.catalog.drop_table(table.identifier)
+    except Exception:
+        logger.warning("Could not clean up unpublished LeRobot merge tables; check them before retrying.",
+                       exc_info=True)
+
+
 def _source_tables(connection, name, tag):
     try:
-        frames = connection.get_table(name).raw_table
+        candidate = connection.catalog.get_table(connection._identifier(name))
     except TableNotExistException:
+        candidate = None
+    if candidate is not None and all(candidate.table_schema.options.get(key)
+                                     for key in _COMPANION_OPTION_KEYS.values()):
+        frames = connection.get_table(name).raw_table
+    else:
         frames = connection.get_table(_companion_identifier(connection._identifier(name), "_frames")).raw_table
     tables = {"frames": frames, **{
         key: connection.catalog.get_table(value)
@@ -253,6 +291,8 @@ def _source_stats(sources):
                 parts.setdefault(name, []).append(stats)
     result = {}
     for name, values in parts.items():
+        if len(values) != len(sources):
+            raise ValueError("Feature %r is missing statistics in a selected Dataset." % name)
         result[name] = values[0] if len(values) == 1 else _merge_stats(values)
         if len(values) > 1:
             # Keep count-weighted summaries independent of the installed LeRobot version.
@@ -266,6 +306,11 @@ def _source_stats(sources):
 
 def _decode_variant(value):
     return GenericVariant.from_arrow_struct(value).to_python() if value is not None else {}
+
+
+def _encode_variant(value):
+    variant = GenericVariant.from_python(value)
+    return {"value": variant.value(), "metadata": variant.metadata()}
 
 
 def _file_coordinates(value, mappings, source_id, chunk_size, prefixes):
@@ -371,9 +416,14 @@ def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schem
         for original in episodes:
             episode = dict(original)
             control_stats = {}
+            original_stats = (_decode_variant(original["stats"]) if "stats" in original else {
+                name: {quantile: original["stats/%s/%s" % (name, quantile)]
+                       for quantile in _QUANTILES if "stats/%s/%s" % (name, quantile) in original}
+                for name in _CONTROLS})
             quantile_counts = {name: {} for name, mapping in (("task_index", tasks), ("subtask_index", subtasks))
                                if mapping is not None and any(local != merged for local, merged in mapping.items())
-                               and any("stats/%s/%s" % (name, quantile) in original for quantile in _QUANTILES)}
+                               and any(original_stats.get(name, {}).get(quantile) is not None
+                                       for quantile in _QUANTILES)}
             allowed_tasks = _episode_task_indices(original["tasks"], task_indices,
                                                   original["episode_index"])
             frame_write.roll_before_group_if_needed(original["length"])
@@ -420,29 +470,31 @@ def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schem
                     continue
                 prefixes = (("episodes/",) if group == "meta" else ("",) if group == "data" else tuple(
                     name + "/" for name in _video_feature_names(source_info)))
-                episode[group] = _variant_value(_file_coordinates(
+                episode[group] = _encode_variant(_file_coordinates(
                     _decode_variant(original[group]), files[group], source["id"], chunk_size, prefixes))
+            for name, summary in control_stats.items():
+                quantiles = _quantiles_from_counts(quantile_counts.get(name))
+                for quantile in _QUANTILES:
+                    value = original_stats.get(name, {}).get(quantile)
+                    if value is None:
+                        continue
+                    if quantile in quantiles:
+                        value = quantiles[quantile]
+                    elif name in ("index", "episode_index"):
+                        offset = frame_offset if name == "index" else episode_offset
+                        value = (np.asarray(value, dtype=np.float64) + offset).tolist()
+                    summary[quantile] = value
             if "stats" in original:
-                stats = {name: value for name, value in _decode_variant(original["stats"]).items()
+                stats = {name: value for name, value in original_stats.items()
                          if name not in _CONTROLS}
                 stats.update(control_stats)
-                episode["stats"] = _variant_value(stats)
+                episode["stats"] = _encode_variant(stats)
             else:
                 for name, summary in control_stats.items():
-                    quantiles = _quantiles_from_counts(quantile_counts.get(name))
                     for stat, value in summary.items():
                         column = "stats/%s/%s" % (name, stat)
                         if column in episode:
                             episode[column] = value
-                    for quantile in _QUANTILES:
-                        column = "stats/%s/%s" % (name, quantile)
-                        if column not in episode:
-                            continue
-                        if quantile in quantiles:
-                            episode[column] = quantiles[quantile]
-                        elif name in ("index", "episode_index") and episode[column] is not None:
-                            offset = frame_offset if name == "index" else episode_offset
-                            episode[column] = (np.asarray(episode[column], dtype=np.float64) + offset).tolist()
             episode_write.write_arrow(pa.Table.from_pylist([episode], schema=episode_schema))
             for name, stats in control_stats.items():
                 if name == "subtask_index" and not shared_subtask_ids:

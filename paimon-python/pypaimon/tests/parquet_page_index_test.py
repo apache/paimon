@@ -140,8 +140,31 @@ def test_decoded_cache_preserves_page_pruning_above_budget(fixture, budget, fiel
             assert result.equals(_expected(fixture[1], runs).select([field.name for field in fields]))
     assert sum(decoded) == (0 if budget == 1024 else N // 2)
     assert pages.call_count == (2 if budget == 1024 else 0)
-    assert create.call_count == (2 if budget == 1024 else 1 if fields == FIELDS[:1] else 0)
+    assert create.call_count == (2 if budget == 1024 else 0)
     assert cache._cache.estimated_size <= budget
+
+
+@pytest.mark.parametrize('name', ['id', 'nested', 'a.b'])
+def test_projected_chunks_fit_cache_without_initializing_pages(fixture, name):
+    path, _, file_io, counter = fixture
+    n = 1024
+    table = pa.table({
+        'id': range(n),
+        'payload': [hashlib.sha256(str(i).encode()).hexdigest() * 8 for i in range(n)],
+        'nested': [{'value': i, 'items': [i, i + 1]} for i in range(n)],
+        'a.b': range(n),
+        'a': [{'b': i} for i in range(n)],
+    })
+    pq.write_table(table, path, write_page_index=True, data_page_size=1024, write_batch_size=16)
+    assert pq.ParquetFile(path).metadata.row_group(0).total_byte_size > 64 * 1024
+    fields = PyarrowFieldParser.to_paimon_schema(table.select([name]).schema)
+    cache = reader_module._DecodedRowGroupCache(64 * 1024)
+    with patch.object(page_module.ParquetPageIndexReader, 'create',
+                      side_effect=AssertionError('unnecessary page-index footer parse')):
+        for runs in ([(3, 10)], [(100, 107)]):
+            actual, _ = _read((path, table, file_io, counter), fields=fields,
+                              row_ranges=runs, row_group_cache=cache)
+            assert actual.equals(_expected(table, runs).select([name]))
 
 
 def test_dictionary_expansion_above_budget_uses_pages_on_later_reads(fixture):

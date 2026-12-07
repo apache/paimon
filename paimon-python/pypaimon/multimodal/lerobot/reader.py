@@ -27,8 +27,9 @@ from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 class _PaimonTableFrameReader:
     """Read logical frame rows from one indexed Paimon table."""
 
-    def __init__(self, frames_table, *, columns, row_group_cache=None):
+    def __init__(self, frames_table, *, columns, row_group_cache=None, require_index=False):
         self._row_group_cache = row_group_cache
+        self._require_index = require_index
         self._table, self.snapshot_id, splits = _indexed_read_table(
             frames_table, columns)
         from pypaimon.read.read_dispatch import configure_indexed_read
@@ -72,6 +73,11 @@ class _PaimonTableFrameReader:
         from pypaimon.read.read_dispatch import plan_indexed_read
         builder.with_filter(predicate)
         plan = plan_indexed_read(builder.new_scan())
+        if plan is not None and self._require_index:
+            from pypaimon.globalindex.indexed_split import IndexedSplit
+            if any(not isinstance(split.split if isinstance(split, QueryAuthSplit) else split, IndexedSplit)
+                   for split in plan.splits()):
+                plan = None
         if plan is not None:
             splits = plan.splits()
         else:
