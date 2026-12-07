@@ -19,12 +19,15 @@
 package org.apache.paimon.spark.catalyst.analysis
 
 import org.apache.paimon.spark.SparkTable
+import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.catalyst.optimizer.OptimizeMetadataOnlyDeleteFromPaimonTable
 import org.apache.paimon.table.{FileStoreTable, Table}
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, BinaryExpression, EqualTo, Expression, ExprId, OuterReference, SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{Assignment, MergeIntoTable, UpdateTable}
+import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, AttributeSet, BinaryExpression, EqualTo, Expression, ExprId, OuterReference, SubqueryExpression}
+import org.apache.spark.sql.catalyst.plans.logical.{Assignment, LogicalPlan, MergeIntoTable, Project, UpdateTable}
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 
 trait RowLevelHelper extends SQLConfHelper {
 
@@ -110,10 +113,9 @@ trait RowLevelHelper extends SQLConfHelper {
   }
 
   /**
-   * Rewrites references from the attributes of `from` to the positionally matching attributes of
-   * `to`. Both sequences come from the same table so they line up 1:1; attributes that already
-   * share an exprId (every non-CHAR/VARCHAR column) are left unchanged. The common case — no
-   * CHAR/VARCHAR columns — produces the identity function cheaply.
+   * Rewrites references to the attributes of `from` into the positionally matching attributes of
+   * `to`. Both come from the same table, so they line up 1:1; attributes that already share an
+   * exprId (every non-CHAR column) are left alone.
    */
   protected def relationAttributeRewriter(
       from: Seq[Attribute],
@@ -126,18 +128,59 @@ trait RowLevelHelper extends SQLConfHelper {
       .zip(to)
       .collect { case (f, t) if f.exprId != t.exprId => f.exprId -> t }
       .toMap
-    if (mapping.isEmpty) {
-      identity
-    } else {
-      expression =>
-        expression.transform {
-          case attr: AttributeReference if mapping.contains(attr.exprId) => mapping(attr.exprId)
-          case subquery: SubqueryExpression =>
-            subquery.withNewPlan(subquery.plan.transformAllExpressions {
-              case OuterReference(attr) if mapping.contains(attr.exprId) =>
-                OuterReference(mapping(attr.exprId))
-            })
+    ExpressionHelper.rewriteAttributes(mapping)
+  }
+
+  /**
+   * The analyzer reads a CHAR column of `target` through a `readSidePadding` Project over
+   * `relation`, but a V1 command plans on `relation` and reads the stored value. Maps both the
+   * Project's attribute and the relation's attribute of each such column to its padded value.
+   * Partition columns are left out, so conditions on them are still pushed down as partition
+   * filters; they compare the stored partition value.
+   */
+  protected def readSidePaddedColumns(
+      target: LogicalPlan,
+      relation: DataSourceV2Relation,
+      partitionKeys: Seq[String]): Map[ExprId, Expression] =
+    EliminateSubqueryAliases(target) match {
+      case Project(projectList, child) if child eq relation =>
+        projectList
+          .zip(relation.output)
+          .zip(target.output)
+          .flatMap {
+            case ((alias: Alias, attr), qualified)
+                if !partitionKeys.exists(conf.resolver(_, attr.name)) =>
+              val padded = alias.child.transform {
+                case a: AttributeReference if a.exprId == attr.exprId =>
+                  a.withQualifier(qualified.qualifier)
+              }
+              Seq(alias.exprId -> padded, attr.exprId -> padded)
+            case _ => Nil
+          }
+          .toMap
+      case _ => Map.empty
+    }
+
+  /**
+   * Replaces each reference to a key of `padded` with its padded value, outer references in
+   * subqueries included. Apply it to what a statement reads: not to assignment keys, and before
+   * alignment adds the unassigned columns, which keep their stored values.
+   */
+  protected def padReads(padded: Map[ExprId, Expression])(expression: Expression): Expression = {
+    def padOuterReferences(plan: LogicalPlan): LogicalPlan = plan.transform {
+      case p =>
+        p.transformExpressionsUp {
+          case OuterReference(attr) if padded.contains(attr.exprId) =>
+            padded(attr.exprId).transform { case a: AttributeReference => OuterReference(a) }
         }
     }
+
+    def pad(e: Expression): Expression = e match {
+      case attr: AttributeReference => padded.getOrElse(attr.exprId, attr)
+      case subquery: SubqueryExpression => subquery.withNewPlan(padOuterReferences(subquery.plan))
+      case other => other.mapChildren(pad)
+    }
+
+    if (padded.isEmpty) expression else pad(expression)
   }
 }

@@ -152,10 +152,13 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
       field =>
         oldOutput.find(a => resolver(a.name, field.name)) match {
           case Some(existing: AttributeReference) =>
-            val metadata = new MetadataBuilder()
-              .withMetadata(CharVarcharUtils.cleanAttrMetadata(existing).metadata)
-              .withMetadata(field.metadata)
-              .build()
+            val builder =
+              new MetadataBuilder().withMetadata(
+                CharVarcharUtils.cleanAttrMetadata(existing).metadata)
+            CharVarcharUtils
+              .getRawTypeString(field.metadata)
+              .foreach(builder.putString(PaimonOutputResolver.CHAR_VARCHAR_TYPE_STRING_KEY, _))
+            val metadata = builder.build()
             existing.copy(
               dataType = field.dataType,
               nullable = field.nullable,
@@ -168,7 +171,10 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
   /** Rewrite target-side `AttributeReference`s to the NEW attribute; source-side refs untouched. */
   private def refreshTargetRefs(newAttrById: Map[ExprId, AttributeReference])(
       expr: Expression): Expression = expr.transformUp {
-    case ar: AttributeReference => newAttrById.getOrElse(ar.exprId, ar)
+    // Keep the reference's qualifier: the relation's attributes have none, and the commands match
+    // references against the qualified target output.
+    case ar: AttributeReference =>
+      newAttrById.get(ar.exprId).map(_.withQualifier(ar.qualifier)).getOrElse(ar)
   }
 
   /**

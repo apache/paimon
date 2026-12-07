@@ -54,7 +54,7 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
                 throw new RuntimeException("Can't update the primary key column.")
               }
 
-              // Align against `u.table.output`: for CHAR/VARCHAR columns the analyzer adds a
+              // Align against `u.table.output`: for a CHAR column the analyzer adds a
               // `readSidePadding` Project whose output has different exprIds than `relation`, and
               // the parsed assignment keys reference the Project's attributes. Order matches
               // `relation.output` 1:1, so the subsequent zip stays correct.
@@ -68,12 +68,25 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
               // The V1 commands plan on `relation` directly, without that Project, so the aligned
               // values and the condition must reference `relation.output`: an attribute of the
               // padding Project (an untouched CHAR column, or a CHAR column read by the condition
-              // or an assignment value) would otherwise be unresolvable there. Reads still go
-              // through read-side padding, which the analyzer re-applies on top of `relation`.
+              // or an assignment value) would otherwise be unresolvable there. What the statement
+              // reads is padded as a SELECT pads it; unassigned columns keep their stored values.
+              val padded =
+                readSidePaddedColumns(u.table, relation, paimonTable.partitionKeys().asScala.toSeq)
+              val v1Assignments =
+                if (padded.isEmpty) {
+                  alignedAssignments
+                } else {
+                  PaimonAssignmentUtils.alignUpdateAssignments(
+                    u.table.output,
+                    assignments.map(a => a.copy(value = padReads(padded)(a.value))),
+                    fromStar = false,
+                    mergeSchemaEnabled = false)
+                }
               val toRelationAttributes = relationAttributeRewriter(u.table.output, relation.output)
               val alignedExpressions =
-                alignedAssignments.map(a => toRelationAttributes(a.value)).zip(relation.output)
-              val v1Condition = toRelationAttributes(condition.getOrElse(TrueLiteral))
+                v1Assignments.map(a => toRelationAttributes(a.value)).zip(relation.output)
+              val v1Condition =
+                toRelationAttributes(padReads(padded)(condition.getOrElse(TrueLiteral)))
               val dataEvolutionEnabled = paimonTable.coreOptions().dataEvolutionEnabled()
 
               if (dataEvolutionEnabled) {
