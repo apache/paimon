@@ -234,7 +234,10 @@ public class SortedIndexTopoBuilderTest {
         Transformation<?> btree = buildScalarTopology(options);
         Transformation<?> rtree = buildSortedTopology(options, "rtree", DataTypes.GEOMETRY());
         assertThat(findTransformation(btree, "write-sorted-index").getParallelism()).isEqualTo(3);
-        assertThat(findTransformation(rtree, "write-sorted-index").getParallelism()).isEqualTo(3);
+        Transformation<?> rtreeShardBuild = findTransformation(rtree, "Build R-tree Shard");
+        assertThat(rtreeShardBuild).isNotNull();
+        assertThat(rtreeShardBuild.getParallelism()).isEqualTo(3);
+        assertThat(findTransformation(rtree, "ASSIGN RANGE INDEX")).isNull();
     }
 
     private Transformation<?> buildScalarTopology(Options options) throws Exception {

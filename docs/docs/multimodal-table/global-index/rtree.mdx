@@ -47,12 +47,17 @@ CALL sys.create_global_index(
 );
 ```
 
-Flink and Spark use their sorted index topologies. They group source rows into contiguous
-row-ID ranges within each partition. They compute Hilbert keys from envelope centers
-using Paimon's shared Hilbert encoder, then range-shuffle and sort each group before
-rolling index files. Subsequent builds index new or changed row-ID ranges.
-Queries can prune files using their XY bounds in the index metadata before
-opening them. Geometry data can be queried through Paimon's Java API or the
+Flink and Spark split contiguous row-ID ranges within each partition into shards
+using `sorted-index.records-per-file`. Each shard reads its geometry envelopes
+to find its XY bounds. It then reads the same rows to map envelope centers onto a
+16-bit grid per axis, sorts the resulting Hilbert keys locally, and writes one
+index file. The local sorter can spill to disk. Subsequent builds index new or
+changed row-ID ranges.
+
+Queries can prune files using the XY bounds in index metadata before opening
+them. When each row-ID shard contains rows scattered over the same area, the file
+bounds overlap. The Hilbert order still helps prune pages inside each file.
+Geometry data can be queried through Paimon's Java API or the
 [Spatial predicates in Spark SQL](#spark-sql) described below.
 
 

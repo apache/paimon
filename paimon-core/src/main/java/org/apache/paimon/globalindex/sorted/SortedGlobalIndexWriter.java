@@ -124,10 +124,17 @@ public class SortedGlobalIndexWriter implements Serializable {
     public List<CommitMessage> buildForSinglePartition(
             Range rowRange, BinaryRow partition, Iterator<InternalRow> data, long scanSnapshotId)
             throws IOException {
+        return buildForSinglePartition(
+                rowRange, partition, () -> data.hasNext() ? data.next() : null, scanSnapshotId);
+    }
+
+    List<CommitMessage> buildForSinglePartition(
+            Range rowRange, BinaryRow partition, RowSupplier data, long scanSnapshotId)
+            throws IOException {
         FieldGetter indexFieldGetter = InternalRow.createFieldGetter(keyExtractor.keyType(), 0);
         try (SortedSingleColumnIndexWriter writer = createTaskWriter(rowRange)) {
-            while (data.hasNext()) {
-                InternalRow row = data.next();
+            InternalRow row;
+            while ((row = data.next()) != null) {
                 long localRowId = row.getLong(1) - rowRange.from;
                 writer.write(indexFieldGetter.getFieldOrNull(row), localRowId);
             }
@@ -138,6 +145,11 @@ public class SortedGlobalIndexWriter implements Serializable {
             }
             return commitMessages;
         }
+    }
+
+    @FunctionalInterface
+    interface RowSupplier {
+        InternalRow next() throws IOException;
     }
 
     /** Creates a task writer which owns file rotation and source-row coverage semantics. */

@@ -27,6 +27,9 @@ import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 
+import org.davidmoten.hilbert.HilbertCurve;
+import org.davidmoten.hilbert.SmallHilbertCurve;
+
 import javax.annotation.Nullable;
 
 import java.io.IOException;
@@ -35,6 +38,10 @@ import java.io.IOException;
 final class RTreeIndexKeyExtractor implements GlobalIndexKeyExtractor {
 
     private static final long serialVersionUID = 1L;
+
+    private static final int GRID_MAX = 0xFFFF;
+    private static final SmallHilbertCurve NORMALIZED_HILBERT =
+            HilbertCurve.small().bits(16).dimensions(2);
 
     private static final RowType POINT_TYPE =
             RowType.of(
@@ -51,7 +58,16 @@ final class RTreeIndexKeyExtractor implements GlobalIndexKeyExtractor {
                     },
                     new String[] {"hilbert", "min_x", "min_y", "max_x", "max_y"});
 
+    @Nullable private final BoundingBox shardBounds;
     private transient HilbertIndexer hilbert;
+
+    RTreeIndexKeyExtractor() {
+        this(null);
+    }
+
+    RTreeIndexKeyExtractor(@Nullable BoundingBox shardBounds) {
+        this.shardBounds = shardBounds;
+    }
 
     @Override
     public DataType keyType() {
@@ -78,6 +94,18 @@ final class RTreeIndexKeyExtractor implements GlobalIndexKeyExtractor {
     }
 
     private byte[] hilbertKey(BoundingBox bounds) {
+        if (shardBounds != null) {
+            long x =
+                    gridCoordinate(
+                            bounds.minX(), bounds.maxX(), shardBounds.minX(), shardBounds.maxX());
+            long y =
+                    gridCoordinate(
+                            bounds.minY(), bounds.maxY(), shardBounds.minY(), shardBounds.maxY());
+            long key = NORMALIZED_HILBERT.index(x, y);
+            return new byte[] {
+                (byte) (key >>> 24), (byte) (key >>> 16), (byte) (key >>> 8), (byte) key
+            };
+        }
         if (hilbert == null) {
             hilbert = new HilbertIndexer(POINT_TYPE, POINT_TYPE.getFieldNames());
             hilbert.open();
@@ -86,6 +114,21 @@ final class RTreeIndexKeyExtractor implements GlobalIndexKeyExtractor {
                 GenericRow.of(
                         bounds.minX() / 2 + bounds.maxX() / 2,
                         bounds.minY() / 2 + bounds.maxY() / 2));
+    }
+
+    private static long gridCoordinate(double min, double max, double rangeMin, double rangeMax) {
+        if (rangeMin == rangeMax) {
+            return 0;
+        }
+
+        double span = max - min;
+        double center = Double.isFinite(span) ? min + span / 2 : min / 2 + max / 2;
+        double rangeSpan = rangeMax - rangeMin;
+        double fraction =
+                Double.isFinite(rangeSpan)
+                        ? (center - rangeMin) / rangeSpan
+                        : (center / 2 - rangeMin / 2) / (rangeMax / 2 - rangeMin / 2);
+        return Math.min(GRID_MAX, Math.max(0, Math.round(fraction * GRID_MAX)));
     }
 
     @Override

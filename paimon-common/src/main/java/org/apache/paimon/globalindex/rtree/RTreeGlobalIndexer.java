@@ -18,6 +18,7 @@
 
 package org.apache.paimon.globalindex.rtree;
 
+import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -64,9 +65,8 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
  * file A and follows intersecting child boxes to the leaf pages. See {@link RTreeIndexWriter} for
  * the byte layout of a file.
  *
- * <p>In a sorted build, the key extractor computes a Hilbert key from each geometry envelope's
- * center. The shared sorter orders those keys, the shared writer rolls files, and each {@link
- * RTreeIndexWriter} packs one file.
+ * <p>Each build shard normalizes geometry envelope centers to its own bounds and sorts their
+ * Hilbert keys locally. Each {@link RTreeIndexWriter} packs one file.
  */
 public class RTreeGlobalIndexer implements SortedGlobalIndexer {
 
@@ -105,6 +105,11 @@ public class RTreeGlobalIndexer implements SortedGlobalIndexer {
     @Override
     public GlobalIndexKeyExtractor keyExtractor() {
         return new RTreeIndexKeyExtractor();
+    }
+
+    /** Extracts Hilbert keys on a 16-bit grid per axis within one build shard. */
+    public static GlobalIndexKeyExtractor normalizedKeyExtractor(BoundingBox shardBounds) {
+        return new RTreeIndexKeyExtractor(shardBounds);
     }
 
     @Override

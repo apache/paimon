@@ -18,7 +18,6 @@
 
 package org.apache.paimon.flink;
 
-import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
@@ -27,14 +26,10 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
-import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexerFactoryUtils;
 import org.apache.paimon.globalindex.IndexQuerySplit;
-import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexer;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.manifest.IndexManifestEntry;
-import org.apache.paimon.options.Options;
-import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
@@ -61,16 +56,14 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.tuple;
 
-/** Exercises Flink's range sort and metadata pruning on a GEOMETRY column. */
+/** Exercises Flink's local Hilbert sort and metadata pruning on a GEOMETRY column. */
 public class RTreeIndexITCase extends CatalogITCaseBase {
 
     @ParameterizedTest
@@ -130,7 +123,7 @@ public class RTreeIndexITCase extends CatalogITCaseBase {
     }
 
     @Test
-    public void testGlobalHilbertOrderPrunesFiles() throws Exception {
+    public void testLocalShardsPruneFiles() throws Exception {
         String name = "scattered_shapes";
         FileStoreTable table = createGeometryTable(name, true, false);
         BatchWriteBuilder builder = table.newBatchWriteBuilder();
@@ -138,11 +131,11 @@ public class RTreeIndexITCase extends CatalogITCaseBase {
             try (BatchTableWrite write = builder.newWrite();
                     BatchTableCommit commit = builder.newCommit()) {
                 for (int i = chunk * 256; i < (chunk + 1) * 256; i++) {
-                    double x = (i & 1) == 0 ? -10 : 50;
+                    double x = chunk * 100 + ((i & 1) == 0 ? -10 : 50);
                     double y = (i & 2) == 0 ? -20 : 20;
                     write.write(GenericRow.of(i, point(x, y)));
                 }
-                if (chunk == 0) {
+                if (chunk == 3) {
                     write.write(GenericRow.of(1024, null));
                     write.write(GenericRow.of(1025, point(Double.NaN, Double.NaN)));
                 }
@@ -153,11 +146,19 @@ public class RTreeIndexITCase extends CatalogITCaseBase {
 
         PredicateBuilder predicates = new PredicateBuilder(table.rowType());
         Predicate box = predicates.bboxIntersects(1, 40, -25, 55, -15);
+        List<IndexManifestEntry> entries = indexEntries(table);
+        List<Range> expectedRanges =
+                IntStream.range(0, 17)
+                        .mapToObj(shard -> new Range(shard * 64L, Math.min(shard * 64L + 63, 1025)))
+                        .collect(Collectors.toList());
+        assertThat(entries)
+                .extracting(entry -> entry.indexFile().globalIndexMeta().rowRange())
+                .containsExactlyInAnyOrderElementsOf(expectedRanges);
         Set<String> indexFiles =
-                indexEntries(table).stream()
+                entries.stream()
                         .map(entry -> entry.indexFile().fileName())
                         .collect(Collectors.toSet());
-        AtomicInteger indexOpens = new AtomicInteger();
+        Set<String> openedIndexFiles = ConcurrentHashMap.newKeySet();
         FileStoreTable countedTable =
                 FileStoreTableFactory.create(
                         new LocalFileIO() {
@@ -165,7 +166,7 @@ public class RTreeIndexITCase extends CatalogITCaseBase {
                             public SeekableInputStream newInputStream(Path path)
                                     throws IOException {
                                 if (indexFiles.contains(path.getName())) {
-                                    indexOpens.incrementAndGet();
+                                    openedIndexFiles.add(path.getName());
                                 }
                                 return super.newInputStream(path);
                             }
@@ -174,23 +175,21 @@ public class RTreeIndexITCase extends CatalogITCaseBase {
                         table.schema());
         ReadBuilder read = countedTable.newReadBuilder().withFilter(box);
         TableScan.Plan plan = read.newScan().plan();
-        assertThat(indexOpens).hasValue(0);
+        assertThat(openedIndexFiles).isEmpty();
         assertThat(plan.splits()).isNotEmpty().allMatch(IndexQuerySplit.class::isInstance);
         assertThat(query(read, plan))
                 .containsExactlyInAnyOrderElementsOf(
-                        IntStream.range(0, 1024)
+                        IntStream.range(0, 256)
                                 .filter(i -> i % 4 == 1)
                                 .boxed()
                                 .collect(Collectors.toList()));
-        assertThat(indexOpens.get()).isPositive();
         assertThat(query(table, predicates.isNull(1))).containsExactly(1024);
         assertThat(query(table, predicates.isNotNull(1))).contains(1025).doesNotContain(1024);
 
-        Snapshot snapshot = table.snapshotManager().latestSnapshot();
         DataField field = table.rowType().getField("geom");
         List<DataField> fields = Collections.singletonList(field);
         List<GlobalIndexIOMeta> files = new ArrayList<>();
-        for (IndexManifestEntry entry : indexEntries(table)) {
+        for (IndexManifestEntry entry : entries) {
             IndexFileMeta file = entry.indexFile();
             files.add(
                     new GlobalIndexIOMeta(
@@ -199,40 +198,16 @@ public class RTreeIndexITCase extends CatalogITCaseBase {
                             file.rowCount(),
                             file.globalIndexMeta().indexMeta()));
         }
-        assertThat(files).hasSizeGreaterThan(10);
+        assertThat(files).hasSize(17);
         List<GlobalIndexIOMeta> selected =
                 GlobalIndexerFactoryUtils.selectFiles("rtree", fields, box, files);
-        assertThat(selected).isNotEmpty().hasSizeLessThan(files.size() / 2);
+        assertThat(selected).hasSize(4);
 
-        AtomicInteger opened = new AtomicInteger();
-        ExecutorService executor = Executors.newFixedThreadPool(2);
-        try (GlobalIndexReader reader =
-                new RTreeGlobalIndexer(field, new Options())
-                        .createReader(
-                                file -> {
-                                    opened.incrementAndGet();
-                                    return table.fileIO().newInputStream(file.filePath());
-                                },
-                                files,
-                                snapshot.nextRowId(),
-                                null,
-                                executor)) {
-            assertThat(
-                            reader.visitBBoxIntersects(
-                                            new FieldRef(1, field.name(), field.type()),
-                                            40,
-                                            -25,
-                                            55,
-                                            -15)
-                                    .join()
-                                    .get()
-                                    .results()
-                                    .getLongCardinality())
-                    .isEqualTo(256);
-            assertThat(opened).hasValue(selected.size());
-        } finally {
-            executor.shutdownNow();
-        }
+        assertThat(openedIndexFiles)
+                .containsExactlyInAnyOrderElementsOf(
+                        selected.stream()
+                                .map(file -> file.filePath().getName())
+                                .collect(Collectors.toList()));
     }
 
     private FileStoreTable createGeometryTable(
