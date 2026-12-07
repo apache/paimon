@@ -95,7 +95,7 @@ public class BTreeGlobalIndexer implements SortedGlobalIndexer {
                 fields.size() == 1
                         ? KeySerializer.create(keyType)
                         : new CompositeKeySerializer((RowType) keyType);
-        this.keyExtractor = GlobalIndexKeyExtractor.identity(keyType);
+        this.keyExtractor = GlobalIndexKeyExtractor.identity(keyType, fields.size() > 1);
         this.options = options;
         this.fallbackScanMaxSize =
                 options.get(BTreeIndexOptions.BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE).getBytes();

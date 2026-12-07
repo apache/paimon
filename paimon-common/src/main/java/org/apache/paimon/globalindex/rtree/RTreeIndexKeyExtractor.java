@@ -75,7 +75,7 @@ final class RTreeIndexKeyExtractor implements GlobalIndexKeyExtractor {
     }
 
     @Override
-    public boolean oneKeyPerRow() {
+    public boolean localSort() {
         return true;
     }
 

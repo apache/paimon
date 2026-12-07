@@ -193,10 +193,10 @@ public class SortedIndexTopoBuilder {
                             .withIndexFields(indexColumns);
             long rowsPerFile = indexWriter.targetRecordsPerFile();
             GlobalIndexKeyExtractor keyExtractor = indexWriter.keyExtractor();
-            // R-tree and Multivalue sort locally and write one index file per row-ID shard.
+            // R-tree, Multivalue and composite BTree sort locally within row-ID shards.
             // Range-sorted indexes build over each original contiguous range and roll files later.
             Map<BinaryRow, Map<Range, List<Split>>> buildRanges =
-                    topoSink != null || !keyExtractor.oneKeyPerRow()
+                    keyExtractor.localSort()
                             ? shardPartitionSplitsByRowRange(partitionRangeSplits, rowsPerFile)
                             : partitionRangeSplits;
             ReadBuilder readBuilder = table.newReadBuilder().withReadType(dataReadType);
@@ -399,7 +399,7 @@ public class SortedIndexTopoBuilder {
                 sortRows(
                         env,
                         rowDataStream,
-                        keyExtractor.oneKeyPerRow(),
+                        keyExtractor.localSort(),
                         taskIdPos,
                         indexFieldPos,
                         coreOptions,
@@ -428,14 +428,14 @@ public class SortedIndexTopoBuilder {
     private static DataStream<InternalRow> sortRows(
             StreamExecutionEnvironment env,
             DataStream<InternalRow> input,
-            boolean rangeSort,
+            boolean localSort,
             int taskIdPos,
             int indexFieldPos,
             CoreOptions coreOptions,
             RowType readType,
             boolean compressNulls,
             int parallelism) {
-        if (!rangeSort) {
+        if (localSort) {
             // Only co-location by build task is required here. Using keyBy in batch mode makes
             // Flink insert another managed-memory sorter before Paimon's heap-and-spill sorter.
             // Materialize the repartition result so batch scheduling can reuse slots between the

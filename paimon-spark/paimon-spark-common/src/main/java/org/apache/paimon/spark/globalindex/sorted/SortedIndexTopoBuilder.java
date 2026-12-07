@@ -218,11 +218,16 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
         RowType normalizedReadType =
                 normalizedReadType(readType, taskIdField, indexField, keyExtractor.keyType());
         BinaryRowSerializer binaryRowSerializer = new BinaryRowSerializer(partitionKeyNum);
-        if (keyExtractor.oneKeyPerRow()) {
+        if (keyExtractor.isIdentity()) {
+            boolean localSort = keyExtractor.localSort();
+            Map<BinaryRow, Map<Range, List<Split>>> buildRanges =
+                    localSort
+                            ? shardPartitionSplitsByRowRange(partitionRangeSplits, rowsPerFile)
+                            : partitionRangeSplits;
             List<SortedBuildTask> buildTasks = new ArrayList<>();
             List<List<Split>> taskSplits = new ArrayList<>();
             for (Map.Entry<BinaryRow, Map<Range, List<Split>>> partitionEntry :
-                    partitionRangeSplits.entrySet()) {
+                    buildRanges.entrySet()) {
                 byte[] partitionBytes =
                         binaryRowSerializer.serializeToBytes(partitionEntry.getKey());
                 for (Map.Entry<Range, List<Split>> entry : partitionEntry.getValue().entrySet()) {
@@ -241,7 +246,8 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
             if (!buildTasks.isEmpty()) {
                 int partitionNum = calculateParallelism(buildTasks, rowsPerFile, maxParallelism);
                 boolean compressNulls =
-                        extraFields.isEmpty()
+                        !localSort
+                                && extraFields.isEmpty()
                                 && indexOptions.get(
                                         SortedIndexOptions
                                                 .SORTED_INDEX_NULL_BITMAP_SHUFFLE_ENABLED);
@@ -255,8 +261,15 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                                 buildTasks,
                                 taskSplits);
                 Dataset<Row> partitioned =
-                        sortBuildTaskInput(
-                                input, partitionNum, taskIdField, indexField.name(), compressNulls);
+                        localSort
+                                ? sortWithinBuildTasks(
+                                        input, partitionNum, taskIdField, indexField.name())
+                                : sortBuildTaskInput(
+                                        input,
+                                        partitionNum,
+                                        taskIdField,
+                                        indexField.name(),
+                                        compressNulls);
                 Map<Long, SortedBuildTask> buildTasksById = new HashMap<>();
                 for (SortedBuildTask task : buildTasks) {
                     buildTasksById.put(task.taskId, task);
@@ -337,17 +350,9 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                                         .alias(indexField.name()),
                                 functions.col(SpecialFields.ROW_ID.name()));
 
-                Column[] sortFields =
-                        new Column[] {
-                            functions.col(taskIdField),
-                            functions.col(indexField.name()),
-                            functions.col(SpecialFields.ROW_ID.name())
-                        };
-
                 Dataset<Row> partitioned =
-                        normalized
-                                .repartition(partitionNum, functions.col(taskIdField))
-                                .sortWithinPartitions(sortFields);
+                        sortWithinBuildTasks(
+                                normalized, partitionNum, taskIdField, indexField.name());
 
                 JavaRDD<byte[]> written =
                         partitioned
@@ -480,6 +485,15 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                     functions.col(SpecialFields.ROW_ID.name())
                 };
         return input.repartitionByRange(partitionNum, sortFields).sortWithinPartitions(sortFields);
+    }
+
+    private static Dataset<Row> sortWithinBuildTasks(
+            Dataset<Row> input, int partitionNum, String taskIdField, String indexField) {
+        return input.repartition(partitionNum, functions.col(taskIdField))
+                .sortWithinPartitions(
+                        functions.col(taskIdField),
+                        functions.col(indexField),
+                        functions.col(SpecialFields.ROW_ID.name()));
     }
 
     private static void addDeletedIndexMessages(

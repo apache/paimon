@@ -400,14 +400,13 @@ public class SortedGlobalIndexITCase extends CatalogITCaseBase {
                                                 == 2)
                         .collect(Collectors.toList());
         assertThat(compositeEntries)
-                .hasSizeGreaterThan(1)
                 .allSatisfy(
-                        entry -> {
-                            assertThat(entry.indexFile().globalIndexMeta().getIndexedFieldIds())
-                                    .containsExactly(2, 1);
-                            assertThat(entry.indexFile().globalIndexMeta().rowRange())
-                                    .isEqualTo(new Range(0, 41));
-                        });
+                        entry ->
+                                assertThat(entry.indexFile().globalIndexMeta().getIndexedFieldIds())
+                                        .containsExactly(2, 1))
+                .extracting(entry -> entry.indexFile().globalIndexMeta().rowRange())
+                .containsExactlyInAnyOrder(
+                        new Range(0, 12), new Range(13, 25), new Range(26, 38), new Range(39, 41));
         assertThat(compositeEntries.stream().mapToLong(entry -> entry.indexFile().rowCount()).sum())
                 .isEqualTo(42);
         // Keep the trailing scalar definition, but make its postings unavailable.

@@ -45,14 +45,19 @@ public interface GlobalIndexKeyExtractor extends Serializable {
         return false;
     }
 
-    /** Whether every source row contributes exactly one key, which may be null. */
-    default boolean oneKeyPerRow() {
-        return isIdentity();
+    /** Whether to sort the keys within row-ID shards. */
+    default boolean localSort() {
+        return false;
     }
 
     /** Creates an extractor which emits exactly one key for every source value, including null. */
     static GlobalIndexKeyExtractor identity(DataType keyType) {
-        return new IdentityKeyExtractor(keyType);
+        return identity(keyType, false);
+    }
+
+    /** Creates an identity extractor with the specified sort mode. */
+    static GlobalIndexKeyExtractor identity(DataType keyType, boolean localSort) {
+        return new IdentityKeyExtractor(keyType, localSort);
     }
 
     /** Identity extraction for scalar sorted indexes. */
@@ -61,9 +66,11 @@ public interface GlobalIndexKeyExtractor extends Serializable {
         private static final long serialVersionUID = 1L;
 
         private final DataType keyType;
+        private final boolean localSort;
 
-        private IdentityKeyExtractor(DataType keyType) {
+        private IdentityKeyExtractor(DataType keyType, boolean localSort) {
             this.keyType = keyType;
+            this.localSort = localSort;
         }
 
         @Override
@@ -79,6 +86,11 @@ public interface GlobalIndexKeyExtractor extends Serializable {
         @Override
         public boolean isIdentity() {
             return true;
+        }
+
+        @Override
+        public boolean localSort() {
+            return localSort;
         }
     }
 

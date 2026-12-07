@@ -74,6 +74,11 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
     }
 
     @Override
+    public boolean requiresSourceRowCount() {
+        return true;
+    }
+
+    @Override
     public MultiValueBitmapIndexWriter createWriter(GlobalIndexFileWriter fileWriter)
             throws IOException {
         return new MultiValueBitmapIndexWriter(
@@ -101,6 +106,11 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
         private ArrayElementKeyExtractor(DataType elementType) {
             this.elementType = elementType;
             this.elementGetter = InternalArray.createElementGetter(elementType);
+        }
+
+        @Override
+        public boolean localSort() {
+            return true;
         }
 
         @Override
