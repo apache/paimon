@@ -21,6 +21,7 @@ import importlib.util
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -180,7 +181,26 @@ def test_resume_preserves_dataset_consistency_check(source_connection, feature):
         PaimonLeRobotWriter(conn, "numeric", fps=10, features=_features("numeric"))
 
 
-def _check_previous_writer(root, previous_source):
+def _fail_upgrade(root, component):
+    assert Version(lerobot.__version__) >= Version("0.7")
+    conn = connect(options={"warehouse": str(root)})
+    writer = PaimonLeRobotWriter(conn, "images", fps=10, features=_features("images"))
+    _write_episodes(writer, "images", [255])
+    write_type = type(writer._table_write)
+    prepare = write_type.prepare_commit
+    target = conn.get_table(component).raw_table.table_path
+
+    def fail_prepare(table_write):
+        if table_write.table.table_path == target:
+            raise OSError("injected prepare failure")
+        return prepare(table_write)
+
+    with patch.object(write_type, "prepare_commit", fail_prepare):
+        with pytest.raises(OSError, match="injected prepare failure"):
+            writer.finalize()
+
+
+def _check_previous_writer(root, previous_source, modern_python):
     assert Version(lerobot.__version__) == Version("0.6.1")
     spec = importlib.util.spec_from_file_location("previous_pypaimon_writer", previous_source)
     module = importlib.util.module_from_spec(spec)
@@ -209,20 +229,42 @@ def _check_previous_writer(root, previous_source):
 
     with tempfile.TemporaryDirectory() as warehouse:
         conn = connect(options={"warehouse": warehouse})
-        writer = PaimonLeRobotWriter(conn, "images", fps=10, features=_features("images"))
+        writer = previous_writer(conn, "images", fps=10, features=_features("images"))
         _write_episodes(writer, "images", [0])
         writer.finalize()
-        writer = previous_writer(conn, "images", fps=10, features=_features("images"))
+        for component in ("images", "images_episodes"):
+            with tempfile.TemporaryDirectory() as failed_root:
+                target = Path(failed_root) / "warehouse"
+                shutil.copytree(warehouse, target)
+                failed_conn = connect(options={"warehouse": str(target)})
+                tables = [failed_conn.get_table("images" + suffix).raw_table
+                          for suffix in ("", "_episodes", "_datasets")]
+                before = [(table.snapshot_manager().get_latest_snapshot().id, table.table_schema.id)
+                          for table in tables]
+                subprocess.run([modern_python, __file__, "--fail-upgrade", str(target), component],
+                               check=True, timeout=120)
+                tables = [failed_conn.catalog.get_table(table.identifier) for table in tables]
+                assert [(table.snapshot_manager().get_latest_snapshot().id, table.table_schema.id)
+                        for table in tables] == before
+                resumed = previous_writer(failed_conn, "images", fps=10, features=_features("images"))
+                _write_episodes(resumed, "images", [255])
+                resumed.finalize()
+                stats = json.loads(_dataset_row(failed_conn, "images")["stats"])["camera"]
+                assert stats["count"] == [200]
+                np.testing.assert_allclose(stats["mean"], 0.5)
+        writer = PaimonLeRobotWriter(conn, "images", fps=10, features=_features("images"))
         _write_episodes(writer, "images", [255])
         writer.finalize()
         stats = json.loads(_dataset_row(conn, "images")["stats"])["camera"]
         assert stats["count"] == [200]
         np.testing.assert_allclose(stats["mean"], 0.5)
-    print("Previous writer rejected before/after index maintenance; legacy format continuation passed")
+    print("Previous writer maintenance and failed-upgrade checks passed; legacy continuation passed")
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "--check-previous-writer":
-        _check_previous_writer(Path(sys.argv[2]), Path(sys.argv[3]))
+        _check_previous_writer(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
+    elif sys.argv[1] == "--fail-upgrade":
+        _fail_upgrade(Path(sys.argv[2]), sys.argv[3])
     else:
         _source_tables(Path(sys.argv[1]))

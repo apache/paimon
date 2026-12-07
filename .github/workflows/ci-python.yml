@@ -409,7 +409,7 @@ jobs:
           git show "$previous_revision:paimon-python/pypaimon/multimodal/lerobot/writer.py" > "$previous_writer"
           PYTHONPATH="$PWD" "$RUNNER_TEMP/lerobot-061/bin/python" \
             pypaimon/tests/lerobot_writer_upgrade_test.py --check-previous-writer \
-            "$RUNNER_TEMP/lerobot-07-tables" "$previous_writer"
+            "$RUNNER_TEMP/lerobot-07-tables" "$previous_writer" "$(command -v python)"
       - name: Test LeRobot import, export, training reads and writer
         if: matrix.torchcodec != '0.2.1'
         working-directory: paimon-python

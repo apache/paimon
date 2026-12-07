@@ -756,17 +756,6 @@ class PaimonLeRobotWriter:
             return None
         commit_started = False
         try:
-            datasets = self._metadata_tables["datasets"]
-            if _stats_convention() == "0.7" and _WRITER_FORMAT_COLUMN not in _target_schema(datasets).names:
-                from pypaimon.schema.data_types import AtomicType
-                from pypaimon.schema.schema_change import SchemaChange
-
-                # The metadata schema remains a compatibility boundary across maintenance snapshots.
-                self._table.catalog.alter_table(datasets.identifier, [SchemaChange.add_column(
-                    _WRITER_FORMAT_COLUMN, AtomicType("INT"), comment=_WRITER_FORMAT_DESCRIPTION)])
-                datasets = _metadata_write_tables({
-                    "datasets": self._table.catalog.get_table(datasets.identifier)})["datasets"]
-                self._metadata_tables["datasets"] = datasets
             messages = self._table_write.prepare_commit()
             _append_arrow(
                 self._metadata_tables["episodes"],
@@ -801,6 +790,18 @@ class PaimonLeRobotWriter:
                 "subtasks": subtask_rows,
                 "stats": json.dumps(_json_value(self._stats), ensure_ascii=False),
             }
+            datasets = self._metadata_tables["datasets"]
+            if _stats_convention() == "0.7" and _WRITER_FORMAT_COLUMN not in _target_schema(datasets).names:
+                from pypaimon.schema.data_types import AtomicType
+                from pypaimon.schema.schema_change import SchemaChange
+
+                # Failed preparation must leave legacy writers able to resume.
+                # Install the durable boundary only after Episode publication.
+                self._table.catalog.alter_table(datasets.identifier, [SchemaChange.add_column(
+                    _WRITER_FORMAT_COLUMN, AtomicType("INT"), comment=_WRITER_FORMAT_DESCRIPTION)])
+                datasets = _metadata_write_tables({
+                    "datasets": self._table.catalog.get_table(datasets.identifier)})["datasets"]
+                self._metadata_tables["datasets"] = datasets
             dataset_schema = _target_schema(datasets)
             if _WRITER_FORMAT_COLUMN in dataset_schema.names:
                 dataset_row[_WRITER_FORMAT_COLUMN] = 2
