@@ -520,8 +520,10 @@ Pause source writes or set `source_tag`.
 If any subtask vocabulary is missing, subtask IDs stay source-local and the
 result has no subtask vocabulary.
 Feature quantiles use count-weighted source summaries.
-Keep destination tables exclusive during the merge. Failures before any commit
-attempt remove newly created tables; inspect the destination after a commit exception.
+Numeric summaries must cover every source frame; sampled media summaries must
+cover every source Episode. Keep destination tables exclusive during the merge.
+Failed merges abort unpublished files but retain created tables. Inspect the
+destination before removing it or retry with a new name.
 
 ## Capture LeRobot frames directly into Paimon
 

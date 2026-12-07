@@ -465,6 +465,91 @@ def test_merge_rejects_partial_feature_statistics_before_creation(tmp_path):
     assert set(conn.catalog.list_tables("default")) == before
 
 
+@pytest.mark.parametrize("counts", [(1, 5), (4, 6)])
+def test_merge_rejects_incomplete_feature_counts_before_creation(tmp_path, counts):
+    from pypaimon.multimodal.lerobot.metadata import _overwrite_arrow
+
+    conn, _, _ = stored(tmp_path)
+    table = conn.get_table("stored_datasets").raw_table
+    datasets = rows(conn, "stored_datasets").sort_by("id").to_pylist()
+    for dataset, count in zip(datasets, counts):
+        stats = json.loads(dataset["stats"])
+        stats["observation.state"]["count"] = [count]
+        dataset["stats"] = json.dumps(stats)
+    _overwrite_arrow(table, pa.Table.from_pylist(datasets, schema=_target_schema(table)))
+    before = set(conn.catalog.list_tables("default"))
+    with pytest.raises(ValueError, match="observation.state.*statistics.*cover"):
+        conn.merge_lerobot_datasets("merged", "stored")
+    assert set(conn.catalog.list_tables("default")) == before
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_merge_checks_sampled_image_statistics_against_episodes(tmp_path, incomplete):
+    pytest.importorskip("lerobot")
+    from pypaimon.multimodal.lerobot import PaimonLeRobotWriter
+    from pypaimon.multimodal.lerobot.metadata import _overwrite_arrow
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    features = {"camera": {"dtype": "image", "shape": (4, 5, 3),
+                           "names": ["height", "width", "channels"]}}
+    writer = PaimonLeRobotWriter(conn, "recorded", fps=10, features=features)
+    for value in (0, 255):
+        for _ in range(256):
+            writer.add_frame({"camera": np.full((4, 5, 3), value, np.uint8), "task": "inspect"})
+        writer.save_episode()
+    writer.finalize()
+    if incomplete:
+        table = conn.get_table("recorded_datasets").raw_table
+        dataset = rows(conn, "recorded_datasets").to_pylist()[0]
+        stats = json.loads(dataset["stats"])
+        stats["camera"]["count"] = [199]
+        dataset["stats"] = json.dumps(stats)
+        _overwrite_arrow(table, pa.Table.from_pylist([dataset], schema=_target_schema(table)))
+        before = set(conn.catalog.list_tables("default"))
+        with pytest.raises(ValueError, match="camera.*statistics.*cover"):
+            conn.merge_lerobot_datasets("merged", "recorded")
+        assert set(conn.catalog.list_tables("default")) == before
+    else:
+        conn.merge_lerobot_datasets("merged", "recorded")
+        stats = json.loads(rows(conn, "merged_datasets")["stats"][0].as_py())
+        assert stats["camera"]["count"] == [200]
+        np.testing.assert_allclose(stats["camera"]["mean"], 0.5)
+
+
+def test_merge_failure_preserves_commit_after_empty_snapshot_check(tmp_path):
+    from pypaimon.multimodal.lerobot.metadata import _append_arrow
+    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+
+    conn, _, _ = stored(tmp_path)
+    row = rows(conn, "stored_frames").slice(0, 1)
+    resolve = TimeTravelUtil.resolve_snapshot
+    failed = published = False
+
+    def publish(table):
+        nonlocal published
+        published = True
+        _append_arrow(table, row.cast(_target_schema(table)))
+
+    def stale_empty_snapshot(table):
+        snapshot = resolve(table)
+        if failed and not published and str(table.table_path).endswith("/failed_frames") and snapshot is None:
+            publish(table)
+        return snapshot
+
+    def read_failure(*args):
+        nonlocal failed
+        failed = True
+        raise OSError("injected source read")
+
+    with patch.object(TimeTravelUtil, "resolve_snapshot", side_effect=stale_empty_snapshot), \
+            patch.object(merge_module, "_copy_frames", side_effect=read_failure):
+        with pytest.raises(OSError, match="injected source read"):
+            conn.merge_lerobot_datasets("failed", "stored")
+    if not published:
+        publish(conn.get_table("failed_frames").raw_table)
+    assert rows(conn, "failed_frames").num_rows == 1
+
+
 @pytest.mark.parametrize("group", ["meta", "data", "videos"])
 def test_merge_preserves_uint64_episode_extensions(tmp_path, group):
     uri = source(tmp_path / "source")
@@ -533,9 +618,11 @@ def test_merge_aborts_prepared_files_after_read_failure(tmp_path):
             conn.merge_lerobot_datasets("failed", "stored", batch_size=1,
                                         options={"target-file-row-num": "1"})
     assert not list(tmp_path.glob("paimon_lerobot_merge_*"))
-    assert not any(str(name).startswith("failed_") for name in conn.catalog.list_tables("default"))
-    conn.merge_lerobot_datasets("failed", "stored", batch_size=1)
-    assert rows(conn, "failed_frames").num_rows == 10
+    assert all("failed_" + name in conn.catalog.list_tables("default")
+               for name in ("frames", "episodes", "datasets"))
+    assert not list((tmp_path / "warehouse").glob("default.db/failed_frames/bucket-0/*.parquet"))
+    conn.merge_lerobot_datasets("retry", "stored", batch_size=1)
+    assert rows(conn, "retry_frames").num_rows == 10
 
 
 def test_merge_preserves_tables_after_uncertain_commit(tmp_path):
@@ -554,7 +641,7 @@ def test_merge_preserves_tables_after_uncertain_commit(tmp_path):
                for name in ("frames", "episodes", "datasets"))
 
 
-def test_merge_cleans_tables_after_partial_creation_failure(tmp_path):
+def test_merge_preserves_tables_after_partial_creation_failure(tmp_path):
     conn, _, _ = stored(tmp_path)
     prepare = merge_module._prepare_metadata_tables
 
@@ -566,9 +653,11 @@ def test_merge_cleans_tables_after_partial_creation_failure(tmp_path):
     with patch.object(merge_module, "_prepare_metadata_tables", side_effect=fail_dataset):
         with pytest.raises(OSError, match="companion creation failure"):
             conn.merge_lerobot_datasets("failed", "stored")
-    assert not any(str(name).startswith("failed_") for name in conn.catalog.list_tables("default"))
-    conn.merge_lerobot_datasets("failed", "stored")
-    assert rows(conn, "failed_frames").num_rows == 10
+    assert "failed_frames" in conn.catalog.list_tables("default")
+    assert "failed_episodes" in conn.catalog.list_tables("default")
+    assert "failed_datasets" not in conn.catalog.list_tables("default")
+    conn.merge_lerobot_datasets("retry", "stored")
+    assert rows(conn, "retry_frames").num_rows == 10
 
 
 def test_merge_cleanup_preserves_replaced_table(tmp_path):
@@ -665,7 +754,8 @@ def test_merge_integer_quantiles_do_not_overflow():
     from pypaimon.multimodal.lerobot.aggregate import _batch_stats
 
     parts = [dict(_batch_stats([2 ** 62] * count), q01=[2 ** 62], q99=[2 ** 62]) for count in (5, 7)]
-    sources = [{"stats": json.dumps({"action": part})} for part in parts]
+    sources = [{"stats": json.dumps({"action": part}), "info": json.dumps({
+        "total_frames": part["count"][0], "features": {"action": {"dtype": "int64"}}})} for part in parts]
     actual = merge_module._source_stats(sources)["action"]
     assert actual["q01"] == actual["q99"] == [2 ** 62]
 

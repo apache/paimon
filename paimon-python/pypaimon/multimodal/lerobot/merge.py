@@ -19,7 +19,6 @@
 
 import copy
 import json
-import logging
 import os
 import pickle
 import sys
@@ -54,7 +53,6 @@ from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 
 
 _QUANTILES = ("q01", "q10", "q50", "q90", "q99")
-logger = logging.getLogger(__name__)
 
 
 def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=None,
@@ -155,15 +153,11 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
         frames_name, frames_schema = _plan_target_table(
             connection, table_name, frame_schema, options, _video_feature_names(info))
         companions = _plan_metadata_tables(metadata, frames_schema)
-        created = []
         commit_started = [False, False]
-        stack.callback(_cleanup_uncommitted_tables, connection, created, commit_started)
         frames = _create_target_table(connection, frames_name, frames_schema)
-        created.append(frames.raw_table)
         tables = {}
         for name, definition in companions.items():
             table = _prepare_metadata_tables(connection, {name: definition})[name]
-            created.append(table)
             tables[name] = table
         tables = _metadata_write_tables(tables)
         frame_builder = frames.raw_table.new_batch_write_builder()
@@ -206,27 +200,6 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
                         commit.abort(messages[index])
             raise
     return merged_id
-
-
-def _cleanup_uncommitted_tables(connection, tables, commit_started):
-    if any(commit_started):
-        return  # A commit exception may have lost a successful response.
-    try:
-        owned = []
-        for table in tables:
-            try:
-                current = connection.catalog.get_table(table.identifier)
-            except TableNotExistException:
-                continue
-            if (current.table_path != table.table_path or current.table_schema != table.table_schema
-                    or TimeTravelUtil.resolve_snapshot(current) is not None):
-                return
-            owned.append(current)
-        for table in reversed(owned):
-            connection.catalog.drop_table(table.identifier)
-    except Exception:
-        logger.warning("Could not clean up unpublished LeRobot merge tables; check them before retrying.",
-                       exc_info=True)
 
 
 def _source_tables(connection, name, tag):
@@ -293,7 +266,15 @@ def _source_stats(sources):
     for name, values in parts.items():
         if len(values) != len(sources):
             raise ValueError("Feature %r is missing statistics in a selected Dataset." % name)
-        result[name] = values[0] if len(values) == 1 else _merge_stats(values)
+        combined = _merge_stats(values)
+        for source, value in zip(sources, values):
+            info = json.loads(source["info"])
+            feature = info["features"].get(name)
+            if feature is None:
+                raise ValueError("Statistics refer to undeclared feature %r." % name)
+            if feature.get("dtype") not in ("image", "video") and value["count"] != [info["total_frames"]]:
+                raise ValueError("Feature %r statistics do not cover every Dataset frame." % name)
+        result[name] = values[0] if len(values) == 1 else combined
         if len(values) > 1:
             # Keep count-weighted summaries independent of the installed LeRobot version.
             for key in _QUANTILES:
@@ -362,17 +343,37 @@ def _prepare_episodes(table, sources, batch_size, stack):
     groups = []
     for ordinal, source in enumerate(sources):
         info = json.loads(source["info"])
+        summaries = json.loads(source["stats"] or "{}")
+        sampled = {name: 0 for name, stats in summaries.items()
+                   if info["features"].get(name, {}).get("dtype") in ("image", "video")
+                   and stats.get("count") != [info["total_frames"]]}
         expected = count = 0
+        columns = "episode_index, frame_begin, frame_end, length" + (", payload" if sampled else "")
         with closing(database.execute(
-                "SELECT episode_index, frame_begin, frame_end, length FROM episodes "
+                "SELECT " + columns + " FROM episodes "
                 "WHERE source_ordinal = ? ORDER BY episode_index", (ordinal,))) as cursor:
             for rows in iter(lambda: cursor.fetchmany(batch_size), []):
-                for index, begin, end, length in rows:
+                for record in rows:
+                    index, begin, end, length = record[:4]
                     if index != count or begin != expected or length <= 0 or end != expected + length:
                         raise ValueError("Source Dataset %s has invalid Episode ranges." % source["id"])
                     expected, count = end, count + 1
+                    if sampled:
+                        episode = pickle.loads(record[4])
+                        stats = _decode_variant(episode["stats"]) if "stats" in episode else None
+                        for name in sampled:
+                            value = np.asarray(stats.get(name, {}).get("count") if stats is not None
+                                               else episode.get("stats/%s/count" % name))
+                            if (value.shape != (1,) or not np.issubdtype(value.dtype, np.number)
+                                    or not np.isfinite(value[0]) or value[0] <= 0 or value[0] > length
+                                    or value[0] != int(value[0])):
+                                raise ValueError("Feature %r statistics do not establish Episode coverage." % name)
+                            sampled[name] += int(value[0])
         if count != info["total_episodes"] or expected != info["total_frames"]:
             raise ValueError("Source Dataset %s has invalid Episode or frame counts." % source["id"])
+        for name, total in sampled.items():
+            if summaries[name]["count"] != [total]:
+                raise ValueError("Feature %r statistics do not cover every Episode." % name)
         group = _episode_rows(database, ordinal, batch_size)
         stack.callback(group.close)
         groups.append(group)
