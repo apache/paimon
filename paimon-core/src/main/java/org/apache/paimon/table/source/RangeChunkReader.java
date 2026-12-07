@@ -123,16 +123,22 @@ final class RangeChunkReader<T> implements ScoreRecordReader<InternalRow> {
     }
 
     private void runPass() {
+        Thread.interrupted();
+        boolean earlyExit = false;
         synchronized (pending) {
             scheduled = false;
             if (closed || exhausted || failure != null) {
                 pending.notifyAll();
-                pool.onPassFinished();
-                return;
+                earlyExit = true;
+            } else {
+                running = true;
+                yieldRequested = false;
+                producerThread = Thread.currentThread();
             }
-            running = true;
-            yieldRequested = false;
-            producerThread = Thread.currentThread();
+        }
+        if (earlyExit) {
+            pool.onPassFinished();
+            return;
         }
         boolean completed = false;
         Throwable unhandled = null;
@@ -144,12 +150,12 @@ final class RangeChunkReader<T> implements ScoreRecordReader<InternalRow> {
         } catch (Throwable t) {
             unhandled = t;
         } finally {
-            // Clear any close-triggered interrupt before returning this worker thread to the pool.
-            Thread.interrupted();
             synchronized (pending) {
                 running = false;
                 producerThread = null;
                 yieldRequested = false;
+                // Clear any close-triggered interrupt under `pending` before handoff to the pool.
+                Thread.interrupted();
                 if (!closed) {
                     if (unhandled != null) {
                         failure = unhandled;
@@ -277,21 +283,19 @@ final class RangeChunkReader<T> implements ScoreRecordReader<InternalRow> {
 
     @Override
     public void close() throws IOException {
-        Thread activeThread;
         synchronized (pending) {
             if (closed) {
                 return;
             }
             closed = true;
             pending.clear();
-            activeThread = producerThread;
+            if (producerThread != null) {
+                producerThread.interrupt();
+            }
             pending.notifyAll();
         }
         if (pool.cancel(this)) {
             onScheduleAborted();
-        }
-        if (activeThread != null) {
-            activeThread.interrupt();
         }
         try {
             closeCurrent();

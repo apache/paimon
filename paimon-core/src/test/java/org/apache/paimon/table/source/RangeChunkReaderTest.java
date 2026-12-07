@@ -36,6 +36,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -267,5 +268,108 @@ class RangeChunkReaderTest {
             pool.shutdown();
         }
         assertThat(openSearchHandles.get()).isZero();
+    }
+
+    @Test
+    @Timeout(15)
+    @SuppressWarnings("unchecked")
+    void closeDoesNotInterruptNextReaderOnSharedSingleWorkerPool() throws Exception {
+        RangeChunkReader.ProducerPool pool = new RangeChunkReader.ProducerPool(1);
+        try {
+            for (int round = 0; round < 64; round++) {
+                AtomicReference<Thread> threadA = new AtomicReference<>();
+                AtomicReference<Thread> bCaller = new AtomicReference<>();
+                CountDownLatch aQueued = new CountDownLatch(1);
+                CountDownLatch bCalling = new CountDownLatch(1);
+                CountDownLatch releaseA = new CountDownLatch(1);
+                CountDownLatch bStarted = new CountDownLatch(1);
+                CountDownLatch aClosed = new CountDownLatch(1);
+
+                RangeChunkReader<Integer> readerA =
+                        new RangeChunkReader<>(
+                                consumer -> {
+                                    threadA.set(Thread.currentThread());
+                                    consumer.accept(1);
+                                    aQueued.countDown();
+                                    try {
+                                        releaseA.await();
+                                    } catch (InterruptedException ignored) {
+                                        // Expected when close() wins the race before A exits.
+                                    }
+                                },
+                                ignored -> {},
+                                chunk -> {
+                                    ScoreRecordReader<InternalRow> r =
+                                            mock(ScoreRecordReader.class);
+                                    ScoreRecordIterator<InternalRow> b =
+                                            mock(ScoreRecordIterator.class);
+                                    when(r.readBatch()).thenReturn(b).thenReturn(null);
+                                    return r;
+                                },
+                                pool);
+
+                RangeChunkReader<Integer> readerB =
+                        new RangeChunkReader<>(
+                                consumer -> {
+                                    assertThat(Thread.currentThread()).isSameAs(threadA.get());
+                                    assertThat(Thread.currentThread().isInterrupted()).isFalse();
+                                    bStarted.countDown();
+                                    try {
+                                        assertThat(aClosed.await(5, TimeUnit.SECONDS)).isTrue();
+                                    } catch (InterruptedException e) {
+                                        Thread.currentThread().interrupt();
+                                        throw new IOException(
+                                                "Unrelated reader B interrupted by A.close().", e);
+                                    }
+                                    assertThat(Thread.currentThread().isInterrupted()).isFalse();
+                                    consumer.accept(42);
+                                },
+                                ignored -> {},
+                                chunk -> {
+                                    ScoreRecordReader<InternalRow> r =
+                                            mock(ScoreRecordReader.class);
+                                    ScoreRecordIterator<InternalRow> b =
+                                            mock(ScoreRecordIterator.class);
+                                    when(r.readBatch()).thenReturn(b).thenReturn(null);
+                                    return r;
+                                },
+                                pool);
+
+                assertThat(readerA.readBatch()).isNotNull();
+                assertThat(aQueued.await(5, TimeUnit.SECONDS)).isTrue();
+
+                // Queue B on the single-worker pool while A still holds the worker thread.
+                CompletableFuture<ScoreRecordIterator<InternalRow>> bFirstBatch =
+                        CompletableFuture.supplyAsync(
+                                () -> {
+                                    bCaller.set(Thread.currentThread());
+                                    bCalling.countDown();
+                                    try {
+                                        return readerB.readBatch();
+                                    } catch (IOException e) {
+                                        throw new UncheckedIOException(e);
+                                    }
+                                });
+                assertThat(bCalling.await(5, TimeUnit.SECONDS)).isTrue();
+                while (bCaller.get().getState() != Thread.State.WAITING) {
+                    Thread.yield();
+                }
+
+                // Race A exiting its pass with A.close() while B is queued for the same worker.
+                releaseA.countDown();
+                if ((round & 1) == 1) {
+                    Thread.yield();
+                }
+                readerA.close();
+                aClosed.countDown();
+
+                assertThat(bStarted.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(bFirstBatch.get(5, TimeUnit.SECONDS)).isNotNull();
+                assertThat(readerB.readBatch()).isNull();
+                readerB.close();
+            }
+        } finally {
+            pool.shutdown();
+        }
     }
 }

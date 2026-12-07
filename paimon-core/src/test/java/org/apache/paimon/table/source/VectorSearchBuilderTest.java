@@ -330,6 +330,29 @@ public class VectorSearchBuilderTest extends TableTestBase {
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining("scan.mode");
         }
+
+        Map<String, String> diffOptions = new HashMap<>();
+        diffOptions.put(CoreOptions.INCREMENTAL_BETWEEN.key(), "1,2");
+        diffOptions.put(CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE.key(), "diff");
+        FileStoreTable diffTable = table.copy(diffOptions);
+        List<Integer> diffIds = new ArrayList<>();
+        try (RecordReader<InternalRow> diffReader =
+                diffTable
+                        .newReadBuilder()
+                        .newRead()
+                        .createReader(diffTable.newReadBuilder().newScan().plan())) {
+            diffReader.forEachRemaining(row -> diffIds.add(row.getInt(0)));
+        }
+        assertThat(diffIds).containsExactly(1);
+        VectorSearchBuilder diffRangeBuilder =
+                diffTable
+                        .newVectorSearchBuilder()
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .withVector(new float[] {0, 0});
+        assertThatThrownBy(() -> diffRangeBuilder.newVectorRangeRead(atMost(1.0)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> diffRangeBuilder.newBatchVectorRangeRead(atMost(1.0)))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
