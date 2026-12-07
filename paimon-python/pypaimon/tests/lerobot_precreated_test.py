@@ -304,7 +304,8 @@ def test_first_import_commit_failure_can_be_recovered_and_retried(tmp_path, fail
         return commit_messages(commit, messages, **kwargs)
 
     def fail_datasets(table, data, **kwargs):
-        if failure == "datasets" and table.identifier.get_full_name() == conn._identifier("empty_datasets"):
+        if failure == "datasets" and data.num_rows \
+                and table.identifier.get_full_name() == conn._identifier("empty_datasets"):
             raise RuntimeError("injected initial commit failure")
         return append_arrow(table, data, **kwargs)
 
@@ -337,7 +338,7 @@ def test_lost_dataset_commit_response_preserves_published_first_import(tmp_path)
 
     def lose_response(table, data, **kwargs):
         result = original(table, data, **kwargs)
-        if table.identifier.get_full_name() == conn._identifier("empty_datasets"):
+        if data.num_rows and table.identifier.get_full_name() == conn._identifier("empty_datasets"):
             raise OSError("injected lost Dataset response")
         return result
 
@@ -345,6 +346,30 @@ def test_lost_dataset_commit_response_preserves_published_first_import(tmp_path)
         with pytest.raises(OSError, match="injected lost Dataset response"):
             conn.load_from_lerobot("empty", uri, append=True)
     assert conn.recover_lerobot_append("empty") == []
+    assert rows(conn, "empty_frames").num_rows == 5
+    assert rows(conn, "empty_episodes").num_rows == 2
+    assert_dataset_uuids(conn, "empty", 1)
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_dataset_baseline_failure_can_be_retried(tmp_path, published):
+    conn, uri = precreated(tmp_path)
+    append_arrow = aggregate._append_arrow
+
+    def fail_baseline(table, data, **kwargs):
+        if not data.num_rows and table.identifier.get_full_name() == conn._identifier("empty_datasets"):
+            if published:
+                append_arrow(table, data, **kwargs)
+            raise OSError("injected Dataset baseline failure")
+        return append_arrow(table, data, **kwargs)
+
+    with patch.object(aggregate, "_append_arrow", fail_baseline):
+        with pytest.raises(OSError, match="injected Dataset baseline failure"):
+            conn.load_from_lerobot("empty", uri, append=True)
+    assert conn.recover_lerobot_append("empty") == []
+    for name in ("frames", "episodes", "datasets"):
+        assert rows(conn, "empty_" + name).num_rows == 0
+    conn.load_from_lerobot("empty", uri, append=True)
     assert rows(conn, "empty_frames").num_rows == 5
     assert rows(conn, "empty_episodes").num_rows == 2
     assert_dataset_uuids(conn, "empty", 1)
@@ -438,13 +463,35 @@ def test_initial_recovery_preserves_data_after_dataset_truncate(tmp_path, empty_
         assert conn.get_table(name).raw_table.snapshot_manager().get_latest_snapshot().id == snapshots[name]
 
 
+@pytest.mark.parametrize("empty_snapshots", [False, True])
+@pytest.mark.parametrize("replacement_snapshot", [False, True])
+def test_initial_recovery_preserves_data_after_dataset_recreation(tmp_path, empty_snapshots, replacement_snapshot):
+    conn, uri = precreated(tmp_path, empty_snapshots=empty_snapshots)
+    conn.load_from_lerobot("empty", uri, append=True)
+    datasets = conn.get_table("empty_datasets").raw_table
+    schema, options = _target_schema(datasets), dict(datasets.table_schema.options)
+    conn.drop_table("empty_datasets")
+    replacement = conn.create_table("empty_datasets", schema=schema, options=options).raw_table
+    if replacement_snapshot:
+        _append_arrow(replacement, pa.Table.from_batches([], schema=schema), allow_empty=True)
+    names = ["empty_" + name for name in ("frames", "episodes")]
+    before = {name: rows(conn, name) for name in names}
+    snapshots = {name: conn.get_table(name).raw_table.snapshot_manager().get_latest_snapshot().id
+                 for name in names}
+    with pytest.raises(RuntimeError, match="initial import boundary"):
+        conn.recover_lerobot_append("empty")
+    for name in names:
+        assert rows(conn, name).equals(before[name])
+        assert conn.get_table(name).raw_table.snapshot_manager().get_latest_snapshot().id == snapshots[name]
+
+
 @pytest.mark.parametrize("component", ["frames", "episodes", "datasets"])
 def test_initial_recovery_validates_all_components_before_rollback(tmp_path, component):
     conn, uri = precreated(tmp_path)
     append_arrow = aggregate._append_arrow
 
     def fail_datasets(table, data, **kwargs):
-        if table.identifier.get_full_name() == conn._identifier("empty_datasets"):
+        if data.num_rows and table.identifier.get_full_name() == conn._identifier("empty_datasets"):
             raise OSError("injected Dataset failure")
         return append_arrow(table, data, **kwargs)
 

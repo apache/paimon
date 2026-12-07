@@ -159,8 +159,8 @@ def _initial_append_rollbacks(frames, episodes, datasets):
         if boundary["group"] != frames.table_path:
             raise ValueError("Different table group.")
         snapshot = datasets.snapshot_manager().get_latest_snapshot()
-        dataset_state = None if snapshot is None else {"id": snapshot.id, "uuid": snapshot.uuid}
-        if boundary["snapshots"]["datasets"] != dataset_state:
+        if snapshot is None or not snapshot.uuid or boundary["snapshots"]["datasets"] != {
+                "id": snapshot.id, "uuid": snapshot.uuid}:
             raise ValueError("Dataset snapshot changed after the initial import boundary.")
         for name, table, latest in components:
             recorded = boundary["snapshots"][name]
@@ -905,18 +905,15 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                 episode_messages = episode_write.prepare_commit()
                 if append and not source_rows:
                     # Retain an empty snapshot so the first append can roll back.
-                    snapshot = tables["datasets"].snapshot_manager().get_latest_snapshot()
-                    if snapshot is not None and snapshot.next_row_id != 0:
-                        raise RuntimeError("LeRobot first import requires an empty Dataset snapshot.")
-                    snapshots = {"datasets": None if snapshot is None else {
-                        "id": snapshot.id, "uuid": snapshot.uuid}}
-                    for name, component in (("frames", table.raw_table), ("episodes", tables["episodes"])):
+                    snapshots = {}
+                    for name, component in (("frames", table.raw_table), ("episodes", tables["episodes"]),
+                                            ("datasets", tables["datasets"])):
                         snapshot = component.snapshot_manager().get_latest_snapshot()
-                        if snapshot is None:
+                        if snapshot is None or not snapshot.uuid:
                             _append_arrow(component, pa.Table.from_batches(
                                 [], schema=_target_schema(component)), allow_empty=True)
                             snapshot = component.snapshot_manager().get_latest_snapshot()
-                        if snapshot is None or snapshot.next_row_id != 0:
+                        if snapshot is None or not snapshot.uuid or snapshot.next_row_id != 0:
                             raise RuntimeError("LeRobot first import requires empty component snapshots.")
                         snapshots[name] = {"id": snapshot.id, "uuid": snapshot.uuid}
                     initial_properties = {_INITIAL_APPEND_PROPERTY: json.dumps({
