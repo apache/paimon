@@ -67,16 +67,22 @@ class _DatasetMetadata(_PaimonLeRobotMetadata, LeRobotDatasetMetadata):
         self.root = None
         self._depth_output_unit = depth_output_unit
         self._depth_stats_pending = bool(self.depth_keys)
-        if self._depth_stats_pending:
-            units = {}
-            for source in self.datasets or ():
-                for key, feature in json.loads(source["info"])["features"].items():
-                    if is_depth_map(feature):
-                        unit = (feature.get("info") or {}).get("depth_unit")
-                        if units.setdefault(key, unit) != unit:
-                            raise ValueError(
-                                "Depth feature %s has different units across Datasets. "
-                                "Read each source separately." % key)
+        definitions = {}
+        for source in self.datasets or ():
+            for key, feature in json.loads(source["info"])["features"].items():
+                info = feature.get("info")
+                info = info if isinstance(info, dict) else {}
+                depth = is_depth_map(dict(feature, info=info))
+                unit = info.get("depth_unit")
+                previous_depth, previous_unit = definitions.setdefault(key, (depth, unit))
+                if depth != previous_depth:
+                    raise ValueError(
+                        "Feature %s mixes depth and non-depth data across Datasets. "
+                        "Read each source separately." % key)
+                if depth and unit != previous_unit:
+                    raise ValueError(
+                        "Depth feature %s has different units across Datasets. "
+                        "Read each source separately." % key)
 
     @_PaimonLeRobotMetadata.stats.getter
     def stats(self):

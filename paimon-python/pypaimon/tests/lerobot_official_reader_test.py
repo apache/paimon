@@ -131,14 +131,16 @@ def test_official_info_preserves_source_extensions_and_defaults(tmp_path):
     assert json.loads(rows(conn, "robot_datasets")["info"][0].as_py()) == original
 
 
-def _depth_source(root, unit):
+def _depth_source(root, unit, depth=True):
     image = pytest.importorskip("PIL.Image")
     uri = source(root)
     scale = 1000 if unit == "mm" else 1
     payloads = []
     for value in range(1, 6):
         output = io.BytesIO()
-        image.fromarray(np.full((2, 3), value * scale, dtype=np.uint16)).save(output, format="PNG")
+        pixels = np.full((2, 3), value * scale if depth else 127,
+                         dtype=np.uint16 if depth else np.uint8)
+        image.fromarray(pixels).save(output, format="PNG")
         payloads.append({"bytes": output.getvalue(), "path": None})
     path = root / "data/chunk-000/file-000.parquet"
     data = pq.read_table(path)
@@ -149,7 +151,7 @@ def _depth_source(root, unit):
     info = json.loads(path.read_text())
     info["features"]["depth"] = {
         "dtype": "image", "shape": [2, 3, 1], "names": ["height", "width", "channels"],
-        "info": {"is_depth_map": True, "depth_unit": unit},
+        "info": {"is_depth_map": True, "depth_unit": unit} if depth else {},
     }
     path.write_text(json.dumps(info))
     path = root / "meta/stats.json"
@@ -157,6 +159,9 @@ def _depth_source(root, unit):
     stats["depth"] = {name: [[[value * scale]]] for name, value in (
         ("min", 1), ("max", 5), ("mean", 3), ("std", np.sqrt(2)), ("q50", 3))}
     stats["depth"]["count"] = [5]
+    if not depth:
+        stats["depth"].update({name: [[[0.0 if name == "std" else 127 / 255]]]
+                               for name in ("min", "max", "mean", "std", "q50")})
     path.write_text(json.dumps(stats))
     return uri
 
@@ -248,6 +253,34 @@ def test_official_combined_depth_rejects_mixed_source_units(tmp_path):
         pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))
     with closing(pm.PaimonLeRobotDataset(conn.get_table("robot_frames"), dataset_index=1)) as dataset:
         assert dataset[0]["depth"].flatten().tolist() == [1000.] * 6
+
+
+@pytest.mark.parametrize("depth_first", [False, True])
+@pytest.mark.parametrize("marker", ["canonical", "legacy_info", "legacy_video_info"])
+def test_official_combined_depth_rejects_grayscale_in_either_order(tmp_path, depth_first, marker):
+    depth = _depth_source(tmp_path / "depth", "m")
+    gray = _depth_source(tmp_path / "gray", "m", depth=False)
+    path = tmp_path / "depth/meta/info.json"
+    info = json.loads(path.read_text())
+    feature = info["features"]["depth"]
+    if marker != "canonical":
+        feature["info"].pop("is_depth_map")
+        target = feature["info"] if marker == "legacy_info" else feature.setdefault("video_info", {})
+        target["video.is_depth_map"] = True
+    path.write_text(json.dumps(info))
+    inputs = [depth, gray] if depth_first else [gray, depth]
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", inputs)
+    table = conn.get_table("robot_frames")
+    with pytest.raises(ValueError, match="depth.*non-depth"):
+        pm.PaimonMultiLeRobotDataset(table)
+    for index in range(2):
+        is_depth = index == (0 if depth_first else 1)
+        with closing(pm.PaimonLeRobotDataset(table, dataset_index=index)) as dataset:
+            expected_pixel = 1000.0 if is_depth else 127 / 255
+            expected_mean = 3000.0 if is_depth else 127 / 255
+            np.testing.assert_allclose(dataset[0]["depth"], expected_pixel)
+            np.testing.assert_allclose(dataset.meta.stats["depth"]["mean"], expected_mean)
 
 
 def test_official_depth_rejects_invalid_output_unit():

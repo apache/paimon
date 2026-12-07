@@ -1331,8 +1331,10 @@ def _load_source_dataset(table, tag_name, dataset_index, dataset_id):
     source_rows = _read_arrow(datasets_table, _source_metadata_columns(datasets_table)).sort_by("id").to_pylist()
     if not source_rows:
         raise ValueError("LeRobot Dataset metadata is required.")
-    table_total_frames = _source_dataset_ranges(source_rows)[-1][4]
+    ranges = _source_dataset_ranges(source_rows)
+    table_total_frames = ranges[-1][4]
     source = _select_source(source_rows, dataset_index, dataset_id)
+    _, episode_offset, _, frame_offset, _ = ranges[source_rows.index(source)]
     source_local_layout = "dataset_id" in _target_schema(episodes_table).names
     datasets = [{key: source[key] for key in ("id", "name", "info")}] if source_local_layout else None
     episodes = _episode_dataset(
@@ -1353,21 +1355,33 @@ def _load_source_dataset(table, tag_name, dataset_index, dataset_id):
     metadata = _PaimonLeRobotMetadata(
         str(table.identifier), tag_name, info, stats, episodes, tasks, subtasks, datasets)
     metadata.dataset_id = source["id"]
-    metadata._stats_loader = partial(_local_source_stats, source, episodes_table)
+    metadata._stats_loader = partial(
+        _local_source_stats, source, episodes_table,
+        control_offsets={"index": frame_offset, "episode_index": episode_offset})
     metadata._table_total_frames = table_total_frames
     metadata._compress_episodes = True
     return frames, metadata
 
 
-def _local_source_stats(source, episodes_table):
+def _local_source_stats(source, episodes_table, control_offsets=None):
     if source["stats"] is None:
         return None
     stats = json.loads(source["stats"])
     features = json.loads(source["info"])["features"]
     missing = [name for name in _CONTROLS if name in features and name not in stats]
+    summaries = json.loads(source.get(_READ_CONTROL_STATS_COLUMN) or "{}")
+    for name, offset in (control_offsets or {}).items():
+        if name in missing and name in summaries:
+            # Saved index summaries include the source's group offset.
+            summary = dict(summaries[name])
+            for metric in ("min", "max", "mean", "q01", "q10", "q50", "q90", "q99"):
+                if summary.get(metric) is not None:
+                    summary[metric] = [value - offset for value in summary[metric]]
+            stats[name] = summary
+            missing.remove(name)
     if "subtask_index" in missing and source.get("subtasks") is None:
         # Unresolved subtask summaries already use the source's original IDs.
-        summary = json.loads(source.get(_READ_CONTROL_STATS_COLUMN) or "{}").get("subtask_index")
+        summary = summaries.get("subtask_index")
         if summary is not None:
             stats["subtask_index"] = summary
             missing.remove("subtask_index")

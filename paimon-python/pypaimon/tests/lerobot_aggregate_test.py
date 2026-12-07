@@ -1562,6 +1562,37 @@ def test_selected_source_stats_match_local_control_indices(setup):
     assert json.loads(stored) == original
 
 
+@pytest.mark.parametrize("source_count, ordinal", [(1, 0), (2, 0), (2, 1)])
+@pytest.mark.parametrize("name", ["index", "episode_index"])
+def test_single_reader_uses_cached_local_statistics_when_source_stats_are_missing(
+        setup, source_count, ordinal, name):
+    pytest.importorskip("datasets")
+    pytest.importorskip("torch")
+    from pypaimon.multimodal.lerobot import dataset as dataset_module
+
+    conn, sources = setup
+    root = Path(sources[ordinal][7:])
+    path = root / "meta/stats.json"
+    stats = json.loads(path.read_text())
+    del stats[name]
+    path.write_text(json.dumps(stats))
+    path = root / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(path)
+    pq.write_table(episodes.select([field for field in episodes.column_names
+                                   if not field.startswith("stats/%s/" % name)]), path)
+    conn.load_from_lerobot("robot", sources[:source_count], tag_name="train")
+    before = rows(conn, "robot_datasets").to_pylist()
+    with closing(pm.PaimonLeRobotDataset(
+            conn.get_table("robot_frames"), dataset_index=ordinal, tag_name="train")) as dataset:
+        expected = _batch_stats([int(item[name]) for item in dataset.get_items(range(len(dataset)))])
+        with patch.object(dataset_module, "_merged_source_stats",
+                          side_effect=AssertionError("Cached summaries must not rescan Episodes")):
+            actual = dataset.meta.stats[name]
+        for metric, value in expected.items():
+            np.testing.assert_allclose(actual[metric], value)
+    assert rows(conn, "robot_datasets").to_pylist() == before
+
+
 @pytest.mark.parametrize("import_parallelism", [1, 2], indirect=True)
 def test_single_source_metadata_opt_in(setup, import_parallelism):
     pytest.importorskip("datasets")

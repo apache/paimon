@@ -630,7 +630,7 @@ and merged metadata. Both inherit the official `LeRobotDataset` on LeRobot 0.7;
 LeRobot 0.4 keeps the existing facade.
 
 On LeRobot 0.7, depth images and statistics use `depth_output_unit="mm"` by
-default; pass `"m"` for meters. Combined reads require matching source depth units.
+default; pass `"m"` for meters. Shared columns need matching depth markers and units.
 
 ```python
 from pypaimon.multimodal import PaimonLeRobotDataset, PaimonMultiLeRobotDataset
