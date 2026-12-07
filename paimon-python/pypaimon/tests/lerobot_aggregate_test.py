@@ -34,6 +34,10 @@ from pypaimon import Schema as PaimonSchema
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.data.generic_variant import GenericVariant
 import pypaimon.multimodal as pm
+# Legacy combined-view checks; the 0.7 public API has separate tests.
+from pypaimon.multimodal.lerobot.dataset import (
+    _LegacyPaimonMultiLeRobotDataset as LegacyMultiDataset,
+)
 from pypaimon.multimodal.lerobot import aggregate
 from pypaimon.multimodal.lerobot.aggregate import _batch_stats, _transform_frames
 from pypaimon.multimodal.lerobot.metadata import _metadata_write_tables
@@ -460,7 +464,7 @@ def test_timestamp_dtype_in_training_samples(tmp_path, timestamp_dtype, video):
     conn.load_from_lerobot("robot", uri, batch_size=2)
     expected = pq.read_table(
         Path(uri[7:]) / "data/chunk-000/file-000.parquet")["timestamp"].to_pylist()
-    dataset = pm.PaimonMultiLeRobotDataset(
+    dataset = LegacyMultiDataset(
         conn.get_table("robot_frames"), video_backend="pyav")
     try:
         samples = dataset.reader.get_items(list(range(5)))
@@ -472,6 +476,21 @@ def test_timestamp_dtype_in_training_samples(tmp_path, timestamp_dtype, video):
         assert batch["timestamp"].flatten().tolist() == expected
     finally:
         dataset.close()
+
+
+def test_public_multi_selects_the_supported_facade(setup):
+    pytest.importorskip("torch")
+    conn, sources = setup
+    conn.load_from_lerobot("robot", sources)
+    with closing(pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))) as dataset:
+        if isinstance(dataset, LegacyMultiDataset):
+            assert dataset[5]["index"].item() == 5
+        else:
+            from lerobot.datasets.multi_dataset import MultiLeRobotDataset
+
+            assert isinstance(dataset, MultiLeRobotDataset)
+            assert dataset[5]["index"].item() == 0
+            assert dataset[5]["dataset_index"].item() == 1
 
 
 @pytest.mark.parametrize("append", [False, True])
@@ -754,8 +773,8 @@ def test_append_source_preserves_existing_indices_and_tags(setup, import_paralle
 
     pytest.importorskip("datasets")
     pytest.importorskip("torch")
-    before = pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"), tag_name="before")
-    after = pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"), tag_name="after")
+    before = LegacyMultiDataset(conn.get_table("robot_frames"), tag_name="before")
+    after = LegacyMultiDataset(conn.get_table("robot_frames"), tag_name="after")
     try:
         assert len(before) == 5
         assert len(after) == 10
@@ -856,7 +875,7 @@ def test_append_preserves_source_episode_stats(setup):
 
     pytest.importorskip("datasets")
     pytest.importorskip("torch")
-    dataset = pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))
+    dataset = LegacyMultiDataset(conn.get_table("robot_frames"))
     try:
         frames = dataset.reader.get_items(range(10))
         assert [int(row["task_index"]) for row in frames] == [0] * 2 + [1] * 5 + [2] * 3
@@ -891,7 +910,7 @@ def test_legacy_user_read_control_stats_remains_text(setup, monkeypatch):
         aggregate._READ_CONTROL_STATS_COLUMN)
     assert (field.metadata or {}).get(b"description") == \
         aggregate._READ_CONTROL_STATS_DESCRIPTION.encode("utf-8")
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))
+    reader = LegacyMultiDataset(conn.get_table("robot_frames"))
     try:
         assert reader.reader.meta.stats["index"]["mean"] == pytest.approx([4.5])
         assert reader.reader.meta.stats["episode_index"]["mean"] == pytest.approx([1.6])
@@ -932,7 +951,7 @@ def test_append_mixed_fps_group_remains_readable(setup):
     conn.load_from_lerobot("robot", [sources[0]])
     conn.append_to_lerobot("robot", sources[1])
 
-    dataset = pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))
+    dataset = LegacyMultiDataset(conn.get_table("robot_frames"))
     try:
         assert dataset.fps is None
         assert dataset.episode_fps == (10, 10, 20, 20)
@@ -989,7 +1008,7 @@ def test_append_twice_keeps_source_keys_and_training_order(setup, tmp_path):
 
     pytest.importorskip("datasets")
     pytest.importorskip("torch")
-    dataset = pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))
+    dataset = LegacyMultiDataset(conn.get_table("robot_frames"))
     try:
         assert len(dataset) == 15
         indices = [4, 5, 9, 10, 14]
@@ -1114,7 +1133,7 @@ def test_merge_numbering_stats_and_training(setup, import_parallelism):
     assert metadata(conn, "stats")["task_index"]["mean"] == pytest.approx([1.1])
     pytest.importorskip("datasets")
     torch = pytest.importorskip("torch")
-    dataset = pm.PaimonMultiLeRobotDataset(
+    dataset = LegacyMultiDataset(
         conn.get_table("merged_frames"), tag_name="train",
         delta_timestamps={"action": [-0.1, 0, 0.1]})
     info = dataset.reader.meta.info
@@ -1140,7 +1159,7 @@ def test_merge_numbering_stats_and_training(setup, import_parallelism):
     batch = next(iter(dataset.to_dataloader(batch_size=3, num_workers=0)))
     assert batch["action"].shape == (3, 3, 2)
     assert batch["action"].dtype == torch.float32
-    selected = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"), tag_name="train", episodes=[2])
+    selected = LegacyMultiDataset(conn.get_table("merged_frames"), tag_name="train", episodes=[2])
     assert len(selected) == 2
     assert selected[0]["episode_index"].item() == 2
 
@@ -1236,7 +1255,7 @@ def test_merge_reordered_source_tasks_match_published_stats(setup):
     pq.write_table(tasks.take(pa.array([1, 0])), path)
 
     conn.load_from_lerobot("merged", sources)
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"))
+    reader = LegacyMultiDataset(conn.get_table("merged_frames"))
     try:
         assert reader.meta.tasks.index.tolist() == ["pick", "place", "stack"]
         task_ids = [int(row["task_index"]) for row in reader.get_items(range(len(reader)))]
@@ -1290,7 +1309,7 @@ def test_merge_normalizes_task_text_columns(setup, custom_source):
         assert vocabulary(conn, kind).index.tolist() == expected
     pytest.importorskip("datasets")
     pytest.importorskip("torch")
-    dataset = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"))
+    dataset = LegacyMultiDataset(conn.get_table("merged_frames"))
     assert dataset[5]["task"] == "place"
     assert dataset[7]["task"] == "stack"
 
@@ -1435,7 +1454,7 @@ def test_import_stores_datasets_with_and_without_statistics(setup, append, missi
     stored = rows(conn, "robot_datasets").sort_by("id")["stats"].to_pylist()
     assert stored[missing_index] is None
     assert stored[1 - missing_index] is not None
-    with closing(pm.PaimonMultiLeRobotDataset(table)) as reader:
+    with closing(LegacyMultiDataset(table)) as reader:
         assert len(reader) == 10
         assert int(reader[0]["index"]) == 0
         with pytest.raises(ValueError, match="Dataset %d .*missing statistics.*dataset_index" % missing_index):
@@ -1476,7 +1495,7 @@ def test_append_allows_partial_feature_statistics(setup, summary, reason):
     assert rows(conn, "robot_frames").num_rows == 10
     assert json.loads(rows(conn, "robot_datasets").sort_by("id")["stats"][1].as_py()) == stats
     table = conn.get_table("robot_frames")
-    with closing(pm.PaimonMultiLeRobotDataset(table)) as reader:
+    with closing(LegacyMultiDataset(table)) as reader:
         assert int(reader[5]["index"]) == 5
         with pytest.raises(ValueError, match="Dataset 1.*second.*" + reason):
             _ = reader.meta.stats
@@ -1499,7 +1518,7 @@ def test_whole_group_reuses_partial_statistics_from_a_single_feature_source(setu
     path.write_text(json.dumps(stats))
 
     conn.load_from_lerobot("robot", sources)
-    with closing(pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))) as reader:
+    with closing(LegacyMultiDataset(conn.get_table("robot_frames"))) as reader:
         assert {key: value.tolist() for key, value in reader.meta.stats["score"].items()} == stats["score"]
 
 
@@ -1532,7 +1551,7 @@ def test_invalid_source_statistics_are_preserved_until_merge(setup, append, chan
 
     assert json.loads(rows(conn, "robot_datasets").sort_by("id")["stats"][1].as_py()) == stats
     table = conn.get_table("robot_frames")
-    with closing(pm.PaimonMultiLeRobotDataset(table)) as reader:
+    with closing(LegacyMultiDataset(table)) as reader:
         assert len(reader) == 10
         with pytest.raises(ValueError, match="Dataset 1.*second.*'action'.*" + reason):
             _ = reader.meta.stats
@@ -1653,6 +1672,35 @@ def test_single_reader_rebuilds_missing_task_stats_after_vocabulary_reordering(s
                 read_stats.assert_called_once()
                 assert set(read_stats.call_args.args[2]) == set(missing)
     assert rows(conn, "robot_datasets").to_pylist() == before
+
+
+@pytest.mark.parametrize("name", ["task_index", "subtask_index"])
+def test_single_reader_filters_flat_episode_statistics(tmp_path, name):
+    pytest.importorskip("datasets")
+    pytest.importorskip("torch")
+    sources = [source(tmp_path / "a", frames=5), source(tmp_path / "b", frames=8)]
+    path = tmp_path / "b/meta/stats.json"
+    stats = json.loads(path.read_text())
+    del stats[name]
+    path.write_text(json.dumps(stats))
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    with patch.object(aggregate, "_store_read_control_stats", lambda metadata, plans: None):
+        conn.load_from_lerobot("robot", sources)
+    ids = rows(conn, "robot_datasets").sort_by("id")["id"].to_pylist()
+    episodes = []
+    for uri, identifier in zip(sources, ids):
+        data = pq.read_table(Path(uri[7:]) / "meta/episodes/chunk-000/file-000.parquet")
+        episodes.append(data.append_column("dataset_id", pa.array([identifier] * data.num_rows)))
+    conn.create_table("flat_episodes", data=pa.concat_tables(episodes), options={
+        "row-tracking.enabled": "true", "data-evolution.enabled": "true", "bucket": "-1"})
+    table = conn.get_table("robot_frames").copy({
+        "pypaimon.lerobot.episodes-table": "default.flat_episodes"})
+    with closing(pm.PaimonLeRobotDataset(table, dataset_index=1)) as dataset:
+        expected = _batch_stats([int(item[name]) for item in dataset.get_items(range(len(dataset)))])
+        actual = dataset.meta.stats[name]
+        assert actual["count"].tolist() == [8]
+        for metric, value in expected.items():
+            np.testing.assert_allclose(actual[metric], value)
 
 
 @pytest.mark.parametrize("import_parallelism", [1, 2], indirect=True)
@@ -1833,7 +1881,7 @@ def test_source_selection_derives_unequal_ranges_from_info(setup, dataset_index)
     for uri in sources:
         (Path(uri[7:]) / "meta/stats.json").unlink()
     conn.load_from_lerobot("merged", sources)
-    dataset_type = pm.PaimonMultiLeRobotDataset if dataset_index is None else pm.PaimonLeRobotDataset
+    dataset_type = LegacyMultiDataset if dataset_index is None else pm.PaimonLeRobotDataset
     selection = {} if dataset_index is None else {"dataset_index": dataset_index}
     reader = dataset_type(conn.get_table("merged_frames"), **selection)
     try:
@@ -1860,7 +1908,7 @@ def test_source_info_counts_must_match_episode_layout(setup, field, counts):
     pytest.importorskip("torch")
     conn, sources = setup
     conn.load_from_lerobot("merged", sources)
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"))
+    reader = LegacyMultiDataset(conn.get_table("merged_frames"))
     try:
         for dataset, count in zip(reader.meta.datasets, counts):
             info = json.loads(dataset["info"])
@@ -1960,7 +2008,7 @@ def test_video_sources_with_identical_paths(tmp_path, import_parallelism):
             original_mp4 = (Path(uri[7:]) /
                             "videos/camera/chunk-000/file-000.mp4").read_bytes()
             assert stored_mp4 == original_mp4
-    dataset = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"), tag_name="train", video_backend="pyav")
+    dataset = LegacyMultiDataset(conn.get_table("merged_frames"), tag_name="train", video_backend="pyav")
     assert dataset[0]["camera"].mean().item() < 0.05
     assert dataset[5]["camera"].mean().item() > 0.3
     assert dataset[5]["frame_index"].item() == 0
@@ -2000,7 +2048,7 @@ def test_mixed_fps_group_keeps_episode_rates(tmp_path, import_parallelism):
     assert scoped.fps == 30
     assert scoped[0]["index"].item() == 0
     assert scoped.episode_fps == (30, 30)
-    dataset = pm.PaimonMultiLeRobotDataset(
+    dataset = LegacyMultiDataset(
         conn.get_table("merged_frames"), tag_name="train", video_backend="pyav",
         delta_timestamps={"action": [-0.2, 0, 0.2]})
     assert dataset.fps is None
@@ -2022,14 +2070,14 @@ def test_mixed_fps_group_keeps_episode_rates(tmp_path, import_parallelism):
         for index, frame in enumerate(reference):
             np.testing.assert_allclose(dataset[ordinal * 16 + index]["camera"].numpy(),
                                        frame.transpose(2, 0, 1) / 255.0)
-    selected = pm.PaimonMultiLeRobotDataset(
+    selected = LegacyMultiDataset(
         conn.get_table("merged_frames"), episodes=[2], video_backend="pyav",
         delta_timestamps={"action": [0, 1 / 30]})
     assert selected[0]["action"][:, 0].tolist() == [0, 1]
     assert next(iter(dataset.to_dataloader(batch_size=2, num_workers=0)))[
         "action"].shape == (2, 3, 2)
     with pytest.raises(ValueError, match="multiples of 1/25"):
-        pm.PaimonMultiLeRobotDataset(
+        LegacyMultiDataset(
             conn.get_table("merged_frames"), tag_name="train",
             delta_timestamps={"action": [0.1]})
 
@@ -2087,7 +2135,7 @@ def test_official_merge_reference_and_local_sources(tmp_path):
             np.testing.assert_allclose(actual[name].to_pylist(), expected[name].to_pylist())
     assert actual["episode_index"].to_pylist() == [0] * 3 + [1] * 3 + [0] * 3 + [1] * 3
     assert actual["dataset_index"].to_pylist() == [0] * 6 + [1] * 6
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"), tag_name="train")
+    reader = LegacyMultiDataset(conn.get_table("merged_frames"), tag_name="train")
     try:
         assert [int(sample["index"]) for sample in reader.get_items(range(12))] == (
             expected["index"].to_pylist())
@@ -2219,7 +2267,7 @@ def test_merge_nullable_subtask_import(setup, tmp_path, import_parallelism, all_
     conn.load_from_lerobot("merged", sources, parallelism=import_parallelism, tag_name="train")
     expected = [None] * 10 if all_null else [0, None, 0, 1, None] * 2
     assert frame_rows(conn, "merged_frames")["subtask_index"].to_pylist() == expected
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"), tag_name="train")
+    reader = LegacyMultiDataset(conn.get_table("merged_frames"), tag_name="train")
     assert reader[1]["subtask"] is None
     batch = next(iter(reader.to_dataloader(batch_size=5, num_workers=0)))
     assert batch["subtask_index"][1].item() == -1
@@ -2229,7 +2277,7 @@ def test_merge_nullable_subtask_import(setup, tmp_path, import_parallelism, all_
         assert all(variant_value(value)["subtask_index"]["mean"] is not None
                    for value in rows(conn, "merged_episodes")["stats"].to_pylist())
     if not all_null:
-        windowed = pm.PaimonMultiLeRobotDataset(
+        windowed = LegacyMultiDataset(
             conn.get_table("merged_frames"), delta_timestamps={"subtask_index": [-0.1, 0, 0.1]})
         first, second = windowed.get_items([0, 0])
         first["subtask_index"][0].fill_(-100)
@@ -2250,7 +2298,7 @@ def test_reader_rejects_invalid_source_fps(setup, rate):
 
     conn, sources = setup
     conn.load_from_lerobot("merged", sources)
-    meta = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames")).meta
+    meta = LegacyMultiDataset(conn.get_table("merged_frames")).meta
     info = json.loads(meta.datasets[0]["info"])
     info["fps"] = rate
     meta.datasets[0]["info"] = json.dumps(info)
@@ -2274,7 +2322,7 @@ def test_reader_requires_fps_without_episode_column(setup):
     target = conn.get_table("merged_datasets").raw_table
     _overwrite_arrow(target, pa.Table.from_pylist(info, schema=_target_schema(target)))
     with pytest.raises(ValueError, match="missing fps"):
-        pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"))
+        LegacyMultiDataset(conn.get_table("merged_frames"))
 
 
 def test_episode_fps_rejects_conflicting_video_feature(tmp_path):
@@ -2374,7 +2422,7 @@ def test_default_fps_preserves_importer_contract(tmp_path, multiple, video_rate)
     episodes = rows(conn, "merged_episodes")
     assert episodes["fps"].to_pylist() == [10.0, 10.0]
     assert "fps_mode" not in metadata(conn, "info")
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"), video_backend="pyav")
+    reader = LegacyMultiDataset(conn.get_table("merged_frames"), video_backend="pyav")
     try:
         assert reader.episode_fps == (10, 10)
         assert tuple(reader[0]["camera"].shape) == (3, 16, 16)
@@ -2393,7 +2441,7 @@ def test_nullable_batch_type_stays_stable_after_import(setup, import_parallelism
                            pa.array([0, None, 0, 1, 0], type=pa.int64()))
     pq.write_table(data, path)
     conn.load_from_lerobot("merged", sources, parallelism=import_parallelism)
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"))
+    reader = LegacyMultiDataset(conn.get_table("merged_frames"))
     try:
         batches = list(reader.to_dataloader(batch_size=2, num_workers=0))
         assert batches[0]["subtask_index"].tolist() == [0, -1]
@@ -2442,7 +2490,7 @@ def test_source_mode_rejects_broken_episode_link(setup):
 
     conn, sources = setup
     conn.load_from_lerobot("merged", sources)
-    meta = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames")).meta
+    meta = LegacyMultiDataset(conn.get_table("merged_frames")).meta
     episodes = meta.episodes.to_dict()
     episodes["dataset_index"][0] = 1
     meta.episodes = Dataset.from_dict(episodes)
@@ -2474,7 +2522,7 @@ def test_merge_archives_standard_vocabulary_columns(setup, import_parallelism):
             assert all(set(item) == {kind[:-1] + "_index", kind[:-1]} for item in restored)
     assert set(conn.catalog.list_tables("default")) == {
         "merged_frames", "merged_episodes", "merged_datasets"}
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"), tag_name="train")
+    reader = LegacyMultiDataset(conn.get_table("merged_frames"), tag_name="train")
     try:
         samples = reader.get_items([0, 5])
         assert [sample["task"] for sample in samples] == ["pick", "place"]
@@ -2520,7 +2568,7 @@ def test_training_metadata_ignores_episode_map_extension(setup):
     assert episodes.schema.field("vendor_map").type == values.type
     assert episodes["vendor_map"].to_pylist() == values.to_pylist() + [None, None]
 
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"), tag_name="train")
+    reader = LegacyMultiDataset(conn.get_table("merged_frames"), tag_name="train")
     try:
         assert reader.num_episodes == 4
         assert "vendor_map" not in reader.meta.episodes.column_names
@@ -2559,7 +2607,7 @@ def test_training_projects_out_source_archives(setup, dataset_index):
         return result
 
     with patch.object(dataset_module, "_read_arrow", side_effect=checked_read):
-        dataset_type = pm.PaimonMultiLeRobotDataset if dataset_index is None else pm.PaimonLeRobotDataset
+        dataset_type = LegacyMultiDataset if dataset_index is None else pm.PaimonLeRobotDataset
         selection = {} if dataset_index is None else {"dataset_index": dataset_index}
         dataset = dataset_type(conn.get_table("merged_frames"), tag_name="train", **selection)
         try:
@@ -2632,7 +2680,7 @@ def test_merge_archives_vocabulary_without_arrow_schema(setup, import_parallelis
         for kind in ("task", "subtask"):
             restored = row[kind + "s"]
             assert restored == originals[ordinal, kind].to_pylist()
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"))
+    reader = LegacyMultiDataset(conn.get_table("merged_frames"))
     try:
         assert reader[0]["task"] == "pick"
         assert reader[5]["subtask"] == "grasp"
@@ -2659,7 +2707,7 @@ def test_nullable_mask_preserves_source_feature(setup, import_parallelism):
                                pa.array([0, None, 0, 1, 0], type=pa.int64()))
         pq.write_table(data, path)
     conn.load_from_lerobot("merged", sources, parallelism=import_parallelism)
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"))
+    reader = LegacyMultiDataset(conn.get_table("merged_frames"))
     try:
         batch = next(iter(reader.to_dataloader(batch_size=2, num_workers=0)))
         assert batch["subtask_index_is_valid"].tolist() == [False, True]
@@ -2682,7 +2730,7 @@ def test_merge_normalizes_video_fps(setup, tmp_path, import_parallelism, video_r
     info["features"]["camera"]["info"]["video.fps"] = video_rate
     path.write_text(json.dumps(info))
     conn.load_from_lerobot("merged", sources, parallelism=import_parallelism)
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"), video_backend="pyav")
+    reader = LegacyMultiDataset(conn.get_table("merged_frames"), video_backend="pyav")
     try:
         assert reader.episode_fps == (10, 10, 10, 10)
         assert tuple(reader[5]["camera"].shape) == (3, 16, 16)
@@ -2729,7 +2777,7 @@ def test_merge_source_specific_episode_extensions(setup, import_parallelism, rev
                 for value in values["camera_intrinsics"].to_pylist()] == (
                     [None, None] if source_index == 0 else [
                         {"head_left": [1.] * 8}, {"head_left": [2.] * 8}])
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"), tag_name="train")
+    reader = LegacyMultiDataset(conn.get_table("merged_frames"), tag_name="train")
     try:
         assert [int(sample["episode_index"]) for sample in reader.get_items([0, 2, 5, 7])] == [0, 1, 2, 3]
     finally:
@@ -2810,7 +2858,7 @@ def test_merge_optional_video_metadata(tmp_path, key, value, reverse):
         sources.reverse()
     conn.load_from_lerobot("merged", sources, tag_name="train")
     assert metadata(conn, "info")["features"]["camera"][key] == {}
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"), tag_name="train", video_backend="pyav")
+    reader = LegacyMultiDataset(conn.get_table("merged_frames"), tag_name="train", video_backend="pyav")
     try:
         assert tuple(reader[5]["camera"].shape) == (3, 16, 16)
         assert reader.episode_fps == (10, 10, 10, 10)
@@ -2834,7 +2882,7 @@ def test_merge_reserves_fps_mode(setup, import_parallelism):
     assert "fps_mode" not in info
     for row in rows(conn, "merged_datasets").to_pylist():
         assert json.loads(row["info"])["fps_mode"] == "episode"
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"), tag_name="train")
+    reader = LegacyMultiDataset(conn.get_table("merged_frames"), tag_name="train")
     try:
         assert int(reader[5]["episode_index"]) == 2
         assert reader.episode_fps == (10, 10, 10, 10)
@@ -2857,7 +2905,7 @@ def test_merge_int32_source_episode_ids(setup, import_parallelism):
     data = episode_rows(conn, "merged_episodes")
     assert data.schema.field("episode_index").type == pa.int32()
     assert data["episode_index"].to_pylist() == [0, 1, 0, 1]
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"), tag_name="train")
+    reader = LegacyMultiDataset(conn.get_table("merged_frames"), tag_name="train")
     try:
         assert [int(s["episode_index"]) for s in reader.get_items([0, 2, 5, 7])] == [0, 1, 2, 3]
     finally:
@@ -3024,7 +3072,7 @@ def test_extra_dataset_text_fields(setup, multiple, import_parallelism):
         return read_arrow(table, projection, predicate)
 
     with patch.object(dataset_module, "_read_arrow", side_effect=checked_read):
-        reader = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"), tag_name="train")
+        reader = LegacyMultiDataset(conn.get_table("merged_frames"), tag_name="train")
         try:
             assert len(reader) == (10 if multiple else 5)
             assert "config" not in reader.meta.datasets[0]
@@ -3152,7 +3200,7 @@ def test_schema_evolution_unions_three_tables(setup, import_parallelism, reverse
     assert metadata(conn, "stats")["temperature"]["count"] == [5]
     assert metadata(conn, "stats")["pressure"]["mean"] == [8.]
     assert data.schema.field("temperature").nullable
-    reader = pm.PaimonMultiLeRobotDataset(
+    reader = LegacyMultiDataset(
         conn.get_table("merged_frames"), delta_timestamps={"temperature": [-0.1, 0., 0.1]})
     try:
         samples = reader.get_items([0, 5])
@@ -3359,7 +3407,7 @@ def test_widened_timestamp_uses_source_precision(tmp_path):
     conn.load_from_lerobot("merged", narrow)
     conn.append_to_lerobot("merged", wide)
     for dataset_index in (None, 0):
-        reader = (pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"))
+        reader = (LegacyMultiDataset(conn.get_table("merged_frames"))
                   if dataset_index is None else pm.PaimonLeRobotDataset(
                       conn.get_table("merged_frames"), dataset_index=dataset_index))
         try:
@@ -3431,7 +3479,7 @@ def test_training_selects_heterogeneous_dataset_before_merging_features(setup, a
 
     frames = conn.get_table("merged_frames")
     with pytest.raises(ValueError, match="different definitions across Datasets"):
-        pm.PaimonMultiLeRobotDataset(frames)
+        LegacyMultiDataset(frames)
     for ordinal, values in enumerate(([1., 2.], [3., 4., 5.])):
         with closing(pm.PaimonLeRobotDataset(frames, dataset_index=ordinal)) as dataset:
             assert len(dataset) == 5
@@ -3465,7 +3513,7 @@ def test_training_source_selection_reads_values_written_after_widening(setup):
     conn.get_table("merged_frames").update_columns_by_row_id(updated, columns=["score", "joints"])
     frames = conn.get_table("merged_frames")
     for ordinal in (None, 0):
-        reader = (pm.PaimonMultiLeRobotDataset(frames) if ordinal is None
+        reader = (LegacyMultiDataset(frames) if ordinal is None
                   else pm.PaimonLeRobotDataset(frames, dataset_index=ordinal))
         with closing(reader) as dataset:
             sample = dataset[0]
@@ -3539,7 +3587,7 @@ def test_schema_evolution_allows_missing_video(tmp_path, import_parallelism):
     sources = [source(tmp_path / "with_video", video=True), source(tmp_path / "without_video")]
     conn.load_from_lerobot("merged", sources, parallelism=import_parallelism)
     assert rows(conn, "merged_frames")["camera"].null_count == 5
-    reader = pm.PaimonMultiLeRobotDataset(
+    reader = LegacyMultiDataset(
         conn.get_table("merged_frames"), video_backend="pyav",
         delta_timestamps={"camera": [-0.1, 0., 0.1]})
     try:
@@ -3562,7 +3610,7 @@ def test_schema_evolution_allows_missing_images(setup, import_parallelism):
     Image.new("RGB", (2, 2), color="red").save(buffer, format="PNG")
     add_frame_feature(sources[0], "image", "image", [buffer.getvalue()] * 5, (2, 2, 3))
     conn.load_from_lerobot("merged", sources, parallelism=import_parallelism)
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"))
+    reader = LegacyMultiDataset(conn.get_table("merged_frames"))
     try:
         samples = reader.get_items([0, 5])
         assert tuple(samples[0]["image"].shape) == (3, 2, 2)
@@ -3590,7 +3638,7 @@ def test_schema_evolution_allows_optional_subtask_column(setup, import_paralleli
     path.write_text(json.dumps(stats))
     conn.load_from_lerobot("merged", sources, parallelism=import_parallelism)
     assert rows(conn, "merged_frames")["subtask_index"].null_count == 5
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"))
+    reader = LegacyMultiDataset(conn.get_table("merged_frames"))
     try:
         samples = reader.get_items([0, 5])
         assert samples[0]["subtask"] is None
@@ -3648,8 +3696,8 @@ def test_append_evolves_frame_and_dataset_columns(setup, tmp_path, import_parall
     assert metadata(conn, "stats")["temperature"]["count"] == [5]
     assert set(conn.catalog.list_tables("default")) == {
         "merged_frames", "merged_episodes", "merged_datasets"}
-    old = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"), tag_name="before")
-    new = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"), tag_name="after")
+    old = LegacyMultiDataset(conn.get_table("merged_frames"), tag_name="before")
+    new = LegacyMultiDataset(conn.get_table("merged_frames"), tag_name="after")
     try:
         assert len(old) == 10
         assert "humidity" not in old[0]
@@ -3743,7 +3791,7 @@ def test_append_nullable_visual_features(tmp_path, import_parallelism, media, ad
     assert rows(conn, "merged_frames")[key].null_count == 5
     if media == "video":
         assert conn.get_table("merged_frames").raw_table.options.video_frame_fields() == {key}
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("merged_frames"), video_backend="pyav")
+    reader = LegacyMultiDataset(conn.get_table("merged_frames"), video_backend="pyav")
     try:
         samples = reader.reader.get_items([0, 5])
         assert samples[1 - int(add_new)][key] is None

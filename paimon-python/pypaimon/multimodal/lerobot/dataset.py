@@ -705,8 +705,15 @@ class _PaimonTableDatasetReader(PaimonDatasetReader):
             blob_parallelism=16,
             video_backend=None,
             video_metadata_cache=None,
-            return_uint8=False):
-        self._frames_table, meta = self._load_metadata(table, tag_name, dataset_index, dataset_id)
+            return_uint8=False,
+            _source_group=None,
+            _source_episodes=None):
+        if _source_group is None:
+            self._frames_table, meta = self._load_metadata(table, tag_name, dataset_index, dataset_id)
+        else:
+            self._frames_table, meta = _load_source_dataset(
+                table, tag_name, dataset_index, dataset_id, _group=_source_group,
+                _episodes=_source_episodes)
         self.dataset_id = getattr(meta, "dataset_id", None)
         self.tag_name = tag_name
         super().__init__(
@@ -898,23 +905,29 @@ class _SourceEpisodeFrameReader:
         self._reader.close()
 
 
+def _official_dataset_type(name):
+    from importlib.metadata import PackageNotFoundError, version
+    from packaging.version import Version
+
+    try:
+        if Version(version("lerobot")) < Version("0.7"):
+            return None
+    except PackageNotFoundError:
+        return None
+    from pypaimon.multimodal.lerobot import dataset_adapter
+
+    return getattr(dataset_adapter, name)
+
+
 class _LeRobotDataset:
     """Map-style facade shared by the single-source and combined readers."""
 
     def __new__(cls, *args, **kwargs):
         _require_dataset_python()
-        if cls in (PaimonLeRobotDataset, PaimonMultiLeRobotDataset):
-            from importlib.metadata import PackageNotFoundError, version
-            from packaging.version import Version
-
-            try:
-                official_reader = Version(version("lerobot")) >= Version("0.7")
-            except PackageNotFoundError:
-                official_reader = False
-            if official_reader:
-                from pypaimon.multimodal.lerobot import dataset_adapter
-
-                return object.__new__(getattr(dataset_adapter, cls.__name__))
+        if cls is PaimonLeRobotDataset:
+            official = _official_dataset_type(cls.__name__)
+            if official is not None:
+                return object.__new__(official)
         return object.__new__(cls)
 
     def __init__(
@@ -1038,13 +1051,22 @@ class PaimonLeRobotDataset(_LeRobotDataset):
     _reader_class = _PaimonTableDatasetReader
 
 
-class PaimonMultiLeRobotDataset(_LeRobotDataset):
-    """Read all sources in a table group with combined training metadata.
+class PaimonMultiLeRobotDataset:
+    """Combine stored sources with the official Multi Dataset on LeRobot 0.7.
 
-    Frame and Episode indices are global to the group; task and subtask IDs
-    use the combined vocabulary. Select ``episodes`` with those global IDs.
-    Use :class:`PaimonLeRobotDataset` to read an individual source instead.
+    Samples retain source-local IDs and include ``dataset_index``. LeRobot
+    0.4 retains the legacy combined view.
     """
+
+    def __new__(cls, *args, **kwargs):
+        _require_dataset_python()
+        if cls is PaimonMultiLeRobotDataset:
+            cls = _official_dataset_type(cls.__name__) or _LegacyPaimonMultiLeRobotDataset
+        return object.__new__(cls)
+
+
+class _LegacyPaimonMultiLeRobotDataset(_LeRobotDataset, PaimonMultiLeRobotDataset):
+    """LeRobot 0.4 compatibility for the combined training view."""
 
     _reader_class = _PaimonMultiTableDatasetReader
 
@@ -1318,7 +1340,7 @@ def _load_dataset(table, tag_name, dataset_index=None):
     return frames, metadata
 
 
-def _load_source_dataset(table, tag_name, dataset_index, dataset_id):
+def _load_source_group(table, tag_name):
     raw_table = getattr(table, "raw_table", None)
     if raw_table is None:
         raise TypeError("table must be a MultimodalTable.")
@@ -1329,20 +1351,34 @@ def _load_source_dataset(table, tag_name, dataset_index, dataset_id):
     frames = _component_table(catalog, raw_table, tag_name)
     episodes_table = _component_table(
         catalog, catalog.get_table(identifiers["episodes"]), tag_name)
+    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+    snapshot = TimeTravelUtil.resolve_snapshot(frames)
+    if snapshot is not None:
+        frames = frames._copy_with_snapshot(snapshot)
+    snapshot = TimeTravelUtil.resolve_snapshot(episodes_table)
+    if snapshot is not None:
+        episodes_table = episodes_table._copy_with_snapshot(snapshot)
     datasets_table = _component_table(
         catalog, catalog.get_table(identifiers["datasets"]), tag_name)
     source_rows = _read_arrow(datasets_table, _source_metadata_columns(datasets_table)).sort_by("id").to_pylist()
     if not source_rows:
         raise ValueError("LeRobot Dataset metadata is required.")
     ranges = _source_dataset_ranges(source_rows)
+    return frames, episodes_table, source_rows, ranges
+
+
+def _load_source_dataset(table, tag_name, dataset_index, dataset_id, _group=None, _episodes=None):
+    frames, episodes_table, source_rows, ranges = (
+        _load_source_group(table, tag_name) if _group is None else _group)
     table_total_frames = ranges[-1][4]
     source = _select_source(source_rows, dataset_index, dataset_id)
-    source_ordinal = source_rows.index(source)
+    source_ordinal = dataset_index if dataset_index is not None else source_rows.index(source)
     _, episode_offset, _, frame_offset, _ = ranges[source_ordinal]
     source_local_layout = "dataset_id" in _target_schema(episodes_table).names
     datasets = [{key: source[key] for key in ("id", "name", "info")}] if source_local_layout else None
     episodes = _episode_dataset(
-        episodes_table, datasets, dataset_id=source["id"] if source_local_layout else None)
+        episodes_table, datasets, dataset_id=source["id"] if source_local_layout else None,
+        _data=_episodes)
     tasks, task_maps = _source_vocabulary([source], "task")
     if isinstance(task_maps[0], dict):
         tasks["task_index"] = tasks["task_index"].map(
@@ -1405,7 +1441,8 @@ def _local_source_stats(source, episodes_table, control_offsets=None, frames_tab
     if missing:
         original = dict(source)
         original.pop(_READ_CONTROL_STATS_COLUMN, None)
-        derived = _merged_source_stats([original], episodes_table)
+        selected = 0 if "dataset_id" in _target_schema(episodes_table).names else None
+        derived = _merged_source_stats([original], episodes_table, dataset_index=selected)
         for name in missing:
             if name in derived:
                 stats[name] = derived[name]
@@ -1694,9 +1731,12 @@ def _merged_source_stats(sources, episodes_table, *, dataset_index=None):
         if all(field in columns for field in fields):
             fields_by_name[name] = fields
     projection = [field for fields in fields_by_name.values() for field in fields]
+    predicate = None
     if projection and dataset_index is not None:
         projection.append("dataset_id")
-    episode_stats = _read_arrow(episodes_table, projection) if projection else None
+        predicate = episodes_table.new_read_builder().new_predicate_builder().equal(
+            "dataset_id", selected[0]["id"])
+    episode_stats = _read_arrow(episodes_table, projection, predicate) if projection else None
     if episode_stats is not None and dataset_index is not None:
         episode_stats = episode_stats.filter(
             pc.equal(episode_stats["dataset_id"], selected[0]["id"]))
@@ -1733,7 +1773,7 @@ def _read_arrow(table, projection=None, predicate=None):
     return builder.new_read().to_arrow(plan.splits())
 
 
-def _episode_dataset(table, datasets=None, dataset_id=None):
+def _episode_dataset(table, datasets=None, dataset_id=None, _data=None):
     try:
         from datasets import Dataset
     except ImportError as error:
@@ -1747,7 +1787,11 @@ def _episode_dataset(table, datasets=None, dataset_id=None):
     else:
         projection = [name for name in _target_schema(table).names
                       if not name.startswith("stats/") and name != "stats"]
-    if dataset_id is None:
+    if _data is not None:
+        data = _data
+        if dataset_id is not None:
+            data = data.filter(pc.equal(data["dataset_id"], dataset_id))
+    elif dataset_id is None:
         data = _read_arrow(table, projection)
     else:
         predicate = table.new_read_builder().new_predicate_builder().equal("dataset_id", dataset_id)

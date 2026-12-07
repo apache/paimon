@@ -17,25 +17,57 @@
 
 """LeRobot 0.7 Dataset facades for Paimon readers; imported on demand."""
 
+from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import MISSING, fields
+from functools import partial
 import json
+
+import pyarrow as pa
 
 from lerobot.configs import DEFAULT_DEPTH_UNIT, DEPTH_METER_UNIT, DEPTH_MILLIMETER_UNIT, is_depth_map
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.dataset_reader import BaseDatasetReader
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.datasets.multi_dataset import MultiLeRobotDataset
+from lerobot.datasets.compute_stats import aggregate_stats
 from lerobot.datasets.utils import DatasetInfo
-from lerobot.datasets.video_utils import image_depth_units
+from lerobot.datasets.video_utils import VideoFrame, image_depth_units
 
 from pypaimon.multimodal.lerobot.dataset import (
     PaimonDatasetReader,
     PaimonLeRobotDataset as _SingleDataset,
     PaimonMultiLeRobotDataset as _MultiDataset,
     _PaimonLeRobotMetadata,
+    _PaimonTableDatasetReader,
+    _EPISODE_CONTROL_COLUMNS,
+    _collate_lerobot_batch,
+    _load_source_group,
+    _read_arrow,
 )
 
 
 BaseDatasetReader.register(PaimonDatasetReader)
+
+
+def _depth_definition(feature):
+    info = feature.get("info")
+    info = info if isinstance(info, dict) else {}
+    return is_depth_map(dict(feature, info=info)), info.get("depth_unit")
+
+
+def _validate_depth_definitions(sources, same_unit=True):
+    definitions = {}
+    for source in sources:
+        for key, feature in json.loads(source["info"])["features"].items():
+            depth, unit = _depth_definition(feature)
+            previous_depth, previous_unit = definitions.setdefault(key, (depth, unit))
+            if depth != previous_depth:
+                raise ValueError("Feature %s mixes depth and non-depth data across Datasets. "
+                                 "Read each source separately." % key)
+            if depth and unit != previous_unit and (same_unit or unit is None or previous_unit is None):
+                raise ValueError("Depth feature %s has different units across Datasets. "
+                                 "Read each source separately." % key)
 
 
 class _DatasetInfo(dict):
@@ -67,22 +99,11 @@ class _DatasetMetadata(_PaimonLeRobotMetadata, LeRobotDatasetMetadata):
         self.root = None
         self._depth_output_unit = depth_output_unit
         self._depth_stats_pending = bool(self.depth_keys)
-        definitions = {}
-        for source in self.datasets or ():
-            for key, feature in json.loads(source["info"])["features"].items():
-                info = feature.get("info")
-                info = info if isinstance(info, dict) else {}
-                depth = is_depth_map(dict(feature, info=info))
-                unit = info.get("depth_unit")
-                previous_depth, previous_unit = definitions.setdefault(key, (depth, unit))
-                if depth != previous_depth:
-                    raise ValueError(
-                        "Feature %s mixes depth and non-depth data across Datasets. "
-                        "Read each source separately." % key)
-                if depth and unit != previous_unit:
-                    raise ValueError(
-                        "Depth feature %s has different units across Datasets. "
-                        "Read each source separately." % key)
+        _validate_depth_definitions(self.datasets or ())
+
+    @property
+    def depth_keys(self):
+        return [key for key, feature in self.features.items() if _depth_definition(feature)[0]]
 
     @_PaimonLeRobotMetadata.stats.getter
     def stats(self):
@@ -137,7 +158,107 @@ class PaimonLeRobotDataset(_PaimonDatasetInit, LeRobotDataset, _SingleDataset):
     _paimon_init = _SingleDataset.__init__
 
 
-class PaimonMultiLeRobotDataset(_PaimonDatasetInit, LeRobotDataset, _MultiDataset):
-    """Official Dataset API backed by the Paimon combined training view."""
+class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
+    """Official Multi Dataset with Paimon-backed children."""
 
-    _paimon_init = _MultiDataset.__init__
+    def __init__(
+            self, table, *, tag_name=None, episodes=None, image_transforms=None,
+            delta_timestamps=None, tolerance_s=1e-4, blob_parallelism=16,
+            video_backend=None, video_metadata_cache=None, return_uint8=False,
+            depth_output_unit=DEFAULT_DEPTH_UNIT):
+        if depth_output_unit not in (DEPTH_METER_UNIT, DEPTH_MILLIMETER_UNIT):
+            raise ValueError("depth_output_unit must be 'm' or 'mm'.")
+        group = _load_source_group(table, tag_name)
+        self.repo_ids = [source["id"] for source in group[2]]
+        if episodes is not None and (
+                not isinstance(episodes, Mapping) or set(episodes) != set(self.repo_ids)):
+            raise ValueError("episodes must map every Dataset UUID to local Episode IDs.")
+        _validate_depth_definitions(group[2], same_unit=False)
+        self.root = None
+        self.delta_timestamps = delta_timestamps
+        self.tolerances_s = dict.fromkeys(self.repo_ids, tolerance_s)
+        self._depth_output_unit = depth_output_unit
+        self._datasets = []
+        episodes_table = group[1]
+        episode_data = _read_arrow(episodes_table, _EPISODE_CONTROL_COLUMNS + ["dataset_id"])
+        episode_data = episode_data.sort_by([("dataset_id", "ascending"), ("episode_index", "ascending")])
+        if episode_data.num_rows != group[3][-1][2]:
+            raise ValueError("LeRobot Episodes and Dataset metadata disagree.")
+        with ExitStack() as resources:
+            for index, identifier in enumerate(self.repo_ids):
+                _, begin, end, _, _ = group[3][index]
+                source_episodes = episode_data.slice(begin, end - begin).take(pa.array(
+                    range(end - begin), type=pa.int64()))
+                reader = _PaimonTableDatasetReader(
+                    table, tag_name=tag_name, dataset_index=index,
+                    episodes=episodes[identifier] if episodes is not None else None,
+                    image_transforms=image_transforms, delta_timestamps=delta_timestamps,
+                    tolerance_s=tolerance_s, blob_parallelism=blob_parallelism,
+                    video_backend=video_backend, video_metadata_cache=video_metadata_cache,
+                    return_uint8=return_uint8, _source_group=group, _source_episodes=source_episodes)
+                resources.callback(reader.close)
+                child = PaimonLeRobotDataset(reader, depth_output_unit=depth_output_unit)
+                self._datasets.append(child)
+            common = set(self._datasets[0].features)
+            for child in self._datasets:
+                common.intersection_update(child.features)
+            if any("dataset_index" in child.features for child in self._datasets):
+                raise ValueError("dataset_index is reserved by MultiLeRobotDataset; read sources separately.")
+            self.disabled_features = {name for child in self._datasets for name in child.features if name not in common}
+            if "subtask" not in common and any(
+                    child.meta.subtasks is None or "subtask_index" not in child.features
+                    for child in self._datasets):
+                self.disabled_features.add("subtask")
+            self.set_image_transforms(image_transforms)
+            resources.pop_all()
+
+    @property
+    def features(self):
+        # The official HF feature conversion omits videos.
+        features = MultiLeRobotDataset.features.fget(self)
+        for child in self._datasets:
+            features.update({name: VideoFrame() for name in child.meta.video_keys
+                             if name not in self.disabled_features})
+        return features
+
+    @property
+    def stats(self):
+        if "_stats" not in self.__dict__:
+            summaries = [child.meta.stats for child in self._datasets]
+            if all(summary is None for summary in summaries):
+                self._stats = None
+            elif any(summary is None for summary in summaries):
+                raise ValueError("Some Datasets have no statistics; read sources separately.")
+            else:
+                self._stats = aggregate_stats(summaries)
+        return self._stats
+
+    @property
+    def depth_output_unit(self):
+        return self._depth_output_unit
+
+    @property
+    def return_uint8(self):
+        return self._datasets[0].return_uint8
+
+    @return_uint8.setter
+    def return_uint8(self, value):
+        for child in self._datasets:
+            child.return_uint8 = value
+
+    def get_items(self, indices):
+        return [self[index] for index in indices]
+
+    __getitems__ = get_items
+
+    def to_dataloader(self, **kwargs):
+        from torch.utils.data import DataLoader
+
+        if kwargs.get("collate_fn") is None:
+            kwargs["collate_fn"] = partial(_collate_lerobot_batch, video_windows={})
+        return DataLoader(self, **kwargs)
+
+    def close(self):
+        with ExitStack() as resources:
+            for child in self._datasets:
+                resources.callback(child.close)

@@ -35,6 +35,8 @@ pytest.importorskip("lerobot.datasets.dataset_reader")
 from lerobot.datasets.dataset_reader import BaseDatasetReader
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.datasets.multi_dataset import MultiLeRobotDataset
+from lerobot.datasets.compute_stats import aggregate_stats
 from torch.utils.data import DataLoader
 
 import pypaimon.multimodal as pm
@@ -54,50 +56,73 @@ def test_official_dataset_reads_stored_sources(tmp_path, combined, video):
     selection = {} if combined else {"dataset_index": 1}
     with closing(dataset_type(conn.get_table("robot_frames"), tag_name="train",
                               video_backend="pyav", **selection)) as dataset:
-        assert isinstance(dataset, LeRobotDataset)
-        assert isinstance(dataset.reader, BaseDatasetReader)
-        assert isinstance(dataset.meta, LeRobotDatasetMetadata)
-        assert dataset.reader.meta is dataset.meta
-        assert dataset.meta.info.fps == dataset.meta.info["fps"]
-        assert dataset.meta.depth_keys == []
-        assert not dataset.meta.has_language_columns
-        assert dataset.meta.tools
-        assert dataset.__getitem__.__func__ is LeRobotDataset.__getitem__
-        assert dataset.__getitems__.__func__ is LeRobotDataset.__getitems__
-        assert type(dataset).features.fget is LeRobotDataset.features.fget
+        assert isinstance(dataset, MultiLeRobotDataset if combined else LeRobotDataset)
+        children = dataset._datasets if combined else [dataset]
+        for child in children:
+            assert isinstance(child.reader, BaseDatasetReader)
+            assert isinstance(child.meta, LeRobotDatasetMetadata)
+            assert child.reader.meta is child.meta
+            assert child.meta.info.fps == child.meta.info["fps"]
+            assert child.meta.depth_keys == []
+            assert not child.meta.has_language_columns
+            assert child.meta.tools
+        official = MultiLeRobotDataset if combined else LeRobotDataset
+        assert dataset.__getitem__.__func__ is official.__getitem__
+        assert dataset.__len__.__func__ is official.__len__
+        if combined:
+            assert type(dataset).camera_keys.fget is MultiLeRobotDataset.camera_keys.fget
+            assert type(dataset).video_frame_keys.fget is MultiLeRobotDataset.video_frame_keys.fget
+            for key, feature in MultiLeRobotDataset.features.fget(dataset).items():
+                assert dataset.features[key] == feature
+            assert dataset.camera_keys == (["camera"] if video else [])
+            assert dataset.video_frame_keys == (["camera"] if video else [])
+        else:
+            assert type(dataset).features.fget is LeRobotDataset.features.fget
         assert len(dataset) == (10 if combined else 5)
         assert dataset[0]["task"] == ("pick" if combined else "place")
-        assert [int(row["index"]) for row in dataset[1:3]] == [1, 2]
+        if combined:
+            assert [int(dataset[i]["index"]) for i in range(10)] == list(range(5)) * 2
+            assert [int(dataset[i]["dataset_index"]) for i in range(10)] == [0] * 5 + [1] * 5
+            assert dataset[5]["task"] == "place"
+            assert dataset[5]["task_index"].item() == 0
+            assert set(dataset.repo_id_to_index) == set(rows(conn, "robot_datasets")["id"].to_pylist())
+        else:
+            assert dataset.__getitems__.__func__ is LeRobotDataset.__getitems__
+            assert [int(row["index"]) for row in dataset[1:3]] == [1, 2]
         assert [int(row["index"]) for row in dataset.__getitems__([2, 0, 2])] == [2, 0, 2]
-        assert dataset.meta.stats["index"]["mean"].tolist() == ([4.5] if combined else [2.])
+        stats = dataset.stats if combined else dataset.meta.stats
+        assert stats["index"]["mean"].tolist() == [2.]
         if video:
             assert tuple(dataset[0]["camera"].shape) == (3, 16, 16)
         batch = next(iter(DataLoader(dataset, batch_size=2, num_workers=0)))
         assert batch["index"].tolist() == [0, 1]
-        assert dataset.meta.storage_format == "paimon"
+        assert children[0].meta.storage_format == "paimon"
+        single = children[0]
         with pytest.raises(AttributeError, match="hf_dataset"):
-            _ = dataset.hf_dataset
+            _ = single.hf_dataset
         with patch("lerobot.datasets.lerobot_dataset.HfApi") as hub:
             with pytest.raises(NotImplementedError, match="paimon"):
-                dataset.push_to_hub()
+                single.push_to_hub()
             hub.assert_not_called()
         with pytest.raises(RuntimeError, match="read-only"):
-            dataset.add_frame({})
-        for operation in (dataset.create, dataset.resume):
+            single.add_frame({})
+        for operation in (single.create, single.resume):
             with pytest.raises(NotImplementedError, match="PaimonLeRobotWriter"):
                 operation()
 
 
 @pytest.mark.parametrize("combined", [False, True])
-def test_official_dataset_spawn_workers_and_pickle(tmp_path, combined):
-    inputs = [source(tmp_path / "a"), source(tmp_path / "b")]
+@pytest.mark.parametrize("video", [False, True])
+def test_official_dataset_spawn_workers_and_pickle(tmp_path, combined, video):
+    inputs = [source(tmp_path / "a", video=video), source(tmp_path / "b", video=video)]
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("robot", inputs)
     dataset_type = pm.PaimonMultiLeRobotDataset if combined else pm.PaimonLeRobotDataset
     selection = {} if combined else {"dataset_index": 1}
     with closing(dataset_type(conn.get_table("robot_frames"), **selection)) as dataset:
+        _ = dataset[0]
         with closing(pickle.loads(pickle.dumps(dataset))) as restored:
-            assert isinstance(restored, LeRobotDataset)
+            assert isinstance(restored, MultiLeRobotDataset if combined else LeRobotDataset)
             assert int(restored[0]["index"]) == 0
             batches = list(DataLoader(restored, batch_size=2, num_workers=2,
                                       multiprocessing_context="spawn"))
@@ -189,23 +214,26 @@ def test_official_depth_units_match_pixels_and_statistics(tmp_path, combined, st
         for batch in (next(iter(DataLoader(dataset, batch_size=2))),
                       next(iter(dataset.to_dataloader(batch_size=2)))):
             torch.testing.assert_close(batch["depth"][0], expected)
-        stats = dataset.meta.stats["depth"]
-        assert dataset.meta.stats["depth"] is stats
-        names = ("min", "max", "mean", "std", "count") if combined else reference.meta.stats["depth"]
+        metadata_stats = dataset.stats if combined else dataset.meta.stats
+        stats = metadata_stats["depth"]
+        assert (dataset.stats if combined else dataset.meta.stats)["depth"] is stats
+        names = reference.meta.stats["depth"]
         for name in names:
             value = reference.meta.stats["depth"][name]
             expected_stat = value * (2 if combined and name == "count" else 1)
             np.testing.assert_allclose(stats[name], expected_stat)
         with closing(pickle.loads(pickle.dumps(dataset))) as restored:
             torch.testing.assert_close(restored[0]["depth"], expected)
-            np.testing.assert_allclose(restored.meta.stats["depth"]["mean"], stats["mean"])
-        wrapped = pm.PaimonLeRobotDataset(dataset.reader, **options)
-        assert wrapped.meta is dataset.meta
+            restored_stats = restored.stats if combined else restored.meta.stats
+            np.testing.assert_allclose(restored_stats["depth"]["mean"], stats["mean"])
+        child = dataset._datasets[0] if combined else dataset
+        wrapped = pm.PaimonLeRobotDataset(child.reader, **options)
+        assert wrapped.meta is child.meta
         torch.testing.assert_close(wrapped[0]["depth"], expected)
         np.testing.assert_allclose(wrapped.meta.stats["depth"]["mean"], stats["mean"])
         other_unit = "m" if dataset.depth_output_unit == "mm" else "mm"
         with pytest.raises(ValueError, match="Create a separate reader"):
-            pm.PaimonLeRobotDataset(dataset.reader, depth_output_unit=other_unit)
+            pm.PaimonLeRobotDataset(child.reader, depth_output_unit=other_unit)
     assert rows(conn, "robot_datasets")["stats"].to_pylist() == stored_stats
 
 
@@ -226,7 +254,8 @@ def test_official_depth_windows_skip_rgb_transforms(tmp_path, combined):
         expected = torch.tensor([1000., 1000., 2000.]).view(3, 1, 1, 1).expand(3, 1, 2, 3)
         torch.testing.assert_close(dataset[0]["depth"], expected)
         with closing(pickle.loads(pickle.dumps(dataset))) as restored:
-            np.testing.assert_allclose(restored.meta.stats["depth"]["mean"], [[[3000.]]])
+            stats = restored.stats if combined else restored.meta.stats
+            np.testing.assert_allclose(stats["depth"]["mean"], [[[3000.]]])
         batches = list(dataset.to_dataloader(
             batch_size=2, num_workers=2, multiprocessing_context="spawn"))
         torch.testing.assert_close(batches[0]["depth"][0], expected)
@@ -241,16 +270,19 @@ def test_official_depth_without_dataset_statistics(tmp_path, combined):
     conn.load_from_lerobot("robot", uri)
     dataset_type = pm.PaimonMultiLeRobotDataset if combined else pm.PaimonLeRobotDataset
     with closing(dataset_type(conn.get_table("robot_frames"))) as dataset:
-        assert dataset.meta.stats is None
+        assert (dataset.stats if combined else dataset.meta.stats) is None
         assert dataset[0]["depth"].flatten().tolist() == [1000.] * 6
 
 
-def test_official_combined_depth_rejects_mixed_source_units(tmp_path):
+def test_official_combined_depth_normalizes_each_source_unit(tmp_path):
     inputs = [_depth_source(tmp_path / unit, unit) for unit in ("m", "mm")]
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("robot", inputs)
-    with pytest.raises(ValueError, match="Depth feature depth has different units"):
-        pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))
+    with closing(pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))) as dataset:
+        assert dataset[0]["depth"].flatten().tolist() == [1000.] * 6
+        assert dataset[5]["depth"].flatten().tolist() == [1000.] * 6
+        np.testing.assert_allclose(dataset.stats["depth"]["mean"], [[[3000.]]])
+        assert dataset.stats["depth"]["count"].tolist() == [10]
     with closing(pm.PaimonLeRobotDataset(conn.get_table("robot_frames"), dataset_index=1)) as dataset:
         assert dataset[0]["depth"].flatten().tolist() == [1000.] * 6
 
@@ -286,3 +318,145 @@ def test_official_combined_depth_rejects_grayscale_in_either_order(tmp_path, dep
 def test_official_depth_rejects_invalid_output_unit():
     with pytest.raises(ValueError, match="depth_output_unit must be"):
         pm.PaimonLeRobotDataset(None, depth_output_unit="cm")
+
+
+def test_official_multi_common_features_and_metadata_reads(tmp_path):
+    from pypaimon.multimodal.lerobot import dataset as dataset_module
+    from pypaimon.tests.lerobot_aggregate_test import add_frame_feature
+
+    inputs = [source(tmp_path / "a"), source(tmp_path / "b", tasks=("place", "stack"))]
+    add_frame_feature(inputs[1], "temperature", "float32", [20.] * 5)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", inputs)
+    with patch.object(dataset_module, "_read_arrow", wraps=dataset_module._read_arrow) as reads, \
+            patch("pypaimon.multimodal.lerobot.dataset_adapter._read_arrow", reads):
+        dataset = pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))
+    try:
+        for suffix in ("_datasets", "_episodes"):
+            assert sum(call.args[0].identifier.get_object_name().endswith(suffix)
+                       for call in reads.call_args_list) == 1
+        assert "temperature" in dataset.disabled_features
+        assert "temperature" not in dataset.features
+        assert "temperature" not in dataset[5]
+        assert "temperature" in dataset._datasets[1].features
+        expected = aggregate_stats([child.meta.stats for child in dataset._datasets])
+        for name, summary in expected.items():
+            for metric, values in summary.items():
+                np.testing.assert_allclose(dataset.stats[name][metric], values)
+    finally:
+        dataset.close()
+
+
+def test_official_multi_selects_local_episodes_and_uses_source_fps(tmp_path):
+    inputs = [source(tmp_path / "a", frames=8, fps=10), source(tmp_path / "b", frames=8, fps=20)]
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", inputs, tag_name="train")
+    table = conn.get_table("robot_frames")
+    ids = rows(conn, "robot_datasets").sort_by("id")["id"].to_pylist()
+    with closing(pm.PaimonMultiLeRobotDataset(
+            table, tag_name="train", delta_timestamps={"action": [0, .1]})) as dataset:
+        assert dataset[0]["action"][:, 0].tolist() == [0, 1]
+        assert dataset[8]["action"][:, 0].tolist() == [0, 2]
+        assert [child.fps for child in dataset._datasets] == [10, 20]
+    with closing(pm.PaimonMultiLeRobotDataset(
+            table, episodes={ids[0]: [], ids[1]: [1]}, tag_name="train")) as dataset:
+        assert len(dataset) == 4
+        assert dataset[0]["dataset_index"].item() == 1
+        assert dataset[0]["index"].item() == 4
+        assert dataset[0]["episode_index"].item() == 1
+    with pytest.raises(ValueError, match="map every Dataset UUID"):
+        pm.PaimonMultiLeRobotDataset(table, episodes=[2])
+
+
+@pytest.mark.parametrize("missing", ["one", "all"])
+def test_official_multi_reads_without_statistics(tmp_path, missing):
+    inputs = [source(tmp_path / "a"), source(tmp_path / "b")]
+    for name in (("a", "b") if missing == "all" else ("a",)):
+        (tmp_path / name / "meta/stats.json").unlink()
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", inputs)
+    with closing(pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))) as dataset:
+        assert len(dataset) == 10
+        assert dataset[5]["index"].item() == 0
+        if missing == "all":
+            assert dataset.stats is None
+        else:
+            with pytest.raises(ValueError, match="no statistics"):
+                _ = dataset.stats
+
+
+def test_official_multi_preserves_unresolved_subtasks_and_collates(tmp_path):
+    from pypaimon.tests.lerobot_missing_subtasks_test import unresolved_source
+
+    inputs = [source(tmp_path / "known"), unresolved_source(tmp_path / "unknown")]
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", inputs)
+    with closing(pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))) as dataset:
+        assert dataset[5]["subtask_index"].item() == 17
+        assert dataset[6]["subtask_index"] is None
+        assert all("subtask" not in dataset[i] for i in range(10))
+        batch = next(iter(dataset.to_dataloader(batch_size=10, collate_fn=None)))
+        assert batch["subtask_index"].tolist() == [0, 1, 0, 1, 0, 17, -1, 42, 17, 42]
+        assert batch["subtask_index_is_valid"].tolist() == [True] * 6 + [False] + [True] * 3
+        assert dataset._datasets[0].meta.subtasks is not None
+        assert dataset._datasets[1].meta.subtasks is None
+
+
+@pytest.mark.parametrize("timestamp_dtype", ["float32", "float64"])
+def test_official_multi_preserves_timestamp_dtype(tmp_path, timestamp_dtype):
+    import torch
+
+    inputs = [source(tmp_path / name, timestamp_dtype=timestamp_dtype) for name in ("a", "b")]
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", inputs)
+    with closing(pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))) as dataset:
+        batch = next(iter(dataset.to_dataloader(batch_size=10)))
+        assert batch["timestamp"].dtype == getattr(torch, timestamp_dtype)
+        assert dataset[5]["timestamp"].dtype == getattr(torch, timestamp_dtype)
+
+
+def test_official_multi_keeps_snapshots_after_append(tmp_path):
+    inputs = [source(tmp_path / "a"), source(tmp_path / "b")]
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", inputs[0], tag_name="before")
+    with closing(pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))) as before:
+        conn.append_to_lerobot("robot", inputs[1])
+        assert len(before) == 5
+        assert before[4]["index"].item() == 4
+        with closing(pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))) as after:
+            assert len(after) == 10
+            assert after[5]["index"].item() == 0
+        with closing(pm.PaimonMultiLeRobotDataset(
+                conn.get_table("robot_frames"), tag_name="before")) as tagged:
+            assert len(tagged) == 5
+            assert tagged[4]["dataset_index"].item() == 0
+
+
+@pytest.mark.parametrize("key", ["info", "video_info"])
+def test_official_multi_tolerates_opaque_optional_video_metadata(tmp_path, key):
+    inputs = [source(tmp_path / name, video=True) for name in ("a", "b")]
+    path = tmp_path / "a/meta/info.json"
+    info = json.loads(path.read_text())
+    info["features"]["camera"][key] = "producer"
+    path.write_text(json.dumps(info))
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", inputs)
+    with closing(pm.PaimonMultiLeRobotDataset(
+            conn.get_table("robot_frames"), video_backend="pyav")) as dataset:
+        assert tuple(dataset[0]["camera"].shape) == (3, 16, 16)
+        assert tuple(dataset[5]["camera"].shape) == (3, 16, 16)
+        assert "camera" in dataset.features
+
+
+def test_official_multi_rejects_a_source_dataset_index_feature(tmp_path):
+    from pypaimon.tests.lerobot_aggregate_test import add_frame_feature
+
+    uri = source(tmp_path / "input")
+    add_frame_feature(uri, "dataset_index", "int64", [99] * 5)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri)
+    table = conn.get_table("robot_frames")
+    with pytest.raises(ValueError, match="dataset_index is reserved"):
+        pm.PaimonMultiLeRobotDataset(table)
+    with closing(pm.PaimonLeRobotDataset(table)) as dataset:
+        assert dataset[0]["dataset_index"].item() == 99

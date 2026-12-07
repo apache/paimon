@@ -625,19 +625,22 @@ If a source feature uses the mask name, underscores are prepended until the name
 
 `PaimonLeRobotDataset` reads one source with local indices and metadata. For a
 multi-source group, select `dataset_id` (stored UUID) or `dataset_index` (position
-in UUID order). `PaimonMultiLeRobotDataset` combines sources with global indices
-and merged metadata. Both inherit the official `LeRobotDataset` on LeRobot 0.7;
-LeRobot 0.4 keeps the existing facade.
+in UUID order). On LeRobot 0.7, it uses the official `LeRobotDataset`;
+`PaimonMultiLeRobotDataset` uses the official `MultiLeRobotDataset`. Multi reads
+keep source-local IDs, add `dataset_index`, and emit only common features.
+`repo_id_to_index` maps stored Dataset UUIDs to these positions. LeRobot 0.4
+retains its legacy combined view.
 
 On LeRobot 0.7, depth images and statistics use `depth_output_unit="mm"` by
-default; pass `"m"` for meters. Shared columns need matching depth markers and units.
+default; pass `"m"` for meters. Multi reads normalize each source before merging
+statistics; a shared column cannot mix depth and ordinary images.
 
 ```python
 from pypaimon.multimodal import PaimonLeRobotDataset, PaimonMultiLeRobotDataset
 
 table = conn.get_table("robot_data_frames")
 dataset = PaimonLeRobotDataset(table, dataset_index=0, tag_name=tag)
-# Combined view: dataset = PaimonMultiLeRobotDataset(table, tag_name=tag)
+# Multiple sources: dataset = PaimonMultiLeRobotDataset(table, tag_name=tag)
 loader = dataset.to_dataloader(
     batch_size=32,
     shuffle=True,
@@ -645,14 +648,15 @@ loader = dataset.to_dataloader(
 )
 ```
 
-`to_dataloader` writes decoded video windows directly into shared worker
-batches, avoiding a second full-resolution copy during collation.
+Single-source `to_dataloader` assembles video windows in shared worker batches.
+Multi uses ordinary collation with nullable-label masks.
 
 Single-source `meta.stats` uses source-local statistics; it is `None` if the
-source has no Dataset statistics. Combined reads merge summaries on first access,
-requiring compatible `min`, `max`, `mean`, `std`, and positive integer `count` for
-merged features. Errors identify the source and feature. If all sources lack
-statistics, `meta.stats` is `None`. Frame reads remain available without statistics.
+source has no Dataset statistics. On LeRobot 0.7, Multi exposes `stats`, aggregated
+by LeRobot from source-local summaries on first access. Missing source statistics
+raise on access; if all sources lack statistics, the result is `None`.
+Frame reads remain available. For Multi Episode selection, pass
+`episodes={dataset_uuid: [local_episode_ids], ...}` for every source; `[]` skips it.
 
 Without `tag_name`, the latest snapshots are used. Frame lookups use the BTree
 on `index`; payloads remain lazy. Ordinary MP4 sample tables locate target frames and GOPs; other videos use the

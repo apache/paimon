@@ -22,6 +22,10 @@ import pyarrow.parquet as pq
 import pytest
 
 import pypaimon.multimodal as pm
+# Legacy combined-view checks; the 0.7 public API has separate tests.
+from pypaimon.multimodal.lerobot.dataset import (
+    _LegacyPaimonMultiLeRobotDataset as LegacyMultiDataset,
+)
 from pypaimon.tests.lerobot_aggregate_test import rows, source, variant_value
 from pypaimon.tests.lerobot_aggregate_test import ray_cluster  # noqa: F401
 from pypaimon.multimodal.lerobot.aggregate import _batch_stats
@@ -132,7 +136,7 @@ def test_partial_vocabularies_do_not_remap_unresolved_ids(tmp_path, append, miss
         conn.append_to_lerobot("robot", sources[1], tag_name="after")
     else:
         conn.load_from_lerobot("robot", sources, tag_name="after")
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"), tag_name="after")
+    reader = LegacyMultiDataset(conn.get_table("robot_frames"), tag_name="after")
     try:
         expected = ([17, None, 42, 17, 42] + [0, 1, 0, 1, 0] if missing_first
                     else [0, 1, 0, 1, 0] + [17, None, 42, 17, 42])
@@ -305,7 +309,7 @@ def test_unresolved_view_drops_subtask_count(tmp_path):
     path.write_text(json.dumps(info))
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("robot", [known, unknown])
-    reader = pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))
+    reader = LegacyMultiDataset(conn.get_table("robot_frames"))
     try:
         assert reader.meta.subtasks is None
         assert "total_subtasks" not in reader.meta.info
