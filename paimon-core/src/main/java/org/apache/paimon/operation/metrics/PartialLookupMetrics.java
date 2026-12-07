@@ -39,10 +39,6 @@ public class PartialLookupMetrics {
     private final Counter lookupCount;
     private final Counter remoteAccessCount;
 
-    public PartialLookupMetrics(MetricRegistry registry, String tableName) {
-        this(registry, Identifier.create(Identifier.UNKNOWN_DATABASE, tableName));
-    }
-
     public PartialLookupMetrics(MetricRegistry registry, Identifier tableIdentifier) {
         this.metricGroup = registry.createTableMetricGroup(GROUP_NAME, tableIdentifier);
         this.lookupCount = metricGroup.counter(PARTIAL_LOOKUP_COUNT);

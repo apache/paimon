@@ -29,10 +29,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Tests for the {@link MetricGroup}. */
 public class MetricGroupTest {
 
+    private static final Identifier TABLE_IDENTIFIER =
+            Identifier.create(Identifier.UNKNOWN_DATABASE, "myTable");
+
     @Test
     public void testGroupRegisterMetrics() {
         TestMetricRegistry registry = new TestMetricRegistry();
-        MetricGroup group = registry.createTableMetricGroup("commit", "myTable");
+        MetricGroup group = registry.createTableMetricGroup("commit", TABLE_IDENTIFIER);
 
         // these will fail is the registration is propagated
         group.counter("testcounter");
@@ -67,7 +70,7 @@ public class MetricGroupTest {
     public void testTolerateMetricNameCollisions() {
         final String name = "abctestname";
         TestMetricRegistry registry = new TestMetricRegistry();
-        MetricGroup group = registry.createTableMetricGroup("commit", "myTable");
+        MetricGroup group = registry.createTableMetricGroup("commit", TABLE_IDENTIFIER);
 
         Counter counter = group.counter(name);
         // return the old one with the metric name collision

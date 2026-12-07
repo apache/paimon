@@ -42,16 +42,6 @@ public class WriterBufferMetric {
     public WriterBufferMetric(
             Supplier<MemoryPoolFactory> memoryPoolFactorySupplier,
             MetricRegistry metricRegistry,
-            String tableName) {
-        this(
-                memoryPoolFactorySupplier,
-                metricRegistry,
-                Identifier.create(Identifier.UNKNOWN_DATABASE, tableName));
-    }
-
-    public WriterBufferMetric(
-            Supplier<MemoryPoolFactory> memoryPoolFactorySupplier,
-            MetricRegistry metricRegistry,
             Identifier tableIdentifier) {
         metricGroup = metricRegistry.createTableMetricGroup(GROUP_NAME, tableIdentifier);
         numWriters = new AtomicInteger(0);

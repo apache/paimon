@@ -75,18 +75,6 @@ public class BlobFetchMetrics implements BlobFetchMetricReporter {
     @Nullable private final Counter failedWrittenBytesCounter;
     @Nullable private final Counter http503Counter;
 
-    public BlobFetchMetrics(MetricRegistry registry, String tableName) {
-        this(registry, tableName, false);
-    }
-
-    public BlobFetchMetrics(
-            MetricRegistry registry, String tableName, boolean transferMetricsEnabled) {
-        this(
-                registry,
-                Identifier.create(Identifier.UNKNOWN_DATABASE, tableName),
-                transferMetricsEnabled);
-    }
-
     public BlobFetchMetrics(MetricRegistry registry, Identifier tableIdentifier) {
         this(registry, tableIdentifier, false);
     }

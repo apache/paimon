@@ -2919,7 +2919,7 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
 
         // full value (no projection) -> downloader is wired -> lookup succeeds via download
         PartialLookupMetrics metrics =
-                new PartialLookupMetrics(new TestMetricRegistry(), table.name());
+                new PartialLookupMetrics(new TestMetricRegistry(), table.identifier());
         LocalTableQuery query =
                 table.newLocalTableQuery().withIOManager(ioManager).withMetrics(metrics);
         for (DataSplit split : dataSplits) {

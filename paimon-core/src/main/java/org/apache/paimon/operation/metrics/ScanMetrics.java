@@ -47,10 +47,6 @@ public class ScanMetrics {
 
     private ScanStats latestScan;
 
-    public ScanMetrics(MetricRegistry registry, String tableName) {
-        this(registry, Identifier.create(Identifier.UNKNOWN_DATABASE, tableName));
-    }
-
     public ScanMetrics(MetricRegistry registry, Identifier tableIdentifier) {
         metricGroup = registry.createTableMetricGroup(GROUP_NAME, tableIdentifier);
         metricGroup.gauge(

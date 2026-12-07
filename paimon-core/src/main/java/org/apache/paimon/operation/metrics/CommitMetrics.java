@@ -32,10 +32,6 @@ public class CommitMetrics {
 
     private final MetricGroup metricGroup;
 
-    public CommitMetrics(MetricRegistry registry, String tableName) {
-        this(registry, Identifier.create(Identifier.UNKNOWN_DATABASE, tableName));
-    }
-
     public CommitMetrics(MetricRegistry registry, Identifier tableIdentifier) {
         this.metricGroup = registry.createTableMetricGroup(GROUP_NAME, tableIdentifier);
         registerGenericCommitMetrics();

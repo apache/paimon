@@ -72,10 +72,6 @@ public class CompactionMetrics {
     private Counter compactionsTotalCounter;
     private Counter compactionsQueuedCounter;
 
-    public CompactionMetrics(MetricRegistry registry, String tableName) {
-        this(registry, Identifier.create(Identifier.UNKNOWN_DATABASE, tableName));
-    }
-
     public CompactionMetrics(MetricRegistry registry, Identifier tableIdentifier) {
         this.metricGroup = registry.createTableMetricGroup(GROUP_NAME, tableIdentifier);
         this.reporters = new HashMap<>();

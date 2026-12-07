@@ -32,11 +32,6 @@ import java.util.Map;
 @Public
 public interface MetricRegistry {
 
-    default MetricGroup createTableMetricGroup(String groupName, String tableName) {
-        return createTableMetricGroup(
-                groupName, Identifier.create(Identifier.UNKNOWN_DATABASE, tableName));
-    }
-
     default MetricGroup createTableMetricGroup(String groupName, Identifier tableIdentifier) {
         Map<String, String> variables = new LinkedHashMap<>();
         variables.put("database", tableIdentifier.getDatabaseName());
