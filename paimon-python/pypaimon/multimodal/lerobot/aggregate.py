@@ -121,9 +121,8 @@ def _recover_incomplete_append(connection, table_name):
         for _, table, snapshot_id in rollbacks:
             table.rollback_to(snapshot_id)
         return [name for name, _, _ in rollbacks]
-    ranges = _source_dataset_ranges(source_rows) if source_rows else []
-    expected = {"frames": ranges[-1][4] if ranges else 0,
-                "episodes": ranges[-1][2] if ranges else 0}
+    ranges = _source_dataset_ranges(source_rows)
+    expected = {"frames": ranges[-1][4], "episodes": ranges[-1][2]}
     restored = []
     for name, table in (("frames", frames), ("episodes", episodes)):
         manager = table.snapshot_manager()
@@ -166,7 +165,7 @@ def _initial_append_rollbacks(frames, episodes, datasets):
             recorded = boundary["snapshots"][name]
             manager = table.snapshot_manager()
             baseline = manager.get_snapshot_by_id(recorded["id"])
-            if baseline is None or baseline.uuid != recorded["uuid"] or baseline.next_row_id != 0 \
+            if baseline is None or not baseline.uuid or baseline.uuid != recorded["uuid"] or baseline.next_row_id != 0 \
                     or latest is None or latest.id < baseline.id:
                 raise ValueError("Missing empty snapshot.")
             for snapshot_id in range(baseline.id + 1, latest.id + 1):
@@ -687,9 +686,16 @@ def _read_append_target(connection, table, options, tag_name):
     for name, component in components.items():
         snapshot = component.snapshot_manager().get_latest_snapshot()
         if (snapshot.next_row_id if snapshot is not None else 0) != expected_counts[name]:
+            instruction = "call recover_lerobot_append before appending."
+            if not source_rows:
+                try:
+                    recoverable = bool(_initial_append_rollbacks(frames, tables["episodes"], tables["datasets"]))
+                except RuntimeError:
+                    recoverable = False
+                if not recoverable:
+                    instruction = "no valid initial import boundary; inspect existing data manually."
             raise ValueError(
-                "LeRobot group %s has incomplete %s data; call "
-                "recover_lerobot_append before appending." % (table.identifier, name))
+                "LeRobot group %s has incomplete %s data; %s" % (table.identifier, name, instruction))
     return components, source_rows, ranges
 
 

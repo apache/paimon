@@ -316,6 +316,8 @@ def test_first_import_commit_failure_can_be_recovered_and_retried(tmp_path, fail
             conn.load_from_lerobot("empty", uri, append=True, parallelism=parallelism)
     if manual:
         assert rows(conn, "empty_frames").num_rows == 5
+        with pytest.raises(ValueError, match="call recover_lerobot_append"):
+            conn.load_from_lerobot("empty", uri, append=True, parallelism=parallelism)
         assert "frames" in conn.recover_lerobot_append("empty")
     for name in ("frames", "episodes", "datasets"):
         assert rows(conn, "empty_" + name).num_rows == 0
@@ -425,8 +427,10 @@ def test_nonempty_components_without_datasets_are_rejected(tmp_path, component):
     conn, uri = precreated(tmp_path)
     conn.get_table("empty_" + component).add(rows(conn, "reference_" + component).slice(0, 1))
     before = {name: rows(conn, "empty_" + name) for name in ("frames", "episodes", "datasets")}
-    with pytest.raises(ValueError, match="incomplete " + component):
+    with pytest.raises(ValueError, match="incomplete " + component) as error:
         conn.load_from_lerobot("empty", uri, append=True)
+    assert "inspect existing data manually" in str(error.value)
+    assert "recover_lerobot_append" not in str(error.value)
     for name, original in before.items():
         assert rows(conn, "empty_" + name).equals(original)
 
@@ -436,8 +440,10 @@ def test_initial_recovery_preserves_independent_writes(tmp_path, component):
     conn, uri = precreated(tmp_path, empty_snapshots=True)
     conn.get_table("empty_" + component).add(rows(conn, "reference_" + component).slice(0, 1))
     before = {name: rows(conn, "empty_" + name) for name in ("frames", "episodes", "datasets")}
-    with pytest.raises(ValueError, match="incomplete " + component):
+    with pytest.raises(ValueError, match="incomplete " + component) as error:
         conn.load_from_lerobot("empty", uri, append=True)
+    assert "inspect existing data manually" in str(error.value)
+    assert "recover_lerobot_append" not in str(error.value)
     with pytest.raises(RuntimeError, match="initial import boundary"):
         conn.recover_lerobot_append("empty")
     for name, original in before.items():
@@ -505,6 +511,8 @@ def test_initial_recovery_validates_all_components_before_rollback(tmp_path, com
     else:
         table.add(rows(conn, "reference_" + component).slice(0, 1))
     before = {name: rows(conn, "empty_" + name) for name in ("frames", "episodes", "datasets")}
+    with pytest.raises(ValueError, match="inspect existing data manually"):
+        conn.load_from_lerobot("empty", uri, append=True)
     with pytest.raises(RuntimeError, match="initial import boundary"):
         conn.recover_lerobot_append("empty")
     for name, original in before.items():
