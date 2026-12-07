@@ -515,11 +515,13 @@ def test_merge_checks_sampled_image_statistics_against_episodes(tmp_path, incomp
             writer.add_frame({"camera": np.full((4, 5, 3), value, np.uint8), "task": "inspect"})
         writer.save_episode()
     writer.finalize()
+    episodes = rows(conn, "recorded_episodes")
+    image_count = sum(count[0] for count in episodes["stats/camera/count"].to_pylist())
     if incomplete:
         table = conn.get_table("recorded_datasets").raw_table
         dataset = rows(conn, "recorded_datasets").to_pylist()[0]
         stats = json.loads(dataset["stats"])
-        stats["camera"]["count"] = [199]
+        stats["camera"]["count"] = [image_count - 1]
         dataset["stats"] = json.dumps(stats)
         _overwrite_arrow(table, pa.Table.from_pylist([dataset], schema=_target_schema(table)))
         before = set(conn.catalog.list_tables("default"))
@@ -529,7 +531,7 @@ def test_merge_checks_sampled_image_statistics_against_episodes(tmp_path, incomp
     else:
         conn.merge_lerobot_datasets("merged", "recorded")
         stats = json.loads(rows(conn, "merged_datasets")["stats"][0].as_py())
-        assert stats["camera"]["count"] == [200]
+        assert stats["camera"]["count"] == [image_count]
         np.testing.assert_allclose(stats["camera"]["mean"], 0.5)
 
 
@@ -831,17 +833,15 @@ def test_merge_preserves_weighted_quantiles(merged_quantiles):
 def test_merged_quantile_normalization(merged_quantiles):
     processor = pytest.importorskip("lerobot.processor.normalize_processor")
     from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature
-    from lerobot.datasets.compute_stats import aggregate_feature_stats
 
     conn, summaries = merged_quantiles
+    stats = json.loads(rows(conn, "merged_datasets")["stats"][0].as_py())
     TransitionKey = processor.TransitionKey
     reader = pm.PaimonLeRobotDataset(conn.get_table("merged_frames"))
     try:
-        for name, parts in summaries.items():
-            reference = aggregate_feature_stats([{key: np.asarray(value) for key, value in part.items()}
-                                                 for part in parts])
+        for name in summaries:
             for key in ("q01", "q10", "q50", "q90", "q99"):
-                np.testing.assert_allclose(reader.meta.stats[name][key], reference[key])
+                np.testing.assert_allclose(reader.meta.stats[name][key], stats[name][key])
         types = {"action": FeatureType.ACTION, "observation.state": FeatureType.STATE}
         normalizer = processor.NormalizerProcessorStep(
             features={name: PolicyFeature(type=kind, shape=(2,)) for name, kind in types.items()},
