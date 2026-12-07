@@ -44,6 +44,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -223,6 +225,58 @@ public class SingleFileWriterTest {
         // the background worker must close, and so publish, the file before abort deletes it
         assertThat(publishingFileIO.published.await(10, TimeUnit.SECONDS)).isTrue();
         assertThat(publishingFileIO.deleted.await(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(publishingFileIO.exists(path)).isFalse();
+    }
+
+    @Test
+    public void testInterruptedAbortAfterWorkerCompletionDeletesFile() throws Exception {
+        CountDownLatch deleteAttempted = new CountDownLatch(1);
+        AtomicBoolean deleteInterrupted = new AtomicBoolean();
+        PublishOnCloseFileIO publishingFileIO =
+                new PublishOnCloseFileIO(false) {
+                    @Override
+                    public boolean delete(Path f, boolean recursive) throws IOException {
+                        try {
+                            if (Thread.currentThread().isInterrupted()) {
+                                deleteInterrupted.set(true);
+                                throw new IOException("delete interrupted");
+                            }
+                            return super.delete(f, recursive);
+                        } finally {
+                            deleteAttempted.countDown();
+                        }
+                    }
+                };
+        AtomicReference<AsyncPositionOutputStream> stream = new AtomicReference<>();
+        TestSingleFileWriter writer =
+                new TestSingleFileWriter(
+                        publishingFileIO,
+                        (out, compression) -> {
+                            stream.set((AsyncPositionOutputStream) out);
+                            return new NoOpFormatWriter();
+                        },
+                        path,
+                        true);
+        Thread.currentThread().interrupt();
+        try {
+            assertThatThrownBy(stream.get()::flush).hasCauseInstanceOf(InterruptedException.class);
+        } finally {
+            Thread.interrupted();
+        }
+        CountDownLatch workerFinished = new CountDownLatch(1);
+        stream.get().closeQuietly(workerFinished::countDown);
+        assertThat(workerFinished.await(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(publishingFileIO.exists(path)).isTrue();
+
+        Thread.currentThread().interrupt();
+        try {
+            writer.abort();
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
+        assertThat(deleteAttempted.await(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(deleteInterrupted).isFalse();
         assertThat(publishingFileIO.exists(path)).isFalse();
     }
 

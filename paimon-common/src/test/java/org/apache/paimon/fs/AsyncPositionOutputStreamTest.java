@@ -22,7 +22,9 @@ import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -183,7 +185,7 @@ class AsyncPositionOutputStreamTest {
     }
 
     @Test
-    public void testInterruptedWriteFailsStream() throws IOException {
+    public void testInterruptedWriteFailsStream() throws Exception {
         ByteArrayPositionOutputStream byteOut = new ByteArrayPositionOutputStream();
         AsyncPositionOutputStream out = new AsyncPositionOutputStream(byteOut);
         Thread.currentThread().interrupt();
@@ -196,6 +198,7 @@ class AsyncPositionOutputStreamTest {
         }
         // the worker has stopped without the data, so later calls must fail, not drop it or hang
         assertThatThrownBy(out::close).hasCauseInstanceOf(InterruptedException.class);
+        assertThat(byteOut.closeCompleted.await(10, TimeUnit.SECONDS)).isTrue();
         assertThat(byteOut.closed).isTrue();
         assertThatThrownBy(out::flush).hasCauseInstanceOf(InterruptedException.class);
     }
@@ -205,6 +208,7 @@ class AsyncPositionOutputStreamTest {
         private final ByteArrayOutputStream out;
 
         private boolean closed;
+        private final CountDownLatch closeCompleted = new CountDownLatch(1);
 
         private ByteArrayPositionOutputStream() {
             this.out = new ByteArrayOutputStream();
@@ -239,6 +243,7 @@ class AsyncPositionOutputStreamTest {
         public void close() throws IOException {
             out.close();
             closed = true;
+            closeCompleted.countDown();
         }
     }
 }

@@ -226,14 +226,16 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
      * Closes this stream quietly and runs {@code afterClose} once the underlying stream is closed,
      * for example to delete the file: object stores can publish the file only when the stream is
      * closed. If the caller is interrupted, this returns without waiting for the worker, and the
-     * worker runs {@code afterClose} after it has closed the underlying stream.
+     * callback runs on the executor after the worker has closed the underlying stream.
      */
     public void closeQuietly(Runnable afterClose) {
         IOUtils.closeQuietly(this);
-        if (future.isDone()) {
+        if (future.isDone() && !Thread.currentThread().isInterrupted()) {
             afterClose.run();
         } else {
-            future.whenComplete((ignored, error) -> afterClose.run());
+            // Completion can race with registration or already have happened. Always dispatch
+            // through the executor so cleanup does not inherit a cancelled caller's interrupt.
+            future.whenCompleteAsync((ignored, error) -> afterClose.run(), EXECUTOR_SERVICE);
         }
     }
 
