@@ -97,11 +97,32 @@ CALL sys.create_global_index(
 );
 ```
 
+## add_global_index_shards
+
+Index newly arrived rows in partitions that already have a [Centroid Vector index](../../multimodal-table/global-index/centroid-vector).
+Pass `table`, the vector `index_column`, and the existing `index_type`. Use optional `partitions`
+and `options` with the same syntax as `create_global_index`.
+At least one selected partition must already have the centroid index.
+
+The procedure uses the existing routing model and builds vector shards and any configured scalar
+Bitmaps for the uncovered rows. An adjacent batch extends the existing index's manifest range in
+one commit. A disconnected batch gets its own range and router entry. The procedure returns `true`
+when all rows in the selected indexed partitions are already covered.
+
+```sql
+CALL sys.add_global_index_shards(
+  table => 'db.model_embeddings',
+  index_column => 'embedding',
+  index_type => 'ivf-pq',
+  partitions => 'dt="2026-11-17"'
+);
+```
+
 ## add_global_index_fields
 
 Append scalar Bitmap fields to existing [Centroid Vector indexes](../../multimodal-table/global-index/centroid-vector)
 on a Data Evolution table. Each eligible row-ID range already has Bitmap fields configured.
-The procedure writes one Bitmap file per new field in each range with vectors and reuses its
+The procedure writes one Bitmap file per new field in each shard batch with vectors and reuses its
 existing Bitmap, router, and vector shard files.
 It returns `true` on success, including when all requested fields already have compatible Bitmaps.
 Rebuild the centroid index if a Bitmap being reused was built with a different field type.

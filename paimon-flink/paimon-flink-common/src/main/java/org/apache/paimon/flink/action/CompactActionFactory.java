@@ -46,6 +46,9 @@ public class CompactActionFactory implements ActionFactory {
 
     @Override
     public Optional<Action> create(MultipleParameterToolAdapter params) {
+        Preconditions.checkArgument(
+                !params.has(PARTITION) || !params.has(WHERE),
+                "partitions and where cannot be used together.");
         String database = params.getRequired(DATABASE);
         String table = params.getRequired(TABLE);
         Map<String, String> catalogConfig = catalogConfigMap(params);
@@ -75,7 +78,8 @@ public class CompactActionFactory implements ActionFactory {
         if (params.has(PARTITION)) {
             List<Map<String, String>> partitions = getPartitions(params);
             action.withPartitions(partitions);
-        } else if (params.has(WHERE)) {
+        }
+        if (params.has(WHERE)) {
             action.withWhereSql(params.get(WHERE));
         }
 
@@ -109,6 +113,7 @@ public class CompactActionFactory implements ActionFactory {
         System.out.println(
                 "  compact --warehouse <warehouse_path> --database <database_name> \n"
                         + "--table <table_name> [--partition <partition_name>] \n"
+                        + "[--where <where_sql>] \n"
                         + "[--order_strategy <order_strategy>] \n"
                         + "[--table_conf <key>=<value>] \n"
                         + "[--order_by <order_columns>] \n"
@@ -125,6 +130,8 @@ public class CompactActionFactory implements ActionFactory {
 
         System.out.println();
         System.out.println("Note:");
+        System.out.println(
+                "  Use either --partition or --where to select partitions. Specifying both is rejected.");
         System.out.println(
                 "  order compact now only support append-only table with bucket=-1, please don't specify --order_strategy parameter if your table does not meet the request");
         System.out.println("  order_strategy now only support zorder in batch mode");

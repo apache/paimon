@@ -72,10 +72,13 @@ public class ExpireChangelogsActionFactory implements ActionFactory {
                         + "--warehouse <warehouse_path> \\\n"
                         + "--database <database> \\\n"
                         + "--table <table> \\\n"
-                        + "--retain_max <max> \\\n"
-                        + "--retain_min <min> \\\n"
-                        + "--older_than <older_than> \\\n"
-                        + "--max_deletes <max_deletes> \\\n"
-                        + "--delete_all <delete_all>");
+                        + "[--retain_max <max>] \\\n"
+                        + "[--retain_min <min>] \\\n"
+                        + "[--older_than <older_than>] \\\n"
+                        + "[--max_deletes <max_deletes>] \\\n"
+                        + "[--delete_all <delete_all>]");
+        System.out.println();
+        System.out.println(
+                "When --delete_all is true, it cannot be used with --retain_max, --retain_min, --older_than or --max_deletes.");
     }
 }

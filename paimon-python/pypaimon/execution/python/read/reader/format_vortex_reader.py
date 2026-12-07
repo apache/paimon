@@ -16,6 +16,7 @@
 # under the License.
 
 import logging
+from contextlib import ExitStack
 from typing import List, Optional, Any, Set, Tuple
 
 import pyarrow as pa
@@ -47,19 +48,30 @@ class FormatVortexReader(RecordBatchReader):
                  row_indices: Optional[List[int]] = None,
                  shard_range: Optional[Tuple[int, int]] = None,
                  predicate_fields: Optional[Set[str]] = None):
-        import vortex
-
         from pypaimon.filesystem.vortex_utils import open_vortex_file
-        vortex_file = open_vortex_file(file_io, file_path)
 
         self.read_fields = read_fields
         self._read_field_names = [f.name for f in read_fields]
+        self._batch_size = batch_size
+        self._pending: Optional[RecordBatch] = None
+        self._pending_offset = 0
+        self._output_schema = (
+            PyarrowFieldParser.from_paimon_schema(read_fields) if read_fields else None
+        )
+
+        with ExitStack() as resources:
+            vortex_file = resources.enter_context(open_vortex_file(file_io, file_path))
+            self._init_scan(vortex_file, file_path, push_down_predicate, row_indices, shard_range)
+            self._resources = resources.pop_all()
+
+    def _init_scan(self, vortex_file, file_path, push_down_predicate, row_indices, shard_range):
+        import vortex
 
         # Identify which fields exist in the file and which are missing
         file_schema = vortex_file.dtype.to_arrow_schema()
         file_schema_names = set(file_schema.names)
-        self.existing_fields = [f.name for f in read_fields if f.name in file_schema_names]
-        self.missing_fields = [f.name for f in read_fields if f.name not in file_schema_names]
+        self.existing_fields = [name for name in self._read_field_names if name in file_schema_names]
+        self.missing_fields = [name for name in self._read_field_names if name not in file_schema_names]
 
         columns_for_vortex = self.existing_fields if self.existing_fields else None
 
@@ -93,14 +105,7 @@ class FormatVortexReader(RecordBatchReader):
 
         self.record_batch_reader = vortex_file.to_arrow(
             columns_for_vortex, expr=vortex_expr, indices=indices,
-            batch_size=max(batch_size, self.NATIVE_BATCH_SIZE), schema=export_schema)
-        self._batch_size = batch_size
-        self._pending: Optional[RecordBatch] = None
-        self._pending_offset = 0
-
-        self._output_schema = (
-            PyarrowFieldParser.from_paimon_schema(read_fields) if read_fields else None
-        )
+            batch_size=max(self._batch_size, self.NATIVE_BATCH_SIZE), schema=export_schema)
 
     @staticmethod
     def _without_view_types(data_type: pa.DataType) -> pa.DataType:
@@ -199,5 +204,11 @@ class FormatVortexReader(RecordBatchReader):
             return None
 
     def close(self):
+        reader = self.record_batch_reader
         self.record_batch_reader = None
         self._pending = None
+        try:
+            if reader is not None:
+                reader.close()
+        finally:
+            self._resources.close()

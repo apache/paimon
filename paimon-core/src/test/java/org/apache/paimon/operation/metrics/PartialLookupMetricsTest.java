@@ -18,6 +18,7 @@
 
 package org.apache.paimon.operation.metrics;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.metrics.Metric;
 import org.apache.paimon.metrics.MetricGroup;
 import org.apache.paimon.metrics.TestMetricRegistry;
@@ -34,7 +35,8 @@ public class PartialLookupMetricsTest {
     @Test
     public void testRegistrationAndReporting() {
         PartialLookupMetrics metrics =
-                new PartialLookupMetrics(new TestMetricRegistry(), "myTable");
+                new PartialLookupMetrics(
+                        new TestMetricRegistry(), Identifier.create("myDatabase", "myTable"));
         MetricGroup metricGroup = metrics.metricGroup();
 
         assertThat(metricGroup.getGroupName()).isEqualTo(PartialLookupMetrics.GROUP_NAME);

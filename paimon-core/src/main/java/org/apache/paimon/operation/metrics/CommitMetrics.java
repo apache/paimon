@@ -19,6 +19,7 @@
 package org.apache.paimon.operation.metrics;
 
 import org.apache.paimon.annotation.VisibleForTesting;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.metrics.Histogram;
 import org.apache.paimon.metrics.MetricGroup;
 import org.apache.paimon.metrics.MetricRegistry;
@@ -31,8 +32,8 @@ public class CommitMetrics {
 
     private final MetricGroup metricGroup;
 
-    public CommitMetrics(MetricRegistry registry, String tableName) {
-        this.metricGroup = registry.createTableMetricGroup(GROUP_NAME, tableName);
+    public CommitMetrics(MetricRegistry registry, Identifier tableIdentifier) {
+        this.metricGroup = registry.createTableMetricGroup(GROUP_NAME, tableIdentifier);
         registerGenericCommitMetrics();
     }
 

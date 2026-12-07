@@ -137,6 +137,7 @@ def decimal_arrow_expression(
                 if method == 'notIn'
                 else field.is_valid() & field.is_null()
             )
-        matches = field.isin(scalars)
+        # PyArrow 6 cannot infer an array from a list of Decimal128Scalar values.
+        matches = field.isin(pyarrow.array([value.as_py() for value in scalars], type=field_type))
         return (~matches if method == 'notIn' else matches) & field.is_valid()
     raise ValueError(f'Unsupported decimal predicate method: {method}')

@@ -19,6 +19,7 @@
 package org.apache.paimon.operation;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.compact.CompactManager;
 import org.apache.paimon.compact.NoopCompactManager;
 import org.apache.paimon.data.BinaryRow;
@@ -51,7 +52,7 @@ public class AppendFileStoreWrite extends BaseAppendFileStoreWrite {
             SnapshotManager snapshotManager,
             FileStoreScan scan,
             CoreOptions options,
-            String tableName) {
+            Identifier tableIdentifier) {
         super(
                 fileIO,
                 read,
@@ -63,7 +64,7 @@ public class AppendFileStoreWrite extends BaseAppendFileStoreWrite {
                 scan,
                 options,
                 null,
-                tableName);
+                tableIdentifier);
         super.withIgnorePreviousFiles(true);
     }
 

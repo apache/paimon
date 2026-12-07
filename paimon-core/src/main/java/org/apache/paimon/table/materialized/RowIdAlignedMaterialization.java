@@ -184,9 +184,8 @@ final class RowIdAlignedMaterialization {
                 overwrite);
     }
 
-    static List<Split> orderedSourceSplits(ReadBuilder reader, List<Range> ranges) {
-        reader.withRowRanges(ranges);
-        return selectSourceSplits(sourceGroups(reader.newScan().plan().splits()), ranges);
+    static List<Split> orderedSourceSplits(List<Split> splits, List<Range> ranges) {
+        return selectSourceSplits(sourceGroups(splits), ranges);
     }
 
     private static List<Split> selectSourceSplits(List<SourceGroup> groups, List<Range> ranges) {
