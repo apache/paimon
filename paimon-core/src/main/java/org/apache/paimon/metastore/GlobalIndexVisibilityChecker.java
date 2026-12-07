@@ -27,6 +27,7 @@ import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.manifest.FileEntry;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.manifest.IndexManifestEntry;
@@ -73,6 +74,7 @@ class GlobalIndexVisibilityChecker {
     private final FileStoreTable table;
     private final Snapshot appendSnapshot;
     private final boolean dataEvolutionEnabled;
+    private final Map<BinaryRow, Map<FileEntry.Identifier, Range>> anchorsByPartition;
     private final Map<BinaryRow, List<Range>> rowIdRangesByPartition;
     private final Map<BinaryRow, Set<GlobalIndexIdentifier>> globalIndexesByPartition;
 
@@ -84,11 +86,13 @@ class GlobalIndexVisibilityChecker {
     private GlobalIndexVisibilityChecker(
             FileStoreTable table,
             Snapshot appendSnapshot,
+            Map<BinaryRow, Map<FileEntry.Identifier, Range>> anchorsByPartition,
             Map<BinaryRow, List<Range>> rowIdRangesByPartition,
             Map<BinaryRow, Set<GlobalIndexIdentifier>> globalIndexesByPartition) {
         this.table = table;
         this.appendSnapshot = appendSnapshot;
         this.dataEvolutionEnabled = table.coreOptions().dataEvolutionEnabled();
+        this.anchorsByPartition = anchorsByPartition;
         this.rowIdRangesByPartition = rowIdRangesByPartition;
         this.globalIndexesByPartition = globalIndexesByPartition;
     }
@@ -103,8 +107,23 @@ class GlobalIndexVisibilityChecker {
                         : collectGlobalIndexesByPartition(
                                 table, snapshot, rowIdRangesByPartition.keySet());
         rowIdRangesByPartition.keySet().retainAll(globalIndexesByPartition.keySet());
+        Map<BinaryRow, Map<FileEntry.Identifier, Range>> anchorsByPartition = new HashMap<>();
+        if (table.coreOptions().dataEvolutionEnabled() && !globalIndexesByPartition.isEmpty()) {
+            for (ManifestEntry entry : deltaFiles) {
+                if (globalIndexesByPartition.containsKey(entry.partition())
+                        && shouldTrackGlobalIndex(entry)) {
+                    anchorsByPartition
+                            .computeIfAbsent(entry.partition().copy(), key -> new HashMap<>())
+                            .put(entry.identifier(), entry.file().nonNullRowIdRange());
+                }
+            }
+        }
         return new GlobalIndexVisibilityChecker(
-                table, snapshot, rowIdRangesByPartition, globalIndexesByPartition);
+                table,
+                snapshot,
+                anchorsByPartition,
+                rowIdRangesByPartition,
+                globalIndexesByPartition);
     }
 
     boolean noNeedToWait() {
@@ -184,11 +203,13 @@ class GlobalIndexVisibilityChecker {
                 Long to = current.nextRowId();
                 if (from != null && to != null && from < to) {
                     Range possiblyRelocated = new Range(from, to - 1);
-                    ranges.replaceAll(
-                            (partition, original) ->
-                                    addRanges(
-                                            original,
-                                            Collections.singletonList(possiblyRelocated)));
+                    for (BinaryRow partition : partitionsWithPossibleRelocation(current, ranges)) {
+                        ranges.put(
+                                partition,
+                                addRanges(
+                                        ranges.get(partition),
+                                        Collections.singletonList(possiblyRelocated)));
+                    }
                 }
                 previous = current;
                 continue;
@@ -203,6 +224,44 @@ class GlobalIndexVisibilityChecker {
         trackedSnapshot = latest;
         trackedRanges = ranges;
         return ranges;
+    }
+
+    private Set<BinaryRow> partitionsWithPossibleRelocation(
+            Snapshot snapshot, Map<BinaryRow, List<Range>> ranges) {
+        Set<BinaryRow> ambiguous = new HashSet<>(ranges.keySet());
+        Map<BinaryRow, Map<FileEntry.Identifier, Range>> anchors = new HashMap<>();
+        List<Range> anchorRanges = new ArrayList<>();
+        ranges.forEach(
+                (partition, tracked) -> {
+                    // Earlier relocations may have introduced additional ranges without original
+                    // anchors.
+                    if (tracked.equals(rowIdRangesByPartition.get(partition))) {
+                        anchors.put(partition, new HashMap<>(anchorsByPartition.get(partition)));
+                        anchorRanges.addAll(tracked);
+                    }
+                });
+        if (anchors.isEmpty()) {
+            return ambiguous;
+        }
+        Iterator<ManifestEntry> files =
+                table.newSnapshotReader()
+                        .withSnapshot(snapshot)
+                        .withPartitionFilter(new ArrayList<>(anchors.keySet()))
+                        .withRowRanges(Range.sortAndMergeOverlap(anchorRanges, true))
+                        .readFileIterator();
+        while (!anchors.isEmpty() && files.hasNext()) {
+            ManifestEntry entry = files.next();
+            Map<FileEntry.Identifier, Range> partitionAnchors = anchors.get(entry.partition());
+            // Row-ID reassignment can reuse the physical file with a different first RowID.
+            if (partitionAnchors != null
+                    && entry.file().firstRowId() != null
+                    && partitionAnchors.remove(entry.identifier(), entry.file().nonNullRowIdRange())
+                    && partitionAnchors.isEmpty()) {
+                anchors.remove(entry.partition());
+                ambiguous.remove(entry.partition());
+            }
+        }
+        return ambiguous;
     }
 
     private static boolean checkpointAvailable(SnapshotManager snapshots, Snapshot checkpoint)

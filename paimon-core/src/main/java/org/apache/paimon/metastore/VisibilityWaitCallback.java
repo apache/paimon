@@ -121,7 +121,20 @@ public class VisibilityWaitCallback implements CommitCallback {
         boolean globalIndexDone = !waitForGlobalIndex;
         Snapshot checkedSnapshot = fromSnapshot;
         while (System.currentTimeMillis() - startTime < timeout.toMillis()) {
-            Snapshot latest = snapshotManager.latestSnapshot();
+            Snapshot latest;
+            try {
+                latest = snapshotManager.latestSnapshot();
+            } catch (RuntimeException e) {
+                if (!checkDataEvolutionIndexes
+                        || Thread.currentThread().isInterrupted()
+                        || !findThrowable(e, IOException.class).isPresent()) {
+                    throw e;
+                }
+                LOG.warn("Cannot load latest snapshot for {}", table.fullName(), e);
+                //noinspection BusyWait
+                Thread.sleep(checkInterval.toMillis());
+                continue;
+            }
             checkNotNull(latest, "No latest snapshot");
 
             if (checkTogether) {

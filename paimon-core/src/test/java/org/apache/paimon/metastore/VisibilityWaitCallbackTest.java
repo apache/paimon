@@ -41,7 +41,9 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.operation.FileStoreScan;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.schema.Schema;
@@ -61,6 +63,8 @@ import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.SnapshotManager;
+
+import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caffeine;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -139,6 +143,149 @@ public class VisibilityWaitCallbackTest extends TableTestBase {
         } finally {
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    public void testRetryTransientLatestSnapshotRead() throws Exception {
+        createTableDefault();
+        FileStoreTable table =
+                getTableDefault()
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.VISIBILITY_CALLBACK_ENABLED.key(), "false"));
+        writeRows(table, 0, 3);
+        buildIndex(table, false);
+        writeRows(table, 3, 2);
+        Snapshot append = table.snapshotManager().latestSnapshot();
+        FileStoreScan.Plan delta =
+                table.store().newScan().withSnapshot(append).withKind(ScanMode.DELTA).plan();
+        buildIndex(table, true);
+        Snapshot indexed = table.snapshotManager().latestSnapshot();
+
+        FileIO fileIO = spy(table.fileIO());
+        FileStoreTable pollingTable =
+                FileStoreTableFactory.create(fileIO, table.location(), table.schema());
+        pollingTable.setSnapshotCache(Caffeine.newBuilder().build());
+        assertThat(pollingTable.snapshotManager().snapshot(indexed.id())).isEqualTo(indexed);
+        String snapshotName = table.snapshotManager().snapshotPath(indexed.id()).getName();
+        doThrow(new IOException("Transient latest snapshot read"))
+                .doCallRealMethod()
+                .when(fileIO)
+                .newInputStream(argThat(path -> path.getName().equals(snapshotName)));
+        assertThat(pollingTable.snapshotManager().snapshot(indexed.id())).isEqualTo(indexed);
+
+        new VisibilityWaitCallback(pollingTable)
+                .call(
+                        new CommitCallback.Context(
+                                Collections.emptyList(),
+                                delta.files(),
+                                Collections.emptyList(),
+                                append,
+                                BatchWriteBuilder.COMMIT_IDENTIFIER));
+
+        verify(fileIO, times(3))
+                .newInputStream(argThat(path -> path.getName().equals(snapshotName)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testFollowOnlyWaitedRowsAfterSnapshotExpiry(boolean relocate) throws Exception {
+        createTableDefault();
+        catalog.alterTable(
+                identifier(),
+                Arrays.asList(
+                        SchemaChange.setOption(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true"),
+                        SchemaChange.setOption(
+                                CoreOptions.VISIBILITY_CALLBACK_ENABLED.key(), "false")),
+                false);
+        FileStoreTable table = getTableDefault();
+        writeRows(table, 0, 3);
+        buildIndex(table, false);
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite first = builder.newWrite();
+                BatchTableWrite second = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            first.write(GenericRow.of(3, BinaryString.fromString("a3")));
+            first.write(GenericRow.of(4, BinaryString.fromString("a4")));
+            second.write(GenericRow.of(5, BinaryString.fromString("a5")));
+            List<CommitMessage> messages = new ArrayList<>(first.prepareCommit());
+            messages.addAll(second.prepareCommit());
+            commit.commit(messages);
+        }
+        Snapshot append = table.snapshotManager().latestSnapshot();
+        FileStoreScan.Plan delta =
+                table.store().newScan().withSnapshot(append).withKind(ScanMode.DELTA).plan();
+        assertThat(delta.files()).hasSize(2);
+        DataFileMeta anchor =
+                delta.files().stream()
+                        .map(ManifestEntry::file)
+                        .filter(file -> file.rowCount() == 2)
+                        .findFirst()
+                        .get();
+        ManifestEntry intact =
+                delta.files().stream()
+                        .filter(entry -> entry.file().rowCount() == 1)
+                        .findFirst()
+                        .get();
+        GlobalIndexVisibilityChecker checker =
+                GlobalIndexVisibilityChecker.create(table, append, delta.files());
+        assertThat(checker.visibleIn(append)).isFalse();
+        buildIndex(table, true);
+        assertThat(checker.visibleIn(table.snapshotManager().latestSnapshot())).isTrue();
+        if (relocate) {
+            commitDeletionVector(table, anchor, 0);
+            Snapshot deleted = table.snapshotManager().latestSnapshot();
+            materializeDeletionVectors(table, deleted);
+            Snapshot rewritten = table.snapshotManager().latestSnapshot();
+            assertThat(rewritten.nextRowId()).isGreaterThan(deleted.nextRowId());
+            // Restore coverage for the intact file while leaving the relocated survivor unindexed.
+            List<DataSplit> splits =
+                    table.newSnapshotReader()
+                            .withSnapshot(rewritten)
+                            .withRowRanges(
+                                    Collections.singletonList(intact.file().nonNullRowIdRange()))
+                            .read()
+                            .dataSplits();
+            assertThat(splits).hasSize(1);
+            try (BatchTableCommit commit = builder.newCommit()) {
+                commit.commit(
+                        SortedGlobalIndexTestUtils.buildIndex(
+                                table, "btree", "f1", splits.get(0), rewritten.id()));
+            }
+        }
+        writeRows(table, 6, 2);
+        Snapshot latest = table.snapshotManager().latestSnapshot();
+        assertThat(checker.visibleIn(latest)).isEqualTo(!relocate);
+        assertThat(table.store().newScan().withSnapshot(latest).plan().files())
+                .filteredOn(
+                        entry ->
+                                delta.files().stream()
+                                        .anyMatch(
+                                                original ->
+                                                        original.identifier()
+                                                                        .equals(entry.identifier())
+                                                                && original.file()
+                                                                        .nonNullRowIdRange()
+                                                                        .equals(
+                                                                                entry.file()
+                                                                                        .nonNullRowIdRange())))
+                .hasSize(relocate ? 1 : 2);
+        assertThat(
+                        new SortedGlobalIndexScanner(table, "btree")
+                                .withIndexFields(Collections.singletonList("f1"))
+                                .incrementalScan())
+                .isPresent();
+
+        GlobalIndexVisibilityChecker afterExpiry =
+                GlobalIndexVisibilityChecker.create(table, append, delta.files());
+        GlobalIndexVisibilityChecker intactFile =
+                GlobalIndexVisibilityChecker.create(
+                        table, append, Collections.singletonList(intact));
+        expireAllButLatest(table);
+        assertThat(table.snapshotManager().withoutCache().earliestSnapshotId())
+                .isEqualTo(latest.id());
+        assertThat(intactFile.visibleIn(latest)).isTrue();
+        assertThat(afterExpiry.visibleIn(latest)).isEqualTo(!relocate);
     }
 
     @Test
@@ -260,23 +407,7 @@ public class VisibilityWaitCallbackTest extends TableTestBase {
         }
 
         Snapshot deleted = table.snapshotManager().latestSnapshot();
-        String commitUser = "visibility-materialize";
-        DataEvolutionDeletionVectorMaterializeCoordinator coordinator =
-                new DataEvolutionDeletionVectorMaterializeCoordinator(table, null, deleted);
-        List<CommitMessage> messages = new ArrayList<>();
-        while (!coordinator.isScanFinished()) {
-            for (DataEvolutionCompactTask task : coordinator.plan()) {
-                messages.add(task.doCompact(table, commitUser));
-            }
-        }
-        assertThat(messages).isNotEmpty();
-        messages.addAll(
-                new DataEvolutionCompactionCommitPreparation(table, deleted).prepare(messages));
-        messages.replaceAll(
-                message -> ((CommitMessageImpl) message).withCheckFromSnapshot(deleted.id()));
-        try (TableCommitImpl commit = table.newCommit(commitUser)) {
-            commit.materializeDvRowIdCheck().commit(messages);
-        }
+        materializeDeletionVectors(table, deleted);
 
         Snapshot materialized = table.snapshotManager().latestSnapshot();
         assertThat(materialized.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
@@ -455,6 +586,37 @@ public class VisibilityWaitCallbackTest extends TableTestBase {
                 .option(CoreOptions.VISIBILITY_CALLBACK_CHECK_INTERVAL.key(), "100 ms")
                 .option(CoreOptions.VISIBILITY_CALLBACK_TIMEOUT.key(), "1 s")
                 .build();
+    }
+
+    private void materializeDeletionVectors(FileStoreTable table, Snapshot deleted)
+            throws Exception {
+        String commitUser = "visibility-materialize";
+        DataEvolutionDeletionVectorMaterializeCoordinator coordinator =
+                new DataEvolutionDeletionVectorMaterializeCoordinator(table, null, deleted);
+        List<CommitMessage> messages = new ArrayList<>();
+        while (!coordinator.isScanFinished()) {
+            for (DataEvolutionCompactTask task : coordinator.plan()) {
+                messages.add(task.doCompact(table, commitUser));
+            }
+        }
+        assertThat(messages).isNotEmpty();
+        messages.addAll(
+                new DataEvolutionCompactionCommitPreparation(table, deleted).prepare(messages));
+        messages.replaceAll(
+                message -> ((CommitMessageImpl) message).withCheckFromSnapshot(deleted.id()));
+        try (TableCommitImpl commit = table.newCommit(commitUser)) {
+            commit.materializeDvRowIdCheck().commit(messages);
+        }
+    }
+
+    private void expireAllButLatest(FileStoreTable table) throws Exception {
+        Options retention = new Options();
+        retention.set(CoreOptions.SNAPSHOT_NUM_RETAINED_MIN, 1);
+        retention.set(CoreOptions.SNAPSHOT_NUM_RETAINED_MAX, 1);
+        try (TableCommitImpl commit =
+                table.copy(retention.toMap()).newCommit("visibility-expire")) {
+            commit.expireSnapshots();
+        }
     }
 
     private void writeRows(FileStoreTable table, int start, int count) throws Exception {
