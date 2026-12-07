@@ -925,10 +925,6 @@ def _task_indices(tasks_table, total_tasks):
 def _subtask_indices(subtasks_table, info):
     has_feature = "subtask_index" in info["features"]
     if subtasks_table is None:
-        if has_feature:
-            raise ValueError(
-                "LeRobot frames declare subtask_index but "
-                "meta/subtasks.parquet is missing.")
         return None
     if not has_feature:
         raise ValueError(
