@@ -24,18 +24,15 @@ import org.apache.paimon.types.DataTypes;
 
 import org.apache.flink.table.planner.factories.TestValuesTableFactory;
 import org.apache.flink.types.Row;
-import org.apache.flink.types.RowKind;
 import org.apache.flink.util.CloseableIterator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIf;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
-import java.util.Arrays;
 import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests the sparse-update merge engine through Flink SQL inserts. */
 @EnabledIf("supportsTargetColumns")
@@ -103,36 +100,6 @@ class SparseUpdateITCase extends CatalogITCaseBase {
                         Row.of(1, 10, "after", "uk"),
                         Row.of(1, 20, "before", "us"),
                         Row.of(2, 7, "new", "uk"));
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testDeleteChangelogRequiresIgnoreDelete(boolean ignoreDelete) throws Exception {
-        createTable(
-                Schema.newBuilder()
-                        .column("id", DataTypes.INT())
-                        .column("amount", DataTypes.INT())
-                        .primaryKey("id")
-                        .option("bucket", "1")
-                        .option("merge-engine", "sparse-update")
-                        .option("ignore-delete", Boolean.toString(ignoreDelete))
-                        .build());
-        String dataId =
-                TestValuesTableFactory.registerData(
-                        Arrays.asList(Row.of(1, 10), Row.ofKind(RowKind.DELETE, 1, 10)));
-        sEnv.executeSql(
-                String.format(
-                        "CREATE TEMPORARY TABLE input (id INT PRIMARY KEY NOT ENFORCED, amount INT)"
-                                + " WITH ('connector' = 'values', 'bounded' = 'true',"
-                                + " 'data-id' = '%s', 'changelog-mode' = 'I,D')",
-                        dataId));
-        String insert = "INSERT INTO T (id, amount) SELECT id, amount FROM input";
-        if (ignoreDelete) {
-            sEnv.executeSql(insert).await();
-            assertThat(sql("SELECT * FROM T")).containsExactly(Row.of(1, 10));
-        } else {
-            assertThatThrownBy(() -> sEnv.explainSql(insert)).hasMessageContaining("delete");
-        }
     }
 
     @Test

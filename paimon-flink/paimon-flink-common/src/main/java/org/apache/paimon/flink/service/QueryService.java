@@ -20,7 +20,6 @@ package org.apache.paimon.flink.service;
 
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.flink.utils.InternalTypeInfo;
-import org.apache.paimon.mergetree.compact.SparseUpdateMergeFunction;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
@@ -45,7 +44,6 @@ public class QueryService {
                 "Query Service only supports streaming mode.");
 
         FileStoreTable storeTable = (FileStoreTable) table;
-        SparseUpdateMergeFunction.validatePointQuery(storeTable.coreOptions());
         if (storeTable.bucketMode() != BucketMode.HASH_FIXED
                 || storeTable.schema().primaryKeys().isEmpty()) {
             throw new UnsupportedOperationException(

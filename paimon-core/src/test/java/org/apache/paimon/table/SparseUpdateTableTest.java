@@ -60,12 +60,10 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
-import java.util.Collections;
 import java.util.List;
 import java.util.Random;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests sparse upserts through the primary-key table write and read APIs. */
 class SparseUpdateTableTest {
@@ -209,18 +207,16 @@ class SparseUpdateTableTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"none,false", "input,false", "lookup,true", "full-compaction,true"})
-    void testStreamingChangesRequireCompleteChangelog(String producer, boolean completeChangelog)
-            throws Exception {
+    @ValueSource(strings = {"lookup", "full-compaction"})
+    void testStreamingChangesUseMergedValues(String producer) throws Exception {
         Identifier id = Identifier.create("db", "t");
+        boolean fullCompaction = producer.equals("full-compaction");
         try (Catalog catalog = createCatalog();
                 IOManager ioManager = new IOManagerImpl(warehouse.toString())) {
-            Schema.Builder schema = schema("parquet", false).option("changelog-producer", producer);
-            if (producer.equals("input")) {
-                // Replay historical input changelog with lookup without changing the data layout.
-                schema.option("force-lookup", "true");
-            }
-            catalog.createTable(id, schema.build(), false);
+            catalog.createTable(
+                    id,
+                    schema("parquet", false).option("changelog-producer", producer).build(),
+                    false);
             Table table = catalog.getTable(id);
             ReadBuilder reader = table.newReadBuilder();
             StreamTableScan scan = reader.newStreamScan();
@@ -229,7 +225,7 @@ class SparseUpdateTableTest {
                     StreamTableCommit commit = builder.newCommit()) {
                 write.withIOManager(ioManager);
                 write.write(GenericRow.of(1, 10, 99, 88));
-                if (producer.equals("full-compaction")) {
+                if (fullCompaction) {
                     write.compact(BinaryRow.EMPTY_ROW, 0, true);
                 }
                 commit.commit(0, write.prepareCommit(true, 0));
@@ -238,107 +234,24 @@ class SparseUpdateTableTest {
 
                 write.withWriteType(table.rowType().project(Arrays.asList("id", "a")));
                 write.write(GenericRow.of(1, 11));
-                if (producer.equals("full-compaction")) {
+                if (fullCompaction) {
                     write.compact(BinaryRow.EMPTY_ROW, 0, true);
                 }
                 commit.commit(1, write.prepareCommit(true, 1));
 
-                TableScan.Plan changes = scan.plan();
-                if (completeChangelog) {
-                    assertThat(read(reader, changes))
-                            .containsExactly(
-                                    Arrays.asList(1, 10, 99, 88), Arrays.asList(1, 11, 99, 88));
-                } else {
-                    assertThatThrownBy(() -> read(reader, changes))
-                            .isInstanceOf(UnsupportedOperationException.class)
-                            .hasMessageContaining("Sparse update incremental reads require");
-                }
+                assertThat(read(reader, scan.plan()))
+                        .containsExactly(
+                                Arrays.asList(1, 10, 99, 88), Arrays.asList(1, 11, 99, 88));
                 assertThat(read(reader)).containsExactly(Arrays.asList(1, 11, 99, 88));
-                if (producer.equals("lookup")) {
-                    Options delta = new Options();
-                    delta.set(
-                            "incremental-between",
-                            before + "," + table.latestSnapshot().get().id());
-                    delta.set("incremental-between-scan-mode", "delta");
-                    assertThatThrownBy(
-                                    () ->
-                                            table.copy(delta.toMap())
-                                                    .newReadBuilder()
-                                                    .newScan()
-                                                    .plan())
-                            .isInstanceOf(UnsupportedOperationException.class)
-                            .hasMessageContaining("Sparse update incremental reads require");
-                    delta.set("incremental-between-scan-mode", "changelog");
-                    assertThat(read(table.copy(delta.toMap()).newReadBuilder()))
-                            .containsExactly(
-                                    Arrays.asList(1, 10, 99, 88), Arrays.asList(1, 11, 99, 88));
-                } else if (producer.equals("input")) {
-                    ReadBuilder lookupReader =
-                            table.copy(Collections.singletonMap("changelog-producer", "lookup"))
-                                    .newReadBuilder();
-                    StreamTableScan replay = lookupReader.newStreamScan();
-                    replay.restore(before + 1);
-                    assertThatThrownBy(() -> read(lookupReader, replay.plan()))
-                            .isInstanceOf(UnsupportedOperationException.class)
-                            .hasMessageContaining("Sparse update incremental reads require");
-                } else if (producer.equals("none")) {
-                    ReadBuilder latestDelta =
-                            table.copy(Collections.singletonMap("scan.mode", "latest-delta"))
-                                    .newReadBuilder();
-                    assertThatThrownBy(() -> latestDelta.newScan().plan())
-                            .isInstanceOf(UnsupportedOperationException.class)
-                            .hasMessageContaining("Sparse update incremental reads require");
-                    ReadBuilder fileMonitor =
-                            table.copy(Collections.singletonMap("stream-scan-mode", "file-monitor"))
-                                    .newReadBuilder();
-                    StreamTableScan fileScan = fileMonitor.newStreamScan();
-                    fileScan.restore(before + 1);
-                    assertThatThrownBy(() -> read(fileMonitor, fileScan.plan()))
-                            .isInstanceOf(UnsupportedOperationException.class)
-                            .hasMessageContaining("reading file changes as rows");
-                }
-                Options diff = new Options();
-                diff.set("incremental-between", before + "," + table.latestSnapshot().get().id());
-                diff.set("incremental-between-scan-mode", "diff");
-                assertThatThrownBy(() -> table.copy(diff.toMap()).newReadBuilder().newScan().plan())
-                        .isInstanceOf(UnsupportedOperationException.class)
-                        .hasMessageContaining("Sparse update does not support snapshot diff reads");
-            }
-        }
-    }
 
-    @Test
-    void testLookupCompactionModeCannotChangeAfterWriting() throws Exception {
-        Identifier id = Identifier.create("db", "t");
-        try (Catalog catalog = createCatalog()) {
-            catalog.createTable(id, schema("parquet", false).build(), false);
-            Table table = catalog.getTable(id);
-            BatchWriteBuilder builder = table.newBatchWriteBuilder();
-            try (BatchTableWrite write = builder.newWrite();
-                    BatchTableCommit commit = builder.newCommit()) {
-                write.write(GenericRow.of(1, 10, 99, 88));
-                commit.commit(write.prepareCommit());
+                Options changelog = new Options();
+                changelog.set(
+                        "incremental-between", before + "," + table.latestSnapshot().get().id());
+                changelog.set("incremental-between-scan-mode", "changelog");
+                assertThat(read(table.copy(changelog.toMap()).newReadBuilder()))
+                        .containsExactly(
+                                Arrays.asList(1, 10, 99, 88), Arrays.asList(1, 11, 99, 88));
             }
-
-            assertThatThrownBy(
-                            () ->
-                                    table.copy(
-                                            Collections.singletonMap(
-                                                    "changelog-producer", "lookup")))
-                    .isInstanceOf(UnsupportedOperationException.class)
-                    .hasMessageContaining("Cannot change the lookup compaction mode");
-            assertThatThrownBy(
-                            () ->
-                                    catalog.alterTable(
-                                            id,
-                                            Collections.singletonList(
-                                                    SchemaChange.setOption(
-                                                            "changelog-producer", "lookup")),
-                                            false))
-                    .isInstanceOf(UnsupportedOperationException.class)
-                    .hasMessageContaining("Cannot change the lookup compaction mode");
-            assertThat(read(catalog.getTable(id).newReadBuilder()))
-                    .containsExactly(Arrays.asList(1, 10, 99, 88));
         }
     }
 
@@ -380,53 +293,6 @@ class SparseUpdateTableTest {
             assertThat(read(table.newReadBuilder()))
                     .filteredOn(row -> row.get(0) == 1)
                     .containsExactly(Arrays.asList(1, 12, 99, 88));
-        }
-    }
-
-    @Test
-    void testPointQueriesAreRejected() throws Exception {
-        Identifier id = Identifier.create("db", "t");
-        try (Catalog catalog = createCatalog()) {
-            catalog.createTable(id, schema("parquet", false).build(), false);
-            FileStoreTable table = (FileStoreTable) catalog.getTable(id);
-
-            assertThatThrownBy(table::newLocalTableQuery)
-                    .isInstanceOf(UnsupportedOperationException.class)
-                    .hasMessageContaining("Point queries do not support");
-        }
-    }
-
-    @Test
-    void testRecordLevelExpirationIsRejected() throws Exception {
-        Identifier id = Identifier.create("db", "t");
-        try (Catalog catalog = createCatalog()) {
-            Schema schema =
-                    schema("parquet", false)
-                            .column("ts", DataTypes.BIGINT(), null, "1")
-                            .option("record-level.expire-time", "1 d")
-                            .option("record-level.time-field", "ts")
-                            .build();
-            assertThatThrownBy(() -> catalog.createTable(id, schema, false))
-                    .hasMessageContaining("Sparse update does not support record-level expiration");
-        }
-    }
-
-    @Test
-    void testExplicitNullOnRequiredColumnIsRejected() throws Exception {
-        Identifier id = Identifier.create("db", "t");
-        try (Catalog catalog = createCatalog()) {
-            catalog.createTable(id, schema("parquet", false).build(), false);
-            Table table = catalog.getTable(id);
-            try (BatchTableWrite write = table.newBatchWriteBuilder().newWrite()) {
-                assertThatThrownBy(
-                                () ->
-                                        write.withWriteType(
-                                                table.rowType().project(Arrays.asList("a", "b"))))
-                        .hasMessageContaining("must contain the key");
-                write.withWriteType(table.rowType().project(Arrays.asList("id", "c")));
-                assertThatThrownBy(() -> write.write(GenericRow.of(1, null)))
-                        .hasMessageContaining("Cannot write null to non-null column(c)");
-            }
         }
     }
 

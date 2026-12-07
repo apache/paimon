@@ -109,7 +109,6 @@ public class CdcSinkBuilder<T> {
         }
 
         FileStoreTable dataTable = (FileStoreTable) table;
-        CdcRecordUtils.validateMergeEngine(dataTable.coreOptions());
 
         SingleOutputStreamOperator<CdcRecord> parsed =
                 input.forward()

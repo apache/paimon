@@ -85,11 +85,8 @@ an omitted column receives its default or `NULL` if it is nullable and has no de
 Flink SQL 1.18 and later and Spark SQL 3.4 and later can supply the columns with an
 `INSERT INTO` target column list. Spark also accepts by-name batch DataFrame appends.
 Java batch and streaming writers provide the column list through `withWriteType`.
-Include primary-key and routing columns in the write.
-An upsert must provide any non-nullable column without a default. Flink validates its non-nullable
-columns before Paimon receives the row, so supply those columns explicitly in Flink SQL.
-Paimon's Flink CDC actions and point queries through Query Service reject sparse-update tables.
-Spark V1 reserves `_bucket_` and `_row_kind_` for its internal write columns.
+Include primary-key and routing columns and any non-nullable columns without defaults.
+Supply non-nullable columns explicitly in Flink SQL.
 
 For a table `profiles(id, city, score)` with primary key `id` and default score `0`, the
 following writes produce `(1, NULL, 25)` and `(2, 'Paris', 0)`.
@@ -100,11 +97,8 @@ INSERT INTO profiles (id, city) VALUES (1, CAST(NULL AS STRING)), (2, 'Paris');
 ```
 
 The engine uses Paimon's internal record ordering. Updates to the same field with equal sequences
-follow the merge order. The engine supports upserts through the write paths above. Record-level
-expiration, sequence configuration, and row retractions are unsupported.
-Incremental reads of change records require complete changelog files produced by
-`changelog-producer = lookup` or `full-compaction`. Snapshot diff reads are unsupported.
-Choose the lookup compaction mode before writing data to the table.
+follow the merge order. Use `changelog-producer = lookup` or `full-compaction` to read
+incremental changes.
 
 ## Streaming Results
 

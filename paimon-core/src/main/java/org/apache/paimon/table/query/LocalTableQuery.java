@@ -42,7 +42,6 @@ import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.mergetree.Levels;
 import org.apache.paimon.mergetree.LookupFile;
 import org.apache.paimon.mergetree.LookupLevels;
-import org.apache.paimon.mergetree.compact.SparseUpdateMergeFunction;
 import org.apache.paimon.mergetree.lookup.LookupSerializerFactory;
 import org.apache.paimon.mergetree.lookup.PersistProcessor;
 import org.apache.paimon.mergetree.lookup.PersistValueAndPosProcessor;
@@ -120,7 +119,6 @@ public class LocalTableQuery implements TableQuery {
 
     public LocalTableQuery(FileStoreTable table) {
         this.options = table.coreOptions();
-        SparseUpdateMergeFunction.validatePointQuery(options);
         if (options.queryAuthEnabled()) {
             // the lookup cache serves rows straight from the store, past the auth reader
             throw new UnsupportedOperationException(

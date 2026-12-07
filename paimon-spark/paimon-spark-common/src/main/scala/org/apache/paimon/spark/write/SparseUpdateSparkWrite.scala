@@ -30,8 +30,6 @@ import org.apache.spark.sql.catalyst.analysis.Resolver
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.types.StructType
 
-import scala.collection.JavaConverters._
-
 private[spark] object SparseUpdateSparkWrite {
 
   def expectedOutput(
@@ -56,8 +54,6 @@ private[spark] object SparseUpdateSparkWrite {
       val columns = dataSchema.fieldNames.filter {
         name => tableType.containsField(name) || !SPARK_SYSTEM_COLUMNS_NAME.contains(name)
       }
-      val unknown = columns.filterNot(name => tableType.containsField(name))
-      require(unknown.isEmpty, s"Unknown sparse write columns: ${unknown.mkString(", ")}")
       Some(tableType.project(columns: _*))
     }
   }
@@ -69,13 +65,6 @@ private[spark] object SparseUpdateSparkWrite {
 
     val tableType = table.rowType()
     val resolver = data.sparkSession.sessionState.conf.resolver
-    val conflicts = tableType.getFieldNames.asScala.filter {
-      name => SPARK_SYSTEM_COLUMNS_NAME.exists(resolver(name, _))
-    }
-    require(
-      conflicts.isEmpty,
-      s"Spark V1 sparse updates reserve internal column names: ${conflicts.mkString(", ")}")
-
     val input = data.queryExecution.analyzed
     val tableColumns = PaimonUtils.toAttributes(SparkTypeUtils.fromPaimonRowType(tableType))
     val systemColumns = input.output.filter(attr => SPARK_SYSTEM_COLUMNS_NAME.contains(attr.name))

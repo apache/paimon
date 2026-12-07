@@ -172,7 +172,7 @@ public class MySqlSyncDatabaseAction extends SyncDatabaseActionBase {
                     excludedTables.addAll(tableInfo.identifiers());
                 }
             } catch (Catalog.TableNotExistException e) {
-                createTargetTable(identifier, fromMySql);
+                catalog.createTable(identifier, fromMySql, false);
                 table = (FileStoreTable) catalog.getTable(identifier);
                 tables.add(table);
                 monitoredTables.addAll(tableInfo.identifiers());

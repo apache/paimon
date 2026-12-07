@@ -18,7 +18,6 @@
 
 package org.apache.paimon.flink.action.cdc;
 
-import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.flink.action.cdc.kafka.KafkaSyncTableAction;
@@ -57,49 +56,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class SyncTableActionBaseTest {
 
     @TempDir private Path warehouse;
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testSparseTargetIsRejectedBeforeCatalogChanges(boolean existingTarget) throws Exception {
-        try (TestingKafkaSyncTableAction action = new TestingKafkaSyncTableAction(warehouse)) {
-            action.withPrimaryKeys("id");
-            if (existingTarget) {
-                action.createSparseTarget();
-                action.withTableConfig(Collections.singletonMap("changelog-producer", "input"));
-            } else {
-                action.withTableConfig(Collections.singletonMap("merge-engine", "sparse-update"));
-            }
-
-            assertThatThrownBy(action::beforeBuildingSourceSink)
-                    .isInstanceOf(UnsupportedOperationException.class)
-                    .hasMessageContaining("sparse-update");
-            if (existingTarget) {
-                assertThat(action.reloadTarget().coreOptions().changelogProducer())
-                        .isEqualTo(CoreOptions.ChangelogProducer.LOOKUP);
-            } else {
-                assertThat(action.tableExists()).isFalse();
-            }
-        }
-    }
-
-    @Test
-    void testSparseCatalogDefaultIsRejectedUnlessOverridden() throws Exception {
-        Options options = new Options();
-        options.set(Catalog.TABLE_DEFAULT_OPTION_PREFIX + "merge-engine", "sparse-update");
-        try (TestingKafkaSyncTableAction action =
-                new TestingKafkaSyncTableAction(warehouse, true, options)) {
-            action.withPrimaryKeys("id");
-            assertThatThrownBy(action::beforeBuildingSourceSink)
-                    .isInstanceOf(UnsupportedOperationException.class)
-                    .hasMessageContaining("sparse-update");
-            assertThat(action.tableExists()).isFalse();
-
-            action.withTableConfig(Collections.singletonMap("merge-engine", "deduplicate"));
-            action.beforeBuildingSourceSink();
-            assertThat(action.reloadTarget().coreOptions().mergeEngine())
-                    .isEqualTo(CoreOptions.MergeEngine.DEDUPLICATE);
-        }
-    }
 
     @ParameterizedTest
     @ValueSource(strings = {"", "__kafka_", "__custom_"})
@@ -290,15 +246,10 @@ class SyncTableActionBaseTest {
 
         private TestingKafkaSyncTableAction(Path warehouse, boolean caseSensitive)
                 throws Exception {
-            this(warehouse, caseSensitive, new Options());
-        }
-
-        private TestingKafkaSyncTableAction(
-                Path warehouse, boolean caseSensitive, Options catalogOptions) throws Exception {
             super(
                     "test_db",
                     "test_table",
-                    catalogOptions
+                    new Options()
                             .set(CatalogOptions.WAREHOUSE, warehouse.toString())
                             .set(CatalogOptions.CASE_SENSITIVE, caseSensitive)
                             .toMap(),
@@ -322,22 +273,6 @@ class SyncTableActionBaseTest {
             } catch (Catalog.TableNotExistException e) {
                 return false;
             }
-        }
-
-        private void createSparseTarget() throws Exception {
-            catalog.createTable(
-                    new Identifier(database, table),
-                    Schema.newBuilder()
-                            .column("id", DataTypes.INT())
-                            .primaryKey("id")
-                            .option("merge-engine", "sparse-update")
-                            .option("changelog-producer", "lookup")
-                            .build(),
-                    false);
-        }
-
-        private FileStoreTable reloadTarget() throws Exception {
-            return (FileStoreTable) catalog.getTable(new Identifier(database, table));
         }
 
         private RichCdcMultiplexRecord parse(String value) throws Exception {

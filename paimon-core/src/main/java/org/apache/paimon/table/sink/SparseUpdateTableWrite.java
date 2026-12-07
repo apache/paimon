@@ -35,15 +35,12 @@ import org.apache.paimon.utils.RowKindFilter;
 import javax.annotation.Nullable;
 
 import java.util.BitSet;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.utils.DefaultValueUtils.convertDefaultValue;
 import static org.apache.paimon.utils.InternalRowUtils.createFieldGetters;
-import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Adapts a writer's projected input schema to the sparse update storage schema. */
 public class SparseUpdateTableWrite extends TableWriteImpl<KeyValue> {
@@ -57,7 +54,7 @@ public class SparseUpdateTableWrite extends TableWriteImpl<KeyValue> {
             Function<RowType, KeyAndBucketExtractor<InternalRow>> keyAndBucketExtractorFactory,
             @Nullable RowKindGenerator rowKindGenerator) {
         this(
-                new WriteProjection(schema, options),
+                new WriteProjection(schema.logicalRowType()),
                 write,
                 keyAndBucketExtractorFactory,
                 rowKindGenerator,
@@ -117,7 +114,6 @@ public class SparseUpdateTableWrite extends TableWriteImpl<KeyValue> {
     private static class WriteProjection {
 
         private final RowType rowType;
-        private final Set<String> routingFields;
         private final KeyValue kv = new KeyValue();
         private final JoinedRow value = new JoinedRow();
 
@@ -127,65 +123,38 @@ public class SparseUpdateTableWrite extends TableWriteImpl<KeyValue> {
         private GenericRow metadata;
         private boolean identityProjection;
 
-        private WriteProjection(TableSchema schema, CoreOptions options) {
-            rowType = schema.logicalRowType();
-            routingFields = new HashSet<>(schema.primaryKeys());
-            routingFields.addAll(schema.partitionKeys());
-            routingFields.addAll(schema.bucketKeys());
-            options.rowkindField().ifPresent(routingFields::add);
+        private WriteProjection(RowType rowType) {
+            this.rowType = rowType;
             withWriteType(rowType);
         }
 
         private void withWriteType(RowType inputType) {
-            checkArgument(
-                    inputType.getFieldNames().containsAll(routingFields),
-                    "Sparse write type must contain the key, partition and routing columns %s.",
-                    routingFields);
             int[] fieldMapping = new int[inputType.getFieldCount()];
             BitSet suppliedFields = new BitSet();
-            List<DataField> inputFields = inputType.getFields();
-            for (int i = 0; i < inputFields.size(); i++) {
-                DataField supplied = inputFields.get(i);
-                int position = rowType.getFieldIndex(supplied.name());
-                checkArgument(position >= 0, "Unknown sparse write column '%s'.", supplied.name());
-                DataField target = rowType.getFields().get(position);
-                checkArgument(
-                        supplied.type().equalsIgnoreNullable(target.type()),
-                        "Sparse write column '%s' must have type %s.",
-                        target.name(),
-                        target.type());
+            List<String> inputNames = inputType.getFieldNames();
+            for (int i = 0; i < inputNames.size(); i++) {
+                int position = rowType.getFieldIndex(inputNames.get(i));
                 fieldMapping[i] = position;
-                suppliedFields.set(target.id());
+                suppliedFields.set(rowType.getFields().get(position).id());
             }
 
             GenericRow expandedRow = new GenericRow(rowType.getFieldCount());
             List<DataField> fields = rowType.getFields();
             for (int i = 0; i < fields.size(); i++) {
                 DataField field = fields.get(i);
-                if (!suppliedFields.get(field.id())) {
-                    String defaultValue = field.defaultValue();
-                    checkArgument(
-                            field.type().isNullable() || defaultValue != null,
-                            "Sparse upsert must provide non-null column '%s' without a default.",
-                            field.name());
-                    if (defaultValue != null) {
-                        expandedRow.setField(i, convertDefaultValue(field.type(), defaultValue));
-                    }
+                String defaultValue = field.defaultValue();
+                if (defaultValue != null && !suppliedFields.get(field.id())) {
+                    expandedRow.setField(i, convertDefaultValue(field.type(), defaultValue));
                 }
             }
             inputGetters = createFieldGetters(inputType.getFieldTypes());
             inputToTable = fieldMapping;
             expanded = expandedRow;
             metadata = GenericRow.of(SparseUpdateMergeFunction.writeMetadata(suppliedFields));
-            identityProjection = rowType.getFieldNames().equals(inputType.getFieldNames());
+            identityProjection = rowType.getFieldNames().equals(inputNames);
         }
 
         private InternalRow expand(InternalRow row) {
-            checkArgument(
-                    row.getFieldCount() == inputToTable.length,
-                    "Sparse input row has %s fields but the write type has %s.",
-                    row.getFieldCount(),
-                    inputToTable.length);
             if (identityProjection) {
                 return row;
             }
@@ -197,7 +166,6 @@ public class SparseUpdateTableWrite extends TableWriteImpl<KeyValue> {
         }
 
         private KeyValue toKeyValue(SinkRecord record, RowKind rowKind) {
-            checkArgument(rowKind.isAdd(), "Sparse update supports only upsert records.");
             return kv.replace(record.primaryKey(), rowKind, value.replace(record.row(), metadata));
         }
     }

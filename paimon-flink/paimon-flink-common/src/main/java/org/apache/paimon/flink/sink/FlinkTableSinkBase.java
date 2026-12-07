@@ -55,7 +55,6 @@ import static org.apache.paimon.CoreOptions.CLUSTERING_COLUMNS;
 import static org.apache.paimon.CoreOptions.CLUSTERING_INCREMENTAL;
 import static org.apache.paimon.CoreOptions.CLUSTERING_INCREMENTAL_OPTIMIZE_WRITE;
 import static org.apache.paimon.CoreOptions.CLUSTERING_STRATEGY;
-import static org.apache.paimon.CoreOptions.IGNORE_DELETE;
 import static org.apache.paimon.CoreOptions.MERGE_ENGINE;
 import static org.apache.paimon.flink.FlinkConnectorOptions.CLUSTERING_SAMPLE_FACTOR;
 import static org.apache.paimon.flink.FlinkConnectorOptions.CLUSTERING_SORT_IN_CLUSTER;
@@ -92,16 +91,6 @@ public abstract class FlinkTableSinkBase
             return requestedMode;
         } else {
             Options options = Options.fromMap(table.options());
-            if (options.get(MERGE_ENGINE) == MergeEngine.SPARSE_UPDATE) {
-                ChangelogMode.Builder builder = ChangelogMode.newBuilder();
-                boolean ignoreDelete = options.get(IGNORE_DELETE);
-                for (RowKind kind : requestedMode.getContainedKinds()) {
-                    if (kind != RowKind.UPDATE_BEFORE && (kind != RowKind.DELETE || ignoreDelete)) {
-                        builder.addContainedKind(kind);
-                    }
-                }
-                return builder.build();
-            }
             if (options.get(CHANGELOG_PRODUCER) == ChangelogProducer.INPUT) {
                 warnKeyOnlyDeletesIgnored("'changelog-producer' is 'input'");
                 return requestedMode;
@@ -206,14 +195,7 @@ public abstract class FlinkTableSinkBase
 
     @Nullable
     private int[] sparseUpdateColumns(Context context) {
-        int[][] targets;
-        try {
-            targets = context.getTargetColumns().orElse(null);
-        } catch (NoSuchMethodError e) {
-            throw new UnsupportedOperationException(
-                    "Flink SQL sparse-update requires Flink 1.18 or later to identify supplied columns.",
-                    e);
-        }
+        int[][] targets = context.getTargetColumns().orElse(null);
         if (targets == null) {
             return null;
         }
@@ -221,10 +203,6 @@ public abstract class FlinkTableSinkBase
                 this.context.getCatalogTable().getResolvedSchema().getColumnNames();
         Set<String> supplied = new HashSet<>(staticPartitions.keySet());
         for (int[] target : targets) {
-            if (target.length != 1) {
-                throw new UnsupportedOperationException(
-                        "Flink SQL sparse-update requires top-level target columns.");
-            }
             supplied.add(catalogColumns.get(target[0]));
         }
         // Flink pads and reorders the runtime row to the physical table schema. Keep that

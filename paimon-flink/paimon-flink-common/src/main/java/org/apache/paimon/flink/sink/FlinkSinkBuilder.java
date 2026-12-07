@@ -243,10 +243,6 @@ public class FlinkSinkBuilder {
                         table.coreOptions().blobWriteNullOnFetchFailure(),
                         materializedBlobFields);
         if (table.coreOptions().localMergeEnabled() && table.schema().primaryKeys().size() > 0) {
-            checkArgument(
-                    table.coreOptions().mergeEngine() != CoreOptions.MergeEngine.SPARSE_UPDATE,
-                    "'%s' is not supported by sparse-update.",
-                    CoreOptions.LOCAL_MERGE_BUFFER_SIZE.key());
             SingleOutputStreamOperator<InternalRow> newInput =
                     input.forward()
                             .transform(

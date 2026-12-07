@@ -18,12 +18,7 @@
 
 package org.apache.paimon.flink.sink.cdc;
 
-import org.apache.paimon.CoreOptions;
-import org.apache.paimon.catalog.Catalog;
-import org.apache.paimon.catalog.CatalogUtils;
 import org.apache.paimon.data.GenericRow;
-import org.apache.paimon.schema.Schema;
-import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeChecks;
@@ -42,31 +37,10 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
-import static org.apache.paimon.CoreOptions.MergeEngine.SPARSE_UPDATE;
-
 /** Utils for {@link CdcRecord}. */
 public class CdcRecordUtils {
 
     private static final Logger LOG = LoggerFactory.getLogger(CdcRecordUtils.class);
-
-    public static void validateMergeEngine(CoreOptions options) {
-        if (options.mergeEngine() == SPARSE_UPDATE) {
-            throw new UnsupportedOperationException(
-                    "Flink CDC does not support 'merge-engine' = 'sparse-update'.");
-        }
-    }
-
-    public static CoreOptions targetOptions(Catalog catalog, Schema schema) {
-        Map<String, String> options = CatalogUtils.tableDefaultOptions(catalog.options());
-        options.putAll(schema.options());
-        return CoreOptions.fromMap(options);
-    }
-
-    static Optional<GenericRow> toGenericRow(
-            CdcRecord record, FileStoreTable table, boolean logCorruptRecord) {
-        validateMergeEngine(table.coreOptions());
-        return toGenericRow(record, table.schema().fields(), logCorruptRecord);
-    }
 
     /**
      * Project {@code fields} to a {@link GenericRow}. The fields of row are specified by the given

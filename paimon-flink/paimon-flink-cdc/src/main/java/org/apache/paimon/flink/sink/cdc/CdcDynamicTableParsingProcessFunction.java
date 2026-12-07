@@ -18,7 +18,6 @@
 
 package org.apache.paimon.flink.sink.cdc;
 
-import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogLoader;
 import org.apache.paimon.catalog.Identifier;
@@ -33,8 +32,6 @@ import org.apache.flink.util.Collector;
 import org.apache.flink.util.OutputTag;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-
-import static org.apache.paimon.CoreOptions.MergeEngine.SPARSE_UPDATE;
 
 /**
  * A {@link ProcessFunction} to parse CDC change event to either a {@link CdcSchema}s or {@link
@@ -105,16 +102,6 @@ public class CdcDynamicTableParsingProcessFunction<T> extends ProcessFunction<T,
                 .ifPresent(
                         schema -> {
                             Identifier identifier = new Identifier(database, tableName);
-                            CoreOptions targetOptions =
-                                    CdcRecordUtils.targetOptions(catalog, schema);
-                            if (targetOptions.mergeEngine() == SPARSE_UPDATE) {
-                                try {
-                                    catalog.getTable(identifier);
-                                    return;
-                                } catch (Catalog.TableNotExistException ignored) {
-                                    CdcRecordUtils.validateMergeEngine(targetOptions);
-                                }
-                            }
                             try {
                                 catalog.createTable(identifier, schema, true);
                             } catch (Exception e) {

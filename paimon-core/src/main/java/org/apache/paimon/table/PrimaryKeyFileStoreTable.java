@@ -53,6 +53,7 @@ import java.util.List;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 
+import static org.apache.paimon.CoreOptions.ChangelogProducer.FULL_COMPACTION;
 import static org.apache.paimon.predicate.PredicateBuilder.and;
 import static org.apache.paimon.predicate.PredicateBuilder.pickTransformFieldMapping;
 import static org.apache.paimon.predicate.PredicateBuilder.splitAnd;
@@ -109,9 +110,8 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
 
         MergeFunctionFactory<KeyValue> mfFactory =
                 PrimaryKeyTableUtils.createMergeFunctionFactory(runtimeSchema);
-        if (sparseUpdate
-                ? SparseUpdateMergeFunction.usesLookupCompaction(options)
-                : options.needLookup()) {
+        if (options.needLookup()
+                && (!sparseUpdate || options.changelogProducer() != FULL_COMPACTION)) {
             mfFactory = LookupMergeFunction.wrap(mfFactory, options, keyType, valueType);
         }
 
@@ -128,16 +128,6 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
                 mfFactory,
                 identifier(),
                 catalogEnvironment);
-    }
-
-    @Override
-    public FileStoreTable copy(TableSchema newTableSchema) {
-        CoreOptions options = coreOptions();
-        if (options.mergeEngine() == CoreOptions.MergeEngine.SPARSE_UPDATE) {
-            SparseUpdateMergeFunction.validateLookupTransition(
-                    options, CoreOptions.fromMap(newTableSchema.options()), () -> true);
-        }
-        return super.copy(newTableSchema);
     }
 
     @Override
