@@ -188,7 +188,7 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
             dvMaintainerFactory = BucketedDvMaintainer.factory(newIndexFileHandler());
         }
         BucketedPrimaryKeyIndexMaintainer.Factory primaryKeyIndexMaintainerFactory = null;
-        if (writeOptions.primaryKeyIndexEnabled()) {
+        if (!writeOptions.writeOnly() && writeOptions.primaryKeyIndexEnabled()) {
             primaryKeyIndexMaintainerFactory =
                     BucketedPrimaryKeyIndexMaintainer.Factory.create(
                             newIndexFileHandler(), newReaderFactoryBuilder(), schema);
