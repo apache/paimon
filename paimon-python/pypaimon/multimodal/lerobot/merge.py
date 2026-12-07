@@ -84,6 +84,9 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
             _READ_CONTROL_STATS_DESCRIPTION.encode("utf-8"):
         raise ValueError("Source Dataset column %r conflicts with internal control statistics."
                          % _READ_CONTROL_STATS_COLUMN)
+    if _READ_CONTROL_STATS_COLUMN in dataset_schema.names:
+        dataset_schema = dataset_schema.remove(dataset_schema.get_field_index(_READ_CONTROL_STATS_COLUMN))
+        sources_table = sources_table.select(dataset_schema.names)
     sources = sources_table.to_pylist()
     ranges = _source_dataset_ranges(sources)
     if not ranges:
@@ -179,9 +182,6 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
                          batch_size, global_stats, chunk_size)
             dataset["stats"] = (json.dumps(global_stats, ensure_ascii=False)
                                 if selected[0]["stats"] is not None else None)
-            if _READ_CONTROL_STATS_COLUMN in dataset:
-                dataset[_READ_CONTROL_STATS_COLUMN] = json.dumps(
-                    {name: global_stats[name] for name in _CONTROLS if name in global_stats})
             metadata["datasets_table"] = pa.Table.from_pylist([dataset], schema=dataset_schema)
             messages[0] = frame_write.prepare_commit()
             messages[1] = episode_write.prepare_commit()

@@ -198,6 +198,7 @@ conn.load_from_lerobot(
 ```
 
 Each source retains its own `_datasets` row and original Episode statistics.
+The combined reader computes remapped index statistics on first access and caches them in memory.
 `dataset_name` accepts a string for one source or a list/tuple with one label per
 source in input order. Omitted names are null, and duplicate labels do not merge
 sources. [Dataset fields](#dataset-fields) describes the retained source metadata.
