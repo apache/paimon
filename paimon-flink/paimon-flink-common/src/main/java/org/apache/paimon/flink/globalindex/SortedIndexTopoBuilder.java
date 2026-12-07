@@ -329,26 +329,24 @@ public class SortedIndexTopoBuilder {
             PartitionPredicate partitionPredicate,
             Options userOptions)
             throws Exception {
-        boolean rtree = RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType);
-        Snapshot buildSnapshot = rtree ? RTreeIndexTopoBuilder.findBuildSnapshot(table) : null;
-        if (rtree && buildSnapshot == null) {
+        Snapshot buildSnapshot = table.snapshotManager().latestSnapshot();
+        if (buildSnapshot == null
+                || buildSnapshot.nextRowId() == null
+                || buildSnapshot.nextRowId() <= 0) {
             return;
         }
 
+        // Use the same snapshot for every index scan and as the commit conflict-check boundary.
         FileStoreTable commitTable =
-                buildSnapshot == null
-                        ? table
-                        : table.copy(
-                                Collections.singletonMap(
-                                        CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
-                                        Long.toString(buildSnapshot.id())));
+                table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
+                                Long.toString(buildSnapshot.id())));
         if (buildIndex(
                 env,
-                () -> {
-                    SortedGlobalIndexScanner scanner =
-                            new SortedGlobalIndexScanner(table, indexType, userOptions);
-                    return buildSnapshot == null ? scanner : scanner.withSnapshot(buildSnapshot);
-                },
+                () ->
+                        new SortedGlobalIndexScanner(table, indexType, userOptions)
+                                .withSnapshot(buildSnapshot),
                 commitTable,
                 definitions,
                 indexType,

@@ -250,7 +250,9 @@ public class SortedIndexTopoBuilderTest {
         FileStoreTable table = mock(FileStoreTable.class, withSettings().serializable());
         ReadBuilder readBuilder = mock(ReadBuilder.class, withSettings().serializable());
         when(table.rowType()).thenReturn(rowType);
-        when(table.coreOptions()).thenReturn(new CoreOptions(new Options()));
+        Options tableOptions = new Options();
+        tableOptions.set(CoreOptions.DATA_EVOLUTION_ENABLED, true);
+        when(table.coreOptions()).thenReturn(new CoreOptions(tableOptions));
         when(table.partitionKeys()).thenReturn(Collections.emptyList());
         when(table.newReadBuilder()).thenReturn(readBuilder);
         when(readBuilder.withReadType(SpecialFields.rowTypeWithRowId(rowType)))

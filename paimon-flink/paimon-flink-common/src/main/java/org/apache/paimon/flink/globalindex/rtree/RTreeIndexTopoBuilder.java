@@ -19,7 +19,6 @@
 package org.apache.paimon.flink.globalindex.rtree;
 
 import org.apache.paimon.CoreOptions;
-import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.flink.sink.Committable;
@@ -41,8 +40,6 @@ import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 
-import javax.annotation.Nullable;
-
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
@@ -55,16 +52,9 @@ public final class RTreeIndexTopoBuilder {
 
     private RTreeIndexTopoBuilder() {}
 
-    /** Returns the snapshot to index when the table has assigned row IDs. */
-    @Nullable
-    public static Snapshot findBuildSnapshot(FileStoreTable table) {
+    public static void validateTable(FileStoreTable table) {
         checkArgument(
                 table.coreOptions().dataEvolutionEnabled(), "R-tree requires Data Evolution.");
-        Snapshot snapshot = table.snapshotManager().latestSnapshot();
-        if (snapshot == null || snapshot.nextRowId() == null || snapshot.nextRowId() <= 0) {
-            return null;
-        }
-        return snapshot;
     }
 
     public static Optional<DataStream<Committable>> buildShards(
@@ -75,6 +65,7 @@ public final class RTreeIndexTopoBuilder {
             SortedGlobalIndexWriter indexWriter,
             long scanSnapshotId)
             throws IOException {
+        validateTable(table);
         int partitionFieldCount = table.partitionKeys().size();
         List<RTreeIndexBuildTask> shards =
                 RTreeIndexBuildTask.plan(

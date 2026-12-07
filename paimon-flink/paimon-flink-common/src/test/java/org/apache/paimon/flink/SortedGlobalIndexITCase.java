@@ -73,6 +73,9 @@ import java.util.stream.IntStream;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.entry;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
 
 /** Test case for sorted global indexes. */
 public class SortedGlobalIndexITCase extends CatalogITCaseBase {
@@ -789,6 +792,38 @@ public class SortedGlobalIndexITCase extends CatalogITCaseBase {
                                                         .scanSnapshotId())
                                         .isEqualTo(updateSnapshotId));
         assertThat(sql("SELECT id FROM T_BITMAP_REFRESH WHERE idx = 1001")).containsOnly(Row.of(1));
+    }
+
+    @Test
+    public void testBTreeBuildRejectsConcurrentOverwrite() throws Exception {
+        tEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, true);
+        sql(
+                "CREATE TABLE T_INDEX_OVERWRITE (idx INT) WITH ("
+                        + "'bucket' = '-1', 'row-tracking.enabled' = 'true', "
+                        + "'data-evolution.enabled' = 'true')");
+        sql("INSERT INTO T_INDEX_OVERWRITE VALUES (1), (2)");
+        FileStoreTable table = paimonTable("T_INDEX_OVERWRITE");
+        StreamExecutionEnvironment env =
+                spy(streamExecutionEnvironmentBuilder().batchMode().parallelism(2).build());
+        doAnswer(
+                        invocation -> {
+                            sql("INSERT OVERWRITE T_INDEX_OVERWRITE VALUES (3)");
+                            return invocation.callRealMethod();
+                        })
+                .when(env)
+                .execute(anyString());
+
+        assertThatThrownBy(
+                        () ->
+                                SortedIndexTopoBuilder.buildIndexAndExecute(
+                                        env,
+                                        table,
+                                        Collections.singletonList(Collections.singletonList("idx")),
+                                        "btree",
+                                        null,
+                                        new Options(table.options())))
+                .hasStackTraceContaining("which modified the same partition");
+        assertThat(indexEntries(table, "btree")).isEmpty();
     }
 
     @Test
