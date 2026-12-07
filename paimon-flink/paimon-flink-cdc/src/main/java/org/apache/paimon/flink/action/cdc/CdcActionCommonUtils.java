@@ -197,6 +197,11 @@ public class CdcActionCommonUtils {
         for (CdcMetadataConverter metadataConverter : metadataConverters) {
             String metadataColumnName =
                     toLowerCaseIfNeed(metadataConverter.columnName(), caseSensitive);
+            // The source schema produced by the record parsers already contains metadata
+            // columns. Skip them here to avoid duplicate fields.
+            if (allFieldNames.contains(metadataColumnName)) {
+                continue;
+            }
             allFieldNames.add(metadataColumnName);
             builder.column(metadataColumnName, metadataConverter.dataType());
         }

@@ -61,6 +61,7 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
     protected List<String> partitionKeys = new ArrayList<>();
     protected List<String> primaryKeys = new ArrayList<>();
     protected List<ComputedColumn> computedColumns = new ArrayList<>();
+    protected List<String> computedColumnArgs = new ArrayList<>();
     @Nullable protected String excludingTables;
     protected String includingDbs = ".*";
     @Nullable protected String excludingDbs;
@@ -180,12 +181,20 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
     }
 
     public SyncDatabaseActionBase withComputedColumnArgs(List<String> computedColumnArgs) {
-        this.computedColumns = buildComputedColumns(computedColumnArgs, Collections.emptyList());
+        this.computedColumnArgs = new ArrayList<>(computedColumnArgs);
         return this;
     }
 
     @Override
     protected FlatMapFunction<CdcSourceRecord, RichCdcMultiplexRecord> recordParse() {
+        // Physical fields are unknown when synchronizing a whole database, but metadata columns
+        // are available here, so computed columns referencing them can be resolved.
+        this.computedColumns =
+                buildComputedColumns(
+                        computedColumnArgs,
+                        Collections.emptyList(),
+                        metadataConverters,
+                        caseSensitive);
         return syncJobHandler.provideRecordParser(
                 this.computedColumns, typeMapping, metadataConverters);
     }

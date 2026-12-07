@@ -60,6 +60,26 @@ public class ComputedColumnUtilsTest {
     }
 
     @Test
+    public void testComputedColumnReferencingMetadataColumn() {
+        CdcMetadataConverter timestampConverter =
+                new PrefixedMetadataConverter(
+                        new KafkaMetadataConverter.TimestampConverter(), "__kafka_");
+        List<ComputedColumn> columns =
+                buildComputedColumns(
+                        Collections.singletonList(
+                                "update_tm=date_format(__kafka_timestamp,yyyy-MM-dd HH:mm:ss)"),
+                        Collections.emptyList(),
+                        new CdcMetadataConverter[] {timestampConverter},
+                        true);
+
+        assertEquals(1, columns.size());
+        assertEquals("update_tm", columns.get(0).columnName());
+        assertEquals(DataTypes.STRING(), columns.get(0).columnType());
+        assertEquals(
+                "2026-12-04 10:00:00", columns.get(0).eval("2026-12-04 10:00:00.123"));
+    }
+
+    @Test
     public void testCaseInsensitiveKeepsArgumentsAsGiven() {
         List<DataField> physicalFields =
                 Arrays.asList(
