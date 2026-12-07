@@ -902,9 +902,9 @@ class _LeRobotDataset:
             except PackageNotFoundError:
                 official_reader = False
             if official_reader:
-                from pypaimon.multimodal.lerobot import official_dataset
+                from pypaimon.multimodal.lerobot import dataset_adapter
 
-                return object.__new__(getattr(official_dataset, cls.__name__))
+                return object.__new__(getattr(dataset_adapter, cls.__name__))
         return object.__new__(cls)
 
     def __init__(
