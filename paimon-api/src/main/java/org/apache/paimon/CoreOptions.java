@@ -3054,8 +3054,8 @@ public class CoreOptions implements Serializable {
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Log BLOB descriptor and content access by file path, offset, and "
-                                    + "length in the Java reader. Enable on the source table, "
+                            "Log BLOB descriptor and content access by source table, field ID, "
+                                    + "and row ID in the Java reader. Enable on the source table, "
                                     + "including when it is accessed through BLOB views.");
 
     public static final ConfigOption<Boolean> BLOB_AS_DESCRIPTOR =

@@ -24,6 +24,8 @@ import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.UriReader;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.util.Objects;
 
@@ -40,16 +42,19 @@ public class BlobRef implements Blob {
 
     private final UriReader uriReader;
     private final BlobDescriptor descriptor;
-    private final boolean accessLogEnabled;
+    @Nullable private final BlobViewStruct accessLogReference;
 
     public BlobRef(UriReader uriReader, BlobDescriptor descriptor) {
-        this(uriReader, descriptor, false);
+        this(uriReader, descriptor, null);
     }
 
-    public BlobRef(UriReader uriReader, BlobDescriptor descriptor, boolean accessLogEnabled) {
+    public BlobRef(
+            UriReader uriReader,
+            BlobDescriptor descriptor,
+            @Nullable BlobViewStruct accessLogReference) {
         this.uriReader = uriReader;
         this.descriptor = descriptor;
-        this.accessLogEnabled = accessLogEnabled;
+        this.accessLogReference = accessLogReference;
     }
 
     @Override
@@ -65,7 +70,7 @@ public class BlobRef implements Blob {
             }
             // An explicit stream open and a completed whole-object read are different events.
             try (SeekableInputStream inputStream =
-                    accessLogEnabled ? openInputStream() : newInputStream()) {
+                    accessLogReference != null ? openInputStream() : newInputStream()) {
                 if (length >= 0) {
                     data = new byte[(int) length];
                     IOUtils.readFully(inputStream, data);
@@ -82,8 +87,8 @@ public class BlobRef implements Blob {
 
     @Override
     public BlobDescriptor toDescriptor() {
-        if (accessLogEnabled) {
-            BlobAccessLogger.logDescriptor(descriptor);
+        if (accessLogReference != null) {
+            BlobAccessLogger.logDescriptor(accessLogReference);
         }
         return descriptor;
     }
@@ -96,8 +101,8 @@ public class BlobRef implements Blob {
     }
 
     private void logContentAccess() {
-        if (accessLogEnabled) {
-            BlobAccessLogger.logContent(descriptor.uri(), descriptor.offset(), descriptor.length());
+        if (accessLogReference != null) {
+            BlobAccessLogger.logContent(accessLogReference);
         }
     }
 

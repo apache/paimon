@@ -18,9 +18,9 @@
 
 package org.apache.paimon.format.blob;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BlobConsumer;
 import org.apache.paimon.data.BlobFetchMetricReporter;
-import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.format.EmptyStatsExtractor;
 import org.apache.paimon.format.FileFormat;
 import org.apache.paimon.format.FormatReaderFactory;
@@ -32,9 +32,8 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.predicate.Predicate;
-import org.apache.paimon.reader.FileRecordReader;
 import org.apache.paimon.statistics.SimpleColStatsCollector;
-import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Preconditions;
@@ -52,7 +51,6 @@ public class BlobFileFormat extends FileFormat {
 
     private final boolean blobAsDescriptor;
     private final int copyBufferSize;
-    private final boolean accessLogEnabled;
     private boolean writeNullOnMissingFile;
     private boolean writeNullOnFetchFailure;
     private BlobFetchMetricReporter blobFetchMetricReporter = BlobFetchMetricReporter.NOOP;
@@ -60,19 +58,27 @@ public class BlobFileFormat extends FileFormat {
     @Nullable public BlobConsumer writeConsumer;
 
     public BlobFileFormat(boolean blobAsDescriptor, int copyBufferSize) {
-        this(blobAsDescriptor, copyBufferSize, false);
-    }
-
-    BlobFileFormat(boolean blobAsDescriptor, int copyBufferSize, boolean accessLogEnabled) {
         super(BlobFileFormatFactory.IDENTIFIER);
         this.blobAsDescriptor = blobAsDescriptor;
         this.copyBufferSize = copyBufferSize;
-        this.accessLogEnabled = accessLogEnabled;
     }
 
     public static boolean isBlobFile(String fileName) {
         return fileName.endsWith("." + BlobFileFormatFactory.IDENTIFIER)
                 || fileName.endsWith("." + VideoFileFormatFactory.IDENTIFIER);
+    }
+
+    public static FormatReaderFactory withAccessLog(
+            FormatReaderFactory factory, Identifier sourceTable, long firstRowId) {
+        if (!(factory instanceof BlobFormatReaderFactory)) {
+            return factory;
+        }
+        BlobFormatReaderFactory blobFactory = (BlobFormatReaderFactory) factory;
+        return context -> {
+            BlobFormatReader reader = blobFactory.createReader(context);
+            reader.setAccessLog(sourceTable, blobFactory.blobField.id(), firstRowId);
+            return reader;
+        };
     }
 
     public void setWriteNullOnMissingFile(boolean writeNullOnMissingFile) {
@@ -96,7 +102,7 @@ public class BlobFileFormat extends FileFormat {
             RowType dataSchemaRowType,
             RowType projectedRowType,
             @Nullable List<Predicate> filters) {
-        return new BlobFormatReaderFactory(blobAsDescriptor, projectedRowType, accessLogEnabled);
+        return new BlobFormatReaderFactory(blobAsDescriptor, projectedRowType);
     }
 
     @Override
@@ -146,23 +152,20 @@ public class BlobFileFormat extends FileFormat {
         private final boolean blobAsDescriptor;
         private final int fieldCount;
         private final int blobIndex;
-        private final DataType blobFieldType;
-        private final boolean accessLogEnabled;
+        private final DataField blobField;
 
-        private BlobFormatReaderFactory(
-                boolean blobAsDescriptor, RowType projectedRowType, boolean accessLogEnabled) {
+        public BlobFormatReaderFactory(boolean blobAsDescriptor, RowType projectedRowType) {
             this.blobAsDescriptor = blobAsDescriptor;
-            this.accessLogEnabled = accessLogEnabled;
             this.fieldCount = projectedRowType.getFieldCount();
             this.blobIndex = findBlobFieldIndex(projectedRowType);
             Preconditions.checkState(
                     this.blobIndex >= 0,
                     "Read type of a blob format does not contain any blob field.");
-            this.blobFieldType = projectedRowType.getTypeAt(this.blobIndex);
+            this.blobField = projectedRowType.getFields().get(this.blobIndex);
         }
 
         @Override
-        public FileRecordReader<InternalRow> createReader(Context context) throws IOException {
+        public BlobFormatReader createReader(Context context) throws IOException {
             FileIO fileIO = context.fileIO();
             Path filePath = context.filePath();
             SeekableInputStream in = fileIO.newInputStream(filePath);
@@ -174,20 +177,15 @@ public class BlobFileFormat extends FileFormat {
                 throw e;
             }
 
-            BlobFormatReader reader =
-                    new BlobFormatReader(
-                            fileIO,
-                            filePath,
-                            fileMeta,
-                            in,
-                            fieldCount,
-                            blobIndex,
-                            blobFieldType,
-                            blobAsDescriptor);
-            if (accessLogEnabled) {
-                reader.enableAccessLog();
-            }
-            return reader;
+            return new BlobFormatReader(
+                    fileIO,
+                    filePath,
+                    fileMeta,
+                    in,
+                    fieldCount,
+                    blobIndex,
+                    blobField.type(),
+                    blobAsDescriptor);
         }
 
         private static int findBlobFieldIndex(RowType rowType) {

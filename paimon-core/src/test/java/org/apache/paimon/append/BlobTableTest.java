@@ -1130,6 +1130,7 @@ public class BlobTableTest extends TableTestBase {
     void testBlobAccessLog() throws Exception {
         createTableDefault();
         FileStoreTable source = getTableDefault();
+        write(source, GenericRow.of(0, null, null));
         write(
                 source,
                 GenericRow.of(1, null, new BlobData(new byte[] {0})),
@@ -1146,7 +1147,7 @@ public class BlobTableTest extends TableTestBase {
                         .build(),
                 false);
         FileStoreTable view = getTable(viewId);
-        write(view, GenericRow.of(1, Blob.fromView(new BlobViewStruct(identifier(), fieldId, 1L))));
+        write(view, GenericRow.of(1, Blob.fromView(new BlobViewStruct(identifier(), fieldId, 2L))));
 
         Map<String, String> descriptorOptions =
                 Collections.singletonMap(CoreOptions.BLOB_AS_DESCRIPTOR.key(), "true");
@@ -1165,7 +1166,7 @@ public class BlobTableTest extends TableTestBase {
         try {
             logger.setLevel(Level.INFO);
             BlobDescriptor descriptor =
-                    readBlobForAccessLog(source.copy(descriptorOptions), 2, 1).toDescriptor();
+                    readBlobForAccessLog(source.copy(descriptorOptions), 2, 2).toDescriptor();
             assertThat(readBlobForAccessLog(view, 1, 0).toData()).isEqualTo(blobBytes);
             assertThat(output.size()).isZero();
 
@@ -1174,19 +1175,18 @@ public class BlobTableTest extends TableTestBase {
                     SchemaChange.setOption(CoreOptions.BLOB_ACCESS_LOG_ENABLED.key(), "true"),
                     false);
             source = getTableDefault();
-            assertThat(descriptor.offset()).isPositive();
-            String range =
+            String identity =
                     String.format(
-                            " path=%s offset=%s length=%s%n",
-                            descriptor.uri(), descriptor.offset(), blobBytes.length);
-            String contentEvent = "event=CONTENT_ACCESS" + range;
-            String descriptorEvent = "event=DESCRIPTOR_ACCESS" + range;
+                            " source_table=%s field_id=%s row_id=2%n",
+                            identifier().getFullName(), fieldId);
+            String contentEvent = "event=CONTENT_ACCESS" + identity;
+            String descriptorEvent = "event=DESCRIPTOR_ACCESS" + identity;
 
-            assertThat(readBlobForAccessLog(source, 2, 1).toData()).isEqualTo(blobBytes);
+            assertThat(readBlobForAccessLog(source, 2, 2).toData()).isEqualTo(blobBytes);
             assertThat(output.toString(StandardCharsets.UTF_8.name())).isEqualTo(contentEvent);
             output.reset();
 
-            Blob ref = readBlobForAccessLog(source.copy(descriptorOptions), 2, 1);
+            Blob ref = readBlobForAccessLog(source.copy(descriptorOptions), 2, 2);
             assertThat(output.size()).isZero();
             assertThat(ref.toDescriptor()).isEqualTo(descriptor);
             assertThat(output.toString(StandardCharsets.UTF_8.name())).isEqualTo(descriptorEvent);
@@ -1197,7 +1197,9 @@ public class BlobTableTest extends TableTestBase {
                     .isEqualTo(descriptorEvent + contentEvent);
             output.reset();
 
-            assertThat(readBlobForAccessLog(view, 1, 0).toData()).isEqualTo(blobBytes);
+            Blob resolved = readBlobForAccessLog(view, 1, 0);
+            assertThat(output.toString(StandardCharsets.UTF_8.name())).isEqualTo(descriptorEvent);
+            assertThat(resolved.toData()).isEqualTo(blobBytes);
             assertThat(output.toString(StandardCharsets.UTF_8.name()))
                     .isEqualTo(descriptorEvent + contentEvent);
 

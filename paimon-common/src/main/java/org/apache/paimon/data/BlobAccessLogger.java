@@ -18,8 +18,6 @@
 
 package org.apache.paimon.data;
 
-import org.apache.paimon.utils.SensitiveConfigUtils;
-
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -30,26 +28,22 @@ public final class BlobAccessLogger {
 
     private BlobAccessLogger() {}
 
-    public static void logDescriptor(BlobDescriptor descriptor) {
-        log("DESCRIPTOR_ACCESS", descriptor.uri(), descriptor.offset(), descriptor.length());
+    public static void logDescriptor(BlobViewStruct reference) {
+        log("DESCRIPTOR_ACCESS", reference);
     }
 
-    public static void logContent(String path, long offset, long length) {
-        log("CONTENT_ACCESS", path, offset, length);
+    public static void logContent(BlobViewStruct reference) {
+        log("CONTENT_ACCESS", reference);
     }
 
-    private static void log(String event, String path, long offset, long length) {
+    private static void log(String event, BlobViewStruct reference) {
         if (LOG.isInfoEnabled()) {
-            String safePath =
-                    path.indexOf('?') >= 0 || path.indexOf('@') >= 0
-                            ? SensitiveConfigUtils.sanitizeUri(path)
-                            : path;
             LOG.info(
-                    "event={} path={} offset={} length={}",
+                    "event={} source_table={} field_id={} row_id={}",
                     event,
-                    safePath.replace("\r", "%0D").replace("\n", "%0A"),
-                    offset,
-                    length);
+                    reference.identifier().getFullName().replace("\r", "%0D").replace("\n", "%0A"),
+                    reference.fieldId(),
+                    reference.rowId());
         }
     }
 }

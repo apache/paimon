@@ -20,6 +20,7 @@ package org.apache.paimon.table;
 
 import org.apache.paimon.AppendOnlyFileStore;
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
@@ -129,11 +130,15 @@ public class AppendOnlyFileStoreTable extends AbstractFileStoreTable {
     public InnerTableRead newRead() {
         List<Function<SplitReadConfig, SplitReadProvider>> providerFactories = new ArrayList<>();
         if (coreOptions().dataEvolutionEnabled()) {
+            Identifier accessLogTable = coreOptions().blobAccessLogEnabled() ? identifier() : null;
             // add data evolution first
             providerFactories.add(
                     config ->
                             new DataEvolutionSplitReadProvider(
-                                    () -> store().newDataEvolutionRead(), config));
+                                    () ->
+                                            store().newDataEvolutionRead()
+                                                    .withBlobAccessLog(accessLogTable),
+                                    config));
         } else {
             providerFactories.add(
                     config ->
