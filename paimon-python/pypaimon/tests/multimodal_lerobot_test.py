@@ -132,9 +132,17 @@ class _PickleDatasetReader(_ManualDatasetReader):
 
     def __init__(self, value):
         self.value = value
+        self.meta = _reader_metadata({
+            "repo_id": "pickle-reader",
+            "info": {"fps": 10, "features": {}, "total_frames": 0,
+                     "total_episodes": 0, "total_tasks": 0},
+            "stats": None, "tasks": [], "episodes": [],
+        })
+        self.repo_id = self.meta.repo_id
+        self.episodes = None
 
     def __getstate__(self):
-        return {"value": self.value}
+        return dict(self.__dict__)
 
 
 def _replaced_contract(field, old, new):

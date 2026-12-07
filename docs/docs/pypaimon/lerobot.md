@@ -633,6 +633,8 @@ A group with multiple sources requires `dataset_id="<Dataset UUID>"` or
 `dataset_index=N`. Indices, Episode selection, and metadata stay source-local.
 Use `PaimonMultiLeRobotDataset` for combined training with global indices and
 merged metadata.
+With LeRobot 0.7, both use the official `LeRobotDataset` API and Paimon readers
+implementing `BaseDatasetReader`. LeRobot 0.4 keeps the existing facade.
 
 ```python
 from pypaimon.multimodal import PaimonLeRobotDataset, PaimonMultiLeRobotDataset

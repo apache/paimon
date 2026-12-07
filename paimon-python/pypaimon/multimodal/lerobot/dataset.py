@@ -891,6 +891,22 @@ class _SourceEpisodeFrameReader:
 class _LeRobotDataset:
     """Map-style facade shared by the single-source and combined readers."""
 
+    def __new__(cls, *args, **kwargs):
+        _require_dataset_python()
+        if cls in (PaimonLeRobotDataset, PaimonMultiLeRobotDataset):
+            from importlib.metadata import PackageNotFoundError, version
+            from packaging.version import Version
+
+            try:
+                official_reader = Version(version("lerobot")) >= Version("0.7")
+            except PackageNotFoundError:
+                official_reader = False
+            if official_reader:
+                from pypaimon.multimodal.lerobot import official_dataset
+
+                return object.__new__(getattr(official_dataset, cls.__name__))
+        return object.__new__(cls)
+
     def __init__(
             self,
             table,
@@ -1131,6 +1147,10 @@ class _PaimonLeRobotMetadata:
             return info[name]
         except KeyError as error:
             raise AttributeError(name) from error
+
+    @property
+    def storage_format(self):
+        return "paimon"
 
     @property
     def image_keys(self):
