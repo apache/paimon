@@ -25,6 +25,14 @@ import org.apache.paimon.options.MemorySize;
 /** Options for immutable, partitioned XY R-tree indexes. */
 public class RTreeIndexOptions {
 
+    public static final ConfigOption<Long> RECORDS_PER_FILE =
+            ConfigOptions.key("rtree-index.records-per-file")
+                    .longType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Maximum number of source rows per R-tree build shard and index file. "
+                                    + "Falls back to sorted-index.records-per-file.");
+
     public static final ConfigOption<MemorySize> BLOCK_SIZE =
             ConfigOptions.key("rtree-index.block-size")
                     .memoryType()

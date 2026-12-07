@@ -29,10 +29,13 @@ import org.apache.paimon.globalindex.GlobalIndexWriter;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.SortedGlobalIndexer;
+import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
+import org.apache.paimon.globalindex.rtree.RTreeIndexOptions;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataIncrement;
+import org.apache.paimon.options.ConfigOption;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
@@ -51,6 +54,7 @@ import java.util.List;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.createGlobalIndexFileReadWrite;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.createIndexWriter;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.toIndexFileMetas;
+import static org.apache.paimon.globalindex.sorted.SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Writer for sorted global indexes. */
@@ -112,8 +116,13 @@ public class SortedGlobalIndexWriter implements Serializable {
     }
 
     public long targetRecordsPerFile() {
-        long target = indexOptions.get(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE);
-        checkArgument(target > 0, "sorted-index.records-per-file must be positive.");
+        ConfigOption<Long> recordsPerFile =
+                RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType)
+                                && indexOptions.contains(RTreeIndexOptions.RECORDS_PER_FILE)
+                        ? RTreeIndexOptions.RECORDS_PER_FILE
+                        : SORTED_INDEX_RECORDS_PER_FILE;
+        long target = indexOptions.get(recordsPerFile);
+        checkArgument(target > 0, "%s must be positive.", recordsPerFile.key());
         return target;
     }
 

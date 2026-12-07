@@ -48,7 +48,7 @@ CALL sys.create_global_index(
 ```
 
 Flink and Spark split contiguous row-ID ranges within each partition into shards
-using `sorted-index.records-per-file`. Each shard scans the source rows once to
+using the [records-per-file setting](#options). Each shard scans the source rows once to
 compute its XY bounds and writes the geometry envelopes and row IDs to a local
 temporary file, recording null and empty geometries separately. Once the bounds
 are known, it reads the temporary file, maps envelope centers onto a 16-bit grid
@@ -170,19 +170,21 @@ coordinate transformation. Primary-key index maintenance is outside this version
 
 ## Options
 
-R-tree page and cache options use the `rtree-index.` prefix. Field overrides in
+R-tree options use the `rtree-index.` prefix. Field overrides in
 `fields.<column>.index-options` may omit that prefix. Use the full `sorted-index.`
 keys for [build overrides](./manage-indexes#shared-options).
 
 | Option | Default | Description |
 | --- | --- | --- |
+| `rtree-index.records-per-file` | Value of `sorted-index.records-per-file` | Maximum number of source rows per shard for Flink and Spark R-tree builds. |
 | `rtree-index.block-size` | `64 KiB` | Target size in bytes for a leaf or branch page. The minimum is 92 bytes. |
 | `rtree-index.cache-size` | `128 MiB` | Block cache budget shared by readers created by the same indexer. |
 | `rtree-index.high-priority-pool-ratio` | `0.1` | Fraction of the block cache reserved for footers and branch pages. |
 
-In Flink and Spark, `sorted-index.records-per-file` sets the maximum number of
-source rows per R-tree shard, including null and empty geometries. The default
-is 25,000,000 rows. Each shard with source rows writes one index file.
+Set `rtree-index.records-per-file` to override the shared
+`sorted-index.records-per-file` target for R-tree builds. The shared target
+defaults to 25,000,000 source rows. Null and empty geometries count toward the
+shard size. Each shard with source rows writes one index file.
 
 A reader filters index files using their manifest metadata before submitting work
 to the global-index executor. It opens each selected file on first use, reads

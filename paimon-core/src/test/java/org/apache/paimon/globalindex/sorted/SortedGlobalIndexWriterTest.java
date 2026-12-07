@@ -25,6 +25,7 @@ import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.ResultEntry;
+import org.apache.paimon.globalindex.rtree.RTreeIndexOptions;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
@@ -144,6 +145,11 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
                 false);
         Options options = new Options();
         options.set(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE, 100L);
+        assertThat(
+                        new SortedGlobalIndexWriter(getTableDefault(), "rtree", options)
+                                .withIndexFields(Collections.singletonList("geom"))
+                                .targetRecordsPerFile())
+                .isEqualTo(100L);
         options.set(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM, 8);
         options.setString(
                 "fields.geom.index-options",
@@ -179,9 +185,21 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
         SortedGlobalIndexWriter defaultBTreeWriter =
                 new SortedGlobalIndexWriter(getTableDefault(), "btree")
                         .withIndexFields(Collections.singletonList("id"));
-        assertThat(defaultRTreeWriter.targetRecordsPerFile())
-                .isEqualTo(defaultBTreeWriter.targetRecordsPerFile())
-                .isEqualTo(25_000_000L);
+        assertThat(defaultRTreeWriter.targetRecordsPerFile()).isEqualTo(25_000_000L);
+        assertThat(defaultBTreeWriter.targetRecordsPerFile()).isEqualTo(25_000_000L);
+
+        Options rtreeOptions = Options.fromMap(options.toMap());
+        rtreeOptions.set(RTreeIndexOptions.RECORDS_PER_FILE, 2L);
+        assertThat(
+                        new SortedGlobalIndexWriter(getTableDefault(), "rtree", rtreeOptions)
+                                .withIndexFields(Collections.singletonList("geom"))
+                                .targetRecordsPerFile())
+                .isEqualTo(2L);
+        assertThat(
+                        new SortedGlobalIndexWriter(getTableDefault(), "btree", rtreeOptions)
+                                .withIndexFields(Collections.singletonList("id"))
+                                .targetRecordsPerFile())
+                .isEqualTo(100L);
 
         Options invalidOptions = new Options();
         invalidOptions.set(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE, 0L);
@@ -191,6 +209,13 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
         assertThatThrownBy(invalidWriter::targetRecordsPerFile)
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("sorted-index.records-per-file");
+
+        invalidOptions.set(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE, 100L);
+        invalidOptions.set(RTreeIndexOptions.RECORDS_PER_FILE, 0L);
+        invalidWriter.withIndexFields(Collections.singletonList("geom"));
+        assertThatThrownBy(invalidWriter::targetRecordsPerFile)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("rtree-index.records-per-file");
     }
 
     @Test

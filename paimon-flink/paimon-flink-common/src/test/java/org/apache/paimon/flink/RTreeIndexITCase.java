@@ -142,7 +142,12 @@ public class RTreeIndexITCase extends CatalogITCaseBase {
                 commit.commit(write.prepareCommit());
             }
         }
-        buildIndex(name, null, 64);
+        sql(
+                "CALL sys.create_global_index(`table` => 'default.%s', "
+                        + "index_column => 'geom', index_type => 'rtree', options => "
+                        + "'rtree-index.records-per-file=64;sorted-index.records-per-file=128;"
+                        + "sorted-index.build.max-parallelism=2')",
+                name);
 
         PredicateBuilder predicates = new PredicateBuilder(table.rowType());
         Predicate box = predicates.bboxIntersects(1, 40, -25, 55, -15);
