@@ -38,6 +38,7 @@ import org.apache.paimon.spark.catalog.functions.FunctionIdentifierConverter;
 import org.apache.paimon.spark.catalog.functions.PaimonFunctions;
 import org.apache.paimon.spark.catalyst.analysis.PaimonGeneratedColumn;
 import org.apache.paimon.spark.utils.CatalogUtils;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FormatTable;
 import org.apache.paimon.table.iceberg.IcebergTable;
 import org.apache.paimon.table.lance.LanceTable;
@@ -104,8 +105,10 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.FILE_FORMAT;
+import static org.apache.paimon.CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY;
 import static org.apache.paimon.CoreOptions.TYPE;
 import static org.apache.paimon.TableType.FORMAT_TABLE;
+import static org.apache.paimon.TableType.MATERIALIZED_TABLE;
 import static org.apache.paimon.spark.SparkCatalogOptions.DEFAULT_DATABASE;
 import static org.apache.paimon.spark.SparkCatalogOptions.DISABLE_CREATE_TABLE_IN_DEFAULT_DB;
 import static org.apache.paimon.spark.SparkCatalogOptions.V1FUNCTION_ENABLED;
@@ -113,9 +116,9 @@ import static org.apache.paimon.spark.SparkTypeUtils.CURRENT_DEFAULT_COLUMN_META
 import static org.apache.paimon.spark.SparkTypeUtils.GENERATION_EXPRESSION_METADATA_KEY;
 import static org.apache.paimon.spark.SparkTypeUtils.toPaimonType;
 import static org.apache.paimon.spark.util.OptionUtils.checkRequiredConfigurations;
-import static org.apache.paimon.spark.util.OptionUtils.copyWithSQLConf;
+import static org.apache.paimon.spark.util.OptionUtils.getMergedOptions;
 import static org.apache.paimon.spark.util.OptionUtils.usePaimonFormatTableImplementation;
-import static org.apache.paimon.spark.util.OptionUtils.withBranchFromOptions;
+import static org.apache.paimon.spark.util.OptionUtils.withBranch;
 import static org.apache.paimon.spark.utils.CatalogUtils.checkNamespace;
 import static org.apache.paimon.spark.utils.CatalogUtils.checkNoDefaultValue;
 import static org.apache.paimon.spark.utils.CatalogUtils.isUpdateColumnDefaultValue;
@@ -898,6 +901,10 @@ public class SparkCatalog extends SparkBaseCatalog
         if (PRIMARY_KEY_IDENTIFIER.equals(alterKey)) {
             throw new UnsupportedOperationException("Alter primary key is not supported");
         }
+        if (MATERIALIZED_TABLE_DEFINITION_QUERY.key().equals(alterKey)) {
+            throw new UnsupportedOperationException(
+                    "Recreate the materialized view to change its query definition.");
+        }
     }
 
     @Override
@@ -1030,12 +1037,23 @@ public class SparkCatalog extends SparkBaseCatalog
     protected org.apache.spark.sql.connector.catalog.Table loadSparkTable(
             Identifier ident, Map<String, String> extraOptions) throws NoSuchTableException {
         try {
-            org.apache.paimon.catalog.Identifier tblIdent =
-                    withBranchFromOptions(
-                            catalogName, toIdentifier(ident, catalogName), extraOptions);
-            org.apache.paimon.table.Table table =
-                    copyWithSQLConf(
-                            catalog.getTable(tblIdent), catalogName, tblIdent, extraOptions);
+            org.apache.paimon.catalog.Identifier tblIdent = toIdentifier(ident, catalogName);
+            Map<String, String> options = getMergedOptions(catalogName, tblIdent, extraOptions);
+            // Resolve the branch before loading the table so its schema and data agree.
+            tblIdent = withBranch(tblIdent, options.remove(CoreOptions.BRANCH.key()));
+            org.apache.paimon.table.Table table = catalog.getTable(tblIdent);
+            String definitionKey = MATERIALIZED_TABLE_DEFINITION_QUERY.key();
+            String definition = table.options().get(definitionKey);
+            if (table instanceof FileStoreTable
+                    && ((FileStoreTable) table).coreOptions().type() == MATERIALIZED_TABLE
+                    && !StringUtils.isNullOrWhitespaceOnly(definition)) {
+                // The stored query takes precedence over session and scan options.
+                options.put(definitionKey, definition);
+                return new SparkMaterializedViewTable(((FileStoreTable) table).copy(options));
+            }
+            if (!options.isEmpty()) {
+                table = table.copy(options);
+            }
             if (table instanceof FormatTable) {
                 return toSparkFormatTable(ident, (FormatTable) table);
             } else if (table instanceof IcebergTable) {

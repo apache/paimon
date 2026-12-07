@@ -115,7 +115,7 @@ class CentroidVectorGlobalIndexTest {
                 ScoredGlobalIndexResult result =
                         ScoredGlobalIndexResult.create(rows, row -> row % 5);
                 shards.add(result);
-                merges.add(CompletableFuture.runAsync(() -> matches.add(result), workers));
+                merges.add(CompletableFuture.runAsync(() -> matches.add(result, 0), workers));
             }
             CompletableFuture.allOf(merges.toArray(new CompletableFuture[0]))
                     .get(30, TimeUnit.SECONDS);
@@ -264,6 +264,78 @@ class CentroidVectorGlobalIndexTest {
         }
     }
 
+    @Test
+    void reusesTheRowIdFilterAcrossCentroidsInTheSameBatch() throws Exception {
+        FileIO io = new LocalFileIO();
+        Path directory = new Path(temp.toString());
+        GlobalIndexFileWriter files = fileWriter(io, directory);
+        Map<String, String> options = new HashMap<>();
+        options.put("dimension", "2");
+        options.put("index.type", "ivf_flat");
+        options.put("metric", "l2");
+        options.put("centroid.nlist", "2");
+        options.put("nlist", "1");
+        NativeCentroidVectorGlobalIndexer indexer =
+                new NativeCentroidVectorGlobalIndexer(
+                        new ArrayType(new FloatType()), options, "ivf-flat", 1);
+        List<GlobalIndexIOMeta> metas = new ArrayList<>();
+        float[][] vectors = {{0, 0}, {100, 0}};
+        try (VectorTrainingModel model =
+                indexer.trainGlobalModel(
+                        2,
+                        Collections.singletonList(new TrainingBatch(new float[] {0, 0, 100, 0}, 2))
+                                .iterator())) {
+            ResultEntry routing =
+                    indexer.writeRoutingModel(
+                            files, files.newFilePath("router"), model.serialize());
+            metas.add(toIOMeta(io, directory, CentroidIndexMeta.router(routing, model.nlist())));
+            assertThat(model.assignCentroid(vectors[0]))
+                    .isNotEqualTo(model.assignCentroid(vectors[1]));
+            for (int i = 0; i < vectors.length; i++) {
+                GlobalIndexSingleColumnWriter writer = indexer.createCentroidWriter(files);
+                try (Closeable ignored = (Closeable) writer) {
+                    writer.write(vectors[i], i);
+                    ResultEntry shard =
+                            CentroidIndexMeta.shard(
+                                    writer.finish().get(0),
+                                    model.assignCentroid(vectors[i]),
+                                    BASE,
+                                    2);
+                    metas.add(toIOMeta(io, directory, shard));
+                }
+            }
+        }
+
+        AtomicInteger clips = new AtomicInteger();
+        AtomicInteger serializations = new AtomicInteger();
+        RoaringNavigableMap64 include = countFilterWork(clips, serializations);
+        include.addRange(new Range(BASE, BASE + 1));
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try (GlobalIndexReader reader =
+                indexer.createReader(
+                        file -> io.newInputStream(file.filePath()),
+                        metas,
+                        BASE + 2,
+                        null,
+                        executor)) {
+            BatchVectorSearch query =
+                    new BatchVectorSearch(
+                                    vectors,
+                                    1,
+                                    "v",
+                                    Collections.singletonMap("centroid.nprobe", "2"))
+                            .withIncludeRowIds(include);
+            List<Optional<ScoredGlobalIndexResult>> found =
+                    reader.visitBatchVectorSearch(query).get(30, TimeUnit.SECONDS);
+            assertThat(found.get(0).get().results()).containsExactly(BASE);
+            assertThat(found.get(1).get().results()).containsExactly(BASE + 1);
+            assertThat(clips.get()).isEqualTo(1);
+            assertThat(serializations.get()).isEqualTo(1);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"ivf-flat", "ivf-pq", "ivf-sq", "ivf-rq", "diskann"})
     void testRoutingPrunesFilesAndAppliesRangeOffset(String type) throws Exception {
@@ -291,9 +363,9 @@ class CentroidVectorGlobalIndexTest {
         for (int i = 0; i < vectors.length; i++) {
             vectors[i] = new float[] {(i / 64) * 100f + (i % 64) * 0.1f, i % 11};
         }
+        long rowCount = 101L * (vectors.length - 1) + 1;
         List<GlobalIndexIOMeta> metas = new ArrayList<>();
         int[] centroidByRow = new int[256];
-        GlobalIndexIOMeta emptyMeta;
         try (VectorGlobalModelTrainer trainer = indexer.createGlobalModelTrainer()) {
             for (int i = 0; i < vectors.length; i++) {
                 trainer.write(vectors[i], BASE + 101L * i);
@@ -305,10 +377,10 @@ class CentroidVectorGlobalIndexTest {
                 assertThatThrownBy(trainer::finishTraining)
                         .isInstanceOf(IllegalStateException.class)
                         .hasMessageContaining("finished");
-                String name = files.newFileName("routing");
+                String filePath = files.newFilePath("routing");
                 byte[] payload = model.serialize();
-                ResultEntry router = indexer.writeRoutingModel(files, name, payload);
-                Path modelPath = new Path(directory, name);
+                ResultEntry router = indexer.writeRoutingModel(files, filePath, payload);
+                Path modelPath = new Path(filePath);
                 try (SeekableInputStream in = io.newInputStream(modelPath)) {
                     assertThat(VectorTrainingModelIO.read(in, io.getFileSize(modelPath)))
                             .containsExactly(payload);
@@ -320,10 +392,8 @@ class CentroidVectorGlobalIndexTest {
                     assertThat(empty)
                             .extracting("tempVectorFile", "spillBuffer")
                             .containsOnlyNulls();
-                    ResultEntry result = empty.finish().get(0);
-                    Path path = new Path(directory, result.fileName());
-                    emptyMeta = toIOMeta(io, directory, CentroidIndexMeta.shard(result, 0));
-                    assertThat(io.getFileSize(path)).isEqualTo(8);
+                    assertThat(empty.finish()).isEmpty();
+                    assertThat(io.listStatus(directory)).hasSize(1);
                 } finally {
                     ((Closeable) empty).close();
                 }
@@ -339,7 +409,7 @@ class CentroidVectorGlobalIndexTest {
                             }
                         }
                         ResultEntry result = writer.finish().get(0);
-                        Path path = new Path(directory, result.fileName());
+                        Path path = new Path(result.filePath());
                         if (result.rowCount() > 0) {
                             try (SeekableInputStream in = io.newInputStream(path);
                                     VectorIndexReader local =
@@ -353,7 +423,11 @@ class CentroidVectorGlobalIndexTest {
                                 }
                             }
                         }
-                        metas.add(toIOMeta(io, directory, CentroidIndexMeta.shard(result, c)));
+                        metas.add(
+                                toIOMeta(
+                                        io,
+                                        directory,
+                                        CentroidIndexMeta.shard(result, c, 0, rowCount)));
                     } finally {
                         ((Closeable) writer).close();
                     }
@@ -410,19 +484,23 @@ class CentroidVectorGlobalIndexTest {
                         }
                     };
                 };
-        long rowCount = 101L * (vectors.length - 1) + 1;
+        ResultEntry emptyRouterEntry =
+                CentroidIndexMeta.router(
+                        indexer.writeRoutingModel(files, files.newFilePath("routing"), new byte[0]),
+                        0);
+        GlobalIndexIOMeta emptyRouter = toIOMeta(io, directory, emptyRouterEntry);
         try (GlobalIndexReader reader =
                 new OffsetGlobalIndexReader(
                         indexer.createReader(fileReader, metas, rowCount, null, executor),
                         BASE,
                         BASE + rowCount - 1)) {
             try (GlobalIndexReader empty =
-                    new NativeVectorGlobalIndexReader(
+                    indexer.createReader(
                             fileReader,
-                            Collections.singletonList(emptyMeta),
-                            new ArrayType(new FloatType()),
-                            executor,
-                            type)) {
+                            Collections.singletonList(emptyRouter),
+                            rowCount,
+                            null,
+                            executor)) {
                 assertThat(empty.visitVectorSearch(new VectorSearch(vectors[0], 1, "v")).get())
                         .isEmpty();
                 assertThat(
@@ -553,6 +631,29 @@ class CentroidVectorGlobalIndexTest {
                 }
             }
 
+            GlobalIndexIOMeta farShard = metas.get(1 + centroidByRow[200]);
+            try (GlobalIndexReader sparse =
+                    indexer.createReader(
+                            fileReader,
+                            Arrays.asList(router, farShard),
+                            rowCount,
+                            null,
+                            executor)) {
+                opened.clear();
+                assertThat(
+                                sparse.visitVectorSearch(
+                                                new VectorSearch(vectors[0], 1, "v", search))
+                                        .get(30, TimeUnit.SECONDS))
+                        .isEmpty();
+                assertThat(opened.keySet()).containsExactly(router.filePath());
+                assertThat(
+                                sparse.visitVectorSearch(new VectorSearch(vectors[0], 1, "v"))
+                                        .get(30, TimeUnit.SECONDS))
+                        .isPresent();
+                assertThat(opened.keySet())
+                        .containsExactlyInAnyOrder(router.filePath(), farShard.filePath());
+            }
+
             RoaringNavigableMap64 include = new RoaringNavigableMap64();
             include.add(BASE - 1);
             include.add(BASE + 101L * 200);
@@ -599,8 +700,9 @@ class CentroidVectorGlobalIndexTest {
         NativeCentroidVectorGlobalIndexer indexer =
                 new NativeCentroidVectorGlobalIndexer(
                         new ArrayType(new FloatType()), options, "ivf-flat", 1.0);
+        GlobalIndexFileWriter files = fileWriter(io, directory);
         ResultEntry model =
-                indexer.writeRoutingModel(fileWriter(io, directory), "router", new byte[0]);
+                indexer.writeRoutingModel(files, files.newFilePath("router"), new byte[0]);
         assertThat(model.meta()).isEqualTo(metric.getBytes(StandardCharsets.UTF_8));
         GlobalIndexIOMeta router = toIOMeta(io, directory, CentroidIndexMeta.router(model, 0));
         assertThat(router.fileSize()).isZero();
@@ -647,12 +749,6 @@ class CentroidVectorGlobalIndexTest {
             assertThat(shard.centroid()).isEqualTo(id);
             assertThat(ByteBuffer.wrap(shard.metadata()).getInt()).isEqualTo(1);
             files.add(shard);
-            CentroidIndexFile bitmap = rustFixtureFile("bitmap-" + id, rows);
-            assertThat(bitmap.scalarIndex()).isTrue();
-            assertThat(bitmap.centroid()).isEqualTo(id);
-            assertThat(bitmap.rowCount()).isEqualTo(shard.rowCount());
-            bitmaps.put(id, bitmap);
-            files.add(bitmap);
         }
 
         RowType fields =
@@ -660,6 +756,14 @@ class CentroidVectorGlobalIndexTest {
                         new DataField(2, "status", DataTypes.INT()),
                         new DataField(0, "id", DataTypes.INT()));
         int[] extraFieldIds = {0, 2};
+        for (int fieldId : extraFieldIds) {
+            CentroidIndexFile bitmap = rustFixtureFile("bitmap-" + fieldId, rows);
+            assertThat(bitmap.scalarIndex()).isTrue();
+            assertThat(bitmap.fieldId()).isEqualTo(fieldId);
+            assertThat(bitmap.rowCount()).isEqualTo(5);
+            bitmaps.put(fieldId, bitmap);
+            files.add(bitmap);
+        }
         PredicateBuilder predicates = new PredicateBuilder(fields);
         Predicate filter = PredicateBuilder.or(predicates.equal(1, 2), predicates.isNull(0));
         FileIO io = new LocalFileIO();
@@ -672,14 +776,8 @@ class CentroidVectorGlobalIndexTest {
         try (GlobalIndexReader reader = indexer.createReader(input, files, 5, null, executor)) {
             ((CentroidShardFilterReader) reader)
                     .withShardFilter(
-                            id ->
-                                    CentroidBitmapIndex.match(
-                                            input,
-                                            bitmaps.get(id),
-                                            extraFieldIds,
-                                            fields,
-                                            fields,
-                                            filter));
+                            CentroidBitmapIndex.filter(
+                                    input, bitmaps, fields, fields, filter, 5, router.nlist()));
             OffsetGlobalIndexReader offset = new OffsetGlobalIndexReader(reader, BASE, BASE + 4);
             ScoredGlobalIndexResult result =
                     offset.visitVectorSearch(
@@ -699,7 +797,7 @@ class CentroidVectorGlobalIndexTest {
     private CentroidIndexFile rustFixtureFile(String name, Properties rows) throws IOException {
         java.nio.file.Path file = temp.resolve(name + ".index");
         return (CentroidIndexFile)
-                CentroidIndexMeta.file(
+                CentroidIndexMeta.decode(
                         new Path(file.toUri()),
                         Files.size(file),
                         Long.parseLong(rows.getProperty(name)),
@@ -707,7 +805,7 @@ class CentroidVectorGlobalIndexTest {
     }
 
     @Test
-    void rejectsMissingShardsBeforeOpeningFiles() {
+    void rejectsIncompleteCentroidGroupsBeforeOpeningFiles() {
         CentroidIndexFile router =
                 new CentroidIndexFile(
                         new Path("router"),
@@ -716,21 +814,35 @@ class CentroidVectorGlobalIndexTest {
                         "l2".getBytes(StandardCharsets.UTF_8),
                         true,
                         false,
-                        2);
+                        2,
+                        0,
+                        0);
         CentroidIndexFile shard =
-                new CentroidIndexFile(new Path("shard"), 100, 1, null, false, false, 0);
+                new CentroidIndexFile(new Path("shard"), 100, 1, null, false, false, 2, 0, 1);
+        GlobalIndexFileReader input =
+                file -> {
+                    throw new AssertionError("Opened an invalid group.");
+                };
         assertThatThrownBy(
                         () ->
                                 new NativeCentroidRoutedIndexReader(
-                                        file -> {
-                                            throw new AssertionError("Opened an incomplete group.");
-                                        },
+                                        input,
                                         Arrays.asList(router, shard),
                                         new ArrayType(new FloatType()),
                                         null,
                                         "diskann"))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("do not cover all routing centroids");
+                .hasMessageContaining("Invalid shard centroid 2");
+        assertThatThrownBy(
+                        () ->
+                                new NativeCentroidRoutedIndexReader(
+                                        input,
+                                        Collections.singletonList(router),
+                                        new ArrayType(new FloatType()),
+                                        null,
+                                        "diskann"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Centroid routing model has no vector shards.");
     }
 
     @ParameterizedTest
@@ -849,15 +961,9 @@ class CentroidVectorGlobalIndexTest {
                 assertSameScores(joint, batch.get(1).get(), k);
                 assertSameScores(joint, batch.get(2).get(), k);
             }
+            AtomicInteger clips = new AtomicInteger();
             AtomicInteger serializations = new AtomicInteger();
-            RoaringNavigableMap64 single =
-                    new RoaringNavigableMap64() {
-                        @Override
-                        public byte[] serialize() throws IOException {
-                            serializations.incrementAndGet();
-                            return super.serialize();
-                        }
-                    };
+            RoaringNavigableMap64 single = countFilterWork(clips, serializations);
             single.add(0);
             try (GlobalIndexReader reader =
                     readerIndexer.createReader(input, metas, 32768, null, executor)) {
@@ -882,6 +988,7 @@ class CentroidVectorGlobalIndexTest {
                                                 .containsExactly(0L));
                 // One routing task plus a single batch task for each of the 64 shards.
                 assertThat(worker.getTaskCount() - before).isEqualTo(65);
+                assertThat(clips.get()).isZero();
                 assertThat(serializations.getAndSet(0)).isOne();
             }
             // Qualifying row IDs can include null vectors. With this dense filter, automatic
@@ -906,6 +1013,7 @@ class CentroidVectorGlobalIndexTest {
                                         assertThat(hit.get().results().toArray(1))
                                                 .containsExactly(0L));
                 assertThat(worker.getTaskCount() - before).isEqualTo(65);
+                assertThat(clips.get()).isOne();
                 assertThat(serializations.getAndSet(0)).isOne();
             }
             RoaringNavigableMap64 include = new RoaringNavigableMap64();
@@ -977,7 +1085,9 @@ class CentroidVectorGlobalIndexTest {
         try (VectorTrainingModel model =
                 indexer.trainGlobalModel(
                         64, Collections.singletonList(new TrainingBatch(sample, 64)).iterator())) {
-            ResultEntry routing = indexer.writeRoutingModel(files, "router", model.serialize());
+            ResultEntry routing =
+                    indexer.writeRoutingModel(
+                            files, files.newFilePath("router"), model.serialize());
             metas.add(toIOMeta(io, directory, CentroidIndexMeta.router(routing, model.nlist())));
             NativeCentroidVectorGlobalIndexer smallIndexer = jointIndexer(type, 0);
             Random random = new Random(42);
@@ -998,7 +1108,11 @@ class CentroidVectorGlobalIndexTest {
                             toIOMeta(
                                     io,
                                     directory,
-                                    CentroidIndexMeta.shard(writer.finish().get(0), centroid));
+                                    CentroidIndexMeta.shard(
+                                            writer.finish().get(0),
+                                            centroid,
+                                            0,
+                                            512L * landmarks.length));
                     assertThat(shard.metadata()).hasSize(Integer.BYTES);
                     assertThat(ByteBuffer.wrap(shard.metadata()).getInt())
                             .isEqualTo(i == 63 ? 8 : 64);
@@ -1009,6 +1123,25 @@ class CentroidVectorGlobalIndexTest {
             }
         }
         return metas;
+    }
+
+    private static RoaringNavigableMap64 countFilterWork(
+            AtomicInteger clips, AtomicInteger serializations) {
+        return new RoaringNavigableMap64() {
+            @Override
+            public RoaringNavigableMap64 relativeRange(Range range) {
+                clips.incrementAndGet();
+                RoaringNavigableMap64 clipped = countFilterWork(clips, serializations);
+                clipped.or(super.relativeRange(range));
+                return clipped;
+            }
+
+            @Override
+            public byte[] serialize() throws IOException {
+                serializations.incrementAndGet();
+                return super.serialize();
+            }
+        };
     }
 
     private static void assertSameScores(
@@ -1022,20 +1155,21 @@ class CentroidVectorGlobalIndexTest {
 
     private static GlobalIndexIOMeta toIOMeta(FileIO io, Path directory, ResultEntry entry)
             throws java.io.IOException {
-        Path path = new Path(directory, entry.fileName());
-        return CentroidIndexMeta.file(path, io.getFileSize(path), entry.rowCount(), entry.meta());
+        Path path = new Path(entry.filePath());
+        return CentroidIndexMeta.decode(path, io.getFileSize(path), entry.rowCount(), entry.meta());
     }
 
     private static GlobalIndexFileWriter fileWriter(FileIO io, Path directory) {
         return new GlobalIndexFileWriter() {
             @Override
-            public String newFileName(String prefix) {
-                return prefix + "-" + UUID.randomUUID() + ".index";
+            public String newFilePath(String prefix) {
+                return new Path(directory, prefix + "-" + UUID.randomUUID() + ".index").toString();
             }
 
             @Override
-            public PositionOutputStream newOutputStream(String name) throws java.io.IOException {
-                return io.newOutputStream(new Path(directory, name), false);
+            public PositionOutputStream newOutputStream(String filePath)
+                    throws java.io.IOException {
+                return io.newOutputStream(new Path(filePath), false);
             }
         };
     }

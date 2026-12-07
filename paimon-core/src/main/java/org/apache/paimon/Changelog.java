@@ -66,7 +66,8 @@ public class Changelog extends Snapshot {
                 snapshot.statistics(),
                 snapshot.properties,
                 snapshot.nextRowId,
-                snapshot.operation);
+                snapshot.operation,
+                snapshot.refreshState);
     }
 
     @JsonCreator
@@ -95,7 +96,8 @@ public class Changelog extends Snapshot {
             @JsonProperty(FIELD_STATISTICS) @Nullable String statistics,
             @JsonProperty(FIELD_PROPERTIES) Map<String, String> properties,
             @JsonProperty(FIELD_NEXT_ROW_ID) @Nullable Long nextRowId,
-            @JsonProperty(FIELD_OPERATION) @Nullable Operation operation) {
+            @JsonProperty(FIELD_OPERATION) @Nullable Operation operation,
+            @JsonProperty(FIELD_REFRESH_STATE) @Nullable RefreshState refreshState) {
         super(
                 version,
                 uuid,
@@ -120,7 +122,8 @@ public class Changelog extends Snapshot {
                 statistics,
                 properties,
                 nextRowId,
-                operation);
+                operation,
+                refreshState);
     }
 
     public static Changelog fromJson(String json) {

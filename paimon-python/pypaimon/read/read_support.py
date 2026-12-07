@@ -91,9 +91,11 @@ def to_arrow_batch_reader(
     """Lazily read batches using bounded native split concurrency.
 
     ``parallelism`` follows :meth:`to_arrow`: an explicit value overrides
-    ``read.parallelism``, otherwise the reader auto-scales to the available
-    splits and CPUs. Native workers buffer at most one batch each; batches
-    from different split groups are emitted as they become ready because
+    ``read.parallelism``. When neither is set, the CPU count is the native
+    budget; Core bounds actual workers by independent file groups, which
+    can include multiple groups within one split. Native workers buffer
+    at most one batch each; batches from different split groups are emitted
+    as they become ready because
     table reads do not guarantee row order. Python fallback reads remain
     serial.
     """
@@ -153,10 +155,12 @@ def _try_to_pad_batch_by_schema(
 
     columns = []
     num_rows = batch.num_rows
-    same_order = batch.schema.names == target_schema.names
+    names = batch.schema.names
+    same_order = names == target_schema.names
+    available_names = set(names)
 
     for index, field in enumerate(target_schema):
-        if field.name in batch.schema.names:
+        if field.name in available_names:
             # Result projections may repeat a column. A name lookup is
             # ambiguous even when the batch already has the correct order.
             col = batch.column(index if same_order else field.name)
@@ -248,7 +252,7 @@ def _resolve_blob_parallelism(runtime: Optional[int]) -> int:
 
 
 def _cap_blob_parallelism(cls, workers: int, blob_parallelism: int) -> int:
-    """Shrink per-split blob_parallelism so workers*B <= cap (peak reads)."""
+    """Reduce per-split concurrency toward the budget, keeping at least one."""
     if blob_parallelism <= 1 or workers * blob_parallelism <= cls._MAX_TOTAL_BLOB_WORKERS:
         return blob_parallelism
     return max(1, cls._MAX_TOTAL_BLOB_WORKERS // workers)

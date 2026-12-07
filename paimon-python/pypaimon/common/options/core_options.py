@@ -128,7 +128,6 @@ class CoreOptions:
         "merge-engine",
         "sequence.snapshot-ordering",
         "aggregation.remove-record-on-delete",
-        "partial-update.remove-record-on-delete",
         "partial-update.remove-record-on-sequence-group",
         "rowkind.field",
         "primary-key",
@@ -539,7 +538,7 @@ class CoreOptions:
     BLOB_COPY_BUFFER_SIZE: ConfigOption[MemorySize] = (
         ConfigOptions.key("blob.copy-buffer-size")
         .memory_type()
-        .default_value(MemorySize.of_kibi_bytes(4))
+        .default_value(MemorySize.of_kibi_bytes(256))
         .with_description("Buffer size used when copying BLOB payloads into BLOB files.")
     )
 
@@ -1027,14 +1026,11 @@ class CoreOptions:
         .with_description("Search mode for full-text index queries.")
     )
 
-    GLOBAL_INDEX_EXTERNAL_PATH: ConfigOption[str] = (
-        ConfigOptions.key("global-index.external-path")
+    GLOBAL_INDEX_EXTERNAL_PATHS: ConfigOption[str] = (
+        ConfigOptions.key("global-index.external-paths")
         .string_type()
         .no_default_value()
-        .with_description(
-            "Global index root directory. If not set, global index files are "
-            "stored under the table index directory."
-        )
+        .with_description("Comma-separated global index root directories.")
     )
 
     GLOBAL_INDEX_FILTER_REFINE_FROM_DATA: ConfigOption[bool] = (
@@ -1217,8 +1213,8 @@ class CoreOptions:
         .boolean_type()
         .default_value(False)
         .with_description(
-            "Copy each LeRobot Episode's video packets into a separate MP4 "
-            "payload without re-encoding. Requires PyAV.")
+            "Remux each LeRobot Episode without re-encoding. When false, "
+            "Ray copies task-exclusive MP4s and remuxes shared files by task.")
     )
 
     READ_VIDEO_MAX_OPEN_DECODERS: ConfigOption[int] = (
@@ -1228,6 +1224,13 @@ class CoreOptions:
         .with_description(
             "Maximum cached video decoders per video feature in a PyPaimon "
             "LeRobot DataLoader worker.")
+    )
+
+    READ_VIDEO_MAX_CACHED_FILES: ConfigOption[int] = (
+        ConfigOptions.key("read.video.max-cached-files")
+        .int_type()
+        .default_value(0)
+        .with_description("Maximum cached Arrow S3/OSS video file handles per collator. 0 disables pooling.")
     )
 
     READ_VIDEO_PREFETCH_MAX_BYTES: ConfigOption[int] = (
@@ -1877,16 +1880,21 @@ class CoreOptions:
         global_mode = self.global_index_search_mode()
         return global_mode if global_mode is not None else self.options.get(option, default)
 
-    def global_index_external_path(self, default=None):
-        value = self.options.get(CoreOptions.GLOBAL_INDEX_EXTERNAL_PATH, default)
+    def global_index_external_paths(self) -> List[str]:
+        """Return configured index roots, with a legacy single-URI fallback."""
+        if self.options.contains(self.GLOBAL_INDEX_EXTERNAL_PATHS):
+            values = (self.options.get(self.GLOBAL_INDEX_EXTERNAL_PATHS) or '').split(',')
+            return [path for path in map(str.strip, values) if path]
+
+        value = self.options.to_map().get("global-index.external-path")
         if value is None:
-            return None
+            return []
         value = str(value).strip()
         if not value:
-            return None
+            return []
         if not urlparse(value).scheme:
             raise ValueError("scheme should not be null: %s" % value)
-        return value
+        return [value]
 
     def global_index_thread_num(self) -> Optional[int]:
         return self.options.get(CoreOptions.GLOBAL_INDEX_THREAD_NUM)
@@ -2062,6 +2070,9 @@ class CoreOptions:
 
     def read_video_max_open_decoders(self) -> int:
         return self._positive_video_option(CoreOptions.READ_VIDEO_MAX_OPEN_DECODERS)
+
+    def read_video_max_cached_files(self) -> int:
+        return self._non_negative_video_option(CoreOptions.READ_VIDEO_MAX_CACHED_FILES)
 
     def read_video_decode_parallelism(self) -> int:
         return self._positive_video_option(CoreOptions.READ_VIDEO_DECODE_PARALLELISM)

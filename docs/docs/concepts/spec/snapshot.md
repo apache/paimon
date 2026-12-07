@@ -105,6 +105,7 @@ references serve separate purposes; see the [file relationship diagram](./#metad
 | `watermark` | Long, optional | Input watermark. It can be absent when neither the commit nor earlier state supplies one. |
 | `statistics` | String, optional | Table statistics file name. |
 | `properties` | Map of strings to strings, optional | Additional snapshot properties. |
+| `refreshState` | Object, optional | Materialized table refresh progress. Its `sourceSnapshots` map records applied snapshot IDs by source table name. Distinct inputs to a refresh must have unique table names. |
 | `nextRowId` | Long, optional | Next row ID used by row tracking. |
 
 ## Interpreting Record Counts

@@ -16,8 +16,12 @@
 # under the License.
 
 import unittest
+from datetime import datetime, timedelta, timezone, tzinfo
+from unittest.mock import patch
 
+import pandas as pd
 import pyarrow as pa
+import pytest
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.read.reader.filter_record_batch_reader import (FilterRecordBatchReader)
@@ -37,6 +41,27 @@ class _Batches(RecordBatchReader):
 
 
 class FilterRecordBatchReaderTest(unittest.TestCase):
+    def test_wide_integer_compound_uses_arrow_filtering(self):
+        schema = pa.schema([
+            ('id', pa.int64()), ('name', pa.string()), ('n', pa.int64()),
+        ], metadata={b'source': b'numeric-filter'})
+        batch = pa.RecordBatch.from_arrays([
+            pa.array([1, 2, 3, 4]), pa.array(['hit', 'hit', 'miss', None]),
+            pa.array([1, 2, 3, None]),
+        ], schema=schema)
+        predicate = Predicate('and', None, None, [
+            Predicate('equal', 1, 'name', ['hit']), Predicate('lessThan', 2, 'n', [2 ** 63]),
+        ])
+        reader = FilterRecordBatchReader(_Batches([batch]), predicate)
+        with patch.object(reader, '_filter_batch_by_row', side_effect=AssertionError('Unexpected row fallback')):
+            try:
+                result = reader.read_arrow_batch()
+                self.assertEqual([1, 2], result.column(0).to_pylist())
+                self.assertTrue(result.schema.equals(schema, check_metadata=True))
+                self.assertIsNone(reader.read_arrow_batch())
+            finally:
+                reader.close()
+
     def test_row_filter_uses_logical_field_order_and_preserves_metadata(self):
         schema = pa.schema([
             ('_row_kind', pa.string()), ('id', pa.int64()), ('behavior', pa.string()),
@@ -62,3 +87,280 @@ class FilterRecordBatchReaderTest(unittest.TestCase):
             self.assertIsNone(reader.read_arrow_batch())
         finally:
             reader.close()
+
+
+@pytest.fixture
+def timestamp_batch():
+    start = pd.Timestamp('2026-01-01').value
+    return pa.RecordBatch.from_arrays([
+        pa.array(['+I', '+I', '-U', '+I']), pa.array([1, 2, 3, 4]),
+        pa.array(['keep', 'keep', 'drop', 'keep']),
+        pa.array([start, start + 1, start + 1000, None], type=pa.timestamp('ns')),
+    ], schema=pa.schema([
+        ('_row_kind', pa.string()), ('id', pa.int64()), ('name', pa.string()),
+        ('ts', pa.timestamp('ns')),
+    ], metadata={b'source': b'timestamp-filter'}))
+
+
+@pytest.mark.parametrize('method,offsets,expected', [
+    ('equal', [0], [1]), ('equal', [1], [2]), ('notEqual', [1], [1]),
+    ('lessThan', [1], [1]), ('lessOrEqual', [0], [1]),
+    ('greaterThan', [0], [2]), ('greaterOrEqual', [1], [2]),
+    ('in', [1, None], [2]), ('notIn', [1], [1]), ('notIn', [1, None], []),
+    ('between', [1, 999], [2]), ('notBetween', [1, 999], [1]),
+    ('isNull', [], [4]), ('isNotNull', [], [1, 2]),
+])
+def test_row_filter_timestamp_comparisons(timestamp_batch, method, offsets, expected):
+    literals = [None if offset is None else pd.Timestamp('2026-01-01') + pd.Timedelta(offset, unit='ns')
+                for offset in offsets]
+    leaf = Predicate(method, 2, 'ts', literals)
+    children = [Predicate('like', 1, 'name', ['k%p']), leaf]
+    predicate = Predicate('and', None, None, children)
+    reader = FilterRecordBatchReader(_Batches([timestamp_batch]), predicate)
+    try:
+        result = reader.read_arrow_batch()
+        assert ([] if result is None else result.column('id').to_pylist()) == expected
+        if result is not None:
+            assert result.equals(timestamp_batch.take(pa.array([i - 1 for i in expected])))
+            assert result.schema.equals(timestamp_batch.schema, check_metadata=True)
+        assert predicate.literals is children
+        assert leaf.literals is literals
+        assert all(value is None or isinstance(value, pd.Timestamp) for value in literals)
+        assert reader.read_arrow_batch() is None
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize('method,pattern', [
+    ('like', 'keep'), ('like', 'k%p'), ('startsWith', 'k'),
+    ('endsWith', 'p'), ('contains', 'ee'),
+])
+def test_row_filter_timestamp_string_predicates(timestamp_batch, method, pattern):
+    predicate = Predicate('and', None, None, [
+        Predicate(method, 1, 'name', [pattern]),
+        Predicate('equal', 2, 'ts', [datetime(2026, 1, 1)]),
+    ])
+    reader = FilterRecordBatchReader(_Batches([timestamp_batch]), predicate)
+    assert reader.read_arrow_batch().column('id').to_pylist() == [1]
+    reader.close()
+
+
+@pytest.mark.parametrize('unit,raw,literal', [
+    ('ns', -(2 ** 63), pa.scalar(-(2 ** 63), type=pa.timestamp('ns'))),
+    ('ns', -(2 ** 63) + 1, pa.scalar(-(2 ** 63) + 1, type=pa.timestamp('ns'))),
+    ('ns', 2 ** 63 - 2, pa.scalar(2 ** 63 - 2, type=pa.timestamp('ns'))),
+    ('ns', -1, pd.Timestamp(-1, unit='ns')),
+    ('s', -62135596800, datetime(1, 1, 1)),
+    ('ms', 253402300798000, datetime(9999, 12, 31, 23, 59, 58)),
+    ('us', 253402300799999998, datetime(9999, 12, 31, 23, 59, 59, 999998)),
+])
+def test_row_filter_timestamp_boundaries(unit, raw, literal):
+    batch = pa.RecordBatch.from_arrays([
+        pa.array(['keep', 'keep', 'keep']), pa.array([raw, raw + 1, None], type=pa.timestamp(unit)),
+    ], ['name', 'ts'])
+    predicate = Predicate('and', None, None, [
+        Predicate('like', 0, 'name', ['k%p']), Predicate('equal', 1, 'ts', [literal]),
+    ])
+    reader = FilterRecordBatchReader(_Batches([batch]), predicate)
+    result = reader.read_arrow_batch()
+    assert result is not None
+    assert result.column('ts').cast(pa.int64()).to_pylist() == [raw]
+    reader.close()
+
+
+@pytest.mark.parametrize('unit', ['s', 'ms', 'us', 'ns'])
+@pytest.mark.parametrize('tz', [None, 'UTC'])
+def test_row_filter_timestamp_units_and_timezones(unit, tz):
+    batch = pa.RecordBatch.from_arrays([
+        pa.array(['keep'] * 4), pa.array([-1, 0, 1, None], type=pa.timestamp(unit, tz=tz)),
+    ], ['name', 'ts'])
+    instant = pd.Timestamp(1, unit='ns', tz=tz)
+    if tz is not None:
+        instant = instant.tz_convert('Asia/Shanghai')
+    predicate = Predicate('and', None, None, [
+        Predicate('like', 0, 'name', ['keep']), Predicate('lessThan', 1, 'ts', [instant]),
+    ])
+    reader = FilterRecordBatchReader(_Batches([batch]), predicate)
+    assert reader.read_arrow_batch().column('ts').cast(pa.int64()).to_pylist() == [-1, 0]
+    reader.close()
+
+
+@pytest.mark.parametrize('literal', [
+    pa.scalar(1, type=pa.timestamp('s')), pa.scalar(1000, type=pa.timestamp('ms')),
+    pa.scalar(1000000, type=pa.timestamp('us')), pa.scalar(1000000000, type=pa.timestamp('ns')),
+    pa.scalar(None, type=pa.timestamp('ns')),
+    datetime(1970, 1, 1, 8, 0, 1, tzinfo=timezone(timedelta(hours=8))),
+])
+def test_row_filter_timestamp_literal_units_and_null(literal):
+    batch = pa.RecordBatch.from_arrays([
+        pa.array(['keep'] * 3), pa.array([1000000000, 1000000001, None], type=pa.timestamp('ns', tz='UTC')),
+    ], ['name', 'ts'])
+    if isinstance(literal, pa.TimestampScalar):
+        literal = pa.scalar(literal.value if literal.is_valid else None,
+                            type=pa.timestamp(literal.type.unit, tz='Asia/Shanghai'))
+    predicate = Predicate('and', None, None, [
+        Predicate('like', 0, 'name', ['keep']), Predicate('in', 1, 'ts', [literal]),
+    ])
+    reader = FilterRecordBatchReader(_Batches([batch]), predicate)
+    result = reader.read_arrow_batch()
+    if isinstance(literal, pa.TimestampScalar) and not literal.is_valid:
+        assert result is None
+    else:
+        assert result.column('ts').cast(pa.int64()).to_pylist() == [1000000000]
+    reader.close()
+
+
+@pytest.mark.parametrize('large', [False, True])
+def test_row_filter_timestamp_or_and_large_tree(timestamp_batch, large):
+    literal = pd.Timestamp('2026-01-01') + pd.Timedelta(1, unit='ns')
+    leaf = Predicate('equal', 2, 'ts', [literal])
+    children = ([leaf] * 257 if large else [
+        Predicate('and', None, None, [Predicate('like', 1, 'name', ['k%p']), leaf]),
+        Predicate('isNull', 2, 'ts', []),
+    ])
+    reader = FilterRecordBatchReader(_Batches([timestamp_batch]), Predicate('or', None, None, children))
+    assert reader.read_arrow_batch().column('id').to_pylist() == ([2] if large else [2, 4])
+    assert leaf.literals == [literal]
+    reader.close()
+
+
+def test_row_filter_timestamp_filter_view_and_field_order(timestamp_batch):
+    start = pd.Timestamp('2026-01-01').value
+    view = pa.RecordBatch.from_arrays([
+        timestamp_batch.column('name'),
+        pa.array([start + 1, start + 2, start + 1001, None], type=pa.timestamp('ns')),
+        timestamp_batch.column('id'),
+    ], ['name', 'ts', 'id'])
+    predicate = Predicate('and', None, None, [
+        Predicate('like', 1, 'name', ['keep']),
+        Predicate('equal', 0, 'ts', [pd.Timestamp(start + 1, unit='ns')]),
+    ])
+    source = _Batches([timestamp_batch.slice(2, 1), timestamp_batch])
+    reader = FilterRecordBatchReader(source, predicate, field_names=['ts', 'name', 'id'],
+                                     filter_view=lambda batch: view.slice(2, 1) if batch.num_rows == 1 else view)
+    assert reader.read_arrow_batch().equals(timestamp_batch.slice(0, 1))
+    assert reader.read_arrow_batch() is None
+    reader.close()
+
+
+@pytest.mark.parametrize('literal', ['2026-01-01', 0, pd.NaT,
+                                     datetime(2026, 1, 1, tzinfo=timezone(timedelta(hours=8)))])
+def test_row_filter_timestamp_incompatible_literals_keep_short_circuit(timestamp_batch, literal):
+    # One incompatible leaf must keep the whole field on its original comparison path.
+    predicate = Predicate('or', None, None, [
+        Predicate('like', 1, 'name', ['keep']),
+        Predicate('and', None, None, [
+            Predicate('equal', 2, 'ts', [literal]),
+            Predicate('greaterThan', 2, 'ts', [datetime(2026, 1, 1)]),
+        ]),
+    ])
+    reader = FilterRecordBatchReader(_Batches([timestamp_batch]), predicate)
+    assert reader.read_arrow_batch().column('id').to_pylist() == [1, 2, 4]
+    reader.close()
+
+
+def test_row_filter_timestamp_offset_failure_keeps_short_circuit(timestamp_batch):
+    class UnrepresentableOffset(tzinfo):
+        def utcoffset(self, value):
+            # Real local time zones can overflow while evaluating datetime.min.
+            raise OverflowError('date value out of range')
+
+    literal = datetime.min.replace(tzinfo=UnrepresentableOffset())
+    predicate = Predicate('or', None, None, [
+        Predicate('like', 1, 'name', ['keep']),
+        Predicate('equal', 2, 'ts', [literal]),
+    ])
+    reader = FilterRecordBatchReader(_Batches([timestamp_batch.slice(0, 2)]), predicate)
+    assert reader.read_arrow_batch().column('id').to_pylist() == [1, 2]
+    reader.close()
+    # When the branch is reached, preserve the original comparison error.
+    reader = FilterRecordBatchReader(_Batches([timestamp_batch.slice(2, 1)]), predicate)
+    with pytest.raises(OverflowError, match='date value out of range'):
+        reader.read_arrow_batch()
+    reader.close()
+
+
+def test_row_filter_reuses_timestamp_literals_across_batches():
+    offsets = []
+
+    class CountingDatetime(datetime):
+        def utcoffset(self):
+            offsets.append(self)
+            return None
+
+    predicate = Predicate('and', None, None, [
+        Predicate('like', 0, 'name', ['k%p']),
+        Predicate('in', 1, 'ts', [CountingDatetime(1970, 1, 1, microsecond=1)]),
+    ])
+    batches = [pa.RecordBatch.from_arrays([
+        pa.array(['keep', 'keep']), pa.array([1, 1000], type=pa.timestamp(unit)),
+        pa.array([0, 0], type=pa.timestamp(extra_unit)),
+    ], ['name', 'ts', 'unused']) for unit, extra_unit in (('ns', 'ms'), ('ns', 'us'), ('us', 'us'), ('ns', 'ms'))]
+    reader = FilterRecordBatchReader(_Batches(batches), predicate)
+    calls = []
+    for expected in (1000, 1000, 1, 1000):
+        assert reader.read_arrow_batch().column('ts').cast(pa.int64()).to_pylist() == [expected]
+        calls.append(len(offsets))
+    assert calls[1] == calls[0]
+    assert calls[3] == calls[2]
+    reader.close()
+
+
+@pytest.mark.parametrize('method,has_null,expected', [
+    ('in', True, [1]), ('notIn', False, [-1, 0]), ('notIn', True, []),
+])
+def test_row_filter_skips_subunit_membership_literals(monkeypatch, method, has_null, expected):
+    batch = pa.RecordBatch.from_arrays([
+        pa.array(['keep'] * 4), pa.array([-1, 0, 1, None], type=pa.timestamp('us')),
+    ], ['name', 'ts'])
+    values = [pd.Timestamp(-1, unit='ns'), pd.Timestamp(1, unit='ns'), pd.Timestamp(1000, unit='ns')]
+    if has_null:
+        values.append(None)
+    predicate = Predicate('and', None, None, [
+        Predicate('like', 0, 'name', ['k%p']), Predicate(method, 1, 'ts', values),
+    ])
+    tester = Predicate.testers[method]
+    compare = tester.test_by_value
+
+    def check_candidates(value, literals):
+        assert len(literals) == 1 + has_null
+        return compare(value, literals)
+
+    monkeypatch.setattr(tester, 'test_by_value', check_candidates)
+    reader = FilterRecordBatchReader(_Batches([batch]), predicate)
+    result = reader.read_arrow_batch()
+    assert ([] if result is None else result.column('ts').cast(pa.int64()).to_pylist()) == expected
+    reader.close()
+
+
+def test_row_filter_ignores_unreferenced_timestamp(timestamp_batch, monkeypatch):
+    predicate = Predicate('like', 1, 'name', ['k%p'])
+    reader = FilterRecordBatchReader(_Batches([timestamp_batch]), predicate)
+
+    def unexpected_copy(*args):
+        pytest.fail('A projected timestamp outside the predicate should not cause a predicate copy')
+
+    monkeypatch.setattr(Predicate, 'new_literals', unexpected_copy)
+    assert reader.read_arrow_batch().column('id').to_pylist() == [1, 2, 4]
+    reader.close()
+
+
+@pytest.mark.parametrize('unit,method,literals,expected', [
+    ('ns', 'equal', [datetime(1970, 1, 1)], [0]),
+    ('us', 'isNotNull', [], [0, 1]),
+])
+def test_row_filter_timestamp_keeps_indexed_row_access(monkeypatch, unit, method, literals, expected):
+    class IndexedRow(tuple):
+        def __iter__(self):
+            pytest.fail('Timestamp filtering should only access the fields used by the predicate')
+
+    batch = pa.RecordBatch.from_arrays([
+        pa.array(['keep'] * 3), pa.array([0, 1, None], type=pa.timestamp(unit)),
+    ], ['name', 'ts'])
+    predicate = Predicate('and', None, None, [
+        Predicate('like', 0, 'name', ['k%p']), Predicate(method, 1, 'ts', literals),
+    ])
+    reader = FilterRecordBatchReader(_Batches([batch]), predicate)
+    monkeypatch.setattr(reader, '_iter_df_rows', lambda df: map(IndexedRow, df.rows()))
+    assert reader.read_arrow_batch().column('ts').cast(pa.int64()).to_pylist() == expected
+    reader.close()

@@ -116,19 +116,17 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
                 valueType,
                 extractor,
                 mfFactory,
-                name(),
+                identifier(),
                 catalogEnvironment);
     }
 
     @Override
     protected SplitGenerator splitGenerator() {
-        CoreOptions options = store().options();
+        KeyValueFileStore store = store();
         return new MergeTreeSplitGenerator(
-                store().newKeyComparator(),
-                options.splitTargetSize(),
-                options.splitOpenFileCost(),
-                options.deletionVectorsEnabled(),
-                options.mergeEngine());
+                store.newKeyComparator(),
+                store.options(),
+                schema().logicalTrimmedPrimaryKeysType());
     }
 
     @Override

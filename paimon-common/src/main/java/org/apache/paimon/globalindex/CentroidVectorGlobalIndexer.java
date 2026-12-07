@@ -18,6 +18,7 @@
 
 package org.apache.paimon.globalindex;
 
+import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.options.Options;
 
@@ -42,8 +43,14 @@ public interface CentroidVectorGlobalIndexer extends VectorGlobalIndexer {
     }
 
     /** Persist the trained router and return the model entry with its underlying index metadata. */
-    ResultEntry writeRoutingModel(GlobalIndexFileWriter io, String name, byte[] payload)
+    ResultEntry writeRoutingModel(GlobalIndexFileWriter io, String filePath, byte[] payload)
             throws IOException;
+
+    /** Read the persisted router for building additional shards. */
+    byte[] readRoutingModel(GlobalIndexFileReader io, CentroidIndexFile file) throws IOException;
+
+    /** Use the routing model's persisted build settings for new shards. */
+    CentroidVectorGlobalIndexer forRoutingModel(byte[] payload, byte[] modelMetadata);
 
     /** Open an independently trained local index for the assigned centroid. */
     GlobalIndexSingleColumnWriter createCentroidWriter(GlobalIndexFileWriter fileWriter);

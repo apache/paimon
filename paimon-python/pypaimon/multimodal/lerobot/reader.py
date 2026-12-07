@@ -20,7 +20,6 @@
 import os
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.multimodal.table import _time_travel_table
 from pypaimon.read.query_auth_split import QueryAuthSplit
 
 
@@ -34,6 +33,8 @@ class _PaimonTableFrameReader:
         self._table = configure_indexed_read(self._table)
         snapshot = self._table.snapshot_manager().get_snapshot_by_id(
             self.snapshot_id)
+        # Keep the schema used to plan the read. A live ALTER can publish a
+        # wider schema before an append commits any file under that schema.
         self._table = self._table._copy_with_snapshot(snapshot)
         self.num_rows = snapshot.next_row_id
         self.file_io = self._table.file_io
@@ -145,7 +146,7 @@ class _FrameLocator:
                 self._split_ranges,
                 self._split_range_index,
                 Range.sort_and_merge_overlap(ranges, True),
-            ), bool(unindexed)
+            ), bool(unindexed) or not evaluation.result.is_exact()
         except RuntimeError:
             raise
         except Exception as error:
@@ -223,9 +224,6 @@ def _indexed_read_table(raw_table, projection):
             "filters or column masking.")
     if plan.snapshot_id is None:
         raise ValueError("Paimon LeRobot frames table has no snapshot.")
-    if read_table.options.scan_tag_name() is None:
-        read_table = _time_travel_table(
-            read_table, snapshot_id=plan.snapshot_id)
     return read_table, plan.snapshot_id, splits
 
 

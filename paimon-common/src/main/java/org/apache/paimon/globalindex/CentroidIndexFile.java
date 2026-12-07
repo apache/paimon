@@ -19,6 +19,8 @@
 package org.apache.paimon.globalindex;
 
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import javax.annotation.Nullable;
 
@@ -30,6 +32,8 @@ public final class CentroidIndexFile extends GlobalIndexIOMeta {
     private final boolean routingModel;
     private final boolean scalarIndex;
     private final int countOrId;
+    private final long rowIdOffset;
+    private final long rowRangeSize;
 
     public CentroidIndexFile(
             Path path,
@@ -38,11 +42,15 @@ public final class CentroidIndexFile extends GlobalIndexIOMeta {
             @Nullable byte[] payload,
             boolean routingModel,
             boolean scalarIndex,
-            int countOrId) {
+            int countOrId,
+            long rowIdOffset,
+            long rowRangeSize) {
         super(path, size, rows, payload);
         this.routingModel = routingModel;
         this.scalarIndex = scalarIndex;
         this.countOrId = countOrId;
+        this.rowIdOffset = rowIdOffset;
+        this.rowRangeSize = rowRangeSize;
     }
 
     public boolean routingModel() {
@@ -63,10 +71,42 @@ public final class CentroidIndexFile extends GlobalIndexIOMeta {
 
     /** Centroid to which this shard belongs. */
     public int centroid() {
-        if (routingModel) {
+        if (routingModel || scalarIndex) {
             throw new IllegalStateException("Expected a centroid shard.");
         }
         return countOrId;
+    }
+
+    /** Table field indexed by this Bitmap. */
+    public int fieldId() {
+        if (!scalarIndex) {
+            throw new IllegalStateException("Expected a centroid bitmap.");
+        }
+        return countOrId;
+    }
+
+    /** Offset of the file's first row ID from the start of the index's range. */
+    public long rowIdOffset() {
+        return rowIdOffset;
+    }
+
+    /** Size of a shard or Bitmap's source range, or zero for a router. */
+    public long rowRangeSize() {
+        return rowRangeSize;
+    }
+
+    /** Select and translate index-relative row IDs to a shard's local row IDs. */
+    public RoaringNavigableMap64 localRowIds(RoaringNavigableMap64 rows) {
+        if (rows.isEmpty()) {
+            return rows;
+        }
+        if (rowIdOffset == 0) {
+            long last = rows.last();
+            if (last >= 0 && last < rowRangeSize) {
+                return rows;
+            }
+        }
+        return rows.relativeRange(new Range(rowIdOffset, rowIdOffset + rowRangeSize - 1));
     }
 
     @Override
@@ -77,11 +117,14 @@ public final class CentroidIndexFile extends GlobalIndexIOMeta {
         CentroidIndexFile file = (CentroidIndexFile) other;
         return routingModel == file.routingModel
                 && scalarIndex == file.scalarIndex
-                && countOrId == file.countOrId;
+                && countOrId == file.countOrId
+                && rowIdOffset == file.rowIdOffset
+                && rowRangeSize == file.rowRangeSize;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), routingModel, scalarIndex, countOrId);
+        return Objects.hash(
+                super.hashCode(), routingModel, scalarIndex, countOrId, rowIdOffset, rowRangeSize);
     }
 }

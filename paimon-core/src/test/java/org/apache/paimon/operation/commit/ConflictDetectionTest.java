@@ -54,6 +54,7 @@ import org.apache.paimon.utils.SnapshotManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
@@ -1215,6 +1216,59 @@ class ConflictDetectionTest {
                 .hasMessageContaining("Row ID existence conflict");
     }
 
+    @ParameterizedTest
+    @EnumSource(
+            value = Snapshot.CommitKind.class,
+            names = {"APPEND", "OVERWRITE"})
+    void testMaterializedTableRefreshImportsRowIds(Snapshot.CommitKind kind) {
+        DataEvolutionConflictDetection detection = createConflictDetection();
+        Snapshot latest = mock(Snapshot.class);
+        when(latest.commitUser()).thenReturn("previous-writer");
+        when(latest.nextRowId()).thenReturn(20L);
+        List<SimpleFileEntry> base =
+                Collections.singletonList(createFileEntryWithRowId("current", ADD, 10L, 10L));
+        SimpleFileEntry imported = createFileEntryWithRowId("imported", ADD, 0L, 10L);
+        List<SimpleFileEntry> additions = Collections.singletonList(imported);
+
+        assertThat(
+                        detection.checkConflicts(
+                                latest, base, additions, Collections.emptyList(), null, kind))
+                .hasValueSatisfying(
+                        e -> assertThat(e).isInstanceOf(RowIdExistenceConflictException.class));
+
+        detection.setMaterializedTableRefresh(true);
+        assertThat(
+                        detection.checkConflicts(
+                                latest, base, additions, Collections.emptyList(), null, kind))
+                .isEmpty();
+        assertThat(
+                        detection.checkConflicts(
+                                latest,
+                                base,
+                                additions,
+                                Collections.emptyList(),
+                                null,
+                                Snapshot.CommitKind.COMPACT))
+                .hasValueSatisfying(
+                        e -> assertThat(e).isInstanceOf(RowIdExistenceConflictException.class));
+
+        assertThat(
+                        detection.checkConflicts(
+                                latest,
+                                base,
+                                Arrays.asList(
+                                        imported,
+                                        createFileEntryWithRowId("overlapping", ADD, 5L, 10L)),
+                                Collections.emptyList(),
+                                null,
+                                kind))
+                .hasValueSatisfying(
+                        e ->
+                                assertThat(e)
+                                        .isInstanceOf(
+                                                DataEvolutionRowRangeConflictException.class));
+    }
+
     @Test
     void testCheckRowIdExistenceBaseFileRewritten() {
         DataEvolutionConflictDetection detection = createConflictDetection();
@@ -2296,6 +2350,7 @@ class ConflictDetectionTest {
                 id,
                 0,
                 0,
+                null,
                 null,
                 null,
                 null,

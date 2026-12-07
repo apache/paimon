@@ -36,7 +36,14 @@ from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.table.row.internal_row import InternalRow
 
 
+_TIMESTAMP_UNIT_SCALE = {'s': 9, 'ms': 6, 'us': 3, 'ns': 0}
+
+
 def _combine_arrow_expressions(expressions, combine):
+    # Callers may use the result for exact row filtering. Even for AND,
+    # a partial expression would require separately evaluating the residual.
+    if any(expression is None for expression in expressions):
+        return None
     while len(expressions) > 1:
         next_level = []
         for index in range(0, len(expressions), 2):
@@ -51,15 +58,26 @@ def _combine_arrow_expressions(expressions, combine):
 
 
 def _timestamp_literal_in_field_units(value, unit):
-    """Express a datetime exactly in column units without a bounded ns cast."""
+    """Express a timestamp literal exactly in column units without a bounded ns cast."""
     if value is None:
         return None
-    micros = calendar.timegm(value.timetuple()) * 1000000 + value.microsecond
-    offset = value.utcoffset()
-    if offset is not None:
-        micros -= (offset.days * 86400 + offset.seconds) * 1000000 + offset.microseconds
-    nanos = micros * 1000 + getattr(value, 'nanosecond', 0)
-    scale = {'s': 9, 'ms': 6, 'us': 3, 'ns': 0}[unit]
+    if isinstance(value, pyarrow.TimestampScalar):
+        if not value.is_valid:
+            return None
+        nanos = value.value * 10 ** _TIMESTAMP_UNIT_SCALE[value.type.unit]
+    else:
+        # timetuple() also calls dst(), which a fixed-offset tzinfo need not supply.
+        seconds = calendar.timegm((value.year, value.month, value.day, value.hour, value.minute, value.second))
+        micros = seconds * 1000000 + value.microsecond
+        offset = value.utcoffset()
+        if offset is not None:
+            micros -= (offset.days * 86400 + offset.seconds) * 1000000 + offset.microseconds
+        # Some datetime subclasses include the microseconds in their nanosecond attribute.
+        nanos = micros * 1000 + (getattr(value, 'nanosecond', 0) % 1000)
+    scale = _TIMESTAMP_UNIT_SCALE[unit]
+    ticks, remainder = divmod(nanos, 10 ** scale)
+    if not remainder:
+        return ticks
     return Decimal((int(nanos < 0), tuple(int(digit) for digit in str(abs(nanos))), -scale))
 
 
@@ -226,6 +244,17 @@ class Predicate:
         literals = self.literals
         if schema is not None and self.field in schema.names:
             field_type = schema.field(self.field).type
+            if (pyarrow.types.is_integer(field_type) and literals
+                    and all(value is None or (isinstance(value, int) and not isinstance(value, bool))
+                            for value in literals)
+                    and any(value is not None and not -2 ** 63 <= value < 2 ** 63 for value in literals)
+                    and self.method in ('equal', 'notEqual', 'lessThan', 'lessOrEqual', 'greaterThan',
+                                        'greaterOrEqual', 'in', 'notIn', 'between', 'notBetween')):
+                # Arrow infers Python integers as int64. Compare wide literals
+                # exactly using a decimal type that fits every integer column.
+                integer_type = pyarrow.decimal128(20, 0)
+                return decimal_arrow_expression(
+                    field.cast(integer_type), integer_type, self.method, literals)
             if (pyarrow.types.is_timestamp(field_type) and literals
                     and any(getattr(value, 'nanosecond', 0) for value in literals)
                     and all(value is None or (isinstance(value, datetime)
@@ -581,6 +610,20 @@ class IsNotNull(Tester):
         return val.is_valid()
 
 
+class IsNaN(Tester):
+    name = "isNaN"
+
+    def test_by_value(self, val, literals) -> bool:
+        return _is_nan(val)
+
+    def test_by_stats(self, min_v, max_v, literals) -> bool:
+        # Finite bounds can omit NaN values.
+        return True
+
+    def test_by_arrow(self, val, literals):
+        return None
+
+
 class NotBetween(Tester):
     name = "notBetween"
     literal_arity = 2
@@ -604,6 +647,7 @@ class NotBetween(Tester):
 class Like(Tester):
     name = "like"
     literal_arity = 1
+    negated = False
 
     @staticmethod
     def _sql_like_to_regex(pattern: str, escape_char: str = '\\') -> str:
@@ -641,10 +685,16 @@ class Like(Tester):
         if not isinstance(val, str):
             return False
         pattern = self._sql_like_to_regex(str(literals[0]))
-        return bool(re.fullmatch(pattern, val))
+        matches = re.fullmatch(pattern, val) is not None
+        return not matches if self.negated else matches
 
     def test_by_stats(self, min_v, max_v, literals) -> bool:
         return not _null_literal(literals)
 
     def test_by_arrow(self, val, literals) -> bool:
         return True
+
+
+class NotLike(Like):
+    name = "notLike"
+    negated = True

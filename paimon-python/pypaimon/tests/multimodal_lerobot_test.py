@@ -64,15 +64,16 @@ from pypaimon.multimodal.lerobot.dataset import (
     _stack_visual_windows,
     _torch_row,
 )
-from pypaimon.multimodal.lerobot.api import _create_target_table
+from pypaimon.multimodal.lerobot.api import _create_target_table, _plan_target_table
 from pypaimon.multimodal.lerobot.metadata import (
     _append_arrow_tables,
     _companion_identifier,
     _dataset_fps,
+    _episode_task_indices,
     _integer,
+    _json_value,
     _load_dataset_metadata,
     _managed_table_options,
-    _metadata_table,
     _subtask_indices,
     _validated_episode_tables,
 )
@@ -193,6 +194,11 @@ def _configure_uint8_transform_worker(unused_worker_id):
 
 
 class LeRobotValidationTest(unittest.TestCase):
+
+    def test_episode_task_indices_deduplicate_only_for_validation(self):
+        names = ["A", "B", "B"]
+        self.assertEqual([13, 14], _episode_task_indices(names, {"A": 13, "B": 14}, 0))
+        self.assertEqual(["A", "B", "B"], names)
 
     def test_dataset_fps_accepts_integral_numbers(self):
         for value in (30, 30.0, np.int64(30), np.float32(30), np.float64(30), np.longdouble(30)):
@@ -1060,7 +1066,8 @@ class LeRobotValidationTest(unittest.TestCase):
             with self.subTest(configured=configured):
                 options = {} if configured is None else {
                     option: configured, "read.video.codec-threads": configured,
-                    "read.video.prefetch-max-bytes": configured}
+                    "read.video.prefetch-max-bytes": configured,
+                    "read.video.max-cached-files": configured}
                 frames = SimpleNamespace(
                     options=CoreOptions(Options(options)))
                 rows = SimpleNamespace(
@@ -1077,6 +1084,8 @@ class LeRobotValidationTest(unittest.TestCase):
                         c.max_open_videos for c in dataset.reader._video_collators])
                     self.assertEqual([0 if configured is None else 2] * 2, [
                         c.prefetch_max_bytes for c in dataset.reader._video_collators])
+                    self.assertEqual([0 if configured is None else 2] * 2, [
+                        c._max_cached_video_files for c in dataset.reader._video_collators])
                     self.assertEqual([1 if configured is None else 2] * 2, [
                         c.decoder_factory.keywords["codec_threads"]
                         for c in dataset.reader._video_collators])
@@ -1604,6 +1613,22 @@ class LeRobotValidationTest(unittest.TestCase):
         dataset.close()
         self.assertTrue(reader.closed)
 
+        for source_features in ({}, {"features": {"timestamp": {"shape": [1]}}}):
+            with self.subTest(source_features=source_features):
+                source_info = {"fps": 10, "total_episodes": 1, "total_frames": 3,
+                               **source_features}
+                source_metadata = dict(
+                    metadata,
+                    datasets=[{"id": "01900000-0000-7000-8000-000000000000",
+                               "info_json": json.dumps(source_info)}],
+                    episodes=[dict(metadata["episodes"][0], dataset_index=0)],
+                )
+                legacy_reader = Reader(source_metadata, tolerance_s=0)
+                try:
+                    self.assertEqual(float(np.float32(0.1)), legacy_reader[1]["timestamp"].item())
+                finally:
+                    legacy_reader.close()
+
     def test_dataset_does_not_proxy_pickle_protocol(self):
         dataset = pmm.PaimonLeRobotDataset(_PickleDatasetReader(7))
         with self.assertRaises(AttributeError):
@@ -1619,13 +1644,7 @@ class LeRobotValidationTest(unittest.TestCase):
             "count": 2 ** 64,
             "custom": {"labels": ["pick", None], "enabled": True},
         }
-        table = _metadata_table(values)
-        self.assertEqual(pa.schema([("key", pa.string()), ("value", pa.string())]),
-                         table.schema)
-        self.assertEqual(values, {
-            row["key"]: json.loads(row["value"])
-            for row in table.to_pylist()
-        })
+        self.assertEqual(values, _json_value(values))
 
     def test_invalid_training_tag_fails_before_catalog_access(self):
         for tag_name in (None, 1, "", " ", "a/b", "a\\b", "a\x00b"):
@@ -1638,6 +1657,9 @@ class LeRobotValidationTest(unittest.TestCase):
 
     def test_import_validates_tag_before_source_access(self):
         connection = Mock()
+        target = Identifier("default", "robot")
+        connection._identifier.return_value = target.get_full_name()
+        connection.catalog.get_table.side_effect = TableNotExistException(target)
         with patch("pypaimon.multimodal.lerobot.aggregate._resolved_source",
                    side_effect=RuntimeError("source accessed")) as resolve:
             for tag_name in (1, "", " ", "a/b", "a\\b", "a\x00b"):
@@ -2727,9 +2749,14 @@ class LeRobotValidationTest(unittest.TestCase):
             "task_index": {"dtype": "int64", "shape": [1]},
         }
         _validate_v3_required_features({"features": features})
+        _validate_v3_required_features({"features": {
+            **features, "timestamp": {"dtype": "float64", "shape": [1]},
+        }})
 
         for name, replacement in (
-                ("timestamp", {"dtype": "float64", "shape": [1]}),
+                ("timestamp", {"dtype": "float16", "shape": [1]}),
+                ("timestamp", {"dtype": "int64", "shape": [1]}),
+                ("timestamp", {"dtype": "float64", "shape": [2]}),
                 ("frame_index", {"dtype": "int32", "shape": [1]}),
                 ("episode_index", {"dtype": "int64", "shape": [2]})):
             with self.subTest(name=name):
@@ -2835,26 +2862,24 @@ class LeRobotValidationTest(unittest.TestCase):
                 "warehouse": str(temp_dir / "warehouse"),
             })
             schema = _schema_from_info(info)
-            metadata = {"stats_table": None, "subtasks_table": None}
 
             with self.assertRaisesRegex(ValueError, "do not match"):
-                _create_target_table(
+                _plan_target_table(
                     connection,
                     "conflict",
                     schema,
                     options={"video-frame-field": "camera_a"},
-                    metadata=metadata,
                     video_fields=("camera_a", "camera_b"),
                 )
 
-            table = _create_target_table(
+            identifier, table_schema = _plan_target_table(
                 connection,
                 "reordered",
                 schema,
                 options={"video-frame-field": "camera_b,camera_a"},
-                metadata=metadata,
                 video_fields=("camera_a", "camera_b"),
             )
+            table = _create_target_table(connection, identifier, table_schema)
             self.assertEqual(
                 {"camera_a", "camera_b"},
                 table.raw_table.options.video_frame_fields(),
@@ -2876,12 +2901,11 @@ class LeRobotValidationTest(unittest.TestCase):
                 "warehouse": str(temp_dir / "warehouse"),
             })
             with self.assertRaisesRegex(ValueError, "bucket-unaware"):
-                _create_target_table(
+                _plan_target_table(
                     connection,
                     "bucketed",
                     schema,
                     options={"bucket": "1"},
-                    metadata={"stats_table": None, "subtasks_table": None},
                     video_fields=("camera",),
                 )
         finally:
@@ -3088,10 +3112,7 @@ class LeRobotValidationTest(unittest.TestCase):
                 b"\xff",
                 metadata["tasks_table"].column("native_bytes")[0].as_py(),
             )
-            stored_stats = {
-                row["key"]: json.loads(row["value"])
-                for row in metadata["stats_table"].to_pylist()
-            }
+            stored_stats = metadata["stats"]
             self.assertTrue(np.isnan(stored_stats["mean"]))
             self.assertTrue(np.isinf(stored_stats["max"]))
         finally:
@@ -3499,6 +3520,11 @@ class LeRobotValidationTest(unittest.TestCase):
     def test_remuxed_episode_payload_can_be_decoded(self):
         self._assert_imported_video_payload_can_be_decoded(False, remux=True)
 
+    @unittest.skipUnless(av is not None, "PyAV is required for MP4 decoding")
+    def test_remuxed_episode_preserves_valid_timestamp_roundoff(self):
+        self._assert_imported_video_payload_can_be_decoded(
+            False, remux=True, timestamp_roundoff=0.000075)
+
     @unittest.skipUnless(
         av is not None
         and sys.version_info >= (3, 10)
@@ -3515,7 +3541,7 @@ class LeRobotValidationTest(unittest.TestCase):
             False, remux=True, remote_destination=True)
 
     def _assert_imported_video_payload_can_be_decoded(
-            self, training_reads, remux=False, remote_destination=False):
+            self, training_reads, remux=False, remote_destination=False, timestamp_roundoff=0.0):
         import pandas as pd
 
         temp_dir = Path(tempfile.mkdtemp(prefix="pypaimon_lerobot_mp4_"))
@@ -3597,6 +3623,11 @@ class LeRobotValidationTest(unittest.TestCase):
                 55: 168, 56: 216, 61: 56, 62: 88, 63: 120,
             }
 
+            for episode in episodes:
+                for key in episode:
+                    if key.endswith(("/from_timestamp", "/to_timestamp")):
+                        episode[key] -= 2 * timestamp_roundoff
+
             info_dir = temp_dir / "meta"
             info_dir.mkdir()
             (info_dir / "info.json").write_text(json.dumps(info))
@@ -3661,7 +3692,7 @@ class LeRobotValidationTest(unittest.TestCase):
                     "frame_index": pa.array(
                         [0, 1, 0, 1, 2], type=pa.int64()),
                     "timestamp": pa.array(
-                        [0.0, 0.1, 0.0, 0.1, 0.2],
+                        [t + timestamp_roundoff for t in (0.0, 0.1, 0.0, 0.1, 0.2)],
                         type=pa.float32(),
                     ),
                     "task_index": pa.array([0] * 5, type=pa.int64()),
@@ -4180,15 +4211,16 @@ class LeRobotImportTest(unittest.TestCase):
 
     def test_hub_metadata_accepts_installed_lerobot_info(self):
         from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
-        from pypaimon.multimodal.lerobot.source import _load_hub_info
+        from pypaimon.multimodal.lerobot.source import _load_hub_metadata
 
         metadata = LeRobotDatasetMetadata(
             repo_id="pypaimon/local-image-test", root=self.image_source)
         with patch("lerobot.datasets.lerobot_dataset.LeRobotDatasetMetadata",
                    return_value=metadata):
-            info = _load_hub_info(_LeRobotSource(
+            cached, info = _load_hub_metadata(_LeRobotSource(
                 path="pypaimon/local-image-test", root=None,
                 repo_id="pypaimon/local-image-test"))
+        self.assertIs(cached, metadata)
         self.assertIsInstance(info, dict)
         self.assertEqual(info["total_frames"], 5)
         self.assertEqual(info["total_episodes"], 2)
@@ -4719,7 +4751,7 @@ class LeRobotImportTest(unittest.TestCase):
         self.assertTrue(all(
             row["task_index"] in published for row in frames))
 
-    def test_episode_tasks_must_exactly_match_frame_tasks(self):
+    def test_episode_tasks_may_include_unused_tasks(self):
         source = self.temp_dir / "extra_episode_task"
         shutil.copytree(self.image_source, source)
         path = next((source / "meta" / "episodes").rglob("*.parquet"))
@@ -4734,13 +4766,11 @@ class LeRobotImportTest(unittest.TestCase):
         )
         pq.write_table(episodes, path)
 
-        with self.assertRaisesRegex(
-                ValueError, "declares task indices"):
-            self.connection.load_from_lerobot(
-                "extra_episode_task", source)
-        self.connection.get_table("extra_episode_task_frames")
-        self.assertEqual([], _catalog_rows(
-            self.connection, "extra_episode_task_info"))
+        self.connection.load_from_lerobot("extra_episode_task", source)
+        self.assertEqual(tasks, [row["tasks"] for row in _catalog_rows(
+            self.connection, "extra_episode_task_episodes")])
+        frames = self.connection.get_table("extra_episode_task_frames").scan().to_arrow()
+        self.assertEqual([0, 0, 1, 1, 1], frames.sort_by("index")["task_index"].to_pylist())
 
     def test_nonempty_dataset_cannot_publish_without_tasks(self):
         source = self.temp_dir / "missing_tasks"
@@ -5141,11 +5171,12 @@ class LeRobotImportTest(unittest.TestCase):
         self.connection.catalog.rename_table(
             self.connection._identifier("other_group_datasets"), stale)
 
-        with self.assertRaisesRegex(ValueError, "already exists"):
+        with self.assertRaisesRegex(ValueError, "already exists without"):
             self.connection.load_from_lerobot(
                 "stale", self.image_source)
 
-        self.connection.get_table("stale_frames")
+        with self.assertRaises(TableNotExistException):
+            self.connection.get_table("stale_frames")
         self.connection.catalog.get_table(stale)
 
     def test_invalid_target_options_do_not_leave_table(self):

@@ -18,6 +18,7 @@
 """Preparation selection for reading and planning; execution is never replayed."""
 
 import logging
+import os
 from contextlib import contextmanager
 from threading import local
 from typing import Iterator, List, Optional, Tuple
@@ -113,6 +114,14 @@ def to_iterator(self, splits: List[Split]) -> Iterator:
     return _record_generator()
 
 
+def _native_arrow_parallelism(read, runtime, effective):
+    # A scan split can contain several independent file groups. Core validates
+    # and counts those groups, so its automatic budget must not stop at len(splits).
+    if runtime is None and read._read_parallelism is None:
+        return os.cpu_count() or 1
+    return effective
+
+
 def _new_arrow_batch_reader(
         self,
         splits: List[Split],
@@ -127,8 +136,8 @@ def _new_arrow_batch_reader(
     native_batches = None if native is None else native.read_batches(
         splits,
         schema,
-        parallelism=effective,
-        blob_parallelism=effective_bp,
+        parallelism=_native_arrow_parallelism(self, parallelism, effective),
+        blob_parallelism=blob_parallelism,
         ordered=False,
     )
     if native_batches is not None:
@@ -155,7 +164,9 @@ def to_arrow(
         parallelism: optional runtime override of the
             ``read.parallelism`` table option. ``None`` (default) falls
             back to the table option; when that is also unset the read
-            auto-scales to ``min(number of splits, CPU count)``. ``1``
+            uses the CPU count as the native budget; Core caps actual workers
+            by independent file groups. Python reads use
+            ``min(number of splits, CPU count)``. ``1``
             keeps reads serial; ``>= 2`` caps the thread pool that reads
             byte-balanced contiguous split groups concurrently and
             assembles the final table in input order. An unfiltered row
@@ -167,12 +178,14 @@ def to_arrow(
             serially when a limit may discard rows, so discarded payloads
             are not fetched by speculative split workers.
         blob_parallelism: maximum concurrent blob range reads within each
-            split reader. ``None`` or ``1`` (default) reads blobs serially;
-            ``>= 2`` enables concurrent ranged reads. On the
-            parallel path, peak blob threads (``parallelism`` *
-            ``blob_parallelism``) are capped at
-            ``_MAX_TOTAL_BLOB_WORKERS``; per-split ``blob_parallelism`` is
-            shrunk to stay within it.
+            split reader. ``None`` uses the native reader default (8) when the
+            extension supports HTTP BLOB retries, otherwise 1. Python reads
+            and native preparation fallback also default to 1. Explicit ``1``
+            keeps BLOB reads serial within each split; values must be >= 1.
+            Native execution that materializes BLOB payloads caps combined
+            range reads at 64 per read. Python reduces per-split concurrency
+            toward a total budget of 64, but retains at least one read per
+            split worker; more than 64 split workers can exceed that budget.
     """
     effective_bp = self._resolve_blob_parallelism(blob_parallelism)
     effective = self._resolve_parallelism(parallelism, len(splits))
@@ -184,8 +197,8 @@ def to_arrow(
     native_batches = None if native is None else native.read_batches(
         splits,
         schema,
-        parallelism=effective,
-        blob_parallelism=effective_bp,
+        parallelism=_native_arrow_parallelism(self, parallelism, effective),
+        blob_parallelism=blob_parallelism,
         ordered=True,
     )
     if native_batches is not None:

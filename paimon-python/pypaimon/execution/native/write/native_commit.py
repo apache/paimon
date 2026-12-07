@@ -20,6 +20,7 @@
 import json
 
 from pypaimon.common.json_util import JSON
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.table import (
     _catalog_context_options, _catalog_metastore, _option_value_to_string, _options_to_native,
@@ -165,6 +166,9 @@ def create_native_write_table(table):
     # Preserve the resolved schema and all effective table options, including
     # copy() overrides. Do not inject scan options or reload catalog schemas.
     options = _options_to_native(table.table_schema.options)
+    # Apply the Python default when the native runtime has an older default.
+    copy_buffer_size = CoreOptions.BLOB_COPY_BUFFER_SIZE
+    options.setdefault(copy_buffer_size.key(), str(copy_buffer_size.default_value().get_bytes()))
     # Python accepts boolean spellings such as "off"; pass the parsed value.
     options['dynamic-partition-overwrite'] = _option_value_to_string(
         table.options.dynamic_partition_overwrite())

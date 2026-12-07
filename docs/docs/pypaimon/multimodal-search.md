@@ -53,9 +53,11 @@ docs.create_index("content", index_type="full-text")
 ### Centroid shards and Bitmap filters
 
 On a Parquet Data Evolution append table, use `ivf-flat.sharding=centroid`
-to train a router and build an index for each centroid. `extra_fields` accepts
-a mapping of scalar column names to `bitmap`. Searches can use these Bitmaps for
-equality, `IN`, null checks, and their `AND` and `OR` combinations before ranking.
+to train a router and build a vector shard for each populated centroid.
+Use `extra_fields` to map scalar column names to `bitmap`. For each row-ID range
+with indexed vectors, Paimon writes one Bitmap per configured scalar column.
+Searches can use these Bitmaps for equality, `IN`, null checks, and their `AND`
+and `OR` combinations before ranking.
 Building with `extra_fields` requires `global-index.column-update-action` to
 be `THROW_ERROR` (the default) or `DROP_PARTITION_INDEX`.
 
@@ -69,8 +71,8 @@ neighbors = docs.search([0.1, 0.2, 0.3], column="embedding",
                         pre_filter="category = 'lake'").limit(10).to_arrow()
 ```
 
-Builds and searches use native execution on local filesystem and supported REST
-tables. Install a `pypaimon-rust` build with centroid and MultiVector support.
+Builds and searches use native execution on local filesystem and supported REST tables.
+Use a `pypaimon-rust` build that supports the 30-byte centroid descriptor and MultiVector APIs.
 The source is available on the [paimon-rust main branch](https://github.com/apache/paimon-rust/tree/main/bindings/python).
 When a search selects both range and centroid indexes of the same type, it uses
 native planning for all selected ranges. With a scalar predicate and no

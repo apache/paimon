@@ -43,8 +43,10 @@ from pypaimon.multimodal.lerobot.metadata import (
     _append_arrow,
     _companion_table_identifiers,
     _managed_table_options,
+    _metadata_write_tables,
     _json_value,
     _overwrite_arrow,
+    _plan_metadata_tables,
     _prepare_metadata_tables,
 )
 from pypaimon.multimodal.lerobot.loader import (
@@ -326,9 +328,9 @@ class PaimonLeRobotWriter:
             0,
             "LeRobot",
         )
-        self._metadata_tables = (
+        self._metadata_tables = _metadata_write_tables(
             _prepare_metadata_tables(
-                connection, self._table.raw_table, metadata)
+                connection, _plan_metadata_tables(metadata, self._table.raw_table.table_schema))
             if created else self._open_metadata_tables(
                 connection, self._table.raw_table, metadata)
         )

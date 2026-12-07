@@ -405,8 +405,9 @@ def _check_alter_table_option(options: dict, key: str, old_value: Optional[str],
                     "this may result in data duplication. If you are confident, you can set table option "
                     "'deletion-vectors.modifiable' = 'true' to allow deletion vectors modification.")
 
-    if key in ("ignore-delete", "ignore-update-before"):
-        # The writers read ignore-update-before as the literal "true" only.
+    if key in ("ignore-delete", "ignore-update-before", "partial-update.remove-record-on-delete"):
+        # The writers read ignore-update-before and partial-update.remove-record-on-delete as the
+        # literal "true" only, like Java Boolean.parseBoolean.
         parse = _option_bool if key == "ignore-delete" else (lambda v: str(v).lower() == "true")
         old_ignore = parse(raw_old)
         new_ignore = parse(raw_new)
@@ -425,7 +426,7 @@ def _check_reset_table_option(options: dict, key: str):
         raise NotImplementedError(f"Cannot reset {key}.")
 
     if key in ("deletion-vectors.enabled", "data-evolution.nested-field.enabled",
-               "ignore-delete", "ignore-update-before"):
+               "ignore-delete", "ignore-update-before", "partial-update.remove-record-on-delete"):
         _check_alter_table_option(options, key, options.get(key), "false")
 
     if key == "clustering.columns" and "pk-clustering-override" in options:
@@ -644,6 +645,38 @@ def _validate_sequence_group_ordering_fields(
                 )
 
 
+def _validate_partial_update_delete_options(options: dict, primary_keys: List[str]):
+    """Mirror the delete checks in Java PartialUpdateMergeFunction.Factory, which Java runs on
+    every schema change through SchemaValidation#validateMergeFunction."""
+    from pypaimon.common.options.core_options import MergeEngine
+
+    core_options = CoreOptions(Options(options))
+    if not primary_keys or core_options.merge_engine() != MergeEngine.PARTIAL_UPDATE:
+        return
+
+    ignore_delete = core_options.ignore_delete()
+    remove_record_on_delete = _option_bool(options.get("partial-update.remove-record-on-delete"))
+    remove_record_on_sequence_group = options.get("partial-update.remove-record-on-sequence-group")
+    sequence_fields = set()
+    for option_key in options:
+        if (option_key.startswith("fields.") and option_key.endswith(".sequence-group")
+                and len(option_key) > len("fields..sequence-group")):
+            sequence_fields.update(option_key[len("fields."): -len(".sequence-group")].split(","))
+
+    conflict = "{} and {} have conflicting behavior so should not be enabled at the same time."
+    if remove_record_on_delete and ignore_delete:
+        raise ValueError(conflict.format("ignore-delete", "partial-update.remove-record-on-delete"))
+    if remove_record_on_sequence_group is not None and ignore_delete:
+        raise ValueError(conflict.format("ignore-delete", "partial-update.remove-record-on-sequence-group"))
+    if remove_record_on_delete and sequence_fields:
+        raise ValueError(conflict.format("sequence-group", "partial-update.remove-record-on-delete"))
+    if remove_record_on_sequence_group is not None and not sequence_fields.issuperset(
+            _option_text(remove_record_on_sequence_group).split(",")):
+        raise ValueError(
+            f"field '{_option_text(remove_record_on_sequence_group)}' defined in "
+            "'partial-update.remove-record-on-sequence-group' option must be part of sequence groups")
+
+
 def _validate_primary_key_blob_fields(
     fields: List[DataField],
     options: dict,
@@ -789,7 +822,18 @@ def _validate_columns_and_keys(schema: Schema):
                 f"Table column {names} should include all {included} {keys}")
 
 
-def _validate_options(options: dict):
+def _validate_options(options: dict, previous_options: Optional[dict] = None):
+    from pypaimon.common.options.core_options import MergeEngine
+
+    key = CoreOptions.MERGE_ENGINE.key()
+    # Older schemas may contain an enum member name. Allow unrelated schema changes on those tables.
+    previous_engine = (previous_options or {}).get(key, CoreOptions.MERGE_ENGINE.default_value())
+    if key in options and options[key] != previous_engine:
+        value = options[key]
+        valid_values = [engine.value for engine in MergeEngine]
+        if not isinstance(value, str) or value.lower() not in valid_values:
+            raise ValueError(f"Invalid value {value!r} for '{key}'. Expected one of {', '.join(valid_values)}.")
+
     core_options = CoreOptions(Options(options))
     target_file_row_num = core_options.target_file_row_num()
     max_value = CoreOptions.TARGET_FILE_ROW_NUM.default_value()
@@ -802,6 +846,26 @@ def _validate_options(options: dict):
             f"{CoreOptions.TARGET_FILE_ROW_NUM.key()} "
             f"should be at most {max_value}"
         )
+
+
+def _validate_sequence_group_sort_order(schema: TableSchema):
+    from pypaimon.common.options.core_options import MergeEngine, SortOrder
+
+    prefix = CoreOptions.FIELDS_PREFIX + "."
+    suffix = ".sequence-group.sort-order"
+    options = CoreOptions.from_dict(schema.options)
+    for key, value in schema.options.items():
+        if not (key.startswith(prefix) and key.endswith(suffix)):
+            continue
+        if not schema.primary_keys or options.merge_engine() != MergeEngine.PARTIAL_UPDATE:
+            raise ValueError(f"Option '{key}' requires a primary-key table with the partial-update merge engine.")
+        if not key[len(prefix):-len(suffix)]:
+            raise ValueError(f"Missing ordering field in option '{key}'.")
+        group = key[:-len(".sort-order")]
+        if group not in schema.options:
+            raise ValueError(f"Cannot set '{key}' without defining corresponding sequence group '{group}'.")
+        if not isinstance(value, str) or value.lower() not in (SortOrder.ASCENDING, SortOrder.DESCENDING):
+            raise ValueError(f"Invalid value '{value}' for '{key}': expected ascending or descending.")
 
 
 def _validate_row_tracking(options: dict, primary_keys: List[str]):
@@ -1072,8 +1136,9 @@ class SchemaManager:
             if success:
                 return table_schema
 
-    def commit(self, new_schema: TableSchema) -> bool:
-        _validate_options(new_schema.options)
+    def commit(self, new_schema: TableSchema, previous_options: Optional[dict] = None) -> bool:
+        _validate_options(new_schema.options, previous_options)
+        _validate_sequence_group_sort_order(new_schema)
         _validate_blob_fields(
             new_schema.fields,
             new_schema.options,
@@ -1081,6 +1146,7 @@ class SchemaManager:
             new_schema.partition_keys,
         )
         _validate_row_tracking(new_schema.options, new_schema.primary_keys)
+        _validate_partial_update_delete_options(new_schema.options, new_schema.primary_keys)
         schema_path = self._to_schema_path(new_schema.id)
         try:
             result = self.file_io.try_to_write_atomic(schema_path, JSON.to_json(new_schema, indent=2))
@@ -1132,7 +1198,7 @@ class SchemaManager:
 
             new_table_schema = self._generate_table_schema(old_table_schema, changes)
             try:
-                success = self.commit(new_table_schema)
+                success = self.commit(new_table_schema, old_table_schema.options)
                 if success:
                     return new_table_schema
             except Exception as e:

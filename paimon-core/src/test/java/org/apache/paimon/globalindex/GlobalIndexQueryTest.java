@@ -60,6 +60,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
@@ -129,13 +131,13 @@ class GlobalIndexQueryTest {
         RowType rowType = RowType.of(DataTypes.ARRAY(DataTypes.FLOAT()));
         ResultEntry router = CentroidIndexMeta.router(new ResultEntry("router", 0, null), 2);
         ResultEntry shard =
-                CentroidIndexMeta.shard(new ResultEntry("shard", 3, new byte[] {42}), 1);
+                CentroidIndexMeta.shard(new ResultEntry("shard", 3, new byte[] {42}), 1, 0, 3);
         List<IndexFileMeta> files = new ArrayList<>();
         for (ResultEntry file : Arrays.asList(router, shard)) {
             files.add(
                     new IndexFileMeta(
                             "ivf-pq",
-                            file.fileName(),
+                            new Path(file.filePath()).getName(),
                             100,
                             file.rowCount(),
                             new GlobalIndexMeta(0, 2, 0, null, file.meta()),
@@ -233,6 +235,41 @@ class GlobalIndexQueryTest {
         }
     }
 
+    @Test
+    void testRoutesOverlappingGroupsWithoutDuplicatesOrReordering() throws Exception {
+        RowType rowType = RowType.of(DataTypes.INT());
+        Predicate predicate = new PredicateBuilder(rowType).equal(0, 1);
+        IndexFileMeta tail = indexFile("btree", "tail", 80, 120, 0, null);
+        IndexFileMeta nested = indexFile("btree", "nested", 80, 99, 0, null);
+        IndexFileMeta longGroup = indexFile("btree", "long", 0, 110, 0, null);
+        IndexFileMeta unrelated = indexFile("btree", "unrelated", 30, 40, 0, null);
+        IndexPathFactory paths = mock(IndexPathFactory.class);
+        when(paths.toPath(any(IndexFileMeta.class)))
+                .thenAnswer(
+                        invocation ->
+                                new Path(invocation.<IndexFileMeta>getArgument(0).fileName()));
+        Options options = new Options();
+        GlobalIndexQuery query =
+                GlobalIndexQuery.create(
+                        rowType,
+                        predicate,
+                        Arrays.asList(tail, nested, longGroup, unrelated),
+                        paths,
+                        options);
+        GlobalIndexQuery selected =
+                query.forRanges(
+                        Arrays.asList(
+                                new Range(115, 115), new Range(100, 100), new Range(110, 110)));
+        GlobalIndexQuery expected =
+                GlobalIndexQuery.create(
+                        rowType, predicate, Arrays.asList(tail, longGroup), paths, options);
+        DataOutputSerializer actualBytes = new DataOutputSerializer(256);
+        DataOutputSerializer expectedBytes = new DataOutputSerializer(256);
+        selected.serialize(actualBytes);
+        expected.serialize(expectedBytes);
+        assertThat(actualBytes.getCopyOfBuffer()).isEqualTo(expectedBytes.getCopyOfBuffer());
+    }
+
     @ParameterizedTest
     @CsvSource({"false,false", "true,true"})
     void testBoundedRangeUsesSingleScan(boolean lowerInclusive, boolean upperInclusive)
@@ -307,7 +344,7 @@ class GlobalIndexQueryTest {
         IndexPathFactory paths =
                 new IndexPathFactory() {
                     @Override
-                    public Path toPath(String name) {
+                    public Path newPathFromName(String name) {
                         return new Path(tempDir.resolve(name).toString());
                     }
 
@@ -319,6 +356,13 @@ class GlobalIndexQueryTest {
                     @Override
                     public boolean isExternalPath() {
                         return false;
+                    }
+
+                    @Override
+                    public Path toPath(String fileName, @Nullable String externalPath) {
+                        return externalPath == null
+                                ? newPathFromName(fileName)
+                                : new Path(externalPath);
                     }
                 };
         GlobalIndexFileReadWrite io = new GlobalIndexFileReadWrite(fileIO, paths);
@@ -341,8 +385,8 @@ class GlobalIndexQueryTest {
                 files.add(
                         new IndexFileMeta(
                                 indexType,
-                                entry.fileName(),
-                                io.fileSize(entry.fileName()),
+                                new Path(entry.filePath()).getName(),
+                                io.fileSize(entry.filePath()),
                                 entry.rowCount(),
                                 new GlobalIndexMeta(100, 102, 0, null, entry.meta()),
                                 null));
@@ -943,7 +987,7 @@ class GlobalIndexQueryTest {
         IndexPathFactory paths =
                 new IndexPathFactory() {
                     @Override
-                    public Path toPath(String name) {
+                    public Path newPathFromName(String name) {
                         return new Path("index/" + name);
                     }
 
@@ -955,6 +999,13 @@ class GlobalIndexQueryTest {
                     @Override
                     public boolean isExternalPath() {
                         return false;
+                    }
+
+                    @Override
+                    public Path toPath(String fileName, @Nullable String externalPath) {
+                        return externalPath == null
+                                ? newPathFromName(fileName)
+                                : new Path(externalPath);
                     }
                 };
         return GlobalIndexQuery.create(

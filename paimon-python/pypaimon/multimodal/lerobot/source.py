@@ -16,7 +16,6 @@
 
 """LeRobot source resolution for local, Hub, and FileIO datasets."""
 
-from array import array
 import json
 import logging
 import posixpath
@@ -58,68 +57,6 @@ class _LeRobotSource:
 class _RemoteLeRobotMeta:
     info: dict
     episodes: object
-    tasks: list
-
-
-class _RemoteEpisodeIndex:
-
-    def __init__(self, video_fields=()):
-        self.starts = array("q")
-        self._ends = array("q")
-        self._chunk_indices = array("q")
-        self._file_indices = array("q")
-        self._video_fields = tuple(video_fields)
-        self._video_indices = {
-            field: (array("q"), array("q"))
-            for field in self._video_fields
-        }
-        self._video_timestamps = {
-            field: (array("d"), array("d"))
-            for field in self._video_fields
-        }
-
-    def append(
-            self, begin, end, chunk_index, file_index,
-            video_values=None):
-        self.starts.append(begin)
-        self._ends.append(end)
-        self._chunk_indices.append(chunk_index)
-        self._file_indices.append(file_index)
-        video_values = video_values or {}
-        for field in self._video_fields:
-            values = video_values[field]
-            chunk_indices, file_indices = self._video_indices[field]
-            from_timestamps, to_timestamps = self._video_timestamps[field]
-            chunk_indices.append(values[0])
-            file_indices.append(values[1])
-            from_timestamps.append(values[2])
-            to_timestamps.append(values[3])
-
-    def __len__(self):
-        return len(self.starts)
-
-    def __getitem__(self, index):
-        if index < 0:
-            index += len(self)
-        if index < 0 or index >= len(self):
-            raise IndexError(index)
-        result = {
-            "episode_index": index,
-            "dataset_from_index": self.starts[index],
-            "dataset_to_index": self._ends[index],
-            "length": self._ends[index] - self.starts[index],
-            "data/chunk_index": self._chunk_indices[index],
-            "data/file_index": self._file_indices[index],
-        }
-        for field in self._video_fields:
-            chunk_indices, file_indices = self._video_indices[field]
-            from_timestamps, to_timestamps = self._video_timestamps[field]
-            prefix = "videos/%s/" % field
-            result[prefix + "chunk_index"] = chunk_indices[index]
-            result[prefix + "file_index"] = file_indices[index]
-            result[prefix + "from_timestamp"] = from_timestamps[index]
-            result[prefix + "to_timestamp"] = to_timestamps[index]
-        return result
 
 
 @contextmanager
@@ -219,7 +156,7 @@ def _info_dict(info):
     return dict(info.to_dict() if hasattr(info, "to_dict") else info)
 
 
-def _load_hub_info(source):
+def _load_hub_metadata(source):
     try:
         from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
     except ImportError as error:
@@ -229,7 +166,7 @@ def _load_hub_info(source):
     try:
         metadata = LeRobotDatasetMetadata(repo_id=source.repo_id)
         # DatasetInfo omits unknown fields; preserve the downloaded source JSON.
-        return _local_source(Path(metadata.root), source.path)[1]
+        return metadata, _local_source(Path(metadata.root), source.path)[1]
     except Exception as error:
         raise ValueError(
             "Cannot open LeRobot Dataset v3 metadata %s: %s"
@@ -255,9 +192,9 @@ def _open_dataset(LeRobotDataset, source, download_videos=False):
 
 
 def _open_resolved_dataset(
-        LeRobotDataset, source, info, download_videos=False):
+        LeRobotDataset, source, info, download_videos=False, *, episodes=None):
     if source.file_io is not None:
-        return _RemoteLeRobotDataset(source, info)
+        return _RemoteLeRobotDataset(source, info, episodes=episodes)
     return _open_dataset(LeRobotDataset, source, download_videos)
 
 
@@ -271,17 +208,23 @@ class _RemoteLeRobotDataset:
         "data/file_index",
     ]
 
-    def __init__(self, source, info):
+    def __init__(self, source, info, *, worker_index=None, episodes=None):
         self.source = source
         self.root = source.path
         self._file_io = source.file_io
-        self._episodes = self._load_episodes(info)
-        self._tasks = self._load_tasks(info)
-        self.meta = _RemoteLeRobotMeta(info, self._episodes, self._tasks)
+        if worker_index is None:
+            self._episodes = self._load_episodes(info) if episodes is None else episodes
+            self._data_ranges = self._build_data_ranges(info)
+        else:
+            self._episodes, self._data_ranges = worker_index
+        self.meta = _RemoteLeRobotMeta(info, self._episodes)
         self._episode_starts = self._episodes.starts
-        self._data_ranges = self._build_data_ranges(info)
         self._cached_data_path = None
         self._cached_data_table = None
+
+    def _worker_index(self):
+        """Share validated metadata without passing FileIO or cached frame data."""
+        return self._episodes, self._data_ranges
 
     def __len__(self):
         return int(self.meta.info.get("total_frames", 0))
@@ -358,12 +301,15 @@ class _RemoteLeRobotDataset:
         return _SourceUriReaderFactory(self._file_io)
 
     def _load_episodes(self, info):
+        from pypaimon.multimodal.lerobot.metadata import _EpisodeIndex
+
         episode_count = int(info.get("total_episodes", 0))
+        video_fields = _video_feature_names(info)
+        episodes = _EpisodeIndex(video_fields, data_files=True)
         if episode_count == 0:
-            return []
+            return episodes
         directory = _remote_path(self.source.path, "meta/episodes")
         paths = _remote_parquet_files(self._file_io, directory)
-        video_fields = _video_feature_names(info)
         selected_columns = list(self._EPISODE_COLUMNS)
         for field in video_fields:
             selected_columns.extend([
@@ -375,7 +321,6 @@ class _RemoteLeRobotDataset:
                     "to_timestamp",
                 )
             ])
-        episodes = _RemoteEpisodeIndex(video_fields)
         for path in paths:
             table = _read_remote_parquet(
                 self._file_io,
@@ -398,10 +343,7 @@ class _RemoteLeRobotDataset:
                         "dataset_from_index"][offset].as_py()),
                     int(control_columns[
                         "dataset_to_index"][offset].as_py()),
-                    int(control_columns[
-                        "data/chunk_index"][offset].as_py()),
-                    int(control_columns[
-                        "data/file_index"][offset].as_py()),
+                    (),
                     {
                         field: (
                             int(table.column(
@@ -419,34 +361,16 @@ class _RemoteLeRobotDataset:
                         )
                         for field in video_fields
                     },
+                    data_file=(
+                        control_columns["data/chunk_index"][offset].as_py(),
+                        control_columns["data/file_index"][offset].as_py(),
+                    ),
                 )
         if len(episodes) != episode_count:
             raise ValueError(
                 "LeRobot metadata reports %d Episodes but %d were found."
                 % (episode_count, len(episodes)))
         return episodes
-
-    def _load_tasks(self, info):
-        task_count = int(info.get("total_tasks", 0))
-        if task_count == 0:
-            return []
-        path = _remote_path(self.source.path, "meta/tasks.parquet")
-        table = _read_remote_parquet(self._file_io, path)
-        name_column = _pandas_index_column(table.schema, "task")
-        rows = table.select(["task_index", name_column]).to_pylist()
-        tasks = [None] * task_count
-        for row in rows:
-            index = int(row["task_index"])
-            name = row[name_column]
-            if index < 0 or index >= task_count \
-                    or not isinstance(name, str) or not name:
-                raise ValueError("LeRobot task metadata is invalid: %s" % row)
-            tasks[index] = name
-        if any(task is None for task in tasks):
-            raise ValueError(
-                "LeRobot metadata reports %d tasks but %d were found."
-                % (task_count, len(rows)))
-        return tasks
 
     def _build_data_ranges(self, info):
         ranges = {}
