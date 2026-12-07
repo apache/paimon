@@ -19,15 +19,14 @@
 package org.apache.paimon.flink.globalindex;
 
 import org.apache.paimon.CoreOptions;
-import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.BinaryRowSerializer;
-import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.flink.FlinkRowData;
 import org.apache.paimon.flink.FlinkRowWrapper;
 import org.apache.paimon.flink.LogicalTypeConversion;
+import org.apache.paimon.flink.globalindex.rtree.RTreeIndexTopoBuilder;
 import org.apache.paimon.flink.sink.Committable;
 import org.apache.paimon.flink.sink.CommittableTypeInfo;
 import org.apache.paimon.flink.sink.CommitterOperatorFactory;
@@ -44,7 +43,6 @@ import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
-import org.apache.paimon.globalindex.sorted.RTreeIndexBuildTask;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexWriter;
 import org.apache.paimon.globalindex.sorted.SortedIndexOptions;
@@ -98,7 +96,6 @@ import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.shardSplitsB
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.splitByContiguousRowRange;
 import static org.apache.paimon.io.CompactIncrement.emptyIncrement;
 import static org.apache.paimon.io.DataIncrement.deleteIndexIncrement;
-import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** The topology builder for sorted indexes in Flink. */
 public class SortedIndexTopoBuilder {
@@ -163,7 +160,6 @@ public class SortedIndexTopoBuilder {
             if (indexColumns.isEmpty()) {
                 throw new IllegalArgumentException("At least one index column is required.");
             }
-            String indexColumn = indexColumns.get(0);
             SortedGlobalIndexScanner indexScanner =
                     indexScannerSupplier.get().withIndexFields(indexColumns);
             if (partitionPredicate != null) {
@@ -192,41 +188,30 @@ public class SortedIndexTopoBuilder {
             SortedGlobalIndexWriter indexWriter =
                     new SortedGlobalIndexWriter(table, indexType, userOptions)
                             .withIndexFields(indexColumns);
-            Options indexOptions = indexWriter.indexOptions();
-            // 3. Calculate maximum parallelism bound
-            long rowsPerFile = indexWriter.targetRecordsPerFile();
-            int maxParallelism =
-                    indexOptions.get(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM);
-
-            // 4. Build one topology for all contiguous row ranges
-            CoreOptions coreOptions = table.coreOptions();
             ReadBuilder readBuilder = table.newReadBuilder().withReadType(dataReadType);
-            int partitionFieldSize = table.partitionKeys().size();
             DataStream<Committable> commitMessages;
             if (RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType)) {
-                List<RTreeIndexBuildTask> shards =
-                        RTreeIndexBuildTask.plan(
-                                partitionRangeSplits, partitionFieldSize, rowsPerFile);
-                if (shards.isEmpty()) {
+                Optional<DataStream<Committable>> written =
+                        RTreeIndexTopoBuilder.buildShards(
+                                env,
+                                table,
+                                partitionRangeSplits,
+                                readBuilder,
+                                indexWriter,
+                                scanResult.scanSnapshotId());
+                if (!written.isPresent()) {
                     continue;
                 }
-                commitMessages =
-                        StreamExecutionEnvironmentUtils.fromData(
-                                        env, shards, new JavaTypeInfo<>(RTreeIndexBuildTask.class))
-                                .name("R-tree Shard Source")
-                                .setParallelism(1)
-                                .rebalance()
-                                .transform(
-                                        "Build R-tree Shard",
-                                        new CommittableTypeInfo(),
-                                        new BuildRTreeShardOperator(
-                                                readBuilder,
-                                                indexWriter,
-                                                coreOptions,
-                                                partitionFieldSize,
-                                                scanResult.scanSnapshotId()))
-                                .setParallelism(Math.min(shards.size(), maxParallelism));
+                commitMessages = written.get();
             } else {
+                String indexColumn = indexColumns.get(0);
+                long rowsPerFile = indexWriter.targetRecordsPerFile();
+                int maxParallelism =
+                        indexWriter
+                                .indexOptions()
+                                .get(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM);
+                CoreOptions coreOptions = table.coreOptions();
+                int partitionFieldSize = table.partitionKeys().size();
                 String buildTaskIdField = buildTaskIdFieldName(dataReadType);
                 GlobalIndexKeyExtractor keyExtractor = indexWriter.keyExtractor();
                 RowType sortReadType =
@@ -319,55 +304,6 @@ public class SortedIndexTopoBuilder {
         return Optional.of(allStreams.get(0).union(rest));
     }
 
-    private static final class BuildRTreeShardOperator
-            extends BoundedOneInputOperator<RTreeIndexBuildTask, Committable> {
-        private final ReadBuilder readBuilder;
-        private final SortedGlobalIndexWriter indexWriter;
-        private final CoreOptions coreOptions;
-        private final int partitionFieldCount;
-        private final long scanSnapshotId;
-
-        private BuildRTreeShardOperator(
-                ReadBuilder readBuilder,
-                SortedGlobalIndexWriter indexWriter,
-                CoreOptions coreOptions,
-                int partitionFieldCount,
-                long scanSnapshotId) {
-            this.readBuilder = readBuilder;
-            this.indexWriter = indexWriter;
-            this.coreOptions = coreOptions;
-            this.partitionFieldCount = partitionFieldCount;
-            this.scanSnapshotId = scanSnapshotId;
-        }
-
-        @Override
-        public void processElement(StreamRecord<RTreeIndexBuildTask> element) throws Exception {
-            try (IOManager ioManager =
-                    IOManager.create(
-                            getContainingTask()
-                                    .getEnvironment()
-                                    .getIOManager()
-                                    .getSpillingDirectoriesPaths())) {
-                for (CommitMessage message :
-                        element.getValue()
-                                .build(
-                                        readBuilder,
-                                        indexWriter,
-                                        coreOptions,
-                                        ioManager,
-                                        partitionFieldCount,
-                                        scanSnapshotId)) {
-                    output.collect(
-                            new StreamRecord<>(
-                                    new Committable(BatchWriteBuilder.COMMIT_IDENTIFIER, message)));
-                }
-            }
-        }
-
-        @Override
-        public void endInput() {}
-    }
-
     private static List<Committable> createDeleteCommittables(
             List<IndexManifestEntry> deletedEntries) {
         List<Committable> committables = new ArrayList<>();
@@ -392,30 +328,16 @@ public class SortedIndexTopoBuilder {
             PartitionPredicate partitionPredicate,
             Options userOptions)
             throws Exception {
-        Snapshot snapshot = null;
-        FileStoreTable commitTable = table;
         if (RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType)) {
-            checkArgument(
-                    table.coreOptions().dataEvolutionEnabled(), "R-tree requires Data Evolution.");
-            snapshot = table.snapshotManager().latestSnapshot();
-            if (snapshot == null || snapshot.nextRowId() == null || snapshot.nextRowId() <= 0) {
-                return;
-            }
-            commitTable =
-                    table.copy(
-                            Collections.singletonMap(
-                                    CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
-                                    Long.toString(snapshot.id())));
+            RTreeIndexTopoBuilder.buildIndexAndExecute(
+                    env, table, definitions, partitionPredicate, userOptions);
+            return;
         }
-        Snapshot buildSnapshot = snapshot;
+
         if (buildIndex(
                 env,
-                () -> {
-                    SortedGlobalIndexScanner scanner =
-                            new SortedGlobalIndexScanner(table, indexType, userOptions);
-                    return buildSnapshot == null ? scanner : scanner.withSnapshot(buildSnapshot);
-                },
-                commitTable,
+                () -> new SortedGlobalIndexScanner(table, indexType, userOptions),
+                table,
                 definitions,
                 indexType,
                 partitionPredicate,
