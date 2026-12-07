@@ -164,4 +164,29 @@ class SnapshotChangelogRetentionVerificationTest {
         assertThat(config.isChangelogDecoupled()).isEqualTo(independent);
         assertThat(config.isConsumerChangelogOnly()).isEqualTo(independent);
     }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testConsumerChangelogOnlyFollowsPersistedLifecycle(boolean persistedDecoupled) {
+        Options persisted = new Options();
+        persisted.setString("snapshot.num-retained.min", "1");
+        persisted.setString("snapshot.num-retained.max", persistedDecoupled ? "1" : "4");
+        persisted.setString("changelog.num-retained.max", "4");
+        persisted.setString("consumer.changelog-only", "true");
+        // the procedure's dynamic options decouple changelogs only for this expiration
+        Options effective = new Options(persisted.toMap());
+        effective.setString("snapshot.num-retained.max", "1");
+        ExpireConfig config =
+                ProcedureUtils.fillInSnapshotOptions(
+                                new CoreOptions(persisted),
+                                new CoreOptions(effective),
+                                null,
+                                null,
+                                null,
+                                null)
+                        .build();
+        assertThat(config.getSnapshotRetainMax()).isEqualTo(1);
+        assertThat(config.isChangelogDecoupled()).isTrue();
+        assertThat(config.isConsumerChangelogOnly()).isEqualTo(persistedDecoupled);
+    }
 }

@@ -72,6 +72,7 @@ public class ExpireSnapshotsProcedure extends ProcedureBase {
             String options)
             throws Catalog.TableNotExistException {
         Table table = table(tableId);
+        CoreOptions persistedOptions = ((FileStoreTable) table).coreOptions();
         HashMap<String, String> dynamicOptions = new HashMap<>();
         ProcedureUtils.putAllOptions(dynamicOptions, options);
 
@@ -81,7 +82,12 @@ public class ExpireSnapshotsProcedure extends ProcedureBase {
         CoreOptions tableOptions = ((FileStoreTable) table).store().options();
         ExpireConfig.Builder builder =
                 ProcedureUtils.fillInSnapshotOptions(
-                        tableOptions, retainMax, retainMin, olderThanStr, maxDeletes);
+                        persistedOptions,
+                        tableOptions,
+                        retainMax,
+                        retainMin,
+                        olderThanStr,
+                        maxDeletes);
         return new String[] {expireSnapshots.config(builder.build()).expire() + ""};
     }
 }

@@ -82,6 +82,7 @@ public class ExpireSnapshotsProcedure extends BaseProcedure {
         return modifyPaimonTable(
                 tableIdent,
                 table -> {
+                    CoreOptions persistedOptions = ((FileStoreTable) table).coreOptions();
                     HashMap<String, String> dynamicOptions = new HashMap<>();
                     ProcedureUtils.putAllOptions(dynamicOptions, options);
                     table = table.copy(dynamicOptions);
@@ -90,7 +91,12 @@ public class ExpireSnapshotsProcedure extends BaseProcedure {
                     CoreOptions tableOptions = ((FileStoreTable) table).store().options();
                     ExpireConfig.Builder builder =
                             ProcedureUtils.fillInSnapshotOptions(
-                                    tableOptions, retainMax, retainMin, olderThanStr, maxDeletes);
+                                    persistedOptions,
+                                    tableOptions,
+                                    retainMax,
+                                    retainMin,
+                                    olderThanStr,
+                                    maxDeletes);
                     int deleted = expireSnapshots.config(builder.build()).expire();
                     return new InternalRow[] {newInternalRow(deleted)};
                 });
