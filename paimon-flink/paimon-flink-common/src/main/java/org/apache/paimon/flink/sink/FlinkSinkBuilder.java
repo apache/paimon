@@ -37,9 +37,11 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.table.BlobDescriptorReaderFactory;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.OverwriteFileStoreTable;
 import org.apache.paimon.table.PostponeUtils;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.ChannelComputer;
+import org.apache.paimon.table.sink.PartitionBucketMapping;
 import org.apache.paimon.utils.UriReaderFactory;
 
 import org.apache.flink.api.common.functions.MapFunction;
@@ -358,6 +360,7 @@ public class FlinkSinkBuilder {
         // when it is
         // on
         if (options.get(FlinkConnectorOptions.SINK_STRIPED_BUCKET_WRITE_ENABLED)) {
+            validateStripedBucketWriteBucketMapping(PartitionBucketMapping.loadFromTable(table));
             checkArgument(
                     !table.coreOptions().deletionVectorsEnabled(),
                     "Striped bucket write does not support deletion-vectors.enabled: multiple writers "
@@ -426,10 +429,25 @@ public class FlinkSinkBuilder {
                             + " then the parallelism of writerOperator will be set to bucketNums.");
             parallelism = bucketNums;
         }
+        FileStoreTable sinkTable =
+                overwritePartition == null ? table : new OverwriteFileStoreTable(table);
         DataStream<InternalRow> partitioned =
-                partition(input, new RowDataChannelComputer(table.schema()), parallelism);
-        return configureBlobDescriptorReaderFactory(new FixedBucketSink(table, overwritePartition))
+                partition(
+                        input,
+                        new RowDataChannelComputer(sinkTable.createRowKeyExtractor()),
+                        parallelism);
+        return configureBlobDescriptorReaderFactory(
+                        new FixedBucketSink(sinkTable, overwritePartition))
                 .sinkFrom(partitioned);
+    }
+
+    static void validateStripedBucketWriteBucketMapping(
+            PartitionBucketMapping partitionBucketMapping) {
+        checkArgument(
+                !partitionBucketMapping.hasPartitionBucketOverrides(),
+                "Striped bucket write does not support partition-specific bucket counts created "
+                        + "by rescaling individual partitions. Disable striped bucket write or "
+                        + "use the table's default bucket count for every partition.");
     }
 
     private DataStreamSink<?> buildPostponeBucketSink(DataStream<InternalRow> input) {
