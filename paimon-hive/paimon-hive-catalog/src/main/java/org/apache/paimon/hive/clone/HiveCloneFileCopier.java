@@ -32,7 +32,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
  * Copies the data files of a Hive table to a Paimon table as they are. It does not depend on an
@@ -42,14 +46,35 @@ import java.util.Map;
  */
 public class HiveCloneFileCopier {
 
+    /** A column which Hive reads by its position in a file, as in a legacy ORC file. */
+    private static final Pattern POSITIONAL_COLUMN = Pattern.compile("_col\\d+");
+
     private final FileIO sourceFileIO;
     private final FileStoreTable targetTable;
+    private final String cloneId;
+    private final String copierId = UUID.randomUUID().toString();
     private final Map<BinaryRow, DataFilePathFactory> pathFactories = new HashMap<>();
     private final Map<String, SimpleStatsExtractor> statsExtractors = new HashMap<>();
+    private int fileCount;
 
     public HiveCloneFileCopier(FileIO sourceFileIO, FileStoreTable targetTable) {
+        this(sourceFileIO, targetTable, UUID.randomUUID().toString());
+    }
+
+    /**
+     * @param cloneId the identifier of the clone, which is part of the name of each copied file so
+     *     that {@link HiveCloneUtils#deleteFilesOfClone} finds the files of a clone whether or not
+     *     the result of the copier is known
+     */
+    public HiveCloneFileCopier(FileIO sourceFileIO, FileStoreTable targetTable, String cloneId) {
         this.sourceFileIO = sourceFileIO;
         this.targetTable = targetTable;
+        this.cloneId = cloneId;
+    }
+
+    /** The prefix of the names of the files which are copied by a clone. */
+    static String fileNamePrefix(String dataFilePrefix, String cloneId) {
+        return dataFilePrefix + cloneId + "-";
     }
 
     /**
@@ -64,7 +89,14 @@ public class HiveCloneFileCopier {
                 pathFactories.computeIfAbsent(
                         partition,
                         k -> targetTable.store().pathFactory().createDataFilePathFactory(k, 0));
-        Path targetFilePath = pathFactory.newPathFromExtension("." + format);
+        Path targetFilePath =
+                pathFactory.newPathFromName(
+                        fileNamePrefix(pathFactory.dataFilePrefix(), cloneId)
+                                + copierId
+                                + "-"
+                                + fileCount++
+                                + "."
+                                + format);
         FileIO targetFileIO = targetTable.fileIO();
 
         boolean created = false;
@@ -79,10 +111,12 @@ public class HiveCloneFileCopier {
             SimpleStatsExtractor simpleStatsExtractor =
                     statsExtractors.computeIfAbsent(
                             format, f -> FileMetaUtils.createSimpleStatsExtractor(targetTable, f));
+            long fileSize = targetFileIO.getFileSize(targetFilePath);
+            checkColumnNames(simpleStatsExtractor, targetFilePath, fileSize, path);
             DataFileMeta meta =
                     FileMetaUtils.constructFileMeta(
                             targetFilePath.getName(),
-                            targetFileIO.getFileSize(targetFilePath),
+                            fileSize,
                             targetFilePath,
                             simpleStatsExtractor,
                             targetFileIO,
@@ -98,6 +132,49 @@ public class HiveCloneFileCopier {
             // a file which this copy did not create.
             if (created && !completed) {
                 targetFileIO.deleteQuietly(targetFilePath);
+            }
+        }
+    }
+
+    /**
+     * Checks that Paimon reads the columns of the copy. Paimon reads the columns by name, so the
+     * table would read null for a column which the file stores by position or with a name that
+     * differs only by case, which Hive reads. A column which the file does not have is read as null
+     * too, but that is the case of a file written before the column was added.
+     */
+    private void checkColumnNames(
+            SimpleStatsExtractor extractor, Path copy, long fileSize, Path source)
+            throws IOException {
+        Optional<List<String>> physicalNames =
+                extractor.physicalFieldNames(targetTable.fileIO(), copy, fileSize);
+        if (!physicalNames.isPresent()) {
+            return;
+        }
+        List<String> tableNames = targetTable.rowType().getFieldNames();
+        for (String name : physicalNames.get()) {
+            if (tableNames.contains(name)) {
+                continue;
+            }
+            if (POSITIONAL_COLUMN.matcher(name).matches()) {
+                throw new IllegalArgumentException(
+                        String.format(
+                                "Can not clone the file %s. Its column '%s' is read by position "
+                                        + "by Hive, but Paimon reads the columns by name, so the "
+                                        + "table would read null. Rewrite the file with the column "
+                                        + "names of the table.",
+                                source, name));
+            }
+            for (String tableName : tableNames) {
+                if (tableName.equalsIgnoreCase(name)) {
+                    throw new IllegalArgumentException(
+                            String.format(
+                                    "Can not clone the file %s. Its column '%s' differs from the "
+                                            + "column '%s' of the table only by case, but Paimon "
+                                            + "reads the columns by name, so the table would read "
+                                            + "null. Rewrite the file with the column names of "
+                                            + "the table.",
+                                    source, name, tableName));
+                }
             }
         }
     }

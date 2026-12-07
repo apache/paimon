@@ -27,6 +27,7 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.hive.HiveCatalog;
 import org.apache.paimon.hive.clone.HiveCloneSchemaOperator;
 import org.apache.paimon.hive.clone.HiveCloneUtils;
+import org.apache.paimon.hive.clone.HivePartitionFiles;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFileMetaSerializer;
 import org.apache.paimon.options.Options;
@@ -52,6 +53,9 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.stream.Collectors;
 
 import scala.Tuple2;
 
@@ -155,30 +159,37 @@ public class CloneProcedure extends BaseProcedure {
             schemaOperator.execute(source, target);
 
             FileStoreTable targetTable = (FileStoreTable) targetCatalog.getTable(target);
-            List<HiveCloneFile> files =
-                    HiveCloneFile.fromPartitions(
-                            HiveCloneUtils.listFiles(
-                                    hiveCatalog,
-                                    source,
-                                    targetTable.schema().logicalPartitionType(),
-                                    HiveCloneUtils.defaultPartitionName(hiveCatalog),
-                                    predicate,
-                                    recursiveListing));
+            List<HivePartitionFiles> partitions =
+                    HiveCloneUtils.listFiles(
+                            hiveCatalog,
+                            source,
+                            targetTable.schema().logicalPartitionType(),
+                            HiveCloneUtils.defaultPartitionName(hiveCatalog),
+                            predicate,
+                            recursiveListing);
+            List<HiveCloneFile> files = HiveCloneFile.fromPartitions(partitions);
 
             if (!files.isEmpty()) {
                 int slices =
                         parallelism != null
                                 ? Math.min(files.size(), parallelism)
                                 : SparkProcedureUtils.readParallelism(files, spark());
-                // a failure before the commit deletes the files of the finished tasks. After the
-                // commit has started, its files may be referenced, so they stay.
+                String cloneId = UUID.randomUUID().toString();
+                Set<BinaryRow> touchedPartitions =
+                        partitions.stream()
+                                .map(HivePartitionFiles::partition)
+                                .collect(Collectors.toSet());
+                // a failure before the commit deletes the files of the clone, also those of a task
+                // whose result Spark has rejected. After the commit has started, its files may be
+                // referenced, so they stay.
                 List<Tuple2<byte[], byte[]>> copied =
                         CopyHiveFilesJob.run(
                                 spark().sparkContext(),
                                 files,
                                 slices,
-                                new CopyHiveFilesFunction(hiveCatalog.fileIO(), targetTable),
-                                finished -> deleteFiles(targetTable, finished));
+                                new CopyHiveFilesFunction(
+                                        hiveCatalog.fileIO(), targetTable, cloneId),
+                                () -> deleteFilesOfClone(targetTable, cloneId, touchedPartitions));
                 HiveCloneUtils.commitFiles(targetTable, byPartition(copied));
             }
             return new InternalRow[] {newInternalRow(true)};
@@ -200,10 +211,10 @@ public class CloneProcedure extends BaseProcedure {
                         Options.fromMap(config), spark().sessionState().newHadoopConf()));
     }
 
-    private static void deleteFiles(
-            FileStoreTable table, List<Tuple2<byte[], byte[]>> finishedFiles) {
+    private static void deleteFilesOfClone(
+            FileStoreTable table, String cloneId, Set<BinaryRow> partitions) {
         try {
-            HiveCloneUtils.deleteFiles(table, byPartition(finishedFiles));
+            HiveCloneUtils.deleteFilesOfClone(table, cloneId, partitions);
         } catch (Exception e) {
             throw new RuntimeException("Failed to delete the copied files of a failed clone", e);
         }

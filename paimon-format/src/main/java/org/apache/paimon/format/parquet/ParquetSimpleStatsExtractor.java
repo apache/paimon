@@ -42,16 +42,21 @@ import org.apache.parquet.column.statistics.FloatStatistics;
 import org.apache.parquet.column.statistics.IntStatistics;
 import org.apache.parquet.column.statistics.LongStatistics;
 import org.apache.parquet.column.statistics.Statistics;
+import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType;
+import org.apache.parquet.schema.Type;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.apache.paimon.format.parquet.ParquetUtil.assertStatsClass;
@@ -99,6 +104,18 @@ public class ParquetSimpleStatsExtractor implements SimpleStatsExtractor {
                     .toArray(SimpleColStats[]::new);
         }
         return extract(fileIO, path, length);
+    }
+
+    @Override
+    public Optional<List<String>> physicalFieldNames(FileIO fileIO, Path path, long length)
+            throws IOException {
+        try (ParquetFileReader reader =
+                ParquetUtil.getParquetReader(fileIO, path, length, options)) {
+            return Optional.of(
+                    reader.getFooter().getFileMetaData().getSchema().getFields().stream()
+                            .map(Type::getName)
+                            .collect(Collectors.toList()));
+        }
     }
 
     @Override

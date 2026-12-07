@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.fs.FileStatus;
+import org.apache.paimon.fs.Path;
 import org.apache.paimon.hive.HiveCatalog;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
@@ -32,6 +33,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.FileStorePathFactory;
 
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.hadoop.hive.metastore.IMetaStoreClient;
@@ -47,7 +49,9 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -219,6 +223,63 @@ public class HiveCloneUtils {
      * failure. Do not call it once the commit of the files has started, because the commit may have
      * succeeded.
      */
+    /**
+     * Deletes the files which the copiers of a clone have written to the partitions, found by the
+     * identifier of the clone in their names. It does not depend on the results of the copiers, so
+     * it also deletes the files of a copier whose result is lost, for example because it is
+     * rejected by the engine. Only use it when no file of the clone is referenced.
+     *
+     * @throws IOException if a directory can not be listed, after deleting the files of the others
+     */
+    public static void deleteFilesOfClone(
+            FileStoreTable table, String cloneId, Collection<BinaryRow> partitions)
+            throws IOException {
+        FileStorePathFactory pathFactory = table.store().pathFactory();
+        IOException failure = null;
+        for (BinaryRow partition : partitions) {
+            String prefix =
+                    HiveCloneFileCopier.fileNamePrefix(
+                            pathFactory.createDataFilePathFactory(partition, 0).dataFilePrefix(),
+                            cloneId);
+            for (Path dir : dataDirectories(pathFactory, partition)) {
+                try {
+                    if (!table.fileIO().exists(dir)) {
+                        continue;
+                    }
+                    for (FileStatus status : table.fileIO().listStatus(dir)) {
+                        if (!status.isDir() && status.getPath().getName().startsWith(prefix)) {
+                            table.fileIO().deleteQuietly(status.getPath());
+                        }
+                    }
+                } catch (IOException e) {
+                    if (failure == null) {
+                        failure = e;
+                    } else {
+                        failure.addSuppressed(e);
+                    }
+                }
+            }
+        }
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    /** The directories which can hold the files of a partition, the external ones included. */
+    private static List<Path> dataDirectories(
+            FileStorePathFactory pathFactory, BinaryRow partition) {
+        List<Path> directories = new ArrayList<>();
+        directories.add(pathFactory.bucketPath(partition, 0));
+        List<Path> externalPaths = pathFactory.getExternalPaths();
+        if (externalPaths != null) {
+            for (Path externalPath : externalPaths) {
+                directories.add(
+                        new Path(externalPath, pathFactory.relativeBucketPath(partition, 0)));
+            }
+        }
+        return directories;
+    }
+
     public static void deleteFiles(FileStoreTable table, Map<BinaryRow, List<DataFileMeta>> files) {
         for (Map.Entry<BinaryRow, List<DataFileMeta>> entry : files.entrySet()) {
             DataFilePathFactory pathFactory =

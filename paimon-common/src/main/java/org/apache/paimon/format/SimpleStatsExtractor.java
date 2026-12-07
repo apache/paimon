@@ -25,6 +25,8 @@ import org.apache.paimon.utils.Pair;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.List;
+import java.util.Optional;
 
 /** Extracts statistics directly from file. */
 public interface SimpleStatsExtractor {
@@ -51,6 +53,16 @@ public interface SimpleStatsExtractor {
 
     Pair<SimpleColStats[], FileInfo> extractWithFileInfo(FileIO fileIO, Path path, long length)
             throws IOException;
+
+    /**
+     * Returns the names of the top level columns which the file itself stores, or empty if the
+     * format does not store them. A file written by another system can store other names than the
+     * table, which Paimon would read as null because it reads the columns by name.
+     */
+    default Optional<List<String>> physicalFieldNames(FileIO fileIO, Path path, long length)
+            throws IOException {
+        return Optional.empty();
+    }
 
     /** File info fetched from physical file. */
     class FileInfo {

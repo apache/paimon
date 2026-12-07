@@ -18,64 +18,28 @@
 
 package org.apache.paimon.spark.procedure
 
-import org.apache.paimon.spark.PaimonHiveTestBase
-import org.apache.paimon.spark.PaimonHiveTestBase.hiveUri
-
-import org.apache.spark.sql.{DataFrame, Row}
+import org.apache.spark.sql.Row
 
 import java.io.File
-import java.net.URI
-import java.nio.file.{Files, Paths}
+import java.nio.file.Files
 
-class CloneProcedureTest extends PaimonHiveTestBase {
+class CloneProcedureTest extends CloneProcedureTestBase {
 
-  private lazy val sourceConfig =
-    s"metastore=hive;uri=$hiveUri;warehouse=${tempHiveDBDir.getCanonicalPath}"
-  private lazy val targetConfig =
-    s"metastore=filesystem;warehouse=${tempDBDir.getCanonicalPath}"
-
-  private def clone(
-      source: String,
-      target: String,
-      options: String,
-      targetDatabase: String = dbName0): DataFrame = {
-    sql(s"""
-           |CALL paimon.sys.clone(
-           |  database => '$hiveDbName',
-           |  `table` => '$source',
-           |  catalog_conf => '$sourceConfig',
-           |  target_database => '$targetDatabase',
-           |  target_table => '$target',
-           |  target_catalog_conf => '$targetConfig',
-           |  $options
-           |)
-           |""".stripMargin.trim)
-  }
-
-  private def partitionDir(table: String, partition: String): File = {
-    val location = sql(s"DESCRIBE TABLE EXTENDED $table")
-      .where("col_name = 'Location'")
-      .head()
-      .getString(1)
-    Paths.get(new URI(location)).resolve(partition).toFile
-  }
-
-  private def tableDir(table: String): File =
-    Paths.get(tempDBDir.getCanonicalPath, s"$dbName0.db", table).toFile
-
-  private def dataFiles(dirs: File*): Long = {
-    dirs.map {
-      dir =>
-        val files = Files.walk(dir.toPath)
-        try {
-          files
-            .filter(
-              path => Files.isRegularFile(path) && path.getFileName.toString.startsWith("data-"))
-            .count()
-        } finally {
-          files.close()
-        }
-    }.sum
+  /**
+   * Replaces the data file of a table by a file with one row written by Spark, so that the file has
+   * other column names than the table.
+   */
+  private def replaceDataFile(table: String, format: String, selectExpr: String): Unit = {
+    val dir = partitionDir(table, "")
+    withTempDir {
+      tmp =>
+        val written = new File(tmp, "written")
+        spark.range(1).selectExpr(selectExpr).coalesce(1).write.format(format).save(written.getPath)
+        dir.listFiles().filter(_.getName.startsWith("part-")).foreach(f => Files.delete(f.toPath))
+        val file = written.listFiles().filter(_.getName.startsWith("part-")).head
+        Files.copy(file.toPath, new File(dir, file.getName).toPath)
+    }
+    sql(s"REFRESH TABLE $table")
   }
 
   test("Clone procedure: only the selected partition of an existing target is replaced") {
@@ -251,6 +215,54 @@ class CloneProcedureTest extends PaimonHiveTestBase {
           .collect()
           .map(_.getString(0))
           .contains("clone_invalid_db"))
+    }
+  }
+
+  test("Clone procedure: a file with columns which Paimon would read as null is rejected") {
+    // Spark and Hive read the columns of these files as the column id, by position or ignoring
+    // the case, but Paimon reads the columns by name
+    Seq("orc" -> "_col0", "parquet" -> "ID").foreach {
+      case (format, physicalColumn) =>
+        val name = s"clone_unreadable_$format"
+        val source = s"$sparkCatalogName.$hiveDbName.${name}_src"
+        val target = s"paimon.$dbName0.${name}_dst"
+        withTable(source, target) {
+          sql(s"CREATE TABLE $source (id INT) USING $format")
+          sql(s"INSERT INTO $source VALUES (1)")
+          replaceDataFile(source, format, s"CAST(42 AS INT) AS `$physicalColumn`")
+          checkAnswer(sql(s"SELECT id FROM $source"), Row(42) :: Nil)
+          sql(s"""
+                 |CREATE TABLE $target (id INT)
+                 |TBLPROPERTIES ('bucket' = '-1', 'file.format' = '$format')
+                 |""".stripMargin)
+          sql(s"INSERT INTO $target VALUES (99)")
+          val filesBefore = dataFiles(tableDir(s"${name}_dst"))
+
+          val e = intercept[Exception](clone(s"${name}_src", s"${name}_dst", "copy_files => true"))
+
+          assert(e.getMessage.contains(physicalColumn))
+          // the data of the target is not overwritten and no copied file is left
+          checkAnswer(sql(s"SELECT id FROM $target"), Row(99) :: Nil)
+          assert(dataFiles(tableDir(s"${name}_dst")) == filesBefore)
+        }
+    }
+  }
+
+  test("Clone procedure: a column which a file does not have is read as null") {
+    val source = s"$sparkCatalogName.$hiveDbName.clone_src_absent"
+    val target = s"paimon.$dbName0.clone_dst_absent"
+    withTable(source, target) {
+      sql(s"CREATE TABLE $source (id INT, extra STRING) USING parquet")
+      sql(s"INSERT INTO $source VALUES (1, 'x')")
+      // a file which was written before the column extra was added
+      replaceDataFile(source, "parquet", "CAST(42 AS INT) AS id")
+      checkAnswer(sql(s"SELECT id, extra FROM $source"), Row(42, null) :: Nil)
+
+      checkAnswer(
+        clone("clone_src_absent", "clone_dst_absent", "copy_files => true"),
+        Row(true) :: Nil)
+
+      checkAnswer(sql(s"SELECT id, extra FROM $target"), Row(42, null) :: Nil)
     }
   }
 }

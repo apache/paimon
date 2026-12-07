@@ -18,50 +18,34 @@
 
 package org.apache.paimon.spark.clone
 
-import org.apache.spark.{SparkContext, TaskContext}
+import org.apache.spark.SparkContext
 import org.apache.spark.api.java.JavaSparkContext
 import org.apache.spark.sql.PaimonUtils
 
-import java.util.{ArrayList => JArrayList, List => JList}
-import java.util.function.Consumer
+import java.util.{List => JList}
 
 /** Copies the files of a Hive table in Spark tasks. */
 object CopyHiveFilesJob {
 
   /**
    * Returns the serialized partition and metadata of each copied file. If the job fails, calls
-   * `abort` with the results of the tasks which have finished, because nothing references their
-   * files. This is how the writes of Paimon abort the files of finished tasks.
+   * `abort`, because nothing references the files which the tasks have copied. The driver does not
+   * know all of them: Spark can reject the result of a task which has copied its files.
    */
   def run(
       sc: SparkContext,
       files: JList[HiveCloneFile],
       slices: Int,
       function: CopyHiveFilesFunction,
-      abort: Consumer[JList[(Array[Byte], Array[Byte])]]): JList[(Array[Byte], Array[Byte])] = {
-    val copies = JavaSparkContext
-      .fromSparkContext(sc)
-      .parallelize(files, slices)
-      .mapPartitions(function)
-      .rdd
-    val finished = new Array[Array[(Array[Byte], Array[Byte])]](copies.getNumPartitions)
-
-    def results(): JList[(Array[Byte], Array[Byte])] = {
-      val all = new JArrayList[(Array[Byte], Array[Byte])]()
-      finished.filter(_ != null).foreach(_.foreach(copy => all.add(copy)))
-      all
-    }
-
+      abort: Runnable): JList[(Array[Byte], Array[Byte])] = {
     PaimonUtils.withFailureCleanup {
-      sc.runJob(
-        copies,
-        (_: TaskContext, copied: Iterator[(Array[Byte], Array[Byte])]) => copied.toArray,
-        copies.partitions.indices,
-        (index: Int, copied: Array[(Array[Byte], Array[Byte])]) => finished(index) = copied
-      )
-      results()
+      JavaSparkContext
+        .fromSparkContext(sc)
+        .parallelize(files, slices)
+        .mapPartitions(function)
+        .collect()
     } {
-      abort.accept(results())
+      abort.run()
     }
   }
 }

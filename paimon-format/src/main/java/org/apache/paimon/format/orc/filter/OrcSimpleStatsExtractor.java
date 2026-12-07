@@ -51,6 +51,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.sql.Date;
 import java.util.List;
+import java.util.Optional;
 import java.util.stream.IntStream;
 
 /** {@link SimpleStatsExtractor} for orc files. */
@@ -77,6 +78,15 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
     @Override
     public SimpleColStats[] extract(FileIO fileIO, Path path, long length) throws IOException {
         return extractWithFileInfo(fileIO, path, length).getLeft();
+    }
+
+    @Override
+    public Optional<List<String>> physicalFieldNames(FileIO fileIO, Path path, long length)
+            throws IOException {
+        try (Reader reader =
+                OrcReaderFactory.createReader(new Configuration(false), fileIO, path, null)) {
+            return Optional.of(reader.getSchema().getFieldNames());
+        }
     }
 
     @Override

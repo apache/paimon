@@ -309,7 +309,8 @@ Copied files keep the columns they were written with, and Paimon reads them by c
   Columns missing from a partition are read as null.
 - The column names inside the files must match the metastore columns exactly. Positional names,
   such as `_col0` in old Hive ORC files, and names that differ only in case are not mapped to the
-  table columns.
+  table columns, which would read as null. Clone fails when an ORC or Parquet file has such a
+  name, before the target is overwritten. Avro files are not checked.
 
 Files are committed like any clone, by overwriting: a rerun replaces the partitions that receive
 files, or the whole table if it is not partitioned. A file without rows is not committed. If no

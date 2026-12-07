@@ -100,8 +100,11 @@ replaced, and a file without rows is not copied. See [Copy Data Files](../../mig
 requirements on the target.
 
 If a copy fails, the procedure deletes the files it copied, and the files of the table do not
-change. Files can stay in the table directory without a snapshot when the commit fails or a
-driver or an executor crashes. Remove them with
+change. It finds the files of the clone by their names, so it also deletes the files of a task
+whose result Spark has rejected, for example because it is larger than
+`spark.driver.maxResultSize`. Files can stay in the table directory without a snapshot when the
+commit fails, a driver or an executor crashes, or a task attempt which Spark does not use has
+copied files, as with speculative execution. Remove them with
 [remove_orphan_files](./maintenance#remove_orphan_files).
 
 **Arguments**

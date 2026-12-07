@@ -49,15 +49,17 @@ public class CopyHiveFilesFunction
 
     private final FileIO sourceFileIO;
     private final FileStoreTable targetTable;
+    private final String cloneId;
 
-    public CopyHiveFilesFunction(FileIO sourceFileIO, FileStoreTable targetTable) {
+    public CopyHiveFilesFunction(FileIO sourceFileIO, FileStoreTable targetTable, String cloneId) {
         this.sourceFileIO = sourceFileIO;
         this.targetTable = targetTable;
+        this.cloneId = cloneId;
     }
 
     @Override
     public Iterator<Tuple2<byte[], byte[]>> call(Iterator<HiveCloneFile> files) throws Exception {
-        HiveCloneFileCopier copier = new HiveCloneFileCopier(sourceFileIO, targetTable);
+        HiveCloneFileCopier copier = new HiveCloneFileCopier(sourceFileIO, targetTable, cloneId);
         Map<BinaryRow, List<DataFileMeta>> copied = new HashMap<>();
         boolean completed = false;
         try {
