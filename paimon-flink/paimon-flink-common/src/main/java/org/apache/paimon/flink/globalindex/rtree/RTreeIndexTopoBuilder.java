@@ -22,18 +22,14 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.disk.IOManager;
-import org.apache.paimon.flink.globalindex.SortedIndexTopoBuilder;
 import org.apache.paimon.flink.sink.Committable;
 import org.apache.paimon.flink.sink.CommittableTypeInfo;
 import org.apache.paimon.flink.utils.BoundedOneInputOperator;
 import org.apache.paimon.flink.utils.JavaTypeInfo;
 import org.apache.paimon.flink.utils.StreamExecutionEnvironmentUtils;
 import org.apache.paimon.globalindex.sorted.RTreeIndexBuildTask;
-import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexWriter;
 import org.apache.paimon.globalindex.sorted.SortedIndexOptions;
-import org.apache.paimon.options.Options;
-import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
@@ -45,13 +41,13 @@ import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
-import static org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory.IDENTIFIER;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Builds R-tree shards in Flink with local Hilbert sorting. */
@@ -59,37 +55,16 @@ public final class RTreeIndexTopoBuilder {
 
     private RTreeIndexTopoBuilder() {}
 
-    public static void buildIndexAndExecute(
-            StreamExecutionEnvironment env,
-            FileStoreTable table,
-            List<List<String>> definitions,
-            PartitionPredicate partitionPredicate,
-            Options userOptions)
-            throws Exception {
+    /** Returns the snapshot to index when the table has assigned row IDs. */
+    @Nullable
+    public static Snapshot findBuildSnapshot(FileStoreTable table) {
         checkArgument(
                 table.coreOptions().dataEvolutionEnabled(), "R-tree requires Data Evolution.");
         Snapshot snapshot = table.snapshotManager().latestSnapshot();
         if (snapshot == null || snapshot.nextRowId() == null || snapshot.nextRowId() <= 0) {
-            return;
+            return null;
         }
-
-        FileStoreTable commitTable =
-                table.copy(
-                        Collections.singletonMap(
-                                CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
-                                Long.toString(snapshot.id())));
-        if (SortedIndexTopoBuilder.buildIndex(
-                env,
-                () ->
-                        new SortedGlobalIndexScanner(table, IDENTIFIER, userOptions)
-                                .withSnapshot(snapshot),
-                commitTable,
-                definitions,
-                IDENTIFIER,
-                partitionPredicate,
-                userOptions)) {
-            env.execute("Create " + IDENTIFIER + " global index for table: " + table.name());
-        }
+        return snapshot;
     }
 
     public static Optional<DataStream<Committable>> buildShards(

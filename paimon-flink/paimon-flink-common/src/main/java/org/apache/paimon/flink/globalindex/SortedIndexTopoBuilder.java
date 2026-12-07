@@ -19,6 +19,7 @@
 package org.apache.paimon.flink.globalindex;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -328,16 +329,27 @@ public class SortedIndexTopoBuilder {
             PartitionPredicate partitionPredicate,
             Options userOptions)
             throws Exception {
-        if (RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType)) {
-            RTreeIndexTopoBuilder.buildIndexAndExecute(
-                    env, table, definitions, partitionPredicate, userOptions);
+        boolean rtree = RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType);
+        Snapshot buildSnapshot = rtree ? RTreeIndexTopoBuilder.findBuildSnapshot(table) : null;
+        if (rtree && buildSnapshot == null) {
             return;
         }
 
+        FileStoreTable commitTable =
+                buildSnapshot == null
+                        ? table
+                        : table.copy(
+                                Collections.singletonMap(
+                                        CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
+                                        Long.toString(buildSnapshot.id())));
         if (buildIndex(
                 env,
-                () -> new SortedGlobalIndexScanner(table, indexType, userOptions),
-                table,
+                () -> {
+                    SortedGlobalIndexScanner scanner =
+                            new SortedGlobalIndexScanner(table, indexType, userOptions);
+                    return buildSnapshot == null ? scanner : scanner.withSnapshot(buildSnapshot);
+                },
+                commitTable,
                 definitions,
                 indexType,
                 partitionPredicate,
