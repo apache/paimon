@@ -18,13 +18,15 @@
 
 package org.apache.paimon.spark.read
 
-import org.apache.paimon.CoreOptions
 import org.apache.paimon.format.csv.CsvOptions
-import org.apache.paimon.format.json.JsonOptions
-import org.apache.paimon.options.ConfigOption
+import org.apache.paimon.fs.{FileIO, Path}
+import org.apache.paimon.schema.{SchemaManager, TableSchema}
+import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.{Cache, Caffeine}
 import org.apache.paimon.spark.SparkTable
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.table.{FallbackReadFileStoreTable, FileStoreTable, Table}
+import org.apache.paimon.types.{ArrayType, DataField, DataType, DataTypeCasts, DataTypeFamily, DataTypeRoot, DecimalType, MapType, RowType}
+import org.apache.paimon.utils.FileUtils
 
 import org.apache.spark.sql.catalyst.plans.logical.{DeleteFromTable, LogicalPlan, MergeIntoTable, UpdateTable}
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -32,26 +34,27 @@ import org.apache.spark.sql.connector.catalog.TableCapability
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
 
-import java.util.{Collections, HashMap => JHashMap, Map => JMap}
+import java.util.{Collections, List => JList, Map => JMap}
 
 import scala.collection.JavaConverters._
 import scala.util.Try
+import scala.util.control.NonFatal
 
 /**
  * Spark 4.3 merges scans of a data table in `MergeSubplans`, which replaces Paimon's
- * `MergePaimonScalarSubqueries` there. A merged scan reads the columns of both scans, so only
- * tables whose rows do not depend on the columns read opt in. That excludes system and search
- * tables, and tables whose options, or those of a fallback branch, enable query auth (the catalog
- * returns row filters for the columns a scan reads), set the CSV mode to `dropmalformed` (a
- * malformed field drops its row only when it is read), ignore JSON parse errors (whether a line
- * parses can depend on the types read), or ignore corrupt or lost files (a read of more columns can
- * fail where a narrower one does not, and a data-evolution table keeps columns in separate files).
+ * `MergePaimonScalarSubqueries` there. A merged scan reads the columns of both scans from the files
+ * of both, so only tables whose rows do not depend on the columns read opt in. That excludes system
+ * and search tables, tables whose options withhold it in `ScanOptionChecks` (with any CSV mode but
+ * `permissive`), and tables with another schema whose values may fail to cast to the current types.
+ * A merged scan can still fail where both scans succeed, as on a JSON line whose numbers parse only
+ * when no DECIMAL column is read; the `SCAN_MERGING` contract allows that.
  */
 object PaimonScanMerging extends Rule[LogicalPlan] {
 
   def capabilities(table: Table): Seq[TableCapability] = table match {
     case t: FileStoreTable
-        if appliesStatementOptions && readsSameRowsForAnyColumns(t, Collections.emptyMap()) =>
+        if appliesStatementOptions && readsSameRowsForAnyColumns(t, Collections.emptyMap()) &&
+          otherSchemasCastSafely(t) =>
       Seq(TableCapability.SCAN_MERGING)
     case _ => Seq.empty
   }
@@ -63,43 +66,127 @@ object PaimonScanMerging extends Rule[LogicalPlan] {
     !conf.optimizerExcludedRules.exists(_.split(",").map(_.trim).contains(ruleName))
   }
 
-  // The statement's options override the table's, as in `newScanBuilder`. A boolean that does not
-  // parse withholds the capability. A CSV mode that does not parse fails every CSV read whatever
-  // columns it reads, so it does not.
+  // A malformed CSV field drops its row or fails the read only when it is read, and the merged
+  // scan can read a field neither scan read.
   private def readsSameRowsForAnyColumns(
       table: FileStoreTable,
-      statementOptions: JMap[String, String]): Boolean = {
-    val ownOptions = Try {
-      val merged = new JHashMap[String, String](table.options())
-      merged.putAll(statementOptions)
-      val options = CoreOptions.fromMap(merged)
-      !options.queryAuthEnabled() &&
-      !Try(options.toConfiguration.get(CsvOptions.MODE)).toOption
-        .contains(CsvOptions.Mode.DROPMALFORMED) &&
-      !options.scanIgnoreCorruptFile() &&
-      !options.scanIgnoreLostFile() &&
-      !options.toConfiguration.get(JsonOptions.JSON_IGNORE_PARSE_ERRORS)
-    }.getOrElse(false)
-    ownOptions && (table match {
-      case f: FallbackReadFileStoreTable => readsSameRowsForAnyColumns(f.other(), statementOptions)
+      statementOptions: JMap[String, String]): Boolean =
+    ScanOptionChecks.readsSameRowsForAnyColumns(
+      table,
+      statementOptions,
+      _ == CsvOptions.Mode.PERMISSIVE)
+
+  private val CastCheckCacheSize = 1000L
+
+  /** Id, length and modification time of a schema file. */
+  private type SchemaFile = (Long, Long, Long)
+
+  private type CastCheckKey = (String, Long, JList[DataField], Seq[SchemaFile])
+
+  /**
+   * Results of the schema check, keyed by the schema directory, the id and fields of the current
+   * schema, and the schema files listed. Copies of a table share a result; committing, rewriting or
+   * deleting a schema file, or recreating the table, changes the key.
+   */
+  private val castCheckCache: Cache[CastCheckKey, java.lang.Boolean] =
+    Caffeine
+      .newBuilder()
+      .maximumSize(CastCheckCacheSize)
+      .build[CastCheckKey, java.lang.Boolean]()
+
+  /**
+   * Whether the values in files of other schemas cast to the current types without failing. A read
+   * casts only the columns it reads, so a cast that fails can fail the merged scan alone. A table
+   * loaded earlier also reads files of schemas committed since. Schemas that cannot be listed or
+   * read withhold the capability, and that is not cached.
+   */
+  private def otherSchemasCastSafely(table: FileStoreTable): Boolean =
+    ownOtherSchemasCastSafely(table) && (table match {
+      case f: FallbackReadFileStoreTable => otherSchemasCastSafely(f.other())
       case _ => true
     })
+
+  private def ownOtherSchemasCastSafely(table: FileStoreTable): Boolean =
+    try {
+      val current = table.schema()
+      val manager = table.schemaManager()
+      val files = schemaFiles(table.fileIO(), manager.schemaDirectory())
+      val key: CastCheckKey =
+        (manager.schemaDirectory().toString, current.id(), current.fields(), files)
+      Option(castCheckCache.getIfPresent(key)) match {
+        case Some(cached) => cached.booleanValue()
+        case None =>
+          val result = castsCannotFail(current, manager, files.map(_._1))
+          castCheckCache.put(key, result)
+          result
+      }
+    } catch {
+      case NonFatal(_) => false
+    }
+
+  // The same listing as `SchemaManager.listAllIds`, keeping each file's status.
+  private def schemaFiles(fileIO: FileIO, directory: Path): Seq[SchemaFile] = {
+    val prefix = SchemaManager.SCHEMA_PREFIX
+    FileUtils
+      .listVersionedFileStatus(fileIO, directory, prefix)
+      .iterator()
+      .asScala
+      .flatMap {
+        status =>
+          Try(status.getPath.getName.substring(prefix.length).toLong).toOption
+            .map(id => (id, status.getLen, status.getModificationTime))
+      }
+      .toVector
+      .sortBy(_._1)
   }
 
-  private val scanOptionKeys: Set[String] =
-    Seq[ConfigOption[_]](
-      CoreOptions.QUERY_AUTH_ENABLED,
-      CsvOptions.MODE,
-      CoreOptions.SCAN_IGNORE_CORRUPT_FILE,
-      CoreOptions.SCAN_IGNORE_LOST_FILE,
-      JsonOptions.JSON_IGNORE_PARSE_ERRORS
-    )
-      .flatMap(option => option.key() +: option.fallbackKeys().asScala.map(_.getKey).toSeq)
-      .toSet
+  private def castsCannotFail(
+      current: TableSchema,
+      manager: SchemaManager,
+      ids: Seq[Long]): Boolean =
+    ids.filter(_ != current.id()).forall {
+      id => castCannotFail(manager.schema(id).logicalRowType(), current.logicalRowType())
+    }
+
+  // Digits left of the decimal point that a value of each integer type can need.
+  private val integerDigits: Map[DataTypeRoot, Int] = Map(
+    DataTypeRoot.TINYINT -> 3,
+    DataTypeRoot.SMALLINT -> 5,
+    DataTypeRoot.INTEGER -> 10,
+    DataTypeRoot.BIGINT -> 19)
+
+  /** Whether reading a value of `from` as `to`, as `SchemaEvolutionUtil` does, cannot fail. */
+  private def castCannotFail(from: DataType, to: DataType): Boolean = (from, to) match {
+    // Old files can hold nulls that the current type does not allow.
+    case _ if from.isNullable && !to.isNullable => false
+    case _ if from.equalsIgnoreNullable(to) => true
+    case (f: RowType, t: RowType) =>
+      val fromTypes = f.getFields.asScala.map(field => field.id() -> field.`type`()).toMap
+      t.getFields.asScala.forall {
+        field => fromTypes.get(field.id()).forall(castCannotFail(_, field.`type`()))
+      }
+    case (f: ArrayType, t: ArrayType) => castCannotFail(f.getElementType, t.getElementType)
+    case (f: MapType, t: MapType) =>
+      f.getKeyType == t.getKeyType && castCannotFail(f.getValueType, t.getValueType)
+    // `DataTypeCasts` compares only the roots of these.
+    case _ if from.is(DataTypeFamily.CONSTRUCTED) || to.is(DataTypeFamily.CONSTRUCTED) => false
+    // An implicit cast, but `BigDecimal.valueOf` rejects NaN and infinities.
+    case _ if from.is(DataTypeFamily.APPROXIMATE_NUMERIC) && to.is(DataTypeRoot.DECIMAL) => false
+    // A value that does not fit the DECIMAL is read as null.
+    case (_, t: DecimalType) if !t.isNullable && !fitsDecimal(from, t) => false
+    case _ => DataTypeCasts.supportsCast(from.copy(true), to.copy(true), false)
+  }
+
+  private def fitsDecimal(from: DataType, to: DecimalType): Boolean = from match {
+    case f: DecimalType =>
+      to.getScale >= f.getScale && to.getPrecision - to.getScale >= f.getPrecision - f.getScale
+    case _ => integerDigits.get(from.getTypeRoot).exists(_ <= to.getPrecision - to.getScale)
+  }
 
   /**
    * The catalog loads a table without the statement's options, which only reach the scan. When they
-   * withhold `SCAN_MERGING`, copies those of `scanOptionKeys` to the table of each relation read.
+   * withhold `SCAN_MERGING`, copies those of `ScanOptionChecks.keys` to the table of each relation
+   * read.
    */
   override def apply(plan: LogicalPlan): LogicalPlan = {
     val writeTargets = plan
@@ -119,7 +206,7 @@ object PaimonScanMerging extends Rule[LogicalPlan] {
     val options = relation.options
       .asCaseSensitiveMap()
       .asScala
-      .filter { case (key, _) => scanOptionKeys.contains(key) }
+      .filter { case (key, _) => ScanOptionChecks.keys.contains(key) }
       .asJava
     relation.table match {
       case sparkTable: SparkTable if !options.isEmpty =>

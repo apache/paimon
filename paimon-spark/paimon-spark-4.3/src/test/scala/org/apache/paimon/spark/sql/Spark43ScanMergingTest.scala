@@ -18,9 +18,13 @@
 
 package org.apache.paimon.spark.sql
 
+import org.apache.paimon.catalog.{Identifier => PaimonIdentifier}
 import org.apache.paimon.fs.Path
+import org.apache.paimon.schema.SchemaChange
 import org.apache.paimon.spark.{PaimonScan, PaimonSparkTestBase}
 import org.apache.paimon.spark.read.PaimonScanMerging
+import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.types.{DataType, DataTypes}
 
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
@@ -33,6 +37,7 @@ import org.apache.spark.sql.internal.SQLConf
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Paths}
+import java.util.Collections
 
 /** On Spark 4.3, scalar subqueries over Paimon tables are merged by Spark's `MergeSubplans`. */
 class Spark43ScanMergingTest extends PaimonSparkTestBase {
@@ -92,6 +97,7 @@ class Spark43ScanMergingTest extends PaimonSparkTestBase {
     Seq(
       "'csv.mode' = 'dropmalformed'",
       "'mode' = 'dropmalformed'",
+      "'csv.mode' = 'failfast'",
       "'scan.ignore-corrupt-files' = 'true'",
       "'scan.ignore-lost-files' = 'true'",
       "'json.ignore-parse-errors' = 'true'",
@@ -141,6 +147,7 @@ class Spark43ScanMergingTest extends PaimonSparkTestBase {
     Seq(
       "'query-auth.enabled' = 'true'",
       "'csv.mode' = 'dropmalformed'",
+      "'csv.mode' = 'failfast'",
       "'scan.ignore-corrupt-files' = 'true'",
       "'scan.ignore-lost-files' = 'true'",
       "'json.ignore-parse-errors' = 'true'"
@@ -343,47 +350,242 @@ class Spark43ScanMergingTest extends PaimonSparkTestBase {
     }
   }
 
-  test("do not merge scans that ignore corrupt files") {
-    withTable("T") {
-      createCsvTableWithMalformedB()
-      sql(
-        "ALTER TABLE T SET TBLPROPERTIES ('file.format' = 'parquet', 'csv.mode' = 'failfast', " +
-          "'scan.ignore-corrupt-files' = 'true')")
-      // A read of `b` fails at the malformed row and skips the rest of the file.
-      checkScansStayApart("T", separate = Row(10L, 10L), merged = Row(1L, 10L))
-    }
-  }
-
-  test("do not merge scans when the statement ignores corrupt files") {
-    withTable("T") {
-      createCsvTableWithMalformedB()
-      sql("ALTER TABLE T SET TBLPROPERTIES ('file.format' = 'parquet', 'csv.mode' = 'failfast')")
-      checkScansStayApart(
-        "T WITH ('scan.ignore-corrupt-files' = 'true')",
-        separate = Row(10L, 10L),
-        merged = Row(1L, 10L))
-    }
-  }
-
-  test("do not merge JSON scans that ignore parse errors") {
+  test("do not merge failfast CSV scans when one skips the file of a malformed field") {
     withTable("T") {
       sql(
-        "CREATE TABLE T (a BIGINT, d DECIMAL(10, 2)) TBLPROPERTIES " +
-          "('file.format' = 'json', 'file.compression' = 'none', " +
-          "'json.ignore-parse-errors' = 'true')")
-      sql(
-        "INSERT INTO T SELECT /*+ COALESCE(1) */ * FROM VALUES (1L, 1.00BD), (2L, 2.00BD) AS v(a, d)")
-      val files = sql("SELECT file_path FROM `T$files`").collect().map(_.getString(0))
-      assert(files.length == 1)
-      // Only a read of the DECIMAL column parses numbers as BigDecimal, which cannot hold this one.
-      Files.write(
-        Paths.get(new Path(files.head).toUri.getPath),
-        "{\"a\":1,\"x\":1e-2147483649,\"d\":1.00}\n{\"a\":2,\"d\":2.00}\n"
-          .getBytes(StandardCharsets.UTF_8))
-      checkAnswer(sql("SELECT sum(a), sum(d) FROM T"), Row(2L, BigDecimal("2.00")))
-      val query = "SELECT (SELECT sum(a) FROM T), (SELECT sum(d) FROM T)"
-      checkAnswer(sql(query), Row(3L, BigDecimal("2.00")))
+        "CREATE TABLE T (a BIGINT, b BIGINT) TBLPROPERTIES ('file.format' = 'csv', " +
+          "'file.compression' = 'none', 'file-index.bloom-filter.columns' = 'a', " +
+          "'csv.null-literal' = 'BAD')")
+      sql("INSERT INTO T VALUES (0, NULL)")
+      sql("INSERT INTO T VALUES (10, 100)")
+      assert(sql("SELECT * FROM `T$files`").count() == 2)
+      sql("ALTER TABLE T UNSET TBLPROPERTIES ('csv.null-literal')")
+      sql("ALTER TABLE T SET TBLPROPERTIES ('csv.mode' = 'failfast')")
+      // `a = 10` skips the first file, so neither subquery reads its malformed `b`.
+      val query = "SELECT (SELECT sum(a) FROM T), (SELECT sum(b) FROM T WHERE a = 10)"
+      checkAnswer(sql(query), Row(10L, 100L))
       assert(scanCount(query) == 2)
+    }
+  }
+
+  private def updateColumnType(table: String, field: Array[String], newType: DataType): Unit =
+    paimonCatalog.alterTable(
+      PaimonIdentifier.create(dbName0, table),
+      SchemaChange.updateColumnType(field, newType, false),
+      false)
+
+  test("do not merge scans after a type change whose cast fails on an old value") {
+    withTable("T") {
+      sql("CREATE TABLE T (a BIGINT, b STRING)")
+      sql("INSERT INTO T VALUES (0, 'x')")
+      sql("INSERT INTO T VALUES (10, '100')")
+      updateColumnType("T", Array("b"), DataTypes.BIGINT())
+      sql("REFRESH TABLE T")
+      // `a = 10` skips the first file, so neither subquery casts its `b`.
+      val query = "SELECT (SELECT sum(a) FROM T), (SELECT sum(b) FROM T WHERE a = 10)"
+      checkAnswer(sql(query), Row(10L, 100L))
+      assert(scanCount(query) == 2)
+      assert(!capabilities("T").contains(TableCapability.SCAN_MERGING))
+    }
+  }
+
+  test("do not merge scans after a nested type change whose cast fails on an old value") {
+    withTable("T") {
+      sql("CREATE TABLE T (a BIGINT, s STRUCT<b: STRING>)")
+      sql("INSERT INTO T VALUES (0, named_struct('b', 'x'))")
+      sql("INSERT INTO T VALUES (10, named_struct('b', '100'))")
+      updateColumnType("T", Array("s", "b"), DataTypes.BIGINT())
+      sql("REFRESH TABLE T")
+      val query = "SELECT (SELECT sum(a) FROM T), (SELECT sum(s.b) FROM T WHERE a = 10)"
+      checkAnswer(sql(query), Row(10L, 100L))
+      assert(scanCount(query) == 2)
+    }
+  }
+
+  test("merge scans after a type change whose cast cannot fail") {
+    withTable("T") {
+      sql("CREATE TABLE T (a BIGINT, b INT)")
+      sql("INSERT INTO T VALUES (0, 1)")
+      sql("INSERT INTO T VALUES (10, 100)")
+      sql("ALTER TABLE T ALTER COLUMN b TYPE BIGINT")
+      val query = "SELECT (SELECT sum(a) FROM T), (SELECT sum(b) FROM T WHERE a = 10)"
+      checkAnswer(sql(query), Row(10L, 100L))
+      assert(scanCount(query) == 1)
+    }
+  }
+
+  /**
+   * Creates one table per case with `columns`, changes the type of `field` to `to`, and returns the
+   * names of the cases whose capability is not `declared`.
+   */
+  private def wronglyDeclared(
+      cases: Seq[(String, String, Array[String], DataType, Boolean)]): Seq[String] = {
+    val names = cases.indices.map(i => s"T$i")
+    var wrong: Seq[String] = Seq.empty
+    withTable(names: _*) {
+      wrong = cases
+        .zip(names)
+        .filterNot {
+          case ((_, columns, field, to, declared), name) =>
+            sql(s"CREATE TABLE $name (a BIGINT, $columns)")
+            updateColumnType(name, field, to)
+            capabilities(name).contains(TableCapability.SCAN_MERGING) == declared
+        }
+        .map(_._1._1)
+    }
+    wrong
+  }
+
+  test("type changes declare SCAN_MERGING only when no cast of an old value can fail") {
+    val cases = Seq(
+      (DataTypes.INT(), DataTypes.BIGINT(), true),
+      (DataTypes.FLOAT(), DataTypes.DOUBLE(), true),
+      (DataTypes.STRING(), DataTypes.VARCHAR(1), true),
+      (DataTypes.STRING(), DataTypes.BIGINT(), false),
+      // `BigDecimal.valueOf` rejects NaN and infinities.
+      (DataTypes.DOUBLE(), DataTypes.DECIMAL(10, 2), false)
+    ).map {
+      case (from, to, declared) =>
+        (s"$from -> $to", s"b ${from.asSQLString()}", Array("b"), to: DataType, declared)
+    }
+    val wrong = wronglyDeclared(cases)
+    assert(wrong.isEmpty, wrong)
+  }
+
+  test("nested type changes are checked down to the changed field") {
+    val cases = Seq(
+      ("STRUCT<x: INT>", "x", true),
+      ("STRUCT<x: STRING>", "x", false),
+      ("ARRAY<INT>", "element", true),
+      ("ARRAY<STRING>", "element", false),
+      ("MAP<INT, INT>", "value", true),
+      ("MAP<INT, STRING>", "value", false)
+    ).map {
+      case (columnType, nested, declared) =>
+        (columnType, s"c $columnType", Array("c", nested), DataTypes.BIGINT(): DataType, declared)
+    }
+    val wrong = wronglyDeclared(cases)
+    assert(wrong.isEmpty, wrong)
+  }
+
+  test("a type change in a fallback branch whose cast can fail withholds SCAN_MERGING") {
+    withTable("T") {
+      sql("CREATE TABLE T (id INT, b BIGINT, p INT) PARTITIONED BY (p)")
+      sql("CALL sys.create_branch('test.T', 'fallback')")
+      sql("ALTER TABLE T SET TBLPROPERTIES ('scan.fallback-branch' = 'fallback')")
+      assert(capabilities("T").contains(TableCapability.SCAN_MERGING))
+      // The branch ends with the types of the main branch, as a fallback read requires, but a file
+      // written while `b` was a STRING may hold a value that is not a number.
+      val branch = new PaimonIdentifier(dbName0, "T", "fallback")
+      Seq(DataTypes.STRING(), DataTypes.BIGINT()).foreach {
+        newType =>
+          paimonCatalog.alterTable(branch, SchemaChange.updateColumnType("b", newType), false)
+      }
+      assert(!capabilities("T").contains(TableCapability.SCAN_MERGING))
+    }
+  }
+
+  private def declares(table: FileStoreTable): Boolean =
+    PaimonScanMerging.capabilities(table).nonEmpty
+
+  test("the schema history check is cached per schema state, but not when it fails") {
+    withTable("T") {
+      sql("CREATE TABLE T (a INT, b INT)")
+      sql("ALTER TABLE T ALTER COLUMN b TYPE BIGINT")
+      def newInstance(): FileStoreTable =
+        loadTable("T").copy(Collections.singletonMap("read.batch-size", "16"))
+      val table = newInstance()
+      val schema0 = Paths.get(new Path(table.location(), "schema/schema-0").toUri.getPath)
+      val content = Files.readAllBytes(schema0)
+      val time = Files.getLastModifiedTime(schema0)
+      // A broken schema file left behind aborts the suite, so each step restores it.
+      def restore(): Unit = {
+        Files.write(schema0, content)
+        Files.setLastModifiedTime(schema0, time)
+      }
+      // Unreadable content of the same length and time, which keeps the key.
+      def garble(): Unit = {
+        Files.write(schema0, Array.fill(content.length)(' '.toByte))
+        Files.setLastModifiedTime(schema0, time)
+      }
+      garble()
+      try assert(!declares(table))
+      finally restore()
+      assert(declares(table))
+      // A copy reuses the result without reading schema-0.
+      garble()
+      try assert(declares(newInstance()))
+      finally restore()
+      // Rewriting the earlier schema changes the key.
+      Files.write(schema0, "{".getBytes(StandardCharsets.UTF_8))
+      try assert(!declares(table))
+      finally restore()
+    }
+  }
+
+  test("a table recreated with the same schema ids does not reuse the result of the dropped one") {
+    def createWithTypeChange(from: String): Unit = {
+      sql(s"CREATE TABLE T (a BIGINT, b $from)")
+      updateColumnType("T", Array("b"), DataTypes.BIGINT())
+    }
+    withTable("T") {
+      createWithTypeChange("INT")
+      assert(declares(loadTable("T")))
+    }
+    withTable("T") {
+      createWithTypeChange("STRING")
+      assert(!declares(loadTable("T")))
+    }
+  }
+
+  test("a table loaded before a type change whose cast can fail withholds SCAN_MERGING") {
+    withTable("T") {
+      sql("CREATE TABLE T (a BIGINT, b BIGINT)")
+      sql("INSERT INTO T VALUES (0, 1)")
+      val loaded = loadTable("T")
+      assert(declares(loaded))
+      // Files written after this change can hold a STRING that `loaded` reads as a BIGINT.
+      updateColumnType("T", Array("b"), DataTypes.STRING())
+      assert(!declares(loaded))
+    }
+  }
+
+  test("type changes that can make a value null or have no cast rule withhold SCAN_MERGING") {
+    val cases = Seq(
+      ("INT NOT NULL", DataTypes.DECIMAL(12, 2).notNull(), true),
+      // INT needs 10 digits before the point; a value that does not fit is read as null.
+      ("INT NOT NULL", DataTypes.DECIMAL(5, 2).notNull(), false),
+      ("INT", DataTypes.DECIMAL(5, 2), true),
+      ("DECIMAL(10, 2) NOT NULL", DataTypes.DECIMAL(12, 4).notNull(), true),
+      ("DECIMAL(10, 2) NOT NULL", DataTypes.DECIMAL(10, 4).notNull(), false)
+    ).map {
+      case (from, to, declared) =>
+        (s"$from -> $to", s"b $from", Array("b"), to: DataType, declared)
+    }
+    val wrong = wronglyDeclared(cases)
+    assert(wrong.isEmpty, wrong)
+  }
+
+  test("do not merge scans after an added column is made NOT NULL") {
+    withTable("T") {
+      sql(
+        "CREATE TABLE T (a BIGINT) " +
+          "TBLPROPERTIES ('alter-column-null-to-not-null.disabled' = 'false')")
+      sql("INSERT INTO T VALUES (0)")
+      sql("ALTER TABLE T ADD COLUMN b BIGINT")
+      sql("INSERT INTO T VALUES (10, 1)")
+      assert(declares(loadTable("T")))
+      // As Flink's `ALTER TABLE T MODIFY b BIGINT NOT NULL` does.
+      paimonCatalog.alterTable(
+        PaimonIdentifier.create(dbName0, "T"),
+        SchemaChange.updateColumnNullability("b", false),
+        false)
+      sql("REFRESH TABLE T")
+      assert(!declares(loadTable("T")))
+      // Reading `b` from the file written before it was added fails.
+      val query = "SELECT (SELECT sum(a) FROM T), (SELECT sum(b) FROM T WHERE a = 10)"
+      assert(scanCount(query) == 2)
+      checkAnswer(sql(query), Row(10L, 1L))
     }
   }
 
@@ -401,6 +603,7 @@ class Spark43ScanMergingTest extends PaimonSparkTestBase {
         "'query-auth.enabled' = 'true'",
         "'csv.mode' = 'dropmalformed'",
         "'mode' = 'dropmalformed'",
+        "'csv.mode' = 'failfast'",
         "'scan.ignore-corrupt-files' = 'true'",
         "'scan.ignore-lost-files' = 'true'",
         "'json.ignore-parse-errors' = 'true'"
