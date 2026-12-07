@@ -50,6 +50,14 @@ def _read(builder):
     return builder.new_read().to_arrow(builder.new_scan().plan().splits())
 
 
+def test_not_like_and_is_nan_on_system_table(table):
+    builder = table.new_read_builder()
+    pb = builder.new_predicate_builder()
+    predicate = pb.or_predicates([pb.not_like('name', '%.parquet'), pb.is_nan('id')])
+    result = _read(builder.with_filter(predicate).with_projection(['id']))
+    assert result.column('id').to_pylist() == [1, 3, 6, 8, 10]
+
+
 @pytest.mark.parametrize("method,pattern,expected", [
     ("startswith", "data-", [2, 3]),
     ("endswith", ".parquet", [2, 4, 7, 9]),
@@ -207,37 +215,50 @@ def test_string_filter_on_empty_input_keeps_projected_schema(table, empty_splits
     assert result.schema == pa.schema([pa.field("id", pa.int32(), nullable=False)])
 
 
-@pytest.mark.parametrize("method", ["startswith", "endswith", "contains", "like"])
+@pytest.mark.parametrize("method,pattern", [
+    ("startswith", "a"), ("endswith", "a"), ("contains", "a"), ("like", "a"),
+    ("not_like", "a"), ("not_like", None),
+])
 @pytest.mark.parametrize("field", ["id", "tags"])
-def test_string_predicates_require_string_columns(method, field):
+@pytest.mark.parametrize("empty_splits", [False, True])
+def test_string_predicates_require_string_columns(method, pattern, field, empty_splits):
     builder = _ArraySystemTable(_fake_base()).new_read_builder()
-    predicate = getattr(builder.new_predicate_builder(), method)(field, "a")
+    predicate = getattr(builder.new_predicate_builder(), method)(field, pattern)
+    splits = [] if empty_splits else builder.new_scan().plan().splits()
     with pytest.raises(NotImplementedError, match="column"):
-        _read(builder.with_filter(predicate))
+        builder.with_filter(predicate).new_read().to_arrow(splits)
 
 
-@pytest.mark.parametrize("method", ["startswith", "endswith", "contains", "like"])
+@pytest.mark.parametrize("method", ["startswith", "endswith", "contains", "like", "not_like"])
 @pytest.mark.parametrize("pattern", [None, 1, b"data"])
-def test_string_patterns_must_be_strings_even_without_splits(table, method, pattern):
+@pytest.mark.parametrize("empty_splits", [False, True])
+def test_string_pattern_validation(table, method, pattern, empty_splits):
     builder = table.new_read_builder()
     predicate = getattr(builder.new_predicate_builder(), method)("name", pattern)
-    with pytest.raises(ValueError, match="string literal"):
-        builder.with_filter(predicate).new_read().to_arrow([])
+    splits = [] if empty_splits else builder.new_scan().plan().splits()
+    reader = builder.with_filter(predicate).new_read()
+    if method == "not_like" and pattern is None:
+        assert reader.to_arrow(splits).num_rows == 0
+    else:
+        with pytest.raises(ValueError, match="string literal"):
+            reader.to_arrow(splits)
 
 
+@pytest.mark.parametrize("method", ["like", "not_like"])
 @pytest.mark.parametrize("pattern", ["bad\\", r"bad\q"])
-def test_invalid_like_escape_is_rejected_even_in_unused_branch(table, pattern):
+def test_invalid_like_escape_is_rejected_even_in_unused_branch(table, method, pattern):
     builder = table.new_read_builder()
     pb = builder.new_predicate_builder()
-    predicate = pb.or_predicates([pb.is_not_null("id"), pb.like("name", pattern)])
+    predicate = pb.or_predicates([pb.is_not_null("id"), getattr(pb, method)("name", pattern)])
     with pytest.raises(ValueError, match="Invalid escape sequence"):
         _read(builder.with_filter(predicate))
 
 
-@pytest.mark.parametrize("literals", [None, [], ["a", "b"]])
-def test_string_pattern_requires_exactly_one_literal(table, literals):
+@pytest.mark.parametrize("method", ["contains", "not_like"])
+@pytest.mark.parametrize("literals", [None, [], ["a", "b"], [None, "b"]])
+def test_string_pattern_requires_exactly_one_literal(table, method, literals):
     builder = table.new_read_builder()
-    predicate = builder.new_predicate_builder().contains("name", "a").new_literals(literals)
+    predicate = getattr(builder.new_predicate_builder(), method)("name", "a").new_literals(literals)
     with pytest.raises(ValueError, match="single string literal"):
         _read(builder.with_filter(predicate))
 

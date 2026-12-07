@@ -27,6 +27,7 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.disk.IOManager;
@@ -1923,6 +1924,64 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
     }
 
     @Test
+    public void testNestedUpdateWithoutKeyRetractsOneOfTwoEqualRows() throws Exception {
+        DataType itemType =
+                DataTypes.ROW(
+                        DataTypes.FIELD(10, "sku", DataTypes.INT()),
+                        DataTypes.FIELD(11, "qty", DataTypes.INT()));
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.INT(), DataTypes.INT(), DataTypes.ARRAY(itemType)
+                        },
+                        new String[] {"pt", "a", "items"});
+        FileStoreTable table =
+                createFileStoreTable(
+                        options -> {
+                            options.set("merge-engine", "aggregation");
+                            options.set("fields.items.aggregate-function", "nested_update");
+                        },
+                        rowType);
+        Function<InternalRow, String> rowToString =
+                row -> {
+                    InternalArray items = row.getArray(2);
+                    List<String> values = new ArrayList<>();
+                    for (int i = 0; i < items.size(); i++) {
+                        InternalRow item = items.getRow(i, 2);
+                        values.add(item.getInt(0) + ":" + item.getInt(1));
+                    }
+                    Collections.sort(values);
+                    return row.getInt(1) + " " + values;
+                };
+        SnapshotReader snapshotReader = table.newSnapshotReader();
+        TableRead read = table.newRead();
+        StreamTableWrite write = table.newWrite("");
+        StreamTableCommit commit = table.newCommit("");
+
+        // two equal lines and another one for the same key
+        write.write(GenericRow.of(1, 1, new GenericArray(new Object[] {GenericRow.of(1, 2)})));
+        write.write(GenericRow.of(1, 1, new GenericArray(new Object[] {GenericRow.of(1, 2)})));
+        write.write(GenericRow.of(1, 1, new GenericArray(new Object[] {GenericRow.of(2, 5)})));
+        commit.commit(0, write.prepareCommit(true, 0));
+        assertThat(getResult(read, toSplits(snapshotReader.read().dataSplits()), rowToString))
+                .containsExactly("1 [1:2, 1:2, 2:5]");
+
+        // an update retracts one of the equal lines
+        write.write(
+                GenericRow.ofKind(
+                        RowKind.UPDATE_BEFORE,
+                        1,
+                        1,
+                        new GenericArray(new Object[] {GenericRow.of(1, 2)})));
+        commit.commit(1, write.prepareCommit(true, 1));
+        assertThat(getResult(read, toSplits(snapshotReader.read().dataSplits()), rowToString))
+                .containsExactly("1 [1:2, 2:5]");
+
+        write.close();
+        commit.close();
+    }
+
+    @Test
     public void testAggregationRemoveRecordOnDelete() throws Exception {
         RowType rowType =
                 RowType.of(
@@ -2069,6 +2128,50 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
         commit.commit(4, write.prepareCommit(true, 4));
         result = getResult(read, toSplits(snapshotReader.read().dataSplits()), rowToString);
         assertThat(result).containsExactlyInAnyOrder("+I[1, 1, 2, 2]");
+
+        write.close();
+        commit.close();
+    }
+
+    @Test
+    public void testPartialUpdateRemoveRecordOnDeleteThenInsert() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.INT(), DataTypes.INT(), DataTypes.INT(), DataTypes.INT()
+                        },
+                        new String[] {"pt", "a", "b", "c"});
+        FileStoreTable table =
+                createFileStoreTable(
+                        options -> {
+                            options.set("merge-engine", "partial-update");
+                            options.set("partial-update.remove-record-on-delete", "true");
+                        },
+                        rowType);
+        Function<InternalRow, String> rowToString = row -> internalRowToString(row, rowType);
+        SnapshotReader snapshotReader = table.newSnapshotReader();
+        TableRead read = table.newRead();
+        StreamTableWrite write = table.newWrite("");
+        StreamTableCommit commit = table.newCommit("");
+
+        write.write(GenericRow.of(1, 1, 10, 1));
+        commit.commit(0, write.prepareCommit(false, 0));
+        // the delete removes the record, carrying the old image like a CDC delete
+        write.write(GenericRow.ofKind(RowKind.DELETE, 1, 1, 10, 1));
+        commit.commit(1, write.prepareCommit(false, 1));
+        assertThat(getResult(read, toSplits(snapshotReader.read().dataSplits()), rowToString))
+                .isEmpty();
+
+        // a later insert starts a new row, the deleted value of b must not survive
+        write.write(GenericRow.of(1, 1, null, 7));
+        commit.commit(2, write.prepareCommit(false, 2));
+        assertThat(getResult(read, toSplits(snapshotReader.read().dataSplits()), rowToString))
+                .containsExactly("+I[1, 1, NULL, 7]");
+
+        write.compact(binaryRow(1), 0, true);
+        commit.commit(3, write.prepareCommit(true, 3));
+        assertThat(getResult(read, toSplits(snapshotReader.read().dataSplits()), rowToString))
+                .containsExactly("+I[1, 1, NULL, 7]");
 
         write.close();
         commit.close();

@@ -490,8 +490,8 @@ def _transform_frames(plan, batch, episode):
             stat_column = pc.add_checked(
                 column, pa.scalar(plan["episode_offset"], type=column.type))
         else:
-            mapping = plan[name]
-            stat_column = pa.array([
+            mapping = plan.get(name)
+            stat_column = column if name == "subtask_index" and not mapping else pa.array([
                 None if name == "subtask_index" and value is None
                 else mapping[value]
                 for value in column.to_pylist()

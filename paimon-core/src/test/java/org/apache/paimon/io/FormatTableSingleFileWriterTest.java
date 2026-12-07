@@ -25,12 +25,16 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.MultiPartUploadStore;
 import org.apache.paimon.fs.MultiPartUploadTwoPhaseOutputStream;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.PositionOutputStream;
+import org.apache.paimon.fs.PositionOutputStreamWrapper;
 import org.apache.paimon.fs.TwoPhaseOutputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
@@ -184,6 +188,50 @@ public class FormatTableSingleFileWriterTest {
                 .isInstanceOf(IOException.class)
                 .hasRootCauseMessage("last part failed");
         verify(store).abortMultipartUpload(eq("data-0.orc"), eq("upload-1"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testUnderlyingCloseFailureCleansStaging(boolean unchecked) throws IOException {
+        Path otherStagedFile = new Path(path.getParent(), "_temporary/another-writer");
+        fileIO.writeFile(otherStagedFile, "keep me", false);
+        Throwable failure =
+                unchecked
+                        ? new IllegalStateException("close failed")
+                        : new IOException("close failed");
+        FileIO failingFileIO =
+                new LocalFileIO() {
+                    @Override
+                    public PositionOutputStream newOutputStream(Path f, boolean overwrite)
+                            throws IOException {
+                        return new PositionOutputStreamWrapper(
+                                super.newOutputStream(f, overwrite)) {
+                            @Override
+                            public void close() throws IOException {
+                                super.close();
+                                if (failure instanceof IOException) {
+                                    throw (IOException) failure;
+                                }
+                                throw (RuntimeException) failure;
+                            }
+                        };
+                    }
+                };
+        FormatTableSingleFileWriter writer =
+                new FormatTableSingleFileWriter(
+                        failingFileIO,
+                        (out, compression) -> {
+                            out.write(new byte[] {1, 2, 3});
+                            return new NoOpFormatWriter();
+                        },
+                        path,
+                        "zstd");
+        assertThatThrownBy(writer::close).isSameAs(failure);
+        assertThat(fileIO.exists(path)).isFalse();
+        assertThat(fileIO.readFileUtf8(otherStagedFile)).isEqualTo("keep me");
+        assertThat(fileIO.listFiles(path.getParent(), true))
+                .extracting(status -> status.getPath().getName())
+                .containsExactly(otherStagedFile.getName());
     }
 
     private FormatTableSingleFileWriter newWriter(FormatWriterFactory factory) {
