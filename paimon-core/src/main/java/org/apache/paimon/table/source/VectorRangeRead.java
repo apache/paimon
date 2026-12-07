@@ -21,6 +21,7 @@ package org.apache.paimon.table.source;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.DataEvolutionBatchScan;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.GlobalIndexReadThreadPool;
@@ -394,11 +395,11 @@ public final class VectorRangeRead implements Serializable {
 
     private static final class IndexCandidates {
         @Nullable private final RoaringNavigableMap64 rows;
-        @Nullable private final IOFunction<Integer, RoaringNavigableMap64> shardFilter;
+        @Nullable private final IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter;
 
         private IndexCandidates(
                 @Nullable RoaringNavigableMap64 rows,
-                @Nullable IOFunction<Integer, RoaringNavigableMap64> shardFilter) {
+                @Nullable IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter) {
             this.rows = rows;
             this.shardFilter = shardFilter;
         }
@@ -540,7 +541,7 @@ public final class VectorRangeRead implements Serializable {
         private IndexCandidates prepareIndexCandidates(
                 Task task, IndexVectorSearchSplit index, Range range) {
             RoaringNavigableMap64 live = liveRows(range, Collections.singletonList(range));
-            IOFunction<Integer, RoaringNavigableMap64> shardFilter =
+            IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter =
                     CentroidBitmapFilter.create(
                             table, filter, index.vectorIndexFiles(), new HashMap<>());
             if (shardFilter != null || filter == null) {
@@ -638,7 +639,7 @@ public final class VectorRangeRead implements Serializable {
                 IndexVectorSearchSplit index,
                 Range range,
                 GlobalIndexer indexer,
-                @Nullable IOFunction<Integer, RoaringNavigableMap64> shardFilter) {
+                @Nullable IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter) {
             return createVectorReader(
                     indexer,
                     table.store().pathFactory().globalIndexFileFactory(),

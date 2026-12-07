@@ -25,6 +25,7 @@ import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.InternalVector;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.globalindex.CentroidShardFilterReader;
 import org.apache.paimon.globalindex.DataEvolutionBatchScan;
@@ -118,7 +119,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
      */
     @Nullable private transient RoaringNavigableMap64 scalarPreFilter;
 
-    private transient Map<List<IndexFileMeta>, IOFunction<Integer, RoaringNavigableMap64>>
+    private transient Map<List<IndexFileMeta>, IOFunction<CentroidIndexFile, RoaringNavigableMap64>>
             shardFilters;
     private transient Map<Long, RowType> shardBuildSchemas;
 
@@ -248,7 +249,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         }
         List<IndexVectorSearchSplit> otherSplits = new ArrayList<>();
         for (IndexVectorSearchSplit split : indexSplits) {
-            IOFunction<Integer, RoaringNavigableMap64> shardFilter =
+            IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter =
                     CentroidBitmapFilter.create(
                             table, filter, split.vectorIndexFiles(), shardBuildSchemas);
             shardFilters.put(split.vectorIndexFiles(), shardFilter);
@@ -268,7 +269,8 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
     }
 
     @Nullable
-    private IOFunction<Integer, RoaringNavigableMap64> shardFilter(List<IndexFileMeta> files) {
+    private IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter(
+            List<IndexFileMeta> files) {
         if (shardFilters != null && shardFilters.containsKey(files)) {
             return shardFilters.get(files);
         }
@@ -454,7 +456,8 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             return CompletableFuture.completedFuture(Optional.empty());
         }
 
-        IOFunction<Integer, RoaringNavigableMap64> shardFilter = shardFilter(vectorIndexFiles);
+        IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter =
+                shardFilter(vectorIndexFiles);
         GlobalIndexReader reader =
                 createVectorReader(
                         globalIndexer,
@@ -504,7 +507,8 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             return CompletableFuture.completedFuture(emptyOptionalResults(vectors.length));
         }
 
-        IOFunction<Integer, RoaringNavigableMap64> shardFilter = shardFilter(vectorIndexFiles);
+        IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter =
+                shardFilter(vectorIndexFiles);
         GlobalIndexReader reader =
                 createVectorReader(
                         globalIndexer,
@@ -531,7 +535,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             long rowRangeStart,
             long rowRangeEnd,
             List<IndexFileMeta> vectorIndexFiles,
-            @Nullable IOFunction<Integer, RoaringNavigableMap64> shardFilter,
+            @Nullable IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter,
             ExecutorService executor) {
         List<GlobalIndexIOMeta> indexIOMetaList =
                 buildIOMetaList(indexPathFactory, vectorIndexFiles);
@@ -546,7 +550,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                         null,
                         executor);
         if (shardFilter != null) {
-            ((CentroidShardFilterReader) reader).withShardFilter(shardFilter);
+            ((CentroidShardFilterReader) reader).withShardFileFilter(shardFilter);
         }
         return new OffsetGlobalIndexReader(reader, rowRangeStart, rowRangeEnd);
     }

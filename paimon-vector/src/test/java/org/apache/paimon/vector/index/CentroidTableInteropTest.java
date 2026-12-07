@@ -81,7 +81,7 @@ import static org.apache.paimon.predicate.VectorDistanceRange.atMost;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Opens Data Evolution tables and centroid manifests written by paimon-rust. */
+/** Opens Rust-written Data Evolution tables and index payloads with batch descriptors. */
 class CentroidTableInteropTest {
 
     @TempDir java.nio.file.Path warehouse;
@@ -174,11 +174,11 @@ class CentroidTableInteropTest {
                 .allSatisfy(
                         shard -> {
                             if ("ivf-pq".equals(type)) {
-                                assertThat(descriptor(shard)).hasSize(18);
-                                assertThat(ByteBuffer.wrap(descriptor(shard)).getInt(14))
+                                assertThat(descriptor(shard)).hasSize(34);
+                                assertThat(ByteBuffer.wrap(descriptor(shard)).getInt(30))
                                         .isEqualTo(64);
                             } else {
-                                assertThat(descriptor(shard)).hasSize(14);
+                                assertThat(descriptor(shard)).hasSize(30);
                             }
                         });
         assertThat(search(table, column, null, 8)).containsExactly(expected);
@@ -363,7 +363,7 @@ class CentroidTableInteropTest {
 
     private static String metric(IndexFileMeta router) {
         byte[] bytes = descriptor(router);
-        return new String(bytes, 14, bytes.length - 14, StandardCharsets.UTF_8);
+        return new String(bytes, 30, bytes.length - 30, StandardCharsets.UTF_8);
     }
 
     private static Path indexPath(FileStoreTable table, IndexFileMeta file) {
