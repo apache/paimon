@@ -36,8 +36,8 @@ when loading it. Readers created by the same indexer share a byte-bounded page c
 
 ## Build and Query
 
-In Flink, the global-index procedure builds a GEOMETRY index on an existing
-Paimon table.
+In Flink and Spark, use `sys.create_global_index` to build an R-tree index on a
+`GEOMETRY` column in an existing Paimon table.
 
 ```sql
 CALL sys.create_global_index(
@@ -180,10 +180,9 @@ keys for [build overrides](./manage-indexes#shared-options).
 | `rtree-index.cache-size` | `128 MiB` | Block cache budget shared by readers created by the same indexer. |
 | `rtree-index.high-priority-pool-ratio` | `0.1` | Fraction of the block cache reserved for footers and branch pages. |
 
-Flink and Spark sort each contiguous row-ID range and rotate files using the shared
-`sorted-index.records-per-file` setting. The default target is 25,000,000 source
-rows, and the shared writer rotates at 30,000,000 rows. Null and empty geometries
-count toward this threshold.
+In Flink and Spark, `sorted-index.records-per-file` sets the maximum number of
+source rows per R-tree shard, including null and empty geometries. The default
+is 25,000,000 rows. Each shard with source rows writes one index file.
 
 A reader filters index files using their manifest metadata before submitting work
 to the global-index executor. It opens each selected file on first use, reads
