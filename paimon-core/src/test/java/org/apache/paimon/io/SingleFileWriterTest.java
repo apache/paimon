@@ -233,7 +233,6 @@ public class SingleFileWriterTest {
     @Test
     public void testInterruptedAbortAfterWorkerCompletionDeletesFile() throws Exception {
         CountDownLatch deleteAttempted = new CountDownLatch(1);
-        AtomicInteger deleteAttempts = new AtomicInteger();
         AtomicBoolean deleteInterrupted = new AtomicBoolean();
         PublishOnCloseFileIO publishingFileIO =
                 new PublishOnCloseFileIO(false) {
@@ -246,7 +245,6 @@ public class SingleFileWriterTest {
                             }
                             return super.delete(f, recursive);
                         } finally {
-                            deleteAttempts.incrementAndGet();
                             deleteAttempted.countDown();
                         }
                     }
@@ -282,8 +280,53 @@ public class SingleFileWriterTest {
         }
         assertThat(deleteAttempted.await(10, TimeUnit.SECONDS)).isTrue();
         assertThat(deleteInterrupted).isFalse();
-        assertThat(deleteAttempts).hasValue(1);
         assertThat(publishingFileIO.exists(path)).isFalse();
+    }
+
+    @Test
+    public void testRollingWriterAbortRetriesFailedAsyncDelete() throws Exception {
+        AtomicInteger deleteAttempts = new AtomicInteger();
+        LocalFileIO fileIO =
+                new LocalFileIO() {
+                    @Override
+                    public boolean delete(Path f, boolean recursive) throws IOException {
+                        if (deleteAttempts.incrementAndGet() == 1) {
+                            throw new IOException("transient delete failure");
+                        }
+                        return super.delete(f, recursive);
+                    }
+                };
+        RollingFileWriterImpl<InternalRow, Void> writer =
+                new RollingFileWriterImpl<>(
+                        () ->
+                                new TestSingleFileWriter(
+                                        fileIO,
+                                        (out, compression) ->
+                                                new FormatWriter() {
+                                                    @Override
+                                                    public void addElement(InternalRow row)
+                                                            throws IOException {
+                                                        throw new IOException("boom");
+                                                    }
+
+                                                    @Override
+                                                    public boolean reachTargetSize(
+                                                            boolean suggested, long target) {
+                                                        return false;
+                                                    }
+
+                                                    @Override
+                                                    public void close() {}
+                                                },
+                                        path,
+                                        true),
+                        Long.MAX_VALUE,
+                        Long.MAX_VALUE);
+
+        // the writer aborts and the rolling writer aborts it again, which retries the delete
+        assertThatThrownBy(() -> writer.write(GenericRow.of(1))).hasMessage("boom");
+        assertThat(deleteAttempts).hasValue(2);
+        assertThat(fileIO.exists(path)).isFalse();
     }
 
     @Test

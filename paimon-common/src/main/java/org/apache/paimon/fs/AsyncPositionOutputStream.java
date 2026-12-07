@@ -230,16 +230,28 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
      * for example to delete the file: object stores can publish the file only when the stream is
      * closed. If the caller is interrupted, this returns without waiting for the worker, and the
      * callback runs on the executor after the worker has closed the underlying stream.
+     *
+     * @return a future that is done once {@code afterClose} has run
      */
-    public void closeQuietly(Runnable afterClose) {
+    public CompletableFuture<?> closeQuietly(Runnable afterClose) {
         IOUtils.closeQuietly(this);
-        if (future.isDone() && !Thread.currentThread().isInterrupted()) {
-            afterClose.run();
-        } else {
-            // Completion can race with registration or already have happened. Always dispatch
-            // through the executor so cleanup does not inherit a cancelled caller's interrupt.
-            future.whenCompleteAsync((ignored, error) -> afterClose.run(), EXECUTOR_SERVICE);
+        return runAfter(future, afterClose);
+    }
+
+    /**
+     * Runs {@code action} once {@code stage} is done: inline if it is done and the caller is not
+     * interrupted, otherwise on the executor.
+     *
+     * @return a future that is done once {@code action} has run
+     */
+    public static CompletableFuture<?> runAfter(CompletableFuture<?> stage, Runnable action) {
+        if (stage.isDone() && !Thread.currentThread().isInterrupted()) {
+            action.run();
+            return CompletableFuture.completedFuture(null);
         }
+        // Completion can race with registration or already have happened. Always dispatch
+        // through the executor so cleanup does not inherit a cancelled caller's interrupt.
+        return stage.whenCompleteAsync((ignored, error) -> action.run(), EXECUTOR_SERVICE);
     }
 
     private void sendEndEvent() {

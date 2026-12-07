@@ -38,6 +38,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
@@ -57,7 +58,9 @@ public abstract class SingleFileWriter<T, R> implements FileWriter<T, R> {
     private final Function<T, InternalRow> converter;
 
     private boolean deleteFileUponAbort;
-    private boolean asyncCleanupScheduled;
+    /** Cleanup after an async close, done once the worker has closed the stream and it ran. */
+    @Nullable private CompletableFuture<?> asyncCleanup;
+
     private FormatWriter writer;
     @Nullable private PositionOutputStream out;
 
@@ -229,13 +232,16 @@ public abstract class SingleFileWriter<T, R> implements FileWriter<T, R> {
      * store may publish the file only then, so the worker runs {@code afterClose} after that.
      */
     private void closeOutputQuietly(Runnable afterClose) {
-        if (asyncCleanupScheduled) {
+        if (asyncCleanup != null && !asyncCleanup.isDone()) {
+            // Repeated aborts must stay with the cleanup owned by the pending async close.
             return;
         }
         if (out instanceof AsyncPositionOutputStream) {
-            ((AsyncPositionOutputStream) out).closeQuietly(afterClose);
-            // Repeated aborts must stay with the cleanup owned by this async close.
-            asyncCleanupScheduled = true;
+            asyncCleanup = ((AsyncPositionOutputStream) out).closeQuietly(afterClose);
+        } else if (asyncCleanup != null) {
+            // The async cleanup has finished, but its delete may have failed. Retry it like a
+            // sync abort does, still off an interrupted caller.
+            asyncCleanup = AsyncPositionOutputStream.runAfter(asyncCleanup, afterClose);
         } else {
             IOUtils.closeQuietly(out);
             afterClose.run();
