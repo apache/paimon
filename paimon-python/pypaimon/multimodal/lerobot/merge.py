@@ -362,7 +362,7 @@ def _prepare_episodes(table, sources, batch_size, stack):
                         episode = pickle.loads(record[4])
                         stats = _decode_variant(episode["stats"]) if "stats" in episode else None
                         for name in sampled:
-                            value = np.asarray(stats.get(name, {}).get("count") if stats is not None
+                            value = np.asarray((stats.get(name) or {}).get("count") if stats is not None
                                                else episode.get("stats/%s/count" % name))
                             if (value.shape != (1,) or not np.issubdtype(value.dtype, np.number)
                                     or not np.isfinite(value[0]) or value[0] <= 0 or value[0] > length
@@ -423,7 +423,7 @@ def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schem
                 for name in _CONTROLS})
             quantile_counts = {name: {} for name, mapping in (("task_index", tasks), ("subtask_index", subtasks))
                                if mapping is not None and any(local != merged for local, merged in mapping.items())
-                               and any(original_stats.get(name, {}).get(quantile) is not None
+                               and any((original_stats.get(name) or {}).get(quantile) is not None
                                        for quantile in _QUANTILES)}
             allowed_tasks = _episode_task_indices(original["tasks"], task_indices,
                                                   original["episode_index"])
@@ -476,7 +476,7 @@ def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schem
             for name, summary in control_stats.items():
                 quantiles = _quantiles_from_counts(quantile_counts.get(name))
                 for quantile in _QUANTILES:
-                    value = original_stats.get(name, {}).get(quantile)
+                    value = (original_stats.get(name) or {}).get(quantile)
                     if value is None:
                         continue
                     if quantile in quantiles:

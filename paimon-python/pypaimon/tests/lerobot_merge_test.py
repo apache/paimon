@@ -599,6 +599,51 @@ def test_merge_preserves_variant_control_quantiles(tmp_path, multiple):
             np.testing.assert_allclose(actual[name]["q50"], expected)
 
 
+@pytest.mark.parametrize("name", ["index", "task_index", "subtask_index"])
+def test_merge_rebuilds_null_episode_control_statistics(tmp_path, name):
+    from pypaimon.multimodal.lerobot.metadata import _overwrite_arrow
+
+    conn, _, _ = stored(tmp_path)
+    table = conn.get_table("stored_episodes").raw_table
+    episodes = rows(conn, "stored_episodes").to_pylist()
+    for episode in episodes:
+        stats = variant_value(episode["stats"])
+        stats[name] = None
+        episode["stats"] = merge_module._encode_variant(stats)
+    _overwrite_arrow(table, pa.Table.from_pylist(episodes, schema=_target_schema(table)))
+    conn.merge_lerobot_datasets("merged", "stored")
+    frames = rows(conn, "merged_frames").sort_by("index")
+    for episode in rows(conn, "merged_episodes").to_pylist():
+        actual = variant_value(episode["stats"])[name]
+        values = frames.slice(episode["dataset_from_index"], episode["length"])[name].to_numpy()
+        assert actual["count"] == [len(values)]
+        np.testing.assert_allclose(actual["mean"], [np.mean(values)])
+
+
+def test_merge_rejects_null_sampled_episode_statistics_before_creation(tmp_path):
+    from pypaimon.multimodal.lerobot.metadata import _overwrite_arrow
+
+    conn, _, _ = stored(tmp_path, video=True)
+    datasets = conn.get_table("stored_datasets").raw_table
+    sources = rows(conn, "stored_datasets").to_pylist()
+    for dataset in sources:
+        stats = json.loads(dataset["stats"])
+        stats["camera"] = merge_module._batch_stats([0.0])
+        dataset["stats"] = json.dumps(stats)
+    _overwrite_arrow(datasets, pa.Table.from_pylist(sources, schema=_target_schema(datasets)))
+    table = conn.get_table("stored_episodes").raw_table
+    episodes = rows(conn, "stored_episodes").to_pylist()
+    for episode in episodes:
+        stats = variant_value(episode["stats"])
+        stats["camera"] = None
+        episode["stats"] = merge_module._encode_variant(stats)
+    _overwrite_arrow(table, pa.Table.from_pylist(episodes, schema=_target_schema(table)))
+    before = set(conn.catalog.list_tables("default"))
+    with pytest.raises(ValueError, match="camera.*statistics.*coverage"):
+        conn.merge_lerobot_datasets("merged", "stored")
+    assert set(conn.catalog.list_tables("default")) == before
+
+
 @pytest.mark.python_write
 def test_merge_aborts_prepared_files_after_read_failure(tmp_path):
     conn, ids, _ = stored(tmp_path)

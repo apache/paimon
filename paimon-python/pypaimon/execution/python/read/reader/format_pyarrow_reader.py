@@ -605,27 +605,28 @@ class FormatPyArrowReader(RecordBatchReader):
                     metadata = parquet_metadata_with_arrow_schema(fragment.metadata, physical_parquet_schema)
                 self._parquet_file = pq.ParquetFile(self._parquet_source, metadata=metadata)
                 columns = self._row_group_read_columns()
-                cache_leaves = []
-                if self._row_group_cache is not None:
-                    cache_leaves = [index for index, path in enumerate(self._parquet_file.reader.column_paths)
-                                    if any('.'.join(path[:depth]) in columns
-                                           for depth in range(1, len(path) + 1))]
                 if (self._selected_parquet_row_groups is not None
                         and options is not None
-                        and options.parquet_column_index_enabled()
-                        and (self._row_group_cache is None or any(
+                        and options.parquet_column_index_enabled()):
+                    cache_leaves = []
+                    if self._row_group_cache is not None:
+                        cache_columns = set(columns)
+                        cache_leaves = [index for index, path in enumerate(self._parquet_file.reader.column_paths)
+                                        if any('.'.join(path[:depth]) in cache_columns
+                                               for depth in range(1, len(path) + 1))]
+                    if self._row_group_cache is None or any(
                             not self._row_group_cache.can_cache(
                                 self._row_group_cache_key(group, columns),
                                 sum(self._parquet_file.metadata.row_group(group).column(leaf).total_uncompressed_size
                                     for leaf in cache_leaves))
-                            for group in self._selected_parquet_row_groups))):
-                    from pypaimon.execution.python.read.reader.parquet_page_index_reader import (
-                        ParquetPageIndexReader,
-                    )
-                    self._page_index_reader = ParquetPageIndexReader.create(
-                        self._parquet_source, self._parquet_file,
-                        columns,
-                        self._selected_parquet_row_groups, batch_size)
+                            for group in self._selected_parquet_row_groups):
+                        from pypaimon.execution.python.read.reader.parquet_page_index_reader import (
+                            ParquetPageIndexReader,
+                        )
+                        self._page_index_reader = ParquetPageIndexReader.create(
+                            self._parquet_source, self._parquet_file,
+                            columns,
+                            self._selected_parquet_row_groups, batch_size)
             except BaseException:
                 self._parquet_source.close()
                 raise
