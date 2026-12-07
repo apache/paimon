@@ -311,7 +311,7 @@ public class FileStoreLookupFunction implements Serializable, Closeable {
             return null;
         }
         if (partialLookupMetrics == null) {
-            partialLookupMetrics = new PartialLookupMetrics(metricRegistry, table.name());
+            partialLookupMetrics = new PartialLookupMetrics(metricRegistry, table.identifier());
         }
         return partialLookupMetrics;
     }

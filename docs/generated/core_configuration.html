@@ -585,6 +585,12 @@ under the License.
             <td>Whether to reuse a disk-persisted match result between deterministic UPDATE and INSERT actions on data evolution tables without DELETE actions or dedicated BLOB/VECTOR columns. This replaces the two action joins with a full outer join and trades repeated target scans for shuffle and executor-local disk storage. Requires Spark adaptive query execution and adaptive partition coalescing; otherwise the original join path is used.</td>
         </tr>
         <tr>
+            <td><h5>data-evolution.merge-into.join-reuse.narrow-source.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Whether Spark MERGE join reuse excludes INSERT-only source columns from the shared result and reads them again from a pinned source snapshot. Requires join reuse, a simple Paimon append source and an INT or BIGINT equality key. It reduces shared shuffle and cache size at the cost of another source scan. Unsupported sources use the original shared result.</td>
+        </tr>
+        <tr>
             <td><h5>data-evolution.merge-into.source-persist</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
@@ -678,7 +684,7 @@ under the License.
             <td><h5>data-file.external-paths.strategy</h5></td>
             <td style="word-wrap: break-word;">none</td>
             <td><p>Enum</p></td>
-            <td>The strategy of selecting an external path when writing data.<br /><br />Possible values:<ul><li>"none": Do not choose any external storage, data will still be written to the default warehouse path.</li><li>"specific-fs": Select a specific file system as the external path. Currently supported are S3 and OSS.</li><li>"round-robin": When writing a new file, a path is chosen from data-file.external-paths in turn.</li><li>"entropy-inject": When writing a new file, a path is chosen based on the hash value of the file's content.</li><li>"entropy-inject-template": Uses a single path template in data-file.external-paths containing a '{hash}' placeholder. The placeholder is replaced in place by hash directories computed from the file name. Place '{hash}' before the database and table directories to share object storage prefixes across tables. This strategy cannot be enabled or disabled on an existing table.</li><li>"weight-robin": When writing a new file, a path is chosen based on configured weights.</li></ul></td>
+            <td>The strategy of selecting an external path when writing data.<br /><br />Possible values:<ul><li>"none": Do not choose any external storage, data will still be written to the default warehouse path.</li><li>"specific-fs": Select a specific file system as the external path. Currently supported are S3 and OSS.</li><li>"round-robin": When writing a new file, a path is chosen from data-file.external-paths in turn.</li><li>"entropy-inject": When writing a new file, a path is chosen from data-file.external-paths in turn, and hash directories computed from the file name are added under the bucket directory to spread object storage prefixes.</li><li>"entropy-inject-template": Uses a single path template in data-file.external-paths containing a '{hash}' placeholder. The placeholder is replaced in place by hash directories computed from the file name. Place '{hash}' before the database and table directories to share object storage prefixes across tables. This strategy cannot be enabled or disabled on an existing table.</li><li>"weight-robin": When writing a new file, a path is chosen based on configured weights.</li></ul></td>
         </tr>
         <tr>
             <td><h5>data-file.external-paths.weights</h5></td>
@@ -1360,7 +1366,7 @@ For an internal format table in a REST catalog, it also makes the catalog own th
             <td><h5>partial-update.remove-record-on-delete</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
-            <td>Whether to remove the whole row in partial-update engine when -D records are received.</td>
+            <td>Whether to remove the whole row in partial-update engine when -D records are received. It can be changed from false to true on an existing table through ALTER TABLE, but not back to false, and not through dynamic options.</td>
         </tr>
         <tr>
             <td><h5>partial-update.remove-record-on-sequence-group</h5></td>

@@ -338,6 +338,10 @@ public class PaimonVirtualFileSystem extends FileSystem {
             throws IOException {
         String tablePath = tableInfo.tablePath().toString();
         String filePath = fileStatus.getPath().toString();
+        if (tableInfo.tablePath().toUri().getScheme() == null) {
+            // The backing filesystem may qualify statuses for an unqualified table location.
+            filePath = fileStatus.getPath().toUri().getPath();
+        }
         if (!filePath.startsWith(tablePath)) {
             throw new IOException(
                     "Result path " + filePath + " does not start with table location " + tablePath);

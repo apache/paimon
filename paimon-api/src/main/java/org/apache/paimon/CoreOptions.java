@@ -1282,13 +1282,14 @@ public class CoreOptions implements Serializable {
                                     + "merged without them first, for example when written in the same commit, "
                                     + "the older aggregate is kept.");
 
-    @Immutable
     public static final ConfigOption<Boolean> PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE =
             key("partial-update.remove-record-on-delete")
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Whether to remove the whole row in partial-update engine when -D records are received.");
+                            "Whether to remove the whole row in partial-update engine when -D records are received. "
+                                    + "It can be changed from false to true on an existing table through ALTER TABLE, "
+                                    + "but not back to false, and not through dynamic options.");
 
     @Immutable
     public static final ConfigOption<String> PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP =
@@ -2801,6 +2802,17 @@ public class CoreOptions implements Serializable {
                                     + "target scans for shuffle and executor-local disk storage. "
                                     + "Requires Spark adaptive query execution and adaptive partition "
                                     + "coalescing; otherwise the original join path is used.");
+
+    public static final ConfigOption<Boolean> DATA_EVOLUTION_MERGE_INTO_NARROW_SOURCE =
+            key("data-evolution.merge-into.join-reuse.narrow-source.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether Spark MERGE join reuse excludes INSERT-only source columns from "
+                                    + "the shared result and reads them again from a pinned source snapshot. "
+                                    + "Requires join reuse, a simple Paimon append source and an INT or BIGINT "
+                                    + "equality key. It reduces shared shuffle and cache size at the cost of "
+                                    + "another source scan. Unsupported sources use the original shared result.");
 
     public static final ConfigOption<Boolean> DATA_EVOLUTION_COMPACTION_SPLIT_LARGE_FILES =
             key("data-evolution.compaction.split-large-files")
@@ -4965,6 +4977,10 @@ public class CoreOptions implements Serializable {
         return options.get(DATA_EVOLUTION_MERGE_INTO_JOIN_REUSE);
     }
 
+    public boolean dataEvolutionMergeIntoNarrowSource() {
+        return options.get(DATA_EVOLUTION_MERGE_INTO_NARROW_SOURCE);
+    }
+
     public boolean blobCompactionEnabled() {
         return options.get(BLOB_COMPACTION_ENABLED);
     }
@@ -6163,7 +6179,9 @@ public class CoreOptions implements Serializable {
 
         ENTROPY_INJECT(
                 "entropy-inject",
-                "When writing a new file, a path is chosen based on the hash value of the file's content."),
+                "When writing a new file, a path is chosen from data-file.external-paths in turn, "
+                        + "and hash directories computed from the file name are added under the bucket directory "
+                        + "to spread object storage prefixes."),
 
         ENTROPY_INJECT_TEMPLATE(
                 "entropy-inject-template",

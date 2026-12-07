@@ -45,6 +45,13 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.RoaringBitmap32;
 
+import dev.vortex.api.DataSource;
+import dev.vortex.api.ImmutableScanOptions;
+import dev.vortex.api.Partition;
+import dev.vortex.api.Scan;
+import dev.vortex.api.ScanOptions;
+import dev.vortex.arrow.ArrowBatch;
+import dev.vortex.arrow.ArrowBatchStream;
 import dev.vortex.jni.NativeRuntime;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.IntVector;
@@ -113,6 +120,57 @@ public class VortexReaderWriterTest {
                 assertEquals(expectedRows.get(i).getString(1), actualRows.get(i).getString(1));
             }
         }
+    }
+
+    @Test
+    public void testScanWithZeroLimitAndOpenEndedRange(@TempDir java.nio.file.Path tempDir)
+            throws Exception {
+        RowType rowType = RowType.of(DataTypes.INT());
+        VortexFileFormat format =
+                new VortexFileFormatFactory()
+                        .create(new FileFormatFactory.FormatContext(new Options(), 1024, 1));
+        Path path = new Path(new Path(tempDir.toUri()), "scan-options.vortex");
+        try (FormatWriter writer =
+                ((SupportsDirectWrite) format.createWriterFactory(rowType))
+                        .create(new LocalFileIO(), path, "")) {
+            writer.addElement(GenericRow.of(1));
+            writer.addElement(GenericRow.of(2));
+            writer.addElement(GenericRow.of(3));
+        }
+
+        try (RootAllocator allocator = new RootAllocator();
+                DataSource source =
+                        DataSource.open(
+                                VortexSessions.shared(), path.toString(), Collections.emptyMap())) {
+            assertEquals(
+                    0,
+                    countRows(source, allocator, ImmutableScanOptions.builder().limit(0).build()));
+            assertEquals(
+                    2,
+                    countRows(
+                            source,
+                            allocator,
+                            ImmutableScanOptions.builder().rowRangeBegin(1).build()));
+        }
+    }
+
+    private static int countRows(DataSource source, RootAllocator allocator, ScanOptions options)
+            throws Exception {
+        int rows = 0;
+        try (Scan scan = source.scan(options)) {
+            while (scan.hasNext()) {
+                try (Partition partition = scan.next();
+                        ArrowBatchStream stream = partition.scanArrow(allocator)) {
+                    ArrowBatch next;
+                    while ((next = stream.next()) != null) {
+                        try (ArrowBatch batch = next) {
+                            rows += batch.rowCount();
+                        }
+                    }
+                }
+            }
+        }
+        return rows;
     }
 
     @Test

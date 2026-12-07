@@ -63,7 +63,8 @@ public final class VortexWriter implements AutoCloseable {
                             uri,
                             cSchema.memoryAddress(),
                             options,
-                            Collections.<String, byte[]>emptyMap()),
+                            Collections.<String, byte[]>emptyMap(),
+                            false),
                     uri);
         } finally {
             releaseSchema(cSchema);
@@ -84,17 +85,15 @@ public final class VortexWriter implements AutoCloseable {
                             session.nativePointer(),
                             writable,
                             cSchema.memoryAddress(),
-                            Collections.<String, byte[]>emptyMap()),
+                            Collections.<String, byte[]>emptyMap(),
+                            false),
                     "stream");
         } finally {
             releaseSchema(cSchema);
         }
     }
 
-    /**
-     * Writes one batch. The native side moves the array and borrows the schema, so the caller must
-     * still release the schema.
-     */
+    /** Writes one batch, transferring ownership of the Arrow array and schema once imported. */
     public void writeBatch(long arrowArrayAddr, long arrowSchemaAddr) throws IOException {
         checkOpen();
         boolean ok;
@@ -140,7 +139,7 @@ public final class VortexWriter implements AutoCloseable {
         checkOpen();
         closed = true;
         try {
-            summary = NativeWriter.finish(pointer);
+            summary = NativeWriter.finish(pointer, null);
         } catch (RuntimeException e) {
             throw new IOException("failed to finish writer", e);
         }
@@ -183,7 +182,7 @@ public final class VortexWriter implements AutoCloseable {
 
     private static void releaseSchema(ArrowSchema cSchema) {
         try {
-            // The native side only borrows the schema, so its release callback is still ours.
+            // Release the export if the native call failed before taking ownership.
             if (cSchema.snapshot().release != 0) {
                 cSchema.release();
             }
