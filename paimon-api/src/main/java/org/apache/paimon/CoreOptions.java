@@ -5596,6 +5596,8 @@ public class CoreOptions implements Serializable {
 
         PARTIAL_UPDATE("partial-update", "Partial update non-null fields."),
 
+        SPARSE_UPDATE("sparse-update", "Update supplied fields, including explicit nulls."),
+
         AGGREGATE("aggregation", "Aggregate fields with same primary key."),
 
         FIRST_ROW("first-row", "De-duplicate and keep the first row.");
