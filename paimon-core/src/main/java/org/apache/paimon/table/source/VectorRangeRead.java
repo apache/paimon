@@ -179,7 +179,6 @@ public final class VectorRangeRead implements Serializable {
     /** Plans independent tasks from table metadata. Index files are opened during execution. */
     public List<Task> plan() {
         Options effective = new Options(table.options(), options);
-        validateScanOptions(effective, snapshot);
         Snapshot plannedSnapshot =
                 snapshot != null
                         ? snapshot
@@ -276,13 +275,10 @@ public final class VectorRangeRead implements Serializable {
 
     private static SnapshotReader snapshotReader(
             FileStoreTable table, Snapshot snapshot, @Nullable PartitionPredicate partitionFilter) {
-        SnapshotReader reader =
-                table.newSnapshotReader()
-                        .withSnapshot(snapshot)
-                        .withMode(ScanMode.ALL)
-                        .withPartitionFilter(partitionFilter);
-        Integer bucket = table.coreOptions().scanBucket();
-        return bucket == null ? reader : reader.withBucket(bucket);
+        return table.newSnapshotReader()
+                .withSnapshot(snapshot)
+                .withMode(ScanMode.ALL)
+                .withPartitionFilter(partitionFilter);
     }
 
     /**

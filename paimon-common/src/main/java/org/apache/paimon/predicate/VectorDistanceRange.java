@@ -90,13 +90,13 @@ public final class VectorDistanceRange implements Serializable {
             return false;
         }
         VectorDistanceRange range = (VectorDistanceRange) other;
-        return Objects.equals(canonicalBound(minDistance), canonicalBound(range.minDistance))
-                && Objects.equals(canonicalBound(maxDistance), canonicalBound(range.maxDistance));
+        return Objects.equals(minDistance, range.minDistance)
+                && Objects.equals(maxDistance, range.maxDistance);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(canonicalBound(minDistance), canonicalBound(maxDistance));
+        return Objects.hash(minDistance, maxDistance);
     }
 
     @Override
