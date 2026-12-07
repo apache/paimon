@@ -22,10 +22,14 @@ import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
+import static org.apache.paimon.utils.CommonTestUtils.waitUtil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -182,6 +186,77 @@ class AsyncPositionOutputStreamTest {
                 new AsyncPositionOutputStream(new ByteArrayPositionOutputStream());
         asyncPositionOutputStream.close();
         assertThatCode(asyncPositionOutputStream::flush).hasMessage("Already closed");
+    }
+
+    @Test
+    public void testInterruptedFlushSkipsQueuedStorageFlush() throws Exception {
+        CountDownLatch writing = new CountDownLatch(1);
+        CountDownLatch releaseWrite = new CountDownLatch(1);
+        CountDownLatch releaseFlush = new CountDownLatch(1);
+        AtomicBoolean storageFlushed = new AtomicBoolean();
+        ByteArrayPositionOutputStream storage =
+                new ByteArrayPositionOutputStream() {
+                    @Override
+                    public void write(byte[] b, int off, int len) {
+                        writing.countDown();
+                        try {
+                            releaseWrite.await();
+                        } catch (InterruptedException e) {
+                            throw new RuntimeException(e);
+                        }
+                        super.write(b, off, len);
+                    }
+
+                    @Override
+                    public void flush() throws IOException {
+                        storageFlushed.set(true);
+                        try {
+                            releaseFlush.await();
+                        } catch (InterruptedException e) {
+                            throw new IOException(e);
+                        }
+                        super.flush();
+                    }
+                };
+        AsyncPositionOutputStream out = new AsyncPositionOutputStream(storage);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        CountDownLatch returned = new CountDownLatch(1);
+        Thread flusher =
+                new Thread(
+                        () -> {
+                            try {
+                                out.flush();
+                            } catch (Throwable e) {
+                                failure.set(e);
+                            } finally {
+                                returned.countDown();
+                            }
+                        });
+        CountDownLatch cleaned = new CountDownLatch(1);
+        try {
+            out.write(new byte[AsyncPositionOutputStream.BUFFER_SIZE + 1]);
+            assertThat(writing.await(10, TimeUnit.SECONDS)).isTrue();
+            flusher.start();
+            // Only two buffers are in use: this wait is for the queued flush event's latch.
+            waitUtil(
+                    () -> flusher.getState() == Thread.State.TIMED_WAITING,
+                    Duration.ofSeconds(10),
+                    Duration.ofMillis(10));
+            flusher.interrupt();
+            assertThat(returned.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(failure.get()).hasCauseInstanceOf(InterruptedException.class);
+            out.closeQuietly(cleaned::countDown);
+            releaseWrite.countDown();
+            assertThat(cleaned.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(storageFlushed).isFalse();
+        } finally {
+            releaseWrite.countDown();
+            releaseFlush.countDown();
+            flusher.interrupt();
+            flusher.join(10000);
+            out.closeQuietly(cleaned::countDown);
+            assertThat(cleaned.await(10, TimeUnit.SECONDS)).isTrue();
+        }
     }
 
     @Test

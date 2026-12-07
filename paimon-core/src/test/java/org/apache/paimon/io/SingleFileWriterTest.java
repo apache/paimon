@@ -18,6 +18,7 @@
 
 package org.apache.paimon.io;
 
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.format.FileAwareFormatWriter;
 import org.apache.paimon.format.FormatWriter;
@@ -45,6 +46,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
@@ -231,6 +233,7 @@ public class SingleFileWriterTest {
     @Test
     public void testInterruptedAbortAfterWorkerCompletionDeletesFile() throws Exception {
         CountDownLatch deleteAttempted = new CountDownLatch(1);
+        AtomicInteger deleteAttempts = new AtomicInteger();
         AtomicBoolean deleteInterrupted = new AtomicBoolean();
         PublishOnCloseFileIO publishingFileIO =
                 new PublishOnCloseFileIO(false) {
@@ -243,6 +246,7 @@ public class SingleFileWriterTest {
                             }
                             return super.delete(f, recursive);
                         } finally {
+                            deleteAttempts.incrementAndGet();
                             deleteAttempted.countDown();
                         }
                     }
@@ -271,12 +275,14 @@ public class SingleFileWriterTest {
         Thread.currentThread().interrupt();
         try {
             writer.abort();
+            writer.abort();
             assertThat(Thread.currentThread().isInterrupted()).isTrue();
         } finally {
             Thread.interrupted();
         }
         assertThat(deleteAttempted.await(10, TimeUnit.SECONDS)).isTrue();
         assertThat(deleteInterrupted).isFalse();
+        assertThat(deleteAttempts).hasValue(1);
         assertThat(publishingFileIO.exists(path)).isFalse();
     }
 
@@ -314,6 +320,110 @@ public class SingleFileWriterTest {
         // once the write returns, the worker closes, and so publishes, the file, then deletes it
         assertThat(publishingFileIO.deleted.await(10, TimeUnit.SECONDS)).isTrue();
         assertThat(publishingFileIO.published.getCount()).isZero();
+        assertThat(publishingFileIO.exists(path)).isFalse();
+    }
+
+    @Test
+    public void testRollingWriterRepeatedAbortDoesNotDeleteBeforeClose() throws Exception {
+        CountDownLatch releaseEarlyDelete = new CountDownLatch(1);
+        AtomicBoolean outputClosed = new AtomicBoolean();
+        AtomicBoolean deletedBeforeClose = new AtomicBoolean();
+        PublishOnCloseFileIO publishingFileIO =
+                new PublishOnCloseFileIO(true) {
+                    @Override
+                    public PositionOutputStream newOutputStream(Path f, boolean overwrite)
+                            throws IOException {
+                        return new PositionOutputStreamWrapper(
+                                super.newOutputStream(f, overwrite)) {
+                            @Override
+                            public void close() throws IOException {
+                                super.close();
+                                outputClosed.set(true);
+                            }
+                        };
+                    }
+
+                    @Override
+                    public boolean delete(Path f, boolean recursive) throws IOException {
+                        if (!outputClosed.get()) {
+                            deletedBeforeClose.set(true);
+                            boolean interrupted = false;
+                            while (true) {
+                                try {
+                                    releaseEarlyDelete.await();
+                                    break;
+                                } catch (InterruptedException e) {
+                                    interrupted = true;
+                                }
+                            }
+                            if (interrupted) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                        return super.delete(f, recursive);
+                    }
+                };
+        RollingFileWriterImpl<InternalRow, Void> writer =
+                new RollingFileWriterImpl<>(
+                        () ->
+                                new TestSingleFileWriter(
+                                        publishingFileIO,
+                                        (out, compression) ->
+                                                new FormatWriter() {
+                                                    @Override
+                                                    public void addElement(InternalRow row)
+                                                            throws IOException {
+                                                        out.write(
+                                                                new byte
+                                                                        [AsyncPositionOutputStream
+                                                                                        .BUFFER_SIZE
+                                                                                + 1]);
+                                                        out.flush();
+                                                    }
+
+                                                    @Override
+                                                    public boolean reachTargetSize(
+                                                            boolean suggested, long target) {
+                                                        return false;
+                                                    }
+
+                                                    @Override
+                                                    public void close() {}
+                                                },
+                                        path,
+                                        true),
+                        Long.MAX_VALUE,
+                        Long.MAX_VALUE);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        AtomicBoolean callerInterrupted = new AtomicBoolean();
+        CountDownLatch returned = new CountDownLatch(1);
+        Thread caller =
+                new Thread(
+                        () -> {
+                            try {
+                                writer.write(GenericRow.of(1));
+                            } catch (Throwable e) {
+                                failure.set(e);
+                            } finally {
+                                callerInterrupted.set(Thread.interrupted());
+                                returned.countDown();
+                            }
+                        });
+        caller.start();
+        try {
+            assertThat(publishingFileIO.writing.await(10, TimeUnit.SECONDS)).isTrue();
+            caller.interrupt();
+            assertThat(returned.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(deletedBeforeClose).isFalse();
+            assertThat(callerInterrupted).isTrue();
+            assertThat(failure.get()).hasRootCauseInstanceOf(InterruptedException.class);
+        } finally {
+            releaseEarlyDelete.countDown();
+            publishingFileIO.releaseWrite.countDown();
+            caller.join(10000);
+            assertThat(caller.isAlive()).isFalse();
+            assertThat(publishingFileIO.deleted.await(10, TimeUnit.SECONDS)).isTrue();
+        }
         assertThat(publishingFileIO.exists(path)).isFalse();
     }
 

@@ -101,7 +101,9 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
                     bufferQueue.add(dataEvent.data);
                 }
                 if (event instanceof FlushEvent) {
-                    out.flush();
+                    if (exception.get() == null) {
+                        out.flush();
+                    }
                     ((FlushEvent) event).latch.countDown();
                 }
             }
@@ -187,6 +189,7 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
             try {
                 boolean await = event.latch.await(AWAIT_TIMEOUT_SECONDS, TimeUnit.SECONDS);
                 if (await) {
+                    checkException();
                     return;
                 }
                 checkException();

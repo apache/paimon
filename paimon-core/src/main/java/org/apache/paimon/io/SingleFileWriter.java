@@ -57,6 +57,7 @@ public abstract class SingleFileWriter<T, R> implements FileWriter<T, R> {
     private final Function<T, InternalRow> converter;
 
     private boolean deleteFileUponAbort;
+    private boolean asyncCleanupScheduled;
     private FormatWriter writer;
     @Nullable private PositionOutputStream out;
 
@@ -228,8 +229,13 @@ public abstract class SingleFileWriter<T, R> implements FileWriter<T, R> {
      * store may publish the file only then, so the worker runs {@code afterClose} after that.
      */
     private void closeOutputQuietly(Runnable afterClose) {
+        if (asyncCleanupScheduled) {
+            return;
+        }
         if (out instanceof AsyncPositionOutputStream) {
             ((AsyncPositionOutputStream) out).closeQuietly(afterClose);
+            // Repeated aborts must stay with the cleanup owned by this async close.
+            asyncCleanupScheduled = true;
         } else {
             IOUtils.closeQuietly(out);
             afterClose.run();
