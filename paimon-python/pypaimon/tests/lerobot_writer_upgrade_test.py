@@ -39,7 +39,7 @@ lerobot = pytest.importorskip("lerobot")
 
 
 def _features(case):
-    if case == "images":
+    if case.endswith("images"):
         return {"camera": {"dtype": "image", "shape": (4, 5, 3),
                            "names": ["height", "width", "channels"]}}
     return {"action": {"dtype": "float32", "shape": (1,), "names": None}}
@@ -48,11 +48,13 @@ def _features(case):
 def _write_episodes(writer, case, values):
     for value in values:
         frame = {"task": "inspect"}
-        if case == "images":
+        if case.endswith("images"):
             frame["camera"] = np.full((4, 5, 3), value, np.uint8)
+            if case == "textured_images":
+                frame["camera"][2:] = 255 - value
         else:
             frame["action"] = np.array([value], np.float32)
-        for _ in range(256 if case == "images" else 4):
+        for _ in range(256 if case.endswith("images") else 4):
             writer.add_frame(frame)
         writer.save_episode()
 
@@ -61,7 +63,7 @@ def _source_tables(root):
     version = Version(lerobot.__version__)
     assert version in (Version("0.4.4"), Version("0.6.1")) or Version("0.7") <= version < Version("0.8")
     conn = connect(options={"warehouse": str(root)})
-    for case, values in (("images", [0]), ("numeric", [0, 10])):
+    for case, values in (("images", [0]), ("numeric", [0, 10]), ("textured_images", [0])):
         writer = PaimonLeRobotWriter(conn, case, fps=10, features=_features(case))
         _write_episodes(writer, case, values)
         writer.finalize()
@@ -134,6 +136,33 @@ def test_resume_across_versions_matches_current_statistics(source_connection, ca
     with patch.object(type(frames), "new_read_builder", metadata_only):
         PaimonLeRobotWriter(conn, case, fps=10, features=_features(case)).finalize()
     assert frames.snapshot_manager().get_latest_snapshot().id == snapshot_id
+
+
+def test_resume_preserves_historical_image_estimates(source_connection):
+    conn, source_version = source_connection
+    current_version = Version(lerobot.__version__)
+    case = "textured_images"
+    before = _catalog_rows(conn, case + "_episodes")
+    stored_std = np.asarray(before[0]["stats/camera/std"])
+    # In 0.4.4 the uint8 square overflows, so the half-black/half-white std is zero.
+    # 0.6.1 retains float32 rounding in its otherwise correct estimate.
+    np.testing.assert_allclose(stored_std, 0 if source_version == Version("0.4.4") else 0.5, atol=1e-5)
+    writer = PaimonLeRobotWriter(conn, case, fps=10, features=_features(case))
+    _write_episodes(writer, case, [0])
+    writer.finalize()
+    actual = json.loads(_dataset_row(conn, case)["stats"])["camera"]
+    current_std = 0 if current_version == Version("0.4.4") else 0.5
+    expected_std = np.sqrt((stored_std ** 2 + current_std ** 2) / 2)
+    np.testing.assert_allclose(actual["std"], expected_std)
+    assert actual["count"] == [512 if current_version >= Version("0.7") else 200]
+    after = sorted(_catalog_rows(conn, case + "_episodes"), key=lambda row: row["episode_index"])
+    assert after[:len(before)] == before
+
+    reference = PaimonLeRobotWriter(conn, "textured_reference", fps=10, features=_features(case))
+    _write_episodes(reference, case, [0, 0])
+    reference.finalize()
+    fresh_std = json.loads(_dataset_row(conn, "textured_reference")["stats"])["camera"]["std"]
+    np.testing.assert_allclose(fresh_std, 0 if current_version == Version("0.4.4") else 0.5)
 
 
 @pytest.mark.parametrize("feature", ["index", "action"])
