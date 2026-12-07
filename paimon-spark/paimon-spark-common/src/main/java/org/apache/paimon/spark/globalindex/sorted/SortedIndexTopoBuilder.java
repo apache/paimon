@@ -38,6 +38,7 @@ import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.spark.SparkRow;
+import org.apache.paimon.spark.SparkUtils;
 import org.apache.paimon.spark.globalindex.GlobalIndexTopologyBuilder;
 import org.apache.paimon.spark.util.ScanPlanHelper$;
 import org.apache.paimon.table.FileStoreTable;
@@ -389,7 +390,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                 InstantiationUtil.deserializeObject(serializedWriter, loader);
         CommitMessageSerializer serializer = new CommitMessageSerializer();
         List<byte[]> written = new ArrayList<>();
-        try (IOManager ioManager = IOManager.create(System.getProperty("java.io.tmpdir"))) {
+        try (IOManager ioManager = SparkUtils.createIOManager()) {
             while (tasks.hasNext()) {
                 RTreeIndexBuildTask shard =
                         InstantiationUtil.deserializeObject(tasks.next(), loader);
