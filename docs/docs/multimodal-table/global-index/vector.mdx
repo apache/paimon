@@ -149,6 +149,11 @@ Match the query vector dimension to the indexed embeddings. The following
 examples request up to five rows from the three-dimensional `embedding` index.
 `ivf.nprobe=1` probes the sample index's only cluster.
 
+The Paimon Vector Index readers that use the Java or Python SDK compute the L2
+score for finite distances as `1 / (1 + max(squared_distance, 0))`. A finite
+negative distance estimate has the same score as zero distance, with a maximum
+score of `1`.
+
 <Tabs groupId="vector-search">
 
 <TabItem value="spark-sql" label="Spark SQL">
@@ -584,7 +589,7 @@ Search-time options are passed with each vector search request:
 | Option | Default | Description |
 |---|---|---|
 | `ivf.nprobe` | Automatic | Explicit number of IVF clusters to probe. When omitted, paimon-vindex derives the width from the index, `top_k`, and filter selectivity. |
-| `centroid.nprobe` | Automatic | Number of centroid shards to search per row-ID range. Paimon chooses this width when omitted. Within each selected shard, `ivf.nprobe` controls the IVF lists to search and `diskann.l_search` controls the DiskANN graph search width. |
+| `centroid.nprobe` | Automatic | Number of outer centroids to search per row-ID range. Paimon searches the shard files for each selected centroid and chooses the probe width when omitted. Within each shard, `ivf.nprobe` controls the IVF lists to search and `diskann.l_search` controls the DiskANN graph search width. |
 | `ivf.max_initial_filter_expansion_factor` | Disabled | Positive integer limiting filter-driven expansion of the initial automatic IVF probe width. A factor of `1` disables initial filter expansion. Progressive retries may still probe more clusters when fewer than `top_k` filtered results are found. |
 | `refine_factor` | List columns use `4` for a matrix query and `1` for a single query vector. Disabled for single-vector columns. | Retrieves `top_k * refine_factor` candidates per query vector and reranks them with the original vectors stored in the Paimon table. For single-vector columns it is most useful with compressed indexes such as `ivf-pq`, `ivf-sq`, and `ivf-rq`. |
 | `ivf_pq.batch_table_reuse` | `auto` | Distance-table reuse for native batched IVF-PQ searches on single-vector columns. Accepts `auto`, `on`, or `off`. |

@@ -885,7 +885,7 @@ class GlobalIndexQuery {
             List<GlobalIndexIOMeta> decoded = new ArrayList<>(files.size());
             for (GlobalIndexIOMeta file : files) {
                 decoded.add(
-                        CentroidIndexMeta.file(
+                        CentroidIndexMeta.decode(
                                 file.filePath(),
                                 file.fileSize(),
                                 file.rowCount(),

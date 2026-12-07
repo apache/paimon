@@ -62,7 +62,7 @@ final class CentroidBitmapFilter {
     private CentroidBitmapFilter() {}
 
     @Nullable
-    static IOFunction<Integer, RoaringNavigableMap64> create(
+    static IOFunction<CentroidIndexFile, RoaringNavigableMap64> create(
             FileStoreTable table,
             @Nullable Predicate filter,
             List<IndexFileMeta> files,
@@ -83,69 +83,91 @@ final class CentroidBitmapFilter {
         }
 
         IndexPathFactory paths = table.store().pathFactory().globalIndexFileFactory();
-        Map<Integer, CentroidIndexFile> bitmaps = new HashMap<>();
+        Map<Long, BitmapBatch> batches = new HashMap<>();
         int nlist = -1;
-        long vectorCount = 0;
-        long schemaId = -1;
         for (IndexFileMeta file : files) {
+            checkState(
+                    Arrays.equals(extraFieldIds, file.globalIndexMeta().extraFieldIds()),
+                    "Mixed centroid bitmap fields.");
             CentroidIndexFile entry = (CentroidIndexFile) CentroidIndexMeta.file(file, paths);
             if (entry.routingModel()) {
                 checkState(nlist == -1, "Multiple centroid routing models.");
                 nlist = entry.nlist();
-            } else if (entry.scalarIndex()) {
+                continue;
+            }
+            long size = entry.rowRangeSize();
+            BitmapBatch batch =
+                    batches.computeIfAbsent(entry.rowIdOffset(), offset -> new BitmapBatch(size));
+            checkState(batch.size == size, "Mixed centroid bitmap range sizes.");
+            if (entry.scalarIndex()) {
                 checkState(
-                        Arrays.equals(extraFieldIds, file.globalIndexMeta().extraFieldIds()),
-                        "Mixed centroid bitmap fields.");
-                checkState(
-                        bitmaps.put(entry.fieldId(), entry) == null,
+                        batch.bitmaps.put(entry.fieldId(), entry) == null,
                         "Duplicate centroid bitmap for field %s.",
                         entry.fieldId());
                 long bitmapSchemaId =
                         DataEvolutionIndexSourceMeta.fromIndexFile(file).sourceSchemaId();
                 checkState(bitmapSchemaId >= 0, "Missing centroid bitmap build schema.");
                 checkState(
-                        schemaId == -1 || schemaId == bitmapSchemaId,
+                        batch.schemaId == -1 || batch.schemaId == bitmapSchemaId,
                         "Mixed centroid bitmap schemas.");
-                schemaId = bitmapSchemaId;
+                batch.schemaId = bitmapSchemaId;
             } else {
-                vectorCount = Math.addExact(vectorCount, entry.rowCount());
+                batch.vectorCount = Math.addExact(batch.vectorCount, entry.rowCount());
             }
         }
         checkState(nlist >= 0, "Missing centroid routing model.");
-        if (vectorCount == 0) {
-            checkState(bitmaps.isEmpty(), "Unexpected bitmap for an empty centroid range.");
+        if (batches.isEmpty()) {
             return null;
         }
-        checkState(
-                bitmaps.size() == extraFieldIds.length,
-                "Centroid bitmap files do not cover the extra fields.");
-        for (int fieldId : extraFieldIds) {
-            CentroidIndexFile bitmap = bitmaps.get(fieldId);
-            checkState(bitmap != null, "Missing centroid bitmap for field %s.", fieldId);
+        Map<Long, IOFunction<Integer, RoaringNavigableMap64>> filters = new HashMap<>();
+        for (Map.Entry<Long, BitmapBatch> entry : batches.entrySet()) {
+            BitmapBatch batch = entry.getValue();
             checkState(
-                    bitmap.rowCount() == vectorCount,
-                    "Centroid bitmap row count differs from the total vector count.");
-        }
-
-        RowType buildType =
-                schemaId == table.schema().id()
-                        ? rowType
-                        : buildSchemas.computeIfAbsent(
-                                schemaId, id -> table.schemaManager().schema(id).logicalRowType());
-        for (DataField field : fields) {
-            if (!buildType.containsField(field.id())
-                    || !field.type().equalsIgnoreNullable(buildType.getField(field.id()).type())) {
-                return null;
+                    batch.vectorCount > 0 && batch.bitmaps.size() == extraFieldIds.length,
+                    "Centroid bitmap files do not cover the extra fields.");
+            for (int fieldId : extraFieldIds) {
+                CentroidIndexFile bitmap = batch.bitmaps.get(fieldId);
+                checkState(bitmap != null, "Missing centroid bitmap for field %s.", fieldId);
+                checkState(
+                        bitmap.rowCount() == batch.vectorCount,
+                        "Centroid bitmap row count differs from the batch vector count.");
             }
+            RowType buildType =
+                    batch.schemaId == table.schema().id()
+                            ? rowType
+                            : buildSchemas.computeIfAbsent(
+                                    batch.schemaId,
+                                    id -> table.schemaManager().schema(id).logicalRowType());
+            for (DataField field : fields) {
+                if (!buildType.containsField(field.id())
+                        || !field.type()
+                                .equalsIgnoreNullable(buildType.getField(field.id()).type())) {
+                    return null;
+                }
+            }
+            filters.put(
+                    entry.getKey(),
+                    CentroidBitmapIndex.filter(
+                            file -> table.fileIO().newInputStream(file.filePath()),
+                            batch.bitmaps,
+                            rowType,
+                            buildType,
+                            predicate,
+                            batch.size,
+                            nlist));
         }
-        return CentroidBitmapIndex.filter(
-                file -> table.fileIO().newInputStream(file.filePath()),
-                bitmaps,
-                rowType,
-                buildType,
-                predicate,
-                meta.rowRange().count(),
-                nlist);
+        return shard -> filters.get(shard.rowIdOffset()).apply(shard.centroid());
+    }
+
+    private static class BitmapBatch {
+        final long size;
+        final Map<Integer, CentroidIndexFile> bitmaps = new HashMap<>();
+        long vectorCount;
+        long schemaId = -1;
+
+        BitmapBatch(long size) {
+            this.size = size;
+        }
     }
 
     @Nullable

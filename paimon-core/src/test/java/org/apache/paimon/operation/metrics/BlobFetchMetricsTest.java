@@ -18,6 +18,7 @@
 
 package org.apache.paimon.operation.metrics;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.metrics.Counter;
 import org.apache.paimon.metrics.Metric;
 import org.apache.paimon.metrics.MetricGroup;
@@ -35,15 +36,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Tests for {@link BlobFetchMetrics}. */
 public class BlobFetchMetricsTest {
 
-    private static final String TABLE_NAME = "myTable";
+    private static final Identifier TABLE_IDENTIFIER = Identifier.create("myDatabase", "myTable");
 
     @Test
     public void testMetricRegistration() {
-        BlobFetchMetrics metrics = new BlobFetchMetrics(new TestMetricRegistry(), TABLE_NAME);
+        BlobFetchMetrics metrics = new BlobFetchMetrics(new TestMetricRegistry(), TABLE_IDENTIFIER);
         MetricGroup metricGroup = metrics.getMetricGroup();
 
         assertThat(metricGroup.getGroupName()).isEqualTo(BlobFetchMetrics.GROUP_NAME);
-        assertThat(metricGroup.getAllVariables()).containsEntry("table", TABLE_NAME);
+        assertThat(metricGroup.getAllVariables())
+                .containsEntry("database", "myDatabase")
+                .containsEntry("table", "myTable");
         assertThat(metricGroup.getMetrics().keySet())
                 .containsExactlyInAnyOrder(
                         BlobFetchMetrics.BLOB_FETCH_TOTAL,
@@ -63,7 +66,7 @@ public class BlobFetchMetricsTest {
 
     @Test
     public void testMetricsAreUpdated() {
-        BlobFetchMetrics metrics = new BlobFetchMetrics(new TestMetricRegistry(), TABLE_NAME);
+        BlobFetchMetrics metrics = new BlobFetchMetrics(new TestMetricRegistry(), TABLE_IDENTIFIER);
 
         metrics.recordSuccess(10);
         metrics.recordMissingFileNullWritten(true);
@@ -91,13 +94,14 @@ public class BlobFetchMetricsTest {
 
     @Test
     public void testTransferMetricRegistration() {
-        BlobFetchMetrics legacy = new BlobFetchMetrics(new TestMetricRegistry(), TABLE_NAME);
-        BlobFetchMetrics enabled = new BlobFetchMetrics(new TestMetricRegistry(), TABLE_NAME, true);
+        BlobFetchMetrics legacy = new BlobFetchMetrics(new TestMetricRegistry(), TABLE_IDENTIFIER);
+        BlobFetchMetrics enabled =
+                new BlobFetchMetrics(new TestMetricRegistry(), TABLE_IDENTIFIER, true);
 
         assertThat(legacy.isTransferMetricsEnabled()).isFalse();
         assertThat(enabled.isTransferMetricsEnabled()).isTrue();
         assertThat(enabled.getMetricGroup().getGroupName()).isEqualTo(BlobFetchMetrics.GROUP_NAME);
-        assertThat(enabled.getMetricGroup().getAllVariables()).containsEntry("table", TABLE_NAME);
+        assertThat(enabled.getMetricGroup().getAllVariables()).containsEntry("table", "myTable");
         assertThat(enabled.getMetricGroup().getMetrics().keySet())
                 .hasSize(18)
                 .containsAll(legacy.getMetricGroup().getMetrics().keySet())
@@ -111,7 +115,8 @@ public class BlobFetchMetricsTest {
 
     @Test
     public void testTransferMetricsAreUpdatedWithoutChangingFetchOutcomes() {
-        BlobFetchMetrics metrics = new BlobFetchMetrics(new TestMetricRegistry(), TABLE_NAME, true);
+        BlobFetchMetrics metrics =
+                new BlobFetchMetrics(new TestMetricRegistry(), TABLE_IDENTIFIER, true);
 
         metrics.recordTransfer(10, 10, 30, true);
         metrics.recordTransfer(7, 3, 40, false);
@@ -122,7 +127,7 @@ public class BlobFetchMetricsTest {
         assertCounter(metrics, BlobFetchMetrics.BLOB_FETCH_FAILED_READ_BYTES, 7);
         assertCounter(metrics, BlobFetchMetrics.BLOB_FETCH_FAILED_WRITTEN_BYTES, 3);
         assertCounter(metrics, BlobFetchMetrics.BLOB_FETCH_HTTP_503, 0);
-        BlobFetchMetrics legacy = new BlobFetchMetrics(new TestMetricRegistry(), TABLE_NAME);
+        BlobFetchMetrics legacy = new BlobFetchMetrics(new TestMetricRegistry(), TABLE_IDENTIFIER);
         legacy.getMetricGroup()
                 .getMetrics()
                 .keySet()
@@ -133,8 +138,8 @@ public class BlobFetchMetricsTest {
     public void testDisabledTransferMetricsKeepLegacyCountersOnly() {
         for (BlobFetchMetrics metrics :
                 new BlobFetchMetrics[] {
-                    new BlobFetchMetrics(new TestMetricRegistry(), TABLE_NAME),
-                    new BlobFetchMetrics(new TestMetricRegistry(), TABLE_NAME, false)
+                    new BlobFetchMetrics(new TestMetricRegistry(), TABLE_IDENTIFIER),
+                    new BlobFetchMetrics(new TestMetricRegistry(), TABLE_IDENTIFIER, false)
                 }) {
             metrics.recordTransfer(7, 3, 40, false);
             metrics.recordFetchFailure(new IOException("HTTP error code: 503"));
@@ -155,7 +160,8 @@ public class BlobFetchMetricsTest {
 
     @Test
     public void testHttp503IsATerminalFailureSubset() {
-        BlobFetchMetrics metrics = new BlobFetchMetrics(new TestMetricRegistry(), TABLE_NAME, true);
+        BlobFetchMetrics metrics =
+                new BlobFetchMetrics(new TestMetricRegistry(), TABLE_IDENTIFIER, true);
 
         metrics.recordFetchFailure(new IOException("HTTP error code: 503"));
         metrics.recordFetchFailureNullWritten(
@@ -199,7 +205,7 @@ public class BlobFetchMetricsTest {
                                         return super.counter(metricName);
                                     }
                                 },
-                        TABLE_NAME,
+                        TABLE_IDENTIFIER,
                         true);
 
         metrics.recordFetchFailure(new IOException("HTTP error code: 503"));

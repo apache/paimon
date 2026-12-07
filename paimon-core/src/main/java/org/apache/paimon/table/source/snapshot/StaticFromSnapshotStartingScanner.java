@@ -25,8 +25,6 @@ import org.apache.paimon.utils.SnapshotManager;
 
 import java.io.FileNotFoundException;
 
-import static org.apache.paimon.utils.Preconditions.checkArgument;
-
 /**
  * {@link StartingScanner} for the {@link CoreOptions.StartupMode#FROM_SNAPSHOT} or {@link
  * CoreOptions.StartupMode#FROM_SNAPSHOT_FULL} startup mode of a batch read.
@@ -56,17 +54,16 @@ public class StaticFromSnapshotStartingScanner extends ReadPlanStartingScanner {
             Long latestSnapshotId = snapshotManager.latestSnapshotId();
 
             if (earliestSnapshotId == null || latestSnapshotId == null) {
-                throw new IllegalArgumentException("There is currently no snapshot.");
+                throw new IllegalArgumentException("There is currently no snapshot.", e);
             }
 
-            // Checks earlier whether the specified scan snapshot id is valid.
-            checkArgument(
-                    startingSnapshotId >= earliestSnapshotId
-                            && startingSnapshotId <= latestSnapshotId,
-                    "The specified scan snapshotId %s is out of available snapshotId range [%s, %s].",
-                    startingSnapshotId,
-                    earliestSnapshotId,
-                    latestSnapshotId);
+            if (startingSnapshotId < earliestSnapshotId || startingSnapshotId > latestSnapshotId) {
+                throw new IllegalArgumentException(
+                        String.format(
+                                "The specified scan snapshotId %s is out of available snapshotId range [%s, %s].",
+                                startingSnapshotId, earliestSnapshotId, latestSnapshotId),
+                        e);
+            }
             throw new RuntimeException(e);
         }
     }

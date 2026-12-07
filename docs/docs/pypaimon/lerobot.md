@@ -110,7 +110,7 @@ names, including dots such as `observation.state`, remain column names.
 | `index` | `BIGINT` | Frame position within the original source, across all its Episodes. |
 | `episode_index` | `BIGINT` | Episode containing this frame, within the same source. |
 | `frame_index` | `BIGINT` | Frame position within the Episode; restarts at 0 for each Episode. |
-| `timestamp` | `FLOAT` | Seconds from the Episode's start, consistent with `frame_index / fps` for that source. |
+| `timestamp` | `FLOAT` or `DOUBLE`, matching the source dtype | Seconds from the Episode's start, consistent with `frame_index / fps` for that source. |
 | `task_index` | `BIGINT` | ID resolved through that source's `_datasets.tasks`. |
 | `subtask_index` | `BIGINT`, nullable, when declared | ID resolved through that source's `_datasets.subtasks`; null means no subtask label. |
 | Feature columns | Scalars, `ARRAY`, or `BLOB` | Observations, actions, and other features, mapped as described below. |
@@ -152,6 +152,8 @@ for optional Episode remuxing.
 
 `load_from_lerobot` imports a local directory, FileIO URI, or Hugging Face
 repository into the [three-table model](#data-model) above.
+`timestamp` accepts `float32` or `float64` with shape `[1]` and retains its
+source dtype; sources in the same table group must use the same dtype.
 
 Frames with a null `subtask_index` are imported. `PaimonLeRobotDataset[index]`
 returns `None` for `subtask_index` and `subtask`. DataLoader batches use a
@@ -176,7 +178,8 @@ conn.load_from_lerobot(
 ```
 
 The call returns `None` on success. Omitting `tag_name` imports the tables
-without creating tags. The importer requires a new target and a non-empty source.
+without creating tags. The importer requires a non-empty source.
+An existing target is an error by default.
 
 Pass an ordered list to merge sources into one table group. `robot_merged` is
 just an example prefix; choose any unused name:
@@ -204,8 +207,9 @@ their original names and Paimon-supported Arrow types as columns in `_episodes`;
 unsupported types are rejected before table creation.
 Training metadata reads only Episode controls; query `_episodes` for extensions.
 Episode statistics retain the original source values, including quantiles.
-Training reads skip Episode `stats`. Repeated task/subtask text within one
-source is rejected before creating tables to avoid losing original frame IDs.
+Training reads skip Episode `stats`. Episode `tasks` retains its order and
+duplicates; frames may use a subset of those tasks. Repeated task/subtask text in
+a source vocabulary is rejected to avoid ambiguous frame IDs.
 
 Sources must share robot type and compatible definitions for common features. Each source retains its own
 FPS from `info`; different source frame rates are handled automatically. Use
@@ -295,27 +299,17 @@ removing suffixes, and names that overwrite standard `_datasets` columns are
 rejected before creating target tables. Training readers project only required
 source metadata and skip extra text columns.
 
-Append another Dataset to a source-local group with `append_to_lerobot`:
+Append another Dataset to an existing source-local group with `append_to_lerobot`.
 
 ```python
 conn.load_from_lerobot("robot_merged", ["/data/source_a", "/data/source_b"])
 conn.append_to_lerobot("robot_merged", "/data/source_c", tag_name="after-append")
 ```
 
-One driver submits and commits the entire append; Ray workers can prepare its
-sources concurrently. Do not run separate `append_to_lerobot` calls against the
-same table group at the same time. The three component tables do not share a
-transaction, so interleaved appends can leave the group inconsistent. Queue
-additional appends through the same driver. To append multiple sources with
-Ray-parallel preparation:
-
-```python
-import ray
-
-ray.init(address="auto")
-conn.append_to_lerobot("robot_merged", ["/data/source_d", "/data/source_e"],
-                       parallelism=2)
-```
+The target must be a complete LeRobot table group. Table options are set during
+creation. Serialize imports to the same table group because its three component
+tables commit separately. Pass a source list to prepare multiple sources in a
+single call with Ray.
 
 If source C adds `humidity`, the append adds that column to `_frames`, keeps A
 and B, and reads their humidity values as null. New `extra_dataset_fields` columns
@@ -352,10 +346,25 @@ conn.load_from_lerobot(table_name="robot_data", source="oss://source-bucket/lero
                        parallelism=8)
 ```
 
-The default `parallelism=1` uses one process. Ray groups Episodes within each source,
-keeping shared files together and limiting total concurrency to `parallelism`.
-Workers need source and target
-storage access; pass OSS `source_options` as above. Ray accepts FileIO URIs or
+The default `parallelism=1` uses one process. With an integer greater than one,
+Ray partitions each source into up to that many contiguous Episode ranges and
+applies the same limit to the number of outstanding tasks across all sources.
+
+With `parallelism="auto"`, the SDK estimates one task per about 4 GiB of
+source data. It counts each referenced Parquet and video file once, including
+files shared by several Episodes. If source sizes are unavailable, it estimates
+a task per million frames.
+Set `max_parallelism` to the maximum number of running and queued tasks across
+the sources in one import. The default limit is 16.
+For example, `parallelism="auto", max_parallelism=8` can run hundreds of tasks
+with only eight outstanding at a time.
+
+Ray splits at Episode boundaries and balances frame counts. With
+`write.lerobot.remux-episodes=false`, it favors cuts that share fewer source
+MP4s across tasks. Each task requests one logical CPU and reuses files within
+its range.
+Workers need source and target storage access. Pass OSS `source_options` as
+above. Ray accepts FileIO URIs or
 shared directories, not Hub IDs. Keep the source unchanged during import.
 Failed imports may leave partial tables; retry with a new name.
 
@@ -393,14 +402,53 @@ Scalars map to scalar types, numeric tensors to `ARRAY` (nested for higher ranks
 and images to `BLOB`. Tensor shapes remain in the feature metadata; images keep
 their compressed bytes. Previously imported `VECTOR` features remain readable.
 
-Video features map to `BLOB`. Each MP4 is copied once per aligned file group for range
-reads. Imports require a bucket-unaware table and check rolling before each Episode. Use
+Video features map to `BLOB`. Original MP4 payloads are reused across Episodes
+within a writer; a size threshold alone does not roll a shared video at each
+Episode boundary. Normal-data and vector size limits, and explicit row limits,
+still apply at Episode boundaries. Imports require a bucket-unaware table. Use
 `VideoFrameCollator` for scans or `PaimonLeRobotDataset` for training.
 
-By default, imports copy the original videos. Set
-`options={"write.lerobot.remux-episodes": "true"}` to split them by Episode without
-re-encoding (requires PyAV 14.2+), retaining decoding dependencies. Each clip is limited
-to 64 MiB and 65,536 packets; unsupported timestamps fail the import.
+The `write.lerobot.remux-episodes` option controls video writes:
+
+- `false` (default) copies MP4s owned by one task whole. For an MP4 shared
+  across Ray tasks, each task remuxes the range from its first requested video
+  timestamp to its last into one temporary MP4. The task's Episodes share that
+  clip through their frame indexes. If the clip cannot safely preserve the
+  requested frames, the task copies the source MP4 whole. Ray removes temporary
+  clips after use.
+- `true` remuxes each Episode into its own MP4, with a 64 MiB and 65,536 packet
+  limit per clip.
+
+Remux requires PyAV 14.2+ and copies encoded packets. It retains decoding
+dependencies and stops at the first following keyframe when all requested
+frames are available. Frame timestamps must match the source video. Remux uses
+a 1 MiB input buffer and retains up to 64 MiB of remote source blocks per writer
+for reuse across adjacent Episodes.
+
+## Export a LeRobot Dataset
+
+Export one Dataset to an existing Object Table. Pass the table-group prefix
+(`PaimonLeRobotWriter` groups use the Frames table name). For groups with
+multiple Datasets, select one by `_datasets.id`; use `tag_name` for a fixed snapshot.
+
+```python
+conn.export_to_lerobot(
+    "robot_merged", output_table="exports",
+    version="v2.1", dataset_id="<Dataset UUID>",
+)
+```
+
+Supported versions: `v2.0`, `v2.1`, `v3.0`. Video export requires PyAV in every
+version. V3 copies encoded MP4s; v2 re-encodes per-Episode MP4s without depth or audio.
+Task and subtask IDs must be contiguous from zero; sparse vocabularies are rejected.
+V3 preserves null `subtask_index` values. LeRobot 0.4.4 cannot read those frames
+when a subtask dictionary is present.
+The exporter writes to `<Object Table>/<dataset_id>/` and rejects an existing
+directory. Run only one exporter per Dataset ID at a time; use a different Object
+Table for another export of the same Dataset.
+Retry only after cleanup is confirmed. If an upload or rename result is uncertain, resolve
+outstanding requests before checking `meta/info.json` and removing an unpublished
+Dataset prefix; otherwise use another Object Table.
 
 ## Capture LeRobot frames directly into Paimon
 

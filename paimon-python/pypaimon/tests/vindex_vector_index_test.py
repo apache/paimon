@@ -157,6 +157,12 @@ class VindexVectorIndexTest(unittest.TestCase):
         top1 = DictBasedScoredIndexResult(id_to_scores).top_k(1)
         self.assertEqual([10], top1.results().to_list())
 
+    def test_negative_squared_l2_distance_scores_like_zero_distance(self):
+        scores = _build_scores(
+            [10, 20, 30, 40], [-9.54e-6, 0.0, 1.0, -float("inf")], "l2")
+
+        self.assertEqual({10: 1.0, 20: 1.0, 30: 0.5, 40: -0.0}, scores)
+
     def test_top_k_breaks_boundary_ties_by_row_id(self):
         scores = {1: 0.5, 2: 0.5, 3: 0.5, 4: 0.9}
 

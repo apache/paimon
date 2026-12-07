@@ -114,16 +114,6 @@ public class VortexRecordsReader implements FileRecordReader<InternalRow> {
             @Nullable Expression filter) {
         this.filePath = filePath;
 
-        RowType physicalReadRowType = physicalReadRowType(dataSchemaRowType, projectedRowType);
-        this.physicalFieldMapping =
-                physicalFieldMapping(dataSchemaRowType, physicalReadRowType, projectedRowType);
-        this.arrowBatchReader =
-                new ArrowBatchReader(physicalReadRowType, true, VortexArrowConverters.INSTANCE);
-
-        List<String> columns = physicalReadRowType.getFieldNames();
-        this.readsRowIndex = filter != null || selection != null || columns.isEmpty();
-        this.rowIndexField = rowIndexAlias(columns);
-
         this.allocator =
                 ArrowAllocation.rootAllocator()
                         .newChildAllocator("vortex-reader", 0, Long.MAX_VALUE);
@@ -133,6 +123,25 @@ public class VortexRecordsReader implements FileRecordReader<InternalRow> {
         try {
             openedReadable = input.readable();
             openedDataSource = input.open();
+            Set<String> fileFieldNames =
+                    needsPhysicalFieldCheck(dataSchemaRowType, projectedRowType)
+                            ? new HashSet<>(openedDataSource.fieldNames(allocator))
+                            : null;
+            RowType physicalReadRowType =
+                    physicalReadRowType(dataSchemaRowType, projectedRowType, fileFieldNames);
+            this.physicalFieldMapping =
+                    physicalFieldMapping(
+                            dataSchemaRowType,
+                            physicalReadRowType,
+                            projectedRowType,
+                            fileFieldNames);
+            this.arrowBatchReader =
+                    new ArrowBatchReader(physicalReadRowType, true, VortexArrowConverters.INSTANCE);
+
+            List<String> columns = physicalReadRowType.getFieldNames();
+            this.readsRowIndex = filter != null || selection != null || columns.isEmpty();
+            this.rowIndexField = rowIndexAlias(columns);
+
             // The scan clones the expressions it is given, so the projection is ours to release
             // once the scan exists.
             try (Expression projection = projection(columns)) {
@@ -492,8 +501,37 @@ public class VortexRecordsReader implements FileRecordReader<InternalRow> {
     }
 
     @VisibleForTesting
+    static boolean needsPhysicalFieldCheck(RowType dataSchemaRowType, RowType projectedRowType) {
+        boolean hasRowId = false;
+        boolean hasSequenceNumber = false;
+        for (DataField field : projectedRowType.getFields()) {
+            if (SpecialFields.ROW_ID.name().equals(field.name())) {
+                hasRowId = true;
+            } else if (SpecialFields.SEQUENCE_NUMBER.name().equals(field.name())) {
+                hasSequenceNumber = true;
+            }
+        }
+        if (!hasRowId && !hasSequenceNumber) {
+            return false;
+        }
+        // Primary-key files always store _SEQUENCE_NUMBER physically and never enable row tracking,
+        // so skip the native schema lookup on key-value reads.
+        return hasRowId
+                || !dataSchemaRowType.containsField(SpecialFields.VALUE_KIND.id())
+                || !dataSchemaRowType.containsField(SpecialFields.SEQUENCE_NUMBER.id());
+    }
+
+    @VisibleForTesting
     static RowType physicalReadRowType(RowType dataSchemaRowType, RowType projectedRowType) {
-        if (!hasSynthesizedRowTrackingField(dataSchemaRowType, projectedRowType)) {
+        return physicalReadRowType(dataSchemaRowType, projectedRowType, null);
+    }
+
+    @VisibleForTesting
+    static RowType physicalReadRowType(
+            RowType dataSchemaRowType,
+            RowType projectedRowType,
+            @Nullable Set<String> fileFieldNames) {
+        if (!hasSynthesizedRowTrackingField(dataSchemaRowType, projectedRowType, fileFieldNames)) {
             return projectedRowType;
         }
 
@@ -501,7 +539,7 @@ public class VortexRecordsReader implements FileRecordReader<InternalRow> {
         Set<Integer> selectedFieldIds = new HashSet<>();
         Set<String> selectedFieldNames = new HashSet<>();
         for (DataField projectedField : projectedRowType.getFields()) {
-            if (isSynthesizedRowTrackingField(dataSchemaRowType, projectedField)) {
+            if (isSynthesizedRowTrackingField(dataSchemaRowType, projectedField, fileFieldNames)) {
                 continue;
             }
 
@@ -511,7 +549,7 @@ public class VortexRecordsReader implements FileRecordReader<InternalRow> {
                     || selectedFieldNames.contains(physicalField.name())) {
                 continue;
             }
-            fields.add(physicalField);
+            fields.add(physicalField.newType(projectedField.type()));
             selectedFieldIds.add(physicalField.id());
             selectedFieldNames.add(physicalField.name());
         }
@@ -522,14 +560,24 @@ public class VortexRecordsReader implements FileRecordReader<InternalRow> {
     @VisibleForTesting
     static int[] physicalFieldMapping(
             RowType dataSchemaRowType, RowType physicalReadRowType, RowType projectedRowType) {
-        if (!hasSynthesizedRowTrackingField(dataSchemaRowType, projectedRowType)) {
+        return physicalFieldMapping(dataSchemaRowType, physicalReadRowType, projectedRowType, null);
+    }
+
+    @Nullable
+    @VisibleForTesting
+    static int[] physicalFieldMapping(
+            RowType dataSchemaRowType,
+            RowType physicalReadRowType,
+            RowType projectedRowType,
+            @Nullable Set<String> fileFieldNames) {
+        if (!hasSynthesizedRowTrackingField(dataSchemaRowType, projectedRowType, fileFieldNames)) {
             return null;
         }
 
         int[] mapping = new int[projectedRowType.getFieldCount()];
         for (int i = 0; i < projectedRowType.getFieldCount(); i++) {
             DataField field = projectedRowType.getFields().get(i);
-            if (isSynthesizedRowTrackingField(dataSchemaRowType, field)) {
+            if (isSynthesizedRowTrackingField(dataSchemaRowType, field, fileFieldNames)) {
                 mapping[i] = -1;
             } else {
                 if (physicalReadRowType.containsField(field.id())) {
@@ -561,9 +609,9 @@ public class VortexRecordsReader implements FileRecordReader<InternalRow> {
     }
 
     private static boolean hasSynthesizedRowTrackingField(
-            RowType dataSchemaRowType, RowType rowType) {
+            RowType dataSchemaRowType, RowType rowType, @Nullable Set<String> fileFieldNames) {
         for (DataField field : rowType.getFields()) {
-            if (isSynthesizedRowTrackingField(dataSchemaRowType, field)) {
+            if (isSynthesizedRowTrackingField(dataSchemaRowType, field, fileFieldNames)) {
                 return true;
             }
         }
@@ -571,17 +619,19 @@ public class VortexRecordsReader implements FileRecordReader<InternalRow> {
     }
 
     /**
-     * A row-tracking field is synthesized only when the file does not store it physically. {@code
-     * _SEQUENCE_NUMBER} doubles as the primary-key file format's physical sequence column: for
-     * key-value reads it must be read like any other data column, not mapped away for synthesis —
-     * doing so left its projection index at -1 and crashed every vortex read of a primary-key
-     * table.
+     * A row-tracking field is synthesized only when the file does not store it physically. When the
+     * opened file's physical field names are known, they are authoritative: table-level schemas for
+     * row-tracking tables always declare {@code _ROW_ID} and {@code _SEQUENCE_NUMBER}, even though
+     * uncompacted files omit them and compacted or primary-key files may store them physically.
      */
     private static boolean isSynthesizedRowTrackingField(
-            RowType dataSchemaRowType, DataField field) {
+            RowType dataSchemaRowType, DataField field, @Nullable Set<String> fileFieldNames) {
         if (!SpecialFields.ROW_ID.name().equals(field.name())
                 && !SpecialFields.SEQUENCE_NUMBER.name().equals(field.name())) {
             return false;
+        }
+        if (fileFieldNames != null) {
+            return !fileFieldNames.contains(field.name());
         }
         return !dataSchemaRowType.containsField(field.id())
                 && dataSchemaRowType.getFieldIndex(field.name()) < 0;

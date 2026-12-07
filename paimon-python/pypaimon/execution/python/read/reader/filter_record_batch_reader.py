@@ -16,15 +16,17 @@
 # under the License.
 
 import logging
+from datetime import datetime
 from typing import Callable, List, Optional
 
+import pandas
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import polars
 
-from pypaimon.common.predicate import Predicate
-from pypaimon.read.push_down_utils import predicate_supports_arrow_filter
+from pypaimon.common.predicate import Predicate, _timestamp_literal_in_field_units
+from pypaimon.read.push_down_utils import predicate_field_names, predicate_supports_arrow_filter
 from pypaimon.read.reader.iface.record_batch_reader import (
     InternalRowWrapperIterator,
     RecordBatchReader,
@@ -80,6 +82,62 @@ def _needs_cast(source, target):
                        for check in (pa.types.is_timestamp, pa.types.is_date, pa.types.is_time)))
 
 
+def _prepare_timestamp_predicate(predicate, timestamp_fields):
+    """Prepare exact timestamp operands without changing the output or caller's predicate."""
+    timestamp_types = {name: data_type for _, name, data_type in timestamp_fields}
+    row_predicate = predicate.new_literals(predicate.literals)
+    leaves = []
+    pending = [row_predicate]
+    while pending:
+        current = pending.pop()
+        if current.method in ('and', 'or'):
+            current.literals = [child.new_literals(child.literals) for child in current.literals or []]
+            pending.extend(current.literals)
+            continue
+        field_type = timestamp_types.get(current.field)
+        if field_type is None:
+            continue
+        if current.method not in ('equal', 'notEqual', 'lessThan', 'lessOrEqual', 'greaterThan',
+                                  'greaterOrEqual', 'in', 'notIn', 'between', 'notBetween',
+                                  'isNull', 'isNotNull'):
+            del timestamp_types[current.field]
+            continue
+        literals = []
+        try:
+            for value in current.literals or []:
+                if value is None or (isinstance(value, pa.TimestampScalar) and not value.is_valid):
+                    literals.append(None)
+                    continue
+                if isinstance(value, pa.TimestampScalar):
+                    compatible = (value.type.tz is None) == (field_type.tz is None)
+                else:
+                    compatible = (isinstance(value, datetime) and value is not pandas.NaT
+                                  and (value.utcoffset() is None) == (field_type.tz is None))
+                if not compatible:
+                    # All leaves on a field must use the same representation. Leave
+                    # incompatible types and timezone mismatches on the existing path.
+                    del timestamp_types[current.field]
+                    break
+                if isinstance(value, pandas.Timestamp):
+                    value = pa.scalar(value.asm8)
+                ticks = _timestamp_literal_in_field_units(value, field_type.unit)
+                if current.method in ('in', 'notIn') and not isinstance(ticks, int):
+                    # A fractional tick cannot equal any stored value.
+                    continue
+                literals.append(ticks)
+        except (OverflowError, ValueError):
+            # A timezone conversion may fail for a valid datetime at a calendar
+            # boundary. Preserve the original comparison and AND / OR short-circuit.
+            del timestamp_types[current.field]
+        leaves.append((current, literals))
+    if not timestamp_types:
+        return predicate, ()
+    for current, literals in leaves:
+        if current.field in timestamp_types and current.literals:
+            current.literals = literals
+    return row_predicate, tuple(index for index, name, _ in timestamp_fields if name in timestamp_types)
+
+
 class FilterRecordBatchReader(RecordBatchReader):
     """
     Wraps a RecordBatchReader and filters each batch by predicate.
@@ -106,6 +164,8 @@ class FilterRecordBatchReader(RecordBatchReader):
             field.name: PyarrowFieldParser.from_paimon_type(field.type)
             for field in schema_fields or [] if field.name in comparison_fields}
         self._use_arrow_filter = predicate_supports_arrow_filter(predicate)
+        self._predicate_fields = predicate_field_names(predicate)
+        self._timestamp_filters = {(): (predicate, ())}
         self._adopt_metadata(reader)
 
     def read_arrow_batch(self) -> Optional[pa.RecordBatch]:
@@ -178,7 +238,18 @@ class FilterRecordBatchReader(RecordBatchReader):
         columns = (self.field_names if self.field_names is not None else
                    [field.name for field in self.schema_fields] if self.schema_fields is not None else
                    [name for name in filter_batch.schema.names if name != "_row_kind"])
-        df = polars.from_arrow(_polars_arrow_table(filter_batch).select(columns))
+        table = _polars_arrow_table(filter_batch).select(columns)
+        timestamp_fields = tuple((i, field.name, field.type) for i, field in enumerate(table.schema)
+                                 if field.name in self._predicate_fields and pa.types.is_timestamp(field.type))
+        if timestamp_fields not in self._timestamp_filters:
+            self._timestamp_filters[timestamp_fields] = _prepare_timestamp_predicate(self.predicate, timestamp_fields)
+        predicate, timestamp_indices = self._timestamp_filters[timestamp_fields]
+        # Polars row iteration truncates timestamps to Python microseconds. Compare
+        # the stored integer ticks with literals expressed in the same column units.
+        for index in timestamp_indices:
+            field = table.schema.field(index)
+            table = table.set_column(index, field.with_type(pa.int64()), table.column(index).cast(pa.int64()))
+        df = polars.from_arrow(table)
         iterator = InternalRowWrapperIterator(
             self._iter_df_rows(df),
             df.width,
@@ -191,7 +262,7 @@ class FilterRecordBatchReader(RecordBatchReader):
         selected = []
         pos = 0
         for row in iter(iterator.next, None):
-            if self.predicate.test(row):
+            if predicate.test(row):
                 selected.append(pos)
             pos += 1
         if not selected:

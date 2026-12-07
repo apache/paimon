@@ -48,6 +48,7 @@ import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.operation.Lock;
+import org.apache.paimon.operation.commit.DataEvolutionRowRangeConflictException;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.schema.Schema;
@@ -67,8 +68,6 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
-
-import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caffeine;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -90,7 +89,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
-import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.SOURCE_ROW_ID;
+import static org.apache.paimon.table.SpecialFields.rowTypeWithRowId;
+import static org.apache.paimon.table.materialized.MaterializedTableFields.SOURCE_ROW_ID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.entry;
@@ -136,6 +136,22 @@ public class DataEvolutionMaterializedTableRefreshTest {
     void tearDown() throws Exception {
         LostCommitResponse.FAIL_NEXT.set(false);
         catalog.close();
+    }
+
+    @Test
+    void testRejectsWritingToTheSourceThroughALocalPathAlias() throws Exception {
+        Path local = warehouse.resolve("db.db/events");
+        FileStoreTable alias =
+                FileStoreTableFactory.create(
+                        source.fileIO(), new org.apache.paimon.fs.Path(local.toString()));
+        assertThat(alias.location()).isNotEqualTo(source.location());
+        assertThat(alias.uuid()).isEqualTo(source.uuid());
+        assertThatThrownBy(
+                        () ->
+                                new DataEvolutionMaterializedTableRefresh(
+                                        source, alias, INPUT_COLUMNS, this::project))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Source and target must differ");
     }
 
     @Test
@@ -236,44 +252,72 @@ public class DataEvolutionMaterializedTableRefreshTest {
                 .containsOnly(entry(0L, 100F), entry(1L, 110F), entry(2L, 120F));
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testRebuildsAfterReusingSourceSnapshotId(boolean advanceHead) throws Exception {
-        Snapshot first = append(source, event(10, 100, true));
-        Snapshot original = append(source, event(11, 110, true));
-        source.setSnapshotCache(Caffeine.newBuilder().build());
-        DataEvolutionMaterializedTableRefresh refresh = refresh(this::project);
-        assertThat(refresh.refresh()).isEqualTo(original.id());
-        assertThat(readTarget(target)).containsOnly(entry(0L, 100F), entry(1L, 110F));
-
-        FileStoreTable writer = FileStoreTableFactory.create(source.fileIO(), source.location());
-        writer.rollbackTo(first.id());
-        Snapshot replacement = append(writer, event(11, 130, true));
-        assertThat(replacement.id()).isEqualTo(original.id());
-        assertThat(replacement.uuid()).isNotEqualTo(original.uuid());
-        Snapshot head = advanceHead ? append(writer, event(12, 140, true)) : replacement;
-
-        assertThat(refresh.refresh()).isEqualTo(head.id());
-        assertProgress(head);
-        assertThat(latest(target).commitKind()).isEqualTo(Snapshot.CommitKind.OVERWRITE);
-        Map<Long, Float> expected = new HashMap<>();
-        expected.put(0L, 100F);
-        expected.put(1L, 130F);
-        if (advanceHead) {
-            expected.put(2L, 140F);
+    @Test
+    void testAlignedRefreshRestoresFilteredRowsAndHistoricalRanges() throws Exception {
+        target = createAlignedTarget();
+        Snapshot first = append(source, event(10, 100, true), event(11, 110, true));
+        BatchWriteBuilder overwrite = source.newBatchWriteBuilder().withOverwrite();
+        try (BatchTableWrite write = overwrite.newWrite();
+                BatchTableCommit commit = overwrite.newCommit()) {
+            write.write(event(12, 120, false));
+            commit.commit(write.prepareCommit());
         }
-        assertThat(readTarget(target)).containsExactlyInAnyOrderEntriesOf(expected);
+
+        DataEvolutionMaterializedTableRefresh refresh = refresh(this::project);
+        assertThat(refresh.refresh()).isEqualTo(latest(source).id());
+        assertThat(readTarget(target)).isEmpty();
+        assertThat(latest(target).nextRowId()).isEqualTo(3L);
+
+        Snapshot visible = update(2, "enabled", GenericRow.of(true));
+        assertThat(refresh.refresh()).isEqualTo(visible.id());
+        assertThat(readTarget(target)).containsOnly(entry(2L, 120F));
+        assertProgress(visible);
+
+        source.rollbackTo(first.id());
+        assertThat(refresh.refresh()).isEqualTo(first.id());
+        assertThat(readTarget(target)).containsOnly(entry(0L, 100F), entry(1L, 110F));
+        assertThat(latest(target).nextRowId()).isEqualTo(3L);
+
+        Snapshot appended = append(source, event(12, 140, true));
+        assertThat(refresh.refresh()).isEqualTo(appended.id());
+        assertThat(latest(target).commitKind()).isEqualTo(Snapshot.CommitKind.APPEND);
+        assertThat(latest(target).deltaRecordCount()).isEqualTo(1L);
+        assertThat(latest(target).nextRowId()).isEqualTo(3L);
+        assertThat(readTarget(target))
+                .containsOnly(entry(0L, 100F), entry(1L, 110F), entry(2L, 140F));
+        assertProgress(appended);
     }
 
     @Test
-    void testRebuildsAfterSchemaOnlyChange() throws Exception {
+    void testRefreshRejectsOverlappingImportedRangeWithoutPlanningSnapshot() throws Exception {
+        target = createAlignedTarget();
+        Snapshot before =
+                append(target, project(event(10, 100, true)), project(event(11, 110, true)));
+        BatchWriteBuilder builder = target.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                TableCommitImpl commit = (TableCommitImpl) builder.newCommit()) {
+            write.write(project(event(12, 120, true)));
+            List<CommitMessage> messages = write.prepareCommit();
+            List<DataFileMeta> files =
+                    ((CommitMessageImpl) messages.get(0)).newFilesIncrement().newFiles();
+            files.set(0, files.get(0).assignFirstRowId(1L));
+
+            RefreshState state = new RefreshState(Collections.singletonMap(sourceId(), 1L));
+            assertThatThrownBy(() -> commit.commitRefresh(messages, state))
+                    .isInstanceOf(DataEvolutionRowRangeConflictException.class);
+            commit.abort(messages);
+        }
+        assertThat(latest(target)).isEqualTo(before);
+    }
+
+    @Test
+    void testSkipsSchemaOnlyChangeUntilSourceSnapshotAdvances() throws Exception {
         source =
                 createTable(
                         "rename_source",
                         dataEvolutionSchema()
                                 .column("a", DataTypes.INT())
-                                .column("b", DataTypes.INT())
-                                .column("c", DataTypes.INT()));
+                                .column("b", DataTypes.INT()));
         target =
                 createTable(
                         "rename_target",
@@ -281,7 +325,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
                                 .column(SOURCE_ROW_ID, DataTypes.BIGINT().notNull())
                                 .column("value", DataTypes.INT())
                                 .option(CoreOptions.FILE_FORMAT.key(), "row"));
-        Snapshot head = append(source, GenericRow.of(10, 20, 30));
+        Snapshot head = append(source, GenericRow.of(10, 20));
         List<String> columns = Collections.singletonList("a");
         DataEvolutionMaterializedTableRefresh.Projection project =
                 row -> GenericRow.of(row.getInt(0));
@@ -290,6 +334,7 @@ public class DataEvolutionMaterializedTableRefreshTest {
                                 .refresh())
                 .isEqualTo(head.id());
         assertThat(readIntValues(target)).containsExactly(10);
+        Snapshot initial = latest(target);
 
         Identifier identifier = new Identifier("db", "rename_source");
         catalog.alterTable(identifier, SchemaChange.renameColumn("a", "old_a"), false);
@@ -297,42 +342,17 @@ public class DataEvolutionMaterializedTableRefreshTest {
         source = (FileStoreTable) catalog.getTable(identifier);
         assertThat(latest(source)).isEqualTo(head);
 
-        assertThat(
-                        new DataEvolutionMaterializedTableRefresh(source, target, columns, project)
-                                .refresh())
-                .isEqualTo(head.id());
-        assertThat(readIntValues(target)).containsExactly(20);
-        assertProgress(head);
+        DataEvolutionMaterializedTableRefresh refresh =
+                new DataEvolutionMaterializedTableRefresh(source, target, columns, project);
+        assertThat(refresh.refresh()).isEqualTo(head.id());
+        assertThat(latest(target)).isEqualTo(initial);
+        assertThat(readIntValues(target)).containsExactly(10);
 
-        long renamedSchemaId = source.schema().id();
-        source.rollbackSchema(head.schemaId());
-        catalog.alterTable(identifier, SchemaChange.renameColumn("a", "old_a"), false);
-        catalog.alterTable(identifier, SchemaChange.renameColumn("c", "a"), false);
-        source = (FileStoreTable) catalog.getTable(identifier);
-        assertThat(source.schema().id()).isEqualTo(renamedSchemaId);
-        assertThat(latest(source)).isEqualTo(head);
-
-        assertThat(
-                        new DataEvolutionMaterializedTableRefresh(source, target, columns, project)
-                                .refresh())
-                .isEqualTo(head.id());
-        assertThat(readIntValues(target)).containsExactly(30);
-        assertProgress(head);
-    }
-
-    @Test
-    void testRebuildsFromIdOnlyProgress() throws Exception {
-        Snapshot head = append(source, event(10, 100, true));
-        try (TableCommitImpl commit = target.newCommit("id-only")) {
-            commit.commitRefresh(
-                    Collections.emptyList(),
-                    new RefreshState(Collections.singletonMap(sourceId(), head.id())));
-        }
-        assertThat(readTarget(target)).isEmpty();
-
-        assertThat(refresh(this::project).refresh()).isEqualTo(head.id());
-        assertThat(readTarget(target)).containsOnly(entry(0L, 100F));
-        assertProgress(head);
+        Snapshot next = append(source, GenericRow.of(30, 40));
+        assertThat(refresh.refresh()).isEqualTo(next.id());
+        assertThat(latest(target).commitKind()).isEqualTo(Snapshot.CommitKind.OVERWRITE);
+        assertThat(readIntValues(target)).containsExactlyInAnyOrder(20, 40);
+        assertProgress(next);
     }
 
     @Test
@@ -489,8 +509,12 @@ public class DataEvolutionMaterializedTableRefreshTest {
         }
     }
 
-    @Test
-    void testRetriesAfterDataAndProgressHaveBeenPublished() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRetriesAfterDataAndProgressHaveBeenPublished(boolean aligned) throws Exception {
+        if (aligned) {
+            target = createAlignedTarget();
+        }
         append(source, event(10, 100, true), event(11, 110, true));
         DataEvolutionMaterializedTableRefresh refresh = refresh(this::project);
         refresh.refresh();
@@ -554,6 +578,53 @@ public class DataEvolutionMaterializedTableRefreshTest {
     }
 
     @Test
+    void testQueryRebuildsWhenTheStartingSnapshotExpiresAfterPlanning() throws Exception {
+        Snapshot initial = append(source, event(10, 100, true));
+        FileStoreTable output =
+                createTable("query_result", dataEvolutionSchema().column("id", DataTypes.INT()));
+        DataEvolutionMaterializedQueryRefresh refresh =
+                new DataEvolutionMaterializedQueryRefresh(
+                        output,
+                        Collections.singletonList(
+                                new DataEvolutionMaterializedQueryRefresh.Source(
+                                        source, Collections.singletonList("id"))));
+        AtomicInteger attempts = new AtomicInteger();
+        DataEvolutionMaterializedQueryRefresh.QueryWriter writer =
+                (inputs, full, sink) -> {
+                    if (!full) {
+                        attempts.incrementAndGet();
+                        source.snapshotManager().deleteSnapshot(initial.id());
+                        DataEvolutionMaterializedQueryRefresh.readChangedInputs(
+                                () -> inputs.get(0).before().newReadBuilder().newScan().plan());
+                        return;
+                    }
+                    ReadBuilder read =
+                            inputs.get(0).after().newReadBuilder().withReadType(output.rowType());
+                    try (RecordReaderIterator<InternalRow> rows =
+                                    new RecordReaderIterator<>(
+                                            read.newRead().createReader(read.newScan().plan()));
+                            BatchTableWrite write =
+                                    sink.writeTable().newBatchWriteBuilder().newWrite()) {
+                        while (rows.hasNext()) {
+                            write.write(rows.next());
+                        }
+                        sink.addFiles(write.prepareCommit());
+                    }
+                };
+        refresh.refresh(writer);
+        Snapshot head = append(source, event(11, 110, true));
+        refresh.refresh(writer);
+
+        assertThat(attempts.get()).isEqualTo(1);
+        Snapshot rebuilt = latest(output);
+        assertThat(rebuilt.id()).isEqualTo(2);
+        assertThat(rebuilt.commitKind()).isEqualTo(Snapshot.CommitKind.OVERWRITE);
+        assertThat(rebuilt.totalRecordCount()).isEqualTo(2);
+        assertThat(rebuilt.refreshState().sourceSnapshots())
+                .containsOnly(entry(sourceId(), head.id()));
+    }
+
+    @Test
     void testRebuildToEmptyOverwritesAllTargetPartitions() throws Exception {
         target =
                 createTable(
@@ -599,6 +670,18 @@ public class DataEvolutionMaterializedTableRefreshTest {
         Identifier id = new Identifier("db", name);
         catalog.createTable(id, schema.build(), false);
         return (FileStoreTable) catalog.getTable(id);
+    }
+
+    private FileStoreTable createAlignedTarget() throws Exception {
+        return createTable(
+                "aligned_poses",
+                dataEvolutionSchema()
+                        .column("id", DataTypes.INT().notNull())
+                        .column("pose_200", DataTypes.ARRAY(DataTypes.FLOAT()))
+                        .option(CoreOptions.FILE_FORMAT.key(), "row")
+                        .option(
+                                CoreOptions.COMMIT_CALLBACKS.key(),
+                                LostCommitResponse.class.getName()));
     }
 
     private DataEvolutionMaterializedTableRefresh refresh(
@@ -720,16 +803,23 @@ public class DataEvolutionMaterializedTableRefreshTest {
     }
 
     private static Map<Long, Float> readTarget(FileStoreTable table) throws Exception {
-        ReadBuilder builder = table.newReadBuilder();
+        RowType readType = table.rowType();
+        int sourceIdIndex = readType.getFieldIndex(SOURCE_ROW_ID);
+        if (sourceIdIndex < 0) {
+            sourceIdIndex = readType.getFieldCount();
+            readType = rowTypeWithRowId(readType);
+        }
+        int poseIndex = readType.getFieldIndex("pose_200");
+        ReadBuilder builder = table.newReadBuilder().withReadType(readType);
         Map<Long, Float> result = new HashMap<>();
         try (RecordReaderIterator<InternalRow> iterator =
                 new RecordReaderIterator<>(
                         builder.newRead().createReader(builder.newScan().plan()))) {
             while (iterator.hasNext()) {
                 InternalRow row = iterator.next();
-                long sourceId = row.getLong(1);
+                long sourceId = row.getLong(sourceIdIndex);
                 assertThat(row.getInt(0)).isEqualTo(10 + (int) sourceId);
-                InternalArray array = row.getArray(2);
+                InternalArray array = row.getArray(poseIndex);
                 assertThat(array.size()).isEqualTo(2);
                 assertThat(array.isNullAt(1)).isTrue();
                 assertThat(result.put(sourceId, array.getFloat(0))).isNull();
@@ -747,15 +837,10 @@ public class DataEvolutionMaterializedTableRefreshTest {
         String sourceId = sourceId();
         assertThat(progress.sourceSnapshots())
                 .containsExactlyEntriesOf(Collections.singletonMap(sourceId, head.id()));
-        assertThat(progress.sourceSnapshotUuids())
-                .containsExactlyEntriesOf(Collections.singletonMap(sourceId, head.uuid()));
-        assertThat(progress.sourceSchemaVersions()).containsOnlyKeys(sourceId);
-        assertThat(progress.sourceSchemaVersions().get(sourceId))
-                .startsWith(source.schema().id() + ":");
     }
 
     private String sourceId() {
-        return source.uuid() + "@" + source.snapshotManager().branch();
+        return source.name();
     }
 
     private static List<Integer> readIntValues(FileStoreTable table) throws Exception {

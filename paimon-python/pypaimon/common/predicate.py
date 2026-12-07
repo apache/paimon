@@ -36,6 +36,9 @@ from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.table.row.internal_row import InternalRow
 
 
+_TIMESTAMP_UNIT_SCALE = {'s': 9, 'ms': 6, 'us': 3, 'ns': 0}
+
+
 def _combine_arrow_expressions(expressions, combine):
     while len(expressions) > 1:
         next_level = []
@@ -51,15 +54,26 @@ def _combine_arrow_expressions(expressions, combine):
 
 
 def _timestamp_literal_in_field_units(value, unit):
-    """Express a datetime exactly in column units without a bounded ns cast."""
+    """Express a timestamp literal exactly in column units without a bounded ns cast."""
     if value is None:
         return None
-    micros = calendar.timegm(value.timetuple()) * 1000000 + value.microsecond
-    offset = value.utcoffset()
-    if offset is not None:
-        micros -= (offset.days * 86400 + offset.seconds) * 1000000 + offset.microseconds
-    nanos = micros * 1000 + getattr(value, 'nanosecond', 0)
-    scale = {'s': 9, 'ms': 6, 'us': 3, 'ns': 0}[unit]
+    if isinstance(value, pyarrow.TimestampScalar):
+        if not value.is_valid:
+            return None
+        nanos = value.value * 10 ** _TIMESTAMP_UNIT_SCALE[value.type.unit]
+    else:
+        # timetuple() also calls dst(), which a fixed-offset tzinfo need not supply.
+        seconds = calendar.timegm((value.year, value.month, value.day, value.hour, value.minute, value.second))
+        micros = seconds * 1000000 + value.microsecond
+        offset = value.utcoffset()
+        if offset is not None:
+            micros -= (offset.days * 86400 + offset.seconds) * 1000000 + offset.microseconds
+        # Some datetime subclasses include the microseconds in their nanosecond attribute.
+        nanos = micros * 1000 + (getattr(value, 'nanosecond', 0) % 1000)
+    scale = _TIMESTAMP_UNIT_SCALE[unit]
+    ticks, remainder = divmod(nanos, 10 ** scale)
+    if not remainder:
+        return ticks
     return Decimal((int(nanos < 0), tuple(int(digit) for digit in str(abs(nanos))), -scale))
 
 
@@ -226,6 +240,17 @@ class Predicate:
         literals = self.literals
         if schema is not None and self.field in schema.names:
             field_type = schema.field(self.field).type
+            if (pyarrow.types.is_integer(field_type) and literals
+                    and all(value is None or (isinstance(value, int) and not isinstance(value, bool))
+                            for value in literals)
+                    and any(value is not None and not -2 ** 63 <= value < 2 ** 63 for value in literals)
+                    and self.method in ('equal', 'notEqual', 'lessThan', 'lessOrEqual', 'greaterThan',
+                                        'greaterOrEqual', 'in', 'notIn', 'between', 'notBetween')):
+                # Arrow infers Python integers as int64. Compare wide literals
+                # exactly using a decimal type that fits every integer column.
+                integer_type = pyarrow.decimal128(20, 0)
+                return decimal_arrow_expression(
+                    field.cast(integer_type), integer_type, self.method, literals)
             if (pyarrow.types.is_timestamp(field_type) and literals
                     and any(getattr(value, 'nanosecond', 0) for value in literals)
                     and all(value is None or (isinstance(value, datetime)

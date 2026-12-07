@@ -20,6 +20,7 @@ package org.apache.spark.sql.catalyst.parser.extensions
 
 import org.apache.paimon.spark.catalyst.plans.logical
 import org.apache.paimon.spark.catalyst.plans.logical._
+import org.apache.paimon.spark.commands.{CreatePaimonMaterializedViewCommand, RefreshPaimonMaterializedViewCommand}
 import org.apache.paimon.utils.TimeUtils
 
 import org.antlr.v4.runtime._
@@ -49,9 +50,11 @@ import scala.collection.mutable
  * <p>Most of the content of this class is referenced from Iceberg's IcebergSqlExtensionsAstBuilder.
  *
  * @param delegate
- *   The extension parser.
+ *   The Spark parser that CALL arguments are parsed with.
+ * @param delegateParse
+ *   Parses the Spark statement that a CREATE TABLE LIKE is rebuilt into.
  */
-class PaimonSqlExtensionsAstBuilder(delegate: ParserInterface)
+class PaimonSqlExtensionsAstBuilder(delegate: ParserInterface, delegateParse: String => LogicalPlan)
   extends PaimonSqlExtensionsBaseVisitor[AnyRef]
   with Logging {
 
@@ -109,6 +112,24 @@ class PaimonSqlExtensionsAstBuilder(delegate: ParserInterface)
       typedVisit[Seq[String]](ctx.source),
       sparkCreateTableLikeCommand(ctx))
   }
+
+  override def visitCreateMaterializedView(ctx: CreateMaterializedViewContext): LogicalPlan =
+    withOrigin(ctx) {
+      val query = ctx.query
+      val definition =
+        query.start.getInputStream.getText(
+          Interval.of(query.start.getStartIndex, query.stop.getStopIndex))
+      CreatePaimonMaterializedViewCommand(
+        typedVisit[Seq[String]](ctx.multipartIdentifier),
+        definition,
+        ctx.partitionColumns.asScala.map(_.getText).toSeq,
+        ctx.EXISTS() != null)
+    }
+
+  override def visitRefreshMaterializedView(ctx: RefreshMaterializedViewContext): LogicalPlan =
+    withOrigin(ctx) {
+      RefreshPaimonMaterializedViewCommand(typedVisit[Seq[String]](ctx.multipartIdentifier))
+    }
 
   /** Create a CREATE OR REPLACE TAG logical command. */
   override def visitCreateOrReplaceTag(ctx: CreateOrReplaceTagContext): CreateOrReplaceTagCommand =
@@ -313,7 +334,7 @@ class PaimonSqlExtensionsAstBuilder(delegate: ParserInterface)
 
   private def sparkCreateTableLikeCommand(
       ctx: CreateTableLikeContext): SparkCreateTableLikeCommand = {
-    delegate.parsePlan(createSparkCreateTableLikeSql(ctx)) match {
+    delegateParse(createSparkCreateTableLikeSql(ctx)) match {
       case command: SparkCreateTableLikeCommand => command
       case plan =>
         throw new UnsupportedOperationException(

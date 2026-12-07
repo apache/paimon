@@ -433,7 +433,8 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
 
     private static float convertDistanceToScore(float distance, String metric) {
         if ("l2".equals(metric)) {
-            return 1.0f / (1.0f + distance);
+            float squaredDistance = distance < 0.0f && Float.isFinite(distance) ? 0.0f : distance;
+            return 1.0f / (1.0f + squaredDistance);
         } else if ("cosine".equals(metric)) {
             return 1.0f - distance;
         } else if ("inner_product".equals(metric)) {
