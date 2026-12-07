@@ -676,9 +676,13 @@ def _read_append_target(connection, table, options, tag_name):
                                  % (tag_name, component.identifier))
     if _DATASET_ID_COLUMN not in _target_schema(tables["episodes"]).names:
         raise ValueError("LeRobot append requires a source-local table group.")
-    source_rows = _read_arrow(tables["datasets"], [
-        "id", "info", "tasks", "subtasks", "stats",
-    ]).sort_by("id").to_pylist()
+    dataset_snapshot = tables["datasets"].snapshot_manager().get_latest_snapshot()
+    if dataset_snapshot is None or dataset_snapshot.next_row_id == 0:
+        source_rows = []
+    else:
+        source_rows = _read_arrow(tables["datasets"], [
+            "id", "info", "tasks", "subtasks", "stats",
+        ]).sort_by("id").to_pylist()
     ranges = _source_dataset_ranges(source_rows) if source_rows else []
     expected_counts = {"frames": ranges[-1][4] if ranges else 0,
                        "episodes": ranges[-1][2] if ranges else 0,

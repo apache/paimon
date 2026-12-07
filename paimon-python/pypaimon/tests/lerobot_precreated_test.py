@@ -135,6 +135,41 @@ def test_dry_run_preserves_empty_group(tmp_path, empty_snapshots):
         assert rows(conn, name).num_rows == 0
 
 
+@pytest.mark.parametrize("empty_snapshots", [False, True])
+def test_empty_dataset_metadata_adds_missing_nullable_columns(tmp_path, empty_snapshots):
+    conn, uri = precreated(tmp_path, empty_snapshots=empty_snapshots)
+    table = conn.get_table("empty_datasets").raw_table
+    optional = [field.name for field in _target_schema(table) if field.nullable]
+    conn.catalog.alter_table(table.identifier, [SchemaChange.drop_column(name) for name in optional])
+    table = conn.get_table("empty_datasets").raw_table
+    schema = table.table_schema
+    snapshot = table.snapshot_manager().get_latest_snapshot()
+    with pytest.raises(ValueError, match="schema_evolution disabled"):
+        conn.load_from_lerobot("empty", uri, append=True, schema_evolution=False)
+    preview = conn.load_from_lerobot("empty", uri, append=True, dry_run=True)
+    assert len(preview["tables"]["datasets"]["changes"]) == len(optional)
+    table = conn.get_table("empty_datasets").raw_table
+    assert table.table_schema == schema
+    current = table.snapshot_manager().get_latest_snapshot()
+    assert (current.id if current else None) == (snapshot.id if snapshot else None)
+    conn.load_from_lerobot("empty", uri, append=True)
+    assert set(_target_schema(conn.get_table("empty_datasets").raw_table).names) == \
+        set(aggregate._DATASETS_SCHEMA.names)
+    assert rows(conn, "empty_frames").num_rows == 5
+    assert_dataset_uuids(conn, "empty", 1)
+
+
+@pytest.mark.parametrize("empty_snapshots", [False, True])
+def test_empty_dataset_metadata_requires_id_column(tmp_path, empty_snapshots):
+    conn, uri = precreated(tmp_path, empty_snapshots=empty_snapshots)
+    conn.catalog.alter_table("default.empty_datasets", [SchemaChange.drop_column("id")])
+    before = conn.get_table("empty_datasets").raw_table.table_schema
+    with pytest.raises(ValueError, match="missing required fields.*id"):
+        conn.load_from_lerobot("empty", uri, append=True)
+    assert conn.get_table("empty_datasets").raw_table.table_schema == before
+    assert rows(conn, "empty_frames").num_rows == 0
+
+
 @pytest.mark.parametrize("components", [("episodes",), ("datasets",), ("episodes", "datasets")])
 @pytest.mark.parametrize("other_database", [False, True])
 @pytest.mark.parametrize("entrypoint", ["load", "append", "recover"])
