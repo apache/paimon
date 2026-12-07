@@ -19,6 +19,7 @@
 
 import copy
 import json
+import logging
 import os
 import pickle
 import sys
@@ -53,6 +54,7 @@ from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 
 
 _QUANTILES = ("q01", "q10", "q50", "q90", "q99")
+_LOGGER = logging.getLogger(__name__)
 
 
 def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=None,
@@ -100,6 +102,9 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
     subtasks, subtask_maps = _vocabulary(selected, "subtask")
     infos = [json.loads(row["info"]) for row in selected]
     first = infos[0]
+    chunk_size = first.get("chunks_size", 1000)
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
+        raise ValueError("chunks_size must be a positive integer.")
     for info in infos:
         _dataset_fps(info.get("fps"))
     for info in infos[1:]:
@@ -175,7 +180,7 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
         try:
             _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schema,
                          selected, episode_groups, task_maps, subtask_maps, merged_id,
-                         batch_size, global_stats)
+                         batch_size, global_stats, chunk_size)
             dataset["stats"] = (json.dumps(global_stats, ensure_ascii=False)
                                 if selected[0]["stats"] is not None else None)
             if _READ_CONTROL_STATS_COLUMN in dataset:
@@ -194,10 +199,13 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
             for index, (writer, commit) in enumerate(((frame_write, frame_commit),
                                                      (episode_write, episode_commit))):
                 if not commit_started[index]:
-                    if messages[index] is None:
-                        writer.abort()
-                    else:
-                        commit.abort(messages[index])
+                    try:
+                        if messages[index] is None:
+                            writer.abort()
+                        else:
+                            commit.abort(messages[index])
+                    except Exception:
+                        _LOGGER.exception("Failed to abort unpublished LeRobot files.")
             raise
     return merged_id
 
@@ -404,13 +412,10 @@ def _quantiles_from_counts(counts):
 
 def _copy_frames(reader, frame_write, episode_write, frame_schema, episode_schema,
                  sources, episode_groups, task_maps, subtask_maps, merged_id,
-                 batch_size, global_stats):
+                 batch_size, global_stats, chunk_size):
     frame_offset = episode_offset = 0
     files = {"meta": {}, "data": {}, "videos": {}}
     shared_subtask_ids = len(sources) == 1 or all(mapping is not None for mapping in subtask_maps)
-    chunk_size = int(json.loads(sources[0]["info"]).get("chunks_size", 1000))
-    if chunk_size <= 0:
-        raise ValueError("chunks_size must be positive.")
     for source, episodes, tasks, subtasks in zip(sources, episode_groups, task_maps, subtask_maps):
         source_info = json.loads(source["info"])
         task_indices = {entry["task"]: entry["task_index"] for entry in source["tasks"]}

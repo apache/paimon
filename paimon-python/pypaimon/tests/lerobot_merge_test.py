@@ -200,6 +200,23 @@ def test_merge_remaps_episode_metadata_file_coordinates(tmp_path, chunk_size):
     assert [row["vendor/file_index"] for row in metadata] == [9, None, 9, None]
 
 
+@pytest.mark.parametrize("chunk_size", [0, -1, None, True, False, 1.5, "1", "invalid"])
+def test_merge_rejects_invalid_chunk_size_before_creation(tmp_path, chunk_size):
+    from pypaimon.multimodal.lerobot.metadata import _overwrite_arrow
+
+    conn, _, _ = stored(tmp_path)
+    table = conn.get_table("stored_datasets").raw_table
+    datasets = rows(conn, "stored_datasets").sort_by("id").to_pylist()
+    info = json.loads(datasets[0]["info"])
+    info["chunks_size"] = chunk_size
+    datasets[0]["info"] = json.dumps(info)
+    _overwrite_arrow(table, pa.Table.from_pylist(datasets, schema=_target_schema(table)))
+    before = set(conn.catalog.list_tables("default"))
+    with pytest.raises(ValueError, match="chunks_size must be a positive integer"):
+        conn.merge_lerobot_datasets("invalid", "stored")
+    assert set(conn.catalog.list_tables("default")) == before
+
+
 def test_merge_discards_unselected_episode_rows(tmp_path):
     from pypaimon.read.table_read import TableRead
 
@@ -668,6 +685,53 @@ def test_merge_aborts_prepared_files_after_read_failure(tmp_path):
     assert not list((tmp_path / "warehouse").glob("default.db/failed_frames/bucket-0/*.parquet"))
     conn.merge_lerobot_datasets("retry", "stored", batch_size=1)
     assert rows(conn, "retry_frames").num_rows == 10
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_merge_abort_failure_preserves_original_error(tmp_path, monkeypatch, caplog, prepared):
+    from pypaimon.write.table_commit import TableCommit
+
+    conn, _, _ = stored(tmp_path)
+    copy_frames = merge_module._copy_frames
+    abort_commit = TableCommit.abort
+    aborted = []
+    failure = OSError("injected merge failure")
+
+    def fail_abort(abort):
+        abort()
+        aborted.append("frames")
+        raise OSError("injected abort failure")
+
+    def fail_prepared_abort(commit, messages):
+        fail_abort(lambda: abort_commit(commit, messages))
+
+    def fail():
+        raise failure
+
+    def fail_after_copy(reader, frame_write, episode_write, *args):
+        copy_frames(reader, frame_write, episode_write, *args)
+        frame_abort, episode_abort = frame_write.abort, episode_write.abort
+
+        def abort_episode():
+            episode_abort()
+            aborted.append("episodes")
+
+        monkeypatch.setattr(frame_write, "abort", lambda: fail_abort(frame_abort))
+        monkeypatch.setattr(episode_write, "abort", abort_episode)
+        if prepared:
+            monkeypatch.setattr(episode_write, "prepare_commit", fail)
+        else:
+            fail()
+
+    with patch.object(merge_module, "_copy_frames", side_effect=fail_after_copy), \
+            patch.object(TableCommit, "abort", fail_prepared_abort):
+        with pytest.raises(OSError) as error:
+            conn.merge_lerobot_datasets("failed", "stored", options={"target-file-row-num": "1"})
+    assert error.value is failure
+    assert aborted == ["frames", "episodes"]
+    assert "Failed to abort unpublished LeRobot files" in caplog.text
+    for component in ("frames", "episodes"):
+        assert not list((tmp_path / "warehouse").glob("default.db/failed_%s/bucket-0/*.parquet" % component))
 
 
 def test_merge_preserves_tables_after_uncertain_commit(tmp_path):
