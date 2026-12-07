@@ -92,8 +92,10 @@ class FilteredRowIdReader {
             Predicate filter,
             GlobalIndexEvaluator.Evaluation evaluation,
             Set<IndexFileMeta> indexFiles) {
-        Set<Integer> filterFieldIds = collectFieldIds(rowType, filter);
-        if (!evaluation.contributingFieldIds().containsAll(filterFieldIds)) {
+        // A proven-empty AND branch needs no other fields to decide its enclosing OR.
+        // Completeness accounts for that proof; contributing fields only describe index usage.
+        // Geometry predicates may have been lowered to bounding boxes during index planning.
+        if (!evaluation.allPredicatesEvaluated() || hasSpatialFilter(filter)) {
             return false;
         }
         Set<Integer> rtreeFields =
@@ -104,7 +106,8 @@ class FilteredRowIdReader {
                                                 file.indexType()))
                         .map(file -> file.globalIndexMeta().indexFieldId())
                         .collect(Collectors.toSet());
-        return !hasCandidateOnlyLeaf(filter, rowType, rtreeFields);
+        return evaluation.evaluatedPredicates().stream()
+                .noneMatch(predicate -> hasCandidateOnlyLeaf(predicate, rowType, rtreeFields));
     }
 
     /** An envelope can prune spatial matches, but exact geometry must decide ranked slots. */

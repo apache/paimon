@@ -90,25 +90,12 @@ public interface GlobalIndexReader
     }
 
     /**
-     * Evaluate a bounded range. Flags specify whether each endpoint is included. Readers without a
-     * combined scan retain the supported bounds as candidate filters.
+     * Evaluate both bounds of a range. Readers without a combined scan decline; the evaluator
+     * retains supported individual bounds and tracks any unevaluated condition.
      */
     default CompletableFuture<Optional<GlobalIndexResult>> visitRange(
             FieldRef fieldRef, Object from, Object to, boolean fromInclusive, boolean toInclusive) {
-        CompletableFuture<Optional<GlobalIndexResult>> lower =
-                fromInclusive
-                        ? visitGreaterOrEqual(fieldRef, from)
-                        : visitGreaterThan(fieldRef, from);
-        CompletableFuture<Optional<GlobalIndexResult>> upper =
-                toInclusive ? visitLessOrEqual(fieldRef, to) : visitLessThan(fieldRef, to);
-        return lower.thenCombine(
-                upper,
-                (left, right) -> {
-                    if (!left.isPresent()) {
-                        return right;
-                    }
-                    return right.isPresent() ? Optional.of(left.get().and(right.get())) : left;
-                });
+        return CompletableFuture.completedFuture(Optional.empty());
     }
 
     @Override

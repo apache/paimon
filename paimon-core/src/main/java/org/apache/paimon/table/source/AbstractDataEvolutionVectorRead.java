@@ -118,6 +118,11 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
      */
     @Nullable private transient RoaringNavigableMap64 scalarPreFilter;
 
+    /** Live rows for all indexed splits, reset for each read and rebuilt after serialization. */
+    @Nullable private transient RoaringNavigableMap64 indexedLiveRows;
+
+    private transient boolean liveRowsPrepared;
+
     private transient Map<List<IndexFileMeta>, IOFunction<CentroidIndexFile, RoaringNavigableMap64>>
             shardFilters;
     private transient Map<Long, RowType> shardBuildSchemas;
@@ -235,6 +240,16 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         postFiltering = false;
         shardFilters = new IdentityHashMap<>();
         shardBuildSchemas = new HashMap<>();
+        indexedLiveRows = null;
+        if (!indexSplits.isEmpty()) {
+            List<Range> ranges = new ArrayList<>(indexSplits.size());
+            for (IndexVectorSearchSplit split : indexSplits) {
+                ranges.add(new Range(split.rowRangeStart(), split.rowRangeEnd()));
+            }
+            indexedLiveRows =
+                    GlobalIndexLiveRowFilter.liveRows(table, planSnapshot, partitionFilter, ranges);
+        }
+        liveRowsPrepared = true;
         if (filter == null || indexSplits.isEmpty()) {
             return;
         }
@@ -251,7 +266,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         if (otherSplits.isEmpty()) {
             return;
         }
-        RoaringNavigableMap64 matchedRows = scalarMatchedRows(otherSplits);
+        RoaringNavigableMap64 matchedRows = scalarMatchedRows(otherSplits, indexedLiveRows);
         if (matchedRows != null) {
             scalarPreFilter = matchedRows;
             return;
@@ -279,11 +294,13 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         }
 
         RoaringNavigableMap64 liveRows =
-                GlobalIndexLiveRowFilter.liveRows(
-                        table, planSnapshot, partitionFilter, indexedRowRanges);
+                liveRowsPrepared
+                        ? indexedLiveRows
+                        : GlobalIndexLiveRowFilter.liveRows(
+                                table, planSnapshot, partitionFilter, indexedRowRanges);
         RoaringNavigableMap64 matchedRows = postFiltering ? null : scalarPreFilter;
         if (!postFiltering && matchedRows == null && shardFilters == null) {
-            matchedRows = scalarMatchedRows(splits);
+            matchedRows = scalarMatchedRows(splits, liveRows);
         }
 
         List<RoaringNavigableMap64> includeRowIds = new ArrayList<>(splits.size());
@@ -322,7 +339,8 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
      * cannot bring them back.
      */
     @Nullable
-    private RoaringNavigableMap64 scalarMatchedRows(List<IndexVectorSearchSplit> splits) {
+    private RoaringNavigableMap64 scalarMatchedRows(
+            List<IndexVectorSearchSplit> splits, @Nullable RoaringNavigableMap64 liveRows) {
         if (filter == null) {
             return null;
         }
@@ -333,6 +351,12 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         for (IndexVectorSearchSplit split : splits) {
             scalarIndexFiles.addAll(split.scalarIndexFiles());
             splitRows.addRange(new Range(split.rowRangeStart(), split.rowRangeEnd()));
+        }
+        if (liveRows != null) {
+            splitRows.and(liveRows);
+        }
+        if (splitRows.isEmpty()) {
+            return splitRows;
         }
 
         Optional<DataEvolutionGlobalIndexScanner> optionalScanner =
@@ -347,7 +371,8 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         }
 
         try (DataEvolutionGlobalIndexScanner scanner = optionalScanner.get()) {
-            Optional<GlobalIndexEvaluator.Evaluation> evaluation = scanner.scanWithCoverage(filter);
+            Optional<GlobalIndexEvaluator.Evaluation> evaluation =
+                    scanner.scanWithCoverage(filter, splitRows);
             if (!evaluation.isPresent()) {
                 return null;
             }
