@@ -18,6 +18,7 @@
 
 package org.apache.paimon.spark.catalyst.analysis
 
+import org.apache.paimon.CoreOptions.MergeEngine.SPARSE_UPDATE
 import org.apache.paimon.options.Options
 import org.apache.paimon.spark.{PaimonSparkTableBase, SparkSource, SparkTable}
 import org.apache.paimon.spark.catalyst.Compatibility
@@ -185,10 +186,22 @@ class PaimonAnalysis(session: SparkSession) extends Rule[LogicalPlan] {
           case _ =>
             val expected =
               expectedAttrsForWrite(query, table, options, v2WriteCommand.isByName)
+            val writeOutput =
+              if (
+                v2WriteCommand.isByName &&
+                table.table.asInstanceOf[SparkTable].coreOptions.mergeEngine() == SPARSE_UPDATE
+              ) {
+                // Spark's by-name V2 insert already includes the supplied columns and any static
+                // partition values. Keep absent columns out of the input to the merge engine.
+                expected.filter(
+                  target => query.output.exists(a => conf.resolver(a.name, target.name)))
+              } else {
+                expected
+              }
             resolveWriteOutput(
               query,
               table.name,
-              expected,
+              writeOutput,
               v2WriteCommand.isByName,
               mergeSchemaEnabled)
         }

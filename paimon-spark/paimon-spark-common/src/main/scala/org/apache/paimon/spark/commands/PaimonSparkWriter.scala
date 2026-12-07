@@ -30,14 +30,14 @@ import org.apache.paimon.fs.Path
 import org.apache.paimon.index.{BucketAssigner, SimpleHashBucketAssigner}
 import org.apache.paimon.io.{CompactIncrement, DataIncrement}
 import org.apache.paimon.manifest.FileKind
-import org.apache.paimon.spark.{SparkPostponeStagedCommitter, SparkRow}
+import org.apache.paimon.spark.{SparkPostponeStagedCommitter, SparkRow, SparkTypeUtils}
 import org.apache.paimon.spark.catalog.functions.BucketFunction
 import org.apache.paimon.spark.metric.SparkMetricRegistry
-import org.apache.paimon.spark.schema.SparkSystemColumns.{BUCKET_COL, ROW_KIND_COL}
+import org.apache.paimon.spark.schema.SparkSystemColumns.{BUCKET_COL, ROW_KIND_COL, SPARK_SYSTEM_COLUMNS_NAME}
 import org.apache.paimon.spark.sort.TableSorter
 import org.apache.paimon.spark.util.OptionUtils.paimonExtensionEnabled
 import org.apache.paimon.spark.util.SparkRowUtils
-import org.apache.paimon.spark.write.{PaimonDataWrite, WriteHelper, WriteTaskResult}
+import org.apache.paimon.spark.write.{PaimonDataWrite, SparseUpdateSparkWrite, WriteHelper, WriteTaskResult}
 import org.apache.paimon.table.{FileStoreTable, SpecialFields}
 import org.apache.paimon.table.BucketMode._
 import org.apache.paimon.table.sink._
@@ -126,10 +126,27 @@ case class PaimonSparkWriter(
     }
   }
 
-  def write(data: DataFrame): Seq[CommitMessage] = {
-    val sparkSession = data.sparkSession
+  def write(inputData: DataFrame): Seq[CommitMessage] = {
+    val sparkSession = inputData.sparkSession
     val uriReaderFactory = uriReaderFactoryForBlobDescriptor
     import sparkSession.implicits._
+
+    val sparseWriteType =
+      SparseUpdateSparkWrite.inputType(table, inputData.schema).filter(_ != writeType)
+    val data = if (sparseWriteType.isDefined) {
+      // The V1 bucket assigners use table ordinals. Restore the table shape for routing and
+      // project back to the supplied columns before handing the row to the table writer.
+      val inputNames = inputData.schema.fieldNames.toSet
+      val tableColumns = SparkTypeUtils.fromPaimonRowType(writeType).fields.map {
+        field =>
+          if (inputNames.contains(field.name)) col(BucketExpression.quote(field.name))
+          else lit(null).cast(field.dataType).as(field.name)
+      }
+      val systemColumns = SPARK_SYSTEM_COLUMNS_NAME.filter(inputNames.contains).map(col)
+      inputData.select((tableColumns.toSeq ++ systemColumns): _*)
+    } else {
+      inputData
+    }
 
     val directPostponeBucketNum =
       if (
@@ -178,7 +195,8 @@ case class PaimonSparkWriter(
         fullCompactionDeltaCommits,
         batchId,
         uriReaderFactory,
-        postponePartitionBucketComputer
+        postponePartitionBucketComputer,
+        sparseWriteType
       )
 
     def sparkParallelism = {

@@ -83,16 +83,20 @@ abstract class PaimonBatchWriteBase(
 
   protected def createPaimonDataWriterFactory(info: PhysicalWriteInfo): DataWriterFactory = {
     val uriReaderFactory = uriReaderFactoryForBlobDescriptor
+    val sparseWriteType = SparseUpdateSparkWrite.inputType(table, dataSchema)
+    val inputSchema =
+      sparseWriteType.map(SparkTypeUtils.fromPaimonRowType(_)).getOrElse(writeSchema)
     (_: Int, _: Long) => {
       if (writeRowTracking) {
         createPaimonMetadataAwareDataWriter(uriReaderFactory)
       } else {
         PaimonV2DataWriter(
           batchWriteBuilder,
-          writeSchema,
+          inputSchema,
           dataSchema,
           coreOptions,
-          uriReaderFactory)
+          uriReaderFactory,
+          paimonWriteType = sparseWriteType)
       }
     }
   }

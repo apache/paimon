@@ -41,6 +41,8 @@ import org.apache.flink.types.RowKind;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -152,6 +154,10 @@ public abstract class FlinkTableSinkBase
         }
 
         Options conf = Options.fromMap(table.options());
+        int[] sparseUpdateColumns =
+                conf.get(MERGE_ENGINE) == MergeEngine.SPARSE_UPDATE
+                        ? sparseUpdateColumns(context)
+                        : null;
         // Do not sink to log store when overwrite mode
         return new PaimonDataStreamSinkProvider(
                 (dataStream) -> {
@@ -164,7 +170,8 @@ public abstract class FlinkTableSinkBase
                                                 input.getType())
                                         .name("Paimon generated columns");
                     }
-                    FlinkSinkBuilder builder = createSinkBuilder();
+                    FlinkSinkBuilder builder =
+                            createSinkBuilder().withSparseUpdateColumns(sparseUpdateColumns);
                     builder.forRowData(
                             new DataStream<>(
                                     input.getExecutionEnvironment(), input.getTransformation()));
@@ -184,6 +191,39 @@ public abstract class FlinkTableSinkBase
                 },
                 name,
                 table);
+    }
+
+    @Nullable
+    private int[] sparseUpdateColumns(Context context) {
+        int[][] targets;
+        try {
+            targets = context.getTargetColumns().orElse(null);
+        } catch (NoSuchMethodError e) {
+            throw new UnsupportedOperationException(
+                    "Flink SQL sparse-update requires Flink 1.18 or later to identify supplied columns.",
+                    e);
+        }
+        if (targets == null) {
+            return null;
+        }
+        List<String> catalogColumns =
+                this.context.getCatalogTable().getResolvedSchema().getColumnNames();
+        Set<String> supplied = new HashSet<>(staticPartitions.keySet());
+        for (int[] target : targets) {
+            if (target.length != 1) {
+                throw new UnsupportedOperationException(
+                        "Flink SQL sparse-update requires top-level target columns.");
+            }
+            supplied.add(catalogColumns.get(target[0]));
+        }
+        // Flink pads and reorders the runtime row to the physical table schema. Keep that
+        // layout for routing and project the supplied columns when the writer consumes it.
+        List<String> physicalColumns = table.rowType().getFieldNames();
+        int[] projection =
+                IntStream.range(0, physicalColumns.size())
+                        .filter(i -> supplied.contains(physicalColumns.get(i)))
+                        .toArray();
+        return projection.length == physicalColumns.size() ? null : projection;
     }
 
     private int[] omittedGeneratedColumns(Context context) {

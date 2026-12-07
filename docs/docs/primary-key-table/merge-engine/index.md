@@ -36,6 +36,7 @@ null values, and retractions; it is separate from the [storage mode](../table-mo
 | --- | --- | --- | --- |
 | `deduplicate` (default) | Keep the latest row; a latest retract removes it | Complete replacement rows, such as CDC updates | [Deduplicate](#deduplicate) |
 | `partial-update` | Update non-null fields; sequence groups can also explicitly set nulls | Updates to different columns of an entity | [Partial Update](./partial-update) |
+| `sparse-update` | Replace supplied columns, including explicit nulls | Upserts with a column list | [Sparse Update](#sparse-update) |
 | `aggregation` | Aggregate each value field using its configured function | Contributions such as sums or maxima | [Aggregation](./aggregation) |
 | `first-row` | Keep the first row and ignore later rows for the key | Deduplicating events or logs | [First Row](./first-row) |
 
@@ -73,6 +74,33 @@ CREATE TABLE orders (
 
 If the latest record is `DELETE` or `UPDATE_BEFORE`, the logical row is removed. Set
 `ignore-delete = true` only when the pipeline should discard these retract records.
+
+## Sparse Update
+
+Set `merge-engine = sparse-update` when creating a primary-key table to upsert selected
+top-level columns. An omitted column keeps its stored value for an existing key. For a new key,
+an omitted column receives its default or `NULL` if it is nullable and has no default. An explicit
+`NULL` writes a null value to a nullable column, including columns with defaults.
+
+Flink SQL 1.18 and later and Spark SQL 3.4 and later can supply the columns with an
+`INSERT INTO` target column list. Spark also accepts by-name batch DataFrame appends.
+Java batch and streaming writers provide the column list through `withWriteType`.
+Include primary-key and routing columns in the write.
+An upsert must provide any non-nullable column without a default. Flink validates its non-nullable
+columns before Paimon receives the row, so supply those columns explicitly in Flink SQL.
+
+For a table `profiles(id, city, score)` with primary key `id` and default score `0`, the
+following writes produce `(1, NULL, 25)` and `(2, 'Paris', 0)`.
+
+```sql
+INSERT INTO profiles (id, city, score) VALUES (1, 'London', 25);
+INSERT INTO profiles (id, city) VALUES (1, CAST(NULL AS STRING)), (2, 'Paris');
+```
+
+The engine uses Paimon's internal record ordering. For equal sequences in newly written
+records, a stable writer identifier determines the winner across compactions. The engine
+supports upserts through the write paths above. Record-level expiration, sequence configuration,
+and row retractions are unsupported.
 
 ## Streaming Results
 

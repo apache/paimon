@@ -30,6 +30,8 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.SinkRecord;
 import org.apache.paimon.table.sink.TableWriteImpl;
+import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.ProjectedRow;
 import org.apache.paimon.utils.UriReaderFactory;
 
 import org.apache.flink.metrics.MetricGroup;
@@ -60,6 +62,7 @@ public class StoreSinkWriteImpl implements StoreSinkWrite {
     private final TableWriteFactory tableWriteFactory;
 
     @Nullable private UriReaderFactory blobDescriptorReaderFactory;
+    @Nullable private ProjectedRow sparseUpdateProjection;
 
     protected TableWriteImpl<?> write;
 
@@ -137,28 +140,36 @@ public class StoreSinkWriteImpl implements StoreSinkWrite {
         this.blobDescriptorReaderFactory = uriReaderFactory;
     }
 
+    void setSparseUpdateColumns(RowType inputType, int[] columns) {
+        write.withWriteType(inputType.project(columns));
+        sparseUpdateProjection = ProjectedRow.from(columns);
+    }
+
     @Override
     @Nullable
     public SinkRecord write(InternalRow rowData) throws Exception {
-        return write.writeAndReturn(withBlobDescriptorReader(rowData));
+        return write.writeAndReturn(prepareRow(rowData));
     }
 
     @Override
     @Nullable
     public SinkRecord write(InternalRow rowData, int bucket) throws Exception {
-        return write.writeAndReturn(withBlobDescriptorReader(rowData), bucket);
+        return write.writeAndReturn(prepareRow(rowData), bucket);
     }
 
     @Override
     @Nullable
     public SinkRecord write(InternalRow rowData, int bucket, int totalBuckets) throws Exception {
-        return write.writeAndReturn(withBlobDescriptorReader(rowData), bucket, totalBuckets);
+        return write.writeAndReturn(prepareRow(rowData), bucket, totalBuckets);
     }
 
-    private InternalRow withBlobDescriptorReader(InternalRow rowData) {
-        return blobDescriptorReaderFactory == null
+    private InternalRow prepareRow(InternalRow rowData) {
+        if (blobDescriptorReaderFactory != null) {
+            rowData = new BlobDescriptorResolvingRow(rowData, blobDescriptorReaderFactory);
+        }
+        return sparseUpdateProjection == null
                 ? rowData
-                : new BlobDescriptorResolvingRow(rowData, blobDescriptorReaderFactory);
+                : sparseUpdateProjection.replaceRow(rowData);
     }
 
     @Override
