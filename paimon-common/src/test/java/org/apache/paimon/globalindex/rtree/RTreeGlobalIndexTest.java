@@ -316,6 +316,47 @@ class RTreeGlobalIndexTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testCompletionCanWaitForAnotherQueryOnTheSameReader(boolean failFirst) throws Exception {
+        RTreeGlobalIndexer indexer = indexer(2, 0);
+        List<GlobalIndexIOMeta> files = write(indexer, Arrays.asList(null, point(0, 0)));
+        CountDownLatch releaseRead = new CountDownLatch(1);
+        AtomicInteger opens = new AtomicInteger();
+        GlobalIndexFileReader gated =
+                file -> {
+                    if (!awaitUninterruptibly(releaseRead, 10, TimeUnit.SECONDS)) {
+                        throw new IOException("Timed out waiting for callback registration");
+                    }
+                    if (failFirst && opens.getAndIncrement() == 0) {
+                        throw new IOException("Injected read failure");
+                    }
+                    return input.getInputStream(file);
+                };
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (GlobalIndexReader reader = indexer.createReader(gated, files, 2, null, executor)) {
+            CompletableFuture<Optional<GlobalIndexResult>> next =
+                    reader.visitIsNull(ref)
+                            .handle(
+                                    (ignored, error) -> {
+                                        assertThat(error != null).isEqualTo(failFirst);
+                                        try {
+                                            return reader.visitIsNotNull(ref)
+                                                    .get(5, TimeUnit.SECONDS);
+                                        } catch (Exception e) {
+                                            throw new AssertionError(e);
+                                        }
+                                    });
+            releaseRead.countDown();
+            next.get(10, TimeUnit.SECONDS);
+            assertRows(next, Collections.singletonList(1L));
+        } finally {
+            releaseRead.countDown();
+            executor.shutdownNow();
+        }
+    }
+
     @Test
     void testCloseWaitsForActiveFileRead() throws Exception {
         RTreeGlobalIndexer indexer = indexer(2, 0);

@@ -42,7 +42,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Function;
@@ -54,6 +56,13 @@ import static org.apache.paimon.utils.Preconditions.checkState;
 
 /** Prunes spatial files by metadata and delegates lookups to lazy physical readers. */
 final class LazyFilteredRTreeReader implements GlobalIndexReader {
+
+    // CompletableFuture's default executor starts a new thread per completion on small JVMs.
+    // A work-stealing pool also permits a callback to wait for another query's completion.
+    private static final Executor COMPLETIONS =
+            ForkJoinPool.getCommonPoolParallelism() > 1
+                    ? ForkJoinPool.commonPool()
+                    : new ForkJoinPool(1);
 
     private final DataField field;
     private final GlobalIndexFileReader fileReader;
@@ -168,6 +177,7 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
         for (GlobalIndexIOMeta meta : selected) {
             futures.add(CompletableFuture.supplyAsync(() -> visitFile(meta, visitor), executor));
         }
+        // Publish the result outside the read worker so callbacks can issue another read.
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
                 .thenApply(
                         ignored -> {
@@ -179,7 +189,8 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
                                 }
                             }
                             return Optional.of(GlobalIndexResult.create(result));
-                        });
+                        })
+                .whenCompleteAsync((ignored, error) -> {}, COMPLETIONS);
     }
 
     private Optional<GlobalIndexResult> visitFile(
