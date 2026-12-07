@@ -25,7 +25,6 @@ import org.apache.paimon.types.DataTypeJsonParser;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.DateTimeUtils;
-import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.SerializableSupplier;
 import org.apache.paimon.utils.StringUtils;
 
@@ -44,6 +43,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
+import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
 /** Produce a computation result for computed column. */
 public interface Expression extends Serializable {
@@ -226,14 +226,12 @@ public interface Expression extends Serializable {
             String referencedFieldCheckForm =
                     StringUtils.toLowerCaseIfNeed(referencedField, caseSensitive);
 
-            DataType fieldType = typeMapping.get(referencedFieldCheckForm);
-            Preconditions.checkArgument(
-                    fieldType != null,
-                    "Referenced field '%s' is not in given fields: %s. When synchronizing a whole "
-                            + "database, only metadata columns and previously defined computed "
-                            + "columns can be referenced.",
-                    referencedFieldCheckForm,
-                    typeMapping.keySet());
+            DataType fieldType =
+                    checkNotNull(
+                            typeMapping.get(referencedFieldCheckForm),
+                            String.format(
+                                    "Referenced field '%s' is not in given fields: %s.",
+                                    referencedFieldCheckForm, typeMapping.keySet()));
             return new ReferencedField(referencedField, fieldType, literals);
         }
 
