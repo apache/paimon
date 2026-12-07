@@ -108,6 +108,116 @@ def test_predicate_preserves_deletion_vector_positions(tmp_path, mode, batch_siz
                     assert read.new_read().to_arrow([indexed]).column('id').to_pylist() == expected
 
 
+def _write_timestamp_table(tmp_path, monkeypatch, data, native):
+    from functools import partial
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', False)
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(data.schema, options={
+        'file.format': 'parquet', 'scan.native-plan.enabled': str(native).lower(),
+        'read.native.enabled': str(native).lower(),
+    }), False)
+    table = catalog.get_table('default.t')
+    # Arrow 6 defaults to Parquet 1.0, which cannot store these nanosecond values.
+    monkeypatch.setattr(table.file_io, 'write_parquet', partial(table.file_io.write_parquet, version='2.6'))
+    write = table.new_batch_write_builder()
+    writer, commit = write.new_write(), write.new_commit()
+    try:
+        writer.write_arrow(data)
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    return table
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('native', [False, True])
+def test_like_preserves_nanosecond_filter_results(tmp_path, monkeypatch, native):
+    import pandas as pd
+    import pyarrow.compute as pc
+
+    if native:
+        pytest.importorskip('pypaimon_rust')
+    start = pd.Timestamp('2026-01-01').value
+    data = pa.Table.from_arrays([
+        pa.array([1, 2, 3, 4]), pa.array(['keep', 'keep', 'drop', 'keep']),
+        pa.array([start, start + 1, start + 1, None], type=pa.timestamp('ns')),
+    ], names=['id', 'name', 'ts'])
+    table = _write_timestamp_table(tmp_path, monkeypatch, data, native)
+
+    for pattern in ('keep', 'k%p'):
+        for offset, expected in ((0, [1]), (1, [2])):
+            instant = pd.Timestamp(start + offset, unit='ns')
+            reference = data.filter(pc.and_(pc.equal(data['name'], 'keep'),
+                                            pc.equal(data['ts'], pa.scalar(instant, type=pa.timestamp('ns')))))
+            assert reference.column('id').to_pylist() == expected
+            for projection in (['id'], ['ts', 'id']):
+                read = table.new_read_builder()
+                pb = read.new_predicate_builder()
+                read.with_filter(pb.and_predicates([pb.like('name', pattern), pb.equal('ts', instant)]))
+                read.with_projection(projection)
+                splits = read.new_scan().plan().splits()
+                result = read.new_read().to_arrow(splits)
+                assert result.column('id').to_pylist() == expected
+                if 'ts' in projection:
+                    assert result.column('ts').cast(pa.int64()).to_pylist() == [start + offset]
+                assert [row.get_field(projection.index('id'))
+                        for row in read.new_read().to_iterator(splits)] == expected
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('method,expected', [('equal', [2]), ('greater_than', [3, 4])])
+def test_timestamp_literal_with_full_nanoseconds(tmp_path, monkeypatch, method, expected):
+    from datetime import datetime, timezone
+
+    class FullNanosecondDatetime(datetime):
+        # Proto Plus exposes the full fraction of the second in this attribute.
+        nanosecond = 123456789
+
+    literal = FullNanosecondDatetime(1970, 1, 1, microsecond=123456, tzinfo=timezone.utc)
+    data = pa.Table.from_pydict({
+        'id': [1, 2, 3, 4], 'name': ['keep'] * 4,
+        'ts': pa.array([123456000, 123456789, 123456790, 246912789], type=pa.timestamp('ns', tz='UTC')),
+    })
+    table = _write_timestamp_table(tmp_path, monkeypatch, data, native=False)
+    read = table.new_read_builder()
+    pb = read.new_predicate_builder()
+    read.with_filter(pb.and_predicates([pb.like('name', 'k%p'), getattr(pb, method)('ts', literal)]))
+    read.with_projection(['id'])
+    splits = read.new_scan().plan().splits()
+    assert read.new_read().to_arrow(splits).column('id').to_pylist() == expected
+    assert [row.get_field(0) for row in read.new_read().to_iterator(splits)] == expected
+
+
+@pytest.mark.execution_defaults
+def test_like_with_fixed_offset_datetime(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, tzinfo
+
+    class FixedOffset(tzinfo):
+        def utcoffset(self, dt):
+            return timedelta(hours=8)
+
+        def tzname(self, dt):
+            return '+08:00'
+
+    data = pa.Table.from_pydict({
+        'id': [1, 2, 3], 'name': ['keep'] * 3,
+        'ts': pa.array([0, 0, 1], type=pa.timestamp('us', tz='UTC')),
+    })
+    table = _write_timestamp_table(tmp_path, monkeypatch, data, native=False)
+    literal = datetime(1970, 1, 1, 8, tzinfo=FixedOffset())
+    for combine, expected in ((PredicateBuilder.and_predicates, [1, 2]),
+                              (PredicateBuilder.or_predicates, [1, 2, 3])):
+        read = table.new_read_builder()
+        pb = read.new_predicate_builder()
+        read.with_filter(combine([pb.like('name', 'k%p'), pb.equal('ts', literal)]))
+        read.with_projection(['id'])
+        splits = read.new_scan().plan().splits()
+        assert read.new_read().to_arrow(splits).column('id').to_pylist() == expected
+        assert [row.get_field(0) for row in read.new_read().to_iterator(splits)] == expected
+
+
 class ReaderPredicateTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
