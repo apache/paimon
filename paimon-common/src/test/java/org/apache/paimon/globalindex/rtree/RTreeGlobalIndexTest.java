@@ -785,6 +785,19 @@ class RTreeGlobalIndexTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testDuplicateSourceIdsWithinOneBitmap(boolean nullGeometry) throws IOException {
+        try (RTreeIndexWriter writer = indexer(2, 0).createWriter(output)) {
+            long rowId = (1L << 32) + 5;
+            writer.write(nullGeometry ? null : BoundingBox.empty(), rowId);
+            writer.write(nullGeometry ? null : BoundingBox.of(0, 0, 0, 0), rowId);
+            assertThatThrownBy(writer::finish)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("Duplicate R-tree source row ID.");
+        }
+    }
+
     @Test
     void testDirectWriterWritesOneFile() throws Exception {
         Options options = new Options();

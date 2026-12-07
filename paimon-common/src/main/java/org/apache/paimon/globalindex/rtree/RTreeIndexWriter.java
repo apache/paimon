@@ -110,7 +110,6 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
     private long firstRow = Long.MAX_VALUE;
     private long lastRow = -1;
     private BoundingBox bounds = BoundingBox.empty();
-    private boolean duplicateIds;
     private boolean closed;
 
     RTreeIndexWriter(GlobalIndexFileWriter indexFileWriter, int pageSize) throws IOException {
@@ -126,7 +125,6 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
                 relativeRowId >= 0 && relativeRowId < Long.MAX_VALUE,
                 "R-tree relative row ID must be non-negative and less than Long.MAX_VALUE.");
         BoundingBox envelope = (BoundingBox) key;
-        duplicateIds |= nulls.contains(relativeRowId) || nonNulls.contains(relativeRowId);
         rowCount++;
         firstRow = Math.min(firstRow, relativeRowId);
         lastRow = Math.max(lastRow, relativeRowId);
@@ -161,7 +159,16 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
         checkState(!closed, "R-tree writer is already finished or closed.");
         try (RTreeIndexWriter writer = this) {
             checkState(rowCount > 0, "Should never write an empty R-tree index file.");
-            checkArgument(!duplicateIds, "Duplicate R-tree source row ID.");
+            long nullCount = nulls.getLongCardinality();
+            long nonNullCount = nonNulls.getLongCardinality();
+            // Cardinality detects repeats within each bitmap. The intersection detects repeats
+            // across them.
+            checkArgument(
+                    nullCount + nonNullCount == rowCount
+                            && (nullCount == 0
+                                    || nonNullCount == 0
+                                    || RoaringNavigableMap64.and(nulls, nonNulls).isEmpty()),
+                    "Duplicate R-tree source row ID.");
             finishPages();
             int nullBytes = writeBitmap(nulls);
             int nonNullBytes = writeBitmap(nonNulls);
@@ -169,8 +176,8 @@ public final class RTreeIndexWriter implements GlobalIndexSingleColumnWriter, Cl
                     new RTreeIndexFile.Metadata(
                             pageSize,
                             items,
-                            nulls.getLongCardinality(),
-                            nonNulls.getLongCardinality(),
+                            nullCount,
+                            nonNullCount,
                             firstRow,
                             lastRow,
                             bounds,
