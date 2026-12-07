@@ -23,6 +23,7 @@ import org.apache.flink.table.api.Schema;
 import org.apache.flink.table.catalog.CatalogMaterializedTable;
 import org.apache.flink.table.catalog.Interval;
 import org.apache.flink.table.catalog.IntervalFreshness;
+import org.apache.flink.table.catalog.TableChange;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -35,7 +36,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 public class MaterializedTableUtilsTest {
 
-    private static final String DEFINITION_QUERY = "SELECT id, region FROM T";
+    private static final String ORIGINAL_QUERY = "SELECT id, region FROM T";
+    private static final String DEFINITION_QUERY = "SELECT `T`.`id`, `T`.`region` FROM `db`.`T`";
 
     @ParameterizedTest
     @EnumSource(Interval.TimeUnit.class)
@@ -49,21 +51,42 @@ public class MaterializedTableUtilsTest {
 
     @Test
     void testDefinitionQuery() {
-        CatalogMaterializedTable table =
-                MaterializedTableUtils.definitionQuery(
-                                CatalogMaterializedTable.newBuilder(), DEFINITION_QUERY)
-                        .schema(Schema.newBuilder().column("id", DataTypes.INT()).build())
-                        .freshness(MaterializedTableUtils.intervalFreshness("3", "MINUTE"))
-                        .logicalRefreshMode(CatalogMaterializedTable.LogicalRefreshMode.AUTOMATIC)
-                        .refreshMode(CatalogMaterializedTable.RefreshMode.CONTINUOUS)
-                        .refreshStatus(CatalogMaterializedTable.RefreshStatus.INITIALIZING)
-                        .build();
+        CatalogMaterializedTable table = materializedTable(DEFINITION_QUERY, ORIGINAL_QUERY);
 
-        // Flink 2.3 requires both queries, the definition query is the expanded one
-        assertThat(table.getOriginalQuery()).isEqualTo(DEFINITION_QUERY);
+        // the definition query is the expanded one
+        assertThat(table.getOriginalQuery()).isEqualTo(ORIGINAL_QUERY);
         assertThat(table.getExpandedQuery()).isEqualTo(DEFINITION_QUERY);
         assertThat(table.getDefinitionQuery()).isEqualTo(DEFINITION_QUERY);
+        assertThat(MaterializedTableUtils.originalQuery(table)).isEqualTo(ORIGINAL_QUERY);
         assertThat(table.getDefinitionFreshness())
                 .isEqualTo(IntervalFreshness.of("3", Interval.TimeUnit.MINUTE));
+    }
+
+    @Test
+    void testDefinitionQueryWithoutOriginalQuery() {
+        CatalogMaterializedTable table = materializedTable(DEFINITION_QUERY, null);
+
+        // Flink 2.3 requires both queries
+        assertThat(table.getOriginalQuery()).isEqualTo(DEFINITION_QUERY);
+        assertThat(table.getExpandedQuery()).isEqualTo(DEFINITION_QUERY);
+    }
+
+    @Test
+    void testQueriesOfDefinitionQueryChange() {
+        TableChange change = TableChange.modifyDefinitionQuery(ORIGINAL_QUERY, DEFINITION_QUERY);
+        assertThat(MaterializedTableUtils.originalQuery(change)).isEqualTo(ORIGINAL_QUERY);
+        assertThat(MaterializedTableUtils.definitionQuery(change)).isEqualTo(DEFINITION_QUERY);
+    }
+
+    private static CatalogMaterializedTable materializedTable(
+            String definitionQuery, String originalQuery) {
+        return MaterializedTableUtils.definitionQuery(
+                        CatalogMaterializedTable.newBuilder(), definitionQuery, originalQuery)
+                .schema(Schema.newBuilder().column("id", DataTypes.INT()).build())
+                .freshness(MaterializedTableUtils.intervalFreshness("3", "MINUTE"))
+                .logicalRefreshMode(CatalogMaterializedTable.LogicalRefreshMode.AUTOMATIC)
+                .refreshMode(CatalogMaterializedTable.RefreshMode.CONTINUOUS)
+                .refreshStatus(CatalogMaterializedTable.RefreshStatus.INITIALIZING)
+                .build();
     }
 }

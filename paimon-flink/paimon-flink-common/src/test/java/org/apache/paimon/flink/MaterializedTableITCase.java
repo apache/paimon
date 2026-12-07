@@ -18,6 +18,14 @@
 
 package org.apache.paimon.flink;
 
+import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.catalog.CatalogFactory;
+import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.flink.utils.MaterializedTableUtils;
+import org.apache.paimon.options.Options;
+import org.apache.paimon.schema.SchemaChange;
+
 import org.apache.flink.api.common.JobID;
 import org.apache.flink.api.common.JobStatus;
 import org.apache.flink.client.program.rest.RestClusterClient;
@@ -70,8 +78,12 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.condition.EnabledIf;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -95,6 +107,8 @@ import static org.apache.flink.table.factories.FactoryUtil.WORKFLOW_SCHEDULER_TY
 import static org.apache.flink.table.gateway.service.utils.SqlGatewayServiceTestUtil.awaitOperationTermination;
 import static org.apache.flink.table.gateway.service.utils.SqlGatewayServiceTestUtil.fetchAllResults;
 import static org.apache.flink.test.util.TestUtils.waitUntilAllTasksAreRunning;
+import static org.apache.paimon.CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY;
+import static org.apache.paimon.flink.FlinkMaterializedTableOptions.MATERIALIZED_TABLE_ORIGINAL_QUERY;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -105,6 +119,16 @@ public class MaterializedTableITCase {
     protected static final String TEST_DEFAULT_DATABASE = "default";
 
     private static final AtomicLong COUNTER = new AtomicLong(0);
+
+    private static final Identifier USER_AMOUNTS =
+            Identifier.create(TEST_DEFAULT_DATABASE, "user_amounts");
+    private static final String USER_AMOUNTS_QUERY =
+            "SELECT user_id, SUM(payment_amount_cents) AS amount"
+                    + " FROM datagenSource GROUP BY user_id";
+    // the same query with one more column at the end
+    private static final String USER_AMOUNTS_AND_COUNTS_QUERY =
+            "SELECT user_id, SUM(payment_amount_cents) AS amount, COUNT(*) AS order_count"
+                    + " FROM datagenSource GROUP BY user_id";
 
     @RegisterExtension
     @Order(1)
@@ -215,6 +239,7 @@ public class MaterializedTableITCase {
             ResolvedCatalogBaseTable<?> resolvedTable =
                     service.getTable(sessionHandle, tableInfo.getIdentifier());
             if (CatalogBaseTable.TableKind.MATERIALIZED_TABLE == resolvedTable.getTableKind()) {
+                stopRefreshJob((ResolvedCatalogMaterializedTable) resolvedTable);
                 String dropTableDDL =
                         String.format(
                                 "DROP MATERIALIZED TABLE %s",
@@ -226,6 +251,38 @@ public class MaterializedTableITCase {
                 awaitOperationTermination(service, sessionHandle, dropTableHandle);
             }
         }
+    }
+
+    /**
+     * Cancels the refresh job of an activated continuous table and waits until it has stopped. DROP
+     * MATERIALIZED TABLE cancels the job too, but drops the table without waiting for it, and a job
+     * that still writes can make the deletion of the table directory fail.
+     */
+    private void stopRefreshJob(ResolvedCatalogMaterializedTable materializedTable)
+            throws Exception {
+        if (materializedTable.getRefreshMode() != CatalogMaterializedTable.RefreshMode.CONTINUOUS
+                || materializedTable.getRefreshStatus()
+                        != CatalogMaterializedTable.RefreshStatus.ACTIVATED) {
+            return;
+        }
+        JobID refreshJobId = refreshJobId(materializedTable);
+        if (!restClusterClient.getJobStatus(refreshJobId).get().isGloballyTerminalState()) {
+            restClusterClient.cancel(refreshJobId).get();
+        }
+        CommonTestUtils.waitUtil(
+                () -> {
+                    try {
+                        return restClusterClient
+                                .getJobStatus(refreshJobId)
+                                .get()
+                                .isGloballyTerminalState();
+                    } catch (Exception e) {
+                        return false;
+                    }
+                },
+                Duration.ofSeconds(60),
+                Duration.ofMillis(100),
+                "The refresh job did not stop.");
     }
 
     @Test
@@ -424,6 +481,281 @@ public class MaterializedTableITCase {
         assertThat(embeddedWorkflowScheduler.getQuartzScheduler().checkExists(jobKey)).isFalse();
     }
 
+    @ParameterizedTest(name = "table of an older Flink version: {0}")
+    @ValueSource(booleans = {false, true})
+    @EnabledIf("supportsCreateOrAlterMaterializedTable")
+    @Timeout(180)
+    void testCreateOrAlterMaterializedTableTwice(boolean ofOlderFlink, @TempDir Path savepointDir)
+            throws Exception {
+        createOrAlterMaterializedTableTwice(
+                savepointDir, createOrAlterUserAmounts("", USER_AMOUNTS_QUERY), ofOlderFlink);
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                " (CONSTRAINT pk_named PRIMARY KEY (user_id) NOT ENFORCED)",
+                " DISTRIBUTED BY HASH (user_id) INTO 4 BUCKETS",
+                " WITH ('connector' = 'paimon')"
+            })
+    @EnabledIf("supportsCreateOrAlterMaterializedTable")
+    @Timeout(180)
+    void testCreateOrAlterMaterializedTableTwiceWithClauseThatIsNotStored(
+            String clause, @TempDir Path savepointDir) throws Exception {
+        // Paimon stores neither the name of a primary key constraint nor a distribution. The
+        // column of a primary key must not be null.
+        String query =
+                "SELECT COALESCE(user_id, 0) AS user_id, SUM(payment_amount_cents) AS amount"
+                        + " FROM datagenSource GROUP BY COALESCE(user_id, 0)";
+        createOrAlterMaterializedTableTwice(
+                savepointDir, createOrAlterUserAmounts(clause, query), false);
+    }
+
+    @ParameterizedTest(name = "table of an older Flink version: {0}")
+    @ValueSource(booleans = {false, true})
+    @EnabledIf("supportsCreateOrAlterMaterializedTable")
+    @Timeout(180)
+    void testCreateOrAlterWithQueryWhoseJobCannotStart(
+            boolean ofOlderFlink, @TempDir Path savepointDir) throws Exception {
+        String statement = createOrAlterUserAmounts("", USER_AMOUNTS_QUERY);
+        Map<String, String> createdQueries =
+                createUserAmounts(savepointDir, statement, ofOlderFlink);
+        Map<String, String> oldQueries = storedQueries();
+
+        // The changed query has the columns of the table. Streaming mode cannot sort by amount, so
+        // its refresh job fails to start. Flink then calls the catalog with the table as it was
+        // before and starts the old job again.
+        String changedStatement =
+                createOrAlterUserAmounts("", USER_AMOUNTS_QUERY + " ORDER BY amount");
+        assertThatThrownBy(() -> executeStatement(changedStatement))
+                .rootCause()
+                .hasMessage("Sort on a non-time-attribute field is not supported.");
+        awaitRefreshJob();
+        assertThat(storedQueries()).isEqualTo(oldQueries);
+
+        // the statement of the table is still accepted
+        executeStatement(statement);
+        awaitRefreshJob();
+        assertThat(storedQueries()).hasSize(2).isEqualTo(createdQueries);
+        suspendUserAmounts();
+    }
+
+    @Test
+    @EnabledIf("supportsCreateOrAlterMaterializedTable")
+    @Timeout(180)
+    void testCreateOrAlterWithOtherChangeIsNotSupported(@TempDir Path savepointDir)
+            throws Exception {
+        Map<String, String> createdQueries =
+                createUserAmounts(
+                        savepointDir, createOrAlterUserAmounts("", USER_AMOUNTS_QUERY), false);
+
+        // A statement that changes more than the query, here the columns, is not supported.
+        // Nothing of it is stored. Flink has stopped the refresh job before it calls the catalog,
+        // and the table stays suspended.
+        assertThatThrownBy(
+                        () ->
+                                executeStatement(
+                                        createOrAlterUserAmounts(
+                                                "", USER_AMOUNTS_AND_COUNTS_QUERY)))
+                .rootCause()
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageStartingWith("Change is not supported: ");
+        assertThat(userAmounts().getRefreshStatus())
+                .isEqualTo(CatalogMaterializedTable.RefreshStatus.SUSPENDED);
+        assertThat(userAmounts().getResolvedSchema().getColumnNames())
+                .containsExactly("user_id", "amount");
+        assertThat(storedQueries()).isEqualTo(createdQueries);
+
+        executeStatement("ALTER MATERIALIZED TABLE user_amounts RESUME");
+        awaitRefreshJob();
+        suspendUserAmounts();
+    }
+
+    @Test
+    @EnabledIf("supportsCreateOrAlterMaterializedTable")
+    @Timeout(180)
+    void testCreateOrAlterInSessionThatLoadedTableBefore(@TempDir Path savepointDir)
+            throws Exception {
+        String statement = createOrAlterUserAmounts("", USER_AMOUNTS_QUERY);
+        createUserAmounts(savepointDir, statement, false);
+        suspendUserAmounts();
+
+        // a second session, with its own catalog object, loads the suspended table
+        SessionHandle otherSession = useCatalog(service.openSession(defaultSessionEnvironment));
+        setSavepointDir(otherSession, savepointDir);
+        assertThat(userAmounts(otherSession).getRefreshStatus())
+                .isEqualTo(CatalogMaterializedTable.RefreshStatus.SUSPENDED);
+
+        // the first session resumes the table
+        executeStatement("ALTER MATERIALIZED TABLE user_amounts RESUME");
+        awaitRefreshJob();
+        JobID resumedJobId = refreshJobId();
+
+        // The second session has to see that the table is refreshed. Its statement then stops
+        // the job of the first session and starts a new one.
+        executeStatement(otherSession, statement);
+        assertThat(restClusterClient.getJobStatus(resumedJobId).get())
+                .isEqualTo(JobStatus.FINISHED);
+        awaitRefreshJob();
+        assertThat(refreshJobId()).isNotEqualTo(resumedJobId);
+        suspendUserAmounts();
+    }
+
+    /** Flink parses CREATE OR ALTER MATERIALIZED TABLE since 2.3. */
+    @SuppressWarnings("unused")
+    static boolean supportsCreateOrAlterMaterializedTable() {
+        return MaterializedTableUtils.supportsCreateOrAlter();
+    }
+
+    private static String createOrAlterUserAmounts(String clause, String query) {
+        return "CREATE OR ALTER MATERIALIZED TABLE user_amounts"
+                + clause
+                + " FRESHNESS = INTERVAL '30' SECOND AS "
+                + query;
+    }
+
+    /**
+     * Applies the same CREATE OR ALTER MATERIALIZED TABLE statement twice. The second time Flink
+     * 2.3 stops the refresh job, sends the catalog what differs between the statement and the
+     * table, and starts a new refresh job.
+     */
+    private void createOrAlterMaterializedTableTwice(
+            Path savepointDir, String statement, boolean ofOlderFlink) throws Exception {
+        Map<String, String> createdQueries =
+                createUserAmounts(savepointDir, statement, ofOlderFlink);
+
+        executeStatement(statement);
+
+        // the table is refreshed again and has the two queries that the first statement stored
+        awaitRefreshJob();
+        assertThat(storedQueries()).hasSize(2).isEqualTo(createdQueries);
+        suspendUserAmounts();
+    }
+
+    /**
+     * Creates the materialized table user_amounts and waits for its refresh job. Returns the
+     * original and the definition query that the statement stored.
+     */
+    private Map<String, String> createUserAmounts(
+            Path savepointDir, String statement, boolean ofOlderFlink) throws Exception {
+        setSavepointDir(sessionHandle, savepointDir);
+        executeStatement(statement);
+
+        Map<String, String> createdQueries = storedQueries();
+        if (ofOlderFlink) {
+            // A table that was created through Flink 2.0 or 2.1 has only the definition query, and
+            // that names the source table without an alias.
+            String definitionQuery = createdQueries.get(MATERIALIZED_TABLE_DEFINITION_QUERY.key());
+            String olderDefinitionQuery = definitionQuery.replace(" AS `datagenSource`", "");
+            assertThat(olderDefinitionQuery).isNotEqualTo(definitionQuery);
+            try (Catalog catalog = paimonCatalog()) {
+                catalog.alterTable(
+                        USER_AMOUNTS,
+                        Arrays.asList(
+                                SchemaChange.removeOption(MATERIALIZED_TABLE_ORIGINAL_QUERY.key()),
+                                SchemaChange.setOption(
+                                        MATERIALIZED_TABLE_DEFINITION_QUERY.key(),
+                                        olderDefinitionQuery)),
+                        false);
+            }
+            assertThat(storedQueries())
+                    .isEqualTo(
+                            Collections.singletonMap(
+                                    MATERIALIZED_TABLE_DEFINITION_QUERY.key(),
+                                    olderDefinitionQuery));
+        }
+        waitUntilAllTasksAreRunning(restClusterClient, refreshJobId());
+        return createdQueries;
+    }
+
+    /** Flink stops a refresh job with a savepoint. */
+    private void setSavepointDir(SessionHandle session, Path savepointDir) {
+        service.configureSession(
+                session,
+                String.format(
+                        "SET 'execution.checkpointing.savepoint-dir' = 'file://%s'", savepointDir),
+                -1);
+    }
+
+    private void executeStatement(String statement) throws Exception {
+        executeStatement(sessionHandle, statement);
+    }
+
+    private void executeStatement(SessionHandle session, String statement) throws Exception {
+        OperationHandle handle =
+                service.executeStatement(session, statement, -1, new Configuration());
+        awaitOperationTermination(service, session, handle);
+    }
+
+    /** Waits until the refresh job of the activated materialized table user_amounts runs. */
+    private void awaitRefreshJob() throws Exception {
+        JobID refreshJobId = refreshJobId();
+        waitUntilAllTasksAreRunning(restClusterClient, refreshJobId);
+        assertThat(restClusterClient.getJobStatus(refreshJobId).get()).isEqualTo(JobStatus.RUNNING);
+    }
+
+    /**
+     * Suspends the materialized table user_amounts. Flink stops the refresh job with a savepoint,
+     * so a case ends without a running job.
+     */
+    private void suspendUserAmounts() throws Exception {
+        JobID refreshJobId = refreshJobId();
+        executeStatement("ALTER MATERIALIZED TABLE user_amounts SUSPEND");
+        assertThat(restClusterClient.getJobStatus(refreshJobId).get())
+                .isEqualTo(JobStatus.FINISHED);
+    }
+
+    /** The refresh job of the materialized table user_amounts, which has to be activated. */
+    private JobID refreshJobId() throws Exception {
+        ResolvedCatalogMaterializedTable materializedTable = userAmounts();
+        assertThat(materializedTable.getRefreshStatus())
+                .isEqualTo(CatalogMaterializedTable.RefreshStatus.ACTIVATED);
+        return refreshJobId(materializedTable);
+    }
+
+    /** The refresh job that the refresh handler of a continuous materialized table names. */
+    private JobID refreshJobId(ResolvedCatalogMaterializedTable materializedTable)
+            throws Exception {
+        ContinuousRefreshHandler refreshHandler =
+                ContinuousRefreshHandlerSerializer.INSTANCE.deserialize(
+                        materializedTable.getSerializedRefreshHandler(),
+                        getClass().getClassLoader());
+        return JobID.fromHexString(refreshHandler.getJobId());
+    }
+
+    /** The materialized table user_amounts as the session of the test sees it. */
+    private ResolvedCatalogMaterializedTable userAmounts() {
+        return userAmounts(sessionHandle);
+    }
+
+    private ResolvedCatalogMaterializedTable userAmounts(SessionHandle session) {
+        return (ResolvedCatalogMaterializedTable)
+                service.getTable(
+                        session,
+                        ObjectIdentifier.of(
+                                paimonCatalogName, TEST_DEFAULT_DATABASE, "user_amounts"));
+    }
+
+    /** The original and the definition query that are stored for the table user_amounts. */
+    private Map<String, String> storedQueries() throws Exception {
+        try (Catalog catalog = paimonCatalog()) {
+            Map<String, String> queries = new HashMap<>(catalog.getTable(USER_AMOUNTS).options());
+            queries.keySet()
+                    .retainAll(
+                            Arrays.asList(
+                                    MATERIALIZED_TABLE_ORIGINAL_QUERY.key(),
+                                    MATERIALIZED_TABLE_DEFINITION_QUERY.key()));
+            return queries;
+        }
+    }
+
+    /** A Paimon catalog on the warehouse of the test, apart from the one of the session. */
+    private Catalog paimonCatalog() {
+        Options options = new Options();
+        options.setString("warehouse", paimonWarehousePath);
+        return CatalogFactory.createCatalog(CatalogContext.create(options));
+    }
+
     private long getCheckpointIntervalConfig(RestClusterClient<?> restClusterClient, String jobId)
             throws Exception {
         CheckpointConfigInfo checkpointConfigInfo =
@@ -466,6 +798,11 @@ public class MaterializedTableITCase {
                                 + "  )",
                         paimonCatalogName, paimonWarehousePath);
         service.configureSession(sessionHandle, catalogDDL, -1);
+        return useCatalog(sessionHandle);
+    }
+
+    /** Uses the catalog of the test in a session and creates the source table there. */
+    private SessionHandle useCatalog(SessionHandle sessionHandle) {
         service.configureSession(
                 sessionHandle, String.format("USE CATALOG %s", paimonCatalogName), -1);
 

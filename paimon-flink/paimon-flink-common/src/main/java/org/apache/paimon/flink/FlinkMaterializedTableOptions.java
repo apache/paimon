@@ -27,10 +27,18 @@ import org.apache.flink.table.catalog.CatalogMaterializedTable.RefreshStatus;
 
 import static org.apache.paimon.options.ConfigOptions.key;
 
-/** Flink materialized table freshness and refresh metadata. */
+/** Flink materialized table original query, freshness and refresh metadata. */
 public final class FlinkMaterializedTableOptions {
 
     private FlinkMaterializedTableOptions() {}
+
+    @ExcludeFromDocumentation("Only used internally to support materialized table")
+    public static final ConfigOption<String> MATERIALIZED_TABLE_ORIGINAL_QUERY =
+            key("materialized-table.original-query")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "The original query text of materialized table, text is not expanded in contrast to the definition query.");
 
     @ExcludeFromDocumentation("Only used internally to support materialized table")
     public static final ConfigOption<String> MATERIALIZED_TABLE_INTERVAL_FRESHNESS =

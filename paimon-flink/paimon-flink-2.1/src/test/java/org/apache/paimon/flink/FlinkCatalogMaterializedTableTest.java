@@ -19,6 +19,7 @@
 package org.apache.paimon.flink;
 
 import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.flink.utils.MaterializedTableUtils;
 import org.apache.paimon.options.Options;
 
 import org.apache.flink.table.api.DataTypes;
@@ -30,6 +31,8 @@ import org.apache.flink.table.catalog.IntervalFreshness;
 import org.apache.flink.table.catalog.ObjectPath;
 import org.apache.flink.table.catalog.ResolvedCatalogMaterializedTable;
 import org.apache.flink.table.catalog.ResolvedSchema;
+import org.apache.flink.table.catalog.TableChange;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -81,5 +84,30 @@ public class FlinkCatalogMaterializedTableTest {
         CatalogMaterializedTable actual = (CatalogMaterializedTable) catalog.getTable(tablePath);
         assertThat(actual.getDefinitionQuery()).isEqualTo(DEFINITION_QUERY);
         assertThat(actual.getDefinitionFreshness()).isEqualTo(freshness);
+    }
+
+    @Test
+    void testOriginalQueryAndCreateOrAlterAreNotSupported() {
+        // The original query of a materialized table and CREATE OR ALTER MATERIALIZED TABLE exist
+        // since Flink 2.3. The MaterializedTableUtils of this module says so, and FlinkCatalog then
+        // handles a materialized table as it did before.
+        assertThat(MaterializedTableUtils.supportsCreateOrAlter()).isFalse();
+        TableChange queryChange = TableChange.modifyDefinitionQuery(DEFINITION_QUERY);
+        assertThat(MaterializedTableUtils.originalQuery(queryChange)).isNull();
+        assertThat(MaterializedTableUtils.definitionQuery(queryChange)).isNull();
+
+        // a table that was created through Flink 2.3 has an original query stored, which this
+        // Flink version does not use
+        CatalogMaterializedTable table =
+                MaterializedTableUtils.definitionQuery(
+                                CatalogMaterializedTable.newBuilder(), DEFINITION_QUERY, "SELECT 1")
+                        .schema(Schema.newBuilder().column("id", DataTypes.INT()).build())
+                        .freshness(IntervalFreshness.ofMinute("5"))
+                        .logicalRefreshMode(CatalogMaterializedTable.LogicalRefreshMode.AUTOMATIC)
+                        .refreshMode(CatalogMaterializedTable.RefreshMode.CONTINUOUS)
+                        .refreshStatus(CatalogMaterializedTable.RefreshStatus.INITIALIZING)
+                        .build();
+        assertThat(table.getDefinitionQuery()).isEqualTo(DEFINITION_QUERY);
+        assertThat(MaterializedTableUtils.originalQuery(table)).isNull();
     }
 }

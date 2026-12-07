@@ -21,6 +21,9 @@ package org.apache.paimon.flink.utils;
 import org.apache.flink.table.catalog.CatalogMaterializedTable;
 import org.apache.flink.table.catalog.Interval;
 import org.apache.flink.table.catalog.IntervalFreshness;
+import org.apache.flink.table.catalog.TableChange;
+
+import javax.annotation.Nullable;
 
 /** Utility methods about Flink {@link CatalogMaterializedTable} to resolve compatibility issues. */
 public class MaterializedTableUtils {
@@ -34,12 +37,42 @@ public class MaterializedTableUtils {
         return IntervalFreshness.of(interval, Interval.TimeUnit.valueOf(timeUnit));
     }
 
+    /** Flink has CREATE OR ALTER MATERIALIZED TABLE since 2.3. */
+    public static boolean supportsCreateOrAlter() {
+        return true;
+    }
+
     /**
      * Since Flink 2.3 a materialized table keeps the original and the expanded query, and both are
-     * required. Paimon stores one definition query, so it is used for both.
+     * required. The definition query is the expanded one. A table without a stored original query,
+     * for example one of Flink 2.2 or older, gets the definition query for both.
      */
     public static CatalogMaterializedTable.Builder definitionQuery(
-            CatalogMaterializedTable.Builder builder, String definitionQuery) {
-        return builder.originalQuery(definitionQuery).expandedQuery(definitionQuery);
+            CatalogMaterializedTable.Builder builder,
+            String definitionQuery,
+            @Nullable String originalQuery) {
+        return builder.originalQuery(originalQuery != null ? originalQuery : definitionQuery)
+                .expandedQuery(definitionQuery);
+    }
+
+    @Nullable
+    public static String originalQuery(CatalogMaterializedTable table) {
+        return table.getOriginalQuery();
+    }
+
+    /** The original query of a {@link TableChange.ModifyDefinitionQuery}, else null. */
+    @Nullable
+    public static String originalQuery(TableChange change) {
+        return change instanceof TableChange.ModifyDefinitionQuery
+                ? ((TableChange.ModifyDefinitionQuery) change).getOriginalQuery()
+                : null;
+    }
+
+    /** The definition query of a {@link TableChange.ModifyDefinitionQuery}, else null. */
+    @Nullable
+    public static String definitionQuery(TableChange change) {
+        return change instanceof TableChange.ModifyDefinitionQuery
+                ? ((TableChange.ModifyDefinitionQuery) change).getDefinitionQuery()
+                : null;
     }
 }
