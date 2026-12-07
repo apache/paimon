@@ -67,6 +67,24 @@ class DefaultValueTest extends PaimonSparkTestBase {
     }
   }
 
+  test("Default Value: SQL strings in a complex default survive SHOW CREATE TABLE") {
+    withSparkSQLConf(
+      "spark.sql.ansi.enabled" -> "true",
+      "spark.sql.ansi.doubleQuotedIdentifiers" -> "true") {
+      withTable("t", "t2") {
+        sql("CREATE TABLE t (id INT, a ARRAY<STRING> DEFAULT ARRAY('a\\nb', 'it\\'s', NULL))")
+        val ddl = sql("SHOW CREATE TABLE t").head().getString(0)
+        val column = ddl.substring(ddl.indexOf("a ARRAY<STRING>"), ddl.indexOf(")\nUSING"))
+        sql(s"CREATE TABLE t2 (id INT, $column)")
+        sql("INSERT INTO t (id) VALUES (1)")
+        sql("INSERT INTO t2 (id) VALUES (1)")
+        val expected = Seq(Row(Seq("a\nb", "it's", null)))
+        checkAnswer(sql("SELECT a FROM t"), expected)
+        checkAnswer(sql("SELECT a FROM t2"), expected)
+      }
+    }
+  }
+
   test("Default Value: NULL array and struct") {
     withTable("t") {
       sql("CREATE TABLE t (id INT, a ARRAY<INT> DEFAULT NULL, r STRUCT<b: INT> DEFAULT NULL)")

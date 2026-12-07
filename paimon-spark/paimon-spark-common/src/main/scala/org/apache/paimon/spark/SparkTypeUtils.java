@@ -19,6 +19,7 @@
 package org.apache.paimon.spark;
 
 import org.apache.paimon.spark.util.shim.TypeUtils;
+import org.apache.paimon.spark.utils.CatalogUtils;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BigIntType;
@@ -331,7 +332,8 @@ public class SparkTypeUtils {
                 }
                 if (field.defaultValue() != null) {
                     metadataBuilder.putString(
-                            CURRENT_DEFAULT_COLUMN_METADATA_KEY, field.defaultValue());
+                            CURRENT_DEFAULT_COLUMN_METADATA_KEY,
+                            CatalogUtils.toSparkDefaultValue(field.defaultValue()));
                     metadataBuilder.putString(
                             SQL_FUNCTION_DEFAULT_METADATA_KEY, field.defaultValue());
                 }

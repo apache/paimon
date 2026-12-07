@@ -26,6 +26,10 @@ import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.MultisetType;
 
+import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.catalyst.expressions.Expression;
+import org.apache.spark.sql.catalyst.expressions.Literal;
+import org.apache.spark.sql.catalyst.parser.ParseException;
 import org.apache.spark.sql.catalyst.util.ArrayBasedMapData;
 import org.apache.spark.sql.catalyst.util.GenericArrayData;
 import org.apache.spark.sql.connector.catalog.ColumnDefaultValue;
@@ -37,6 +41,7 @@ import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.IntegerType;
 import org.apache.spark.sql.types.LongType;
 import org.apache.spark.sql.types.ShortType;
+import org.apache.spark.unsafe.types.UTF8String;
 
 import javax.annotation.Nullable;
 
@@ -286,11 +291,11 @@ public class CatalogUtils {
     }
 
     /**
-     * Converts a SQL default value to Paimon's default value literal. Paimon reads only an unquoted
-     * lowercase {@code null} inside an array, map or row literal as a null element, key, value or
-     * field, so the case-insensitive SQL keyword is lowercased there. Paimon quotes strings there
-     * only with double quotes, so single-quoted SQL strings are double-quoted. Elsewhere the text
-     * is kept.
+     * Converts a SQL default value to Paimon's default value literal. Inside an array, map or row
+     * literal, Paimon reads only an unquoted lowercase {@code null} as null and quotes strings only
+     * with double quotes, so the case-insensitive SQL keyword is lowercased there and each SQL
+     * string is replaced by its value, decoded by Spark, in double quotes. Elsewhere the text is
+     * kept.
      */
     @Nullable
     public static String toPaimonDefaultValue(@Nullable String sql) {
@@ -299,25 +304,17 @@ public class CatalogUtils {
         }
         StringBuilder result = new StringBuilder(sql.length());
         int depth = 0;
-        char quote = 0;
         for (int i = 0; i < sql.length(); i++) {
             char c = sql.charAt(i);
-            if (quote != 0) {
-                // a single-quoted string inside a literal becomes a double-quoted one
-                boolean doubleQuote = quote == '\'' && depth > 0;
-                if (c == '\\' && quote != '`' && i + 1 < sql.length()) {
-                    result.append(c).append(sql.charAt(++i));
-                } else if (c == quote) {
-                    quote = 0;
-                    result.append(doubleQuote ? '"' : c);
-                } else if (doubleQuote && c == '"') {
-                    result.append("\\\"");
-                } else {
-                    result.append(c);
+            if (c == '\'' || c == '"' || c == '`') {
+                int end = i + 1;
+                while (end < sql.length() && sql.charAt(end) != c) {
+                    end += sql.charAt(end) == '\\' && c != '`' ? 2 : 1;
                 }
-            } else if (c == '\'' || c == '"' || c == '`') {
-                quote = c;
-                result.append(c == '\'' && depth > 0 ? '"' : c);
+                String quoted = sql.substring(i, Math.min(end + 1, sql.length()));
+                String value = depth > 0 && c != '`' ? sqlStringValue(quoted) : null;
+                result.append(value == null ? quoted : quote(value, '"'));
+                i = end;
             } else if (Character.isLetterOrDigit(c) || c == '_') {
                 int end = i + 1;
                 while (end < sql.length()
@@ -328,14 +325,85 @@ public class CatalogUtils {
                 result.append(depth > 0 && "null".equalsIgnoreCase(word) ? "null" : word);
                 i = end - 1;
             } else {
-                if (c == '(' || c == '[' || c == '{') {
-                    depth++;
-                } else if (c == ')' || c == ']' || c == '}') {
-                    depth--;
-                }
+                depth += depthChange(c);
                 result.append(c);
             }
         }
         return result.toString();
+    }
+
+    /**
+     * Converts Paimon's default value literal to a SQL expression, the inverse of {@link
+     * #toPaimonDefaultValue}: a double-quoted string inside an array, map or row literal becomes a
+     * single-quoted SQL string, which stays a string when SQL reads double quotes as identifiers.
+     * Elsewhere the text is kept.
+     */
+    @Nullable
+    public static String toSparkDefaultValue(@Nullable String literal) {
+        if (literal == null) {
+            return null;
+        }
+        StringBuilder result = new StringBuilder(literal.length());
+        int depth = 0;
+        for (int i = 0; i < literal.length(); i++) {
+            char c = literal.charAt(i);
+            if (depth == 0 && (c == '\'' || c == '"' || c == '`')) {
+                // SQL text outside a literal, such as a string default, is kept with its quotes
+                int end = i + 1;
+                while (end < literal.length() && literal.charAt(end) != c) {
+                    end += literal.charAt(end) == '\\' && c != '`' ? 2 : 1;
+                }
+                result.append(literal, i, Math.min(end + 1, literal.length()));
+                i = end;
+            } else if (depth > 0 && c == '"') {
+                StringBuilder value = new StringBuilder();
+                int end = i + 1;
+                for (; end < literal.length() && literal.charAt(end) != '"'; end++) {
+                    if (literal.charAt(end) == '\\' && end + 1 < literal.length()) {
+                        end++;
+                    }
+                    value.append(literal.charAt(end));
+                }
+                result.append(quote(value.toString(), '\''));
+                i = end;
+            } else if (depth > 0 && c == '\\' && i + 1 < literal.length()) {
+                result.append(c).append(literal.charAt(++i));
+            } else {
+                depth += depthChange(c);
+                result.append(c);
+            }
+        }
+        return result.toString();
+    }
+
+    /** Returns the value of a quoted SQL string as Spark reads it, or null if it is not one. */
+    @Nullable
+    private static String sqlStringValue(String quoted) {
+        try {
+            Expression expression =
+                    SparkSession.active().sessionState().sqlParser().parseExpression(quoted);
+            if (expression instanceof Literal && ((Literal) expression).value() != null) {
+                Object value = ((Literal) expression).value();
+                return value instanceof UTF8String ? value.toString() : null;
+            }
+        } catch (ParseException ignored) {
+            // not a string, for example a double-quoted identifier
+        }
+        return null;
+    }
+
+    /** Quotes {@code value}, escaping backslashes and the quote character with a backslash. */
+    private static String quote(String value, char quote) {
+        String escaped = value.replace("\\", "\\\\").replace("" + quote, "\\" + quote);
+        return quote + escaped + quote;
+    }
+
+    private static int depthChange(char c) {
+        if (c == '(' || c == '[' || c == '{') {
+            return 1;
+        } else if (c == ')' || c == ']' || c == '}') {
+            return -1;
+        }
+        return 0;
     }
 }

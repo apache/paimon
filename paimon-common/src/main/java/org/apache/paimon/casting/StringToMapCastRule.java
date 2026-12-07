@@ -41,11 +41,13 @@ class StringToMapCastRule extends AbstractCastRule<BinaryString, InternalMap> {
     static final StringToMapCastRule INSTANCE = new StringToMapCastRule();
 
     // Pattern for bracket format: {key1 -> value1, key2 -> value2}
-    private static final Pattern BRACKET_MAP_PATTERN = Pattern.compile("^\\s*\\{(.*)\\}\\s*$");
+    private static final Pattern BRACKET_MAP_PATTERN =
+            Pattern.compile("^\\s*\\{(.*)\\}\\s*$", Pattern.DOTALL);
 
     // Pattern for SQL function format: MAP('key1', 'value1', 'key2', 'value2')
     private static final Pattern FUNCTION_MAP_PATTERN =
-            Pattern.compile("^\\s*MAP\\s*\\((.*)\\)\\s*$", Pattern.CASE_INSENSITIVE);
+            Pattern.compile(
+                    "^\\s*MAP\\s*\\((.*)\\)\\s*$", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
 
     private StringToMapCastRule() {
         super(
