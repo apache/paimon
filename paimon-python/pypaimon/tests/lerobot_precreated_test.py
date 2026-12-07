@@ -18,7 +18,7 @@
 import io
 import json
 import sys
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -419,7 +419,26 @@ def test_initial_recovery_preserves_independent_writes(tmp_path, component):
         assert rows(conn, "empty_" + name).equals(original)
 
 
-@pytest.mark.parametrize("component", ["frames", "episodes"])
+@pytest.mark.parametrize("empty_snapshots", [False, True])
+def test_initial_recovery_preserves_data_after_dataset_truncate(tmp_path, empty_snapshots):
+    conn, uri = precreated(tmp_path, empty_snapshots=empty_snapshots)
+    conn.load_from_lerobot("empty", uri, append=True)
+    datasets = conn.get_table("empty_datasets").raw_table
+    with closing(datasets.new_batch_write_builder().new_commit()) as commit:
+        commit.truncate_table()
+    assert rows(conn, "empty_datasets").num_rows == 0
+    names = ["empty_" + name for name in ("frames", "episodes", "datasets")]
+    before = {name: rows(conn, name) for name in names}
+    snapshots = {name: conn.get_table(name).raw_table.snapshot_manager().get_latest_snapshot().id
+                 for name in names}
+    with pytest.raises(RuntimeError, match="initial import boundary"):
+        conn.recover_lerobot_append("empty")
+    for name in names:
+        assert rows(conn, name).equals(before[name])
+        assert conn.get_table(name).raw_table.snapshot_manager().get_latest_snapshot().id == snapshots[name]
+
+
+@pytest.mark.parametrize("component", ["frames", "episodes", "datasets"])
 def test_initial_recovery_validates_all_components_before_rollback(tmp_path, component):
     conn, uri = precreated(tmp_path)
     append_arrow = aggregate._append_arrow
@@ -433,7 +452,11 @@ def test_initial_recovery_validates_all_components_before_rollback(tmp_path, com
             patch.object(aggregate, "_recover_incomplete_append", return_value=[]):
         with pytest.raises(OSError, match="injected Dataset failure"):
             conn.load_from_lerobot("empty", uri, append=True)
-    conn.get_table("empty_" + component).add(rows(conn, "reference_" + component).slice(0, 1))
+    table = conn.get_table("empty_" + component)
+    if component == "datasets":
+        _append_arrow(table.raw_table, rows(conn, "reference_datasets").slice(0, 0), allow_empty=True)
+    else:
+        table.add(rows(conn, "reference_" + component).slice(0, 1))
     before = {name: rows(conn, "empty_" + name) for name in ("frames", "episodes", "datasets")}
     with pytest.raises(RuntimeError, match="initial import boundary"):
         conn.recover_lerobot_append("empty")

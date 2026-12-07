@@ -117,7 +117,7 @@ def _recover_incomplete_append(connection, table_name):
     episodes = connection.catalog.get_table(identifiers["episodes"])
     source_rows = _read_arrow(datasets, ["id", "info"]).sort_by("id").to_pylist()
     if not source_rows:
-        rollbacks = _initial_append_rollbacks(frames, episodes)
+        rollbacks = _initial_append_rollbacks(frames, episodes, datasets)
         for _, table, snapshot_id in rollbacks:
             table.rollback_to(snapshot_id)
         return [name for name, _, _ in rollbacks]
@@ -145,7 +145,7 @@ def _recover_incomplete_append(connection, table_name):
     return restored
 
 
-def _initial_append_rollbacks(frames, episodes):
+def _initial_append_rollbacks(frames, episodes, datasets):
     components = [(name, table, table.snapshot_manager().get_latest_snapshot())
                   for name, table in (("frames", frames), ("episodes", episodes))]
     active = [snapshot for _, _, snapshot in components
@@ -158,6 +158,10 @@ def _initial_append_rollbacks(frames, episodes):
         boundary = json.loads(marker)
         if boundary["group"] != frames.table_path:
             raise ValueError("Different table group.")
+        snapshot = datasets.snapshot_manager().get_latest_snapshot()
+        dataset_state = None if snapshot is None else {"id": snapshot.id, "uuid": snapshot.uuid}
+        if boundary["snapshots"]["datasets"] != dataset_state:
+            raise ValueError("Dataset snapshot changed after the initial import boundary.")
         for name, table, latest in components:
             recorded = boundary["snapshots"][name]
             manager = table.snapshot_manager()
@@ -901,7 +905,11 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                 episode_messages = episode_write.prepare_commit()
                 if append and not source_rows:
                     # Retain an empty snapshot so the first append can roll back.
-                    snapshots = {}
+                    snapshot = tables["datasets"].snapshot_manager().get_latest_snapshot()
+                    if snapshot is not None and snapshot.next_row_id != 0:
+                        raise RuntimeError("LeRobot first import requires an empty Dataset snapshot.")
+                    snapshots = {"datasets": None if snapshot is None else {
+                        "id": snapshot.id, "uuid": snapshot.uuid}}
                     for name, component in (("frames", table.raw_table), ("episodes", tables["episodes"])):
                         snapshot = component.snapshot_manager().get_latest_snapshot()
                         if snapshot is None:
