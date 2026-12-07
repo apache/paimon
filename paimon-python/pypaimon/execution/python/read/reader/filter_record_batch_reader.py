@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 def _comparison_fields(predicate):
     if predicate.method in ('and', 'or'):
         return set().union(*(_comparison_fields(child) for child in predicate.literals))
-    if predicate.method in ('isNull', 'isNotNull'):
+    if predicate.method in ('isNull', 'isNotNull', 'isNaN'):
         # Null checks see the cast values, so they agree with comparisons.
         return {predicate.field}
     literals = predicate.literals or []
@@ -49,7 +49,7 @@ def _comparison_fields(predicate):
         return set()
     if (predicate.method in ('equal', 'notEqual', 'lessThan', 'lessOrEqual', 'greaterThan',
                              'greaterOrEqual', 'in', 'notIn', 'between', 'notBetween',
-                             'startsWith', 'endsWith', 'contains', 'like')
+                             'startsWith', 'endsWith', 'contains', 'like', 'notLike')
             and any(value is not None for value in literals)):
         return {predicate.field}
     return set()

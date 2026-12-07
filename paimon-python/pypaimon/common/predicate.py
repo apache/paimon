@@ -40,6 +40,10 @@ _TIMESTAMP_UNIT_SCALE = {'s': 9, 'ms': 6, 'us': 3, 'ns': 0}
 
 
 def _combine_arrow_expressions(expressions, combine):
+    # Callers may use the result for exact row filtering. Even for AND,
+    # a partial expression would require separately evaluating the residual.
+    if any(expression is None for expression in expressions):
+        return None
     while len(expressions) > 1:
         next_level = []
         for index in range(0, len(expressions), 2):
@@ -606,6 +610,20 @@ class IsNotNull(Tester):
         return val.is_valid()
 
 
+class IsNaN(Tester):
+    name = "isNaN"
+
+    def test_by_value(self, val, literals) -> bool:
+        return _is_nan(val)
+
+    def test_by_stats(self, min_v, max_v, literals) -> bool:
+        # Finite bounds can omit NaN values.
+        return True
+
+    def test_by_arrow(self, val, literals):
+        return None
+
+
 class NotBetween(Tester):
     name = "notBetween"
     literal_arity = 2
@@ -629,6 +647,7 @@ class NotBetween(Tester):
 class Like(Tester):
     name = "like"
     literal_arity = 1
+    negated = False
 
     @staticmethod
     def _sql_like_to_regex(pattern: str, escape_char: str = '\\') -> str:
@@ -666,10 +685,16 @@ class Like(Tester):
         if not isinstance(val, str):
             return False
         pattern = self._sql_like_to_regex(str(literals[0]))
-        return bool(re.fullmatch(pattern, val))
+        matches = re.fullmatch(pattern, val) is not None
+        return not matches if self.negated else matches
 
     def test_by_stats(self, min_v, max_v, literals) -> bool:
         return not _null_literal(literals)
 
     def test_by_arrow(self, val, literals) -> bool:
         return True
+
+
+class NotLike(Like):
+    name = "notLike"
+    negated = True
