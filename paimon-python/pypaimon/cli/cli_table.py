@@ -30,14 +30,33 @@ from datetime import datetime, timedelta, timezone
 from pypaimon.common.json_util import JSON
 
 
-def _parse_table_identifier(table_identifier: str, label: str = 'table identifier'):
-    """Parse and validate a ``database.table`` identifier."""
-    parts = table_identifier.split('.')
-    if len(parts) != 2 or not all(part.strip() for part in parts):
-        print(f"Error: Invalid {label} '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-    return parts[0], parts[1]
+def _parse_table_identifier(table_identifier: str, label: str = 'table identifier') -> str:
+    """Validate a ``database.table`` identifier, including decoded quoted parts."""
+    if '`' not in table_identifier:
+        parts = table_identifier.split('.')
+        if len(parts) == 2 and all(part.strip() for part in parts):
+            return table_identifier
+    elif not table_identifier.endswith('.'):
+        from pypaimon.common.identifier import Identifier
+
+        try:
+            identifier = Identifier.from_string(table_identifier)
+            table_name = identifier.get_table_name()
+            if (
+                identifier.database
+                and identifier.database.strip()
+                and identifier.object
+                and identifier.object.strip()
+                and table_name
+                and table_name.strip()
+            ):
+                return table_identifier
+        except ValueError:
+            pass
+
+    print(f"Error: Invalid {label} '{table_identifier}'. "
+          f"Expected format: 'database.table'", file=sys.stderr)
+    sys.exit(1)
 
 
 def cmd_table_read(args):
@@ -59,14 +78,13 @@ def cmd_table_read(args):
     catalog = create_catalog(config)
     
     # Parse table identifier
-    table_identifier = args.table
-    database_name, table_name = _parse_table_identifier(table_identifier)
+    table_identifier = _parse_table_identifier(args.table)
     
     # Get table
     snapshot_id = args.snapshot_id
     target = f"table '{table_identifier}'"
     try:
-        table = catalog.get_table(f"{database_name}.{table_name}")
+        table = catalog.get_table(table_identifier)
         if snapshot_id is not None:
             target += f" at snapshot {snapshot_id}"
             _, table = _resolve_snapshot_view(table, snapshot_id)
@@ -183,12 +201,11 @@ def cmd_table_explain(args):
     config = load_catalog_config(args.config)
     catalog = create_catalog(config)
 
-    table_identifier = args.table
-    database_name, table_name = _parse_table_identifier(table_identifier)
+    table_identifier = _parse_table_identifier(args.table)
     snapshot_id = args.snapshot_id
     target = f"table '{table_identifier}'"
     try:
-        table = catalog.get_table(f"{database_name}.{table_name}")
+        table = catalog.get_table(table_identifier)
         if snapshot_id is not None:
             target += f" at snapshot {snapshot_id}"
             _, table = _resolve_snapshot_view(table, snapshot_id)
@@ -278,11 +295,10 @@ def cmd_table_full_text_search(args):
     config = load_catalog_config(config_path)
     catalog = create_catalog(config)
 
-    table_identifier = args.table
-    database_name, table_name = _parse_table_identifier(table_identifier)
+    table_identifier = _parse_table_identifier(args.table)
 
     try:
-        table = catalog.get_table(f"{database_name}.{table_name}")
+        table = catalog.get_table(table_identifier)
     except Exception as e:
         print(f"Error: Failed to get table '{table_identifier}': {e}", file=sys.stderr)
         sys.exit(1)
@@ -773,10 +789,9 @@ def cmd_table_rollback(args):
     config = load_catalog_config(args.config)
     catalog = create_catalog(config)
 
-    table_identifier = args.table
-    database_name, table_name = _parse_table_identifier(table_identifier)
+    table_identifier = _parse_table_identifier(args.table)
     try:
-        table = catalog.get_table(f"{database_name}.{table_name}")
+        table = catalog.get_table(table_identifier)
     except Exception as e:
         print(f"Error: Failed to get table '{table_identifier}': {e}", file=sys.stderr)
         sys.exit(1)
@@ -824,8 +839,7 @@ def cmd_table_create(args):
     catalog = create_catalog(config)
     
     # Parse table identifier
-    table_identifier = args.table
-    database_name, table_name = _parse_table_identifier(table_identifier)
+    table_identifier = _parse_table_identifier(args.table)
     
     # Load schema from JSON file
     schema_file = args.schema
@@ -851,9 +865,9 @@ def cmd_table_create(args):
     # Create table
     try:
         ignore_if_exists = args.ignore_if_exists
-        catalog.create_table(f"{database_name}.{table_name}", paimon_schema, ignore_if_exists)
+        catalog.create_table(table_identifier, paimon_schema, ignore_if_exists)
         
-        print(f"Table '{database_name}.{table_name}' created successfully.")
+        print(f"Table '{table_identifier}' created successfully.")
         
     except Exception as e:
         print(f"Error: Failed to create table: {e}", file=sys.stderr)
@@ -880,12 +894,11 @@ def cmd_table_import(args):
     catalog = create_catalog(config)
     
     # Parse table identifier
-    table_identifier = args.table
-    database_name, table_name = _parse_table_identifier(table_identifier)
+    table_identifier = _parse_table_identifier(args.table)
     
     # Get table
     try:
-        table = catalog.get_table(f"{database_name}.{table_name}")
+        table = catalog.get_table(table_identifier)
     except Exception as e:
         print(f"Error: Failed to get table '{table_identifier}': {e}", file=sys.stderr)
         sys.exit(1)
@@ -942,7 +955,7 @@ def cmd_table_import(args):
         # Commit write
         table_commit.commit(table_write.prepare_commit())
         
-        print(f"Successfully imported {len(df)} rows into '{database_name}.{table_name}'.")
+        print(f"Successfully imported {len(df)} rows into '{table_identifier}'.")
         
     except Exception as e:
         print(f"Error: Failed to import data: {e}", file=sys.stderr)
@@ -973,15 +986,14 @@ def cmd_table_drop(args):
     catalog = create_catalog(config)
     
     # Parse table identifier
-    table_identifier = args.table
-    database_name, table_name = _parse_table_identifier(table_identifier)
+    table_identifier = _parse_table_identifier(args.table)
     
     # Drop table
     try:
         ignore_if_not_exists = args.ignore_if_not_exists
-        catalog.drop_table(f"{database_name}.{table_name}", ignore_if_not_exists)
+        catalog.drop_table(table_identifier, ignore_if_not_exists)
         
-        print(f"Table '{database_name}.{table_name}' dropped successfully.")
+        print(f"Table '{table_identifier}' dropped successfully.")
         
     except Exception as e:
         print(f"Error: Failed to drop table: {e}", file=sys.stderr)
@@ -1041,8 +1053,7 @@ def cmd_table_alter(args):
     catalog = create_catalog(config)
 
     # Parse table identifier
-    table_identifier = args.table
-    database_name, table_name = _parse_table_identifier(table_identifier)
+    table_identifier = _parse_table_identifier(args.table)
 
     # Build schema change based on alter subcommand
     alter_command = args.alter_command
@@ -1095,8 +1106,8 @@ def cmd_table_alter(args):
     # Apply schema changes
     try:
         ignore_if_not_exists = args.ignore_if_not_exists
-        catalog.alter_table(f"{database_name}.{table_name}", changes, ignore_if_not_exists)
-        print(f"Table '{database_name}.{table_name}' altered successfully.")
+        catalog.alter_table(table_identifier, changes, ignore_if_not_exists)
+        print(f"Table '{table_identifier}' altered successfully.")
     except Exception as e:
         print(f"Error: Failed to alter table: {e}", file=sys.stderr)
         sys.exit(1)
@@ -1229,8 +1240,7 @@ def _open_schema_table(args):
     from pypaimon.cli.cli import load_catalog_config, create_catalog
     
     # Parse table identifier
-    table_identifier = args.table
-    database_name, table_name = _parse_table_identifier(table_identifier)
+    table_identifier = _parse_table_identifier(args.table)
     
     try:
         # Load catalog configuration
@@ -1241,7 +1251,7 @@ def _open_schema_table(args):
         catalog = create_catalog(config)
         
         # Get table
-        table = catalog.get_table(f"{database_name}.{table_name}")
+        table = catalog.get_table(table_identifier)
         return table
     except Exception as e:
         print(f"Error: Failed to get table '{table_identifier}': {e}", file=sys.stderr)

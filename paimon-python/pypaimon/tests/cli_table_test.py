@@ -2915,7 +2915,22 @@ class CliTableTest(unittest.TestCase):
 
     def test_cli_table_invalid_identifiers(self):
         """All table commands reject malformed database.table identifiers consistently."""
-        invalid_identifiers = ('db', '.t', 'db.', ' .t', 'db. ', 'db.t.extra')
+        invalid_identifiers = (
+            'db',
+            '.t',
+            'db.',
+            ' .t',
+            'db. ',
+            'db.t.extra',
+            'test_db.` `',
+            'test_db.``',
+            '` `.t',
+            '``.t',
+            'test_db.` `$snapshots',
+            'test_db.`unclosed',
+            '`a`.`b`.`c`',
+            'test_db.`a`.',
+        )
         commands = (
             lambda ident: ('read', ident),
             lambda ident: ('explain', ident),
@@ -2944,6 +2959,22 @@ class CliTableTest(unittest.TestCase):
                     self.assertEqual(('', 1), (out, code))
                     self.assertIn("Expected format: 'database.table'", err)
                     self.assertIn(table, err)
+
+    def test_cli_table_quoted_identifiers(self):
+        """Quoted blank/empty names fail before catalog lookup, while valid quoted names work."""
+        from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+
+        with patch.object(FileSystemCatalog, 'get_table', side_effect=AssertionError('catalog lookup')):
+            for ident in ('test_db.` `', 'test_db.``'):
+                with self.subTest(ident=ident):
+                    out, err, code = self._run_table_command('get', ident, '-f', 'json')
+                    self.assertEqual(('', 1), (out, code))
+                    self.assertIn(f"Invalid table identifier '{ident}'", err)
+                    self.assertIn("Expected format: 'database.table'", err)
+
+        out = self._run_table_command_success('get', '`test_db`.`users`')
+        payload = json.loads(out)
+        self.assertEqual([field['name'] for field in payload['fields']], ['id', 'name', 'age', 'city'])
 
 
 if __name__ == '__main__':
