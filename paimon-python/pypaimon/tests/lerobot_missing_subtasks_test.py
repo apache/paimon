@@ -178,6 +178,54 @@ def test_selected_unresolved_dataset_statistics(tmp_path, dataset_summary):
         reader.close()
 
 
+@pytest.mark.parametrize("append", [False, True])
+@pytest.mark.parametrize("dataset_summary", [False, True])
+@pytest.mark.parametrize("parallelism", [1, 2])
+def test_selected_known_dataset_uses_unresolved_group_ids(
+        tmp_path, append, dataset_summary, parallelism, request):
+    pytest.importorskip("torch")
+    pytest.importorskip("datasets")
+    if parallelism > 1:
+        request.getfixturevalue("ray_cluster")
+    first = source(tmp_path / "first")
+    second = source(tmp_path / "second", subtasks=("release", "place"))
+    unknown = unresolved_source(tmp_path / "unknown")
+    if not dataset_summary:
+        path = tmp_path / "second/meta/stats.json"
+        stats = json.loads(path.read_text())
+        del stats["subtask_index"]
+        path.write_text(json.dumps(stats))
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    if append:
+        conn.load_from_lerobot("robot", [first, second], parallelism=parallelism, tag_name="resolved")
+        conn.append_to_lerobot("robot", unknown, parallelism=parallelism)
+    else:
+        conn.load_from_lerobot("robot", [first, second, unknown], parallelism=parallelism)
+    selected = rows(conn, "robot_datasets").sort_by("id").to_pylist()[1]
+    stored = json.loads(selected["__paimon_lerobot_read_control_stats"])["subtask_index"]
+    assert stored["mean"] == [2.4]
+    reader = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"), dataset_index=1)
+    try:
+        values = [reader[index]["subtask_index"].item() for index in range(len(reader))]
+        assert values == [0, 1, 0, 1, 0]
+        assert reader.meta.subtasks is None
+        for name, value in _batch_stats(values).items():
+            np.testing.assert_allclose(reader.meta.stats["subtask_index"][name], value)
+    finally:
+        reader.close()
+    if append:
+        reader = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"),
+                                         dataset_index=1, tag_name="resolved")
+        try:
+            values = [reader[index]["subtask_index"].item() for index in range(len(reader))]
+            assert values == [2, 3, 2, 3, 2]
+            assert reader.meta.subtasks is not None
+            for name, value in _batch_stats(values).items():
+                np.testing.assert_allclose(reader.meta.stats["subtask_index"][name], value)
+        finally:
+            reader.close()
+
+
 def test_unresolved_ids_support_default_torch_dataloader(tmp_path):
     torch = pytest.importorskip("torch")
     pytest.importorskip("datasets")

@@ -1359,7 +1359,7 @@ def _merged_source_stats(sources, episodes_table, *, dataset_index=None):
     controls = tuple(name for name in _CONTROLS if name != "subtask_index"
                      or all(source.get("subtasks") is not None
                             or name not in json.loads(source["info"])["features"]
-                            for source in selected))
+                            for source in sources))
     values = [source.get("stats") for source in selected]
     if all(value is None for value in values):
         return None
@@ -1372,19 +1372,27 @@ def _merged_source_stats(sources, episodes_table, *, dataset_index=None):
     decoded = [json.loads(value) for value in values]
     merged = ({name: summary for name, summary in decoded[0].items() if name not in _CONTROLS}
               if len(decoded) == 1 else _merge_dataset_feature_stats(selected, decoded))
+    raw_subtask_id = None
     if len(selected) == 1 and "subtask_index" not in controls:
         if "subtask_index" in decoded[0]:
             merged["subtask_index"] = decoded[0]["subtask_index"]
-        else:
+        elif selected[0].get("subtasks") is None:
+            # Sources imported without a vocabulary already have raw control IDs.
             controls = _CONTROLS
+        else:
+            raw_subtask_id = selected[0]["id"]
     columns = _target_schema(episodes_table).names
     if "stats" in columns:
         decoded_rows = []
         legacy_ids = {source["id"] for source in selected
                       if not source.get(_READ_CONTROL_STATS_COLUMN)}
+        if raw_subtask_id is not None:
+            legacy_ids.add(raw_subtask_id)
         legacy_stats = {}
         if legacy_ids:
-            legacy_rows = _read_arrow(episodes_table, ["dataset_id", "stats"]).to_pylist()
+            builder = episodes_table.new_read_builder().with_projection(["dataset_id", "stats"])
+            builder.with_filter(builder.new_predicate_builder().is_in("dataset_id", sorted(legacy_ids)))
+            legacy_rows = builder.new_read().to_arrow(builder.new_scan().plan().splits()).to_pylist()
             for row in legacy_rows:
                 if row["dataset_id"] not in legacy_ids or not row["stats"]:
                     continue
@@ -1408,6 +1416,11 @@ def _merged_source_stats(sources, episodes_table, *, dataset_index=None):
                                 episode[name] = [value + episode_offset
                                                  for value in episode[name]]
                     decoded_rows.append(stats)
+        if raw_subtask_id is not None:
+            parts = [row["subtask_index"] for row in legacy_stats.get(raw_subtask_id, [])
+                     if row.get("subtask_index", {}).get("count") is not None]
+            if parts:
+                merged["subtask_index"] = _merge_stats(parts)
         for name in controls:
             parts = [row[name] for row in decoded_rows if name in row
                      and row[name].get("count") is not None]
@@ -1415,7 +1428,7 @@ def _merged_source_stats(sources, episodes_table, *, dataset_index=None):
                 merged[name] = _merge_stats(parts)
         return _numpy_stats(merged)
     fields_by_name = {}
-    for name in controls:
+    for name in controls + (("subtask_index",) if raw_subtask_id is not None else ()):
         fields = ["stats/%s/%s" % (name, stat)
                   for stat in ("min", "max", "mean", "std", "count")]
         if all(field in columns for field in fields):
