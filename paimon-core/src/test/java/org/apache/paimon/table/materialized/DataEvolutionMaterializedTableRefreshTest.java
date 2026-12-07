@@ -158,6 +158,28 @@ public class DataEvolutionMaterializedTableRefreshTest {
     }
 
     @Test
+    void testQueryRefreshRejectsPrimaryKeySourceWithTableTypeDiagnostic() throws Exception {
+        FileStoreTable primaryKeyTable =
+                createTable(
+                        "primary_key_source",
+                        Schema.newBuilder()
+                                .column("id", DataTypes.INT().notNull())
+                                .primaryKey("id")
+                                .option(CoreOptions.BUCKET.key(), "1"));
+
+        assertThatThrownBy(
+                        () ->
+                                new DataEvolutionMaterializedQueryRefresh(
+                                        target,
+                                        Collections.singletonList(
+                                                new DataEvolutionMaterializedQueryRefresh.Source(
+                                                        primaryKeyTable,
+                                                        Collections.singletonList("id")))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("The materialized table source must be an append-only table.");
+    }
+
+    @Test
     void testReadScopeDistinguishesAppendTablesFromMultipleBranches() throws Exception {
         FileStoreTable appendTable =
                 createTable("append_events", Schema.newBuilder().column("id", DataTypes.INT()));
